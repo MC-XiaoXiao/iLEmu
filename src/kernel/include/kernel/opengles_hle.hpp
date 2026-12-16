@@ -288,7 +288,6 @@ private:
             std::uint32_t buffer { }, offset { }, size { };
         };
         std::array<IndexedBinding, gles_abi::uniform_bindings> uniform_buffers { };
-        std::array<IndexedBinding, gles_abi::feedback_bindings> feedback_buffers { };
         std::uint32_t bound_vertex_array { };
         std::uint32_t next_vertex_array { 1 };
         VertexArrayState default_vertex_array;
@@ -325,6 +324,7 @@ private:
             std::set<std::uint32_t> samplers;
             std::uint32_t object { };
             std::map<std::uint32_t, RenderbufferState> renderbuffers;
+            std::map<std::uint32_t, std::uint64_t> syncs;
         };
         std::shared_ptr<Sharegroup> sharegroup { std::make_shared<Sharegroup>() };
         GlesPixelUnpack unpack;
@@ -451,6 +451,35 @@ private:
         std::vector<std::string> debug_group_stack;
         std::uint32_t current_program { };
         GlesAlphaTest alpha_test;
+
+        struct TransformFeedback {
+            std::array<IndexedBinding, gles_abi::feedback_bindings> buffers { };
+            std::uint32_t mode { }, program { };
+            bool active { }, paused { };
+            bool capturing() const { return active && !paused; }
+        };
+        std::uint32_t next_feedback { 1 }, bound_feedback { };
+        TransformFeedback default_feedback;
+        std::map<std::uint32_t, std::optional<TransformFeedback>> feedback_objects;
+        TransformFeedback& feedback()
+        {
+            return bound_feedback ? *feedback_objects.at(bound_feedback)
+                                  : default_feedback;
+        }
+        const TransformFeedback& feedback() const
+        {
+            return bound_feedback ? *feedback_objects.at(bound_feedback)
+                                  : default_feedback;
+        }
+
+        struct Query {
+            std::uint32_t target { }, result { };
+            std::uint64_t sequence { }, start_ns { };
+        };
+        std::uint32_t next_query { 1 }, next_fence { 1 };
+        std::map<std::uint32_t, Query> queries;
+        std::map<std::uint32_t, std::uint32_t> active_queries;
+        std::map<std::uint32_t, std::optional<std::uint64_t>> fences;
     };
     struct ProgrammableDrawState {
         GlesRasterFilter filter;
@@ -975,6 +1004,28 @@ private:
     };
     std::shared_ptr<KernelSharedState> shared_state_;
     std::shared_ptr<SceneCoordinator> scene_coordinator_;
+
+    void register_es3_sync_tf_queries(UserlandHleRegistry& registry);
+    static void record_draw_queries(ContextState& context, std::uint32_t mode,
+        std::uint32_t count, std::uint32_t instance_count);
+    void record_submitted_draw(UserlandHleCall& call, GlesRenderTargetKey key);
+    void write_active_variable(UserlandHleCall& call,
+        const std::vector<GlesProgramState::ActiveVariable>& variables);
+    struct GpuTimeline {
+        std::uint64_t submitted { }, finished { }, polling { };
+        GlesRenderTargetKey target { };
+        std::shared_ptr<const GlesWorkCompletion> completion;
+        bool signaled(std::uint64_t sequence);
+        void submit(GlesRenderTargetKey key)
+        {
+            target = key;
+            ++submitted;
+        }
+    } gpu_;
+    std::uint32_t next_sync_ { 1 };
+    bool poll_gpu(std::uint64_t sequence);
+    void await_gpu(UserlandHleCall& call, std::uint64_t sequence,
+        UserlandHleRegistry::Handler completed);
 };
 
 } // namespace ilemu

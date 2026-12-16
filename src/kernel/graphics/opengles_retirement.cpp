@@ -83,7 +83,12 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
                             binding = { };
                 };
                 clear_indexed(context.uniform_buffers);
-                clear_indexed(context.feedback_buffers);
+                clear_indexed(context.default_feedback.buffers);
+                for (auto& [id, feedback] : context.feedback_objects) {
+                    static_cast<void>(id);
+                    if (feedback)
+                        clear_indexed(feedback->buffers);
+                }
                 if (context.bound_array_buffer == *name)
                     context.bound_array_buffer = 0;
                 const auto clear_element_binding =

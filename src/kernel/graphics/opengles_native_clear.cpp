@@ -259,6 +259,8 @@ try {
         }
         if (source)
             source->record_read(pending->result->completion());
+        if (work->target)
+            gpu_.submit(pending->binding.key);
         pending->lease->result = pending->result;
     }
     const auto result = pending->result;

@@ -106,10 +106,16 @@ namespace {
         const std::vector<std::string_view>& tokens)
     {
         std::vector<Declaration> result;
+        unsigned depth = 0;
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             const auto storage = tokens[index];
-            if (storage != "attribute" && storage != "uniform" &&
-                storage != "varying") {
+            // Ignore function out parameters and local variables.
+            if (storage == "(" || storage == "{")
+                ++depth;
+            else if (depth && (storage == ")" || storage == "}"))
+                --depth;
+            if (depth || (storage != "attribute" && storage != "uniform" &&
+                             storage != "varying" && storage != "out")) {
                 continue;
             }
             auto cursor = index + 1U;
@@ -721,10 +727,18 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     // declarations for uniform queries and sampler validation on this path.
     for (const auto* stage : { &vertex_declarations, &fragment_declarations }) {
         for (const auto& declaration : *stage) {
-            if (declaration.storage != "uniform")
+            const bool output = stage == &vertex_declarations &&
+                (declaration.storage == "out" || declaration.storage == "varying");
+            if (!output && declaration.storage != "uniform")
                 continue;
             const auto type = std::ranges::find(types, declaration.type,
                 &std::pair<std::string_view, std::uint32_t>::first);
+            if (output) {
+                if (type != std::end(types))
+                    result.vertex_outputs.push_back({ std::string { declaration.name },
+                        type->second, std::max(1U, declaration.array_size) });
+                continue;
+            }
             if (type == std::end(types)) {
                 result.requires_glsl_execution = true;
                 continue;

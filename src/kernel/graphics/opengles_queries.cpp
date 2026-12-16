@@ -281,7 +281,7 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x80a0U: // SAMPLE_COVERAGE
         case 0x8840U: // MATRIX_PALETTE_OES
         case 0x8861U: // POINT_SPRITE_OES
-        case 0x8c89U: // RASTERIZER_DISCARD
+        case gl::rasterizer_discard:
         case 0x8d69U: // PRIMITIVE_RESTART_FIXED_INDEX
             return send(state.enabled_capabilities.contains(name));
         case gl::texture_2d: return send(unit.texture_2d_enabled);
@@ -492,11 +492,11 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             return buffer_binding_value(0x8c8eU);
         // Targets without a backing store retain their initial bindings.
         case 0x8a15U: // PACK_ROW_BYTES_APPLE
-        case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
-        case 0x8e25U: return send(0); // TRANSFORM_FEEDBACK_BINDING
-        case 0x8fbbU: // GPU_DISJOINT_EXT
-        case 0x8e23U: // TRANSFORM_FEEDBACK_PAUSED
-        case 0x8e24U: return send(false); // TRANSFORM_FEEDBACK_ACTIVE
+        case 0x8d67U: return send(0); // TEXTURE_BINDING_EXTERNAL_OES
+        case 0x8fbbU: return send(false); // GPU_DISJOINT_EXT
+        case 0x8e25U: return send(state.bound_feedback);
+        case 0x8e23U: return send(state.feedback().paused);
+        case 0x8e24U: return send(state.feedback().active);
 
         case gl::maximum_texture_units: return send(profile.texture_units);
         case gl::maximum_texture_image_units:
@@ -613,7 +613,7 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         const auto index = call.argument(1);
         const auto& binding = count == uniform_bindings
                                   ? state.uniform_buffers[index]
-                                  : state.feedback_buffers[index];
+                                  : state.feedback().buffers[index];
         const auto pname = call.argument(0);
         const auto value = pname == 0x8a29U || pname == 0x8c84U ? binding.offset
                            : pname == 0x8a2aU || pname == 0x8c85U

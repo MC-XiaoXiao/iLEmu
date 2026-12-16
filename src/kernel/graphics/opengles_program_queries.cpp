@@ -134,6 +134,17 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         case gles_abi::attached_shaders:
             value = static_cast<std::uint32_t>(program->shaders.size());
             break;
+        case gles_abi::feedback_buffer_mode:
+            value = program->feedback_mode;
+            break;
+        case gles_abi::feedback_varyings:
+            value = static_cast<std::uint32_t>(program->feedback_varyings.size());
+            break;
+        case gles_abi::feedback_varying_max_length:
+            for (const auto& variable : program->feedback_varyings)
+                value = std::max(value,
+                    static_cast<std::uint32_t>(variable.name.size() + 1U));
+            break;
         case gles_abi::active_uniforms:
             value = static_cast<std::uint32_t>(program->active_uniforms.size());
             break;
@@ -202,40 +213,12 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
 
     const auto get_active = [this](UserlandHleCall& call, bool uniform) {
         const auto* program = programs_.program(call.argument(0));
-        const auto index = call.argument(1);
-        const auto capacity = static_cast<std::int32_t>(call.argument(2));
         if (!program) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        const auto& variables =
-            uniform ? program->active_uniforms : program->active_attributes;
-        if (capacity < 0 || index >= variables.size()) {
-            set_gl_error(call, gles_abi::invalid_value);
-            return;
-        }
-        const auto& variable = variables[index];
-        const auto count = capacity > 0
-                               ? std::min(variable.name.size(),
-                                     static_cast<std::size_t>(capacity - 1))
-                               : 0U;
-        const auto write = [&](std::uint32_t address, std::uint32_t value) {
-            return address == 0U || call.memory().write32(address, value);
-        };
-        if (!write(call.argument(3), static_cast<std::uint32_t>(count)) ||
-            !write(call.argument(4), variable.size) ||
-            !write(call.argument(5), variable.type)) {
-            set_gl_error(call, gles_abi::invalid_value);
-            return;
-        }
-        if (capacity > 0) {
-            auto name = variable.name.substr(0, count);
-            name.push_back('\0');
-            if (call.argument(6) == 0U ||
-                !call.memory().copy_in(
-                    call.argument(6), std::as_bytes(std::span { name })))
-                set_gl_error(call, gles_abi::invalid_value);
-        }
+        write_active_variable(call,
+            uniform ? program->active_uniforms : program->active_attributes);
     };
     add("_glGetActiveUniform",
         [get_active](UserlandHleCall& call) { get_active(call, true); });
@@ -243,5 +226,38 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         [get_active](UserlandHleCall& call) { get_active(call, false); });
     add("_glGetShaderPrecisionFormat",
         [this](UserlandHleCall& call) { shader_precision(call); });
+}
+
+void OpenGlesHle::write_active_variable(UserlandHleCall& call,
+    const std::vector<GlesProgramState::ActiveVariable>& variables)
+{
+    const auto index = call.argument(1);
+    const auto capacity = static_cast<std::int32_t>(call.argument(2));
+    if (capacity < 0 || index >= variables.size()) {
+        set_gl_error(call, gles_abi::invalid_value);
+        return;
+    }
+    const auto& variable = variables[index];
+    const auto count = capacity > 0
+                           ? std::min(variable.name.size(),
+                                 static_cast<std::size_t>(capacity - 1))
+                           : 0U;
+    const auto write = [&](std::uint32_t address, std::uint32_t value) {
+        return address == 0U || call.memory().write32(address, value);
+    };
+    if (!write(call.argument(3), static_cast<std::uint32_t>(count)) ||
+        !write(call.argument(4), variable.size) ||
+        !write(call.argument(5), variable.type)) {
+        set_gl_error(call, gles_abi::invalid_value);
+        return;
+    }
+    if (capacity > 0) {
+        auto name = variable.name.substr(0, count);
+        name.push_back('\0');
+        if (call.argument(6) == 0U ||
+            !call.memory().copy_to_user(
+                call.argument(6), std::as_bytes(std::span { name })))
+            set_gl_error(call, gles_abi::invalid_value);
+    }
 }
 } // namespace ilemu

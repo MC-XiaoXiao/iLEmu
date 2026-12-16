@@ -337,4 +337,12 @@ inline constexpr std::uint64_t maximum_resource_bytes =
     256ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t maximum_draw_vertices = 1'000'000U;
 
+inline constexpr std::uint32_t transform_feedback = 0x8e22U;
+inline constexpr std::uint32_t interleaved_attribs = 0x8c8cU;
+inline constexpr std::uint32_t separate_attribs = 0x8c8dU;
+inline constexpr std::uint32_t rasterizer_discard = 0x8c89U;
+inline constexpr std::uint32_t feedback_buffer_mode = 0x8c7fU;
+inline constexpr std::uint32_t feedback_varyings = 0x8c83U;
+inline constexpr std::uint32_t feedback_varying_max_length = 0x8c76U;
+
 } // namespace ilemu::gles_abi

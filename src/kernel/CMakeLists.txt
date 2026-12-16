@@ -110,6 +110,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/opengles_es2_extra.cpp
     graphics/opengles_es3_core.cpp
     graphics/opengles_es3_textures_uniforms.cpp
+    graphics/opengles_es3_sync_tf_queries.cpp
     graphics/opengles_sync.cpp
     graphics/opengles_fork.cpp
     graphics/opengles_texture_target.cpp

@@ -593,7 +593,15 @@ void OpenGlesDispatchHle::create_context(
         shared_references_.emplace(shared, 0U);
     }
     const auto host_context = owner_.next_context_++;
-    owner_.contexts_.emplace(host_context, owner_.default_context_state(*api));
+    auto state = owner_.default_context_state(*api);
+    for (const auto& [other_handle, other] : contexts_) {
+        static_cast<void>(other_handle);
+        if (other.shared == shared) {
+            state.sharegroup = owner_.contexts_.at(other.host_context).sharegroup;
+            break;
+        }
+    }
+    owner_.contexts_.emplace(host_context, std::move(state));
     contexts_.emplace(handle, Context { host_context, shared, { } });
     ++shared_references_[shared];
     call.output().write(

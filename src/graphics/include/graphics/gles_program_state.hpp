@@ -104,6 +104,11 @@ public:
         bool native_execution { };
         std::string info_log;
         bool delete_pending { };
+
+        std::uint32_t pending_feedback_mode { gles_abi::interleaved_attribs };
+        std::vector<std::string> pending_feedback_varyings;
+        std::uint32_t feedback_mode { gles_abi::interleaved_attribs };
+        std::vector<ActiveVariable> feedback_varyings;
     };
 
     void reset();

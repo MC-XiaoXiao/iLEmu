@@ -34,7 +34,15 @@ namespace {
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+        return symbol == "_glClientWaitSync" ||
+               symbol == "_glClientWaitSyncAPPLE" ||
+               symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
+               symbol == "_glFinishFenceAPPLE" ||
+               symbol == "_glFinishObjectAPPLE" ||
+               symbol == "_glGetQueryObjectuiv" ||
+               symbol == "_glGetQueryObjectuivEXT" ||
+               symbol == "_glGetQueryObjectivEXT" ||
+               symbol == "_gliSetInteger" || symbol == "_glFinish" ||
                symbol == "_glFlush" || reads_framebuffer(symbol) ||
                symbol == "_glGetTexImage" ||
                symbol == "_glCopyTextureLevelsAPPLE" ||
@@ -362,6 +370,9 @@ bool OpenGlesHle::graphics_call_ready(
     }
     if (pending_program_target_ &&
         (deleting_program || flush_boundary(symbol) ||
+            symbol == "_glTestFenceAPPLE" || symbol == "_glTestObjectAPPLE" ||
+            ((symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE") &&
+                call.argument(1) == 0x9114U) ||
             es3_framebuffer_access(symbol))) {
         await_program_flush(call, handler.retain());
         return false;
@@ -508,10 +519,12 @@ void OpenGlesHle::finish_async(UserlandHleCall& call, bool finish)
         return;
     }
     submit_renderer_async(call, binding->key, finish, renderer_lifetime_,
-        [this, binding = *binding, owner = renderer_owner_](
+        [this, binding = *binding, owner = renderer_owner_, finish](
             UserlandHleCall& resumed, bool succeeded) {
             if (!succeeded || owner != renderer_owner_ || !binding_live(binding))
                 set_gl_error(resumed, gles_abi::invalid_operation);
+            else if (finish)
+                gpu_.finished = gpu_.submitted;
         });
 }
 

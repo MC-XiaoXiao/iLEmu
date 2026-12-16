@@ -313,6 +313,7 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
             });
         return;
     }
+    record_submitted_draw(call, binding.key);
     performance_counters().record_draw();
     if (!pending_program_target_)
         pending_program_target_ = PendingProgramTarget { binding,

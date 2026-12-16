@@ -149,6 +149,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->uniform_blocks.clear();
     program_value->fragment_locations.clear();
     program_value->active_attributes.clear();
+    program_value->feedback_varyings.clear();
     program_value->uniforms.clear();
     program_value->uniform_locations.clear();
     const auto has_compiled = [&](std::uint32_t type) {
@@ -184,6 +185,24 @@ void GlesProgramState::reflect_sources(std::uint32_t name)
     object.active_uniforms =
         std::move(object.interface_profile.uniform_declarations);
     object.uniform_blocks = std::move(object.interface_profile.uniform_blocks);
+    object.feedback_varyings.clear();
+    object.feedback_mode = object.pending_feedback_mode;
+    const auto outputs = std::move(object.interface_profile.vertex_outputs);
+    for (const auto& varying_name : object.pending_feedback_varyings) {
+        const auto bracket = varying_name.find('[');
+        const auto base = std::string_view { varying_name }.substr(0, bracket);
+        const auto output =
+            std::ranges::find(outputs, base, &ActiveVariable::name);
+        ActiveVariable varying { varying_name, 0x8b52U, 1U }; // FLOAT_VEC4
+        if (output != outputs.end()) {
+            varying.type = output->type;
+            if (bracket == std::string::npos)
+                varying.size = output->size;
+        } else if (varying_name == "gl_PointSize") {
+            varying.type = gles_abi::float_type;
+        }
+        object.feedback_varyings.push_back(std::move(varying));
+    }
     object.fragment_locations.clear();
     for (auto& [output, location] :
         GlesProgramInterfaceProfile::fragment_outputs(object.fragment_source))

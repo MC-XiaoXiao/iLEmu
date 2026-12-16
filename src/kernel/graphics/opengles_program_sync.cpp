@@ -250,6 +250,10 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
         set_gl_error(call, gles_abi::invalid_value);
         return;
     }
+    if (const auto* context = current_context(call);
+        context && context->feedback().capturing() &&
+        context->feedback().program == name)
+        return set_gl_error(call, gles_abi::invalid_operation);
     static_cast<void>(programs_.link(name));
     finish_program_link(call);
 }

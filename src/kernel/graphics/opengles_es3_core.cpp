@@ -236,6 +236,8 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
             if (index >=
                 (uniform ? gl::uniform_bindings : gl::feedback_bindings))
                 return set_gl_error(call, gl::invalid_value);
+            if (!uniform && context.feedback().active)
+                return set_gl_error(call, gl::invalid_operation);
             const bool range = name && call.symbol() == "_glBindBufferRange";
             const auto offset = range ? call.argument(3) : 0U;
             const auto size = range ? call.argument(4) : 0U;
@@ -246,7 +248,7 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
             resources_.ensure_buffer(name);
             context.additional_buffers[target] = name;
             auto& binding = uniform ? context.uniform_buffers[index]
-                                    : context.feedback_buffers[index];
+                                    : context.feedback().buffers[index];
             binding = { name, offset, size };
         });
     add({ "_glDrawRangeElements", "_glDrawElementsInstanced",

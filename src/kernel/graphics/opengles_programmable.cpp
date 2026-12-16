@@ -549,7 +549,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         auto* program = programs_.program(name);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
-        } else if (name != 0U && (program == nullptr || !program->linked)) {
+        } else if (context->feedback().capturing() ||
+                   (name != 0U && (program == nullptr || !program->linked))) {
             set_gl_error(call, gles_abi::invalid_operation);
         } else {
             const auto previous = context->current_program;

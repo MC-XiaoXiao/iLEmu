@@ -107,6 +107,7 @@ struct GlesProgramInterfaceProfile {
         GlesFragmentOperation::TextureEnvironment
     };
 
+    std::vector<Variable> vertex_outputs;
     [[nodiscard]] static GlesProgramInterfaceProfile from_sources(
         std::string_view vertex, std::string_view fragment);
 };

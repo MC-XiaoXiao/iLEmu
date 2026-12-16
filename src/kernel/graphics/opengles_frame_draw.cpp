@@ -297,6 +297,7 @@ try {
                 });
             return;
         }
+        record_submitted_draw(call, pending->binding.key);
         performance_counters().record_draw();
     }
     if (pending->binding.host_surface) {

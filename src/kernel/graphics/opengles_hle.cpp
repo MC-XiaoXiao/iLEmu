@@ -422,6 +422,7 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     register_es2_extra(registry);
     register_es3_core(registry);
     register_es3_textures_uniforms(registry);
+    register_es3_sync_tf_queries(registry);
     dispatch_hle_ = std::make_unique<OpenGlesDispatchHle>(*this, registry);
 }
 
@@ -436,6 +437,8 @@ void OpenGlesHle::reset()
     release_renderer_resources();
     threads_.clear();
     contexts_.clear();
+    next_sync_ = 1;
+    gpu_ = { };
     eagl_contexts_.clear();
     eagl_context_abi_.reset();
     dispatch_hle_->reset();
@@ -478,6 +481,11 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
         caller != parent.threads_.end())
         threads_.emplace(0U, caller->second);
     contexts_ = parent.contexts_;
+    // Fork preparation drained the parent. Copy only scalar fence boundaries,
+    // never a worker observer or target owned by the parent renderer.
+    next_sync_ = parent.next_sync_;
+    gpu_ = { };
+    gpu_.finished = gpu_.submitted = parent.gpu_.submitted;
     // Preserve immutable clear history across fork, with independent
     // renderer storage for subsequent writes in the child.
     const auto fork_stencil = [](StencilBufferState& stencil) {
@@ -1486,6 +1494,39 @@ std::shared_ptr<HostSurface> OpenGlesHle::acquire_compatibility_surface(
     return surface;
 }
 
+namespace {
+    // Decode the original guest primitive stream before clipping, point
+    // expansion or asynchronous admission changes the renderer's vertex count.
+    struct DrawArguments {
+        explicit DrawArguments(UserlandHleCall& call, bool indexed, bool texture)
+            : mode { texture ? gles_abi::triangles : call.argument(0) }
+            , ranged { call.symbol() == "_glDrawRangeElements" }
+            , count { texture ? 6 : static_cast<std::int32_t>(
+                  call.argument(ranged ? 3U : indexed ? 1U : 2U)) }
+            , instances { call.symbol().find("Instanced") != std::string_view::npos
+                      ? static_cast<std::int32_t>(call.argument(indexed ? 4U : 3U))
+                      : 1 }
+        {
+        }
+        std::uint32_t mode;
+        bool ranged;
+        std::int32_t count, instances;
+    };
+}
+
+void OpenGlesHle::record_submitted_draw(
+    UserlandHleCall& call, GlesRenderTargetKey key)
+{
+    gpu_.submit(key);
+    auto* context = current_context(call);
+    if (!context || context->active_queries.empty())
+        return;
+    const DrawArguments args { call, !call.symbol().starts_with("_glDrawArrays"),
+        is_draw_texture(call.symbol()) };
+    record_draw_queries(*context, args.mode, static_cast<std::uint32_t>(args.count),
+        static_cast<std::uint32_t>(args.instances));
+}
+
 void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const FrameDrawPredecessor* predecessor)
 {
@@ -1498,28 +1539,21 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     DrawTexCoords coords;
     if (draw_tex && !read_draw_texture(call, coords))
         return;
-    auto mode = draw_tex ? gles_abi::triangles : call.argument(0);
+    auto [mode, ranged, count, instances] = DrawArguments { call, indexed, draw_tex };
     if (mode != gles_abi::points && !GlesPrimitiveAssembler::supports(mode)) {
         set_gl_error(call, gles_abi::invalid_enum);
         return;
     }
     const auto first =
         indexed || draw_tex ? 0 : static_cast<std::int32_t>(call.argument(1));
-    const bool ranged = call.symbol() == "_glDrawRangeElements";
-    const auto instances =
-        call.symbol().find("Instanced") != std::string_view::npos
-            ? static_cast<std::int32_t>(call.argument(indexed ? 4U : 3U))
-            : 1;
-    const auto count =
-        draw_tex ? 6
-                 : static_cast<std::int32_t>(call.argument(ranged    ? 3U
-                                                           : indexed ? 1U
-                                                                     : 2U));
     if (first < 0 || count < 0 || instances < 0 ||
         (ranged && call.argument(2) < call.argument(1))) {
         set_gl_error(call, gles_abi::invalid_value);
         return;
     }
+    if (context->feedback().capturing() &&
+        (indexed || mode != context->feedback().mode))
+        return set_gl_error(call, gles_abi::invalid_operation);
     if (count == 0 || instances == 0)
         return;
     if (static_cast<std::uint32_t>(count) > gles_abi::maximum_draw_vertices) {
@@ -1749,6 +1783,11 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto submitted = program_draw || draw_tex ? vertex_count : vertices.size();
     if (submitted < GlesPrimitiveAssembler::minimum_vertex_count(mode))
         return;
+    if (enabled(gles_abi::rasterizer_discard)) {
+        record_draw_queries(*context, mode, vertex_count,
+            static_cast<std::uint32_t>(instances));
+        return;
+    }
     const auto& framebuffer =
         context->framebuffer_state(context->bound_framebuffer);
     std::uint32_t primary = 0;
@@ -2040,6 +2079,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         rendered && surface_target && renderer_->accelerated() &&
         renderer_->failure_reason() == PerfFallbackReason::None;
     if (native_rendered) {
+        record_submitted_draw(call, target_key);
         static_cast<void>(binding->host_surface->mark_gpu_write());
         if (binding->framebuffer_texture != 0U) {
             resources_.update_texture_render_target_generation(
@@ -2053,7 +2093,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     if (!rendered ||
         !commit_render_target(call, *binding, std::move(*target))) {
         set_gl_error(call, gles_abi::invalid_operation);
+        return;
     }
+    record_submitted_draw(call, target_key);
 }
 
 void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
@@ -3002,8 +3044,18 @@ void OpenGlesHle::register_egl(UserlandHleRegistry& registry)
             }
             cursor += 8U;
         }
+        auto state = default_context_state(api);
+        if (const auto shared = call.argument(2)) {
+            const auto found = contexts_.find(shared);
+            if (found == contexts_.end()) {
+                egl_error_ = egl_bad_context;
+                call.set_return(0);
+                return;
+            }
+            state.sharegroup = found->second.sharegroup;
+        }
         const auto context = next_context_++;
-        contexts_.emplace(context, default_context_state(api));
+        contexts_.emplace(context, std::move(state));
         egl_error_ = egl_success;
         call.set_return(context);
     });
