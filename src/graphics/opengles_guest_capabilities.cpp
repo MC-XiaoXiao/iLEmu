@@ -165,6 +165,30 @@ GlesClientBitmapProfile open_gles_client_bitmap_profile(
 std::string open_gles_extensions(
     OpenGlesGuestCapabilitySet kind, std::uint32_t client_api)
 {
+    if (client_api >= 3U)
+        return "GL_APPLE_copy_texture_levels GL_APPLE_rgb_422 GL_APPLE_sync "
+               "GL_APPLE_texture_format_BGRA8888 GL_APPLE_texture_max_level "
+               "GL_EXT_color_buffer_half_float GL_EXT_debug_label "
+               "GL_EXT_debug_marker GL_EXT_discard_framebuffer "
+               "GL_EXT_instanced_arrays GL_EXT_map_buffer_range "
+               "GL_EXT_occlusion_query_boolean GL_EXT_separate_shader_objects "
+               "GL_EXT_shader_framebuffer_fetch GL_EXT_texture_filter_anisotropic "
+               "GL_EXT_texture_storage GL_IMG_read_format "
+               "GL_IMG_texture_compression_pvrtc";
+    if (client_api == 2U)
+        return "GL_APPLE_framebuffer_multisample GL_APPLE_texture_format_BGRA8888 "
+               "GL_APPLE_sync GL_APPLE_copy_texture_levels "
+               "GL_EXT_discard_framebuffer GL_EXT_map_buffer_range "
+               "GL_EXT_texture_storage GL_EXT_occlusion_query_boolean "
+               "GL_EXT_instanced_arrays GL_EXT_separate_shader_objects "
+               "GL_EXT_debug_label GL_EXT_debug_marker "
+               "GL_EXT_shader_framebuffer_fetch GL_EXT_texture_filter_anisotropic "
+               "GL_EXT_texture_lod_bias GL_OES_vertex_array_object "
+               "GL_OES_mapbuffer GL_OES_depth24 GL_OES_rgb8_rgba8 "
+               "GL_OES_element_index_uint GL_OES_packed_depth_stencil "
+               "GL_OES_texture_mirrored_repeat GL_IMG_texture_compression_pvrtc "
+               "GL_IMG_read_format";
+
     std::string result { open_gles_guest_capabilities(kind).extensions };
     if (kind == OpenGlesGuestCapabilitySet::Sgx535 ||
         kind == OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects ||
@@ -172,8 +196,9 @@ std::string open_gles_extensions(
         result += " GL_APPLE_framebuffer_multisample";
     if (kind == OpenGlesGuestCapabilitySet::Sgx543)
         result += " GL_OES_vertex_array_object";
-    if (client_api >= 2U)
-        result += " GL_EXT_shader_framebuffer_fetch";
+    result += " GL_EXT_debug_label GL_EXT_debug_marker";
+    if (kind != OpenGlesGuestCapabilitySet::MbxLiteLegacy)
+        result += " GL_EXT_discard_framebuffer";
     return result;
 }
 

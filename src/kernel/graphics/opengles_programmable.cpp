@@ -29,7 +29,6 @@ namespace {
     constexpr std::string_view opengles_image {
         "/OpenGLES.framework/OpenGLES"
     };
-    constexpr std::size_t maximum_shader_strings = 64U;
 
     std::optional<std::vector<float>> read_floats(
         UserlandHleCall& call, std::uint32_t address, std::size_t count)
@@ -430,7 +429,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             return;
         }
         if (count < 0 ||
-            static_cast<std::size_t>(count) > maximum_shader_strings ||
+            static_cast<std::size_t>(count) > gles_abi::maximum_shader_strings ||
             (count != 0 && strings == 0U)) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
@@ -505,9 +504,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        shader->compiled =
-            !shader->source.empty() &&
-            shader->source.find("void main") != std::string::npos;
+        shader->compile();
     });
     add("_glIsShader", [this](UserlandHleCall& call) {
         call.set_return(programs_.is_shader(call.argument(0)) ? 1U : 0U);

@@ -215,6 +215,42 @@ void OpenGlesHle::get_vertex_attribute(UserlandHleCall& call)
         set_gl_error(call, gl::invalid_value);
 }
 
+void OpenGlesHle::set_uniform(UserlandHleCall& call, std::uint32_t program,
+    std::size_t location_arg, GlesProgramState::Scalar scalar,
+    std::uint32_t columns, std::uint32_t rows, bool vector)
+{
+    const auto* object = programs_.program(program);
+    if (!object || !object->linked)
+        return set_gl_error(call, gl::invalid_operation);
+    const auto location =
+        static_cast<std::int32_t>(call.argument(location_arg));
+    if (location == -1)
+        return;
+    if (location < 0)
+        return set_gl_error(call, gl::invalid_operation);
+    const auto first = location_arg + 1U;
+    const auto count = vector ? call.argument(first) : 1U;
+    const auto components = columns * rows;
+    if (count > GlesProgramState::maximum_uniform_components / components)
+        return set_gl_error(call, gl::invalid_value);
+    if (!count)
+        return;
+    std::vector<std::uint32_t> words(count * components);
+    const bool matrix = columns > 1;
+    if (vector) {
+        const auto address = call.argument(first + (matrix ? 2U : 1U));
+        if (!address || !call.memory().copy_out(address,
+                            std::as_writable_bytes(std::span { words })))
+            return set_gl_error(call, gl::invalid_operation);
+    } else {
+        for (std::size_t i = 0; i < words.size(); ++i)
+            words[i] = call.argument(first + i);
+    }
+    if (!programs_.set_uniform(program, location, scalar, columns, rows, words,
+            matrix && call.argument(first + 1U) != 0))
+        set_gl_error(call, gl::invalid_operation);
+}
+
 void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
 {
     const auto add = [this, &registry](std::string symbol,
@@ -333,32 +369,13 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
     const auto setter = [this](Scalar scalar, std::uint32_t rows, bool vector,
                             std::uint32_t columns = 1U) {
         return [this, scalar, columns, rows, vector](UserlandHleCall& call) {
-            const auto program = current_context(call)->current_program;
-            const auto location = static_cast<std::int32_t>(call.argument(0));
-            const auto count = vector ? call.argument(1) : 1U;
-            const auto components = columns * rows;
-            if (!program)
-                return set_gl_error(call, gl::invalid_operation);
-            if (count >
-                GlesProgramState::maximum_uniform_components / components)
-                return set_gl_error(call, gl::invalid_value);
-            if (!count || location == -1)
-                return;
-            std::vector<std::uint32_t> words(count * components);
-            const bool matrix = columns > 1;
-            if (vector) {
-                const auto address = call.argument(matrix ? 3U : 2U);
-                if (!address ||
-                    !call.memory().copy_out(
-                        address, std::as_writable_bytes(std::span { words })))
-                    return set_gl_error(call, gl::invalid_operation);
-            } else {
-                for (std::size_t i = 0; i < words.size(); ++i)
-                    words[i] = call.argument(i + 1U);
-            }
-            if (!programs_.set_uniform(program, location, scalar, columns, rows,
-                    words, matrix && call.argument(2) != 0))
-                set_gl_error(call, gl::invalid_operation);
+            const auto& context = *current_context(call);
+            auto program = context.current_program;
+            if (!program && context.bound_program_pipeline)
+                program = context.program_pipelines
+                              .at(context.bound_program_pipeline)
+                              ->active_program;
+            set_uniform(call, program, 0, scalar, columns, rows, vector);
         };
     };
     add("_glUniform1f", setter(Scalar::Float, 1, false));

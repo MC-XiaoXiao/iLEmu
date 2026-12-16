@@ -250,6 +250,10 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
     static_cast<void>(programs_.link(name));
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
+    // The host compiler links complete programs. Single separable stages
+    // retain the guest linker's interface and typed uniforms.
+    if (prepared->separable && prepared->shaders.size() == 1U)
+        return;
     // Link ordinary attribute interfaces through the host compiler.
     if (!prepared->linked ||
         (!prepared->interface_profile.requires_glsl_execution &&

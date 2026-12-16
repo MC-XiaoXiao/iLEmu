@@ -157,8 +157,12 @@ bool GlesProgramState::link(std::uint32_t program_name)
                        value->compiled;
             });
     };
-    program_value->linked = has_compiled(gles_abi::vertex_shader) &&
-                            has_compiled(gles_abi::fragment_shader);
+    const bool vertex = has_compiled(gles_abi::vertex_shader);
+    const bool fragment = has_compiled(gles_abi::fragment_shader);
+    program_value->linked = (vertex && fragment) ||
+                            (program_value->separable &&
+                                program_value->shaders.size() == 1U &&
+                                (vertex || fragment));
     if (program_value->linked) {
         program_value->vertex_source =
             shader_source(program_name, gles_abi::vertex_shader);

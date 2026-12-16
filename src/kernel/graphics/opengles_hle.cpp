@@ -414,6 +414,7 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     register_framebuffers(registry);
     register_programmable_gles(registry);
     register_program_queries(registry);
+    register_ext_sso_debug(registry);
     register_es2_extra(registry);
     register_es3_core(registry);
     dispatch_hle_ = std::make_unique<OpenGlesDispatchHle>(*this, registry);

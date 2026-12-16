@@ -122,6 +122,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/opengles_framebuffers.cpp
     graphics/opengles_display_publication.cpp
     graphics/opengles_program_queries.cpp
+    graphics/opengles_ext_sso_debug.cpp
     graphics/mbx_connect_hle.cpp)
 add_library(iLEmu::kernel_graphics ALIAS ilemu_kernel_graphics)
 ilemu_configure_module(ilemu_kernel_graphics)

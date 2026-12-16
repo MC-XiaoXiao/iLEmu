@@ -31,6 +31,11 @@ public:
         std::string source;
         bool compiled { };
         bool delete_pending { };
+
+        void compile()
+        {
+            compiled = source.find("void main") != std::string::npos;
+        }
     };
 
     enum class Scalar { Float, Int, UInt };
@@ -76,6 +81,8 @@ public:
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
         std::vector<ActiveVariable> active_uniforms;
+        bool separable { };
+        bool binary_retrievable_hint { };
         bool linked { };
         bool native_execution { };
         std::string info_log;

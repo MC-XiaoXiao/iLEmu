@@ -229,6 +229,8 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x8df8U: // SHADER_BINARY_FORMATS
         case 0x87ffU: return; // PROGRAM_BINARY_FORMATS (empty)
         case 0x8b8dU: return send(state.current_program);
+        case gl::program_pipeline_binding_ext:
+            return send(state.bound_program_pipeline);
         case gl::viewport_query: return send(state.viewport);
         case gl::scissor_box: return send(state.scissor_box);
         case gl::color_write_mask: return send(state.color_mask);
@@ -483,7 +485,6 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         // Targets without a backing store retain their initial bindings.
         case 0x8a15U: // PACK_ROW_BYTES_APPLE
         case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
-        case 0x825aU: // PROGRAM_PIPELINE_BINDING_EXT
         case 0x8919U: // SAMPLER_BINDING
         case 0x8e25U: return send(0); // TRANSFORM_FEEDBACK_BINDING
         case 0x8fbbU: // GPU_DISJOINT_EXT

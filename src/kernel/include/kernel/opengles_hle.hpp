@@ -434,6 +434,18 @@ private:
         };
         std::array<IntegerAttribute, gles_abi::maximum_vertex_attributes>
             current_integers { };
+        struct ProgramPipeline {
+            std::uint32_t vertex_program { }, fragment_program { };
+            std::uint32_t active_program { };
+            bool validated { };
+            std::string info_log;
+        };
+        std::uint32_t next_program_pipeline { 1 }, bound_program_pipeline { };
+        // Generated names acquire state on their first bind.
+        std::map<std::uint32_t, std::optional<ProgramPipeline>> program_pipelines;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::string>
+            object_labels;
+        std::vector<std::string> debug_group_stack;
         std::uint32_t current_program { };
         GlesAlphaTest alpha_test;
     };
@@ -904,6 +916,10 @@ private:
     void register_es2_extra(UserlandHleRegistry& registry);
     void register_es3_core(UserlandHleRegistry& registry);
     void register_program_queries(UserlandHleRegistry& registry);
+    void register_ext_sso_debug(UserlandHleRegistry& registry);
+    void set_uniform(UserlandHleCall& call, std::uint32_t program,
+        std::size_t location_arg, GlesProgramState::Scalar scalar,
+        std::uint32_t columns, std::uint32_t rows, bool vector);
     [[nodiscard]] std::optional<std::uint32_t> program_integer_limit(
         std::uint32_t parameter) const;
     void unsupported(UserlandHleCall& call);

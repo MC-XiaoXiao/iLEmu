@@ -102,6 +102,12 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         }
         std::uint32_t value { };
         switch (call.argument(1)) {
+        case gles_abi::program_binary_retrievable_hint:
+            value = program->binary_retrievable_hint;
+            break;
+        case gles_abi::program_separable_ext:
+            value = program->separable;
+            break;
         case gles_abi::link_status:
             value = program->linked ? 1U : 0U;
             break;
