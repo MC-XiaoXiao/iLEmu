@@ -71,7 +71,12 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
                         context.getString(R.string.session_stopping)
                     }
                     nativeReserved = true
-                    val entry = id?.let { ContainerRepository(context).prepareSession(it) }
+                    val entry = id?.let {
+                        val repository = ContainerRepository(context)
+                        val container = repository.prepareSession(it)
+                        NativeBridge.useContainerCache(repository.ownedCache(container.id))
+                        container
+                    }
                     val device = entry?.device ?: arguments.indexOf("--device").takeIf { it >= 0 }
                         ?.let { arguments.getOrNull(it + 1) }
                     val model = FirmwareMetadata.models().firstOrNull { it.identifier == device }
