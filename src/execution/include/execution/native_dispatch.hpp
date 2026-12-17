@@ -3,6 +3,7 @@
 
 #include "execution/arm_state.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -22,6 +23,14 @@ struct NativePeer {
     std::uint32_t exception_pc = 0;
 };
 
+// Per execution owner. Read by the scheduler only after all lanes join.
+struct NativeTurnTiming {
+    std::chrono::nanoseconds wall {}, startup {}, refresh {}, run_ipc {}, publish {};
+    std::uint32_t pc {};
+    std::uint64_t assist_insns {};
+    std::size_t mirrors {};
+};
+
 struct NativeDispatch {
     // Slot numbers are local to one address space. Scheduling order and
     // the number of virtual CPUs never select the host thread.
@@ -31,6 +40,7 @@ struct NativeDispatch {
     std::span<NativePeer> peers {};
     unsigned peers_run = 0;
     bool watchdog_expired = false;
+    NativeTurnTiming* timing = nullptr;
 };
 
 // Confined to the executing channel. The normal Cpu / JIT interfaces have

@@ -33,9 +33,10 @@ inline InitialRunner open_initial_runner(const std::filesystem::path& path,
         startup.checkpoint();
         if (std::chrono::steady_clock::now() >= startup.deadline)
             throw std::runtime_error("native-a32 initial runner startup timed out");
-        auto candidate = pool && workers == 0 ? pool->take() : nullptr;
+        auto candidate = pool ? pool->take() : nullptr;
         if (!candidate)
-            candidate = std::make_unique<RunnerSession>(path, nullptr, &startup);
+            candidate = std::make_unique<RunnerSession>(path, nullptr, &startup,
+                pool ? pool->reaper : nullptr);
         ++workers;
         candidate->runner.set_startup_control(&startup);
         try {

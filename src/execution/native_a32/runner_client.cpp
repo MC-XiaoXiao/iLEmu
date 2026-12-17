@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #if defined(__linux__)
 #include "runner_client.hpp"
+#include "runner_reaper.hpp"
 #include "runner/run_exchange.h"
 #include "exchange_scope.hpp"
 
@@ -343,8 +344,10 @@ private:
 };
 
 RunnerClient::RunnerClient(const std::filesystem::path& path,
-    const std::atomic_bool* start_cancelled, const RunnerStartupControl* startup)
-    : start_cancelled_(start_cancelled)
+    const std::atomic_bool* start_cancelled, const RunnerStartupControl* startup,
+    std::shared_ptr<RunnerReaper> reaper)
+    : reaper_(std::move(reaper))
+    , start_cancelled_(start_cancelled)
     , startup_(startup)
 {
     check_startup();
@@ -457,6 +460,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         receive_bytes(writable_bytes_of(greeting).first(size), deadline);
         const auto& hello = greeting.hello;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
+        private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
         start_cancelled_ = nullptr;
         if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
             (hello.capabilities & required_capabilities) != required_capabilities)
@@ -660,7 +664,7 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
         throw;
     } catch (...) {
         // An ambiguous exchange can leave an unconsumed capability queued.
-        stop();
+        retire();
         throw;
     }
 }
@@ -723,7 +727,7 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
     } catch (...) {
         // The helper must not keep a queued descriptor or a mapping of the
         // borrowed canonical slot after a transport error.
-        stop();
+        retire();
         throw;
     }
 }
@@ -1146,7 +1150,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         ~CanonicalCleanup()
         {
             if (armed)
-                client.stop();
+                client.retire();
         }
     } canonical_cleanup { *this };
     const bool canonical_repair = repair && repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL;
@@ -1295,13 +1299,17 @@ void RunnerClient::stop() noexcept
     const auto pid = std::exchange(pid_, -1);
     if (pid <= 0)
         return;
+    int status = 0;
     pid_t exited;
     do {
-        exited = waitpid(pid, nullptr, WNOHANG);
+        exited = waitpid(pid, &status, WNOHANG);
     } while (exited < 0 && errno == EINTR);
-    if (exited == 0) {
+    if (exited < 0 && errno != ECHILD)
+        std::terminate();
+    if (!exited || (exited == pid && !WIFEXITED(status) && !WIFSIGNALED(status))) {
         kill(pid, SIGKILL);
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        if (!reaper_ || !reaper_->enqueue(pid, retired_pins_))
+            RunnerReaper::wait(pid);
     }
 }
 
@@ -1333,7 +1341,9 @@ void RunnerClient::wait_ready(int fd, short events, Clock::time_point deadline)
         if (remaining <= Clock::duration::zero())
             protocol_error("did not respond within the transport timeout");
         auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
-        if (start_cancelled_ || startup_)
+        if (startup_)
+            timeout = std::min(timeout, 1ms);
+        else if (start_cancelled_)
             timeout = std::min(timeout, receive_wait);
         const auto status = poll(&descriptor, 1, static_cast<int>(timeout.count()));
         if (status > 0)
@@ -1360,10 +1370,10 @@ ssize_t RunnerClient::read_response(std::span<std::byte> buffer, Clock::time_poi
     const auto remaining = deadline - Clock::now();
     if (remaining <= Clock::duration::zero())
         protocol_error("did not respond within the transport timeout");
-    if (remaining < receive_wait)
+    const bool poll_first = startup_ || remaining < receive_wait;
+    if (poll_first)
         wait_ready(channel_, POLLIN, deadline);
-    return recv(channel_, buffer.data(), buffer.size(),
-        remaining < receive_wait ? MSG_DONTWAIT : 0);
+    return recv(channel_, buffer.data(), buffer.size(), poll_first ? MSG_DONTWAIT : 0);
 }
 
 void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point deadline)

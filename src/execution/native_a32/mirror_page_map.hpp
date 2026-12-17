@@ -18,6 +18,7 @@ class DataAliasBacking;
 struct MirrorPage : NativePage {
     std::shared_ptr<DataAliasBacking> alias = {};
     bool dirty = false;
+    bool exclusive_store = false;
     std::uint8_t writebacks = 0;
 };
 
@@ -42,6 +43,7 @@ public:
     std::size_t size() const noexcept { return pages_.size(); }
 
     // Validation scans can cover thousands of cold pages. Preserve the hot entries.
+    iterator lower_bound(std::uint32_t base) { return pages_.lower_bound(base); }
     iterator find_uncached(std::uint32_t base) { return pages_.find(base); }
 
     iterator find(std::uint32_t base)

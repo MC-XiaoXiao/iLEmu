@@ -45,7 +45,7 @@ static inline bool shadow_decode_arm(uint32_t instruction, const uint32_t regs[1
         offset = regs[index] << ((instruction >> 7U) & 31U);
     }
     const uint32_t adjusted = (instruction & (1U << 23U)) ? base + offset : base - offset;
-    *load = (struct ReadShadowLoad) {
+    const struct ReadShadowLoad decoded = {
         .address = post_index ? base : adjusted,
         .writeback_value = adjusted,
         .destination = destination,
@@ -53,26 +53,63 @@ static inline bool shadow_decode_arm(uint32_t instruction, const uint32_t regs[1
         .width = (instruction & (1U << 22U)) ? 1U : 4U,
         .instruction_size = 4,
     };
+    *load = decoded;
     return true;
 }
 
-static inline bool shadow_decode_thumb(uint16_t instruction, const uint32_t regs[16],
+static inline bool shadow_wide_load(uint16_t first)
+{
+    // Unsigned LDRB, LDRH and LDR. Signed loads and memory hints stay
+    // on the ordinary fault path.
+    return (first & 0xff10U) == 0xf810U && (first & 0x60U) != 0x60U;
+}
+
+static inline bool shadow_decode_thumb(uint32_t opcode, const uint32_t regs[16],
     uint32_t cpsr, struct ReadShadowLoad *load)
 {
     if ((cpsr & 0x0600fc00U) != 0)
         return false; // Preserve the architectural IT state on fallback.
 
+    const uint16_t instruction = (uint16_t)opcode;
+    if (shadow_wide_load(instruction)) {
+        const uint16_t second = (uint16_t)(opcode >> 16U);
+        const unsigned rn = instruction & 15U;
+        const unsigned rt = second >> 12U;
+        if (rt >= 13U || rn == 15U)
+            return false;
+        const uint32_t base = regs[rn];
+        uint32_t offset;
+        if (instruction & 0x80U) {
+            offset = second & 0xfffU;
+        } else if ((second & 0xfc0U) == 0 && (second & 15U) < 13U) {
+            offset = regs[second & 15U] << ((second >> 4U) & 3U);
+        } else {
+            return false;
+        }
+        const struct ReadShadowLoad decoded = {
+            .address = base + offset,
+            .writeback_value = 0,
+            .destination = rt,
+            .writeback_register = 15U,
+            .width = 1U << ((instruction >> 5U) & 3U),
+            .instruction_size = 4,
+        };
+        *load = decoded;
+        return true;
+    }
     uint32_t address;
     unsigned width = 4;
     unsigned destination = instruction & 7U;
     const uint32_t base = regs[(instruction >> 3U) & 7U];
     if ((instruction & 0xfe00U) == 0x5800U ||
+        (instruction & 0xfe00U) == 0x5a00U ||
         (instruction & 0xfe00U) == 0x5c00U) {
-        width = (instruction & 0x0400U) != 0 ? 1U : 4U;
+        width = (instruction & 0x0400U) ? 1U : (instruction & 0x0200U) ? 2U : 4U;
         address = base + regs[(instruction >> 6U) & 7U];
     } else if ((instruction & 0xf800U) == 0x6800U ||
-               (instruction & 0xf800U) == 0x7800U) {
-        width = (instruction & 0x1000U) != 0 ? 1U : 4U;
+               (instruction & 0xf800U) == 0x7800U ||
+               (instruction & 0xf800U) == 0x8800U) {
+        width = (instruction & 0x8000U) ? 2U : (instruction & 0x1000U) ? 1U : 4U;
         address = base + ((instruction >> 6U) & 31U) * width;
     } else if ((instruction & 0xf800U) == 0x9800U) {
         destination = (instruction >> 8U) & 7U;
@@ -82,7 +119,7 @@ static inline bool shadow_decode_thumb(uint16_t instruction, const uint32_t regs
         address = ((regs[15] + 4U) & ~3U) + (instruction & 255U) * 4U;
     } else
         return false;
-    *load = (struct ReadShadowLoad) {
+    const struct ReadShadowLoad decoded = {
         .address = address,
         .writeback_value = 0,
         .destination = destination,
@@ -90,6 +127,7 @@ static inline bool shadow_decode_thumb(uint16_t instruction, const uint32_t regs
         .width = width,
         .instruction_size = 2,
     };
+    *load = decoded;
     return true;
 }
 
@@ -103,7 +141,7 @@ static inline bool shadow_decode(uint32_t instruction, const uint32_t regs[16],
         return false;
     struct ReadShadowLoad load;
     const bool supported = thumb
-        ? shadow_decode_thumb((uint16_t)instruction, regs, cpsr, &load)
+        ? shadow_decode_thumb(instruction, regs, cpsr, &load)
         : shadow_decode_arm(instruction, regs, cpsr, &load);
     if (!supported || load.address != fault_address ||
         (load.address & (load.width - 1U)) != 0 ||
@@ -120,8 +158,9 @@ static inline void shadow_complete(uint32_t regs[16], const struct ReadShadowLoa
 {
     const unsigned offset = load->address & (READ_SHADOW_PAGE_SIZE - 1U);
     uint32_t value = page[offset];
-    if (load->width == 4) {
+    if (load->width >= 2)
         value |= (uint32_t)page[offset + 1] << 8U;
+    if (load->width == 4) {
         value |= (uint32_t)page[offset + 2] << 16U;
         value |= (uint32_t)page[offset + 3] << 24U;
     }

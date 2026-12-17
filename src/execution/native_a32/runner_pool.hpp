@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "runner_reaper.hpp"
 #include "runner_session.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <memory>
@@ -13,7 +16,6 @@
 
 namespace ilemu::execution::native_a32 {
 
-// One spare helper per executor factory. The background lane completes
 // HELLO only. An address space takes ownership before any mapping or RUN.
 class RunnerPool {
 public:
@@ -37,8 +39,12 @@ public:
         std::unique_ptr<RunnerSession> spare;
         {
             std::lock_guard lock(mutex_);
-            spare = std::move(ready_);
-            requested_ = true;
+            const auto now = Clock::now();
+            target_ = now < idle_at_ ? ready_.size() : 1;
+            idle_at_ = now + burst_window;
+            if (count_)
+                spare = std::move(ready_[--count_]);
+            retry_ = true;
         }
         work_.notify_one();
         if (spare && !spare->runner.waiting_for_first_command())
@@ -46,29 +52,42 @@ public:
         return spare;
     }
 
+    const std::shared_ptr<RunnerReaper> reaper = std::make_shared<RunnerReaper>();
+
 private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto burst_window = std::chrono::seconds { 1 };
+
     void warm()
     {
         std::unique_lock lock(mutex_);
-        for (;;) {
-            work_.wait(lock, [&] {
-                return stopping_.load(std::memory_order_relaxed) || requested_;
-            });
-            if (stopping_.load(std::memory_order_relaxed))
-                return;
-            requested_ = false;
-            lock.unlock();
-            std::unique_ptr<RunnerSession> spare;
-            try {
-                spare = std::make_unique<RunnerSession>(path_, &stopping_);
-            } catch (...) {
-                // Retry only on demand. A cold claim uses the regular launch
-                // path, which reports errors for the actual guest process.
-            }
-            lock.lock();
-            if (spare) {
-                ready_ = std::move(spare);
-                requested_ = false;
+        while (!stopping_.load(std::memory_order_relaxed)) {
+            if (target_ > 1 && Clock::now() >= idle_at_)
+                target_ = 1;
+            if (count_ > target_) {
+                auto excess = std::move(ready_[--count_]);
+                lock.unlock();
+                excess.reset();
+                lock.lock();
+            } else if (count_ < target_ && retry_) {
+                retry_ = false;
+                lock.unlock();
+                std::unique_ptr<RunnerSession> spare;
+                try {
+                    spare = std::make_unique<RunnerSession>(path_, &stopping_, nullptr, reaper);
+                } catch (...) {
+                    // Retry on demand. A cold claim reports actual launch errors.
+                }
+                lock.lock();
+                if (spare) {
+                    ready_[count_++] = std::move(spare);
+                    retry_ = true;
+                }
+            } else if (target_ > 1) {
+                const auto deadline = idle_at_;
+                work_.wait_until(lock, deadline);
+            } else {
+                work_.wait(lock);
             }
         }
     }
@@ -76,9 +95,11 @@ private:
     const std::filesystem::path path_;
     std::mutex mutex_;
     std::condition_variable work_;
-    std::unique_ptr<RunnerSession> ready_;
+    std::array<std::unique_ptr<RunnerSession>, 3> ready_;
+    std::size_t count_ = 0, target_ = 1;
+    Clock::time_point idle_at_ {};
     std::atomic_bool stopping_ = false;
-    bool requested_ = true;
+    bool retry_ = true;
     std::thread worker_;
 };
 

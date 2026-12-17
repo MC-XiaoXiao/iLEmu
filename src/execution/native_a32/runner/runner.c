@@ -720,18 +720,33 @@ static bool promote_guarded_page(const siginfo_t *info, const mcontext_t *contex
     const uint32_t index = operand / ILEMU_A32_PAGE_SIZE;
     const uint8_t flags = pages[index];
     const bool tracked = flags == TRACKED_RO_PAGE;
-    if (parallel_run && normal_write && (flags == PRIVATE_RW_PAGE || flags == TRACKED_RW_PAGE))
-        return true; // A peer has already granted and journaled this page.
-    if (flags != PRIVATE_RO_PAGE && !(tracked && normal_write))
+    const bool granted = parallel_run && normal_write &&
+        (flags == PRIVATE_RW_PAGE || flags == TRACKED_RW_PAGE);
+    if (!granted && flags != PRIVATE_RO_PAGE && !(tracked && normal_write))
         return false;
 
-    // Keep the normal fault provenance for the A32 compatibility
-    // path. The interrupted native reservation is never reconstructed.
+    // Report exclusive stores to the owner before granting write access.
+    // A signal loses the reservation. Only a fresh guest LDREX can retry it.
+    // A wide Thumb instruction can straddle two independently mapped pages.
     const unsigned rx = ILEMU_A32_READ | ILEMU_A32_EXEC;
-    if (!(context->arm_cpsr & THUMB) &&
-        !(pc & 3u) && (page_flags(pc) & rx) == rx &&
-        ilemu_a32_arm_store_exclusive(*(const volatile uint32_t *)(uintptr_t)pc))
+    if ((code & rx) != rx)
         return false;
+    if (context->arm_cpsr & THUMB) {
+        if ((pc & 1U) || pc > UINT32_MAX - 3U)
+            return false;
+        const uint16_t first = *(const volatile uint16_t *)(uintptr_t)pc;
+        if ((first & 0xff00U) == 0xe800U &&
+            ((page_flags(pc + 2U) & rx) != rx ||
+             ilemu_a32_thumb_store_exclusive(first,
+                 *(const volatile uint16_t *)(uintptr_t)(pc + 2U))))
+            return false;
+    } else if ((pc & 3U) ||
+        ilemu_a32_arm_store_exclusive(*(const volatile uint32_t *)(uintptr_t)pc)) {
+        return false;
+    }
+
+    if (granted)
+        return true; // A peer has already granted and journaled this page.
 
     const uint32_t base = index * ILEMU_A32_PAGE_SIZE;
     if (CALL(__NR_mprotect, base, ILEMU_A32_PAGE_SIZE, PROT_READ | PROT_WRITE) < 0)
@@ -763,6 +778,13 @@ static bool serve_read_shadow(const siginfo_t *info, mcontext_t *context)
         return false;
     uint32_t instruction = 0;
     copy_instruction(pc, &instruction, thumb);
+    if (thumb && shadow_wide_load((uint16_t)instruction)) {
+        if ((pc & (ILEMU_A32_PAGE_SIZE - 1U)) > ILEMU_A32_PAGE_SIZE - 4U)
+            return false;
+        uint16_t second;
+        copy_instruction(pc + 2U, &second, true);
+        instruction |= (uint32_t)second << 16U;
+    }
     uint32_t regs[16];
     __builtin_memcpy_inline(regs, &context->arm_r0, sizeof(regs));
     struct ReadShadowLoad load;
@@ -1554,7 +1576,11 @@ static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
 // to a guest or acknowledge a failed final protection with a partial range.
 static int map_data(const IlemuA32Range *range)
 {
-    const IlemuA32Range writable = { range->address, range->size, ILEMU_A32_READ | ILEMU_A32_WRITE };
+    // A journaled RW/NX grant already has the protection needed to fill
+    // the mirror. Keep its tracking bits and avoid a redundant mprotect.
+    const IlemuA32Range writable = { range->address, range->size,
+        native_protection(range->protection) == (PROT_READ | PROT_WRITE)
+            ? range->protection : ILEMU_A32_READ | ILEMU_A32_WRITE };
     int error = map_range(&writable);
     if (error)
         return error;
@@ -2015,7 +2041,9 @@ static int repair_run_page(const IlemuA32RunRepair *repair, uint32_t data_size)
         if (page_flags(range.address + offset) & GUEST_MAPPED)
             return EALREADY;
     }
-    if (range.protection != ILEMU_A32_READ && range.protection != ILEMU_A32_EXEC &&
+    const bool private_write = range.size == ILEMU_A32_PAGE_SIZE &&
+        range.protection == (PRIVATE_RW_PAGE & ~GUEST_MAPPED);
+    if (!private_write && range.protection != ILEMU_A32_READ && range.protection != ILEMU_A32_EXEC &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_EXEC) &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
         return EINVAL;
@@ -2470,7 +2498,8 @@ int main(void)
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE |
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
-    const IlemuA32HelloV2 greeting = { hello, ILEMU_A32_EXT_MAP_DATA };
+    const IlemuA32HelloV2 greeting = { hello,
+        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
