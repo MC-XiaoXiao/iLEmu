@@ -5,6 +5,7 @@
 // The ISP owns buffer queues. Firmware owns the IOSurfaces, the capture
 // session, and the association between the image and its metadata.
 #include "isp.hpp"
+#include "h3.hpp"
 #include "h4_metadata.hpp"
 #include "wire.hpp"
 
@@ -38,18 +39,17 @@ namespace {
 
     struct Mode {
         std::uint16_t width, height;
-        std::uint16_t max_fps { 30 };
     };
     // Sensor mode numbers are part of the ISP protocol. Several modes
     // have the same crop but different readout or stabilization settings.
-    constexpr Mode imx145_modes[] { { 3264, 2448, 15 }, { 2816, 1584 },
+    constexpr Mode imx145_modes[] { { 3264, 2448 }, { 2816, 1584 },
         { 1632, 1224 }, { 1408, 792 }, { 2816, 792 }, { 1408, 792 },
         { 640, 360 }, { 640, 360 }, { 2660, 1496 }, { 2112, 1188 },
-        { 1632, 1224 }, { 3264, 2448, 15 } };
+        { 1632, 1224 }, { 3264, 2448 } };
     constexpr Mode ov7739_modes[] { { 656, 488 } };
-    constexpr Mode imx149_modes[] { { 3264, 2448, 20 }, { 3072, 1728 },
+    constexpr Mode imx149_modes[] { { 3264, 2448 }, { 3072, 1728 },
         { 1632, 1224 }, { 1472, 828 }, { 640, 360 }, { 640, 360 },
-        { 1632, 1224 }, { 2816, 1584 }, { 3264, 2448, 20 } };
+        { 1632, 1224 }, { 2816, 1584 }, { 3264, 2448 } };
     constexpr Mode ov9760_modes[] { { 1280, 960 }, { 1472, 828 }, { 640, 360 },
         { 640, 360 }, { 1472, 960 } };
 
@@ -144,7 +144,7 @@ struct IspClient {
     std::uint32_t focus { 128 };
     std::deque<Buffer> images, metadata;
     std::shared_ptr<CameraStreamLease> stream;
-    std::uint64_t warmup_until { }, next { }, frame_cost { };
+    std::uint64_t warmup_until { }, next { }, retry { };
 
     // The capture driver runs above the preview and encoder threads. Once
     // a stream is feeding the scaler, keep at most two unconsumed frames
@@ -156,9 +156,10 @@ struct IspClient {
 
     std::uint64_t deadline() const
     {
+        auto due = std::max(next, retry);
         if (previewing && delivered.size() >= 2 && !pending_stills)
-            return std::max(next, preview_deadline);
-        return next;
+            due = std::max(due, preview_deadline);
+        return due;
     }
 
     bool ready() const
@@ -182,18 +183,19 @@ struct IspClient {
         last_frame = 0;
         delivered.clear();
         previewing = false;
-        frame_cost = 0;
+        retry = 0;
         next = state.clock.now() + frame_period;
         warmup_until = next + 1'500'000'000ULL;
         if (state.camera_input) {
             // Keep the host stream close to the active sensor aspect ratio.
-            // Photo modes use a slower full-resolution readout.
+            // A full-size photo IOSurface still carries a live preview.
+            // Negotiate its cadence independently of the still resolution.
             const auto size = camera_sensors(state.camera_profile)[channel]
                                   .modes[mode[channel]];
             const bool wide = size.width * 3 > size.height * 4;
             stream = state.camera_input->acquire_stream(
                 facing(), wide ? CameraStreamConfig { 1920, 1080, 30 }
-                               : CameraStreamConfig { 1600, 1200, 15 });
+                               : CameraStreamConfig { 1600, 1200, 30 });
         }
         state.note_kernel_event_transition();
     }
@@ -214,7 +216,7 @@ void note_isp_transfer_locked(KernelSharedState& state, std::uint32_t source)
     for (const auto& [id, connection] :
         state.iokit_camera_accelerator_connections) {
         const auto& isp = connection.isp;
-        if (!isp || !isp->running || !isp->paired)
+        if (!isp || !isp->running)
             continue;
         auto& frames = isp->delivered;
         const auto consumed = std::find(frames.rbegin(), frames.rend(), source);
@@ -236,6 +238,10 @@ void abort_isp_locked(KernelSharedState& state, std::uint32_t connection)
     client.running = false;
     ++client.generation;
     client.pending_stills = 0;
+    if (auto& h3 = it->second.h3) {
+        h3->frames.clear();
+        h3->focus_frames = 0;
+    }
     client.stream.reset();
     for (const auto& image : client.images) {
         const auto metadata =
@@ -267,7 +273,29 @@ std::uint32_t queue_h3_frame_locked(KernelSharedState& state,
         client.facing() != (front ? CameraFacing::Front : CameraFacing::Back))
         abort_isp_locked(state, connection);
     client.start(state, front ? 1U : 0U);
+    std::erase(client.delivered, surface);
     client.images.push_back({ surface, { port, callback, refcon } });
+    state.note_kernel_event_transition();
+    return success;
+}
+
+std::uint32_t request_h3_still_locked(
+    KernelSharedState& state, std::uint32_t connection)
+{
+    auto& client = client_locked(state, connection);
+    if (!client.running)
+        return bad_argument;
+    if (client.pending_stills >= queue_limit)
+        return no_memory;
+    ++client.pending_stills;
+    if (auto& input = state.camera_input) {
+        client.last_frame = input->published_frames(client.facing());
+        const auto& profile = state.camera_profile;
+        const auto front = client.facing() == CameraFacing::Front;
+        input->request_still(client.facing(),
+            front ? 640U : profile.max_still_width,
+            front ? 480U : profile.max_still_height);
+    }
     state.note_kernel_event_transition();
     return success;
 }
@@ -358,8 +386,7 @@ namespace {
             put(packet, 0x10, dimensions);
             put(packet, 0x14, dimensions);
             put(packet, 0x18, channel == 0 && modes[index].width <= 1632);
-            put(packet, 0x1c,
-                (15U << 24) | (std::uint32_t(modes[index].max_fps) << 8));
+            put(packet, 0x1c, (15U << 24) | default_rate);
             put(packet, 0x20, image_pool);
             // The host supplies processed YUV only. Both Bayer pool slots
             // must be explicitly disabled or zero is treated as a pool ID.
@@ -618,6 +645,10 @@ std::optional<MethodResult> dispatch_async_method(KernelSharedState& state,
         buffer.refs[2] = word(input, 8);
         auto& pool =
             word(input, 32) == image_pool ? client.images : client.metadata;
+        // A buffer returned by the guest is no longer outstanding even
+        // when it was dropped or went straight to the movie encoder.
+        if (word(input, 32) == image_pool)
+            std::erase(client.delivered, buffer.surface);
         pool.push_back(buffer);
     }
     state.note_kernel_event_transition();
@@ -706,24 +737,25 @@ void service_due_isp_frames(KernelSharedState& state, std::uint32_t pid,
         const auto connection = it->first;
         const auto client = it->second.isp;
         const auto facing = client->facing();
-        const auto& input = state.camera_input;
+        const auto input = state.camera_input;
+        const std::weak_ptr<CameraStreamLease> stream = client->stream;
         const bool simulated = !input || !input->device(facing).available;
         auto frame = simulated ? nullptr : input->acquire_latest(facing);
         if (!frame && !simulated && now < client->warmup_until &&
             !input->stream_failed(facing)) {
-            client->next = now + 16'000'000ULL;
+            client->retry = now + frame_period / 4;
             state.note_kernel_event_transition();
             continue;
         }
-        if (frame && client->paired && frame->sequence == client->last_frame) {
+        if (frame && frame->sequence == client->last_frame) {
             // Poll at a fraction of a frame interval while the host still
             // exposes the previous image. Do not run the guest pipeline
             // twice for the same exposure.
-            client->next = now + frame_period / 4;
+            client->retry = now + frame_period / 8;
             state.note_kernel_event_transition();
             continue;
         }
-        client->next = now + frame_period;
+        client->retry = now + frame_period;
         Capture capture { client->images.front(), 0, ++client->sequence, now };
         const auto generation = client->generation;
         client->images.pop_front();
@@ -735,16 +767,16 @@ void service_due_isp_frames(KernelSharedState& state, std::uint32_t pid,
             capture.sensor_id = sensor.id;
             capture.mode = client->mode[client->channel];
             capture.dimensions = sensor.modes[capture.mode];
-            capture.rate = std::min(client->max_rate[client->channel],
-                std::uint32_t(capture.dimensions.max_fps) << 8);
+            capture.rate =
+                std::min(client->max_rate[client->channel], default_rate);
             capture.focus = client->focus;
             if (!client->searches.empty()) {
                 const auto& scan = client->searches.front();
                 capture.scanning = scan.step < 2;
                 capture.focus = scan.step ? scan.target : scan.first;
             }
-            capture.still = client->pending_stills != 0;
         }
+        capture.still = client->pending_stills != 0;
         state.note_kernel_event_transition();
         const auto orientation =
             facing == CameraFacing::Back
@@ -753,28 +785,59 @@ void service_due_isp_frames(KernelSharedState& state, std::uint32_t pid,
         lock.unlock();
         const auto written = write_frame(
             capture, frame, simulated, orientation, memory, surfaces);
+        std::optional<std::uint64_t> publication;
+        if (written) {
+            if (!capture.metadata &&
+                state.camera_profile.isp_generation ==
+                    CameraIspGeneration::H3 &&
+                state.darwin_version == DarwinGeneration::Ios6) {
+                if (const auto backing = surfaces.find(capture.image.surface))
+                    publication = backing->provenance.publication_sequence;
+            }
+            std::optional<CameraPreview> preview;
+            if (frame && !capture.still &&
+                frame->sensor_orientation_degrees == orientation) {
+                if (const auto b = surfaces.find(capture.image.surface)) {
+                    preview = CameraPreview { input, stream, facing, 0, false,
+                        b->width, b->height };
+                    preview->timestamp_ns = frame->timestamp_ns;
+                }
+            }
+            surfaces.set_camera_preview(capture.image.surface, preview);
+        }
         lock.lock();
         const auto current =
             state.iokit_camera_accelerator_connections.find(connection);
         if (current != state.iokit_camera_accelerator_connections.end() &&
             current->second.isp == client) {
-            // Rendering an entire sensor readout can exceed a frame interval.
-            // Leave the guest time to drain the completion queue before the
-            // next write, even when it has queued multiple buffers ahead.
             const auto active =
                 client->running && client->generation == generation;
             if (active) {
                 const auto end = state.clock.now();
-                const auto cost = end > now ? end - now : 0;
-                client->frame_cost = (client->frame_cost * 3 + cost) / 4;
-                // Reserve time for the guest's processing and display threads
-                // on slower hosts. Never issue a burst to catch up late frames.
+                // Keep the sensor clock phase across scheduler jitter and
+                // host-image retries. Skip missed slots without a burst.
                 const std::uint64_t period =
                     (1'000'000'000ULL << 8) / capture.rate;
-                const auto recovery =
-                    std::min(client->frame_cost * 2, frame_period * 5);
-                client->next = std::max(now + period, end + recovery);
-                if (written && client->paired) {
+                const auto elapsed = now - client->next;
+                client->next += (elapsed / period + 1) * period;
+                client->retry = end + frame_period / 8;
+                if (auto& h3 = current->second.h3; h3 && publication) {
+                    auto& frames = h3->frames;
+                    std::erase_if(frames, [&](const auto& entry) {
+                        return entry.surface == capture.image.surface;
+                    });
+                    if (frames.size() >= queue_limit)
+                        frames.pop_front();
+                    frames.push_back(
+                        { capture.image.surface, *publication, capture.time,
+                            H3Client::sensor_id(facing == CameraFacing::Front),
+                            h3->focus_frames != 0, capture.still, h3->focus });
+                    if (h3->focus_frames) {
+                        --h3->focus_frames;
+                        h3->focus = h3->target;
+                    }
+                }
+                if (written) {
                     if (frame)
                         client->last_frame = frame->sequence;
                     auto& frames = client->delivered;

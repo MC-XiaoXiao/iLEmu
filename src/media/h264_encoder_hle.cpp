@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "h264_encoder_hle.hpp"
+#include "camera_encoder.hpp"
 
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
@@ -73,6 +74,10 @@ namespace {
         Word session, width, height;
         Word description { };
         std::unique_ptr<VideoEncoder> codec;
+        CoreMediaHle::CameraSource source;
+        std::unique_ptr<CameraEncoder> camera;
+        std::uint64_t start_pts { }, sensor_epoch { }, samples { };
+        Word timescale { };
         std::vector<std::uint8_t> pixels;
         bool busy { };
         bool full_range { };
@@ -107,6 +112,7 @@ namespace {
                 timing[i] = call.argument(9 + i);
                 timing[6 + i] = timing[12 + i] = call.argument(3 + i);
             }
+            timing_ = timing;
             stack_ = sp - stack_size;
             if (!call.memory().copy_in(stack_ + timing_offset,
                     std::as_bytes(std::span { timing }))) {
@@ -238,6 +244,74 @@ namespace {
                 { session_->session, frame_, 0, 0, sample_ }, Step::Emit);
         }
 
+        std::uint64_t pts() const
+        {
+            return timing_[6] | (std::uint64_t(timing_[7]) << 32);
+        }
+
+        bool take_samples(UserlandHleCall& call, const CameraPreview& preview)
+        {
+            auto& session = *session_;
+            const auto scale = session.timescale;
+            if (timing_[8] != scale || pts() < session.start_pts ||
+                !session.camera->matches(preview))
+                return false;
+            const auto elapsed = pts() - session.start_pts;
+            const auto target = elapsed / scale * 30 +
+                                ((elapsed % scale) * 30 + scale / 2) / scale +
+                                1;
+            const auto count = unsigned(std::clamp<std::uint64_t>(
+                target > session.samples ? target - session.samples : 1, 1,
+                120));
+            auto frames = session.camera->take(count, force_keyframe_);
+            if (frames.empty())
+                return false;
+            // The first guest buffer may already be several exposures old
+            // when MediaCodec starts. Map sensor time to the guest epoch.
+            // Preserve real gaps if the producer stalled or the queue filled.
+            const auto stamp = frames.front().timestamp_ns;
+            const auto delay =
+                stamp > session.sensor_epoch ? stamp - session.sensor_epoch : 0;
+            const auto slot = (delay * 30 + 500000000) / 1000000000;
+            const auto first = std::max(session.samples, slot);
+            next_sample_ = first + frames.size();
+            const auto time = session.start_pts + (first * scale + 15) / 30;
+            timing_[0] = 1;
+            timing_[1] = timing_[4] = timing_[5] = 0;
+            timing_[2] = 30;
+            timing_[3] = 1;
+            timing_[6] = timing_[12] = Word(time);
+            timing_[7] = timing_[13] = Word(time >> 32);
+            if (!call.memory().copy_in(stack_ + timing_offset,
+                    std::as_bytes(std::span { timing_ })))
+                return false;
+            std::size_t total = 0;
+            for (const auto& sample : frames) {
+                total += sample.frame.sample.size();
+                sizes_.push_back(Word(sample.frame.sample.size()));
+                sync_.push_back(sample.frame.sync);
+            }
+            encoded_ = std::move(frames.front().frame);
+            encoded_->sample.reserve(total);
+            for (std::size_t i = 1; i < frames.size(); ++i) {
+                const auto& bytes = frames[i].frame.sample;
+                encoded_->sample.insert(
+                    encoded_->sample.end(), bytes.begin(), bytes.end());
+            }
+            return true;
+        }
+
+        void mark_samples(UserlandHleCall& call)
+        {
+            while (index_ < sizes_.size()) {
+                const auto i = index_++;
+                if (sync_.empty() ? !encoded_->sync : !sync_[i])
+                    return invoke(call, "_CFArrayGetValueAtIndex",
+                        { attachments_, i }, Step::Dictionary);
+            }
+            emit(call);
+        }
+
         void advance(UserlandHleCall& call, Step step)
         {
             const auto result = call.argument(0);
@@ -264,7 +338,7 @@ namespace {
             case Step::Format:
                 if (result != format_420f && result != format_420v)
                     break;
-                if (!session.codec) {
+                if (!session.codec && !session.camera) {
                     session.full_range = result == format_420f;
                     const auto factory = h264_encoder_factory();
                     if (!factory)
@@ -273,8 +347,6 @@ namespace {
                         { session.width, session.height, session.full_range });
                     if (!session.codec)
                         break;
-                    session.pixels.resize(
-                        session.width * session.height * 3U / 2U);
                 }
                 if (session.full_range != (result == format_420f))
                     break;
@@ -287,6 +359,59 @@ namespace {
                     { buffer_, plane_ }, Step::Base);
             case Step::Base:
                 base_ = result;
+                if (!plane_ && session.source &&
+                    (session.camera || session.codec->pipelined())) {
+                    auto preview =
+                        session.source(base_, session.width, session.height);
+                    const bool eligible =
+                        preview && timing_[8] && !preview->rotation &&
+                        !preview->mirror && preview->timestamp_ns &&
+                        (preview->crop_width
+                                ? preview->crop_width
+                                : preview->width) == session.width &&
+                        (preview->crop_height
+                                ? preview->crop_height
+                                : preview->height) == session.height;
+                    if (eligible && !session.camera) {
+                        session.start_pts = pts();
+                        session.sensor_epoch = preview->timestamp_ns;
+                        session.samples = 0;
+                        session.timescale = timing_[8];
+                        session.camera =
+                            std::make_unique<CameraEncoder>(*preview,
+                                VideoEncoderConfig { session.width,
+                                    session.height, session.full_range },
+                                std::move(session.codec));
+                        session.pixels = { };
+                    }
+                    if (session.camera) {
+                        if (eligible && take_samples(call, *preview)) {
+                            copied_ = true;
+                            return invoke(call,
+                                "_CVPixelBufferUnlockBaseAddress",
+                                { buffer_, 1 }, Step::Unlock);
+                        }
+                        // The stream changed or the worker timed out. The
+                        // guest pixel buffer is still locked and authoritative.
+                        session.camera.reset();
+                        session.source = { };
+                        force_keyframe_ = true;
+                        if (session.description)
+                            owned_.push_back(
+                                std::exchange(session.description, 0));
+                        const auto factory = h264_encoder_factory();
+                        if (factory)
+                            session.codec = factory({ session.width,
+                                session.height, session.full_range });
+                        if (!session.codec)
+                            return invoke(call,
+                                "_CVPixelBufferUnlockBaseAddress",
+                                { buffer_, 1 }, Step::Unlock);
+                    }
+                }
+                if (!plane_)
+                    session.pixels.resize(
+                        session.width * session.height * 3U / 2U);
                 return invoke(call, "_CVPixelBufferGetBytesPerRowOfPlane",
                     { buffer_, plane_ }, Step::Stride);
             case Step::Stride:
@@ -299,8 +424,13 @@ namespace {
             case Step::Unlock: {
                 if (result || !copied_)
                     break;
-                encoded_ =
-                    session.codec->encode(session.pixels, force_keyframe_);
+                if (!encoded_) {
+                    encoded_ =
+                        session.codec->encode(session.pixels, force_keyframe_);
+                    if (encoded_)
+                        sizes_.push_back(
+                            static_cast<Word>(encoded_->sample.size()));
+                }
                 if (!encoded_) {
                     // A timed-out access unit can still be queued in the
                     // codec. Never give it the next guest frame's timestamp.
@@ -331,7 +461,8 @@ namespace {
                 if (!result)
                     break;
                 owned_.push_back(result);
-                return dictionary(call, result, owned_.front(), Step::Atoms);
+                return dictionary(
+                    call, result, owned_[owned_.size() - 2], Step::Atoms);
             case Step::Atoms:
                 if (!result)
                     break;
@@ -363,26 +494,29 @@ namespace {
                 if (result || !out() ||
                     !call.memory().copy_in(
                         out(), std::as_bytes(std::span { encoded_->sample })) ||
-                    !call.write32(stack_ + 36, size_))
+                    !call.memory().copy_in(stack_ + config_offset,
+                        std::as_bytes(std::span { sizes_ })))
                     break;
                 return invoke(call, "_CMSampleBufferCreate",
-                    { 0, block_, 1, 0, 0, session.description, 1, 1,
-                        stack_ + timing_offset, 1, stack_ + 36, stack_ + 32 },
+                    { 0, block_, 1, 0, 0, session.description,
+                        Word(sizes_.size()), 1, stack_ + timing_offset,
+                        Word(sizes_.size()), stack_ + config_offset,
+                        stack_ + 32 },
                     Step::Sample);
             case Step::Sample:
                 if (result || !out())
                     break;
                 sample_ = out();
                 owned_.push_back(sample_);
-                if (encoded_->sync)
+                if (encoded_->sync && sizes_.size() == 1)
                     return emit(call);
                 return invoke(call, "_CMSampleBufferGetSampleAttachmentsArray",
                     { sample_, 1 }, Step::Attachments);
             case Step::Attachments:
                 if (!result)
                     break;
-                return invoke(call, "_CFArrayGetValueAtIndex", { result, 0 },
-                    Step::Dictionary);
+                attachments_ = result;
+                return mark_samples(call);
             case Step::Dictionary: {
                 const auto key = object(call, not_sync_key);
                 const auto value = object(call, boolean_true);
@@ -392,8 +526,10 @@ namespace {
                     { result, key, value }, Step::SetNotSync);
             }
             case Step::SetNotSync:
-                return emit(call);
+                return mark_samples(call);
             case Step::Emit:
+                if (!result && next_sample_)
+                    session.samples = next_sample_;
                 status_ = result;
                 break;
             case Step::Cleanup:
@@ -408,7 +544,11 @@ namespace {
 
         std::shared_ptr<Session> session_;
         std::optional<EncodedVideoFrame> encoded_;
-        std::vector<Word> owned_;
+        std::vector<Word> owned_, sizes_;
+        std::array<Word, 18> timing_ { };
+        std::vector<bool> sync_;
+        Word attachments_ { }, index_ { };
+        std::uint64_t next_sample_ { };
         Word frame_ { }, buffer_ { }, stack_ { }, base_ { }, plane_ { };
         Word block_ { }, sample_ { }, size_ { }, status_ { failed };
         bool copied_ { }, force_keyframe_ { };
@@ -438,8 +578,8 @@ namespace {
         }
     };
 
-    void install_plugin(
-        UserlandHleRegistry& registry, const EncoderPlugin& plugin)
+    void install_plugin(UserlandHleRegistry& registry,
+        const EncoderPlugin& plugin, CoreMediaHle::CameraSource source)
     {
         using Handler = UserlandHleRegistry::Handler;
         const auto add = [&](const char* symbol, Handler handler) {
@@ -503,7 +643,7 @@ namespace {
             add("_AppleVXE380VA_SetNewPrioritySession", control);
         }
 
-        add(plugin.start, [bridge](UserlandHleCall& call) {
+        add(plugin.start, [bridge, source](UserlandHleCall& call) {
             if (!bridge->enabled)
                 return call.resume_original_persistently();
             const auto encoder = call.argument(0), session = call.argument(1);
@@ -518,6 +658,7 @@ namespace {
                 if (ready.argument(0))
                     return;
                 auto state = std::make_shared<Session>();
+                state->source = source;
                 state->session = session;
                 state->width = width;
                 state->height = height;
@@ -559,7 +700,8 @@ namespace {
     }
 } // namespace
 
-void register_h264_encoder_hle(UserlandHleRegistry& registry)
+void register_h264_encoder_hle(
+    UserlandHleRegistry& registry, CoreMediaHle::CameraSource source)
 {
     if (!h264_encoder_factory())
         return;
@@ -582,7 +724,7 @@ void register_h264_encoder_hle(UserlandHleRegistry& registry)
     for (auto name : { atoms_key, not_sync_key })
         registry.register_guest_data_symbol(cm, name);
 
-    install_plugin(registry, h2);
-    install_plugin(registry, h4);
+    install_plugin(registry, h2, source);
+    install_plugin(registry, h4, std::move(source));
 }
 } // namespace ilemu

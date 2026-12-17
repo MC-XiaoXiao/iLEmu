@@ -6,9 +6,10 @@
 // leases.
 
 #include "graphics/surface_store.hpp"
-#include "graphics/surface_twiddle.hpp"
-#include "graphics/surface_cpu_readback.hpp"
+#include "foundation/camera_range.hpp"
 #include "graphics/gles_work_completion.hpp"
+#include "graphics/surface_cpu_readback.hpp"
+#include "graphics/surface_twiddle.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -102,34 +103,85 @@ namespace {
                (static_cast<std::uint32_t>(green) << 8U) | blue;
     }
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    // Packed 4:2:2 and NV12 both supply one CbCr pair per two Y samples.
+    uint8x8x4_t decode_yuv8(uint8x8_t samples, uint8x8_t uv, bool full_range)
+    {
+        if (full_range) {
+            const auto y = vreinterpretq_s16_u16(vmovl_u8(samples));
+            const auto chroma =
+                vreinterpretq_s16_u16(vsubl_u8(uv, vdup_n_u8(128)));
+            const auto pairs =
+                vuzp_s16(vget_low_s16(chroma), vget_high_s16(chroma));
+            const auto u = vmovl_s16(pairs.val[0]);
+            const auto v = vmovl_s16(pairs.val[1]);
+            const auto channel = [y](int32x4_t delta) {
+                // Round the Q16 correction once per pair, then duplicate
+                // each signed low halfword for its two luma samples.
+                const auto d = vreinterpretq_s16_s32(vrshrq_n_s32(delta, 16));
+                return vqmovun_s16(vaddq_s16(y, vtrn1q_s16(d, d)));
+            };
+            return { { channel(vmulq_n_s32(u, 116130)),
+                channel(vmlaq_n_s32(vmulq_n_s32(u, -22554), v, -46802)),
+                channel(vmulq_n_s32(v, 91881)), vdup_n_u8(255) } };
+        }
+        // Split each coefficient into a multiple of 256 and a remainder.
+        // This keeps the residuals in signed 16-bit lanes and preserves
+        // the single rounding step in decode_yuv.
+        const auto y =
+            vreinterpretq_s16_u16(vmovl_u8(vqsub_u8(samples, vdup_n_u8(16))));
+        const auto u =
+            vreinterpretq_s16_u16(vsubl_u8(vtrn1_u8(uv, uv), vdup_n_u8(128)));
+        const auto v =
+            vreinterpretq_s16_u16(vsubl_u8(vtrn2_u8(uv, uv), vdup_n_u8(128)));
+        const auto luma = vmulq_n_s16(y, 42);
+        const auto red =
+            vrsraq_n_s16(vaddq_s16(y, v), vmlaq_n_s16(luma, v, 153), 8);
+        const auto green = vrsraq_n_s16(
+            vsubq_s16(y, v), vmlaq_n_s16(vmlsq_n_s16(luma, u, 100), v, 48), 8);
+        const auto blue = vrsraq_n_s16(
+            vaddq_s16(y, vaddq_s16(u, u)), vmlaq_n_s16(luma, u, 4), 8);
+        return { { vqmovun_s16(blue), vqmovun_s16(green), vqmovun_s16(red),
+            vdup_n_u8(255) } };
+    }
+#endif
+
+} // namespace
+
+void decode_nv12_row(const std::byte* row, const std::byte* uv,
+    std::span<std::uint32_t> pixels, bool full_range)
+{
+    std::size_t x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    for (; x + 8 <= pixels.size(); x += 8) {
+        const auto colors = decode_yuv8(
+            vld1_u8(reinterpret_cast<const std::uint8_t*>(row + x)),
+            vld1_u8(reinterpret_cast<const std::uint8_t*>(uv + x)), full_range);
+        vst4_u8(reinterpret_cast<std::uint8_t*>(pixels.data() + x), colors);
+    }
+#endif
+    for (; x < pixels.size(); x += 2) {
+        const auto u = std::to_integer<std::uint8_t>(uv[x]);
+        const auto v = std::to_integer<std::uint8_t>(uv[x + 1]);
+        pixels[x] =
+            decode_yuv(std::to_integer<std::uint8_t>(row[x]), u, v, full_range);
+        pixels[x + 1] = decode_yuv(
+            std::to_integer<std::uint8_t>(row[x + 1]), u, v, full_range);
+    }
+}
+
+namespace {
     void decode_yuv_row(const std::byte* source,
         std::span<std::uint32_t> pixels, std::uint32_t format)
     {
         const bool uyvy = format == surface_pixel_format_2vuy;
         const bool full_range = format == surface_pixel_format_yuvf;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
-        // Split each coefficient into a multiple of 256 and a remainder.
-        // This keeps the residuals in signed 16-bit lanes and preserves
-        // the single rounding step in decode_yuv.
-        while (!full_range && pixels.size() >= 8) {
+        while (pixels.size() >= 8) {
             const auto data =
                 vld2_u8(reinterpret_cast<const std::uint8_t*>(source));
-            const auto y = vreinterpretq_s16_u16(
-                vmovl_u8(vqsub_u8(data.val[uyvy ? 1 : 0], vdup_n_u8(16))));
-            const auto uv = data.val[uyvy ? 0 : 1];
-            const auto u = vreinterpretq_s16_u16(
-                vsubl_u8(vtrn1_u8(uv, uv), vdup_n_u8(128)));
-            const auto v = vreinterpretq_s16_u16(
-                vsubl_u8(vtrn2_u8(uv, uv), vdup_n_u8(128)));
-            const auto luma = vmulq_n_s16(y, 42);
-            const auto red =
-                vrsraq_n_s16(vaddq_s16(y, v), vmlaq_n_s16(luma, v, 153), 8);
-            const auto green = vrsraq_n_s16(vsubq_s16(y, v),
-                vmlaq_n_s16(vmlsq_n_s16(luma, u, 100), v, 48), 8);
-            const auto blue = vrsraq_n_s16(
-                vaddq_s16(y, vaddq_s16(u, u)), vmlaq_n_s16(luma, u, 4), 8);
-            const uint8x8x4_t colors { { vqmovun_s16(blue), vqmovun_s16(green),
-                vqmovun_s16(red), vdup_n_u8(255) } };
+            const auto colors = decode_yuv8(
+                data.val[uyvy ? 1 : 0], data.val[uyvy ? 0 : 1], full_range);
             vst4_u8(reinterpret_cast<std::uint8_t*>(pixels.data()), colors);
             source += 16;
             pixels = pixels.subspan(8);
@@ -690,6 +742,43 @@ std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
                                             : found->second.sync_state;
 }
 
+void SurfaceStore::set_camera_preview(
+    std::uint32_t id, std::optional<CameraPreview> preview) const
+{
+    if (const auto sync = shared_sync_state(id)) {
+        std::lock_guard lock { sync->mutex };
+        sync->preview = std::move(preview);
+    }
+}
+
+std::optional<CameraPreview> SurfaceStore::camera_preview(
+    std::uint32_t id) const
+{
+    if (const auto sync = shared_sync_state(id)) {
+        std::lock_guard lock { sync->mutex };
+        if (sync->preview && !sync->preview->lease.expired())
+            return sync->preview;
+    }
+    return std::nullopt;
+}
+
+std::optional<CameraPreview> SurfaceStore::camera_source_at(
+    std::uint32_t luma, unsigned width, unsigned height) const
+{
+    std::uint32_t surface = 0;
+    {
+        std::lock_guard lock { mutex_ };
+        for (const auto& [id, b] : backings_) {
+            if (b.width == width && b.height == height && b.valid_nv12() &&
+                b.base + b.planes[0].offset == luma) {
+                surface = id;
+                break;
+            }
+        }
+    }
+    return surface ? camera_preview(surface) : std::nullopt;
+}
+
 std::shared_ptr<HostSurface> SurfaceStore::video_scanout(
     AddressSpace& memory, std::uint32_t id) const
 {
@@ -974,12 +1063,10 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
                                          y / 2 * chroma.bytes_per_row,
                         uv)))
                 return std::nullopt;
-            for (std::uint32_t x = 0; x < backing.width; ++x)
-                result[std::size_t(y) * backing.width + x] =
-                    decode_yuv(std::to_integer<std::uint8_t>(row[x]),
-                        std::to_integer<std::uint8_t>(uv[x & ~1U]),
-                        std::to_integer<std::uint8_t>(uv[x | 1U]),
-                        backing.pixel_format == surface_pixel_format_420f);
+            decode_nv12_row(row.data(), uv.data(),
+                std::span { result }.subspan(
+                    std::size_t(y) * backing.width, backing.width),
+                backing.pixel_format == surface_pixel_format_420f);
         }
         return result;
     }
@@ -1679,24 +1766,84 @@ namespace {
     // it.
     thread_local std::vector<std::uint32_t> packed_pixels;
 
-    // Android delivers video-range samples, including for full-range guests.
-    // Preserve neutral chroma and round each component before subsampling.
-    constexpr auto full_range_chroma = [] {
-        std::array<std::uint8_t, 256> uv { };
-        for (int i = 0; i < 256; ++i) {
-            const auto delta = (i - 128) * 255;
-            uv[unsigned(i)] =
-                clamp_channel(128 + (delta + (delta < 0 ? -112 : 112)) / 224);
-        }
-        return uv;
-    }();
-
-    constexpr std::uint8_t full_range_luma(unsigned y)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    uint8x16_t expand_chroma(uint8x16_t data)
     {
-        // Q13 gives the same result as rounding 255 * (y - 16) / 219
-        // for every byte and keeps the vertical filter vectorizable.
-        return static_cast<std::uint8_t>(
-            ((std::clamp(y, 16U, 235U) - 16) * 9539 + 4096) >> 13);
+        const auto neutral = vdupq_n_u8(128);
+        const auto diff = vabdq_u8(data, neutral);
+        // The correction to video range is round(abs(c - 128) * 31 / 224).
+        // Q12 is exact up to 112, where the expanded result saturates.
+        const auto correction = [](uint8x8_t d) {
+            const auto magnitude = vmovl_u8(vmin_u8(d, vdup_n_u8(112)));
+            return vmovn_u16(vrshrq_n_u16(vmulq_n_u16(magnitude, 567), 12));
+        };
+        const auto delta = vcombine_u8(
+            correction(vget_low_u8(diff)), correction(vget_high_u8(diff)));
+        return vbslq_u8(vcgeq_u8(data, neutral), vqaddq_u8(data, delta),
+            vqsubq_u8(data, delta));
+    }
+
+    uint8x8_t blend_luma(
+        uint16x8_t a, uint16x8_t b, std::uint16_t weight, bool full)
+    {
+        const auto blend = [weight, full](uint16x4_t u, uint16x4_t v) {
+            auto total = vmull_n_u16(u, std::uint16_t(256 - weight));
+            total = vmlal_n_u16(total, v, weight);
+            auto value = vrshrn_n_u32(total, 16);
+            if (full) {
+                value = vqsub_u16(value, vdup_n_u16(16));
+                value = vrshrn_n_u32(vmull_n_u16(value, 9539), 13);
+            }
+            return value;
+        };
+        return vqmovn_u16(vcombine_u16(blend(vget_low_u16(a), vget_low_u16(b)),
+            blend(vget_high_u16(a), vget_high_u16(b))));
+    }
+#endif
+
+    // With a matching sensor layout there is no crop or resampling.
+    // Keep any guest row padding and auxiliary data intact.
+    bool copy_nv12(AddressSpace& memory, const SurfaceStore::Backing& backing,
+        const CameraFrameView& frame)
+    {
+        if (!backing.valid_nv12())
+            return false;
+        const auto width = frame.width;
+        const bool full = backing.pixel_format == surface_pixel_format_420f;
+        std::vector<std::uint8_t> converted(full ? width : 0);
+        auto input = std::span { frame.bytes };
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& plane = backing.planes[i];
+            const auto base = backing.base + plane.offset;
+            const auto rows = frame.height >> i;
+            if (!full && plane.bytes_per_row == width) {
+                const auto size = std::size_t(width) * rows;
+                if (!memory.copy_to_user(
+                        base, std::as_bytes(input.first(size))))
+                    return false;
+                input = input.subspan(size);
+                continue;
+            }
+            for (unsigned y = 0; y < rows; ++y) {
+                auto row = input.first(width);
+                if (full) {
+                    if (i == 0)
+                        std::ranges::transform(
+                            row, converted.begin(), full_range_luma);
+                    else
+                        std::ranges::transform(
+                            row, converted.begin(), [](std::uint8_t c) {
+                                return full_range_chroma[c];
+                            });
+                    row = converted;
+                }
+                if (!memory.copy_to_user(
+                        base + y * plane.bytes_per_row, std::as_bytes(row)))
+                    return false;
+                input = input.subspan(width);
+            }
+        }
+        return true;
     }
 
     // The ISP can request an entire 8 MP sensor image for each preview frame.
@@ -1724,6 +1871,34 @@ namespace {
         std::vector<Point> columns(width);
         for (unsigned x = 0; x < width; ++x)
             columns[x] = point(left + x * scale, stride);
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        // During enlargement each block of eight output bytes samples a
+        // window of at most sixteen contiguous source bytes. Precompute the
+        // shuffle once per column block, including clamped edge samples.
+        struct Filter {
+            unsigned base;
+            uint8x8_t index, chroma_left, chroma_right;
+            uint16x8_t weight;
+        };
+        std::vector<Filter> filters;
+        if (stride >= 16 && scale <= 1.0) {
+            filters.resize(width / 8);
+            for (unsigned x = 0; x < filters.size() * 8; x += 8) {
+                auto& f = filters[x / 8];
+                f.base = std::min(columns[x].index & ~1U, stride - 16);
+                for (unsigned k = 0; k < 8; ++k) {
+                    const auto& col = columns[x + k];
+                    f.index[k] = std::uint8_t(col.index - f.base);
+                    f.weight[k] = std::uint16_t(col.weight);
+                    const auto pair = x + (k & ~1U);
+                    f.chroma_left[k] =
+                        std::uint8_t(columns[pair].chroma + (k & 1U) - f.base);
+                    f.chroma_right[k] = std::uint8_t(
+                        columns[pair + 1].chroma + (k & 1U) - f.base);
+                }
+            }
+        }
+#endif
         std::vector<std::uint16_t> rows(std::size_t(width) * 2);
         std::vector<std::uint8_t> row(width);
         const auto bytes = std::as_bytes(std::span { row });
@@ -1737,9 +1912,32 @@ namespace {
                 if (cached[slot] == y)
                     return out;
                 cached[slot] = y;
+                unsigned x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                for (const auto& f : filters) {
+                    const auto* in = (plane ? uv : src) + y * stride + f.base;
+                    auto data = vld1q_u8(in);
+                    if (!plane) {
+                        const auto a = vqtbl1_u8(data, f.index);
+                        const auto b =
+                            vqtbl1_u8(data, vadd_u8(f.index, vdup_n_u8(1)));
+                        // Q8.8 interpolation. The unsigned difference may
+                        // wrap, but the final weighted value fits 16 bits.
+                        vst1q_u16(out + x, vmlaq_u16(vshll_n_u8(a, 8),
+                                               vsubl_u8(b, a), f.weight));
+                    } else {
+                        if (full)
+                            data = expand_chroma(data);
+                        vst1q_u16(
+                            out + x, vaddl_u8(vqtbl1_u8(data, f.chroma_left),
+                                         vqtbl1_u8(data, f.chroma_right)));
+                    }
+                    x += 8;
+                }
+#endif
                 if (!plane) {
                     const auto* in = src + y * stride;
-                    for (unsigned x = 0; x < width; ++x) {
+                    for (; x < width; ++x) {
                         const auto [i, weight, unused] = columns[x];
                         out[x] = static_cast<std::uint16_t>(
                             in[i] * (256 - weight) + in[i + 1] * weight);
@@ -1748,7 +1946,7 @@ namespace {
                     // Sum the two nearest CbCr pairs in this row. The second
                     // pass completes the 2x2 box filter with just one rounding.
                     const auto* in = uv + y * stride;
-                    for (unsigned x = 0; x < width; x += 2) {
+                    for (; x < width; x += 2) {
                         const auto l = columns[x].chroma;
                         const auto r = columns[x + 1].chroma;
                         out[x] = sample(in[l]) + sample(in[r]);
@@ -1771,8 +1969,22 @@ namespace {
                 const unsigned slot = cached[1] == first;
                 const auto* a = filter(first, slot);
                 const auto* b = first == last ? a : filter(last, 1 - slot);
+                unsigned x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                for (; x + 8 <= width; x += 8) {
+                    const auto u = vld1q_u16(a + x);
+                    const auto v = vld1q_u16(b + x);
+                    if (plane) {
+                        vst1_u8(
+                            row.data() + x, vrshrn_n_u16(vaddq_u16(u, v), 2));
+                        continue;
+                    }
+                    vst1_u8(row.data() + x,
+                        blend_luma(u, v, std::uint16_t(weight), full));
+                }
+#endif
                 if (!plane) {
-                    for (unsigned x = 0; x < width; ++x) {
+                    for (; x < width; ++x) {
                         const auto value =
                             (a[x] * (256 - weight) + b[x] * weight + 32768) >>
                             16;
@@ -1780,7 +1992,7 @@ namespace {
                                       : static_cast<std::uint8_t>(value);
                     }
                 } else {
-                    for (unsigned x = 0; x < width; ++x)
+                    for (; x < width; ++x)
                         row[x] =
                             static_cast<std::uint8_t>((a[x] + b[x] + 2) / 4);
                 }
@@ -1808,24 +2020,8 @@ bool SurfaceStore::write_camera_frame(AddressSpace& memory, std::uint32_t id,
     const auto dw = backing->width, dh = backing->height;
     const auto pixel_size = surface_bytes_per_pixel(backing->pixel_format);
     if (surface_is_nv12(backing->pixel_format)) {
-        // Identical video-range streams need only a strided plane copy.
-        if (backing->pixel_format == surface_pixel_format_420v && !rotation &&
-            w == dw && h == dh) {
-            if (!backing->valid_nv12())
-                return false;
-            auto bytes = std::as_bytes(std::span { frame.bytes });
-            for (unsigned i = 0; i < 2; ++i) {
-                const auto& plane = backing->planes[i];
-                for (unsigned y = 0; y < (h >> i); ++y) {
-                    if (!memory.copy_to_user(backing->base + plane.offset +
-                                                 y * plane.bytes_per_row,
-                            bytes.first(w)))
-                        return false;
-                    bytes = bytes.subspan(w);
-                }
-            }
-            return true;
-        }
+        if (!rotation && w == dw && h == dh)
+            return copy_nv12(memory, *backing, frame);
     } else if (!pixel_size ||
                std::uint64_t(dw) * pixel_size > backing->bytes_per_row ||
                std::uint64_t(dh - 1U) * backing->bytes_per_row +

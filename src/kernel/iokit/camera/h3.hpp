@@ -7,6 +7,7 @@
 #include "kernel/kernel_iokit_camera.hpp"
 
 #include <array>
+#include <deque>
 #include <map>
 
 namespace ilemu::kernel_iokit::camera {
@@ -25,6 +26,21 @@ struct H3Client {
     std::uint32_t sensor_type { };
     std::uint32_t active_sensor { };
     bool powered { };
+    struct Frame {
+        std::uint32_t surface;
+        std::uint64_t publication, time;
+        std::uint32_t sensor_id;
+        bool scanning, still;
+        std::uint8_t focus;
+    };
+    std::deque<Frame> frames;
+    unsigned focus_frames { };
+    std::uint8_t focus { 128 }, target { 128 };
+    std::array<std::byte, 36> red_eye { };
+    static constexpr std::uint32_t sensor_id(bool front)
+    {
+        return front ? 0x7738U : 0x5650U;
+    }
     std::map<std::array<std::uint32_t, 3>, std::uint32_t> registers;
 };
 

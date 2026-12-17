@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.hardware.camera2.*
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
@@ -186,6 +188,9 @@ internal class HostCamera(context: Context) {
         private var session: CameraCaptureSession? = null
         private var reader: ImageReader? = null
         private var startupFrames = 0
+        private val executor = Executor { task ->
+            if (!handler.post(task)) task.run()
+        }
         private var awaitingExposure = true
         private val closeRunnable = Runnable { close() }
         private var config: Config? = null
@@ -232,6 +237,15 @@ internal class HostCamera(context: Context) {
         fun start(request: Config) {
             handler.removeCallbacks(closeRunnable)
             if (config == request && reader != null) return
+            // A switch between photo and movie sizes only changes the
+            // output surface. Keep the same sensor and its 3A state open.
+            if (device != null && session != null) {
+                closeSession()
+                config = request
+                retries = 0
+                open(request)
+                return
+            }
             close()
             config = request
             retries = 0
@@ -269,15 +283,19 @@ internal class HostCamera(context: Context) {
             handler.removeCallbacks(openRunnable)
             waitingForClose = false
             handler.removeCallbacks(closeRunnable)
-            val oldSession = session
             val oldDevice = device
+            device = null
+            closeSession(failed)
+            runCatching { oldDevice?.close() }
+        }
+
+        private fun closeSession(failed: Boolean = false) {
+            val oldSession = session
             val oldReader = reader
             session = null
-            device = null
             reader = null
             if (running) streamClosed(facing, failed)
             runCatching { oldSession?.close() }
-            runCatching { oldDevice?.close() }
             runCatching { oldReader?.close() }
         }
 
@@ -294,9 +312,9 @@ internal class HostCamera(context: Context) {
                 sink.setOnImageAvailableListener({ source ->
                     if (running && reader === source) readFrame(source)
                 }, handler)
-                // Late open notifications must still release their device after shutdown.
-                val executor = Executor { task ->
-                    if (!handler.post(task)) task.run()
+                device?.let {
+                    configure(it, sink, fps)
+                    return
                 }
                 val callback = object : CameraDevice.StateCallback() {
                     override fun onClosed(camera: CameraDevice) {
@@ -323,7 +341,7 @@ internal class HostCamera(context: Context) {
                         release(camera)
                     }
                     private fun release(camera: CameraDevice) {
-                        if (running && reader === sink) fail()
+                        if (running && (device === camera || reader === sink)) fail()
                         camera.close()
                     }
                 }
@@ -340,6 +358,11 @@ internal class HostCamera(context: Context) {
             }
         }
 
+        private fun targetFps(fps: Int) =
+            info[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]
+                ?.filter { it.contains(fps) }
+                ?.minByOrNull { it.upper - it.lower }
+
         // Submit a one-shot request to the existing YUV surface. The guest
         // owns output sizing, JPEG compression and the shutter sequence.
         fun captureStill() {
@@ -351,6 +374,9 @@ internal class HostCamera(context: Context) {
                     addTarget(sink.surface)
                     autofocus?.let { set(CaptureRequest.CONTROL_AF_MODE, it) }
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    config?.let { targetFps(it.fps) }?.let {
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                    }
                 }
                 current.capture(request.build(), null, handler)
             } catch (e: Exception) {
@@ -359,7 +385,6 @@ internal class HostCamera(context: Context) {
             }
         }
 
-        @Suppress("DEPRECATION")
         private fun configure(camera: CameraDevice, sink: ImageReader, fps: Int) {
             try {
                 val preview = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -369,12 +394,9 @@ internal class HostCamera(context: Context) {
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     if (info[CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES]?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true)
                         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                    info[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]
-                        ?.filter { it.contains(fps) }
-                        ?.minByOrNull { it.upper - it.lower }
-                        ?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    targetFps(fps)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                 }
-                camera.createCaptureSession(listOf(sink.surface), object : CameraCaptureSession.StateCallback() {
+                val callback = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(value: CameraCaptureSession) {
                         if (!running || reader !== sink) {
                             value.close()
@@ -401,7 +423,15 @@ internal class HostCamera(context: Context) {
                         value.close()
                         if (reader === sink) fail()
                     }
-                }, handler)
+                }
+                // On HALs where the target FPS is a session key, announcing
+                // it here avoids a second configuration on the first frame.
+                val output = OutputConfiguration(sink.surface)
+                val setup = SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                    listOf(output), executor, callback)
+                if (info.availableSessionKeys?.contains(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == true)
+                    setup.setSessionParameters(preview.build())
+                camera.createCaptureSession(setup)
             } catch (e: Exception) {
                 Log.w(TAG, "Configuration failed", e)
                 fail()

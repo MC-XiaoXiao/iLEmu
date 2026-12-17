@@ -24,6 +24,8 @@ MethodResult isp_method_locked(KernelSharedState&, AddressSpace&,
 std::uint32_t queue_h3_frame_locked(KernelSharedState&,
     std::uint32_t connection, std::uint32_t callback, std::uint32_t refcon,
     std::uint32_t surface, bool front);
+std::uint32_t request_h3_still_locked(
+    KernelSharedState&, std::uint32_t connection);
 void note_isp_transfer_locked(KernelSharedState&, std::uint32_t source);
 void abort_isp_locked(KernelSharedState&, std::uint32_t connection);
 std::optional<std::uint64_t> next_isp_deadline_locked(const KernelSharedState&);

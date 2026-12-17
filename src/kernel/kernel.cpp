@@ -423,7 +423,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     , system_configuration_hle_ { userland_hle_ }
     , darwin_notify_state_hle_ { userland_hle_ }
     , audio_toolbox_hle_ { userland_hle_ }
-    , core_media_hle_ { userland_hle_ }
+    , core_media_hle_ { userland_hle_,
+        [this](std::uint32_t luma, unsigned width, unsigned height) {
+            return surface_store_->camera_source_at(luma, width, height);
+        } }
     , core_audio_hle_ { userland_hle_, audio_service_,
         [this]() -> std::optional<CoreAudioHle::CallbackThreadLayout> {
             const auto& registration = pthread_runtime_.registration();

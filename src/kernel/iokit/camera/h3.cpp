@@ -51,6 +51,21 @@ namespace {
         GetColor = 45,
         SetExposureSpeed = 47,
         ApplyWindows = 51,
+        SensorInterface = 55,
+        EnableExposure = 68,
+        Torch = 69,
+        GetRedEye = 70,
+        SetRedEye = 71,
+        MaxFrameRate = 72,
+        ThermalLimit = 73,
+        GetTorch = 74,
+        EdgeColor = 75,
+        GetColorTemperature = 76,
+        SetColorTemperature = 77,
+        Histogram = 78,
+        DynamicMetering = 80,
+        ColorWarmup = 81,
+        ScalerSharpen = 82,
         GetStatus = 83,
         ReadCpu = 0x100,
         WriteCpu,
@@ -86,7 +101,7 @@ namespace {
             if (!(i ? profile.front_present : profile.back_present))
                 continue;
             const auto base = i * 0x14;
-            const auto id = i ? 0x7738U : 0x5650U;
+            const auto id = H3Client::sensor_id(i != 0);
             put(bytes, base, (id << 16U) | 1U);
             put(bytes, base + 12, client.sensors[i].frame_size);
             put(bytes, base + 16, client.sensors[i].frame_rate);
@@ -154,6 +169,57 @@ namespace {
         return { success, { } };
     }
 } // namespace
+
+std::vector<std::byte> h3_metadata(KernelSharedState& state, std::uint32_t pid,
+    std::uint32_t surface, std::uint64_t publication, bool remove)
+{
+    std::lock_guard lock { state.mach_mutex };
+    for (const auto& [id, connection] :
+        state.iokit_camera_accelerator_connections) {
+        if (!connection.h3)
+            continue;
+        const auto owner = state.iokit_connections.find(id);
+        if (owner == state.iokit_connections.end() ||
+            owner->second.owner_pid != pid)
+            continue;
+        auto& frames = connection.h3->frames;
+        const auto frame = std::ranges::find_if(frames, [&](const auto& entry) {
+            return entry.surface == surface && entry.publication == publication;
+        });
+        if (frame == frames.end())
+            continue;
+        if (remove) {
+            frames.erase(frame);
+            return { };
+        }
+        // H3ISPFrameMetaDataStruct. The receiver computes EXIF exposure and
+        // brightness from the integration ticks, clock and Q8 gain values.
+        std::vector<std::byte> data(0x1230);
+        constexpr auto unity = 256U;
+        put(data, 0x70, 400'000); // 1/60 s at 24 MHz.
+        put(data, 0x74, unity | unity << 16); // Analog and digital gains.
+        put(data, 0x78, unity | 128U << 16); // Sensor gain and mean luma.
+        data[0x7c] = std::byte { 1 }; // AE stable
+        put(data, 0x80, unity | 2400U << 16); // Gain and clock in 10 kHz.
+        data[0x86] = std::byte { 1 }; // AWB stable
+        for (unsigned i = 0; i < 10; ++i)
+            put(data, 0x98 + i * 4, 1U << 16); // Focus and peak scores.
+        // The receiver reports completion after the scanning (2) to
+        // focused (1) transition, preserving its pending AF notification.
+        data[0xc0] = frame->scanning ? std::byte { 2 } : std::byte { 1 };
+        data[0xc1] = std::byte { frame->focus };
+        data[0xc2] = std::byte { 1 }; // Host lens is settled at each sample.
+        if (frame->still)
+            data[0xc5] = std::byte { 1 };
+        // The two words are high first, like the asynchronous callback.
+        put(data, 0xcc, static_cast<std::uint32_t>(frame->time >> 32));
+        put(data, 0xd0, static_cast<std::uint32_t>(frame->time));
+        std::fill_n(data.begin() + 0x140, 64, std::byte { 128 });
+        put(data, 0x1ac, frame->sensor_id);
+        return data;
+    }
+    return { };
+}
 
 MethodResult h3_method_locked(KernelSharedState& state, AddressSpace&,
     std::uint32_t connection, std::uint32_t selector,
@@ -272,8 +338,13 @@ MethodResult h3_method_locked(KernelSharedState& state, AddressSpace&,
             client.active_sensor = sensor;
         return { result, { } };
     }
-    case ReadData:
     case WriteData:
+        // H3ISP requests a single shutter exposure through data bank zero.
+        if (!h2 && valid(3) && !scalars[0] &&
+            (scalars[1] == 0x33 || scalars[1] == 0x34) && scalars[2] == 1)
+            return { request_h3_still_locked(state, connection), { } };
+        [[fallthrough]];
+    case ReadData:
     case ReadRegister:
     case WriteRegister:
     case ReadCpu:
@@ -297,7 +368,63 @@ MethodResult h3_method_locked(KernelSharedState& state, AddressSpace&,
     // Exposure, focus and white balance are managed by the host camera.
     // Accept the legacy ISP tuning requests without driving host hardware.
     case Autofocus:
-        return ack(0);
+        if (!valid(0))
+            return { bad_argument, { } };
+        if (!h2) {
+            // The scan table contains up to 17 lens positions and a count.
+            // Reflect the programmed range in the completion notification.
+            const auto& positions = client.sensors[0].parameters[4];
+            if (positions.size() == 18) {
+                const auto count = std::to_integer<unsigned>(positions.back());
+                if (count && count < positions.size()) {
+                    client.focus =
+                        std::to_integer<std::uint8_t>(positions.front());
+                    client.target =
+                        std::to_integer<std::uint8_t>(positions[count / 2]);
+                }
+            }
+            client.focus_frames = 2;
+        }
+        return { success, { } };
+    case SensorInterface:
+    case Torch:
+    case ThermalLimit:
+        return ack(1);
+    case EnableExposure:
+    case MaxFrameRate:
+    case ScalerSharpen:
+        return ack(2);
+    case EdgeColor:
+        return ack(3);
+    case GetColorTemperature:
+        if (scalars.size() != 1 || !input.empty() || !scalar_capacity ||
+            output_capacity)
+            return { bad_argument, { } };
+        return { success, { 5000U } };
+    case SetColorTemperature:
+        return ack(4);
+    case Histogram:
+        return ack(0, 16);
+    case DynamicMetering:
+        return ack(1, 14);
+    case ColorWarmup:
+        return ack(1, 2);
+    case GetTorch:
+        if (!scalars.empty() || !input.empty() || scalar_capacity ||
+            output_capacity < 16)
+            return { bad_argument, { } };
+        return { success, { }, std::vector<std::byte>(16) };
+    case GetRedEye:
+        if (!scalars.empty() || !input.empty() || scalar_capacity ||
+            output_capacity < client.red_eye.size())
+            return { bad_argument, { } };
+        return { success, { },
+            { client.red_eye.begin(), client.red_eye.end() } };
+    case SetRedEye:
+        if (!valid(0, client.red_eye.size()))
+            return { bad_argument, { } };
+        std::copy(input.begin(), input.end(), client.red_eye.begin());
+        return { success, { } };
     case ApplyWindows:
         return ack(h2 ? 0 : 1);
     case ManualExposure:

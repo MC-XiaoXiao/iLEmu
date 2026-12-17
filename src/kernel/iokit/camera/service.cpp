@@ -453,6 +453,25 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         if (!surfaces->transfer_scaled(memory, source, target, rotation, mirror,
                 blit ? &src : nullptr, blit ? &dst : nullptr))
             return MethodResult { iokit_abi::bad_argument, { } };
+        if (const auto dest = surfaces->find(target);
+            dest && dest->valid_nv12()) {
+            auto preview = surfaces->camera_preview(source);
+            if (preview && blit) {
+                if (dst != HostRectangle { 0, 0, dest->width, dest->height })
+                    preview.reset();
+                else {
+                    preview->x = unsigned(src.x);
+                    preview->y = unsigned(src.y);
+                    preview->crop_width = src.width;
+                    preview->crop_height = src.height;
+                }
+            }
+            if (preview) {
+                preview->rotation = rotation;
+                preview->mirror = mirror;
+            }
+            surfaces->set_camera_preview(target, std::move(preview));
+        }
         lock.lock();
         note_isp_transfer_locked(state, source);
         if (callback) {

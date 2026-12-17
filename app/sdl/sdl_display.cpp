@@ -30,6 +30,7 @@
 #include "graphics/gles_renderer.hpp"
 #if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
 #include "app/android_touch_timing.hpp"
+#include "camera_presenter.hpp"
 #include "graphics/gles_work_completion.hpp"
 #endif
 #include "foundation/performance.hpp"
@@ -347,8 +348,19 @@ struct SdlDisplay::Impl {
         }
     }
 #endif
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+    const std::shared_ptr<NativeFrameSignal> frame_signal =
+        std::make_shared<NativeFrameSignal>();
+    std::mutex& frame_mutex { frame_signal->mutex };
+    std::condition_variable& presentation_available { frame_signal->available };
+    const HostSurfaceKey camera_input_key { sdl_presenter_surface_owner,
+        next_sdl_presenter_surface.fetch_add(1, std::memory_order_relaxed) };
+    const HostSurfaceKey camera_output_key { sdl_presenter_surface_owner,
+        next_sdl_presenter_surface.fetch_add(1, std::memory_order_relaxed) };
+#else
     std::mutex frame_mutex;
     std::condition_variable presentation_available;
+#endif
     std::condition_variable presentation_space_available;
     std::condition_variable presentation_idle;
     std::condition_variable cpu_presentation_available;
@@ -1073,7 +1085,7 @@ struct SdlDisplay::Impl {
 
     HostGraphicsDevice::PresentResult present_native_frame(
         const std::shared_ptr<HostGraphicsDevice>& graphics,
-        const QueuedFrame& frame,
+        const QueuedFrame& frame, const std::shared_ptr<HostSurface>& scanout,
         std::chrono::steady_clock::time_point* submitted_at)
     {
         const auto deadline =
@@ -1084,11 +1096,10 @@ struct SdlDisplay::Impl {
             const auto started = std::chrono::steady_clock::now();
             auto* panel = dynamic_cast<PanelPresenter*>(graphics.get());
             const auto result =
-                panel ? panel->present_panel(frame.host_surface,
-                            frame.nominal_period, frame.orientation,
-                            frame.backlight_level, submitted_at)
-                      : graphics->present(
-                            frame.host_surface, frame.nominal_period);
+                panel ? panel->present_panel(scanout, frame.nominal_period,
+                            frame.orientation, frame.backlight_level,
+                            submitted_at)
+                      : graphics->present(scanout, frame.nominal_period);
             if (result != HostGraphicsDevice::PresentResult::Skipped)
                 return result;
             performance.record_native_present_skipped();
@@ -1151,16 +1162,41 @@ struct SdlDisplay::Impl {
 #else
             static_cast<void>(display_period);
 #endif
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+            CameraPresenter camera { frame_signal, camera_input_key,
+                camera_output_key };
+#endif
             std::unique_lock lock { frame_mutex };
             while (true) {
                 presentation_available.wait(lock, [this] {
-                    return presentation_stopping ||
-                           (!pending_native_frames.empty() &&
-                               native_fallback_frames.empty() &&
-                               !native_fallback_active);
+                    if (presentation_stopping)
+                        return true;
+                    if (!native_fallback_frames.empty() ||
+                        native_fallback_active)
+                        return false;
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+                    // Guest transitions always win. A camera exposure may only
+                    // refresh a previously displayed, still leased video plane.
+                    if (!presentation_draining && !queued_frame_count &&
+                        !frame_signal->pending.empty() && last_presented_frame &&
+                        last_presented_frame->presentation_lease &&
+                        last_presented_frame->presentation_lease->camera)
+                        return true;
+#endif
+                    return !pending_native_frames.empty();
                 });
                 if (presentation_stopping)
                     return;
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+                if (pending_native_frames.empty()) {
+                    pending_native_frames.emplace_back(*last_presented_frame);
+                    auto& refresh = pending_native_frames.back();
+                    refresh.panel_refresh = true;
+                    refresh.submitted_at = { };
+                    refresh.native_queued_at = { };
+                    ++queued_frame_count;
+                }
+#endif
 #if defined(__ANDROID__)
                 // Keep the guest's nominal stream identity separate from the
                 // live panel interval. Retarget an armed slot on clock changes.
@@ -1225,8 +1261,13 @@ struct SdlDisplay::Impl {
                                 .count()));
                 }
                 bool prepared { };
+                std::shared_ptr<HostSurface> live;
                 try {
                     prepared = prepare_native_frame(frame);
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+                    if (prepared && graphics)
+                        live = camera.compose(*graphics, frame);
+#endif
                 } catch (...) {
                     // Native staging failures retain the original frame for the
                     // ordered SDL fallback below. The existing fallback path
@@ -1235,7 +1276,8 @@ struct SdlDisplay::Impl {
                 }
                 const auto result =
                     prepared && graphics && frame.host_surface
-                        ? present_native_frame(graphics, frame, submission_time)
+                        ? present_native_frame(graphics, frame,
+                              live ? live : frame.host_surface, submission_time)
                         : HostGraphicsDevice::PresentResult::Failed;
                 if (result == HostGraphicsDevice::PresentResult::Queued) {
                     presented_frames.fetch_add(1, std::memory_order_release);

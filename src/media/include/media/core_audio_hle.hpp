@@ -134,6 +134,7 @@ private:
             std::vector<std::int16_t> mono;
             std::vector<std::byte> buffers;
         } input;
+        std::uint32_t output_planes { 1 };
         std::uint32_t output_buffers { };
         std::uint32_t output_samples { };
         std::uint32_t output_sample_bytes { };

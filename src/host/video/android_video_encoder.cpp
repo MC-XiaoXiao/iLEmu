@@ -24,6 +24,17 @@ namespace {
         {
             if (!config.valid())
                 return { };
+            // Performance hints are optional. A codec can reject a higher
+            // operating point even when it supports the actual frame rate.
+            if (auto realtime = open(config, true))
+                return realtime;
+            return open(config, false);
+        }
+
+    private:
+        static std::unique_ptr<VideoEncoder> open(
+            VideoEncoderConfig config, bool realtime)
+        {
             auto result = std::make_unique<AndroidVideoEncoder>();
             Format format { AMediaFormat_new(), AMediaFormat_delete };
             if (!result->codec_ || !format)
@@ -44,6 +55,13 @@ namespace {
             AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_BIT_RATE,
                 static_cast<std::int32_t>(
                     std::clamp(pixels * 5U, 256000U, 12000000U)));
+            if (realtime) {
+                // Reserve headroom for bursts without changing the media
+                // timeline. The guest still owns sample timing.
+                AMediaFormat_setInt32(format.get(), "priority", 0);
+                AMediaFormat_setFloat(format.get(), "operating-rate", 60.0f);
+                AMediaFormat_setInt32(format.get(), "latency", 0);
+            }
             // AVC Baseline. OMX requires an explicit level with the profile.
             AMediaFormat_setInt32(format.get(), "profile", 1);
             AMediaFormat_setInt32(format.get(), "level",
@@ -63,67 +81,110 @@ namespace {
         std::optional<EncodedVideoFrame> encode(
             std::span<const std::uint8_t> frame, bool force_keyframe) override
         {
-            auto* codec = codec_.get();
-            if (frame.size() != size_)
+            if (submitted_ != received_ || !submit(frame, force_keyframe))
                 return { };
+            return receive(true);
+        }
+
+        bool pipelined() const override { return true; }
+
+        bool submit(
+            std::span<const std::uint8_t> frame, bool force_keyframe) override
+        {
+            auto* codec = codec_.get();
+            if (!codec || frame.size() != size_)
+                return false;
             if (force_keyframe && submitted_) {
                 Format params { AMediaFormat_new(), AMediaFormat_delete };
                 if (!params)
-                    return { };
+                    return false;
                 AMediaFormat_setInt32(params.get(), "request-sync", 0);
                 if (AMediaCodec_setParameters(codec, params.get()) != AMEDIA_OK)
-                    return { };
+                    return false;
             }
             const auto index = AMediaCodec_dequeueInputBuffer(codec, 100000);
             if (index < 0)
-                return { };
+                return false;
             std::size_t capacity = 0;
             const auto input = static_cast<std::size_t>(index);
             auto* data = AMediaCodec_getInputBuffer(codec, input, &capacity);
             if (!data || capacity < size_)
-                return { };
+                return false;
             std::memcpy(data, frame.data(), size_);
-            const auto pts = submitted_++ * 1000000 / 30;
-            if (AMediaCodec_queueInputBuffer(codec, input, 0, size_, pts, 0) !=
-                AMEDIA_OK)
+            if (AMediaCodec_queueInputBuffer(codec, input, 0, size_,
+                    timestamp(submitted_), 0) != AMEDIA_OK)
+                return false;
+            ++submitted_;
+            return true;
+        }
+
+        std::optional<EncodedVideoFrame> receive(bool wait) override
+        {
+            if (!codec_ || received_ == submitted_)
                 return { };
-            std::vector<std::uint8_t> output;
+            auto* codec = codec_.get();
             for (unsigned event = 0; event < 8; ++event) {
                 AMediaCodecBufferInfo info { };
-                const auto out =
-                    AMediaCodec_dequeueOutputBuffer(codec, &info, 250000);
+                const auto out = AMediaCodec_dequeueOutputBuffer(
+                    codec, &info, wait ? 250000 : 0);
                 if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
                     out == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
                     continue;
-                if (out < 0)
+                if (out < 0) {
+                    if (out != AMEDIACODEC_INFO_TRY_AGAIN_LATER || wait)
+                        codec_.reset();
                     return { };
+                }
+                std::size_t capacity = 0;
                 const auto index_out = static_cast<std::size_t>(out);
                 const auto* buffer =
                     AMediaCodec_getOutputBuffer(codec, index_out, &capacity);
                 const auto offset = static_cast<std::size_t>(info.offset);
                 const auto size = static_cast<std::size_t>(info.size);
-                const bool valid = buffer && info.offset >= 0 &&
-                                   info.size > 0 && offset <= capacity &&
-                                   size <= capacity - offset &&
-                                   output.size() + size <= 16U * 1024U * 1024U;
+                // Keep configuration and partial buffers across nonblocking
+                // polls. Do not pair a later frame with a dropped input.
+                const bool config =
+                    info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG;
+                const bool valid =
+                    buffer && info.offset >= 0 && info.size > 0 &&
+                    offset <= capacity && size <= capacity - offset &&
+                    output_.size() + size <= 16U * 1024U * 1024U &&
+                    (config ||
+                        info.presentationTimeUs ==
+                            static_cast<std::int64_t>(timestamp(received_)));
                 if (valid)
-                    output.insert(
-                        output.end(), buffer + offset, buffer + offset + size);
+                    output_.insert(
+                        output_.end(), buffer + offset, buffer + offset + size);
                 AMediaCodec_releaseOutputBuffer(codec, index_out, false);
-                if (!valid)
+                if (!valid) {
+                    codec_.reset();
                     return { };
-                if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG))
-                    return package(output);
+                }
+                if (config ||
+                    (info.flags & AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME))
+                    continue;
+                auto frame = package(output_);
+                output_.clear();
+                if (frame)
+                    ++received_;
+                else
+                    codec_.reset();
+                return frame;
             }
             return { };
         }
 
-    private:
+        static std::uint64_t timestamp(std::uint64_t frame)
+        {
+            return frame * 1000000 / 30;
+        }
+
         std::unique_ptr<AMediaCodec, decltype(&AMediaCodec_delete)> codec_ {
             AMediaCodec_createEncoderByType(mime), AMediaCodec_delete
         };
         std::size_t size_ { };
-        std::uint64_t submitted_ { };
+        std::uint64_t submitted_ { }, received_ { };
+        std::vector<std::uint8_t> output_;
     };
 } // namespace
 

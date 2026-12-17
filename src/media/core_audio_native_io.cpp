@@ -28,7 +28,7 @@ namespace {
     constexpr std::uint32_t unsupported_format = 0x666d743f; // 'fmt?'
     constexpr std::uint32_t stream_format_size = 40;
     constexpr std::uint32_t audio_timestamp_size = 64;
-    constexpr std::uint32_t audio_buffer_list_size = 16;
+    constexpr std::uint32_t max_channels = 32;
     constexpr std::uint32_t maximum_buffer_frame_size = 16384;
     constexpr std::uint32_t device_streams_property = 0x73746d23U; // stm#
     constexpr std::uint32_t stream_format_property = 0x73666d74U; // sfmt
@@ -238,9 +238,8 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                 const auto channels_per_buffer = planar ? 1U : channels;
                 if (memory.read32(size).value_or(0) < stream_format_size ||
                     !std::isfinite(rate) || rate < 4000.0 || rate > 192000.0 ||
-                    tag != 0x6c70636dU || !sample_format ||
-                    (!input && planar && channels != 1U) || channels == 0 ||
-                    channels > 32U || packet_frames != 1U ||
+                    tag != 0x6c70636dU || !sample_format || channels == 0 ||
+                    channels > max_channels || packet_frames != 1U ||
                     frame_bytes != channels_per_buffer * (bits / 8U) ||
                     packet_bytes != frame_bytes) {
                     return unavailable(unsupported_format);
@@ -263,6 +262,7 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                 }
                 format.sample_rate = sample_rate;
                 format.channel_count = channels;
+                format.output_planes = planar ? channels : 1U;
                 format.sample_format = *sample_format;
                 next(NativeFormatQuery::InputStream);
             })) {
@@ -319,12 +319,13 @@ void CoreAudioHle::configure_native_io(
     if (sample_bytes) {
         if (state.output_buffers == 0)
             state.output_buffers =
-                call.allocate_data(audio_buffer_list_size, 4U);
+                call.allocate_data(4U + 12U * max_channels, 4U);
         if (!state.output_samples ||
             state.zero_output_samples.size() < sample_bytes)
             state.output_samples = call.allocate_data(sample_bytes, 16U);
         state.zero_output_samples.assign(sample_bytes, std::byte { });
-        state.captured_output_samples.resize(sample_bytes);
+        state.captured_output_samples.resize(
+            sample_bytes * (state.output_planes > 1 ? 2U : 1U));
     }
     state.output_sample_bytes = sample_bytes;
 

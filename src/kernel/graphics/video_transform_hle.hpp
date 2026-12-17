@@ -141,14 +141,25 @@ private:
                 matrices_, [&](const Matrix& m) { return m == first; })) {
             const HostRectangle region { std::int32_t(left), std::int32_t(top),
                 dst->width, dst->height };
-            return surfaces_->transfer_scaled(
-                memory, source_id_, destination_id, 0, false, &region);
+            if (!surfaces_->transfer_scaled(
+                    memory, source_id_, destination_id, 0, false, &region))
+                return false;
+            auto preview = surfaces_->camera_preview(source_id_);
+            if (preview) {
+                preview->x = unsigned(left);
+                preview->y = unsigned(top);
+                preview->crop_width = dst->width;
+                preview->crop_height = dst->height;
+            }
+            surfaces_->set_camera_preview(destination_id, std::move(preview));
+            return true;
         }
         if (!src->valid_nv12() || !dst->valid_nv12() ||
             src->pixel_format != dst->pixel_format ||
             (std::uint64_t(src->base) + src->allocation_size > dst->base &&
                 std::uint64_t(dst->base) + dst->allocation_size > src->base))
             return false;
+        surfaces_->set_camera_preview(destination_id, std::nullopt);
         return warp_plane(memory, *src, *dst, 0) &&
                warp_plane(memory, *src, *dst, 1);
     }

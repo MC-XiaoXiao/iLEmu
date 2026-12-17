@@ -17,13 +17,16 @@
 #include <span>
 #include <vector>
 
+#include "foundation/camera_input.hpp"
 #include "foundation/file_page_cache.hpp"
 #include "graphics/surface_plane.hpp"
 
 namespace ilemu {
 
 class AddressSpace;
-struct CameraFrameView;
+void decode_nv12_row(const std::byte* row, const std::byte* uv,
+    std::span<std::uint32_t> pixels, bool full_range);
+
 class HostSurface;
 class GlesRendererOwner;
 struct SurfaceCpuReadback;
@@ -258,6 +261,12 @@ public:
     // writable GLES target and is materialized only for visible video buffers.
     [[nodiscard]] std::shared_ptr<HostSurface> video_scanout(
         AddressSpace& memory, std::uint32_t id) const;
+    void set_camera_preview(
+        std::uint32_t id, std::optional<CameraPreview>) const;
+    [[nodiscard]] std::optional<CameraPreview> camera_preview(
+        std::uint32_t id) const;
+    [[nodiscard]] std::optional<CameraPreview> camera_source_at(
+        std::uint32_t luma, unsigned width, unsigned height) const;
     [[nodiscard]] bool write_camera_frame(AddressSpace& memory, std::uint32_t id,
         const CameraFrameView& frame, unsigned rotation) const;
     [[nodiscard]] bool write_argb(AddressSpace& memory, std::uint32_t id,
@@ -289,6 +298,7 @@ private:
         std::uint64_t guest_gpu_generation { };
         std::shared_ptr<GlesRendererOwner> video_owner;
         std::shared_ptr<HostSurface> video_surface;
+        std::optional<CameraPreview> preview;
         // Nonzero only when the entire host CPU image matched the guest.
         std::uint64_t matching_cpu_generation { };
     };

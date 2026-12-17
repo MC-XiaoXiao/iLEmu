@@ -544,19 +544,26 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
 
     const auto stack_pointer = registration.stack + callback_stack_size -
                                callback_stack_argument_space;
-    const auto output_ready =
-        !has_output ||
-        (registration.memory->copy_in(
-             registration.output_samples, registration.zero_output_samples) &&
-            registration.memory->write32(registration.output_buffers, 1U) &&
-            registration.memory->write32(registration.output_buffers + 4U,
-                registration.native
-                    ? registration.channel_count
-                    : device_channel_count(device->identifier)) &&
-            registration.memory->write32(registration.output_buffers + 8U,
-                registration.output_sample_bytes) &&
-            registration.memory->write32(registration.output_buffers + 12U,
-                registration.output_samples));
+    bool output_ready = true;
+    if (has_output) {
+        const auto planes = registration.output_planes;
+        const auto channels = registration.native
+                                  ? registration.channel_count
+                                  : device_channel_count(device->identifier);
+        const auto plane_bytes = registration.output_sample_bytes / planes;
+        output_ready =
+            registration.memory->copy_in(registration.output_samples,
+                registration.zero_output_samples) &&
+            registration.memory->write32(registration.output_buffers, planes);
+        for (std::uint32_t i = 0; output_ready && i < planes; ++i) {
+            const auto entry = registration.output_buffers + 4U + 12U * i;
+            output_ready =
+                registration.memory->write32(entry, channels / planes) &&
+                registration.memory->write32(entry + 4U, plane_bytes) &&
+                registration.memory->write32(
+                    entry + 8U, registration.output_samples + i * plane_bytes);
+        }
+    }
     bool input_ready = true;
     if (has_input) {
         auto& input = registration.input;
@@ -688,15 +695,18 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     if (!native && device == nullptr)
         return;
 
-    const auto produced = registration->output_sample_bytes
-                              ? call.memory()
-                                    .read32(registration->output_buffers + 8U)
-                                    .value_or(0)
-                              : 0U;
+    const auto planes = registration->output_planes;
+    const auto plane_bytes = registration->output_sample_bytes / planes;
+    auto produced = plane_bytes;
+    for (std::uint32_t i = 0; produced && i < planes; ++i) {
+        produced = std::min(
+            produced, call.memory()
+                          .read32(registration->output_buffers + 8U + 12U * i)
+                          .value_or(0));
+    }
     const auto sample_bytes = registration->sample_format.bytes_per_sample();
-    const auto byte_count =
-        std::min(produced, registration->output_sample_bytes) &
-        ~(sample_bytes - 1U);
+    produced -= produced % sample_bytes;
+    const auto byte_count = produced * planes;
     AudioPlayResult result;
     std::uint32_t peak = 0;
     const auto applied_gain = native
@@ -705,7 +715,22 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     if (byte_count != 0) {
         auto bytes = std::span { registration->captured_output_samples }.first(
             byte_count);
-        if (call.memory().copy_out(registration->output_samples, bytes)) {
+        // Native IOProcs may return a separate PCM buffer for each channel.
+        // The host sink consumes interleaved samples, including short writes.
+        auto source =
+            planes == 1
+                ? bytes
+                : std::span { registration->captured_output_samples }.last(
+                      registration->output_sample_bytes);
+        if (call.memory().copy_out(registration->output_samples, source)) {
+            if (planes > 1) {
+                for (std::uint32_t i = 0; i < planes; ++i) {
+                    for (std::uint32_t j = 0; j < produced; j += sample_bytes)
+                        std::memcpy(
+                            bytes.data() + j * planes + i * sample_bytes,
+                            source.data() + i * plane_bytes + j, sample_bytes);
+                }
+            }
             const auto audible = std::any_of(bytes.begin(), bytes.end(),
                 [](std::byte value) { return value != std::byte { }; });
             const auto service_source_active =

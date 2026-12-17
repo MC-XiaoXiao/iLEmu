@@ -37,6 +37,19 @@ public:
     [[nodiscard]] virtual std::optional<EncodedVideoFrame> encode(
         std::span<const std::uint8_t> nv12, bool force_keyframe = false) = 0;
 
+    // A pipelined encoder copies the input before returning from submit.
+    // receive(false) polls the oldest outstanding access unit. A failed
+    // blocking receive after a successful submit invalidates the session.
+    [[nodiscard]] virtual bool pipelined() const { return false; }
+    [[nodiscard]] virtual bool submit(std::span<const std::uint8_t>, bool)
+    {
+        return false;
+    }
+    [[nodiscard]] virtual std::optional<EncodedVideoFrame> receive(bool)
+    {
+        return { };
+    }
+
 protected:
     [[nodiscard]] std::optional<EncodedVideoFrame> package(
         std::span<const std::uint8_t> annex_b);

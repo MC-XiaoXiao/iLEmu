@@ -810,6 +810,7 @@ void HostSurface::replace_cpu_region(
                     descriptor_.width +
                 static_cast<std::uint32_t>(rectangle.x));
     }
+    camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
@@ -854,6 +855,19 @@ std::vector<HostRectangle> HostSurface::damage_since(
     return result;
 }
 
+void HostSurface::set_camera_scanout(
+    std::shared_ptr<const CameraScanout> camera)
+{
+    std::lock_guard lock { mutex_ };
+    camera_scanout_ = std::move(camera);
+}
+
+std::shared_ptr<const CameraScanout> HostSurface::camera_scanout() const
+{
+    std::lock_guard lock { mutex_ };
+    return camera_scanout_;
+}
+
 std::uint64_t HostSurface::mark_gpu_write()
 {
     return mark_gpu_write(
@@ -869,6 +883,7 @@ std::uint64_t HostSurface::mark_gpu_write(HostRectangle damage)
 std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
+    camera_scanout_.reset();
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -907,6 +922,7 @@ void HostSurface::release_presentation_lease()
 
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
+    camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });

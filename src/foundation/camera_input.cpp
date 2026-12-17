@@ -24,8 +24,11 @@ namespace {
         bool failed { };
         std::uint64_t published { };
         Clock::time_point received { };
-        std::array<std::shared_ptr<CameraFrameView>, 3> slots;
+        // The ISP, display and encoder can each pin a different exposure.
+        // Allocate slots on demand and leave one free for the producer.
+        std::array<std::shared_ptr<CameraFrameView>, 7> slots;
         CameraFrameSnapshot latest;
+        std::vector<std::weak_ptr<CameraInput::FrameHandler>> listeners;
     };
 }
 
@@ -220,14 +223,41 @@ bool CameraInput::publish_nv12(CameraFacing f, unsigned w, unsigned h,
     slot->timestamp_ns = timestamp;
     slot->bytes.resize(w * h * 3 / 2);
     auto* out = slot->bytes.data();
-    for (unsigned i = 0; i < h; ++i)
-        std::memcpy(out + i * w, y.data() + std::size_t(i) * ys, w);
+    const auto copy_rows = [w](std::uint8_t* dst, const std::uint8_t* src,
+                               unsigned pitch, unsigned rows) {
+        if (pitch == w) {
+            std::memcpy(dst, src, std::size_t(w) * rows);
+            return;
+        }
+        for (unsigned i = 0; i < rows; ++i)
+            std::memcpy(dst + i * w, src + std::size_t(i) * pitch, w);
+    };
+    copy_rows(out, y.data(), ys, h);
     out += w * h;
-    for (unsigned i = 0; i < h / 2; ++i) {
-        const auto offset = std::size_t(i) * stride;
-        for (unsigned x = 0; x < w / 2; ++x) {
-            *out++ = u[offset + x * step];
-            *out++ = v[offset + x * step];
+    // Camera2 often returns two views of the same interleaved plane.
+    // Only use the full row if it fits the first view, including its
+    // possibly unpadded last byte. Keep independent and planar views valid.
+    const auto required = std::uint64_t(h / 2 - 1) * stride + w;
+    if (step == 2 && stride >= w && u.size() >= required &&
+        u.data() + 1 == v.data()) {
+        copy_rows(out, u.data(), stride, h / 2);
+    } else if (step == 2 && stride >= w && v.size() >= required &&
+               v.data() + 1 == u.data()) {
+        for (unsigned i = 0; i < h / 2; ++i) {
+            const auto* in = v.data() + std::size_t(i) * stride;
+            for (unsigned x = 0; x < w; x += 2) {
+                out[x] = in[x + 1];
+                out[x + 1] = in[x];
+            }
+            out += w;
+        }
+    } else {
+        for (unsigned i = 0; i < h / 2; ++i) {
+            const auto offset = std::size_t(i) * stride;
+            for (unsigned x = 0; x < w / 2; ++x) {
+                *out++ = u[offset + x * step];
+                *out++ = v[offset + x * step];
+            }
         }
     }
     lock.lock();
@@ -238,8 +268,30 @@ bool CameraInput::publish_nv12(CameraFacing f, unsigned w, unsigned h,
     ch.failed = false;
     slot->sequence = ++ch.published;
     ch.received = Clock::now();
-    ch.latest = std::move(slot);
+    ch.latest = slot;
+    if (!ch.listeners.empty()) {
+        std::vector<std::shared_ptr<FrameHandler>> handlers;
+        for (auto& weak : ch.listeners)
+            if (auto listener = weak.lock())
+                handlers.push_back(std::move(listener));
+        lock.unlock();
+        for (auto& handler : handlers)
+            (*handler)(slot);
+    }
     return true;
+}
+
+std::shared_ptr<void> CameraInput::subscribe(
+    CameraFacing facing, FrameHandler handler)
+{
+    if (facing >= CameraFacing::Count || !handler)
+        return { };
+    auto subscriber = std::make_shared<FrameHandler>(std::move(handler));
+    std::lock_guard lock { state_->mutex };
+    auto& listeners = state_->channels[index(facing)].listeners;
+    std::erase_if(listeners, [](const auto& weak) { return weak.expired(); });
+    listeners.emplace_back(subscriber);
+    return subscriber;
 }
 
 void CameraInput::clear_frames(CameraFacing f, bool failed)

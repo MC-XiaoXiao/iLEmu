@@ -33,10 +33,11 @@
 #include "graphics/presentation_tracker.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "surface_plane_reader.hpp"
-#include "video_transform_hle.hpp"
 #include "surface_transport_hle.hpp"
+#include "video_transform_hle.hpp"
 
 namespace ilemu {
 namespace {
@@ -158,6 +159,8 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
     register_property_symbols(surface_transport::io_surface_client);
     SurfacePlaneReader::register_symbols(registry);
     VideoTransform::install(registry, surfaces_);
+    registry.register_guest_function(
+        std::string { core_foundation_image }, "_CFDataCreate");
     registry.register_guest_function(
         std::string { core_foundation_image }, "_CFDictionaryGetValue");
     registry.register_guest_function(
@@ -1152,6 +1155,37 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         import_buffer(call, *buffer, true);
     } else if (operation == "Unlock" || operation == "UnlockPlane") {
         import_buffer(call, *buffer, false);
+    } else if ((operation == "CopyValue" || operation == "RemoveValue") &&
+               shared_state_ &&
+               shared_state_->camera_profile.isp_generation ==
+                   CameraIspGeneration::H3 &&
+               call.objc_string_argument(1, 64) == "H3ISPFrameMetaData") {
+        const auto surface = surfaces_->find(buffer->id);
+        if (!surface)
+            return call.set_return(0);
+        const auto bytes =
+            kernel_iokit::camera::h3_metadata(*shared_state_, call.process_id(),
+                buffer->id, surface->provenance.publication_sequence,
+                operation == "RemoveValue");
+        // Use per-call guest stack storage only until CFDataCreate copies
+        // the bytes. The native receiver releases the returned object.
+        auto& regs = call.cpu().registers();
+        const auto sp = regs[13];
+        const auto size = static_cast<std::uint32_t>(bytes.size());
+        if (!size || sp < size || !call.memory().copy_to_user(sp - size, bytes))
+            return call.set_return(0);
+        regs[13] = sp - size;
+        regs[0] = 0;
+        regs[1] = sp - size;
+        regs[2] = size;
+        if (!call.call_guest_function(
+                "_CFDataCreate", [sp](UserlandHleCall& result) {
+                    result.cpu().registers()[13] = sp;
+                    result.set_return(result.argument(0));
+                })) {
+            regs[13] = sp;
+            call.set_return(0);
+        }
     } else if (operation == "CopyAllValues") {
         // The transport has no stored attachments yet. Return a retained,
         // empty firmware CFDictionary so native CoreVideo can enumerate it.

@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "gles_camera_scanout.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -88,6 +89,8 @@ namespace {
     struct Backend {
         std::atomic_bool retiring { false };
         std::unique_ptr<GlesProgramRenderer> renderer;
+        std::shared_ptr<const CameraScanout> camera;
+        GlesRenderTargetKey camera_target { };
     };
 
     struct CommandScheduling {
@@ -636,6 +639,7 @@ namespace {
         std::shared_ptr<HostSurfacePresentationLease> frame_lease;
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
+        std::shared_ptr<const CameraScanout> camera;
         GlesProgramState::Program program;
         GlesRasterState raster;
         GlesPreparedTextures textures;
@@ -1183,6 +1187,11 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     prepared->packet = snapshot(
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface);
+#if defined(__ANDROID__)
+    if (native_target)
+        prepared->packet->camera =
+            camera_quad(frame, draw, mode, raster, surfaces);
+#endif
     prepared->inputs_ready = !read_target && draw.color_outputs.empty() &&
                              !prepared->packet->textures.needs_capture();
     return prepared;
@@ -1332,10 +1341,19 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         auto result = state_->executor->submit_host(
             0,
             [backend = state_->backend, packet = draw->packet](DisplayFrame&) {
-                if (packet->shared_target)
-                    return backend->renderer->draw_shared_target(packet->frame,
-                        packet->target, packet->draw, packet->mode,
-                        packet->raster, packet->shared_target);
+                // A programmable draw can replace any fragment. Only the
+                // last successful full camera quad can authorize a refresh.
+                backend->camera.reset();
+                if (packet->shared_target) {
+                    const auto ok = backend->renderer->draw_shared_target(
+                        packet->frame, packet->target, packet->draw,
+                        packet->mode, packet->raster, packet->shared_target);
+                    if (ok && packet->camera) {
+                        backend->camera = packet->camera;
+                        backend->camera_target = packet->target;
+                    }
+                    return ok;
+                }
                 return backend->renderer->draw(packet->frame, packet->target,
                     packet->draw, packet->mode, packet->raster);
             },
@@ -1408,10 +1426,16 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             renderer = std::move(invalidate_renderer)](DisplayFrame& frame) {
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
+            auto camera = std::move(backend->camera);
             if (!backend->renderer->readback(frame, target))
                 return false;
-            if (frame.host_surface)
-                return frame.host_surface == surface;
+            if (frame.host_surface) {
+                if (frame.host_surface != surface)
+                    return false;
+                if (camera && backend->camera_target == target)
+                    surface->set_camera_scanout(std::move(camera));
+                return true;
+            }
             if (renderer)
                 renderer->invalidate(target);
             return true;

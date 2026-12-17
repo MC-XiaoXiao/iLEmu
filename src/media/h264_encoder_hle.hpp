@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include "media/core_media_hle.hpp"
+
 namespace ilemu {
 class UserlandHleRegistry;
-void register_h264_encoder_hle(UserlandHleRegistry& registry);
+void register_h264_encoder_hle(
+    UserlandHleRegistry&, CoreMediaHle::CameraSource);
 } // namespace ilemu

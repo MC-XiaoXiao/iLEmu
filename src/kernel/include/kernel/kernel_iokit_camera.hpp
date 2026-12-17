@@ -71,6 +71,12 @@ namespace kernel_iokit::camera {
         std::uint32_t receive_size, std::uint32_t connection_object,
         std::uint32_t local_port);
 
+    // H3 publishes capture metadata on the image instead of a separate
+    // buffer. Only its owning connection can supply or remove the attachment.
+    [[nodiscard]] std::vector<std::byte> h3_metadata(KernelSharedState& state,
+        std::uint32_t pid, std::uint32_t surface, std::uint64_t publication,
+        bool remove);
+
     // The caller holds KernelSharedState::mach_mutex.
     [[nodiscard]] std::optional<std::uint64_t> next_capture_deadline_locked(
         const KernelSharedState& state);

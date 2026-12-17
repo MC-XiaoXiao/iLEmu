@@ -7,6 +7,7 @@
 #include "foundation/cpu.hpp"
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
+#include "graphics/camera_scanout.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/surface_store.hpp"
@@ -37,6 +38,7 @@ struct MobileFramebufferHle::NativeSubmission {
         std::vector<HostRectangle> damage;
         std::uint32_t background { };
         bool single_panel_layer { };
+        bool capture_overlay { };
 
         bool opaque_panel(const HostRectangle& full) const
         {
@@ -84,12 +86,27 @@ struct MobileFramebufferHle::NativeSubmission {
             for (const auto rectangle : damage)
                 if (!encoder->fill(target, rectangle, background))
                     return false;
-            for (const auto& copy : copies)
-                if (!encoder->copy(copy.source, target, copy.source_rectangle,
-                        copy.destination_rectangle,
+            const auto& camera = target_lease->camera;
+            if (capture_overlay && !encoder->fill(camera->overlay, full, 0))
+                return false;
+            for (const auto& copy : copies) {
+                // A live camera always has full damage and exactly one
+                // bottom video plane. Save the graphics independently so
+                // the native panel can resample it between guest swaps.
+                const bool graphics = camera && &copy != &copies.front();
+                if (graphics && !capture_overlay)
+                    continue;
+                if (!encoder->copy(copy.source,
+                        graphics ? camera->overlay : target,
+                        copy.source_rectangle, copy.destination_rectangle,
                         HostCompositeMode::PremultipliedSourceOver, 0xffU,
                         HostFilter::Nearest, copy.rotation, copy.clip))
                     return false;
+            }
+            if (camera && camera->overlay &&
+                !encoder->copy(camera->overlay, target, full, full,
+                    HostCompositeMode::PremultipliedSourceOver))
+                return false;
             return encoder->submit(PerfSubmitReason::Compositor);
         }
     };
@@ -461,6 +478,20 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         publish_native_scanout(call);
         return SubmissionResult::Submitted;
     }
+    std::optional<CameraPreview> preview;
+#if defined(__ANDROID__)
+    if (!prepared_layers.empty() && prepared_layers.front().video &&
+        prepared_layers.front().rotation != HostRotation::FlipVertical &&
+        (prepared_layers.size() == 1 || !prepared_layers[1].video) &&
+        host_graphics_->native_presentation_available()) {
+        preview = surface_store_->camera_preview(
+            prepared_layers.front().state.surface_id);
+        if (preview && !preview->lease.expired())
+            damage.assign(1, full_display);
+        else
+            preview.reset();
+    }
+#endif
     const auto copy_capacity = prepared_layers.size() * damage.size();
     const auto check_boot_handoff = display_->showing_boot_logo();
     const auto scanout_bytes = check_boot_handoff
@@ -496,6 +527,54 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         return SubmissionResult::Failed;
     work->target_lease = make_host_surface_presentation_lease(
         work->target, composition_lifetime_);
+#if defined(__ANDROID__)
+    if (prepared_layers.size() == 1 && !prepared_layers.front().video) {
+        const auto& panel = prepared_layers.front();
+        if (panel.rotation == HostRotation::Identity &&
+            panel.source_rectangle == full_display &&
+            panel.destination_rectangle == full_display) {
+            const auto camera = panel.source->camera_scanout();
+            if (camera && !camera->preview.lease.expired()) {
+                work->target_lease->camera = camera;
+                damage.assign(1, full_display);
+            }
+        }
+    }
+#endif
+    if (preview) {
+        const auto& video = prepared_layers.front();
+        const auto size = video.source->descriptor();
+        auto camera = std::make_shared<CameraScanout>(
+            CameraScanout { *preview, size.width, size.height,
+                video.source_rectangle, video.destination_rectangle,
+                video.rotation, background_argb_, { }, { } });
+        const auto previous = scanout_lease_ ? scanout_lease_->camera : nullptr;
+        // Reuse the frozen controls only while every graphics plane still
+        // has the same identity, geometry and content generation.
+        const bool unchanged =
+            previous && previous->overlay &&
+            submitted_layers_.size() == prepared_layers.size() &&
+            std::all_of(prepared_layers.begin() + 1, prepared_layers.end(),
+                [&](const PreparedLayer& layer) {
+                    const auto it = submitted_layers_.find(layer.order);
+                    return it != submitted_layers_.end() &&
+                           it->second.state == layer.state &&
+                           it->second.surface_key == layer.source->key() &&
+                           it->second.generation == layer.generation;
+                });
+        if (unchanged) {
+            camera->overlay = previous->overlay;
+            camera->overlay_lease = previous->overlay_lease;
+        } else {
+            camera->overlay = acquire_composition_surface();
+            if (!camera->overlay)
+                return SubmissionResult::Failed;
+            camera->overlay_lease = make_host_surface_presentation_lease(
+                camera->overlay, composition_lifetime_);
+            work->capture_overlay = true;
+        }
+        work->target_lease->camera = std::move(camera);
+    }
     // Full damage starts by clearing every pixel. Only partial updates
     // need to preserve the previously published scanout.
     if (scanout_contents_valid_ && !(damage.size() == 1 && damage.front() == full_display)) {

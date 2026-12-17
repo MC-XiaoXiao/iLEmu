@@ -21,10 +21,10 @@ namespace {
     };
 } // namespace
 
-CoreMediaHle::CoreMediaHle(UserlandHleRegistry& registry)
+CoreMediaHle::CoreMediaHle(UserlandHleRegistry& registry, CameraSource source)
 {
     register_vxd390_video_hle(registry);
-    register_h264_encoder_hle(registry);
+    register_h264_encoder_hle(registry, std::move(source));
     registry.register_function(std::string { core_media_image },
         "_CMSessionMgrCopyDeviceRouteForAudioCategory",
         &CoreMediaHle::copy_device_route_for_audio_category);
