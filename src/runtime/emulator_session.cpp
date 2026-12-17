@@ -76,6 +76,7 @@
 
 #include "debug/gdb_rsp.hpp"
 #include "device_state/darwin_configuration.hpp"
+#include "device_state/factory_data_volume.hpp"
 #include "device_state/legacy_application_containers.hpp"
 #include "device_state/lockdown_state.hpp"
 #include "device_state/network_preferences.hpp"
@@ -309,6 +310,7 @@ void EmulatorSession::run()
     device.input.system_gestures.unlock_interaction =
         darwin_configuration.unlock_interaction;
     const auto& darwin_version = darwin_configuration.version;
+    prepare_factory_data_volume(rootfs);
     try {
         prepare_legacy_application_containers(rootfs, darwin_version);
     } catch (const std::runtime_error& error) {

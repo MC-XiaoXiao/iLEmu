@@ -8,6 +8,7 @@ add_library(ilemu_device_state STATIC
     darwin_firmware_identity.cpp
     darwin_configuration.cpp
     darwin_kernel_identity.cpp
+    factory_data_volume.cpp
     graphics_services_capabilities.cpp
     launchd_job_catalog.cpp
     legacy_application_containers.cpp
