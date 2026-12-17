@@ -577,10 +577,12 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         if (selector == 0U || selector == 1U) {
             const bool started = selector == 0U;
             state.iokit_hid_connections[connection_object].started = started;
-            if (state.darwin_version == DarwinGeneration::IphoneOs1 &&
-                service_port == state.ambient_light_hid_service) {
-                // The legacy HID session opens/closes the ALS user client
-                // and sets ReportInterval, without IOHIDALSContinuousMode.
+            if (service_port == state.ambient_light_hid_service &&
+                state.darwin_version >= DarwinGeneration::IphoneOs1 &&
+                state.darwin_version <= DarwinGeneration::Ios5) {
+                // Through iOS 5 the ALS client starts sampling on open and
+                // controls the cadence with ReportInterval. iOS 6 and later
+                // explicitly request IOHIDALSContinuousMode instead.
                 state.ambient_light_input.set_continuous(
                     started, state.clock.now());
                 state.note_kernel_event_transition();
