@@ -56,16 +56,14 @@ ExecutionMemory::instruction_model_identity() const noexcept
 execution::ThumbArithmeticProfile
 ExecutionMemory::thumb_arithmetic_profile() const noexcept
 {
-    return impl_->model_.unpredictable_instruction_policy() ==
-                   ArmUnpredictableInstructionPolicy::CortexA8
+    return permits_thumb_stack_pointer(impl_->model_.unpredictable_instruction_policy())
                ? execution::ThumbArithmeticProfile::GeneralPurposeStackPointer
                : execution::ThumbArithmeticProfile::Architectural;
 }
 execution::ThumbMemoryProfile
 ExecutionMemory::thumb_memory_profile() const noexcept
 {
-    return impl_->model_.unpredictable_instruction_policy() ==
-                   ArmUnpredictableInstructionPolicy::CortexA8
+    return permits_thumb_stack_pointer(impl_->model_.unpredictable_instruction_policy())
                ? execution::ThumbMemoryProfile::StackPointerIndex
                : execution::ThumbMemoryProfile::Architectural;
 }

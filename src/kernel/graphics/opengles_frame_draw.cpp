@@ -107,7 +107,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         pending_frame_draws_.size() >= max_pending_frame_draws)
         return std::nullopt;
     const auto& prior = pending_frame_draws_.back();
-    if (prior->cancelled || prior->issuer != call.cpu().processor_id() ||
+    if (prior->cancelled || prior->issuer != draw_issuer(call) ||
         prior->result->ready() || !prior->binding.host_surface ||
         pending_program_target_)
         return std::nullopt;
@@ -220,7 +220,7 @@ try {
     pending->binding = binding;
     pending->indexed = indexed;
     pending->owner = renderer_owner_;
-    pending->issuer = call.cpu().processor_id();
+    pending->issuer = draw_issuer(call);
     pending->context = context.identity;
     pending->framebuffer = context.bound_framebuffer;
     pending->draw_surface = thread(call).draw_surface;

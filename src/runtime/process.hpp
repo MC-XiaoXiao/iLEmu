@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -165,7 +166,7 @@ struct Runtime {
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
-    std::optional<std::uint32_t> native_compute_thread;
+    std::bitset<maximum_guest_threads> native_compute_threads;
     std::size_t native_retry_slot { };
     std::uint32_t last_native_runner_pid { };
 
@@ -192,7 +193,7 @@ struct Runtime {
         precompile_tasks.clear();
         resume_after_execution_prepare = false;
         reported_native_runner = false;
-        native_compute_thread.reset();
+        native_compute_threads.reset();
         native_retry_slot = 0;
         set_image_activation_pending(false);
         activation_release_deadline.reset();

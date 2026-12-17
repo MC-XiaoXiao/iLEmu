@@ -178,7 +178,11 @@ typedef struct {
     uint32_t extensions;
 } IlemuA32HelloV2;
 
-enum { ILEMU_A32_EXT_MAP_DATA = 1 }; /* MAP_DATA and REPAIR_MAP_RANGE */
+enum {
+    ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
+    /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
+    ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+};
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
  * PULL returns size bytes in the reply. MAP and PROTECT use protection bits.

@@ -18,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,8 +31,11 @@ public:
     static constexpr auto checkpoint_interval = std::chrono::milliseconds { 4 };
     static constexpr auto headless_stop_poll = std::chrono::milliseconds { 20 };
 
-    NativeProcessRuntime(Output& output, std::size_t processor_count)
-        : output_ { output }, processor_threads_(processor_count) { }
+    NativeProcessRuntime(Output& output, std::size_t processor_count, bool time_turns = false,
+        std::size_t host_concurrency = std::thread::hardware_concurrency())
+        : output_ { output }, processor_threads_(processor_count),
+          timings_(time_turns ? execution::NativeDispatch::capacity : 0),
+          host_concurrency_ { std::max<std::size_t>(1, host_concurrency) } { }
 
     // Return only an unactivated UP reservation. The next admit rebuilds
     // dispatch_ and the ordinary commit path never sees this token.
@@ -99,7 +103,6 @@ public:
         std::optional<XnuThreadId>& handoff,
         GuestDispatchPolicy& dispatch_policy, const GuestDispatchObservation& observation,
         const RuntimeIndex& runtimes_by_pid,
-        std::span<const std::unique_ptr<Runtime>> runtimes,
         std::vector<XnuScheduledSlice>& batch)
     {
         dispatch_.clear();
@@ -121,52 +124,47 @@ public:
         if (!first || first->pending_exec || first->kernel->process().exited)
             return;
 
-        // Mach processor numbers identify guest contexts for traps. Let
-        // Linux multiplex every queued sibling, even on a single host CPU.
-        if (scheduler.process_runnable_count(thread->process) > 1) {
-            scheduler.queued_threads_by_age(thread->process, candidates_);
-            for (const auto peer : candidates_)
-                admit_one(scheduler, peer, batch);
+        // Keep cold and syscall-heavy turns on immediate SVC dispatch.
+        // Only overlap threads that have consumed a native watchdog slice.
+        if (!first->native_compute_threads.test(thread->thread))
             return;
-        }
-        // Cold page repair and short RPC bursts are faster with direct
-        // dispatch. Only overlap VMs whose runnable thread has actually
-        // consumed a watchdog interval in native code.
-        if (first->native_compute_thread != thread->thread ||
-            first->memory->native_has_writable_aliases())
+        const auto leader = batch.front().processor;
+        const auto width = processor_threads_.size();
+        const bool siblings = scheduler.process_runnable_count(thread->process) > 1;
+        if (!siblings && first->memory->native_has_writable_aliases())
             return;
 
-        // One coordinator channel owns a VM lease. Never issue two leases
-        // for a single VM or overlap snapshots with writable aliases.
-        candidates_.clear();
-        address_spaces_.clear();
-        address_spaces_.push_back(first->memory.get());
-        for (const auto& runtime : runtimes) {
-            const auto& process = runtime->kernel->process();
-            if (!runtime->native_compute_thread || process.pid == thread->process ||
-                process.exited || runtime->pending_exec ||
-                scheduler.process_runnable_count(process.pid) != 1 ||
-                runtime->memory->native_has_writable_aliases())
+        // Native reservations share virtual processors until serial commit.
+        // Cycle over the bound queues until a full pass finds no compute peer.
+        // Siblings borrow one lease, independent VMs need one channel each.
+        const auto limit = siblings ? maximum_guest_threads :
+            std::min(host_concurrency_, std::size_t { execution::NativeDispatch::capacity });
+        auto processor = leader;
+        std::size_t missed = 0;
+        while (batch.size() < limit && missed < width && scheduler.runnable_count()) {
+            processor = (processor + 1) % width;
+            ++missed;
+            const auto peer = scheduler.peek_matching_for_processor(processor,
+                [&](XnuThreadId candidate) {
+                    if (siblings)
+                        return candidate.process == thread->process &&
+                            first->native_compute_threads.test(candidate.thread);
+                    const auto* other = runtimes_by_pid.find(candidate.process);
+                    return other && other != first && !other->pending_exec &&
+                        !other->kernel->process().exited &&
+                        other->native_compute_threads.test(candidate.thread) &&
+                        scheduler.process_runnable_count(candidate.process) == 1 &&
+                        !other->memory->native_has_writable_aliases() &&
+                        std::ranges::none_of(batch, [&](const auto& slice) {
+                            return runtimes_by_pid.find(slice.thread.process)->memory == other->memory;
+                        });
+                });
+            if (!peer)
                 continue;
-            const XnuThreadId candidate { process.pid, *runtime->native_compute_thread };
-            const auto info = scheduler.info(candidate);
-            if (!info || info->state != XnuThreadState::Runnable ||
-                std::ranges::find(address_spaces_, runtime->memory.get()) != address_spaces_.end())
-                continue;
-            address_spaces_.push_back(runtime->memory.get());
-            candidates_.push_back(candidate);
-        }
-        if (candidates_.empty())
-            return;
-
-        // Grow before reservation so a failed host thread creation leaves
-        // the remaining guests queued with their original FIFO age.
-        const auto available = coordinator.ensure_channels(address_spaces_.size());
-        while (batch.size() < available && batch.size() < address_spaces_.size()) {
-            const auto ready = scheduler.oldest_runnable_thread(
-                std::span<const XnuThreadId> { candidates_ });
-            if (!ready || !admit_one(scheduler, *ready, batch))
+            if (!siblings && coordinator.ensure_channels(batch.size() + 1) <= batch.size())
                 break;
+            if (admit_one(scheduler, *peer, batch, processor))
+                missed = 0;
         }
     }
 
@@ -226,6 +224,7 @@ public:
                 performance_counters().record_svc();
                 continue;
             case Stop::Timeout:
+                dispatch_[i].watchdog_expired = true;
                 request.result.host_yielded = true;
                 continue;
             case Stop::Breakpoint:
@@ -323,6 +322,23 @@ public:
         low_address_assisted_instructions_ += instructions;
     }
 
+    void report_turn(std::uint32_t pid, const GuestExecutionRequest& request) const
+    {
+        const auto& t = *request.native_dispatch->timing;
+        if (t.wall <= std::chrono::milliseconds { 20 })
+            return;
+        std::ostringstream message;
+        message << "[perf] native-a32-turn pid=" << pid << " pc=0x" << std::hex << t.pc
+                << std::dec << " wall_us=" << t.wall.count() / 1000
+                << " thread_cpu_us=" << request.cpu_time_ns / 1000
+                << " startup_us=" << t.startup.count() / 1000
+                << " refresh_us=" << t.refresh.count() / 1000
+                << " run_ipc_us=" << t.run_ipc.count() / 1000
+                << " publish_us=" << t.publish.count() / 1000
+                << " assist_insns=" << t.assist_insns << " mirrors=" << t.mirrors;
+        output_.line(message.str());
+    }
+
     void report() const
     {
         output_.marker("[native-a32] parallel-host-batches=" +
@@ -335,16 +351,20 @@ public:
 
 private:
     bool admit_one(XnuScheduler& scheduler, XnuThreadId thread,
-        std::vector<XnuScheduledSlice>& batch)
+        std::vector<XnuScheduledSlice>& batch, std::optional<std::size_t> lane = {})
     {
         const auto info = scheduler.info(thread);
         if (!info)
             return false;
-        const auto processor = info->bound_processor.value_or(next_processor_);
+        const auto processor = lane.value_or(info->bound_processor.value_or(next_processor_));
         const auto scheduled = scheduler.reserve_native_slice(processor, thread);
         if (!scheduled)
             return false;
         auto& dispatch = dispatch_.emplace_back();
+        if (!timings_.empty()) {
+            timings_[batch.size()] = {};
+            dispatch.timing = &timings_[batch.size()];
+        }
         // A serial VM can retain the carrier across Mach thread switches.
         // The guest registers and TLS still come from the scheduled thread.
         dispatch.slot = processor_threads_.size() == 1 ? 0 : thread.thread;
@@ -356,8 +376,8 @@ private:
 
     Output& output_;
     std::vector<std::optional<XnuThreadId>> processor_threads_;
-    std::vector<XnuThreadId> candidates_;
-    std::vector<const AddressSpace*> address_spaces_;
+    std::vector<execution::NativeTurnTiming> timings_;
+    const std::size_t host_concurrency_;
     std::vector<execution::NativeDispatch> dispatch_;
     std::vector<execution::NativePeer> peers_;
     unsigned panel_retries_ { };

@@ -13,7 +13,7 @@ namespace ilemu {
 
 namespace {
 
-    constexpr std::array<DeviceModel, 10> models {
+    constexpr std::array<DeviceModel, 11> models {
         DeviceModel {
             .identity = {
                 .product_type = "iPhone1,1",
@@ -375,6 +375,48 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+        },
+        DeviceModel {
+            .identity = {
+                .product_type = "iPod3,1",
+                .board_config = "N18AP",
+                .hardware_model_override = {},
+                .activation_hardware_model = "N18DEV",
+                .model_number = "MC008",
+            },
+            .processor = {
+                .soc = "Samsung S5L8922",
+                .model = ArmCpuModelKind::CortexA8,
+                .bus_hz = 100'000'000,
+                .topology = GuestCpuTopology::single_core(600'000'000U,
+                    GuestCpuPerformanceClass::Performance,
+                    guest_cpu_isa::armv7 | guest_cpu_isa::thumb |
+                        guest_cpu_isa::thumb2,
+                    11U),
+            },
+            .memory = {
+                .ram_bytes = 256ULL * 1024ULL * 1024ULL,
+                .storage_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL,
+            },
+            .screen = {
+                .panel = default_display_geometry,
+                .accelerator = GraphicsAcceleratorKind::Sgx535,
+                .framebuffer_service_class = "AppleM2CLCD",
+                .graphics_services = {
+                    .device_name = "iPod",
+                    .marketing_name = "iPod touch",
+                    .supports_multitasking = true,
+                    .supports_cellular_data = false,
+                },
+                .external_framebuffer = {},
+            },
+            .input = {},
+            .keybag = virtual_keybag_capabilities,
+            .baseband = {
+                .transport = BasebandTransport::Offline,
+                .device_available = false,
+            },
+            .ambient_light_sensor = {},
         },
         DeviceModel {
             .identity = {

@@ -593,6 +593,26 @@ void OpenGlesHle::resolve_multisample(UserlandHleCall& call)
     write_native_async(call, *target, rectangle, 0, &*source);
 }
 
+void OpenGlesHle::set_bind_framebuffer(const StateCall& call)
+{
+    auto* context = call.context;
+    if (context == nullptr) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
+        return;
+    }
+    if (!framebuffer_target(call.argument(0))) {
+        set_gl_error(call.processor, gles_abi::invalid_enum);
+        return;
+    }
+    const auto name = call.argument(1);
+    if (name != 0U)
+        context->framebuffers[name].created = true;
+    if (call.argument(0) != gles_abi::read_framebuffer_apple)
+        context->bound_framebuffer = name;
+    if (call.argument(0) != gles_abi::draw_framebuffer_apple)
+        context->read_framebuffer = name;
+}
+
 void OpenGlesHle::framebuffer_texture(UserlandHleCall& call)
 {
     auto* context = current_context(call);
@@ -719,24 +739,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     };
     add("_glIsFramebuffer", is_framebuffer);
     add("_glIsFramebufferOES", is_framebuffer);
-    const auto bind_framebuffer = [this](UserlandHleCall& call) {
-        auto* context = current_context(call);
-        if (context == nullptr) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (!framebuffer_target(call.argument(0))) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        const auto name = call.argument(1);
-        if (name != 0U)
-            context->framebuffers[name].created = true;
-        if (call.argument(0) != gles_abi::read_framebuffer_apple)
-            context->bound_framebuffer = name;
-        if (call.argument(0) != gles_abi::draw_framebuffer_apple)
-            context->read_framebuffer = name;
-    };
+    const auto bind_framebuffer = setter(&OpenGlesHle::set_bind_framebuffer);
     add("_glBindFramebuffer", bind_framebuffer);
     add("_glBindFramebufferOES", bind_framebuffer);
     const auto framebuffer_texture_2d = [this](UserlandHleCall& call) {

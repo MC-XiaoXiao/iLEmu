@@ -2179,6 +2179,9 @@ struct KernelSharedState {
         std::make_shared<FilePageCache>(
             FilePageCacheLimits { }, guest_file_generation_registry)
     };
+    // Published under mach_mutex after a successful cache mapping.
+    // Only the immutable cache layout and relocation metadata span tasks.
+    std::shared_ptr<const struct LegacySharedRegionPlan> legacy_shared_region;
     // Hard links have distinct catalog IDs but share one HFS file record.
     // Metadata mutations therefore follow the permanent inode identity.
     std::map<hfs::HostIdentity, hfs::MetadataOverride> hfs_metadata_overrides;

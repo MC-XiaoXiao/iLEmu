@@ -539,11 +539,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         shared_state_->graphics_driver_bundle =
             device_model_.screen.resolve_driver_bundle(rootfs_);
         shared_state_->framebuffer_service_class =
-            (resolved.version >= DarwinGeneration::Ios7)
-                ? "AppleCLCD"
-                : std::string {
-                      device_model_.screen.framebuffer_service_class
-                  };
+            device_model_.screen.framebuffer_service_class;
         shared_state_->external_framebuffer =
             device_model_.screen.external_framebuffer;
         shared_state_->camera_profile = device_model_.camera;
@@ -2139,10 +2135,10 @@ void CompatibilityKernel::attach_event_poll_signal(
     poll_gate_.attach(signal);
 }
 
-void CompatibilityKernel::enable_jit_graphics()
+void CompatibilityKernel::enable_graphics_fast_paths()
 {
-    surface_store_->enable_jit_imports();
-    opengles_hle_.enable_jit_draws();
+    surface_store_->enable_incremental_imports();
+    opengles_hle_.enable_fast_draws();
 }
 
 CompatibilityKernel::PollEpoch CompatibilityKernel::poll_epoch() const

@@ -1040,6 +1040,37 @@ void AddressSpace::invalidate_mapping_leases_locked(
         return overlaps || (entry.second.observation_only &&
                                entry.second.observation.expired());
     });
+    invalidate_read_guards_locked(address, end);
+}
+
+void AddressSpace::invalidate_read_guards_locked(std::uint32_t address, std::uint64_t end)
+{
+    for (auto& [token, lease] : mapping_leases_) {
+        if (lease.read_pages.empty() || lease.observation.expired() ||
+            !std::ranges::any_of(lease.read_pages,
+                [&](auto base) { return base >= address && base < end; }))
+            continue;
+        // Host-owned metadata. Use the ordinary COW and mirror notifications
+        // even when the guest has made the flag read-only.
+        constexpr std::uint32_t zero = 0;
+        const CopyInOperation clear { lease.read_flag, std::as_bytes(std::span { &zero, 1 }) };
+        copy_in_batch_locked({ &clear, 1 }, false);
+        lease.read_pages.clear();
+    }
+}
+
+void AddressSpace::guard_readable_pages(const MappingObservation& mapping,
+    std::uint32_t flag, std::span<const std::uint32_t> page_bases)
+{
+    auto lock = write_lock();
+    for (auto& [token, lease] : mapping_leases_) {
+        if (flag >= lease.begin && std::uint64_t { flag } + 4 <= lease.end &&
+            mapping.live_ && lease.observation.lock() == mapping.live_) {
+            lease.read_flag = flag;
+            lease.read_pages.assign(page_bases.begin(), page_bases.end());
+            return;
+        }
+    }
 }
 
 class AddressSpace::RetiredMappings {

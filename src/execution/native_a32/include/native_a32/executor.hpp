@@ -30,6 +30,9 @@ private:
     NativeA32Executor(std::filesystem::path,
         std::shared_ptr<native_a32::RunnerPool>);
 
+    template<class Timing>
+    RunResult run_turn(CpuThreadState&, InstructionSource&, const RunRequest&, Timing);
+
     std::filesystem::path runner_;
     std::shared_ptr<native_a32::RunnerPool> runner_pool_;
     StopRequests stop_;

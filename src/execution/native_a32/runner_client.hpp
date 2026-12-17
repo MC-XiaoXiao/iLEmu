@@ -38,6 +38,8 @@ struct RunnerStartupControl {
     std::function<void()> checkpoint;
 };
 
+class RunnerReaper;
+
 class RunnerClient {
 public:
     struct PulledPage {
@@ -90,7 +92,7 @@ public:
 
     explicit RunnerClient(const std::filesystem::path&,
         const std::atomic_bool* start_cancelled = nullptr,
-        const RunnerStartupControl* startup = nullptr);
+        const RunnerStartupControl* startup = nullptr, std::shared_ptr<RunnerReaper> reaper = {});
     ~RunnerClient();
     RunnerClient(const RunnerClient&) = delete;
     RunnerClient& operator=(const RunnerClient&) = delete;
@@ -107,6 +109,10 @@ public:
         return map_data_supported_ && supports_run_repair();
     }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
+    [[nodiscard]] bool supports_private_write_repair() const noexcept
+    {
+        return private_write_repair_supported_ && supports_run_repair() && inline_batch_limit_ != 0;
+    }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
     void set_thread_slot(std::uint32_t slot, bool background) noexcept;
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
@@ -132,7 +138,12 @@ public:
     void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset,
         CanonicalTarget target = CanonicalTarget::Empty, std::uint32_t count = 1);
     // Synchronously retire, including when a protocol exchange is ambiguous.
-    void retire() noexcept { stop(); }
+    void retire() noexcept { reaper_.reset(); stop(); }
+    void finish(std::shared_ptr<void> pins) noexcept
+    {
+        retired_pins_ = std::move(pins);
+        stop();
+    }
     void map(std::uint32_t base, unsigned permissions);
     void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes& bytes)
     {
@@ -218,9 +229,12 @@ private:
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
     bool map_data_supported_ = false;
+    bool private_write_repair_supported_ = false;
     bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
+    std::shared_ptr<RunnerReaper> reaper_;
+    std::shared_ptr<void> retired_pins_;
     const std::atomic_bool* start_cancelled_ = nullptr;
     const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;

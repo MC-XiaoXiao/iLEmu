@@ -463,6 +463,10 @@ public:
     };
     [[nodiscard]] MappingObservation observe_mapping(
         std::uint32_t address, std::size_t size);
+    // Clear a guest fast-path flag in the observed mapping when any of its
+    // source pages is remapped or protected. Publish under ExclusiveAccess.
+    void guard_readable_pages(const MappingObservation& mapping,
+        std::uint32_t flag, std::span<const std::uint32_t> page_bases);
     [[nodiscard]] std::optional<std::vector<std::byte>> read_bytes(
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::optional<std::string> read_c_string(
@@ -707,6 +711,8 @@ private:
         std::uint64_t end { };
         bool observation_only { };
         std::weak_ptr<std::atomic_bool> observation { };
+        std::uint32_t read_flag {};
+        std::vector<std::uint32_t> read_pages {};
     };
     static constexpr std::size_t page_lookup_chunk_size = 1024;
     static constexpr std::size_t page_lookup_chunk_count =
@@ -769,6 +775,7 @@ private:
         bool flush_shared_files = true);
     void invalidate_mapping_leases_locked(
         std::uint32_t address, std::uint64_t end);
+    void invalidate_read_guards_locked(std::uint32_t address, std::uint64_t end);
     [[nodiscard]] std::uint64_t create_mapping_lease_locked(
         std::uint32_t address, std::uint64_t end);
     void privatize_range_locked(std::uint32_t address, std::uint64_t end);

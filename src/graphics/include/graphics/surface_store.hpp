@@ -138,7 +138,7 @@ public:
 
     ~SurfaceStore();
     // Configured once before the first guest image is installed.
-    void enable_jit_imports() noexcept { jit_imports_ = true; }
+    void enable_incremental_imports() noexcept { incremental_imports_ = true; }
 
     struct Provenance {
         // The task that first published the backing. Importers retain this
@@ -252,7 +252,7 @@ public:
 
 private:
     friend class SurfaceTransportLease;
-    bool jit_imports_ { };
+    bool incremental_imports_ { };
     struct SyncState {
         std::mutex mutex;
         std::vector<std::uint64_t> shared_page_generations;

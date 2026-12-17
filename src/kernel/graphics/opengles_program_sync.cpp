@@ -18,12 +18,12 @@ std::shared_ptr<OpenGlesHle::SyncLease> OpenGlesHle::program_wait(
     UserlandHleCall& call)
 {
     if (sync_lease_ && !sync_lease_->consumed) {
-        if (sync_lease_->owner != call.cpu().processor_id())
+        if (sync_lease_->owner != draw_issuer(call))
             throw std::logic_error { "graphics wait bypassed its owner gate" };
         return sync_lease_;
     }
     auto lease = std::make_shared<SyncLease>();
-    lease->owner = call.cpu().processor_id();
+    lease->owner = draw_issuer(call);
     sync_lease_ = lease;
     return lease;
 }

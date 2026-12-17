@@ -40,7 +40,6 @@ namespace ilemu {
 namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
-    std::atomic<std::uint64_t> descriptor_write_generation { };
     std::atomic<std::uint64_t> tracked_write_generation { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
 
@@ -2789,19 +2788,12 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         page->publish_shared_write();
         ++updated_pages;
     }
-    if (updated_pages != 0)
-        descriptor_write_generation.fetch_add(1, std::memory_order_release);
     return updated_pages;
 }
 
 std::uint64_t native_tracked_write_generation() noexcept
 {
     return tracked_write_generation.load(std::memory_order_acquire);
-}
-
-std::uint64_t native_descriptor_write_generation() noexcept
-{
-    return descriptor_write_generation.load(std::memory_order_acquire);
 }
 
 std::size_t FilePageCache::page_count() const

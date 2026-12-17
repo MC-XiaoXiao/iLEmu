@@ -354,10 +354,10 @@ std::optional<std::uint32_t> OpenGlesDispatchHle::context_for_object(
 
 bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
 {
+    if (!profile_ || !owner_.retire_guest_frontend(call))
+        return false;
     if (!dispatch_.empty())
         return true;
-    if (!profile_)
-        return false;
     const auto unsupported = call.callable_handler(engine_image, "_gliNoop", 1U);
     if (!unsupported)
         return false;
@@ -401,11 +401,8 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
         return false;
     call.output().write("[gles] context-first dispatch functions=" +
                         std::to_string(resolved) + "\n");
-    // From this point wrappers resolve their own context. Retire queued
-    // TLS setters while their original context is still identifiable.
-    owner_.drain_guest_frontend(call);
     dispatch_ = std::move(table);
-    owner_.sync_guest_frontend(call.memory());
+    owner_.eagl_context_abi_ = EaglContextAbi::FirmwareMacroDispatch;
     return true;
 }
 
@@ -542,6 +539,12 @@ void OpenGlesDispatchHle::create_context(
     if (pixel_format_ == 0U || format == 0U ||
         format > std::numeric_limits<std::uint32_t>::max() - 4U ||
         call.memory().read32(format + 4U) != host_renderer_id) {
+        // The firmware factory can install its own table before returning.
+        // Its mere presence in the cache does not imply this call occurs.
+        if (!owner_.retire_guest_frontend(call)) {
+            call.set_return(bad_renderer);
+            return;
+        }
         call.resume_original_persistently();
         return;
     }

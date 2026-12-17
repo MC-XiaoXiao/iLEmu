@@ -9,6 +9,7 @@
 #include "runtime/emulator_session.hpp"
 #include "crypto/key_store.hpp"
 #include "debug/control_channel.hpp"
+#include "execution/native_a32_layout.hpp"
 #include "foundation/host_file_mapping.hpp"
 #include "foundation/host_memory.hpp"
 #include "foundation/camera_input.hpp"
@@ -540,6 +541,8 @@ void EmulatorSession::run()
             }
             return host.thread_cpu_time_nanoseconds();
         };
+    const bool native_turn_timing = native_a32 &&
+        performance_counters().cpu_source_diagnostics_configured();
     const auto host_concurrency =
         std::max<unsigned>(1U, std::thread::hardware_concurrency());
     // Native channels grow per independent compute VM. JIT channels stay
@@ -547,7 +550,8 @@ void EmulatorSession::run()
     const auto execution_channel_count = native_a32 ? 1U : guest_processor_count;
     auto guest_execution_coordinator =
         std::make_unique<GuestExecutionCoordinator>(execution_channel_count,
-            thread_cpu_time);
+            native_turn_timing ? GuestExecutionCoordinator::CpuTimeSource {
+                [&host] { return host.thread_cpu_time_nanoseconds(); } } : thread_cpu_time);
     const auto cpu_time_ticks = [&](std::uint64_t nanoseconds) {
         return duration_to_guest_ticks(nanoseconds / options.time_dilation,
             1'000'000'000U, guest_ticks_per_second);
@@ -656,8 +660,7 @@ void EmulatorSession::run()
             shutdown_gles_renderer();
         }
     } renderer_lifetime { gles_renderer, display_presenter.get() };
-    if (!native_a32)
-        enable_jit_gles_worker();
+    enable_gles_worker_spin();
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }
@@ -770,8 +773,9 @@ void EmulatorSession::run()
 
     auto initial_memory = std::make_unique<AddressSpace>();
     initial_memory->set_parallel_access(native_a32 || guest_processor_count > 1);
+    const auto pie_floor = native_a32 ? execution::native_a32::low_address_limit : 0U;
     ProcessLoader loader { rootfs, *initial_memory, guest_architecture,
-        session_catalog.index(), darwin_version };
+        session_catalog.index(), darwin_version, pie_floor };
     std::vector<std::string> initial_environment {
         "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "SHELL=/bin/sh"
     };
@@ -830,7 +834,9 @@ void EmulatorSession::run()
     std::vector<std::unique_ptr<Runtime>> runtimes;
     using PollDirtySet = EventPollGate::DirtySet;
     const bool native_up = native_a32 && guest_processor_count == 1;
-    const bool indexed_polling = !native_a32 || native_up;
+    // Workers are joined before polling. Only atomic dirty notifications
+    // cross execution lanes, and topology changes still force a full pass.
+    constexpr bool indexed_polling = true;
     const auto poll_dirty = indexed_polling ? std::make_shared<PollDirtySet>() : nullptr;
     EventPollIndex poll_index;
     bool poll_list_changed = true;
@@ -1804,7 +1810,7 @@ void EmulatorSession::run()
             iokit_abi::display_vsync::period_absolute_time) } };
     GuestParallelismPolicy guest_parallelism_policy {
         guest_ticks_per_second, guest_processor_count };
-    NativeProcessRuntime native_process_runtime { output, guest_processor_count };
+    NativeProcessRuntime native_process_runtime { output, guest_processor_count, native_turn_timing };
     std::optional<XnuThreadId> last_serial_thread;
     std::optional<XnuThreadId> scheduler_handoff_thread;
     std::optional<XnuThreadId> native_event_yielded_thread;
@@ -1876,8 +1882,7 @@ void EmulatorSession::run()
         runtime.kernel->set_native_thread_execution(native_a32);
         if (poll_dirty)
             runtime.kernel->attach_event_poll_signal(poll_dirty);
-        if (!native_a32)
-            runtime.kernel->enable_jit_graphics();
+        runtime.kernel->enable_graphics_fast_paths();
         runtime.kernel->set_mapped_executable_handler(
             [runtime_ptr, &session_catalog, &catalog_mapped_executable_ranges,
                 &catalog_mapped_entry_hints,
@@ -2012,8 +2017,7 @@ void EmulatorSession::run()
                 if (native_a32)
                     native_process_runtime.forget_thread(
                         { pid, static_cast<std::uint32_t>(processor) });
-                if (runtime_ptr->native_compute_thread == processor)
-                    runtime_ptr->native_compute_thread.reset();
+                runtime_ptr->native_compute_threads.reset(processor);
                 runtime_ptr->allocated[processor] = false;
                 return true;
             });
@@ -2314,7 +2318,7 @@ void EmulatorSession::run()
                     };
                     ProcessLoader loader { rootfs, *child_runtime->memory,
                         guest_architecture, session_catalog.index(),
-                        darwin_version };
+                        darwin_version, pie_floor };
                     loaded =
                         loader.load(std::move(image), environment);
                 }
@@ -3558,17 +3562,18 @@ void EmulatorSession::run()
     host.run_guest_control(!native_a32, [&](bool independent_event_owner) {
         control_owner = true;
         name_runtime_thread("ilemu-control");
-        auto* physical_input = (!native_a32 || native_up) ? PhysicalInput::current : nullptr;
+        auto* physical_input = PhysicalInput::current;
         PhysicalInput::Binding input_binding { physical_input,
             [execution = guest_execution_coordinator.get()] {
                 execution->notify_host_completion();
                 interrupt_gles_host_wait();
             } };
-        // With no frontend to service, a native boot owns the caller for
-        // this loop. The control scope restores its affinity on return.
+        // Native singleton turns always run on this owner. A combined
+        // display/control loop can use the same bounded runner exchange
+        // as a dedicated owner. The scope restores affinity on return.
         using ControlMode = execution::ExecutorFactory::ControlMode;
         const bool headless = native_a32 && !display_presenter && !live_control;
-        const auto execution_scope = independent_event_owner || headless
+        const auto execution_scope = native_a32 || independent_event_owner
             ? options.executor_factory.enter_control(execution_channel_count,
                   headless ? ControlMode::Headless
                       : native_a32 && guest_processor_count == 1
@@ -4834,7 +4839,7 @@ void EmulatorSession::run()
             native_process_runtime.admit(scheduler, *guest_execution_coordinator,
                 scheduler_handoff_thread,
                 guest_dispatch_policy, dispatch_observation,
-                runtime_index, runtimes, scheduled_batch);
+                runtime_index, scheduled_batch);
             for (const auto& next : scheduled_batch) {
                 if (native_event_yielded_thread && *native_event_yielded_thread != next.thread)
                     native_event_yielded_thread.reset();
@@ -5325,7 +5330,7 @@ void EmulatorSession::run()
                         [&has_ui_peer, memory = prepared.runtime->memory.get()] {
                             return has_ui_peer(memory);
                         };
-                } else if (native_up) {
+                } else {
                     prepared.host_continuation->peer_runnable =
                         [&scheduler, &dispatch_observation] {
                             return NativeProcessRuntime::has_runnable_peer(
@@ -5376,6 +5381,10 @@ void EmulatorSession::run()
                     Cpu::serial_input = &serial_input;
                 native_process_runtime.run(*guest_execution_coordinator,
                     execution_requests, shared_vm, service_host);
+                if (native_turn_timing)
+                    for (const auto& prepared : prepared_slices)
+                        native_process_runtime.report_turn(
+                            prepared.scheduled.thread.process, prepared.execution);
             }
         } else if (parallel_guest_batch) {
             for (auto& prepared : prepared_slices)
@@ -5499,10 +5508,8 @@ void EmulatorSession::run()
                 continue;
             if (native_a32) {
                 const auto slot = scheduled->thread.thread;
-                if (prepared.execution.native_dispatch->watchdog_expired)
-                    runtime.native_compute_thread = slot;
-                else if (runtime.native_compute_thread == slot)
-                    runtime.native_compute_thread.reset();
+                runtime.native_compute_threads.set(slot,
+                    prepared.execution.native_dispatch->watchdog_expired);
             }
             const auto index = prepared.thread_index;
             auto& cpu = *prepared.execution.cpu;
@@ -5644,7 +5651,7 @@ void EmulatorSession::run()
                     runtime_reaper.retire_exec_image(*runtime.memory);
                     ProcessLoader exec_loader { rootfs, *runtime.memory,
                         guest_architecture, session_catalog.index(),
-                        darwin_version };
+                        darwin_version, pie_floor };
                     auto loaded = exec_loader.load(
                         std::move(pending.image), pending.environment);
                     if (native_a32)

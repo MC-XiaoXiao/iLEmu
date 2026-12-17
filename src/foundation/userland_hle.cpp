@@ -81,7 +81,7 @@ namespace {
     constexpr std::uint32_t hle_plan_artifact_version_v2 = 2U;
     // Increment when metadata lookup semantics change without changing the
     // serialized plan layout, so persisted plans are rebuilt from the firmware.
-    constexpr std::uint32_t hle_plan_builder_version = 8U;
+    constexpr std::uint32_t hle_plan_builder_version = 9U;
     constexpr std::size_t hle_plan_header_size_v2 = 123U;
     constexpr std::size_t hle_plan_patch_record_size_v2 = 70U;
     constexpr std::size_t hle_plan_range_record_size_v2 = 12U;
@@ -236,9 +236,9 @@ namespace {
 
     // Build once per image, before registration filtering can hide local
     // symbols. Only section and absolute definitions carry addresses.
-    class ThumbPatchExtents {
+    class FrontendPatchExtents {
     public:
-        explicit ThumbPatchExtents(const MachOImage& image) : image_(image) { }
+        explicit FrontendPatchExtents(const MachOImage& image) : image_(image) { }
 
         bool allows_eight_bytes(std::uint32_t address)
         {
@@ -570,7 +570,7 @@ UserlandHleRegistry::SharedHlePlan::patch_view(std::size_t index) const
         return SharedHlePatchView { patch.image_index, patch.file_index,
             patch.file_offset, patch.patch_size, patch.thumb,
             patch.guest_function, patch.symbol, std::move(rule),
-            patch.thumb_patchable_8 };
+            patch.patchable_8 };
     }
     const auto bytes = artifact_view_->bytes();
     if (index >= mapped_patch_count_)
@@ -1526,7 +1526,7 @@ void UserlandHleRegistry::publish_shared_plan_artifact(
             for (std::size_t index = 0; index < 41U; ++index)
                 append_plan_u8(patch_table, 0U);
         }
-        append_plan_u8(patch_table, patch.thumb_patchable_8 ? 1U : 0U);
+        append_plan_u8(patch_table, patch.patchable_8 ? 1U : 0U);
     }
     for (const auto& [file_index, range] : plan.file_ranges) {
         append_plan_u32(range_table, file_index);
@@ -1785,7 +1785,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         [&](const DyldCacheImageView& image, std::uint64_t file_offset,
             std::size_t patch_size, bool thumb, std::string symbol,
             std::optional<HleRuleKey> rule, bool guest_function,
-            bool thumb_patchable_8 = false) {
+            bool patchable_8 = false) {
             if (!rule && !guest_function)
                 return;
             const auto file_index =
@@ -1795,7 +1795,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
             plan->patches.push_back(SharedHlePatch { image.index, *file_index,
                 file_offset, static_cast<std::uint8_t>(patch_size), thumb,
                 guest_function, std::move(symbol), std::move(rule),
-                thumb_patchable_8 });
+                patchable_8 });
         };
     const MachOImage::VmStringResolver cache_string =
         [&cache](
@@ -1809,7 +1809,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         if (!parsed)
             continue;
 
-        ThumbPatchExtents extents { *parsed };
+        FrontendPatchExtents extents { *parsed };
         for (const auto& location : parsed->symbol_file_locations()) {
             if (location.symbol_index >= parsed->symbols().size())
                 continue;
@@ -1854,7 +1854,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                 symbol.thumb_definition(), symbol.name,
                 registration ? std::optional { rule_key(*registration) }
                              : std::nullopt,
-                guest_function, registration && symbol.thumb_definition() &&
+                guest_function, registration &&
                     extents.allows_eight_bytes(symbol.value));
         }
 
@@ -1881,7 +1881,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                                           : sizeof(std::uint32_t);
             add_patch(image, file_offset, patch_size, thumb,
                 registration.symbol, rule_key(registration), false,
-                thumb && extents.allows_eight_bytes(preferred_address));
+                extents.allows_eight_bytes(preferred_address));
         }
 
         for (const auto& registration : registrations_) {
@@ -1916,7 +1916,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                                           : sizeof(std::uint32_t);
             add_patch(image, file_offset, patch_size, thumb,
                 registration.symbol, rule_key(registration), false,
-                thumb && extents.allows_eight_bytes(preferred_address));
+                extents.allows_eight_bytes(preferred_address));
         }
     }
 
@@ -2067,7 +2067,7 @@ UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
     // Bindings only borrow registry strings for this plan construction.
     const ImageSymbolBindings bindings { *this, logical_image_path };
     entry.mapped_symbols.reserve(entry.image->symbol_file_locations().size());
-    ThumbPatchExtents extents { *entry.image };
+    FrontendPatchExtents extents { *entry.image };
     bool has_instruction_sites = false;
     for (const auto& location : entry.image->symbol_file_locations()) {
         const auto& symbol = entry.image->symbols()[location.symbol_index];
@@ -2109,7 +2109,7 @@ UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
         entry.mapped_symbols.push_back(CachedMappedSymbol {
             location.symbol_index, location.file_offset, registration_id,
             patch_size, guest_function, guest_data_symbol,
-            registration && symbol.thumb_definition() &&
+            registration &&
                 extents.allows_eight_bytes(symbol.value) });
     }
     if (has_instruction_sites) {
@@ -2240,9 +2240,9 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
         };
     const auto reapply_installed_patch = [&](std::uint32_t address,
                                              InstalledCall& installed,
-                                             bool thumb_patchable_8) {
+                                             bool patchable_8) {
         // A remapping may reuse the trap address with different boundaries.
-        installed.thumb_patchable_8 = installed.thumb && thumb_patchable_8;
+        installed.thumb_patchable_8 = patchable_8;
         if (const auto& guard = installed.argument_guard_patch) {
             if (guard->routine.matches(memory_, address)) {
                 static_cast<void>(
@@ -2343,7 +2343,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                             installed->second.original_entry == 0U &&
                             installed->second.original == *original))) {
                     reapply_installed_patch(runtime_address, installed->second,
-                        patch.thumb_patchable_8);
+                        patch.patchable_8);
                     continue;
                 }
                 std::vector<std::byte> instruction;
@@ -2359,7 +2359,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 static_cast<void>(queue_patch(runtime_address, instruction,
                     InstalledCall { registration->id,
                         std::string { patch.symbol }, patch.thumb,
-                        *original, 0, 0, {}, patch.thumb_patchable_8 }));
+                        *original, 0, 0, {}, patch.patchable_8 }));
             }
         }
     } else {
@@ -2367,7 +2367,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
             image_header_offset, std::move(source_identity), architecture,
             std::move(parsed_image));
         const auto& image = *cached.image;
-        ThumbPatchExtents extents { image };
+        FrontendPatchExtents extents { image };
         const auto first_symbol =
             std::lower_bound(cached.mapped_symbols.begin(),
                 cached.mapped_symbols.end(), mapping_offset,
@@ -2428,7 +2428,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                         installed->second.original_entry == 0U &&
                         installed->second.original == *original))) {
                 reapply_installed_patch(runtime_address, installed->second,
-                    cached_symbol.thumb_patchable_8);
+                    cached_symbol.patchable_8);
                 continue;
             }
             bool queued = false;
@@ -2440,14 +2440,15 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 queued = queue_patch(runtime_address, instruction,
                     InstalledCall { registration->id, symbol.name,
                         true, *original, 0, 0, {},
-                        cached_symbol.thumb_patchable_8 });
+                        cached_symbol.patchable_8 });
             } else {
                 const auto instruction = little_endian_word(
                     arm_svc_opcode | userland_hle_svc_namespace |
                     registration->id);
                 queued = queue_patch(runtime_address, instruction,
                     InstalledCall { registration->id, symbol.name,
-                        symbol.thumb_definition(), *original });
+                        symbol.thumb_definition(), *original, 0, 0, {},
+                        cached_symbol.patchable_8 });
             }
             if (!queued)
                 continue;
@@ -2490,7 +2491,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
             if (const auto installed = installed_calls_.find(runtime_address);
                 installed != installed_calls_.end()) {
                 reapply_installed_patch(runtime_address, installed->second,
-                    thumb && extents.allows_eight_bytes(preferred_address));
+                    extents.allows_eight_bytes(preferred_address));
                 continue;
             }
             const auto original =
@@ -2510,7 +2511,8 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                     registration.id);
                 queued = queue_patch(runtime_address, instruction,
                     InstalledCall { registration.id, registration.symbol, thumb,
-                        *original });
+                        *original, 0, 0, {},
+                        extents.allows_eight_bytes(preferred_address) });
             }
             if (!queued)
                 continue;
@@ -2558,7 +2560,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
             if (const auto installed = installed_calls_.find(runtime_address);
                 installed != installed_calls_.end()) {
                 reapply_installed_patch(runtime_address, installed->second,
-                    thumb && extents.allows_eight_bytes(preferred_address));
+                    extents.allows_eight_bytes(preferred_address));
                 continue;
             }
             const auto original =
@@ -2579,7 +2581,8 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                     registration.id);
                 queued = queue_patch(runtime_address, instruction,
                     InstalledCall { registration.id, registration.symbol, thumb,
-                        *original },
+                        *original, 0, 0, {},
+                        extents.allows_eight_bytes(preferred_address) },
                     std::pair { registration.symbol, runtime_address });
             }
             if (!queued)

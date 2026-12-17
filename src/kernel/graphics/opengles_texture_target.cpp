@@ -218,7 +218,7 @@ bool OpenGlesHle::prepare_texture_target(
             static_cast<std::size_t>(image.width) * image.height)
         return false;
     const auto fail = [&](std::uint32_t error) {
-        if (sync_lease_ && sync_lease_->owner == call.cpu().processor_id() &&
+        if (sync_lease_ && sync_lease_->owner == draw_issuer(call) &&
             !sync_lease_->consumed)
             sync_lease_->cancelled = true;
         set_gl_error(call, error);

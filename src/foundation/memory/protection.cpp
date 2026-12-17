@@ -30,6 +30,7 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     if (result.error != VmMap::ProtectionError::None)
         return { .protection_failure =
             result.error == VmMap::ProtectionError::ProtectionFailure };
+    invalidate_read_guards_locked(first, end);
     immutable_change_locked(first, end);
     note_native_range_change_locked(first, end);
     if (copy)

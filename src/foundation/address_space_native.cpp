@@ -240,7 +240,11 @@ public:
                 lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
             if (!lock || (speculative && backing.has_immutable_bytes()))
                 return {};
-            if (shares_writes && can_track_external_writes(backing)) {
+            // FilePageCache reflects descriptor writes into mutable resident
+            // pages before COW, even when there is no writable guest alias.
+            const auto& file = backing.file_writeback_;
+            const bool mutable_file = file && !file->immutable_file_view && !file->immutable_snapshot;
+            if (shares_writes ? can_track_external_writes(backing) : mutable_file) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
                     std::memory_order_acquire);
@@ -335,7 +339,9 @@ public:
 
     std::optional<std::uint64_t> descriptor_write_generation() const noexcept override
     {
-        return native_descriptor_write_generation();
+        // No unindexed descriptor writes. Private mutable pages carry a
+        // backing token, and untracked shared pages are always validated.
+        return 0;
     }
 
     std::optional<std::uint64_t> tracked_write_generation() const noexcept override
@@ -601,12 +607,13 @@ private:
 
     // The common eligibility check has already excluded borrowed/cache bytes,
     // file writeback backing and all shared or COW storage. The retained VM
-    // interval only describes demand faults of pages that have not detached.
+    // interval and its slide transform apply only to future file faults.
+    // A detached private copy already contains the transformed bytes.
     static bool detached_private_file(const AddressSpace::FileMapping& file,
         const Page& page)
     {
         return file.mode == AddressSpace::PageMappingMode::CopyOnWrite &&
-               !file.needs_copy && !file.transform && !page.file_writeback &&
+               !file.needs_copy && !page.file_writeback &&
                !page.file_writeback_capable && !page.backing->has_file_source_ &&
                !page.backing->shared_vnode_;
     }
