@@ -7,6 +7,7 @@
 #include "dynarmic/interface/A32/native_code_template.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <condition_variable>
@@ -307,7 +308,10 @@ struct JitNativeCache::Impl {
     std::atomic<bool> writable{true};
     bool persistence_discarded{};
     std::thread worker;
-    std::uint64_t hits{}, decodes{}, decode_failures{}, saved{}, skipped{}, authentication_failures{}, incompatible_packs{}, commits{}, bytes_written{}, group_inflations{};
+    // Each successful lookup decodes exactly one template. This diagnostic
+    // count is only consumed at shutdown and publishes no cache state.
+    std::atomic<std::uint64_t> decoded_hits{};
+    std::uint64_t decode_failures{}, saved{}, skipped{}, authentication_failures{}, incompatible_packs{}, commits{}, bytes_written{}, group_inflations{};
     std::atomic<std::uint64_t> dropped_saturated{}, dropped_busy{}, dropped_queue{}, dropped_oversize{};
     std::chrono::steady_clock::time_point last_commit{std::chrono::steady_clock::now()};
 
@@ -413,8 +417,9 @@ struct JitNativeCache::Impl {
         if (worker.joinable()) worker.join();
         const auto dropped = dropped_saturated.load() + dropped_busy.load() +
             dropped_queue.load() + dropped_oversize.load();
+        const auto hits = static_cast<unsigned long long>(decoded_hits.load(std::memory_order_relaxed));
         std::fprintf(stderr, "[jit-native-cache] pack=%s hits=%llu decoded=%llu saved=%llu codec-skipped=%llu decode-failed=%llu dropped=%llu dropped-saturated=%llu dropped-busy=%llu dropped-queue=%llu dropped-oversize=%llu commits=%llu written-bytes=%llu committed-bytes=%zu logical-bytes=%zu group-inflations=%llu group-peak-bytes=%zu queue-bytes=%zu\n",
-            interactive ? "interactive" : "background", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(saved),
+            interactive ? "interactive" : "background", hits, hits, static_cast<unsigned long long>(saved),
             static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(decode_failures),
             static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(dropped_saturated.load()),
             static_cast<unsigned long long>(dropped_busy.load()), static_cast<unsigned long long>(dropped_queue.load()),
@@ -1194,11 +1199,13 @@ JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(imp
 JitNativeCache::~JitNativeCache() = default;
 std::size_t JitNativeCache::indexed_records() const noexcept { return impl_->records.size() + (interactive_ ? interactive_->indexed_records() : 0U); }
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey& key) noexcept {
+    return lookup(key, JitArtifactKeyHash{}(key));
+}
+std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey& key, std::size_t hash) noexcept {
     try {
         if (interactive_) {
-            if (auto hit = interactive_->lookup(key)) return hit;
+            if (auto hit = interactive_->lookup(key, hash)) return hit;
         }
-        const auto hash = JitArtifactKeyHash{}(key);
         const auto bucket = Impl::hash_bucket(hash);
         const auto begin = impl_->records.begin() + impl_->bucket_offsets[bucket];
         const auto end = impl_->records.begin() + impl_->bucket_offsets[bucket + 1];
@@ -1210,20 +1217,21 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
             if (!expanded || source.offset > expanded->size() || source.bytes > expanded->size() - source.offset)
                 continue;
             const auto bytes = std::span{*expanded}.subspan(source.offset, source.bytes);
-            if (bytes.size() < sizeof(JitArtifactKey)) continue;
-            JitArtifactKey exact_key;
-            std::memcpy(&exact_key, bytes.data(), sizeof(exact_key));
-            if (exact_key != key) continue;
+            // decode_record reads its key from this same immutable prefix.
+            // A collision must skip the record without marking it rejected.
+            if (bytes.size() < sizeof(key) || std::memcmp(bytes.data(), &key, sizeof(key)) != 0) continue;
             auto decoded = decode_record(bytes, true);
             if (decoded) decoded->data.native_template = Dynarmic::A32::DeserializeNativeCodeTemplate(decoded->native);
-            std::shared_ptr<const BlockArtifact> artifact;
-            if (decoded && decoded->key == key && decoded->data.native_template &&
-                decoded->data.native_template->LocationDescriptor() == key.location_descriptor)
-                artifact = std::make_shared<const BlockArtifact>(BlockArtifact{key, std::move(decoded->data)});
+            if (decoded && decoded->data.native_template &&
+                decoded->data.native_template->LocationDescriptor() == key.location_descriptor) {
+                auto artifact = std::make_shared<const BlockArtifact>(BlockArtifact{key, std::move(decoded->data)});
+                impl_->decoded_hits.fetch_add(1, std::memory_order_relaxed);
+                return artifact;
+            }
             const std::lock_guard lock{impl_->mutex};
-            if (artifact) { ++impl_->hits; ++impl_->decodes; }
-            else { candidate->record.rejected = true; ++impl_->decode_failures; }
-            return artifact;
+            candidate->record.rejected = true;
+            ++impl_->decode_failures;
+            return {};
         }
         return {};
     } catch (...) { return {}; }
@@ -1355,6 +1363,7 @@ JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(imp
 std::size_t JitNativeCache::indexed_records() const noexcept { return 0; }
 JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&) noexcept { return {}; }
+std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&, std::size_t) noexcept { return {}; }
 JitNativeCache::WriterStats JitNativeCache::writer_stats(bool) const { return {}; }
 JitNativeCache::GroupStats JitNativeCache::group_stats(bool) const { return {}; }
 JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtifact>, bool) noexcept {

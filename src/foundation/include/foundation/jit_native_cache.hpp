@@ -34,6 +34,10 @@ public:
     // never call the platform signing service.
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
+    // Reuse the resident table's JitArtifactKeyHash across both partitions.
+    // The hash only selects candidates. Each hit requires an exact key match.
+    [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
+        const JitArtifactKey& key, std::size_t hash) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
     // Interactive demand and background work have independent queues,
     // authenticated commits and bounded disk partitions.

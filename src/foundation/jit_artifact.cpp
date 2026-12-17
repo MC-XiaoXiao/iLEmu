@@ -2717,7 +2717,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             // Guest dependency before importing the returned native template.
             const auto cache = native_persistent_cache_;
             lock.unlock();
-            auto artifact = cache->lookup(key);
+            auto artifact = cache->lookup(key, resident_key.hash());
             lock.lock();
             if (artifact) {
                 if (const auto resident = promote_retention_locked(resident_key, retention);
