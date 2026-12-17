@@ -30,7 +30,7 @@ public:
         auto scope = std::make_unique<ExchangeScope>();
         scope->mode_ = mode;
         scope->retain_previous_ = CPU_COUNT(&allowed) > 2;
-        if (mode == ControlMode::InteractiveUniprocessor)
+        if (mode != ControlMode::Headless)
             scope->select_cpus(allowed);
         active_ = scope.get();
         return scope;
@@ -116,8 +116,10 @@ private:
             if (capacity[cpu] > peak / 2)
                 CPU_SET(cpu, &fast);
         }
-        // Allow the control owner and both retained helpers to run.
-        if (CPU_COUNT(&fast) < 3 || CPU_EQUAL(&fast, &allowed) ||
+        // Leave room for a compute peer alongside the control owner and
+        // both retained helpers when the guest has multiple processors.
+        const int minimum = mode_ == ControlMode::InteractiveUniprocessor ? 3 : 4;
+        if (CPU_COUNT(&fast) < minimum || CPU_EQUAL(&fast, &allowed) ||
             sched_setaffinity(0, sizeof(fast), &fast))
             return;
         original_ = allowed;
