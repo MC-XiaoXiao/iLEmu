@@ -4,18 +4,29 @@ import android.content.Context
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.system.Os
+import android.system.StructStat
+import android.system.StructTimespec
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.ScrollView
 import android.widget.TextView
+import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerRepository
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.concurrent.Executors
 
 internal object SessionLogs {
-    data class Snapshot(val length: Long, val lastModified: Long, val text: String)
+    data class Stamp(val device: Long, val inode: Long, val length: Long, val modified: StructTimespec, val limit: Int)
+    data class Snapshot(val stamp: Stamp?, val bytes: ByteArray, val completeUtf8: Boolean)
+    data class Update(
+        val snapshot: Snapshot,
+        val text: String,
+        val append: Boolean = false,
+        val discardedChars: Int = 0,
+    )
 
     fun file(context: Context, id: String?): File {
         if (id == null) return File(context.filesDir, "session.log")
@@ -23,41 +34,58 @@ internal object SessionLogs {
         return File(repository.home(repository.get(id)), "session.log")
     }
 
-    fun tail(file: File, maxBytes: Int = 64 * 1024): String = readSnapshot(file, maxBytes).text
+    fun file(context: Context, entry: Container): File =
+        File(ContainerRepository(context).home(entry), "session.log")
 
-    fun readIfChanged(file: File, maxBytes: Int, previous: Snapshot?): Snapshot? {
-        val exists = file.isFile
-        val length = if (exists) file.length() else -1L
-        val modified = if (exists) file.lastModified() else -1L
-        if (previous != null && previous.length >= -1L &&
-            previous.length == length && previous.lastModified == modified) {
-            return null
+    private fun StructStat.stamp(limit: Int) = Stamp(st_dev, st_ino, st_size, st_mtim, limit)
+
+    // Retain at most one configured tail. Compare the actual overlapping bytes
+    // on the worker so a truncate/rewrite with an identical suffix cannot splice sessions.
+    fun readIfChanged(file: File, maxBytes: Int, previous: Snapshot?, force: Boolean = false): Update? {
+        val limit = maxBytes.coerceAtLeast(1024)
+        val stamp = runCatching { Os.stat(file.path).stamp(limit) }.getOrNull()
+        if (!force && previous != null && stamp == previous.stamp) return null
+        if (stamp == null) {
+            return Update(Snapshot(null, byteArrayOf(), false), "尚无运行日志。启动此容器后，日志会显示在这里。")
         }
-        return readSnapshot(file, maxBytes)
+        return runCatching {
+            RandomAccessFile(file, "r").use { input ->
+                // Recheck the open descriptor in case the log rotated after stat().
+                val current = Os.fstat(input.fd).stamp(limit)
+                val start = (current.length - limit).coerceAtLeast(0)
+                input.seek(start)
+                val raw = ByteArray((current.length - start).toInt())
+                input.readFully(raw)
+                var skip = 0
+                if (start > 0) {
+                    while (skip < raw.size && (raw[skip].toInt() and 0xC0) == 0x80) skip++
+                }
+                val bytes = if (skip == 0) raw else raw.copyOfRange(skip, raw.size)
+                val old = previous?.stamp
+                val growth = old != null && old.device == current.device && old.inode == current.inode &&
+                    old.limit == limit && old.length > 0 && current.length > old.length
+                val overlap = if (growth) requireNotNull(old).length - start - skip else 0L
+                val retained = if (previous != null && overlap > 0 && overlap <= previous.bytes.size &&
+                    previous.bytes.matchesTail(bytes, overlap.toInt())) overlap.toInt() else 0
+                val append = retained > 0 && retained == previous?.bytes?.size && previous.completeUtf8
+                val offset = if (append) retained else 0
+                val text = String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
+                val discarded = if (!append && retained > 0 && previous != null) {
+                    String(previous.bytes, 0, previous.bytes.size - retained, Charsets.UTF_8).length
+                } else 0
+                val next = Snapshot(current, bytes, !text.endsWith('\uFFFD'))
+                Update(next, text.ifEmpty { "正在等待日志…" }, append, discarded)
+            }
+        }.getOrElse {
+            // Retry a transient read error on the next tick.
+            Update(Snapshot(stamp.copy(length = -1), byteArrayOf(), false), "日志读取失败：${it.message}")
+        }
     }
 
-    fun readSnapshot(file: File, maxBytes: Int = 64 * 1024): Snapshot {
-        if (!file.isFile) {
-            return Snapshot(-1L, -1L, "尚无运行日志。启动此容器后，日志会显示在这里。")
-        }
-        val modified = file.lastModified()
-        return runCatching {
-            val limit = maxBytes.coerceAtLeast(1024).toLong()
-            RandomAccessFile(file, "r").use { input ->
-                val fileLen = input.length()
-                val start = (fileLen - limit).coerceAtLeast(0)
-                input.seek(start)
-                val bytes = ByteArray((fileLen - start).toInt())
-                input.readFully(bytes)
-                var offset = 0
-                if (start > 0) {
-                    while (offset < bytes.size && (bytes[offset].toInt() and 0xC0) == 0x80) offset++
-                }
-                val content = String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
-                    .ifEmpty { "正在等待日志…" }
-                Snapshot(fileLen, modified, content)
-            }
-        }.getOrElse { Snapshot(-2L, -2L, "日志读取失败：${it.message}") }
+    private fun ByteArray.matchesTail(next: ByteArray, count: Int): Boolean {
+        val start = size - count
+        for (i in 0 until count) if (this[start + i] != next[i]) return false
+        return true
     }
 }
 
@@ -91,10 +119,12 @@ internal class LogScrollView(context: Context) : ScrollView(context) {
 internal class LogViewerController(
     private val scroll: ViewGroup,
     private val log: TextView,
-    private val file: File,
+    file: () -> File,
     private val maxBytesProvider: () -> Int,
+    private val onInitialLoad: () -> Unit = {},
     private val intervalMs: Long = 1000L
 ) {
+    private val file by lazy(file)
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val nearBottomPx = (48f * scroll.resources.displayMetrics.density).toInt()
@@ -115,14 +145,6 @@ internal class LogViewerController(
         }
     }
 
-    fun loadInitial() {
-        val initial = SessionLogs.readSnapshot(file, maxBytesProvider())
-        snapshot = initial
-        clearNonSelectionFocus()
-        log.text = initial.text
-        scheduleScroll(scrollToBottom = true, savedY = 0)
-    }
-
     fun setAutoRefresh(enabled: Boolean) {
         if (autoRefreshEnabled == enabled) return
         autoRefreshEnabled = enabled
@@ -137,7 +159,7 @@ internal class LogViewerController(
         if (closed) return
         active = true
         main.removeCallbacks(tick)
-        if (refreshNow) refresh(force = false, scrollToBottom = false)
+        if (snapshot == null || refreshNow) refresh(force = false, scrollToBottom = false)
         if (autoRefreshEnabled) main.postDelayed(tick, intervalMs)
     }
 
@@ -170,12 +192,16 @@ internal class LogViewerController(
             return
         }
         inFlight = true
-        val prev = if (force) null else snapshot
+        val prev = snapshot
         val maxBytes = maxBytesProvider()
         runCatching {
             io.execute {
-                val next = if (prev == null) SessionLogs.readSnapshot(file, maxBytes)
-                    else SessionLogs.readIfChanged(file, maxBytes, prev)
+                val next = try {
+                    SessionLogs.readIfChanged(file, maxBytes, prev, force)
+                } catch (error: Exception) {
+                    // The session may have disappeared before its log path was resolved.
+                    SessionLogs.Update(SessionLogs.Snapshot(null, byteArrayOf(), false), "日志读取失败：${error.message}")
+                }
                 main.post { applyResult(next, force, scrollToBottom) }
             }
         }.onFailure {
@@ -183,24 +209,28 @@ internal class LogViewerController(
         }
     }
 
-    private fun applyResult(next: SessionLogs.Snapshot?, force: Boolean, scrollToBottom: Boolean) {
+    private fun applyResult(next: SessionLogs.Update?, force: Boolean, scrollToBottom: Boolean) {
         inFlight = false
         if (closed) return
-        if (!force && log.hasSelection()) {
+        if (!active || (!force && log.hasSelection())) {
             flushPending()
             return
         }
         val wasUninitialized = snapshot == null
-        val textChanged = next != null && next.text != snapshot?.text
-        if (next != null) snapshot = next
-        if (textChanged) {
+        if (next != null) {
+            snapshot = next.snapshot
             val oldMax = maxScrollY()
             val oldY = scroll.scrollY
             val wasAtBottom = wasUninitialized || oldMax <= 0 || (oldMax - oldY) <= nearBottomPx
             val targetBottom = scrollToBottom || wasAtBottom
+            val anchor = if (!targetBottom && next.discardedChars > 0) {
+                readingAnchor(oldY, next.discardedChars)
+            } else null
             clearNonSelectionFocus(forceClearSelection = force)
-            log.text = next!!.text
-            scheduleScroll(targetBottom, oldY)
+            if (next.append) log.append(next.text)
+            else log.setText(next.text, TextView.BufferType.EDITABLE)
+            scheduleScroll(targetBottom, oldY, anchor)
+            if (wasUninitialized) onInitialLoad()
         } else if (scrollToBottom) {
             scheduleScroll(scrollToBottom = true, savedY = scroll.scrollY)
         }
@@ -230,7 +260,19 @@ internal class LogViewerController(
         return (childSize - viewport).coerceAtLeast(0)
     }
 
-    private fun scheduleScroll(scrollToBottom: Boolean, savedY: Int) {
+    private data class Anchor(val offset: Int, val lineDelta: Int)
+
+    // TextView offsets count UTF-16 units. Use the layout on both sides of
+    // replacement to account for wrapping and the partially visible first line.
+    private fun readingAnchor(y: Int, discarded: Int): Anchor? {
+        val layout = log.layout ?: return null
+        val line = layout.getLineForVertical((y - log.totalPaddingTop).coerceAtLeast(0))
+        val offset = layout.getLineStart(line) - discarded
+        if (offset < 0) return Anchor(0, -log.totalPaddingTop)
+        return Anchor(offset, y - log.totalPaddingTop - layout.getLineTop(line))
+    }
+
+    private fun scheduleScroll(scrollToBottom: Boolean, savedY: Int, anchor: Anchor? = null) {
         cancelPendingScroll()
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
@@ -241,7 +283,15 @@ internal class LogViewerController(
                 if (scroll.height <= 0) return true
                 removePendingScroll(this)
                 val max = maxScrollY()
-                val target = if (scrollToBottom) max else savedY.coerceIn(0, max)
+                val layout = log.layout
+                val target = when {
+                    scrollToBottom -> max
+                    anchor != null && layout != null -> {
+                        val line = layout.getLineForOffset(anchor.offset.coerceAtMost(log.length()))
+                        log.totalPaddingTop + layout.getLineTop(line) + anchor.lineDelta
+                    }
+                    else -> savedY
+                }.coerceIn(0, max)
                 if (scroll.scrollY != target) {
                     scroll.scrollTo(0, target)
                 }

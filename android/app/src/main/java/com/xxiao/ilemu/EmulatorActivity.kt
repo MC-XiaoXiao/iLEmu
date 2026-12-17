@@ -75,6 +75,8 @@ class EmulatorActivity : SDLActivity() {
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
+        // SDLMain obtains the arguments immediately before entering nativeRunMain.
+        NativeBridge.executionChanged(containerId, running = true)
         return arguments.take(hostEnd).toTypedArray() + arrayOf("--output", log.path) + arguments.drop(hostEnd).toTypedArray()
     }
 
@@ -409,7 +411,8 @@ class EmulatorActivity : SDLActivity() {
     private fun showLog() {
         if (logDialog?.isShowing == true) return
         val ui = ScreenUi(this)
-        val logFile = SessionLogs.file(this, containerId)
+        val app = applicationContext
+        val id = containerId
         val log = ui.text("", ScreenUi.Type.CAPTION).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -425,10 +428,9 @@ class EmulatorActivity : SDLActivity() {
         val controller = LogViewerController(
             scroll = scroll,
             log = log,
-            file = logFile,
-            maxBytesProvider = { AppSettings(this).logTailBytes }
+            file = { SessionLogs.file(app, id) },
+            maxBytesProvider = { AppSettings(app).logTailBytes }
         )
-        controller.loadInitial()
         controller.setAutoRefresh(true)
 
         val dialog = MaterialAlertDialogBuilder(this)
@@ -559,16 +561,17 @@ class EmulatorActivity : SDLActivity() {
     }
 
     override fun onPause() {
+        releaseAllControls()
+        if (!mBrokenLibraries) sendCommand("quit")
+        hostCamera?.stop()
+        hostCamera = null
         panelManager?.let {
             it.unregisterDisplayListener(panelListener)
             panelManager = null
             observedMode = null
             NativeBridge.observePanel(false)
         }
-        hostCamera?.stop()
-        releaseAllControls()
         hostSensors?.stop()
-        if (!mBrokenLibraries) sendCommand("quit")
         super.onPause()
     }
 
@@ -599,6 +602,14 @@ class EmulatorActivity : SDLActivity() {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun finish() {
+        // SDLMain calls finish on return, before the Activity releases its reservation.
+        if (!mBrokenLibraries && !NativeBridge.isRunning()) {
+            NativeBridge.executionChanged(containerId, running = false)
+        }
+        super.finish()
     }
 
     override fun onDestroy() {

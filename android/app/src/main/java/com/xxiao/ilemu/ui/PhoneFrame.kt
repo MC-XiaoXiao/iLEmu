@@ -30,7 +30,9 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     private val down = HardwareButton(context, "音量减小键", "volume-down", controls::command, chassis.volumeDown?.shape ?: KeyShape.Side,
         if ((chassis.volumeDown?.x ?: 0f) > .5f) -1f else 1f)
     private val ringer = RingerSwitch(context, controls, (chassis.ringer?.x ?: 0f) > .5f)
-    private val buttons = listOf(home, lock, up, down)
+    private val buttons = arrayOf(home, lock, up, down)
+    private val outerButtons = arrayOf<View>(lock, up, down, ringer)
+    private val sideKeys = arrayOf(chassis.ringer, chassis.volumeUp, chassis.volumeDown)
 
     var borderless: Boolean = false
         set(value) {
@@ -83,17 +85,20 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
         screen.set((w - sw) / 2, shell.top + bodyWidth * chassis.screenTop,
             (w + sw) / 2, shell.top + bodyWidth * chassis.screenTop + sh)
         surface.measure(exact(screen.width().toInt()), exact(screen.height().toInt()))
-        val sideKeys = listOfNotNull(chassis.ringer, chassis.volumeUp, chassis.volumeDown)
         fun targetHeight(key: ChassisKey): Int {
-            val nearest = sideKeys.filter { it !== key && abs(it.x - key.x) < .1f }
-                .minOfOrNull { abs(it.y - key.y) * bodyWidth } ?: Float.MAX_VALUE
+            var nearest = Float.MAX_VALUE
+            for (other in sideKeys) {
+                if (other != null && other !== key && abs(other.x - key.x) < .1f) {
+                    nearest = min(nearest, abs(other.y - key.y) * bodyWidth)
+                }
+            }
             // Adjacent parts of a rocker must not steal each other's touch events.
             return min(maxOf(48 * density, bodyWidth * key.height + 8 * density), nearest).toInt()
         }
-        fun key(view: HardwareButton, artworkWidth: Float, artworkHeight: Float, height: Int? = null) {
+        fun key(view: HardwareButton, artworkWidth: Float, artworkHeight: Float, height: Int = -1) {
             view.setArtworkSize(artworkWidth, artworkHeight)
             view.measure(exact(maxOf(48 * density, artworkWidth + 8 * density).toInt()),
-                exact(height ?: maxOf(48 * density, artworkHeight + 8 * density).toInt()))
+                exact(if (height >= 0) height else maxOf(48 * density, artworkHeight + 8 * density).toInt()))
         }
         key(home, bodyWidth * chassis.homeDiameter, bodyWidth * chassis.homeDiameter)
         key(lock, bodyWidth * chassis.power.width, bodyWidth * chassis.power.height)
@@ -133,7 +138,7 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
             return
         }
         // The enclosure masks the inner halves, giving side/top keys a straight root.
-        listOf(lock, up, down, ringer).forEach { if (it.visibility == VISIBLE) drawChild(canvas, it, time) }
+        outerButtons.forEach { if (it.visibility == VISIBLE) drawChild(canvas, it, time) }
         renderer.draw(canvas, shell, screen)
         drawSurface(canvas, time)
         drawChild(canvas, home, time)

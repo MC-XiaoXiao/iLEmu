@@ -8,7 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +28,7 @@ import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.*
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class FirmwareDownloadService : Service() {
     private var task: DownloadTask? = null
@@ -33,14 +36,21 @@ class FirmwareDownloadService : Service() {
     private var lockedFirmware: String? = null
     private lateinit var repository: ContainerRepository
     private lateinit var firmwareStore: DownloadedFirmwareStore
-    @Volatile private var paused = false
-    @Volatile private var state = DownloadState()
+    // Only the worker touches OkDownload, the files and the current reservation.
+    // A pause can interrupt verification even while the worker is inside it.
+    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var destroyed = false
+    private val requests = DownloadRequests()
+    private var activeStart = 0
+    private val paused get() = destroyed || activeStart <= requests.pauseThrough
+    private var state = DownloadState()
     private var lastStagePublishAt = 0L
-    private val verifier = Executors.newSingleThreadExecutor()
+    private var handledStart = 0
+    private var latestStart = 0
 
     override fun onCreate() {
         super.onCreate()
-        initializeDownloader(this)
         repository = ContainerRepository(this)
         firmwareStore = DownloadedFirmwareStore(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -48,33 +58,65 @@ class FirmwareDownloadService : Service() {
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == PAUSE) {
-            paused = true
-            task?.cancel()
-            if (container == null) stopSelf()
-            return START_NOT_STICKY
-        }
-        if (container != null) {
-            intent?.getStringExtra("id")?.takeIf { it != container?.id }?.let { id ->
-                val waiting = repository.get(id)
-                DownloadState.write(repository, waiting, DownloadState.read(repository, waiting)
-                    .copy(phase = "等待下载", error = "另一固件任务正在进行，请完成后继续"))
-                android.widget.Toast.makeText(this, "另一固件任务正在进行", android.widget.Toast.LENGTH_SHORT).show()
+        latestStart = startId
+        val cancel = intent?.action == PAUSE
+        val id = intent?.getStringExtra("id")
+        val owner = requests.owner
+        if (cancel) requests.pause(startId)
+        if (!cancel && owner == null) foreground()
+        val start = if (!cancel && id != null) requests.request(id, startId) else null
+        val waitingForCancel = requests.pending?.startId == startId
+        worker.execute {
+            handledStart = startId
+            if (destroyed) return@execute
+            when {
+                cancel -> {
+                    try {
+                        task?.cancel()
+                        if (container == null) stopIfIdle()
+                    } catch (error: Exception) {
+                        failAndFinish(error)
+                    }
+                }
+                start != null -> begin(start.id, start.startId)
+                else -> {
+                    if (!waitingForCancel && id != null && id != owner?.id) {
+                        runCatching {
+                            val waiting = repository.get(id)
+                            DownloadState.write(repository, waiting, DownloadState.read(repository, waiting)
+                                .copy(phase = "等待下载", error = "另一固件任务正在进行，请完成后继续"))
+                        }
+                        main.post {
+                            android.widget.Toast.makeText(applicationContext, "另一固件任务正在进行", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    if (container == null) stopIfIdle()
+                }
             }
-            return START_NOT_STICKY
         }
-        val id = intent?.getStringExtra("id") ?: run { stopSelf(); return START_NOT_STICKY }
+        return START_NOT_STICKY
+    }
+
+    private fun begin(id: String, startId: Int) {
+        activeStart = startId
         try {
+            initializeDownloader(applicationContext)
+            // Migration skips busy entries. Run it before reserving this one,
+            // even if the user has never opened the firmware settings.
+            firmwareStore.migrateLegacy()
             val entry = repository.get(id)
             check(ContainerTasks.reserve(id)) { "容器正在使用中" }
-            paused = false
             container = entry
             lastStagePublishAt = 0L
             state = DownloadState.read(repository, entry).copy(phase = "连接中", error = "", warning = "", stagePercent = -1)
-            foreground()
             publish()
-            val release = FirmwareRelease.fromJson(entry.firmware ?: error("未选择固件"))
-            firmwareStore.migrateLegacy()
+            if (paused) {
+                state = state.copy(phase = "已暂停")
+                publish()
+                finish()
+                return
+            }
+            val release = FirmwareRelease.fromJson(entry.firmware?.json() ?: error("未选择固件"))
             val firmwareDir = firmwareStore.directory.apply { mkdirs() }
             val filename = DownloadedFirmwareStore.filenameFor(release)
             check(DownloadedFirmwareStore.reserve(filename)) { "固件文件正在使用中，请稍候" }
@@ -84,15 +126,38 @@ class FirmwareDownloadService : Service() {
             val existingPartial = if (partial.isFile) partial.length() else 0L
             check(verified.isFile || firmwareDir.usableSpace > (release.size - existingPartial).coerceAtLeast(0) + 64L * 1024 * 1024) { "存储空间不足" }
             if (verified.isFile) {
-                verifier.execute { finishDownload(entry, release, verified) }
+                finishDownload(entry, release, verified)
             } else {
                 task = DownloadTask.Builder(release.url, firmwareDir.path, partial.name)
                     .setConnectionCount(AppSettings(this).downloadThreads).setPreAllocateLength(true).setAutoCallbackToUIThread(false)
                     .setMinIntervalMillisCallbackProcess(1000).setPassIfAlreadyCompleted(true).build()
                 task!!.enqueue(listener(entry, release, partial))
             }
-        } catch (error: Exception) { fail(error); finish() }
-        return START_NOT_STICKY
+        } catch (error: Exception) {
+            failAndFinish(error)
+        }
+    }
+
+    private fun failAndFinish(error: Exception) {
+        if (activeStart == 0) return
+        if (!paused) runCatching { fail(error) }
+        finish()
+    }
+
+    private fun enqueueCallback(source: DownloadTask, action: () -> Unit) {
+        try {
+            worker.execute {
+                if (destroyed || source !== task) return@execute
+                try {
+                    action()
+                } catch (error: Exception) {
+                    runCatching { source.cancel() }
+                    failAndFinish(error)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // OkDownload can deliver a final callback after service destruction.
+        }
     }
 
     private fun listener(entry: Container, release: FirmwareRelease, partial: File) = object : DownloadListener4() {
@@ -100,19 +165,32 @@ class FirmwareDownloadService : Service() {
         override fun connectStart(task: DownloadTask, blockIndex: Int, headers: MutableMap<String, MutableList<String>>) = Unit
         override fun connectEnd(task: DownloadTask, blockIndex: Int, code: Int, headers: MutableMap<String, MutableList<String>>) = Unit
         override fun infoReady(task: DownloadTask, info: BreakpointInfo, fromBreakpoint: Boolean, model: Listener4Assist.Listener4Model) {
-            state = state.copy(phase = "下载中", bytes = info.totalOffset, total = info.totalLength,
-                connections = info.blockCount, resumed = fromBreakpoint, stagePercent = -1)
+            val offset = info.totalOffset
+            val length = info.totalLength
+            val blocks = info.blockCount
+            enqueueCallback(task) {
+                state = state.copy(phase = "下载中", bytes = offset, total = length,
+                    connections = blocks, resumed = fromBreakpoint, stagePercent = -1)
+                publish()
+            }
+        }
+        override fun progress(task: DownloadTask, currentOffset: Long) = enqueueCallback(task) {
+            state = state.copy(bytes = currentOffset)
             publish()
         }
-        override fun progress(task: DownloadTask, currentOffset: Long) { state = state.copy(bytes = currentOffset); publish() }
         override fun progressBlock(task: DownloadTask, blockIndex: Int, offset: Long) = Unit
         override fun blockEnd(task: DownloadTask, blockIndex: Int, info: BlockInfo) = Unit
         override fun taskEnd(task: DownloadTask, cause: EndCause, realCause: Exception?, model: Listener4Assist.Listener4Model) {
-            if (cause == EndCause.COMPLETED && !paused) verifier.execute { finishDownload(entry, release, partial) }
-            else {
-                val canceled = paused || cause == EndCause.CANCELED
-                state = state.copy(phase = if (canceled) "已暂停" else "下载失败", error = if (canceled) "" else realCause?.message ?: "", stagePercent = -1)
-                publish(); finish()
+            enqueueCallback(task) {
+                if (cause == EndCause.COMPLETED && !paused) {
+                    finishDownload(entry, release, partial)
+                } else {
+                    val canceled = paused || cause == EndCause.CANCELED
+                    state = state.copy(phase = if (canceled) "已暂停" else "下载失败",
+                        error = if (canceled) "" else realCause?.message ?: "", stagePercent = -1)
+                    publish()
+                    finish()
+                }
             }
         }
     }
@@ -162,16 +240,16 @@ class FirmwareDownloadService : Service() {
         state = state.copy(phase = if (verified) "固件准备失败" else "下载失败", error = error.message ?: error.toString(), stagePercent = -1)
         publish()
     }
-    @Synchronized private fun publish() {
+    private fun publish() {
         val current = container ?: return
         DownloadState.write(repository, current, state)
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+        if (!destroyed) getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(current.name, state))
     }
-    private fun notification(): android.app.Notification {
+    private fun notification(title: String = "固件下载", state: DownloadState = DownloadState("连接中")): android.app.Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pause = PendingIntent.getService(this, 0, Intent(this, FirmwareDownloadService::class.java).setAction(PAUSE), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_download)
-            .setContentTitle(container?.name ?: "固件下载").setContentText(state.summary).setContentIntent(open)
+            .setContentTitle(title).setContentText(state.summary).setContentIntent(open)
             .setOnlyAlertOnce(true).setOngoing(true).addAction(0, "暂停", pause)
             .setProgress(100, state.progressPercent ?: 0, state.progressPercent == null).build()
     }
@@ -179,7 +257,23 @@ class FirmwareDownloadService : Service() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else startForeground(NOTIFICATION, notification())
     }
-    @Synchronized private fun finish() {
+    private fun finish() {
+        if (activeStart == 0) return
+        val current = container
+        if (current != null && paused) {
+            // A destroyed service rejects OkDownload's taskEnd callback. Commit
+            // interruption ourselves before making the container available again.
+            runCatching {
+                val committed = DownloadState.read(repository, current)
+                if (committed.phase != "固件已就绪" && committed.phase != "已暂停") {
+                    state = committed.copy(phase = "已暂停", error = "", stagePercent = -1)
+                    publish()
+                }
+            }.onFailure {
+                android.util.Log.e("FirmwareDownload", "Could not persist paused state", it)
+            }
+        }
+        activeStart = 0
         lockedFirmware?.let {
             DownloadedFirmwareStore.release(it)
             lockedFirmware = null
@@ -189,16 +283,46 @@ class FirmwareDownloadService : Service() {
             container = null
         }
         task = null
+        if (!destroyed) stopIfIdle()
+    }
+
+    private fun stopIfIdle() {
+        val completedStart = handledStart
+        main.post {
+            if (!destroyed && latestStart == completedStart) {
+                val next = requests.complete()
+                if (next != null) {
+                    worker.execute {
+                        if (!destroyed) begin(next.id, next.startId)
+                    }
+                } else if (stopSelfResult(completedStart)) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+            }
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        interruptDownload()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
-    override fun onTimeout(startId: Int, fgsType: Int) { paused = true; task?.cancel(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+
+    private fun interruptDownload() {
+        if (destroyed) return
+        destroyed = true
+        worker.execute {
+            runCatching { task?.cancel() }
+            finish()
+        }
+    }
+
     override fun onDestroy() {
-        paused = true
-        task?.cancel()
-        verifier.shutdown()
+        interruptDownload()
+        worker.shutdown()
         super.onDestroy()
     }
+
     companion object {
         private const val CHANNEL = "firmware-download"
         private const val NOTIFICATION = 1001
@@ -219,5 +343,39 @@ class FirmwareDownloadService : Service() {
         fun start(context: Context, id: String) = ContextCompat.startForegroundService(context,
             Intent(context, FirmwareDownloadService::class.java).putExtra("id", id))
         fun pause(context: Context) = context.startService(Intent(context, FirmwareDownloadService::class.java).setAction(PAUSE))
+    }
+}
+
+// Main-thread command ordering. The worker reads only the cancellation watermark.
+internal class DownloadRequests {
+    data class Request(val id: String, val startId: Int)
+
+    var owner: Request? = null
+        private set
+    var pending: Request? = null
+        private set
+    @Volatile var pauseThrough = 0
+        private set
+
+    fun pause(startId: Int) {
+        pauseThrough = startId
+        pending = null
+    }
+
+    fun request(id: String, startId: Int): Request? {
+        val request = Request(id, startId)
+        val current = owner
+        if (current == null) {
+            owner = request
+            return request
+        }
+        if (current.startId <= pauseThrough && startId > pauseThrough) pending = request
+        return null
+    }
+
+    fun complete(): Request? {
+        owner = pending?.takeIf { it.startId > pauseThrough }
+        pending = null
+        return owner
     }
 }

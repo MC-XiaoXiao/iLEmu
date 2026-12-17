@@ -21,7 +21,7 @@ internal data class DownloadedFirmware(
 
 internal class DownloadedFirmwareStore(context: Context) {
     private val context = context.applicationContext
-    val directory = File(this.context.filesDir, DIRECTORY_NAME)
+    val directory by lazy { File(this.context.filesDir, DIRECTORY_NAME) }
 
     data class Summary(val count: Int, val totalBytes: Long)
 
@@ -32,7 +32,7 @@ internal class DownloadedFirmwareStore(context: Context) {
     fun firmwareFile(container: Container): File? {
         migrateLegacy()
         val json = container.firmware ?: return null
-        val release = runCatching { FirmwareRelease.fromJson(json) }.getOrNull() ?: return null
+        val release = runCatching { FirmwareRelease.fromJson(json.json()) }.getOrNull() ?: return null
         return firmwareFile(release)
     }
 
@@ -66,7 +66,7 @@ internal class DownloadedFirmwareStore(context: Context) {
                     continue
                 }
                 val release = containers[dir.name]?.firmware?.let {
-                    runCatching { FirmwareRelease.fromJson(it) }.getOrNull()
+                    runCatching { FirmwareRelease.fromJson(it.json()) }.getOrNull()
                 }
                 val baseName = release?.let(::filenameFor) ?: "${dir.name}$IPSW_SUFFIX"
                 if (!reserve(baseName)) {
@@ -155,7 +155,7 @@ internal class DownloadedFirmwareStore(context: Context) {
         val clearedUrls = mutableSetOf<String>()
         for (container in containers) {
             val release = container.firmware?.let {
-                runCatching { FirmwareRelease.fromJson(it) }.getOrNull()
+                runCatching { FirmwareRelease.fromJson(it.json()) }.getOrNull()
             } ?: continue
             if (filenameFor(release) != baseName) continue
             if (partial && clearedUrls.add(release.url)) {

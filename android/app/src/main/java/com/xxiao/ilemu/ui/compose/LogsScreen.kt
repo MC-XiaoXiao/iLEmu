@@ -11,13 +11,11 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -48,28 +46,31 @@ import com.xxiao.ilemu.containers.ContainerRepository
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LogsScreen(
+    active: Boolean,
     containerId: String,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val entry = remember(containerId) {
-        runCatching { ContainerRepository(context).get(containerId) }.getOrNull()
+        ContainerRepository.cached(containerId)
     }
     if (entry == null) {
         LaunchedEffect(containerId) { onBack() }
         return
     }
 
-    val logFile = remember(containerId) { SessionLogs.file(context, containerId) }
+    val app = context.applicationContext
     var controller by remember { mutableStateOf<LogViewerController?>(null) }
     var logTextView by remember { mutableStateOf<TextView?>(null) }
+    var loaded by remember(containerId) { mutableStateOf(false) }
     var hasPaused by remember { mutableStateOf(false) }
 
-    BackHandler(onBack = onBack)
+    BackHandler(enabled = active, onBack = onBack)
 
-    DisposableEffect(lifecycleOwner, controller) {
+    DisposableEffect(lifecycleOwner, controller, active) {
         val viewer = controller ?: return@DisposableEffect onDispose {}
+        if (!active) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -84,11 +85,9 @@ internal fun LogsScreen(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            viewer.start(refreshNow = false)
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            viewer.stop()
         }
     }
 
@@ -103,8 +102,7 @@ internal fun LogsScreen(
     val textColorArgb = MaterialTheme.colorScheme.onSurface.toArgb()
     val bgColorArgb = MaterialTheme.colorScheme.background.toArgb()
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
+    DetailLayout(
         topBar = {
             Column {
                 TopAppBar(
@@ -145,7 +143,7 @@ internal fun LogsScreen(
                                 contentDescription = "滚到底部",
                             )
                         }
-                        IconButton(onClick = {
+                        IconButton(enabled = loaded, onClick = {
                             val content = logTextView?.text?.toString().orEmpty()
                             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
                                 ClipData.newPlainText("${entry.name} 运行日志", content),
@@ -157,7 +155,7 @@ internal fun LogsScreen(
                                 contentDescription = "复制日志",
                             )
                         }
-                        IconButton(onClick = {
+                        IconButton(enabled = loaded, onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_SUBJECT, "iLEmu 运行日志 - ${entry.name}")
@@ -181,11 +179,9 @@ internal fun LogsScreen(
                 )
             }
         },
-    ) { innerPadding ->
+    ) {
         AndroidView(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 val density = ctx.resources.displayMetrics.density
                 fun dp(v: Int) = (v * density).toInt()
@@ -213,10 +209,10 @@ internal fun LogsScreen(
                 val viewer = LogViewerController(
                     scroll = scrollView,
                     log = textView,
-                    file = logFile,
-                    maxBytesProvider = { AppSettings(ctx).logTailBytes },
+                    file = { SessionLogs.file(app, entry) },
+                    maxBytesProvider = { AppSettings(app).logTailBytes },
+                    onInitialLoad = { loaded = true },
                 )
-                viewer.loadInitial()
                 viewer.setAutoRefresh(true)
                 logTextView = textView
                 controller = viewer

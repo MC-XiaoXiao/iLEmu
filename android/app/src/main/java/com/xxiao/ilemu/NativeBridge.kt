@@ -3,6 +3,8 @@ package com.xxiao.ilemu
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.xxiao.ilemu.containers.ContainerTasks
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
@@ -18,19 +20,24 @@ internal object NativeBridge {
 
     // Serialize worker reservations. SDL owns process-wide Java state until the
     // old Activity has finished onDestroy, even after SDL_main has returned.
-    @Volatile private var activityReserved = false
-    @Volatile private var activeContainerId: String? = null
+    data class Session(val owner: String?, val running: Boolean)
+    private val session = MutableStateFlow<Session?>(null)
+    val sessions = session.asStateFlow()
 
     @Synchronized fun prepareSession(cacheDirectory: File, containerId: String? = null): Boolean {
-        if (activityReserved || !prepare(File(cacheDirectory, "jit-native-v1").path)) return false
-        activeContainerId = containerId
-        activityReserved = true
+        if (session.value != null || !prepare(File(cacheDirectory, "jit-native-v1").path)) return false
+        session.value = Session(containerId, running = false)
         return true
     }
 
-    fun releaseActivity() { activeContainerId = null; activityReserved = false }
+    fun executionChanged(id: String?, running: Boolean) {
+        val current = session.value ?: return
+        if (current.owner == id) session.compareAndSet(current, current.copy(running = running))
+    }
 
-    fun ownsRunningSession(id: String): Boolean = activityReserved && activeContainerId == id && isRunning()
+    fun releaseActivity() { session.value = null }
+
+    fun ownsRunningSession(id: String): Boolean = session.value?.owner == id && isRunning()
 
     fun releaseSessionMemory() {
         // Invalidating the epoch is constant-time even while a session quits;

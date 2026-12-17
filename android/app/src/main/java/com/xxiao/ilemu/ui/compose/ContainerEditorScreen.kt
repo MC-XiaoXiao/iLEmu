@@ -20,14 +20,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
@@ -40,7 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -80,6 +81,7 @@ import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerLogo
+import com.xxiao.ilemu.containers.JsonObjectValue
 import com.xxiao.ilemu.containers.ContainerOperation
 import com.xxiao.ilemu.containers.ContainerRepository
 import com.xxiao.ilemu.containers.ContainerStorage
@@ -93,6 +95,7 @@ import com.xxiao.ilemu.firmware.FirmwareImporter
 import com.xxiao.ilemu.firmware.FirmwareMetadata
 import com.xxiao.ilemu.firmware.FirmwarePreparation
 import com.xxiao.ilemu.firmware.FirmwareRelease
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -103,6 +106,7 @@ private const val DefaultLocalSourceHint = "可导入 rootfs、解包的 IPSW �
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ContainerEditorScreen(
+    active: Boolean,
     containerId: String?,
     operation: ContainerOperation,
     onClose: () -> Unit,
@@ -116,17 +120,16 @@ internal fun ContainerEditorScreen(
     val defaults = remember(context) { AppSettings(context) }
     val models = remember { FirmwareMetadata.models() }
     val snackbarHostState = remember { SnackbarHostState() }
-    val scrollState = rememberScrollState()
+    val scrollState = rememberLazyListState()
 
     val editing = containerId != null
     val opState = operation.state
-    val working = opState.working
 
     var initError by remember { mutableStateOf<String?>(null) }
     var original by remember(containerId) {
         mutableStateOf(
             runCatching {
-                val loaded = containerId?.let(repository::get)
+                val loaded = containerId?.let { ContainerRepository.cached(it) ?: error("容器不存在") }
                 loaded?.let { check(!ContainerTasks.isBusy(it.id) || opState.working) { "容器正在使用中" } }
                 loaded
             }.onFailure { initError = it.message ?: "无法读取容器" }.getOrNull(),
@@ -147,8 +150,12 @@ internal fun ContainerEditorScreen(
     var storageTree by rememberSaveable(containerId) { mutableStateOf(initialEntry?.storageTree.orEmpty()) }
     var sourceUriString by rememberSaveable(containerId) { mutableStateOf<String?>(null) }
     var localMode by rememberSaveable(containerId) { mutableStateOf(false) }
+    var sourceRequest by remember { mutableIntStateOf(0) }
+    var resolvingSource by remember { mutableStateOf(localMode && sourceUriString != null) }
+    var resolvingStorage by remember { mutableStateOf(false) }
+    val working = opState.working || resolvingSource || resolvingStorage
     var savedReleaseBuild by rememberSaveable(containerId) { mutableStateOf<String?>(null) }
-
+    var savedReleaseUrl by rememberSaveable(containerId) { mutableStateOf<String?>(null) }
     var releases by remember { mutableStateOf<List<FirmwareRelease>>(emptyList()) }
     var catalogLoading by remember { mutableStateOf(false) }
     var selectedReleaseIndex by remember { mutableIntStateOf(0) }
@@ -180,7 +187,6 @@ internal fun ContainerEditorScreen(
     var logoSummary by remember { mutableStateOf("") }
     var canResetLogo by remember { mutableStateOf(false) }
     var logoPreview by remember { mutableStateOf<Bitmap?>(null) }
-    var logoRefreshTick by remember { mutableIntStateOf(0) }
 
     // Dialog states
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -192,9 +198,15 @@ internal fun ContainerEditorScreen(
     var showLogoDialog by rememberSaveable(containerId) { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
-    fun folderName(uri: Uri): String = runCatching {
-        DocumentFile.fromTreeUri(context, uri)?.name
-    }.getOrNull() ?: "所选文件夹"
+    val folderNames = remember { mutableMapOf<Uri, String>() }
+    suspend fun folderName(uri: Uri): String {
+        folderNames[uri]?.let { return it }
+        val name = withContext(Dispatchers.IO) {
+            runCatching { DocumentFile.fromTreeUri(app, uri)?.name }.getOrNull() ?: "所选文件夹"
+        }
+        folderNames[uri] = name
+        return name
+    }
 
     fun showError(message: String) {
         statusText = message
@@ -229,22 +241,21 @@ internal fun ContainerEditorScreen(
         val entry = original ?: return@rememberLauncherForActivityResult
         if (uri != null && !working) {
             val model = models.first { it.identifier == entry.device }
-            val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
-            val resolver = app.contentResolver
             statusText = ""
-            operation.start(entry.id, { logo.select(resolver, uri, model.width, model.height) })
+            operation.start(entry.id, {
+                ContainerLogo(repository.home(entry)).select(app.contentResolver, uri, model.width, model.height)
+            })
         }
     }
 
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                localMode = true
-                sourceUriString = uri.toString()
-            } catch (error: Exception) {
-                showError(error.message ?: "无法访问所选文件夹")
-            }
+            // Invalidate the old grant and identity before the next click can run.
+            resolvingSource = true
+            identity = null
+            localMode = true
+            sourceUriString = uri.toString()
+            sourceRequest++
         }
     }
 
@@ -266,7 +277,7 @@ internal fun ContainerEditorScreen(
         }
         if (!opState.working) {
             original?.let { current ->
-                val latest = runCatching { repository.get(current.id) }.getOrElse { error ->
+                val latest = runCatching { ContainerRepository.cached(current.id) ?: error("容器不存在") }.getOrElse { error ->
                     showError("无法读取容器：${error.message}")
                     onClose()
                     return@LaunchedEffect
@@ -281,7 +292,6 @@ internal fun ContainerEditorScreen(
                     storageTree = latest.storageTree
                     statusText = ""
                 }
-                logoRefreshTick++
             }
             opState.error?.let { err ->
                 showError("保存失败：${err.message}")
@@ -290,26 +300,24 @@ internal fun ContainerEditorScreen(
         }
     }
 
-    // Refresh Logo metadata & preview when editing
-    LaunchedEffect(original?.id, original?.ready, working, advancedExpanded, logoRefreshTick) {
+    // Defer archive migration, file checks and decoding until the logo can be seen.
+    LaunchedEffect(original?.id, original?.ready, working, advancedExpanded, density) {
         val entry = original ?: return@LaunchedEffect
-        val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
-        logoSummary = when {
-            logo.custom.isFile -> "自定义图像"
-            logo.firmware.isFile -> "固件原图"
-            entry.ready -> "内置图像"
-            else -> "准备固件时自动提取"
-        }
-        canResetLogo = logo.custom.isFile || (entry.ready && logo.canRecover)
-        if (!working && advancedExpanded) {
-            val model = models.firstOrNull { it.identifier == entry.device } ?: return@LaunchedEffect
-            val sizePx = with(density) { 48.dp.roundToPx() }
-            val result = withContext(Dispatchers.IO) {
-                runCatching { logo.thumbnail(model, sizePx) }
+        if (working || !advancedExpanded) return@LaunchedEffect
+        val model = models.firstOrNull { it.identifier == entry.device }
+        val sizePx = with(density) { 48.dp.roundToPx() }
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
+                logo.preview(entry.ready, model, sizePx)
             }
-            logoPreview = result.getOrNull()
-            if (result.isFailure) showError("无法预览启动 Logo")
         }
+        result.onSuccess {
+            logoSummary = it.summary
+            canResetLogo = it.canReset
+            logoPreview = it.thumbnail.getOrNull()
+        }
+        if (result.isFailure || result.getOrNull()?.thumbnail?.isFailure == true) showError("无法预览启动 Logo")
     }
 
     // Load online firmware catalog when needed
@@ -325,15 +333,17 @@ internal fun ContainerEditorScreen(
         releases = emptyList()
         selectedReleaseIndex = 0
         val result = withContext(Dispatchers.IO) {
-            runCatching { FirmwareCatalog(context).releases(device) }
+            runCatching { FirmwareCatalog(app).releases(device) }
         }
         catalogLoading = false
         val loaded = result.getOrDefault(emptyList())
         releases = loaded
         val matchedIndex = savedReleaseBuild?.let { build ->
-            loaded.indexOfFirst { it.build == build }.takeIf { it >= 0 }
+            loaded.indexOfFirst { it.build == build && it.url == savedReleaseUrl }.takeIf { it >= 0 }
+                ?: loaded.indexOfFirst { it.build == build }.takeIf { it >= 0 }
         } ?: 0
-        savedReleaseBuild = null
+        savedReleaseBuild = loaded.getOrNull(matchedIndex)?.build
+        savedReleaseUrl = loaded.getOrNull(matchedIndex)?.url
         selectedReleaseIndex = matchedIndex
         suggestName(rels = loaded, relIdx = matchedIndex)
         if (result.isFailure && !working) {
@@ -342,7 +352,7 @@ internal fun ContainerEditorScreen(
     }
 
     // Inspect selected local firmware folder
-    LaunchedEffect(sourceUriString, localMode) {
+    LaunchedEffect(sourceUriString, localMode, sourceRequest) {
         if (!localMode) return@LaunchedEffect
         val uriStr = sourceUriString
         if (uriStr == null) {
@@ -354,22 +364,34 @@ internal fun ContainerEditorScreen(
         identity = null
         sourceInfoText = "正在识别所选文件夹中的固件 plist…"
         statusText = ""
-        val result = withContext(Dispatchers.IO) {
-            runCatching { FirmwareImporter(context).identity(uri) }
-        }
-        val parsed = result.getOrNull()
-        identity = parsed
-        sourceInfoText = parsed?.let { "已识别：iOS ${it.version} (${it.build})\n文件夹：${folderName(uri)}" }
-            ?: "目录识别失败：${result.exceptionOrNull()?.message ?: "未找到有效的固件信息"}"
-        var nextDeviceIdx = selectedDeviceIndex
-        parsed?.devices?.firstOrNull()?.let { device ->
-            val idx = models.indexOfFirst { it.identifier == device }
-            if (idx >= 0 && fixedDeviceModel == null) {
-                selectedDeviceIndex = idx
-                nextDeviceIdx = idx
+        resolvingSource = true
+        try {
+            withContext(Dispatchers.IO) {
+                app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { FirmwareImporter(app).identity(uri) }
+            }
+            val parsed = result.getOrNull()
+            sourceInfoText = parsed?.let { "已识别：iOS ${it.version} (${it.build})\n文件夹：${folderName(uri)}" }
+                ?: "目录识别失败：${result.exceptionOrNull()?.message ?: "未找到有效的固件信息"}"
+            identity = parsed
+            var nextDeviceIdx = selectedDeviceIndex
+            parsed?.devices?.firstOrNull()?.let { device ->
+                val idx = models.indexOfFirst { it.identifier == device }
+                if (idx >= 0 && fixedDeviceModel == null) {
+                    selectedDeviceIndex = idx
+                    nextDeviceIdx = idx
+                }
+            }
+            suggestName(devIdx = nextDeviceIdx, local = true, idt = parsed)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            sourceUriString = null
+            showError(error.message ?: "无法访问所选文件夹")
+        } finally {
+            resolvingSource = false
         }
-        suggestName(devIdx = nextDeviceIdx, local = true, idt = parsed)
     }
 
     // Initial name suggestion when ready/fixed or switching modes
@@ -388,7 +410,7 @@ internal fun ContainerEditorScreen(
         }
     }
 
-    BackHandler { handleBack() }
+    BackHandler(enabled = active) { handleBack() }
 
     fun validateName(value: String): String? =
         if (value.length in 1..80) null else "请输入容器名称（1–80 个字符）"
@@ -398,14 +420,14 @@ internal fun ContainerEditorScreen(
         else "RootFS 密钥应为 72 位十六进制字符串"
 
     fun prepareFirmware() {
-        if (working || original?.ready == true || initError != null) return
+        if (operation.state.working || resolvingSource || resolvingStorage || original?.ready == true || initError != null) return
         nameError = null
         keyError = null
         try {
             val trimmedName = original?.name ?: name.trim()
             validateName(trimmedName)?.let {
                 nameError = it
-                scope.launch { scrollState.animateScrollTo(0) }
+                scope.launch { scrollState.animateScrollToItem(0) }
                 return
             }
             val device = original?.device?.takeIf { fixedDeviceModel != null } ?: models[selectedDeviceIndex].identifier
@@ -435,7 +457,7 @@ internal fun ContainerEditorScreen(
                 jitCacheMiB = jitCacheMiB,
                 version = selected?.version ?: original?.version ?: "",
                 build = selected?.build ?: original?.build ?: "",
-                firmware = original?.firmware ?: selected?.json(),
+                firmware = original?.firmware ?: selected?.json()?.let(JsonObjectValue::of),
             )
             statusText = if (source != null) "正在导入固件，请保持此页面打开…" else "正在保存容器…"
             var lastImportPublishAt = 0L
@@ -478,13 +500,16 @@ internal fun ContainerEditorScreen(
         localMode -> "创建并导入"
         else -> "创建并下载"
     }
-    val storageSummary = if (storageTree.isEmpty()) "App 存储" else folderName(Uri.parse(storageTree))
+    var storageSummary by remember(storageTree) {
+        mutableStateOf(if (storageTree.isEmpty()) "App 存储" else "所选文件夹")
+    }
+    LaunchedEffect(storageTree) {
+        if (storageTree.isNotEmpty()) storageSummary = folderName(Uri.parse(storageTree))
+    }
     val chevronRotation by animateFloatAsState(if (advancedExpanded) 180f else 0f, label = "advancedArrow")
 
-    Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .imePadding(),
+    DetailLayout(
+        hasBottomBar = !isReady && initError == null,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
@@ -528,400 +553,437 @@ internal fun ContainerEditorScreen(
                 }
             }
         },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(scrollState)
-                .padding(bottom = 24.dp),
+    ) {
+        LazyColumn(
+            state = scrollState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             if (initError != null) {
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 16.dp),
-                )
-                return@Scaffold
+                item(key = "error", contentType = "error") {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 16.dp),
+                    )
+                }
+                return@LazyColumn
             }
-
-            SettingsSectionHeader(title = "基本信息", isFirst = true)
-
-            if (editing) {
-                SettingsItem(
-                    title = "容器名称",
-                    summary = name,
-                    enabled = !working,
-                    onClick = { showRenameDialog = true },
-                )
-            } else {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { updated ->
-                        if (updated.length <= 80) {
-                            name = updated
-                            nameError = null
-                            val trimmed = updated.trim()
-                            userEditedName = trimmed.isNotEmpty() && trimmed != lastSuggestedName
-                        }
-                    },
-                    label = { Text("容器名称") },
-                    placeholder = { Text("例如：我的 iPhone") },
-                    singleLine = true,
-                    isError = nameError != null,
-                    supportingText = nameError?.let { msg -> { Text(msg) } },
-                    enabled = !working,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
-                )
+            item(key = "basic", contentType = "header") {
+                SettingsSectionHeader(title = "基本信息", isFirst = true)
             }
-
-            if (fixedDeviceModel != null) {
-                SettingsItem(
-                    title = "设备型号",
-                    summary = fixedDeviceModel,
-                )
-            } else {
-                ExposedDropdownMenuBox(
-                    expanded = deviceMenuExpanded,
-                    onExpandedChange = { if (!working) deviceMenuExpanded = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
-                ) {
+            item(key = "name", contentType = "name") {
+                if (editing) {
+                    SettingsItem(
+                        title = "容器名称",
+                        summary = name,
+                        enabled = !working,
+                        onClick = { showRenameDialog = true },
+                    )
+                } else {
                     OutlinedTextField(
-                        value = models.getOrNull(selectedDeviceIndex)?.toString().orEmpty(),
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("设备型号") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceMenuExpanded) },
+                        value = name,
+                        onValueChange = { updated ->
+                            if (updated.length <= 80) {
+                                name = updated
+                                nameError = null
+                                val trimmed = updated.trim()
+                                userEditedName = trimmed.isNotEmpty() && trimmed != lastSuggestedName
+                            }
+                        },
+                        label = { Text("容器名称") },
+                        placeholder = { Text("例如：我的 iPhone") },
+                        singleLine = true,
+                        isError = nameError != null,
+                        supportingText = nameError?.let { msg -> { Text(msg) } },
                         enabled = !working,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
+                            .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
                     )
-                    ExposedDropdownMenu(
-                        expanded = deviceMenuExpanded,
-                        onDismissRequest = { deviceMenuExpanded = false },
-                    ) {
-                        models.forEachIndexed { index, option ->
-                            DropdownMenuItem(
-                                text = { Text(option.toString()) },
-                                onClick = {
-                                    deviceMenuExpanded = false
-                                    if (selectedDeviceIndex != index) {
-                                        selectedDeviceIndex = index
-                                        suggestName(devIdx = index)
-                                    }
-                                },
-                            )
-                        }
-                    }
                 }
             }
-
-            if (isReady) {
-                SettingsItem(
-                    title = "运行固件",
-                    summary = sourceInfoText,
-                )
-            } else {
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SettingsHorizontalInset, vertical = 10.dp),
-                ) {
-                    SegmentedButton(
-                        selected = !localMode,
-                        onClick = {
-                            if (localMode) {
-                                localMode = false
-                                sourceUriString = null
-                                identity = null
-                                sourceInfoText = DefaultLocalSourceHint
-                                statusText = ""
-                                suggestName(local = false)
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                        enabled = !working,
+            item(key = "device", contentType = "device") {
+                if (fixedDeviceModel != null) {
+                    SettingsItem(
+                        title = "设备型号",
+                        summary = fixedDeviceModel,
+                    )
+                } else {
+                    ExposedDropdownMenuBox(
+                        expanded = deviceMenuExpanded,
+                        onExpandedChange = { if (!working) deviceMenuExpanded = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
                     ) {
-                        Text(if (hasExistingFirmware) "已有在线固件" else "在线下载")
-                    }
-                    SegmentedButton(
-                        selected = localMode,
-                        onClick = {
-                            if (!localMode) {
-                                localMode = true
-                                if (sourceUriString == null) {
-                                    sourceInfoText = DefaultLocalSourceHint
-                                    statusText = ""
-                                }
-                                suggestName(local = true)
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        enabled = !working,
-                    ) {
-                        Text("本地导入")
-                    }
-                }
-
-                if (!localMode) {
-                    if (hasExistingFirmware) {
-                        Text(
-                            text = sourceInfoText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
-                        )
-                    } else {
-                        val firmwareFieldText = when {
-                            catalogLoading -> "正在获取固件版本…"
-                            releases.isEmpty() -> "暂无可校验的固件"
-                            else -> releases.getOrNull(selectedReleaseIndex)?.toString().orEmpty()
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        OutlinedTextField(
+                            value = models.getOrNull(selectedDeviceIndex)?.toString().orEmpty(),
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("设备型号") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceMenuExpanded) },
+                            enabled = !working,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(
-                                    start = SettingsHorizontalInset,
-                                    end = SettingsHorizontalInset - 4.dp,
-                                    top = 4.dp,
-                                    bottom = 4.dp,
-                                ),
+                                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
+                        )
+                        ExposedDropdownMenu(
+                            expanded = deviceMenuExpanded,
+                            onDismissRequest = { deviceMenuExpanded = false },
                         ) {
-                            ExposedDropdownMenuBox(
-                                expanded = firmwareMenuExpanded,
-                                onExpandedChange = {
-                                    if (!working && !catalogLoading && releases.isNotEmpty()) {
-                                        firmwareMenuExpanded = it
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                OutlinedTextField(
-                                    value = firmwareFieldText,
-                                    onValueChange = {},
-                                    readOnly = true,
-                                    label = { Text("在线固件版本") },
-                                    trailingIcon = {
-                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = firmwareMenuExpanded)
+                            models.forEachIndexed { index, option ->
+                                DropdownMenuItem(
+                                    text = { Text(option.toString()) },
+                                    onClick = {
+                                        deviceMenuExpanded = false
+                                        if (selectedDeviceIndex != index) {
+                                            selectedDeviceIndex = index
+                                            savedReleaseBuild = null
+                                            savedReleaseUrl = null
+                                            suggestName(devIdx = index)
+                                        }
                                     },
-                                    enabled = !working && !catalogLoading && releases.isNotEmpty(),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
-                                )
-                                ExposedDropdownMenu(
-                                    expanded = firmwareMenuExpanded,
-                                    onDismissRequest = { firmwareMenuExpanded = false },
-                                ) {
-                                    releases.forEachIndexed { index, release ->
-                                        DropdownMenuItem(
-                                            text = { Text(release.toString()) },
-                                            onClick = {
-                                                firmwareMenuExpanded = false
-                                                selectedReleaseIndex = index
-                                                savedReleaseBuild = release.build
-                                                suggestName(relIdx = index)
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            IconButton(
-                                onClick = { catalogReloadTick++ },
-                                enabled = !working,
-                                modifier = Modifier.size(48.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_refresh),
-                                    contentDescription = "刷新版本列表",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
-                        Text(
-                            text = "在线下载后自动校验并解包运行固件。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
-                        )
-                    }
-                } else {
-                    FilledTonalButton(
-                        onClick = { sourcePicker.launch(sourceUriString?.let(Uri::parse)) },
-                        enabled = !working,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = SettingsHorizontalInset, vertical = 4.dp)
-                            .height(48.dp),
-                    ) {
-                        Text(if (sourceUriString != null) "重新选择固件文件夹" else "选择固件文件夹")
-                    }
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = SettingsHorizontalInset, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = sourceInfoText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        )
                     }
                 }
             }
-
-            SettingsItem(
-                title = "存储位置",
-                summary = storageSummary,
-                enabled = !working,
-                onClick = { showStorageDialog = true },
-            )
-
-            SettingsSectionHeader(title = "运行参数")
-            SettingsItem(
-                title = stringResource(R.string.session_jit_cores),
-                summary = cores.toString(),
-                enabled = !working,
-                onClick = { showCoresDialog = true },
-            )
-            SettingsItem(
-                title = "每执行器 JIT 缓存",
-                summary = "$jitCacheMiB MiB",
-                enabled = !working,
-                onClick = { showJitDialog = true },
-            )
-
-            SettingsItem(
-                title = "高级选项",
-                trailing = {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_expand_more),
-                        contentDescription = if (advancedExpanded) "已展开" else "已收起",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.rotate(chevronRotation),
+            if (isReady) {
+                item(key = "firmware", contentType = "setting") {
+                    SettingsItem(
+                        title = "运行固件",
+                        summary = sourceInfoText,
                     )
-                },
-                onClick = { advancedExpanded = !advancedExpanded },
-            )
-
-            AnimatedVisibility(visible = advancedExpanded) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    SwitchSettingsItem(
-                        title = "无画面诊断",
-                        checked = headless,
-                        enabled = !working,
-                        onCheckedChange = { checked ->
-                            headless = checked
-                            if (editing) updateExisting { it.copy(headless = checked) }
-                        },
-                    )
-
-                    if (editing) {
-                        SettingsItem(
-                            title = "启动 Logo",
-                            summary = logoSummary,
-                            enabled = !working,
-                            trailing = {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color.Black)
-                                        .padding(6.dp),
-                                ) {
-                                    logoPreview?.let { bmp ->
-                                        Image(
-                                            bitmap = bmp.asImageBitmap(),
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    }
+                }
+            } else {
+                item(key = "source", contentType = "source") {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = SettingsHorizontalInset, vertical = 10.dp),
+                    ) {
+                        SegmentedButton(
+                            selected = !localMode,
+                            onClick = {
+                                if (localMode) {
+                                    localMode = false
+                                    sourceUriString = null
+                                    identity = null
+                                    sourceInfoText = DefaultLocalSourceHint
+                                    statusText = ""
+                                    suggestName(local = false)
                                 }
                             },
-                            onClick = { showLogoDialog = true },
-                        )
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            enabled = !working,
+                        ) {
+                            Text(if (hasExistingFirmware) "已有在线固件" else "在线下载")
+                        }
+                        SegmentedButton(
+                            selected = localMode,
+                            onClick = {
+                                if (!localMode) {
+                                    localMode = true
+                                    if (sourceUriString == null) {
+                                        sourceInfoText = DefaultLocalSourceHint
+                                        statusText = ""
+                                    }
+                                    suggestName(local = true)
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            enabled = !working,
+                        ) {
+                            Text("本地导入")
+                        }
                     }
-
-                    if (!isReady) {
-                        if (editing) {
-                            SettingsItem(
-                                title = "RootFS 解密密钥",
-                                summary = if (decryptionKey.isEmpty()) "自动获取" else "已设置",
-                                enabled = !working,
-                                onClick = { showKeyDialog = true },
+                }
+                item(key = "firmwareSource", contentType = "firmwareSource") {
+                    if (!localMode) {
+                        if (hasExistingFirmware) {
+                            Text(
+                                text = sourceInfoText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
                             )
                         } else {
-                            OutlinedTextField(
-                                value = decryptionKey,
-                                onValueChange = { updated ->
-                                    if (updated.length <= 72) {
-                                        decryptionKey = updated
-                                        keyError = null
-                                    }
-                                },
-                                label = { Text("RootFS 解密密钥（可选）") },
-                                placeholder = { Text("自动获取失败时填写") },
-                                singleLine = true,
-                                isError = keyError != null,
-                                supportingText = keyError?.let { msg -> { Text(msg) } },
-                                enabled = !working,
+                            val firmwareFieldText = when {
+                                catalogLoading -> "正在获取固件版本…"
+                                releases.isEmpty() -> "暂无可校验的固件"
+                                else -> releases.getOrNull(selectedReleaseIndex)?.toString().orEmpty()
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
+                                    .padding(
+                                        start = SettingsHorizontalInset,
+                                        end = SettingsHorizontalInset - 4.dp,
+                                        top = 4.dp,
+                                        bottom = 4.dp,
+                                    ),
+                            ) {
+                                ExposedDropdownMenuBox(
+                                    expanded = firmwareMenuExpanded,
+                                    onExpandedChange = {
+                                        if (!working && !catalogLoading && releases.isNotEmpty()) {
+                                            firmwareMenuExpanded = it
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    OutlinedTextField(
+                                        value = firmwareFieldText,
+                                        onValueChange = {},
+                                        readOnly = true,
+                                        label = { Text("在线固件版本") },
+                                        trailingIcon = {
+                                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = firmwareMenuExpanded)
+                                        },
+                                        enabled = !working && !catalogLoading && releases.isNotEmpty(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = { catalogReloadTick++ },
+                                    enabled = !working,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_refresh),
+                                        contentDescription = "刷新版本列表",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "在线下载后自动校验并解包运行固件。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
+                            )
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = { sourcePicker.launch(sourceUriString?.let(Uri::parse)) },
+                            enabled = !working,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = SettingsHorizontalInset, vertical = 4.dp)
+                                .height(48.dp),
+                        ) {
+                            Text(if (sourceUriString != null) "重新选择固件文件夹" else "选择固件文件夹")
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = SettingsHorizontalInset, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = sourceInfoText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
                     }
                 }
             }
-
-            if (statusText.isNotEmpty()) {
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(
-                        start = SettingsHorizontalInset,
-                        end = SettingsHorizontalInset,
-                        top = 12.dp,
-                    ),
+            item(key = "storage", contentType = "setting") {
+                SettingsItem(
+                    title = "存储位置",
+                    summary = storageSummary,
+                    enabled = !working,
+                    onClick = { showStorageDialog = true },
                 )
+            }
+            item(key = "runtime", contentType = "header") {
+                SettingsSectionHeader(title = "运行参数")
+            }
+            item(key = "cores", contentType = "setting") {
+                SettingsItem(
+                    title = stringResource(R.string.session_jit_cores),
+                    summary = cores.toString(),
+                    enabled = !working,
+                    onClick = { showCoresDialog = true },
+                )
+            }
+            item(key = "jit", contentType = "setting") {
+                SettingsItem(
+                    title = "每执行器 JIT 缓存",
+                    summary = "$jitCacheMiB MiB",
+                    enabled = !working,
+                    onClick = { showJitDialog = true },
+                )
+            }
+            item(key = "advanced", contentType = "setting") {
+                SettingsItem(
+                    title = "高级选项",
+                    trailing = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_expand_more),
+                            contentDescription = if (advancedExpanded) "已展开" else "已收起",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.rotate(chevronRotation),
+                        )
+                    },
+                    onClick = { advancedExpanded = !advancedExpanded },
+                )
+            }
+            item(key = "advancedOptions", contentType = "advancedOptions") {
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SwitchSettingsItem(
+                            title = "无画面诊断",
+                            checked = headless,
+                            enabled = !working,
+                            onCheckedChange = { checked ->
+                                headless = checked
+                                if (editing) updateExisting { it.copy(headless = checked) }
+                            },
+                        )
+
+                        if (editing) {
+                            SettingsItem(
+                                title = "启动 Logo",
+                                summary = logoSummary,
+                                enabled = !working,
+                                trailing = {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.Black)
+                                            .padding(6.dp),
+                                    ) {
+                                        logoPreview?.let { bmp ->
+                                            Image(
+                                                bitmap = bmp.asImageBitmap(),
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = { showLogoDialog = true },
+                            )
+                        }
+
+                        if (!isReady) {
+                            if (editing) {
+                                SettingsItem(
+                                    title = "RootFS 解密密钥",
+                                    summary = if (decryptionKey.isEmpty()) "自动获取" else "已设置",
+                                    enabled = !working,
+                                    onClick = { showKeyDialog = true },
+                                )
+                            } else {
+                                OutlinedTextField(
+                                    value = decryptionKey,
+                                    onValueChange = { updated ->
+                                        if (updated.length <= 72) {
+                                            decryptionKey = updated
+                                            keyError = null
+                                        }
+                                    },
+                                    label = { Text("RootFS 解密密钥（可选）") },
+                                    placeholder = { Text("自动获取失败时填写") },
+                                    singleLine = true,
+                                    isError = keyError != null,
+                                    supportingText = keyError?.let { msg -> { Text(msg) } },
+                                    enabled = !working,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = SettingsHorizontalInset, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (statusText.isNotEmpty()) {
+                item(key = "status", contentType = "status") {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            start = SettingsHorizontalInset,
+                            end = SettingsHorizontalInset,
+                            top = 12.dp,
+                        ),
+                    )
+                }
             }
 
             if (editing) {
-                SettingsSectionHeader(title = "容器操作")
-                SettingsItem(
-                    title = "删除容器",
-                    summary = "移除此容器及其运行固件和数据",
-                    titleColor = MaterialTheme.colorScheme.error,
-                    enabled = !working,
-                    onClick = {
-                        val entry = original ?: return@SettingsItem
-                        if (working || ContainerTasks.isBusy(entry.id)) {
-                            showError("容器正在使用中，暂不可删除")
-                        } else {
-                            showDeleteDialog = true
-                        }
-                    },
-                )
+                item(key = "actions", contentType = "header") {
+                    SettingsSectionHeader(title = "容器操作")
+                }
+                item(key = "delete", contentType = "setting") {
+                    SettingsItem(
+                        title = "删除容器",
+                        summary = "移除此容器及其运行固件和数据",
+                        titleColor = MaterialTheme.colorScheme.error,
+                        enabled = !working,
+                        onClick = {
+                            val entry = original ?: return@SettingsItem
+                            if (working || ContainerTasks.isBusy(entry.id)) {
+                                showError("容器正在使用中，暂不可删除")
+                            } else {
+                                showDeleteDialog = true
+                            }
+                        },
+                    )
+                }
             }
         }
     }
 
     // Dialogs
+    if (firmwareMenuExpanded) {
+        AlertDialog(
+            onDismissRequest = { firmwareMenuExpanded = false },
+            title = { Text("在线固件版本") },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                    itemsIndexed(
+                        items = releases,
+                        key = { _, release -> "${release.build}:${release.url}" },
+                        contentType = { _, _ -> "release" },
+                    ) { index, release ->
+                        DropdownMenuItem(
+                            text = { Text(release.toString()) },
+                            onClick = {
+                                firmwareMenuExpanded = false
+                                selectedReleaseIndex = index
+                                savedReleaseBuild = release.build
+                                savedReleaseUrl = release.url
+                                suggestName(relIdx = index)
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { firmwareMenuExpanded = false }) { Text("取消") }
+            },
+        )
+    }
+
     if (showRenameDialog && editing) {
         EditTextDialog(
             title = "修改容器名称",
@@ -975,39 +1037,48 @@ internal fun ContainerEditorScreen(
     }
 
     pendingStorageConfirm?.let { (_, uri) ->
+        var folder by remember(uri) { mutableStateOf(folderNames[uri] ?: "所选文件夹") }
+        LaunchedEffect(uri) { if (uri != null) folder = folderName(uri) }
         val message = if (uri == null) {
             "切换后将停止同步到原文件夹。卸载 App 会同时删除 App 内的容器。"
         } else {
-            "将固件和数据同步到「${folderName(uri)}」。停止运行后会自动同步，文件夹和 App 内的运行副本都会占用空间。"
+            "将固件和数据同步到「$folder」。停止运行后会自动同步，文件夹和 App 内的运行副本都会占用空间。"
         }
         ConfirmDialog(
             title = "更改存储位置？",
             message = message,
             confirmText = "确定",
             onConfirm = {
-                try {
-                    if (uri != null) {
-                        context.contentResolver.takePersistableUriPermission(
-                            uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                        )
+                resolvingStorage = true
+                scope.launch {
+                    try {
+                        if (uri != null) withContext(Dispatchers.IO) {
+                            app.contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                            )
+                        }
+                        if (uri != null) folderName(uri)
+                        val tree = uri?.toString().orEmpty()
+                        val entry = original
+                        if (entry == null) {
+                            storageTree = tree
+                        } else {
+                            if (entry.ready && tree.isNotEmpty()) statusText = "正在同步到所选文件夹…"
+                            operation.start(entry.id, {
+                                val latest = repository.get(entry.id)
+                                if (latest.ready && tree.isNotEmpty()) {
+                                    ContainerStorage(app).checkpoint(latest.copy(storageTree = tree))
+                                }
+                                repository.update(entry.id) { it.copy(storageTree = tree) }
+                            })
+                        }
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        showError("无法更改存储位置：${error.message}")
+                    } finally {
+                        resolvingStorage = false
                     }
-                    val tree = uri?.toString().orEmpty()
-                    val entry = original
-                    if (entry == null) {
-                        storageTree = tree
-                    } else {
-                        if (entry.ready && tree.isNotEmpty()) statusText = "正在同步到所选文件夹…"
-                        operation.start(entry.id, {
-                            val latest = repository.get(entry.id)
-                            if (latest.ready && tree.isNotEmpty()) {
-                                ContainerStorage(app).checkpoint(latest.copy(storageTree = tree))
-                            }
-                            repository.update(entry.id) { it.copy(storageTree = tree) }
-                        })
-                    }
-                } catch (error: Exception) {
-                    showError("无法更改存储位置：${error.message}")
                 }
             },
             onDismiss = { pendingStorageConfirm = null },
@@ -1071,11 +1142,10 @@ internal fun ContainerEditorScreen(
                                 showLogoDialog = false
                                 val entry = original ?: return@clickable
                                 if (!working) {
-                                    val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
-                                    val recover = entry.ready && logo.canRecover
                                     statusText = ""
                                     operation.start(entry.id, {
-                                        if (recover) FirmwarePreparation(app).recoverLogo(entry)
+                                        val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
+                                        if (entry.ready && logo.canRecover) FirmwarePreparation(app).recoverLogo(entry)
                                         logo.reset()
                                     })
                                 }
@@ -1106,7 +1176,7 @@ internal fun ContainerEditorScreen(
                     operation.start(
                         entry.id,
                         {
-                            ContainerStorage(app).delete(entry)
+                            ContainerStorage(app).delete(repository.get(entry.id))
                             repository.removeOwned(entry.id)
                         },
                         {

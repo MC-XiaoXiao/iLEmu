@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -36,20 +37,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.xxiao.ilemu.NativeBridge
 import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerRepository
-import com.xxiao.ilemu.containers.ContainerTasks
 import com.xxiao.ilemu.firmware.DownloadState
 import kotlinx.coroutines.delay
 
 internal enum class ContainerBadgeKind { NONE, RUNNING, PREPARING, SYNCING, PENDING, ERROR }
 
+@Immutable
 internal data class ContainerCardModel(
     val container: Container,
-    val modelLabel: String,
-    val osLabel: String,
+    val metadata: String,
+    val cardDescription: String,
+    val primaryDescription: String,
+    val logsDescription: String,
+    val settingsDescription: String,
+    val deleteDescription: String,
     val specs: String,
     val ready: Boolean,
     val canPrepare: Boolean,
@@ -68,9 +72,10 @@ internal data class ContainerCardModel(
             value: Container,
             repository: ContainerRepository,
             models: Map<String, String>,
+            busy: Boolean,
+            runningId: String?,
         ): ContainerCardModel {
-            val busy = ContainerTasks.isBusy(value.id)
-            val running = value.ready && busy && NativeBridge.ownsRunningSession(value.id)
+            val running = value.ready && busy && runningId == value.id
             val download = if (!value.ready || value.firmware != null) DownloadState.read(repository, value) else null
             val downloadError = !value.ready && !busy && download?.error?.isNotEmpty() == true
             val hasError = value.error.isNotEmpty() || downloadError
@@ -103,10 +108,23 @@ internal data class ContainerCardModel(
                 !value.ready && !busy && state == "等待下载" -> "等待下载固件，点击右侧按钮开始"
                 else -> state
             }
+            val metadata = if (osLabel.isNotEmpty()) "$modelLabel\n$osLabel" else modelLabel
+            val description = listOf(value.name, metadata.replace('\n', '，'), badgeLabel, detailText)
+                .filter { it.isNotEmpty() }.joinToString("，")
+            val primaryLabel = when {
+                running -> "停止"
+                value.ready -> "启动"
+                busy -> "暂停准备"
+                else -> "继续准备"
+            }
             return ContainerCardModel(
                 container = value,
-                modelLabel = modelLabel,
-                osLabel = osLabel,
+                metadata = metadata,
+                cardDescription = description,
+                primaryDescription = "$primaryLabel ${value.name}",
+                logsDescription = "日志 ${value.name}",
+                settingsDescription = "设置 ${value.name}",
+                deleteDescription = "删除 ${value.name}",
                 specs = specParts.joinToString("，"),
                 ready = value.ready,
                 canPrepare = value.firmware != null,
@@ -136,39 +154,29 @@ internal fun ContainerCardItem(
     modifier: Modifier = Modifier,
 ) {
     // Auto-clear transient preparation warnings after being visible for 6 seconds.
-    LaunchedEffect(model.container.id, model.showingWarning, model.status, isScreenActive) {
-        if (model.showingWarning && isScreenActive) {
+    if (model.showingWarning && isScreenActive) {
+        LaunchedEffect(model.container.id, model.status) {
             delay(6000L)
             onClearWarning(model.status)
         }
     }
 
-    val metadata = if (model.osLabel.isNotEmpty()) "${model.modelLabel}\n${model.osLabel}" else model.modelLabel
-    val cardDescription = listOf(model.container.name, metadata.replace('\n', '，'), model.badgeLabel, model.detailText)
-        .filter { it.isNotEmpty() }
-        .joinToString("，")
-
     val primaryIcon: Int
-    val primaryLabel: String
     val primaryBg = when {
         model.running -> {
             primaryIcon = R.drawable.ic_stop
-            primaryLabel = "停止"
             MaterialTheme.colorScheme.errorContainer
         }
         model.ready -> {
             primaryIcon = R.drawable.ic_play
-            primaryLabel = "启动"
             MaterialTheme.colorScheme.primary
         }
         model.busy -> {
             primaryIcon = R.drawable.ic_pause
-            primaryLabel = "暂停准备"
             MaterialTheme.colorScheme.primaryContainer
         }
         else -> {
             primaryIcon = R.drawable.ic_download
-            primaryLabel = "继续准备"
             MaterialTheme.colorScheme.primaryContainer
         }
     }
@@ -187,7 +195,7 @@ internal fun ContainerCardItem(
         ),
         modifier = modifier
             .fillMaxWidth()
-            .semantics { contentDescription = cardDescription },
+            .semantics { contentDescription = model.cardDescription },
     ) {
         Column(
             modifier = Modifier
@@ -225,7 +233,7 @@ internal fun ContainerCardItem(
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = metadata,
+                        text = model.metadata,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -249,7 +257,7 @@ internal fun ContainerCardItem(
                 ) {
                     Icon(
                         painter = painterResource(primaryIcon),
-                        contentDescription = "$primaryLabel ${model.container.name}",
+                        contentDescription = model.primaryDescription,
                         modifier = Modifier.size(if (primaryIcon == R.drawable.ic_play) 26.dp else 22.dp),
                     )
                 }
@@ -318,7 +326,7 @@ internal fun ContainerCardItem(
                 IconButton(onClick = onLogs, modifier = Modifier.size(48.dp)) {
                     Icon(
                         painter = painterResource(R.drawable.ic_logs),
-                        contentDescription = "日志 ${model.container.name}",
+                        contentDescription = model.logsDescription,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
                     )
@@ -332,7 +340,7 @@ internal fun ContainerCardItem(
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_settings),
-                        contentDescription = "设置 ${model.container.name}",
+                        contentDescription = model.settingsDescription,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
                     )
@@ -346,7 +354,7 @@ internal fun ContainerCardItem(
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_delete),
-                        contentDescription = "删除 ${model.container.name}",
+                        contentDescription = model.deleteDescription,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
                     )

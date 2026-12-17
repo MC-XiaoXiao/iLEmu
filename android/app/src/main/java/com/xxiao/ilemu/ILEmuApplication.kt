@@ -14,8 +14,8 @@ class ILEmuApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        val settings = AppSettings(this)
-        settings.applyAppearance()
+        // Initialize the process cache once before any Activity chooses its theme.
+        val settings = AppSettings(this).apply { applyAppearance() }
         val colors = DynamicColorsOptions.Builder()
             .setPrecondition { activity, _ -> activity !is MainActivity && settings.followSystemColors }
             .build()

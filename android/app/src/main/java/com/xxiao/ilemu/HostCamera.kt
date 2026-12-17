@@ -1,7 +1,7 @@
 package com.xxiao.ilemu
 
 import android.Manifest
-import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.hardware.camera2.*
@@ -14,11 +14,30 @@ import android.util.Size
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /** Camera2 objects and all stream transitions belong to one callback thread. */
-internal class HostCamera(private val activity: Activity) {
-    private val manager = activity.getSystemService(CameraManager::class.java)
+internal class HostCamera(context: Context) {
+    private val app = context.applicationContext
+    private val manager = app.getSystemService(CameraManager::class.java)
+
+    // start/stop are serialized by the Activity lifecycle on Main. Only the next
+    // camera thread waits for the prior session to relinquish its devices.
+    private companion object {
+        const val TAG = "HostCamera"
+        const val CLOSE_TIMEOUT_MS = 3000L
+        var lastClose = CountDownLatch(0)
+    }
+    private val closed = CountDownLatch(1)
+    // One token per accepted open, including devices still opening or closing.
+    // All normal transitions happen on the camera looper.
+    private val outstanding = mutableSetOf<CameraDevice.StateCallback>()
+    private var stopping = false
+    private val closeTimeout = Runnable {
+        Log.w(TAG, "Camera2 close timed out with ${outstanding.size} pending devices")
+        finishClose()
+    }
     private val thread = HandlerThread("HostCamera")
     private lateinit var handler: Handler
     private val cameras = mutableMapOf<Int, Stream>()
@@ -35,14 +54,23 @@ internal class HostCamera(private val activity: Activity) {
 
     fun start() {
         val service = manager ?: return
-        if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        if (running || thread.state != Thread.State.NEW) return
+        if (app.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        val previousClose = lastClose
+        lastClose = closed
         thread.start()
         handler = Handler(thread.looper)
         running = true
         // Queue discovery before attaching, which may replay existing demand.
         val attached = CountDownLatch(1)
         handler.post {
+            // Allow the previous handler its full onClosed timeout after close()
+            // returns. This outer bound also recovers from a stuck camera looper.
+            if (!previousClose.await(2 * CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "Previous camera looper did not complete teardown")
+            }
             attached.await()
+            if (!running) return@post
             try {
                 for (id in service.cameraIdList) {
                     if (!running) break
@@ -61,11 +89,11 @@ internal class HostCamera(private val activity: Activity) {
                         cameras[facing] = stream
                         stream.report(largest)
                     } catch (e: Exception) {
-                        Log.w("HostCamera", "Skipping camera $id", e)
+                        Log.w(TAG, "Skipping camera $id", e)
                     }
                 }
             } catch (e: Exception) {
-                Log.w("HostCamera", "Discovery failed", e)
+                Log.w(TAG, "Discovery failed", e)
             }
         }
         try {
@@ -80,7 +108,7 @@ internal class HostCamera(private val activity: Activity) {
     }
 
     fun closeStream(facing: Int) {
-        if (running) handler.post { cameras[facing]?.deferClose() }
+        if (running) handler.post { if (running) cameras[facing]?.deferClose() }
     }
 
     // H1 takes its still from the continuous YUV stream without reconfiguration.
@@ -91,16 +119,23 @@ internal class HostCamera(private val activity: Activity) {
         if (!running) return
         running = false
         detach()
-        handler.postAtFrontOfQueue {
-            cameras.values.forEach { it.close() }
-            cameras.clear()
-            thread.quitSafely()
+        // FIFO preserves the previousClose barrier even if stopped during startup.
+        handler.post {
+            try {
+                cameras.values.forEach { it.close() }
+                cameras.clear()
+            } finally {
+                stopping = true
+                if (outstanding.isEmpty()) finishClose()
+                else handler.postDelayed(closeTimeout, CLOSE_TIMEOUT_MS)
+            }
         }
-        try {
-            thread.join(750)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+    }
+
+    private fun finishClose() {
+        handler.removeCallbacks(closeTimeout)
+        thread.quitSafely()
+        closed.countDown()
     }
 
     private inner class Stream(
@@ -144,7 +179,7 @@ internal class HostCamera(private val activity: Activity) {
             session = null
             device = null
             reader = null
-            streamClosed(facing, failed)
+            if (running) streamClosed(facing, failed)
             runCatching { oldSession?.close() }
             runCatching { oldDevice?.close() }
             runCatching { oldReader?.close() }
@@ -165,9 +200,16 @@ internal class HostCamera(private val activity: Activity) {
                 }, handler)
                 // Late open notifications must still release their device after shutdown.
                 val executor = Executor { task ->
-                    if (!running || !handler.post(task)) task.run()
+                    if (!handler.post(task)) task.run()
                 }
-                manager!!.openCamera(id, executor, object : CameraDevice.StateCallback() {
+                val callback = object : CameraDevice.StateCallback() {
+                    override fun onClosed(camera: CameraDevice) {
+                        // After timeout the executor can run late callbacks inline.
+                        if (Thread.currentThread() !== thread) return
+                        outstanding.remove(this)
+                        if (stopping && outstanding.isEmpty()) finishClose()
+                    }
+
                     override fun onOpened(camera: CameraDevice) {
                         if (!running || reader !== sink) {
                             camera.close()
@@ -178,16 +220,23 @@ internal class HostCamera(private val activity: Activity) {
                     }
                     override fun onDisconnected(camera: CameraDevice) = release(camera)
                     override fun onError(camera: CameraDevice, error: Int) {
-                        Log.w("HostCamera", "Camera $id error $error")
+                        Log.w(TAG, "Camera $id error $error")
                         release(camera)
                     }
                     private fun release(camera: CameraDevice) {
                         if (running && reader === sink) close(failed = true)
                         camera.close()
                     }
-                })
+                }
+                outstanding.add(callback)
+                try {
+                    manager!!.openCamera(id, executor, callback)
+                } catch (error: Exception) {
+                    outstanding.remove(callback)
+                    throw error
+                }
             } catch (e: Exception) {
-                Log.w("HostCamera", "Open failed for $id", e)
+                Log.w(TAG, "Open failed for $id", e)
                 close(failed = true)
             }
         }
@@ -218,7 +267,7 @@ internal class HostCamera(private val activity: Activity) {
                         try {
                             value.setRepeatingRequest(request, null, handler)
                         } catch (e: Exception) {
-                            Log.w("HostCamera", "Preview failed", e)
+                            Log.w(TAG, "Preview failed", e)
                             close(failed = true)
                         }
                     }
@@ -228,7 +277,7 @@ internal class HostCamera(private val activity: Activity) {
                     }
                 }, handler)
             } catch (e: Exception) {
-                Log.w("HostCamera", "Configuration failed", e)
+                Log.w(TAG, "Configuration failed", e)
                 close(failed = true)
             }
         }
@@ -249,8 +298,8 @@ internal class HostCamera(private val activity: Activity) {
             }
             startupFrames++
             val mean = sum / count
-            if (Log.isLoggable("HostCamera", Log.DEBUG))
-                Log.d("HostCamera", "Camera $id startup frame $startupFrames mean Y=$mean")
+            if (Log.isLoggable(TAG, Log.DEBUG))
+                Log.d(TAG, "Camera $id startup frame $startupFrames mean Y=$mean")
             awaitingExposure = mean <= 16 && startupFrames <= 6
             return !awaitingExposure
         }
@@ -268,7 +317,7 @@ internal class HostCamera(private val activity: Activity) {
                     image.close()
                 }
             } catch (e: IllegalStateException) {
-                Log.w("HostCamera", "Image unavailable", e)
+                Log.w(TAG, "Image unavailable", e)
             }
         }
     }

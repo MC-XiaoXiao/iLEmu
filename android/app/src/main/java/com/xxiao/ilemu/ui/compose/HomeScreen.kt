@@ -8,7 +8,6 @@ import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -37,12 +36,15 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -61,7 +63,9 @@ import com.xxiao.ilemu.firmware.FirmwareDownloadService
 import com.xxiao.ilemu.firmware.FirmwareMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -72,12 +76,13 @@ internal fun HomeScreen(
     launcher: SessionLauncher,
     pagerState: PagerState,
     libraryListState: LazyListState,
-    settingsScrollState: ScrollState,
+    settingsScrollState: LazyListState,
     libraryTopBarState: TopAppBarState,
     settingsTopBarState: TopAppBarState,
     appearance: Int,
     followSystemColors: Boolean,
-    refreshTick: Int,
+    ready: Boolean,
+    isHomeActive: Boolean,
     initialNotice: String?,
     onAppearanceChange: (Int) -> Unit,
     onFollowSystemColorsChange: (Boolean) -> Unit,
@@ -89,42 +94,25 @@ internal fun HomeScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val homeVisible by rememberUpdatedState(isHomeActive)
     val repository = remember(context) { ContainerRepository(context) }
     val settings = remember(context) { AppSettings(context) }
-    val models = remember { FirmwareMetadata.models().associate { it.identifier to it.name } }
     val snackbarHostState = remember { SnackbarHostState() }
 
     var sortOrder by remember { mutableIntStateOf(settings.containerSortOrder) }
     var isResumed by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
-    var settingsRefreshSignal by remember { mutableIntStateOf(0) }
     var lastError by remember { mutableStateOf<String?>(null) }
     var fabHiddenByScroll by remember { mutableStateOf(false) }
 
     var pendingStop by remember { mutableStateOf<Container?>(null) }
     var pendingDelete by remember { mutableStateOf<Container?>(null) }
 
-    fun loadCards(order: Int): Pair<List<ContainerCardModel>, String?> {
-        return runCatching {
-            val entries = sortContainers(repository.list(), order)
-            entries.map { ContainerCardModel.from(it, repository, models) } to null
-        }.getOrElse { emptyList<ContainerCardModel>() to it.message }
-    }
+    var cards by remember { mutableStateOf<List<ContainerCardModel>?>(null) }
 
-    var cards by remember { mutableStateOf(loadCards(sortOrder).first) }
-
-    fun refreshNow() {
-        val (loaded, err) = loadCards(sortOrder)
-        cards = loaded
-        if (err == null) {
-            lastError = null
-        } else if (err != lastError) {
-            lastError = err
-            scope.launch { snackbarHostState.showSnackbar(err, duration = SnackbarDuration.Long) }
-        }
-    }
-
-    LaunchedEffect(initialNotice) {
-        if (!initialNotice.isNullOrBlank()) {
+    var shownNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(initialNotice, isHomeActive) {
+        if (isHomeActive && !initialNotice.isNullOrBlank() && initialNotice != shownNotice) {
+            shownNotice = initialNotice
             snackbarHostState.showSnackbar(initialNotice, duration = SnackbarDuration.Long)
         }
     }
@@ -132,11 +120,7 @@ internal fun HomeScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    isResumed = true
-                    refreshNow()
-                    settingsRefreshSignal++
-                }
+                Lifecycle.Event.ON_RESUME -> isResumed = true
                 Lifecycle.Event.ON_PAUSE -> isResumed = false
                 else -> Unit
             }
@@ -145,27 +129,37 @@ internal fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Refresh when returning from sub-screens or switching to Settings tab.
-    LaunchedEffect(refreshTick, pagerState.settledPage) {
-        if (pagerState.settledPage == 0) {
-            fabHiddenByScroll = false
-            refreshNow()
-        } else {
-            settingsRefreshSignal++
+    LaunchedEffect(isHomeActive, pagerState.settledPage) {
+        if (isHomeActive && pagerState.settledPage == 0) fabHiddenByScroll = false
+    }
+
+    // StateFlow replays the latest snapshots on resume. No timer runs while idle.
+    LaunchedEffect(ready, isHomeActive, isResumed, pagerState.currentPage, sortOrder) {
+        if (!ready || !isHomeActive || !isResumed || pagerState.currentPage != 0) return@LaunchedEffect
+        val order = sortOrder
+        val (models, sessions) = withContext(Dispatchers.IO) {
+            FirmwareMetadata.models().associate { it.identifier to it.name } to NativeBridge.sessions
+        }
+        combine(
+            ContainerRepository.containers, ContainerTasks.activeIds, DownloadState.changes, sessions,
+        ) { entries, busy, _, session ->
+            val runningId = session?.takeIf { it.running }?.owner
+            runCatching {
+                val sorted = sortContainers(entries ?: repository.list(), order)
+                buildList(sorted.size) {
+                    for (entry in sorted) add(ContainerCardModel.from(entry, repository, models, entry.id in busy, runningId))
+                } to null
+            }.getOrElse { emptyList<ContainerCardModel>() to it.message }
+        }.distinctUntilChanged().flowOn(Dispatchers.IO).collect { (loaded, error) ->
+            cards = loaded
+            if (error != null && error != lastError) {
+                scope.launch { snackbarHostState.showSnackbar(error, duration = SnackbarDuration.Long) }
+            }
+            lastError = error
         }
     }
 
-    // Poll library status only while resumed and on Containers tab.
-    LaunchedEffect(isResumed, pagerState.currentPage, sortOrder) {
-        if (!isResumed || pagerState.currentPage != 0) return@LaunchedEffect
-        while (isActive) {
-            refreshNow()
-            val hasBusy = cards.any { it.busy }
-            delay(if (hasBusy) 400L else 1000L)
-        }
-    }
-
-    BackHandler(enabled = pagerState.currentPage != 0) {
+    BackHandler(enabled = isHomeActive && pagerState.currentPage != 0) {
         scope.launch { pagerState.animateScrollToPage(0) }
     }
 
@@ -187,7 +181,7 @@ internal fun HomeScreen(
                     val value = repository.get(entry.id)
                     value to if (value.ready) SessionSettings(value).bootArguments(context) else null
                 }
-                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+                if (!homeVisible || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
                 val busy = ContainerTasks.isBusy(current.id)
                 when {
                     !current.ready && busy -> FirmwareDownloadService.pause(context)
@@ -196,16 +190,17 @@ internal fun HomeScreen(
                         launcher.launch(requireNotNull(arguments), current.id)
                         return@launch // No synchronous index reload during session preparation.
                     }
-                    NativeBridge.ownsRunningSession(current.id) -> pendingStop = current
+                    withContext(Dispatchers.IO) { NativeBridge.ownsRunningSession(current.id) } -> {
+                        if (homeVisible) pendingStop = current
+                    }
                     else -> toast("正在同步数据，请稍候")
                 }
-                refreshNow()
             }.onFailure { if (isActive) toast(it.message ?: "操作未完成") }
         }
     }
 
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().semantics { if (!isHomeActive) hideFromAccessibility() },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         floatingActionButton = {
@@ -316,18 +311,18 @@ internal fun HomeScreen(
         ) { page ->
             when (page) {
                 0 -> LibraryPage(
-                    cards = cards,
+                    cards = cards.orEmpty(),
+                    loaded = cards != null,
                     sortOrder = sortOrder,
                     listState = libraryListState,
                     topBarState = libraryTopBarState,
-                    isScreenActive = isResumed && pagerState.currentPage == 0,
+                    isScreenActive = isHomeActive && isResumed && pagerState.currentPage == 0,
                     onScrollDirectionChanged = { scrollingDown ->
                         fabHiddenByScroll = scrollingDown
                     },
                     onSortOrderChange = { next ->
                         settings.containerSortOrder = next
                         sortOrder = next
-                        refreshNow()
                     },
                     onPrimary = ::handlePrimary,
                     onLogs = { entry -> onOpenLogs(entry.id) },
@@ -346,8 +341,9 @@ internal fun HomeScreen(
                         }
                     },
                     onClearWarning = { entry, expected ->
-                        runCatching { DownloadState.clearWarning(repository, entry, expected) }
-                        refreshNow()
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { DownloadState.clearWarning(repository, entry, expected) }
+                        }
                     },
                 )
                 else -> SettingsPage(
@@ -355,7 +351,7 @@ internal fun HomeScreen(
                     topBarState = settingsTopBarState,
                     appearance = appearance,
                     followSystemColors = followSystemColors,
-                    refreshSignal = settingsRefreshSignal,
+                    active = ready && isHomeActive && isResumed && pagerState.settledPage == 1,
                     onAppearanceChange = onAppearanceChange,
                     onFollowSystemColorsChange = onFollowSystemColorsChange,
                     onOpenFirmwareManager = onOpenFirmwareManager,
@@ -372,9 +368,13 @@ internal fun HomeScreen(
             dismissText = "继续运行",
             isDestructive = true,
             onConfirm = {
-                runCatching {
-                    NativeBridge.command(File(context.filesDir, "control.fifo").path, "quit", true)
-                }.onFailure { toast(it.message ?: "操作未完成") }
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            NativeBridge.command(File(context.filesDir, "control.fifo").path, "quit", true)
+                        }
+                    }.onFailure { if (isActive) toast(it.message ?: "操作未完成") }
+                }
             },
             onDismiss = { pendingStop = null },
         )
@@ -393,17 +393,16 @@ internal fun HomeScreen(
                     ContainerTasks.run(
                         target.id,
                         {
-                            ContainerStorage(app).delete(target)
+                            ContainerStorage(app).delete(repository.get(target.id))
                             repository.removeOwned(target.id)
                         },
                         { error ->
-                            scope.launch {
-                                toast(error?.let { "删除失败：${it.message}" } ?: "已删除 ${target.name}")
-                                refreshNow()
+                            app.mainExecutor.execute {
+                                val message = error?.let { "删除失败：${it.message}" } ?: "已删除 ${target.name}"
+                                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
                             }
                         },
                     )
-                    refreshNow()
                 }.onFailure { toast(it.message ?: "操作未完成") }
             },
             onDismiss = { pendingDelete = null },

@@ -3,7 +3,7 @@ package com.xxiao.ilemu
 import android.content.Context
 import androidx.appcompat.app.AppCompatDelegate
 
-internal class AppSettings(context: Context) {
+internal class AppSettings private constructor(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences("app-settings", Context.MODE_PRIVATE)
     var appearance: Int
         get() = preferences.getInt("appearance", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
@@ -33,7 +33,7 @@ internal class AppSettings(context: Context) {
         get() = preferences.getInt("defaultCores", 1).coerceIn(1, 8)
         set(value) { preferences.edit().putInt("defaultCores", value.coerceIn(1, 8)).apply() }
     var defaultJit: Int
-        get() = preferences.getInt("defaultJit", 16).takeIf { it in listOf(8,16,32,64,128) } ?: 16
+        get() = preferences.getInt("defaultJit", 16).takeIf { it in JIT_OPTIONS_MIB } ?: 16
         set(value) { preferences.edit().putInt("defaultJit", value).apply() }
     var downloadThreads: Int
         get() = preferences.getInt("downloadThreads", 4).coerceIn(1, 8)
@@ -51,6 +51,13 @@ internal class AppSettings(context: Context) {
     fun applyAppearance() { if (AppCompatDelegate.getDefaultNightMode() != appearance) AppCompatDelegate.setDefaultNightMode(appearance) }
 
     companion object {
+        @Volatile private var instance: AppSettings? = null
+
+        operator fun invoke(context: Context): AppSettings = instance ?: synchronized(this) {
+            instance ?: AppSettings(context.applicationContext).also { instance = it }
+        }
+
+        private val JIT_OPTIONS_MIB = listOf(8, 16, 32, 64, 128)
         val LOG_TAIL_OPTIONS_KIB = listOf(32, 64, 128, 256, 512, 1024)
         fun formatLogTail(kib: Int): String = if (kib >= 1024 && kib % 1024 == 0) "${kib / 1024} MiB" else "$kib KiB"
     }

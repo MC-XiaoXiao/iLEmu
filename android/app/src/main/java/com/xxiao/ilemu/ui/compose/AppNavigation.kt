@@ -6,12 +6,19 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -19,10 +26,12 @@ import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.xxiao.ilemu.AppSettings
@@ -62,6 +71,7 @@ internal sealed interface AppRoute {
 internal fun ILEmuApp(
     launcher: SessionLauncher,
     containerOperation: ContainerOperation,
+    ready: Boolean,
     initialNotice: String? = null,
 ) {
     val context = LocalContext.current
@@ -69,19 +79,17 @@ internal fun ILEmuApp(
     var appearance by remember { mutableIntStateOf(settings.appearance) }
     var followSystemColors by remember { mutableIntStateOf(if (settings.followSystemColors) 1 else 0) }
     var currentRoute by rememberSaveable(stateSaver = AppRoute.RouteSaver) {
-        androidx.compose.runtime.mutableStateOf<AppRoute>(AppRoute.Home)
+        mutableStateOf<AppRoute>(AppRoute.Home)
     }
-    var homeRefreshTick by remember { mutableIntStateOf(0) }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     val libraryListState = rememberLazyListState()
-    val settingsScrollState = rememberScrollState()
+    val settingsScrollState = rememberLazyListState()
     val libraryTopBarState = rememberTopAppBarState()
     val settingsTopBarState = rememberTopAppBarState()
 
     val navigateBackToHome: () -> Unit = {
         currentRoute = AppRoute.Home
-        homeRefreshTick++
     }
 
     ILEmuTheme(
@@ -92,78 +100,103 @@ internal fun ILEmuApp(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            AnimatedContent(
-                targetState = currentRoute,
-                transitionSpec = {
-                    val enteringDetail = initialState is AppRoute.Home && targetState !is AppRoute.Home
-                    val returningHome = initialState !is AppRoute.Home && targetState is AppRoute.Home
-                    when {
-                        enteringDetail -> {
-                            (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 5 } +
-                                fadeIn(tween(220))) togetherWith
-                                (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 10 } +
-                                    fadeOut(tween(180)))
+            val effectiveRoute = if (!ready && (currentRoute is AppRoute.ContainerEditor ||
+                currentRoute is AppRoute.Logs)) AppRoute.Home else currentRoute
+            Box(Modifier.fillMaxSize()) {
+                HomeScreen(
+                    launcher = launcher,
+                    ready = ready,
+                    pagerState = pagerState,
+                    libraryListState = libraryListState,
+                    settingsScrollState = settingsScrollState,
+                    libraryTopBarState = libraryTopBarState,
+                    settingsTopBarState = settingsTopBarState,
+                    appearance = appearance,
+                    followSystemColors = followSystemColors == 1,
+                    isHomeActive = effectiveRoute == AppRoute.Home,
+                    initialNotice = initialNotice,
+                    onAppearanceChange = { mode ->
+                        settings.appearance = mode
+                        appearance = mode
+                    },
+                    onFollowSystemColorsChange = { enabled ->
+                        settings.followSystemColors = enabled
+                        followSystemColors = if (enabled) 1 else 0
+                    },
+                    onAddContainer = {
+                        containerOperation.reset()
+                        currentRoute = AppRoute.ContainerEditor(null)
+                    },
+                    onOpenContainerSettings = { id ->
+                        containerOperation.reset()
+                        currentRoute = AppRoute.ContainerEditor(id)
+                    },
+                    onOpenLogs = { id ->
+                        currentRoute = AppRoute.Logs(id)
+                    },
+                    onOpenFirmwareManager = {
+                        currentRoute = AppRoute.FirmwareManager
+                    },
+                )
+                AnimatedContent(
+                    targetState = effectiveRoute.takeUnless { it == AppRoute.Home },
+                    modifier = Modifier.fillMaxSize(),
+                    transitionSpec = {
+                        ((slideInHorizontally(tween(180, easing = FastOutSlowInEasing)) { it / 12 } +
+                            fadeIn(tween(150))) togetherWith fadeOut(tween(120))).using(null)
+                    },
+                    label = "detailRoute",
+                ) { route ->
+                    if (route != null) {
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                            when (route) {
+                                is AppRoute.ContainerEditor -> ContainerEditorScreen(
+                                    active = route == effectiveRoute,
+                                    containerId = route.containerId,
+                                    operation = containerOperation,
+                                    onClose = navigateBackToHome,
+                                )
+                                AppRoute.FirmwareManager -> FirmwareManagerScreen(
+                                    active = route == effectiveRoute,
+                                    onBack = navigateBackToHome,
+                                )
+                                is AppRoute.Logs -> LogsScreen(
+                                    active = route == effectiveRoute,
+                                    containerId = route.containerId,
+                                    onBack = navigateBackToHome,
+                                )
+                                AppRoute.Home -> Unit
+                            }
                         }
-                        returningHome -> {
-                            (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 10 } +
-                                fadeIn(tween(200))) togetherWith
-                                (slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 5 } +
-                                    fadeOut(tween(180)))
-                        }
-                        else -> fadeIn(tween(180)) togetherWith fadeOut(tween(180))
                     }
-                },
-                label = "appRoute",
-            ) { route ->
-                when (route) {
-                    AppRoute.Home -> HomeScreen(
-                        launcher = launcher,
-                        pagerState = pagerState,
-                        libraryListState = libraryListState,
-                        settingsScrollState = settingsScrollState,
-                        libraryTopBarState = libraryTopBarState,
-                        settingsTopBarState = settingsTopBarState,
-                        appearance = appearance,
-                        followSystemColors = followSystemColors == 1,
-                        refreshTick = homeRefreshTick,
-                        initialNotice = initialNotice,
-                        onAppearanceChange = { mode ->
-                            settings.appearance = mode
-                            appearance = mode
-                        },
-                        onFollowSystemColorsChange = { enabled ->
-                            settings.followSystemColors = enabled
-                            followSystemColors = if (enabled) 1 else 0
-                        },
-                        onAddContainer = {
-                            containerOperation.reset()
-                            currentRoute = AppRoute.ContainerEditor(null)
-                        },
-                        onOpenContainerSettings = { id ->
-                            containerOperation.reset()
-                            currentRoute = AppRoute.ContainerEditor(id)
-                        },
-                        onOpenLogs = { id ->
-                            currentRoute = AppRoute.Logs(id)
-                        },
-                        onOpenFirmwareManager = {
-                            currentRoute = AppRoute.FirmwareManager
-                        },
-                    )
-                    is AppRoute.ContainerEditor -> ContainerEditorScreen(
-                        containerId = route.containerId,
-                        operation = containerOperation,
-                        onClose = navigateBackToHome,
-                    )
-                    AppRoute.FirmwareManager -> FirmwareManagerScreen(
-                        onBack = navigateBackToHome,
-                    )
-                    is AppRoute.Logs -> LogsScreen(
-                        containerId = route.containerId,
-                        onBack = navigateBackToHome,
-                    )
                 }
             }
         }
+    }
+}
+
+// The Material top bar handles status bars. A visible action bar owns the
+// navigation inset so its background can extend behind the system controls.
+@Composable
+internal fun DetailLayout(
+    topBar: @Composable () -> Unit,
+    hasBottomBar: Boolean = false,
+    bottomBar: @Composable () -> Unit = {},
+    snackbarHost: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .imePadding(),
+    ) {
+        topBar()
+        Box(
+            Modifier.weight(1f).then(if (hasBottomBar) Modifier else Modifier.navigationBarsPadding()),
+        ) {
+            content()
+            Box(Modifier.align(Alignment.BottomCenter)) { snackbarHost() }
+        }
+        bottomBar()
     }
 }

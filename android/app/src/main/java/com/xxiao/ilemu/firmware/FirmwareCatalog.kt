@@ -62,6 +62,6 @@ internal class FirmwareCatalog(context: Context) {
             if (url.protocol != "https") return@mapNotNull null
             FirmwareRelease(device, j.getString("version"), j.getString("buildid"), url.toString(),
                 j.getLong("filesize"), algorithm, digest).correctedDigest()
-        }
+        }.distinctBy { it.build to it.url }
     }
 }

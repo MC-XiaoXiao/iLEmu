@@ -51,6 +51,7 @@ import com.xxiao.ilemu.containers.Container
 @Composable
 internal fun LibraryPage(
     cards: List<ContainerCardModel>,
+    loaded: Boolean,
     sortOrder: Int,
     listState: LazyListState,
     topBarState: TopAppBarState,
@@ -115,6 +116,7 @@ internal fun LibraryPage(
             )
         },
     ) { innerPadding ->
+        if (!loaded) return@Scaffold
         if (cards.isEmpty()) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -143,7 +145,7 @@ internal fun LibraryPage(
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                item(key = "library_header") {
+                item(key = "library_header", contentType = "library_header") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -201,10 +203,11 @@ internal fun LibraryPage(
                 items(
                     items = cards,
                     key = { it.container.id },
+                    contentType = { "container" },
                 ) { model ->
                     ContainerCardItem(
                         model = model,
-                        isScreenActive = isScreenActive,
+                        isScreenActive = model.showingWarning && isScreenActive,
                         onPrimary = { onPrimary(model.container) },
                         onLogs = { onLogs(model.container) },
                         onSettings = { onSettings(model.container) },

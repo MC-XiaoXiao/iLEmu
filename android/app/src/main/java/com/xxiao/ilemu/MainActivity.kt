@@ -23,6 +23,7 @@ import org.json.JSONArray
 class MainActivity : ComponentActivity() {
     private lateinit var launcher: SessionLauncher
     private lateinit var containerOperation: ContainerOperation
+    private var ready by mutableStateOf(false)
     private var notice by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,30 +32,33 @@ class MainActivity : ComponentActivity() {
         launcher = SessionLauncher(this).also { it.restore(savedInstanceState) }
         containerOperation = ViewModelProvider(this)[ContainerOperation::class.java]
         val initialIntent = intent
+        setContent {
+            ILEmuApp(
+                launcher = launcher,
+                containerOperation = containerOperation,
+                initialNotice = notice,
+                ready = ready,
+            )
+        }
+        val app = applicationContext
         lifecycleScope.launch {
-            // The first library composition needs the migrated index and model
-            // table. Warm both (including SDL2/ilemu loading) off the main looper.
             val migration = withContext(Dispatchers.IO) {
-                val result = runCatching { ContainerRepository(applicationContext).migrateLegacy() }
+                val repository = ContainerRepository(app)
+                val result = runCatching { repository.migrateLegacy() }
+                runCatching { repository.list() }
                 FirmwareMetadata.models()
                 result
             }
             migration.onFailure { notice = "已有固件识别失败：${it.message}" }
-            if (savedInstanceState == null && intent === initialIntent) handleDebugCommand(initialIntent)
-            setContent {
-                ILEmuApp(
-                    launcher = launcher,
-                    containerOperation = containerOperation,
-                    initialNotice = notice,
-                )
-            }
+            ready = true
+            if (savedInstanceState == null || intent !== initialIntent) handleDebugCommand(intent)
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleDebugCommand(intent)
+        if (ready) handleDebugCommand(intent)
     }
 
     private fun handleDebugCommand(intent: Intent) {

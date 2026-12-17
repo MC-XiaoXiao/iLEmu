@@ -5,9 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
-import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -56,11 +58,11 @@ private enum class SettingsDialog {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SettingsPage(
-    scrollState: ScrollState,
+    scrollState: LazyListState,
     topBarState: TopAppBarState,
     appearance: Int,
     followSystemColors: Boolean,
-    refreshSignal: Int,
+    active: Boolean,
     onAppearanceChange: (Int) -> Unit,
     onFollowSystemColorsChange: (Boolean) -> Unit,
     onOpenFirmwareManager: () -> Unit,
@@ -85,13 +87,20 @@ internal fun SettingsPage(
     var licenseFiles by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeLicense by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    val unavailable = remember(context) { SessionExecutor.nativeUnavailableReason(context) }
+    var unavailable by remember { mutableStateOf<String?>(null) }
+    var checkedExecutor by remember { mutableStateOf(false) }
+    LaunchedEffect(context) {
+        unavailable = withContext(Dispatchers.IO) { SessionExecutor.nativeUnavailableReason(context.applicationContext) }
+        checkedExecutor = true
+    }
     val effectiveExecutor = if (unavailable == null) sessionExecutor else SessionExecutor.JIT
     val availableExecutors = remember(unavailable) {
         SessionExecutor.entries.filter { it == SessionExecutor.JIT || unavailable == null }
     }
 
-    LaunchedEffect(refreshSignal) {
+    // The pager also composes this page while the library is visible.
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
         val summary = withContext(Dispatchers.IO) {
             val (count, totalBytes) = DownloadedFirmwareStore(context).summary()
             if (count == 0) "暂无已下载固件"
@@ -106,7 +115,7 @@ internal fun SettingsPage(
             if (unavailable != null) "$base\n$unavailable" else base
         }
         SessionExecutor.NATIVE_A32 ->
-            "${stringResource(R.string.session_executor_native_a32)}\n${SessionExecutor.nativeStatusDescription(context)}\n${stringResource(R.string.session_native_scheduling)}"
+            "${stringResource(R.string.session_executor_native_a32)}\n${stringResource(R.string.session_executor_native_a32_supported)}\n${stringResource(R.string.session_native_scheduling)}"
     }
 
     val appearanceModes = listOf(-1, 1, 2)
@@ -131,134 +140,174 @@ internal fun SettingsPage(
             )
         },
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(scrollState)
-                .padding(bottom = 24.dp),
+        LazyColumn(
+            state = scrollState,
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            contentPadding = PaddingValues(bottom = 24.dp),
         ) {
-            SettingsSectionHeader(title = "交互", isFirst = true)
-            SwitchSettingsItem(
-                title = "运行时保持屏幕常亮",
-                checked = keepAwake,
-                onCheckedChange = {
-                    keepAwake = it
-                    prefs.keepAwake = it
-                },
-            )
-            SwitchSettingsItem(
-                title = "按键振动反馈",
-                checked = haptics,
-                onCheckedChange = {
-                    haptics = it
-                    prefs.haptics = it
-                },
-            )
-            SwitchSettingsItem(
-                title = "使用主机音量键",
-                summary = "开启后按设备音量键将触发模拟音量键",
-                checked = bindVolumeKeys,
-                onCheckedChange = {
-                    bindVolumeKeys = it
-                    prefs.bindVolumeKeys = it
-                },
-            )
-            SwitchSettingsItem(
-                title = "使用主机相机",
-                summary = "关闭时相机取景将显示彩条测试画面",
-                checked = useHostCamera,
-                onCheckedChange = {
-                    useHostCamera = it
-                    prefs.useHostCamera = it
-                },
-            )
-
-            SettingsSectionHeader(title = stringResource(R.string.session_execution_settings))
-            SettingsItem(
-                title = stringResource(R.string.session_executor),
-                summary = executorSummary,
-                onClick = {
-                    if (unavailable != null) {
-                        Toast.makeText(context, unavailable, Toast.LENGTH_SHORT).show()
-                    } else {
-                        activeDialog = SettingsDialog.EXECUTOR
-                    }
-                },
-            )
-            SettingsItem(
-                title = "日志读取上限",
-                summary = AppSettings.formatLogTail(logTailKiB),
-                onClick = { activeDialog = SettingsDialog.LOG_TAIL },
-            )
-
-            SettingsSectionHeader(title = "JIT 默认设置")
-            SettingsItem(
-                title = stringResource(R.string.session_jit_cores),
-                summary = defaultCores.toString(),
-                onClick = { activeDialog = SettingsDialog.DEFAULT_CORES },
-            )
-            SettingsItem(
-                title = "每执行器 JIT 缓存",
-                summary = "$defaultJit MiB",
-                onClick = { activeDialog = SettingsDialog.DEFAULT_JIT },
-            )
-
-            SettingsSectionHeader(title = "下载")
-            SettingsItem(
-                title = "下载线程数",
-                summary = downloadThreads.toString(),
-                onClick = { activeDialog = SettingsDialog.DOWNLOAD_THREADS },
-            )
-            SettingsItem(
-                title = "固件管理",
-                summary = firmwareSummary,
-                onClick = onOpenFirmwareManager,
-            )
-
-            SettingsSectionHeader(title = "外观")
-            SettingsItem(
-                title = "主题模式",
-                summary = appearanceSummary,
-                onClick = { activeDialog = SettingsDialog.APPEARANCE },
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            item(key = "interaction", contentType = "header") {
+                SettingsSectionHeader(title = "交互", isFirst = true)
+            }
+            item(key = "awake", contentType = "switch") {
                 SwitchSettingsItem(
-                    title = "跟随系统颜色",
-                    checked = followSystemColors,
-                    onCheckedChange = onFollowSystemColorsChange,
+                    title = "运行时保持屏幕常亮",
+                    checked = keepAwake,
+                    onCheckedChange = {
+                        keepAwake = it
+                        prefs.keepAwake = it
+                    },
                 )
             }
-
-            SettingsSectionHeader(title = "关于")
-            SettingsItem(
-                title = "iLEmu",
-                summary = BuildConfig.VERSION_NAME,
-            )
-            SettingsItem(
-                title = stringResource(R.string.github_repository),
-                summary = "MC-XiaoXiao/iLEmu",
-                onClick = {
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(githubRepoUrl)))
-                    } catch (_: ActivityNotFoundException) {
-                        Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
-                    }
-                },
-            )
-            SettingsItem(
-                title = "开源许可",
-                summary = "查看第三方组件许可协议",
-                onClick = {
-                    val collected = collectLicenseAssets(context)
-                    if (collected.isEmpty()) {
-                        Toast.makeText(context, "未找到开源许可文件", Toast.LENGTH_SHORT).show()
-                    } else {
-                        licenseFiles = collected
-                        activeDialog = SettingsDialog.LICENSES
-                    }
-                },
-            )
+            item(key = "haptics", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "按键振动反馈",
+                    checked = haptics,
+                    onCheckedChange = {
+                        haptics = it
+                        prefs.haptics = it
+                    },
+                )
+            }
+            item(key = "volume", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "使用主机音量键",
+                    summary = "开启后按设备音量键将触发模拟音量键",
+                    checked = bindVolumeKeys,
+                    onCheckedChange = {
+                        bindVolumeKeys = it
+                        prefs.bindVolumeKeys = it
+                    },
+                )
+            }
+            item(key = "camera", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "使用主机相机",
+                    summary = "关闭时相机取景将显示彩条测试画面",
+                    checked = useHostCamera,
+                    onCheckedChange = {
+                        useHostCamera = it
+                        prefs.useHostCamera = it
+                    },
+                )
+            }
+            item(key = "execution", contentType = "header") {
+                SettingsSectionHeader(title = stringResource(R.string.session_execution_settings))
+            }
+            item(key = "executor", contentType = "setting") {
+                SettingsItem(
+                    title = stringResource(R.string.session_executor),
+                    summary = if (checkedExecutor) executorSummary else "正在检查设备支持情况…",
+                    enabled = checkedExecutor,
+                    onClick = {
+                        if (unavailable != null) {
+                            Toast.makeText(context, unavailable, Toast.LENGTH_SHORT).show()
+                        } else {
+                            activeDialog = SettingsDialog.EXECUTOR
+                        }
+                    },
+                )
+            }
+            item(key = "logTail", contentType = "setting") {
+                SettingsItem(
+                    title = "日志读取上限",
+                    summary = AppSettings.formatLogTail(logTailKiB),
+                    onClick = { activeDialog = SettingsDialog.LOG_TAIL },
+                )
+            }
+            item(key = "jit", contentType = "header") {
+                SettingsSectionHeader(title = "JIT 默认设置")
+            }
+            item(key = "cores", contentType = "setting") {
+                SettingsItem(
+                    title = stringResource(R.string.session_jit_cores),
+                    summary = defaultCores.toString(),
+                    onClick = { activeDialog = SettingsDialog.DEFAULT_CORES },
+                )
+            }
+            item(key = "jitSize", contentType = "setting") {
+                SettingsItem(
+                    title = "每执行器 JIT 缓存",
+                    summary = "$defaultJit MiB",
+                    onClick = { activeDialog = SettingsDialog.DEFAULT_JIT },
+                )
+            }
+            item(key = "download", contentType = "header") {
+                SettingsSectionHeader(title = "下载")
+            }
+            item(key = "threads", contentType = "setting") {
+                SettingsItem(
+                    title = "下载线程数",
+                    summary = downloadThreads.toString(),
+                    onClick = { activeDialog = SettingsDialog.DOWNLOAD_THREADS },
+                )
+            }
+            item(key = "firmware", contentType = "setting") {
+                SettingsItem(
+                    title = "固件管理",
+                    summary = firmwareSummary,
+                    onClick = onOpenFirmwareManager,
+                )
+            }
+            item(key = "appearance", contentType = "header") {
+                SettingsSectionHeader(title = "外观")
+            }
+            item(key = "theme", contentType = "setting") {
+                SettingsItem(
+                    title = "主题模式",
+                    summary = appearanceSummary,
+                    onClick = { activeDialog = SettingsDialog.APPEARANCE },
+                )
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                item(key = "colors", contentType = "switch") {
+                    SwitchSettingsItem(
+                        title = "跟随系统颜色",
+                        checked = followSystemColors,
+                        onCheckedChange = onFollowSystemColorsChange,
+                    )
+                }
+            }
+            item(key = "about", contentType = "header") {
+                SettingsSectionHeader(title = "关于")
+            }
+            item(key = "version", contentType = "setting") {
+                SettingsItem(
+                    title = "iLEmu",
+                    summary = BuildConfig.VERSION_NAME,
+                )
+            }
+            item(key = "repository", contentType = "setting") {
+                SettingsItem(
+                    title = stringResource(R.string.github_repository),
+                    summary = "MC-XiaoXiao/iLEmu",
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(githubRepoUrl)))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            }
+            item(key = "licenses", contentType = "setting") {
+                SettingsItem(
+                    title = "开源许可",
+                    summary = "查看第三方组件许可协议",
+                    onClick = {
+                        scope.launch {
+                            val collected = withContext(Dispatchers.IO) {
+                                collectLicenseAssets(context.applicationContext)
+                            }
+                            if (collected.isEmpty()) {
+                                Toast.makeText(context, "未找到开源许可文件", Toast.LENGTH_SHORT).show()
+                            } else {
+                                licenseFiles = collected
+                                activeDialog = SettingsDialog.LICENSES
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -348,13 +397,8 @@ internal fun SettingsPage(
                 onDismissRequest = { activeDialog = SettingsDialog.NONE },
                 title = { Text("开源许可") },
                 text = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        licenseFiles.forEach { path ->
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                        items(licenseFiles, key = { it }, contentType = { "license" }) { path ->
                             val label = path.removePrefix("licenses/")
                             Text(
                                 text = label,
@@ -413,7 +457,12 @@ internal fun SettingsPage(
     }
 }
 
-private fun collectLicenseAssets(context: android.content.Context, root: String = "licenses"): List<String> {
+private var licenseCache: List<String>? = null
+
+@Synchronized
+private fun collectLicenseAssets(context: android.content.Context): List<String> {
+    licenseCache?.let { return it }
+    val root = "licenses"
     val result = mutableListOf<String>()
     fun walk(path: String) {
         val children = runCatching { context.assets.list(path) }.getOrNull().orEmpty().sorted()
@@ -422,5 +471,5 @@ private fun collectLicenseAssets(context: android.content.Context, root: String 
     }
     val top = runCatching { context.assets.list(root) }.getOrNull().orEmpty().sorted()
     top.forEach { walk("$root/$it") }
-    return result
+    return result.toList().also { licenseCache = it }
 }

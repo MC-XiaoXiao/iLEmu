@@ -3,6 +3,7 @@ package com.xxiao.ilemu.ui.compose
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -27,7 +28,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +59,7 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun FirmwareManagerScreen(
+    active: Boolean,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -104,7 +105,7 @@ internal fun FirmwareManagerScreen(
         }
     }
 
-    BackHandler { handleBack() }
+    BackHandler(enabled = active) { handleBack() }
 
     val summaryText = when {
         !loaded -> "正在读取…"
@@ -112,8 +113,10 @@ internal fun FirmwareManagerScreen(
         else -> "共 ${items.size} 个固件（${formatSize(items.sumOf { it.sizeBytes })}）"
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
+    val bar = remember { MutableTransitionState(managing) }
+    bar.targetState = managing
+    DetailLayout(
+        hasBottomBar = managing || bar.currentState,
         topBar = {
             TopAppBar(
                 title = {
@@ -164,7 +167,7 @@ internal fun FirmwareManagerScreen(
         },
         bottomBar = {
             AnimatedVisibility(
-                visible = managing,
+                visibleState = bar,
                 enter = slideInVertically { it },
                 exit = slideOutVertically { it },
             ) {
@@ -200,14 +203,12 @@ internal fun FirmwareManagerScreen(
                 }
             }
         },
-    ) { innerPadding ->
+    ) {
         LazyColumn(
             contentPadding = PaddingValues(bottom = 24.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            item(key = "firmware_header") {
+            item(key = "firmware_header", contentType = "firmware_header") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -235,7 +236,7 @@ internal fun FirmwareManagerScreen(
             }
 
             if (loaded && items.isEmpty()) {
-                item(key = "firmware_empty") {
+                item(key = "firmware_empty", contentType = "firmware_empty") {
                     Text(
                         text = "暂无已下载固件",
                         style = MaterialTheme.typography.bodyMedium,
@@ -244,7 +245,7 @@ internal fun FirmwareManagerScreen(
                     )
                 }
             } else {
-                items(items = items, key = { it.id }) { item ->
+                items(items = items, key = { it.id }, contentType = { "firmware" }) { item ->
                     val enabled = !item.busy && !deleting
                     val checked = item.id in selectedSet
                     val statusInfo = when {

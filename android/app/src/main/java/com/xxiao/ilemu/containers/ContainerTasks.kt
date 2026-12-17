@@ -2,16 +2,25 @@ package com.xxiao.ilemu.containers
 
 import android.content.Context
 import com.xxiao.ilemu.NativeBridge
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
 
 // Host file work never runs on the Android UI or emulator execution threads.
 internal object ContainerTasks {
-    private val busy = ConcurrentHashMap.newKeySet<String>()
+    private val busy = MutableStateFlow<Set<String>>(emptySet())
+    val activeIds = busy.asStateFlow()
     private val executor = Executors.newSingleThreadExecutor()
-    fun isBusy(id: String) = busy.contains(id)
-    fun reserve(id: String): Boolean = busy.add(id)
-    fun release(id: String) { busy.remove(id) }
+
+    fun isBusy(id: String) = id in busy.value
+
+    @Synchronized fun reserve(id: String): Boolean {
+        if (isBusy(id)) return false
+        busy.value = busy.value + id
+        return true
+    }
+
+    @Synchronized fun release(id: String) { busy.value = busy.value - id }
 
     fun reclaimNativeSessionMemory() {
         executor.execute { NativeBridge.reclaimNativeSessionRetention() }

@@ -3,19 +3,16 @@ package com.xxiao.ilemu.ui.compose
 import android.app.Activity
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -99,54 +96,6 @@ internal val SettingsTitleStyle = TextStyle(
     fontWeight = FontWeight.Normal,
 )
 
-private val ThemeColorSpec: AnimationSpec<Color> = tween(durationMillis = 240)
-
-@Composable
-private fun animateThemeColor(target: Color): Color {
-    val value by animateColorAsState(targetValue = target, animationSpec = ThemeColorSpec, label = "themeColor")
-    return value
-}
-
-@Composable
-private fun ColorScheme.animated(): ColorScheme = copy(
-    primary = animateThemeColor(primary),
-    onPrimary = animateThemeColor(onPrimary),
-    primaryContainer = animateThemeColor(primaryContainer),
-    onPrimaryContainer = animateThemeColor(onPrimaryContainer),
-    inversePrimary = animateThemeColor(inversePrimary),
-    secondary = animateThemeColor(secondary),
-    onSecondary = animateThemeColor(onSecondary),
-    secondaryContainer = animateThemeColor(secondaryContainer),
-    onSecondaryContainer = animateThemeColor(onSecondaryContainer),
-    tertiary = animateThemeColor(tertiary),
-    onTertiary = animateThemeColor(onTertiary),
-    tertiaryContainer = animateThemeColor(tertiaryContainer),
-    onTertiaryContainer = animateThemeColor(onTertiaryContainer),
-    background = animateThemeColor(background),
-    onBackground = animateThemeColor(onBackground),
-    surface = animateThemeColor(surface),
-    onSurface = animateThemeColor(onSurface),
-    surfaceVariant = animateThemeColor(surfaceVariant),
-    onSurfaceVariant = animateThemeColor(onSurfaceVariant),
-    surfaceTint = animateThemeColor(surfaceTint),
-    inverseSurface = animateThemeColor(inverseSurface),
-    inverseOnSurface = animateThemeColor(inverseOnSurface),
-    error = animateThemeColor(error),
-    onError = animateThemeColor(onError),
-    errorContainer = animateThemeColor(errorContainer),
-    onErrorContainer = animateThemeColor(onErrorContainer),
-    outline = animateThemeColor(outline),
-    outlineVariant = animateThemeColor(outlineVariant),
-    scrim = animateThemeColor(scrim),
-    surfaceBright = animateThemeColor(surfaceBright),
-    surfaceDim = animateThemeColor(surfaceDim),
-    surfaceContainer = animateThemeColor(surfaceContainer),
-    surfaceContainerHigh = animateThemeColor(surfaceContainerHigh),
-    surfaceContainerHighest = animateThemeColor(surfaceContainerHighest),
-    surfaceContainerLow = animateThemeColor(surfaceContainerLow),
-    surfaceContainerLowest = animateThemeColor(surfaceContainerLowest),
-)
-
 @Composable
 internal fun ILEmuTheme(
     appearance: Int,
@@ -162,26 +111,28 @@ internal fun ILEmuTheme(
     val context = LocalContext.current
     val targetScheme = when {
         followSystemColors && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            remember(context, LocalConfiguration.current, darkTheme) {
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
         }
         darkTheme -> ILEmuDarkColorScheme
         else -> ILEmuLightColorScheme
     }
-    val animatedScheme = targetScheme.animated()
+    val backgroundColor = targetScheme.background
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
+        LaunchedEffect(darkTheme, backgroundColor) {
+            val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
             WindowCompat.getInsetsController(window, view).apply {
                 isAppearanceLightStatusBars = !darkTheme
                 isAppearanceLightNavigationBars = !darkTheme
             }
-            window.setBackgroundDrawable(ColorDrawable(targetScheme.background.toArgb()))
+            window.setBackgroundDrawable(ColorDrawable(backgroundColor.toArgb()))
         }
     }
 
     MaterialTheme(
-        colorScheme = animatedScheme,
+        colorScheme = targetScheme,
         content = content,
     )
 }

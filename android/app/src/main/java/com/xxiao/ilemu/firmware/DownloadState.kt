@@ -3,8 +3,12 @@ package com.xxiao.ilemu.firmware
 import android.util.AtomicFile
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerRepository
+import com.xxiao.ilemu.replaceCommitted
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class DownloadState(val phase: String = "等待下载", val bytes: Long = 0, val total: Long = 0,
     val connections: Int = 0, val resumed: Boolean = false, val error: String = "", val warning: String = "",
@@ -48,12 +52,21 @@ internal data class DownloadState(val phase: String = "等待下载", val bytes:
         )
         fun formatStage(label: String, percent: Int?): String =
             if (percent != null && percent in 0..100) "正在$label ($percent%)" else "正在$label…"
-        @Synchronized fun read(repository: ContainerRepository, container: Container): DownloadState {
+        private val cache = ConcurrentHashMap<String, DownloadState>()
+        private val version = MutableStateFlow(0L)
+        val changes = version.asStateFlow()
+
+        @Synchronized fun forget(id: String) { cache.remove(id) }
+
+        fun read(repository: ContainerRepository, container: Container): DownloadState =
+            cache[container.id] ?: cache.computeIfAbsent(container.id) { load(repository, container) }
+
+        private fun load(repository: ContainerRepository, container: Container): DownloadState {
             val file = AtomicFile(File(repository.home(container), "download.json"))
             return runCatching {
                 val j = JSONObject(file.openRead().use { it.readBytes().toString(Charsets.UTF_8) })
                 DownloadState(j.getString("phase"), j.getLong("bytes"), j.getLong("total"), j.getInt("connections"), j.getBoolean("resumed"), j.optString("error"), j.optString("warning"), j.optInt("stagePercent", -1))
-            }.getOrElse { DownloadState(total = container.firmware?.optLong("size") ?: 0) }
+            }.getOrElse { DownloadState(total = container.firmware?.json()?.optLong("size") ?: 0) }
         }
         @Synchronized fun clearWarning(repository: ContainerRepository, container: Container, expected: String) {
             val current = read(repository, container)
@@ -61,11 +74,14 @@ internal data class DownloadState(val phase: String = "等待下载", val bytes:
                 write(repository, container, current.copy(warning = ""))
         }
         @Synchronized fun write(repository: ContainerRepository, container: Container, state: DownloadState) {
-            repository.home(container).mkdirs()
-            val file = AtomicFile(File(repository.home(container), "download.json"))
-            val output = file.startWrite()
-            try { output.write(state.json().toString().toByteArray()); file.finishWrite(output) }
-            catch (error: Exception) { file.failWrite(output); throw error }
+            // Prime the old snapshot even for a first write. Readers never wait
+            // for fsync and a failed commit cannot emit speculative progress.
+            val previous = read(repository, container)
+            File(repository.home(container), "download.json").replaceCommitted(state.json().toString().toByteArray())
+            if (state != previous) {
+                cache[container.id] = state
+                version.value++
+            }
         }
     }
 }

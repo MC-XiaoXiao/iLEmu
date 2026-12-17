@@ -13,7 +13,20 @@ internal class ContainerLogo(private val home: File, private val firmwareArchive
     val canRecover get() = !firmware.isFile && firmwareArchive?.isFile == true
     val active get() = custom.takeIf { it.isFile } ?: firmware.takeIf { it.isFile }
 
-    fun thumbnail(model: DeviceOption, size: Int): Bitmap {
+    data class Preview(val summary: String, val canReset: Boolean, val thumbnail: Result<Bitmap?>)
+
+    fun preview(ready: Boolean, model: DeviceOption?, size: Int): Preview {
+        val customLogo = custom.isFile
+        val summary = when {
+            customLogo -> "自定义图像"
+            firmware.isFile -> "固件原图"
+            ready -> "内置图像"
+            else -> "准备固件时自动提取"
+        }
+        return Preview(summary, customLogo || (ready && canRecover), runCatching { model?.let { thumbnail(it, size) } })
+    }
+
+    private fun thumbnail(model: DeviceOption, size: Int): Bitmap {
         val pixels = FirmwareFiles.logoPreview(model.identifier, active?.path)
         // Trim the black panel margins so small boot images remain legible.
         var left = model.width
