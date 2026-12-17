@@ -506,7 +506,9 @@ public:
     }
     [[nodiscard]] bool system_ui_process() const noexcept
     {
-        return process_image_.ends_with("/SpringBoard") || process_image_.ends_with("/backboardd");
+        return process_image_.ends_with("/SpringBoard") ||
+               process_image_.ends_with("/backboardd") ||
+               process_image_ == "/AppleInternal/Applications/SwitchBoard.app/SwitchBoard";
     }
     [[nodiscard]] std::optional<std::uint32_t> launching_application_process_id() const
     {

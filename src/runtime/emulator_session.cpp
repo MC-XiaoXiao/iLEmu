@@ -2353,8 +2353,7 @@ void EmulatorSession::run()
                     // Install the new image's frozen prediction only after the
                     // old native cache has been cleared. Otherwise the clear
                     // immediately restarts the same complete plan.
-                    const bool system_ui = path.ends_with("/backboardd") ||
-                        path.ends_with("/SpringBoard");
+                    const bool system_ui = child_runtime->kernel->system_ui_process();
                     apply_jit_runtime_class(*child_runtime,
                         system_ui ? JitCodeCacheClass::BootCritical :
                         interactive_activation ? JitCodeCacheClass::Foreground
