@@ -99,10 +99,11 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
         "/IOKit", "_IOHIDEventSystemOpen", [this](UserlandHleCall& call) {
             HidEventQueue::Consumer consumer { call.process_id(),
                 call.cpu().processor_id(), call.argument(0) };
+            const auto refcon = call.argument(3);
             consumer.keyboard_events =
                 call.symbol_address("_IOHIDEventCreateKeyboardEvent")
                     .has_value();
-            call.resume_original_persistently([this, consumer](
+            call.resume_original_persistently([this, consumer, refcon](
                                                   UserlandHleCall& completed) mutable {
                 // Opening the event system establishes the hardware event
                 // consumer even when its callback is installed later.
@@ -130,6 +131,9 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
                     "_IOHIDEventSystemConnectionDispatchEvent")
                     ? HidEventQueue::ClientDelivery::NativeQueues
                     : HidEventQueue::ClientDelivery::Callback;
+                if (session_callback && consumer.client_delivery ==
+                        HidEventQueue::ClientDelivery::Callback)
+                    consumer.session_refcon = refcon;
                 verified_ambient_lux_.reset();
                 consumer_process_ = consumer.process;
                 consumer_processor_ = consumer.processor;

@@ -220,13 +220,15 @@ namespace {
         : public std::enable_shared_from_this<NativeEventTransaction> {
     public:
         using Completion = HidEventTransaction::Completion;
-        NativeEventTransaction(HidEventQueue::Event event, std::uint32_t system,
+        NativeEventTransaction(HidEventQueue::Event event,
+            const HidEventQueue::Consumer& consumer,
             DisplayGeometry geometry, DarwinVersion digitizer_abi,
             std::uint64_t sender_id, HidEventTransaction::HandMotion motion,
             Completion completion,
             HidEventTransaction::ReportDelivery report_delivery)
             : event_ { std::move(event) }
-            , system_ { system }
+            , system_ { consumer.system }
+            , session_refcon_ { consumer.session_refcon }
             , geometry_ { geometry }
             , digitizer_abi_ { digitizer_abi }
             , sender_id_ { sender_id }
@@ -353,7 +355,8 @@ namespace {
         bool setup_acceleration(UserlandHleCall& call,
             const HidEventQueue::Acceleration& sample) const
         {
-            if (event_.input_sequence || !call.memory().supports_native_anywhere_search())
+            if (session_refcon_ || event_.input_sequence ||
+                !call.memory().supports_native_anywhere_search())
                 return false;
             const bool use_callback = !call.symbol_address(dispatch_event);
             const auto create = call.guest_function_pointer(create_legacy_acceleration);
@@ -674,7 +677,7 @@ namespace {
                 if (step_ == Step::Dispatch) {
                     r[1] = root_event_;
                 } else {
-                    r[1] = 0U;
+                    r[1] = session_refcon_;
                     r[2] = 0U;
                     r[3] = root_event_;
                 }
@@ -953,9 +956,10 @@ namespace {
                 completion_(handed_off_, event_);
                 return;
             }
-            // All event kinds, including digitizers after service lookup,
-            // share the session callback on firmware without native dispatch.
-            if (step_ == Step::Dispatch && !call.symbol_address(symbol)) {
+            // The two-argument dispatch wrapper passes a null refcon. Clients
+            // such as SkankKit use the session refcon as their event receiver.
+            if (step_ == Step::Dispatch &&
+                (session_refcon_ || !call.symbol_address(symbol))) {
                 step_ = Step::SessionCallback;
                 symbol = session_callback;
             }
@@ -987,6 +991,7 @@ namespace {
         }
         HidEventQueue::Event event_;
         std::uint32_t system_ { };
+        std::uint32_t session_refcon_ { };
         std::optional<HidEventQueue::Observer> observer_;
         DisplayGeometry geometry_;
         DarwinVersion digitizer_abi_;
@@ -1022,7 +1027,7 @@ bool HidEventTransaction::enqueue(UserlandHleRegistry& registry,
     Completion completion, ReportDelivery report_delivery)
 {
     return std::make_shared<NativeEventTransaction>(std::move(event),
-        consumer.system, geometry, digitizer_abi, sender_id, motion,
+        consumer, geometry, digitizer_abi, sender_id, motion,
         std::move(completion), std::move(report_delivery))
         ->start(registry, consumer.processor, &event);
 }

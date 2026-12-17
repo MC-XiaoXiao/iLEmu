@@ -33,6 +33,7 @@ public:
         bool keyboard_events { };
         bool digitizer_events { true };
         ClientDelivery client_delivery { ClientDelivery::Callback };
+        std::uint32_t session_refcon { };
     };
     struct Observer {
         std::uint32_t process;
