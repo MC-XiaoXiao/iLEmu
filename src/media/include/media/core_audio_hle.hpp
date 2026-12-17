@@ -28,7 +28,7 @@ class UserlandHleCall;
 class UserlandHleRegistry;
 
 // CoreAudio's firmware HAL remains in the guest. This adapter supplies the
-// one physical output device that an emulator has in place of iPhone hardware.
+// device clock and audio buffers for the active host routes.
 class CoreAudioHle {
 public:
     struct CallbackThreadLayout {
@@ -100,7 +100,9 @@ private:
     void remove_io_proc(UserlandHleCall& call);
     void start_io(UserlandHleCall& call);
     void start_native_io(UserlandHleCall& call);
-    enum class NativeFormatQuery { OutputStream, StreamFormat, FrameCount };
+    enum class NativeFormatQuery {
+        OutputStream, OutputFormat, InputStream, InputFormat, FrameCount
+    };
     void query_native_io_format(UserlandHleCall& call,
         std::uint32_t io_proc_id, NativeFormatQuery query, std::uint32_t stream = 0);
     void configure_native_io(UserlandHleCall& call, std::uint32_t io_proc_id);
@@ -125,6 +127,13 @@ private:
         Output* output { };
         std::uint32_t callback_return { };
         std::uint32_t timestamp { };
+        struct {
+            std::uint32_t channels { }, planes { }, frame_bytes { };
+            std::uint32_t address { }, capacity { };
+            PcmSampleFormat format;
+            std::vector<std::int16_t> mono;
+            std::vector<std::byte> buffers;
+        } input;
         std::uint32_t output_buffers { };
         std::uint32_t output_samples { };
         std::uint32_t output_sample_bytes { };

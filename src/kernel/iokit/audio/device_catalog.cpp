@@ -52,18 +52,23 @@ namespace {
     constexpr std::uint32_t output_scope = four_cc('o', 'u', 't', 'p');
     constexpr std::uint32_t input_scope = four_cc('i', 'n', 'p', 't');
     constexpr std::uint32_t playthrough_scope = four_cc('p', 't', 'r', 'u');
-    constexpr std::uint32_t internal_microphone_source =
-        four_cc('i', 'm', 'i', 'c');
-    constexpr std::uint32_t external_microphone_source =
-        four_cc('e', 'm', 'i', 'c');
-    constexpr std::uint32_t line_input_source = four_cc('l', 'i', 'n', 'e');
 
-    constexpr std::array codec_input_sources { IOAudio2SelectorItemDescription {
-                                                   internal_microphone_source,
-                                                   "Internal Microphone" },
-        IOAudio2SelectorItemDescription {
-            external_microphone_source, "External Microphone" },
-        IOAudio2SelectorItemDescription { line_input_source, "Line in" } };
+    // VirtualAudio selects a built-in microphone according to the capture
+    // route. All sources feed the same mono codec stream.
+    constexpr IOAudio2SelectorItemDescription internal_microphone {
+        four_cc('i', 'm', 'i', 'c'), "Internal Microphone" };
+    constexpr IOAudio2SelectorItemDescription secondary_microphone {
+        four_cc('s', 'm', 'i', 'c'), "Secondary Microphone" };
+    constexpr IOAudio2SelectorItemDescription front_microphone {
+        four_cc('f', 'm', 'i', 'c'), "Front Microphone" };
+    constexpr IOAudio2SelectorItemDescription external_microphone {
+        four_cc('e', 'm', 'i', 'c'), "External Microphone" };
+    constexpr IOAudio2SelectorItemDescription line_input {
+        four_cc('l', 'i', 'n', 'e'), "Line in" };
+    constexpr std::array codec_input_sources { internal_microphone,
+        external_microphone, line_input, secondary_microphone };
+    constexpr std::array three_mic_input_sources { internal_microphone,
+        external_microphone, line_input, secondary_microphone, front_microphone };
 
     constexpr IOAudio2ControlRangeDescription master_output_range {
         0xffffff8100000000ULL, 254U, 0U, 0x0000000080000000ULL
@@ -79,6 +84,7 @@ namespace {
     // headphones, line out, receiver and speaker.  The native HAL discovers
     // each endpoint through its volume/mute controls, including the built-in
     // outputs that remain available when no external jack is connected.
+    template <const auto& InputSources>
     constexpr std::array<IOAudio2ControlDescription, 17> codec_controls { {
         { 3U, boolean_control_base_class, jack_control_class, output_scope, 0U,
             0U, true, std::nullopt, { } },
@@ -115,8 +121,8 @@ namespace {
         { 19U, level_control_base_class, volume_control_class, input_scope, 0U,
             17U, false, input_gain_range, { } },
         { 20U, selector_control_base_class, data_source_control_class,
-            input_scope, 0U, internal_microphone_source, false, std::nullopt,
-            codec_input_sources },
+            input_scope, 0U, internal_microphone.value, false, std::nullopt,
+            InputSources },
     } };
 
     constexpr IOAudio2StreamFormatDescription mono_pcm_44100 {
@@ -309,7 +315,7 @@ namespace {
             .transport_type = built_in_transport_type,
             .io_buffer_frame_size = 1024,
             .streams = codec_streams,
-            .controls = codec_controls,
+            .controls = codec_controls<codec_input_sources>,
         },
         IOAudio2DeviceDescription {
             .name = "Baseband",
@@ -368,8 +374,25 @@ namespace {
         return device;
     }();
 
+    // The dual-input codec takes an array of simultaneous sources. The HAL
+    // selects the camera-facing mic plus a second channel for processing.
+    constexpr std::array codec_input_channels {
+        internal_microphone.value, secondary_microphone.value
+    };
+    constexpr auto three_mic_controls = [] {
+        auto controls = codec_controls<three_mic_input_sources>;
+        controls.back().selected_items =
+            std::span<const std::uint32_t> { codec_input_channels };
+        return controls;
+    }();
+    constexpr auto three_mic_codec = [] {
+        auto device = device_catalog[0];
+        device.controls = three_mic_controls;
+        return device;
+    }();
+
     constexpr std::array speaker_protection_device_catalog {
-        device_catalog[0],
+        three_mic_codec,
         device_catalog[1],
         duplex_voice,
         IOAudio2DeviceDescription {

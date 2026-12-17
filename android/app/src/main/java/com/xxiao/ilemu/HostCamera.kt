@@ -27,6 +27,8 @@ internal class HostCamera(context: Context) {
     private companion object {
         const val TAG = "HostCamera"
         const val CLOSE_TIMEOUT_MS = 3000L
+        // Bound both the ImageReader queue and the native three-frame mailbox.
+        const val MAX_STREAM_PIXELS = 1920 * 1080
         var lastClose = CountDownLatch(0)
     }
     private val closed = CountDownLatch(1)
@@ -41,9 +43,12 @@ internal class HostCamera(context: Context) {
     private val thread = HandlerThread("HostCamera")
     private lateinit var handler: Handler
     private val cameras = mutableMapOf<Int, Stream>()
+    private data class Config(val size: Size, val fps: Int)
+    private val requests = linkedMapOf<Stream, Config>()
+    private var active: Stream? = null
     @Volatile private var running = false
 
-    private external fun attach()
+    private external fun attach(microphoneAllowed: Boolean)
     private external fun detach()
     private external fun available(facing: Int, orientation: Int, width: Int, height: Int,
                                    autofocus: Boolean, flash: Boolean)
@@ -84,8 +89,13 @@ internal class HostCamera(context: Context) {
                         if (facing in cameras) continue
                         val sizes = info[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
                             ?.getOutputSizes(ImageFormat.YUV_420_888) ?: continue
-                        val largest = sizes.maxByOrNull { it.width * it.height } ?: continue
-                        val stream = Stream(facing, id, info, sizes)
+                        val largest = sizes.maxByOrNull { it.width.toLong() * it.height } ?: continue
+                        val usable = sizes.filter {
+                            it.width % 2 == 0 && it.height % 2 == 0 &&
+                                it.width.toLong() * it.height in 1L..MAX_STREAM_PIXELS.toLong()
+                        }
+                        if (usable.isEmpty()) continue
+                        val stream = Stream(facing, id, info, usable)
                         cameras[facing] = stream
                         stream.report(largest)
                     } catch (e: Exception) {
@@ -97,23 +107,50 @@ internal class HostCamera(context: Context) {
             }
         }
         try {
-            attach()
+            attach(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
         } finally {
             attached.countDown()
         }
     }
 
     fun openStream(facing: Int, reqWidth: Int, reqHeight: Int, reqFps: Int) {
-        if (running) handler.post { if (running) cameras[facing]?.open(reqWidth, reqHeight, reqFps) }
+        if (running) handler.post {
+            if (!running) return@post
+            val stream = cameras[facing] ?: return@post
+            requests.remove(stream)
+            requests[stream] = stream.configFor(reqWidth, reqHeight, reqFps)
+            updateStream()
+        }
     }
 
     fun closeStream(facing: Int) {
-        if (running) handler.post { if (running) cameras[facing]?.deferClose() }
+        if (running) handler.post {
+            if (!running) return@post
+            val stream = cameras[facing] ?: return@post
+            if (requests.remove(stream) != null) updateStream()
+        }
     }
 
-    // H1 takes its still from the continuous YUV stream without reconfiguration.
-    @Suppress("UNUSED_PARAMETER")
-    fun requestStill(facing: Int, width: Int, height: Int) = Unit
+    // iOS may acquire the new lens before releasing the old lease. Most
+    // Camera2 devices cannot open both at once. Only debounce an idle close.
+    private fun updateStream() {
+        val next = requests.entries.lastOrNull()
+        if (next == null) {
+            active?.deferClose()
+            return
+        }
+        if (active !== next.key) {
+            active?.close()
+            active = next.key
+        }
+        next.key.start(next.value)
+    }
+
+    fun requestStill(facing: Int, width: Int, height: Int) {
+        if (running && width > 0 && height > 0) handler.post {
+            if (running) active?.takeIf { it.facing == facing && it in requests }?.captureStill()
+        }
+    }
 
     fun stop() {
         if (!running) return
@@ -124,6 +161,8 @@ internal class HostCamera(context: Context) {
             try {
                 cameras.values.forEach { it.close() }
                 cameras.clear()
+                requests.clear()
+                active = null
             } finally {
                 stopping = true
                 if (outstanding.isEmpty()) finishClose()
@@ -139,7 +178,7 @@ internal class HostCamera(context: Context) {
     }
 
     private inner class Stream(
-        val facing: Int, val id: String, val info: CameraCharacteristics, val sizes: Array<Size>
+        val facing: Int, val id: String, val info: CameraCharacteristics, val sizes: List<Size>
     ) {
         private val orientation = info[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
         private val modes = info[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES] ?: intArrayOf()
@@ -149,29 +188,86 @@ internal class HostCamera(context: Context) {
         private var startupFrames = 0
         private var awaitingExposure = true
         private val closeRunnable = Runnable { close() }
+        private var config: Config? = null
+        private var waitingForClose = false
+        private var retries = 0
+        private val openRunnable = Runnable {
+            waitingForClose = false
+            if (running && active === this && reader == null) requests[this]?.let { open(it) }
+        }
+        private val autofocus = listOf(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            .firstOrNull { it in modes }
 
         fun report(largest: Size) {
             available(facing, orientation, largest.width, largest.height,
-                modes.any { it == CaptureRequest.CONTROL_AF_MODE_AUTO ||
-                    it == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE },
+                autofocus != null,
                 info[CameraCharacteristics.FLASH_INFO_AVAILABLE] == true)
         }
 
-        private fun chooseSize(width: Int, height: Int): Size {
-            val preferred = sizes.filter { it.width * 3 == it.height * 4 &&
-                it.width in 800..1600 && it.height in 600..1200 }
-            return preferred.minByOrNull { it.width } ?: sizes.minWith(
-                compareBy<Size> { abs(it.width.toDouble() / it.height - 4.0 / 3) }
-                    .thenBy { abs(it.width - width.coerceIn(800, 1600)) +
-                        abs(it.height - height.coerceIn(600, 1200)) })
+        fun configFor(width: Int, height: Int, fps: Int): Config {
+            val w = width.coerceAtLeast(1).toDouble()
+            val h = height.coerceAtLeast(1).toDouble()
+            val rate = fps.coerceIn(1, 30)
+            val map = info[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+            val realtime = sizes.filter {
+                val duration = try {
+                    map?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, it) ?: 0L
+                } catch (_: IllegalArgumentException) {
+                    // Some legacy devices advertise YUV sizes without timings.
+                    0L
+                }
+                duration <= 1_000_000_000L / rate + 1_000_000L
+            }
+            // Penalize cropping, but don't pick a thumbnail just because its
+            // aspect ratio is a slightly better match than a preview size.
+            val size = realtime.ifEmpty { sizes }.minBy {
+                val x = it.width / w
+                val y = it.height / h
+                abs(x - 1) + abs(y - 1) + abs(x - y)
+            }
+            return Config(size, rate)
+        }
+
+        fun start(request: Config) {
+            handler.removeCallbacks(closeRunnable)
+            if (config == request && reader != null) return
+            close()
+            config = request
+            retries = 0
+            if (outstanding.isEmpty()) openRunnable.run()
+            else {
+                waitingForClose = true
+                // Some HALs fail to send onClosed after a disconnect.
+                handler.postDelayed(openRunnable, 500)
+            }
+        }
+
+        fun previousClosed() {
+            if (!waitingForClose) return
+            handler.removeCallbacks(openRunnable)
+            openRunnable.run()
         }
 
         fun deferClose() {
+            handler.removeCallbacks(openRunnable)
+            waitingForClose = false
             handler.removeCallbacks(closeRunnable)
             handler.postDelayed(closeRunnable, 1500)
         }
 
+        private fun fail(retryable: Boolean = true) {
+            val retry = retryable && running && active === this && this in requests && retries < 2
+            close(failed = !retry)
+            if (retry) {
+                retries++
+                handler.postDelayed(openRunnable, retries * 200L)
+            }
+        }
+
         fun close(failed: Boolean = false) {
+            handler.removeCallbacks(openRunnable)
+            waitingForClose = false
             handler.removeCallbacks(closeRunnable)
             val oldSession = session
             val oldDevice = device
@@ -186,12 +282,12 @@ internal class HostCamera(context: Context) {
         }
 
         @Suppress("MissingPermission")
-        fun open(width: Int, height: Int, fps: Int) {
-            handler.removeCallbacks(closeRunnable)
-            if (reader != null) return
+        private fun open(config: Config) {
+            val (size, fps) = config
             try {
-                val size = chooseSize(width, height)
-                val sink = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+                // One callback copies and closes each image synchronously.
+                // Two slots let acquireLatestImage discard a stale frame.
+                val sink = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
                 reader = sink
                 startupFrames = 0
                 awaitingExposure = true
@@ -207,7 +303,10 @@ internal class HostCamera(context: Context) {
                         // After timeout the executor can run late callbacks inline.
                         if (Thread.currentThread() !== thread) return
                         outstanding.remove(this)
-                        if (stopping && outstanding.isEmpty()) finishClose()
+                        if (outstanding.isEmpty()) {
+                            if (stopping) finishClose()
+                            else if (running) active?.previousClosed()
+                        }
                     }
 
                     override fun onOpened(camera: CameraDevice) {
@@ -224,7 +323,7 @@ internal class HostCamera(context: Context) {
                         release(camera)
                     }
                     private fun release(camera: CameraDevice) {
-                        if (running && reader === sink) close(failed = true)
+                        if (running && reader === sink) fail()
                         camera.close()
                     }
                 }
@@ -237,17 +336,35 @@ internal class HostCamera(context: Context) {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Open failed for $id", e)
-                close(failed = true)
+                fail(retryable = e !is SecurityException)
+            }
+        }
+
+        // Submit a one-shot request to the existing YUV surface. The guest
+        // owns output sizing, JPEG compression and the shutter sequence.
+        fun captureStill() {
+            val camera = device ?: return
+            val sink = reader ?: return
+            val current = session ?: return
+            try {
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(sink.surface)
+                    autofocus?.let { set(CaptureRequest.CONTROL_AF_MODE, it) }
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                }
+                current.capture(request.build(), null, handler)
+            } catch (e: Exception) {
+                // Preview remains usable if the HAL rejects a still hint.
+                Log.w(TAG, "Still request failed for $id", e)
             }
         }
 
         @Suppress("DEPRECATION")
         private fun configure(camera: CameraDevice, sink: ImageReader, fps: Int) {
             try {
-                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                val preview = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     addTarget(sink.surface)
-                    if (CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in modes)
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    autofocus?.let { set(CaptureRequest.CONTROL_AF_MODE, it) }
                     if (info[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(CaptureRequest.CONTROL_AE_MODE_ON) == true)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     if (info[CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES]?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true)
@@ -256,7 +373,7 @@ internal class HostCamera(context: Context) {
                         ?.filter { it.contains(fps) }
                         ?.minByOrNull { it.upper - it.lower }
                         ?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                }.build()
+                }
                 camera.createCaptureSession(listOf(sink.surface), object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(value: CameraCaptureSession) {
                         if (!running || reader !== sink) {
@@ -265,20 +382,29 @@ internal class HostCamera(context: Context) {
                         }
                         session = value
                         try {
-                            value.setRepeatingRequest(request, null, handler)
+                            value.setRepeatingRequest(preview.build(), null, handler)
                         } catch (e: Exception) {
                             Log.w(TAG, "Preview failed", e)
-                            close(failed = true)
+                            fail()
+                            return
+                        }
+                        if (autofocus == CaptureRequest.CONTROL_AF_MODE_AUTO) {
+                            try {
+                                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                                value.capture(preview.build(), null, handler)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Autofocus trigger failed for $id", e)
+                            }
                         }
                     }
                     override fun onConfigureFailed(value: CameraCaptureSession) {
                         value.close()
-                        if (reader === sink) close(failed = true)
+                        if (reader === sink) fail()
                     }
                 }, handler)
             } catch (e: Exception) {
                 Log.w(TAG, "Configuration failed", e)
-                close(failed = true)
+                fail()
             }
         }
 

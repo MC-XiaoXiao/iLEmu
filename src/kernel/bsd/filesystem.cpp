@@ -45,6 +45,8 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -52,6 +54,57 @@
 
 namespace ilemu {
 namespace {
+
+    // PhotoLibrary publishes a finished data fork, then unlinks the staging
+    // name. Android app storage can reject link(2) even within one directory.
+    // A snapshot is safe for this handoff only. General links need a shared
+    // inode and must still report the host error.
+    bool staged_media_link(const std::filesystem::path& source,
+        const std::filesystem::path& destination, std::error_code error)
+    {
+        if (error != std::errc::permission_denied &&
+            error != std::errc::operation_not_permitted &&
+            error != std::errc::operation_not_supported)
+            return false;
+        const auto dcim = destination.parent_path().parent_path();
+        return dcim.filename() == "DCIM" &&
+               source.parent_path() == dcim / ".MISC" / "Incoming";
+    }
+
+    std::error_code publish_data_fork(const hfs::Metadata& source,
+        const std::filesystem::path& destination)
+    {
+        const auto input = ::open(source.host_path.c_str(),
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (input < 0)
+            return { errno, std::generic_category() };
+        const auto output = ::open(destination.c_str(),
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (output < 0) {
+            const auto error = errno;
+            ::close(input);
+            return { error, std::generic_category() };
+        }
+        int error = 0;
+        auto remaining = source.data_length;
+        while (remaining) {
+            const auto written = ::sendfile(output, input, nullptr,
+                std::min<std::uint64_t>(remaining, 16U * 1024U * 1024U));
+            if (written < 0 && errno == EINTR)
+                continue;
+            if (written <= 0) {
+                error = written ? errno : EIO;
+                break;
+            }
+            remaining -= static_cast<std::uint64_t>(written);
+        }
+        ::close(input);
+        if (::close(output) != 0 && !error)
+            error = errno;
+        if (error)
+            ::unlink(destination.c_str());
+        return { error, std::generic_category() };
+    }
 
     constexpr std::uint32_t random_device_minor = 0;
     constexpr std::uint32_t console_device_minor = 1;
@@ -334,6 +387,44 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                         error = resource_error;
                     }
                 }
+            }
+        }
+        if (staged_media_link(source, destination, error) &&
+            std::filesystem::is_regular_file(status)) {
+            const auto original = query_hfs_metadata(source, true, false);
+            if (original && !original->resource_length) {
+                const auto bytes = static_cast<std::int64_t>(
+                    hfs::quota_allocation(original->data_length));
+                if (const auto quota_error = charge_quota(destination,
+                        original->owner, original->group, bytes, 1)) {
+                    bsd_error(cpu, quota_error);
+                    return;
+                }
+                const std::lock_guard lock { shared_state_->filesystem_mutex };
+                error = publish_data_fork(*original, destination);
+                if (!error) {
+                    const auto copy = hfs_metadata_.query(destination, false,
+                        false, -1, hfs::MetadataQueryFields::Identity);
+                    if (copy) {
+                        auto& update = shared_state_->hfs_metadata_overrides[
+                            copy->host_identity];
+                        update.observe(*copy);
+                        update.mode = original->mode;
+                        update.owner = original->owner;
+                        update.group = original->group;
+                        update.data_protection_class =
+                            original->data_protection_class;
+                        update.creation_time = original->creation_time;
+                        update.modification_time = original->modification_time;
+                        persist_hfs_metadata(*copy, update);
+                    } else {
+                        ::unlink(destination.c_str());
+                        error = std::make_error_code(std::errc::io_error);
+                    }
+                }
+                if (error)
+                    static_cast<void>(charge_quota(destination, original->owner,
+                        original->group, -bytes, -1, true));
             }
         }
         if (error) {

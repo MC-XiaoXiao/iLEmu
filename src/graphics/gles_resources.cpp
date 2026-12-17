@@ -739,7 +739,7 @@ namespace {
 
     std::optional<GlesResourceStore::TextureLevel> decode_surface(
         AddressSpace& memory, const SurfaceStore& surfaces,
-        const SurfaceStore::Backing& backing)
+        const SurfaceStore::Backing& backing, std::uint32_t image_format)
     {
         if (backing.width > gles_abi::maximum_texture_dimension ||
             backing.height > gles_abi::maximum_texture_dimension) {
@@ -750,6 +750,28 @@ namespace {
         if (pixel_count >
             gles_abi::maximum_resource_bytes / sizeof(std::uint32_t)) {
             return std::nullopt;
+        }
+        if (surface_is_nv12(backing.pixel_format) &&
+            image_format != gles_abi::bgra_apple) {
+            // CoreVideo binds the planes independently for shader conversion.
+            // The shader needs the original sample values, including range.
+            const auto layout =
+                pixel_layout(image_format, gles_abi::unsigned_byte);
+            if (!backing.valid_nv12() || !layout ||
+                (layout->bytes_per_pixel != 1 && layout->bytes_per_pixel != 2))
+                return std::nullopt;
+            const auto index = layout->bytes_per_pixel - 1;
+            const auto& plane = backing.planes[index];
+            const auto width = backing.width >> index;
+            const auto height = backing.height >> index;
+            auto pixels = decode_image(memory, width, height, image_format,
+                gles_abi::unsigned_byte, backing.base + plane.offset,
+                GlesPixelUnpack { .row_bytes = plane.bytes_per_row },
+                GlesClientBitmapProfile::Standard, nullptr, nullptr);
+            if (!pixels)
+                return std::nullopt;
+            return GlesResourceStore::TextureLevel { width, height,
+                image_format, std::move(*pixels), backing.id, 0 };
         }
         auto pixels = surfaces.read_argb(memory, backing.id);
         if (!pixels || pixels->size() != pixel_count)
@@ -1630,7 +1652,7 @@ std::uint32_t GlesResourceStore::set_texture_parameter(
 
 std::uint32_t GlesResourceStore::import_surface_texture(AddressSpace& memory,
     std::uint32_t name, const SurfaceStore& surfaces, std::uint32_t surface_id,
-    bool render_target_inverted_vertical)
+    bool render_target_inverted_vertical, std::uint32_t image_format)
 {
     auto texture = textures_.find(name);
     if (name == 0 || texture == textures_.end()) {
@@ -1639,7 +1661,8 @@ std::uint32_t GlesResourceStore::import_surface_texture(AddressSpace& memory,
     const auto backing = surfaces.find(surface_id);
     if (!backing)
         return gles_abi::invalid_value;
-    if (surface_bytes_per_pixel(backing->pixel_format) == 0U) {
+    if (surface_bytes_per_pixel(backing->pixel_format) == 0U &&
+        !surface_is_nv12(backing->pixel_format)) {
         return gles_abi::invalid_enum;
     }
     const auto host_surface = surfaces.host_surface(surface_id);
@@ -1658,7 +1681,7 @@ std::uint32_t GlesResourceStore::import_surface_texture(AddressSpace& memory,
         texture->second.levels.insert_or_assign(0, std::move(imported));
         return gles_abi::no_error;
     }
-    auto decoded = decode_surface(memory, surfaces, *backing);
+    auto decoded = decode_surface(memory, surfaces, *backing, image_format);
     if (!decoded)
         return gles_abi::invalid_value;
     decoded->host_surface = host_surface;
@@ -1725,9 +1748,11 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
             render_target_inverted_vertical) {
         return gles_abi::no_error;
     }
-    auto decoded = decode_surface(memory, surfaces, *backing);
+    auto decoded = decode_surface(
+        memory, surfaces, *backing, level->second.internal_format);
     if (!decoded) {
-        return surface_bytes_per_pixel(backing->pixel_format) != 0U
+        return surface_bytes_per_pixel(backing->pixel_format) != 0U ||
+                       surface_is_nv12(backing->pixel_format)
                    ? gles_abi::invalid_value
                    : gles_abi::invalid_enum;
     }

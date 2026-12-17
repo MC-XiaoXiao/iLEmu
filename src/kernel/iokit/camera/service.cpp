@@ -6,6 +6,9 @@
 // operations.
 
 #include "kernel/kernel_iokit_camera.hpp"
+#include "isp.hpp"
+#include "wire.hpp"
+#include "h3.hpp"
 
 #include "foundation/address_space.hpp"
 #include "foundation/camera_input.hpp"
@@ -14,6 +17,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "foundation/output.hpp"
+#include "graphics/host_graphics.hpp"
 #include "graphics/surface_store.hpp"
 
 #include <algorithm>
@@ -44,26 +48,6 @@ namespace {
                        return std::to_integer<unsigned char>(byte) ==
                               static_cast<unsigned char>(character);
                    }) != matching.end();
-    }
-
-    void write_word(
-        std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value)
-    {
-        for (std::size_t index = 0; index < sizeof(value); ++index) {
-            bytes[offset + index] =
-                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
-        }
-    }
-
-    std::uint32_t read_word(
-        std::span<const std::byte> bytes, std::size_t offset)
-    {
-        std::uint32_t value = 0;
-        for (std::size_t index = 0; index < sizeof(value); ++index) {
-            value |= std::to_integer<std::uint32_t>(bytes[offset + index])
-                     << (index * 8U);
-        }
-        return value;
     }
 
     std::uint32_t write_status_reply(AddressSpace& memory,
@@ -133,30 +117,30 @@ namespace {
 
         KernelSharedState::MachMessage message;
         message.bytes.resize(message_size);
-        write_word(message.bytes, darwin::mig_wire::header_bits_offset,
+        put(message.bytes, darwin::mig_wire::header_bits_offset,
             darwin::mig_wire::message_bits(
                 darwin::mig_wire::disposition_copy_send));
-        write_word(message.bytes, darwin::mig_wire::header_size_offset,
+        put(message.bytes, darwin::mig_wire::header_size_offset,
             static_cast<std::uint32_t>(message_size));
-        write_word(message.bytes, darwin::mig_wire::header_remote_port_offset,
+        put(message.bytes, darwin::mig_wire::header_remote_port_offset,
             connection.notification_port);
-        write_word(message.bytes, darwin::mig_wire::header_identifier_offset,
+        put(message.bytes, darwin::mig_wire::header_identifier_offset,
             message_identifier);
-        write_word(
+        put(
             message.bytes, notification_offset, 2U * sizeof(std::uint32_t));
-        write_word(message.bytes, notification_offset + sizeof(std::uint32_t),
+        put(message.bytes, notification_offset + sizeof(std::uint32_t),
             async_completion_type);
-        write_word(message.bytes,
+        put(message.bytes,
             reference_offset + async_reserved_index * sizeof(std::uint32_t),
             connection.notification_port);
-        write_word(message.bytes,
+        put(message.bytes,
             reference_offset + async_callout_index * sizeof(std::uint32_t),
             callback);
-        write_word(message.bytes,
+        put(message.bytes,
             reference_offset + async_refcon_index * sizeof(std::uint32_t),
             refcon);
-        write_word(message.bytes, completion_offset, result);
-        write_word(message.bytes, completion_offset + sizeof(std::uint32_t),
+        put(message.bytes, completion_offset, result);
+        put(message.bytes, completion_offset + sizeof(std::uint32_t),
             pixel_buffer);
         message.destination = connection.notification_port;
         return message;
@@ -212,6 +196,10 @@ std::optional<std::string_view> matching_accelerator_service(
 {
     if (contains(matching, capture_accelerator_service_class))
         return capture_accelerator_service_class;
+    for (auto name : isp_service_classes) {
+        if (contains(matching, name))
+            return name;
+    }
     if (contains(matching, scaler_accelerator_service_class))
         return scaler_accelerator_service_class;
     return std::nullopt;
@@ -344,7 +332,8 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     std::uint32_t connection_object, std::uint32_t selector,
     std::span<const std::uint64_t> scalar_input,
     std::span<const std::byte> inband_input,
-    std::uint32_t scalar_output_capacity, Output* output)
+    std::uint32_t scalar_output_capacity, Output* output,
+    std::uint32_t inband_output_capacity)
 {
     std::unique_lock lock { state.mach_mutex };
     if (is_kind_connection_locked(state, process, connection_object,
@@ -387,35 +376,96 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             KernelSharedState::IOKitUserClientKind::CameraAccelerator)) {
         return std::nullopt;
     }
+    const auto service = state.iokit_connections.at(connection_object).service_port;
+    const auto& name = state.iokit_services.at(service).class_name;
+    if (name == h2_service_class || name == h3_service_class) {
+        return h3_method_locked(state, memory, connection_object, selector,
+            scalar_input, inband_input, scalar_output_capacity,
+            inband_output_capacity, output);
+    }
+    if (name == h4_service_class) {
+        return isp_method_locked(state, memory, connection_object, selector,
+            scalar_input, inband_input, scalar_output_capacity,
+            inband_output_capacity, output);
+    }
     if (!scalar_input.empty() || scalar_output_capacity != 0U)
         return MethodResult { iokit_abi::bad_argument, { } };
 
-    if (selector ==
-        static_cast<std::uint32_t>(AcceleratorSelector::TransferSurface)) {
-        // IOSurfaceAccelerator appends a client word to the original
-        // CoreSurface transfer. The two surface IDs and options stay put.
-        if (inband_input.size() != 0x30U && inband_input.size() != 0x34U)
+    const auto method = static_cast<AcceleratorSelector>(selector);
+    const bool blit = method == AcceleratorSelector::BlitSurface;
+    if (blit || method == AcceleratorSelector::TransferSurface) {
+        // CoreSurface and IOSurface share the callback, IDs and options.
+        // Only BlitSurface supplies source and destination rectangles.
+        const auto size = inband_input.size();
+        const bool extended = blit ? size == 104 : size == 56;
+        const bool legacy = blit ? size == 80 : size == 48 || size == 52;
+        if (!surfaces || (!extended && !legacy) || word(inband_input, 4) ||
+            word(inband_input, 12) || word(inband_input, 20))
             return MethodResult { iokit_abi::bad_argument, { } };
-        constexpr std::array<std::size_t, 7> option_offsets { 0U, 4U, 8U, 12U,
-            16U, 20U, 44U };
-        if (std::any_of(option_offsets.begin(), option_offsets.end(),
-                [inband_input](std::size_t offset) {
-                    return read_word(inband_input, offset) != 0U;
-                })) {
-            if (output)
-                output->write(
-                    "[iokit-camera] TransferSurface unsupported options\n");
+
+        const auto flags = word(inband_input, 44);
+        // Bit zero requests swap synchronization. The extended filter
+        // hints in bits 7 and 8 are independent of the transform.
+        if (flags & ~(extended ? 0x1feU : 0xeU))
             return MethodResult { iokit_abi::unsupported, { } };
+        const auto transform = (flags >> 1) & 0x3fU;
+        const auto turn = transform & ~3U;
+        if (turn && (turn & (turn - 1)))
+            return MethodResult { iokit_abi::bad_argument, { } };
+        // Legacy clients have one quarter-turn bit. New clients encode
+        // 0, 90, 180 and 270 degrees as separate choices.
+        unsigned rotation = turn == (extended ? 8U : 4U) ? 90U
+                            : turn == 16U                ? 180U
+                            : turn == 32U                ? 270U
+                                                         : 0U;
+        bool mirror = (transform & 1U) != 0;
+        if (transform & 2U) {
+            rotation = (rotation + 180) % 360;
+            mirror = !mirror;
         }
-        const auto source_id = read_word(inband_input, 24U);
-        const auto destination_id = read_word(inband_input, 28U);
+        const auto rectangle = [&](std::size_t offset) {
+            return HostRectangle {
+                static_cast<std::int32_t>(word(inband_input, offset)),
+                static_cast<std::int32_t>(word(inband_input, offset + 4)),
+                word(inband_input, offset + 8), word(inband_input, offset + 12)
+            };
+        };
+        const auto src = blit ? rectangle(48) : HostRectangle { };
+        const auto dst = blit ? rectangle(64) : HostRectangle { };
+        const auto callback = word(inband_input, 0);
+        const auto refcon = word(inband_input, 8);
+        const auto token = word(inband_input, 16);
+        const auto source = word(inband_input, 24);
+        const auto target = word(inband_input, 28);
+        const auto registered_port = [&]() -> std::uint32_t {
+            const auto& clients = state.iokit_camera_accelerator_connections;
+            const auto client = clients.find(connection_object);
+            if (client == clients.end() ||
+                !state.mach_port_objects.contains(
+                    client->second.notification_port))
+                return 0;
+            return client->second.notification_port;
+        };
+        const auto port = callback ? registered_port() : 0U;
+        if (callback && !port)
+            return MethodResult { iokit_abi::bad_argument, { } };
         lock.unlock();
-        return MethodResult { surfaces != nullptr &&
-                                      surfaces->transfer_scaled(
-                                          memory, source_id, destination_id)
-                                  ? iokit_abi::success
-                                  : iokit_abi::bad_argument,
-            { } };
+        if (!surfaces->transfer_scaled(memory, source, target, rotation, mirror,
+                blit ? &src : nullptr, blit ? &dst : nullptr))
+            return MethodResult { iokit_abi::bad_argument, { } };
+        lock.lock();
+        note_isp_transfer_locked(state, source);
+        if (callback) {
+            if (registered_port() != port ||
+                !is_kind_connection_locked(state, process, connection_object,
+                    KernelSharedState::IOKitUserClientKind::CameraAccelerator))
+                return MethodResult { iokit_abi::aborted, { } };
+            const auto& client = state.iokit_camera_accelerator_connections.at(
+                connection_object);
+            state.enqueue_mach_message_locked(
+                port, make_capture_completion(client, callback, refcon, token));
+        }
+        return MethodResult { iokit_abi::success, { } };
     }
 
     if (selector ==
@@ -433,14 +483,14 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             state.iokit_services.at(port).class_name !=
                 capture_accelerator_service_class)
             return reject();
-        const auto callback = read_word(inband_input, 0U);
-        const auto refcon = read_word(inband_input, 8U);
-        const auto pixel_buffer = read_word(inband_input, 16U);
+        const auto callback = word(inband_input, 0U);
+        const auto refcon = word(inband_input, 8U);
+        const auto pixel_buffer = word(inband_input, 16U);
         auto connection =
             state.iokit_camera_accelerator_connections.find(connection_object);
-        if (callback == 0U || read_word(inband_input, 4U) != 0U ||
-            refcon == 0U || read_word(inband_input, 12U) != 0U ||
-            pixel_buffer == 0U || read_word(inband_input, 20U) != 0U ||
+        if (callback == 0U || word(inband_input, 4U) != 0U ||
+            refcon == 0U || word(inband_input, 12U) != 0U ||
+            pixel_buffer == 0U || word(inband_input, 20U) != 0U ||
             connection == state.iokit_camera_accelerator_connections.end() ||
             connection->second.notification_port == 0U) {
             return reject();
@@ -460,21 +510,19 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         connection->second.next_capture_deadline = deadline + capture_period;
         state.iokit_camera_capture_requests.push_back(
             KernelSharedState::IOKitCameraCaptureRequest { connection_object,
-                callback, refcon, pixel_buffer, read_word(inband_input, 24U),
-                read_word(inband_input, 52U), connection->second.capture_sequence,
+                callback, refcon, pixel_buffer, word(inband_input, 24U),
+                word(inband_input, 52U), connection->second.capture_sequence,
                 deadline });
         state.note_kernel_event_transition();
         return MethodResult { iokit_abi::success, { } };
     }
 
-    std::size_t expected_size = 0U;
-    switch (static_cast<AcceleratorSelector>(selector)) {
-    case AcceleratorSelector::BlitSurface:
-        expected_size = 0x50U;
-        break;
+    switch (method) {
     case AcceleratorSelector::AbortTransfers:
-        expected_size = 0U;
-        break;
+        // Transfers complete inline, so no pending work needs cancellation.
+        return MethodResult { inband_input.empty() ? iokit_abi::success
+                                                   : iokit_abi::bad_argument,
+            { } };
     case AcceleratorSelector::AbortCaptures: {
         if (!inband_input.empty())
             return MethodResult { iokit_abi::bad_argument, { } };
@@ -507,15 +555,12 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     default:
         return MethodResult { iokit_abi::unsupported, { } };
     }
-    return inband_input.size() == expected_size
-               ? MethodResult { iokit_abi::success, { } }
-               : MethodResult { iokit_abi::bad_argument, { } };
 }
 
 std::optional<std::uint64_t> next_capture_deadline_locked(
     const KernelSharedState& state)
 {
-    std::optional<std::uint64_t> deadline;
+    auto deadline = next_isp_deadline_locked(state);
     for (const auto& request : state.iokit_camera_capture_requests) {
         if (!deadline || request.deadline < *deadline)
             deadline = request.deadline;
@@ -526,6 +571,7 @@ std::optional<std::uint64_t> next_capture_deadline_locked(
 void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
     AddressSpace& memory, SurfaceStore& surfaces, std::uint64_t deadline)
 {
+    service_due_isp_frames(state, process_id, memory, surfaces, deadline);
     struct DueCapture {
         KernelSharedState::IOKitCameraCaptureRequest request;
         KernelSharedState::IOKitCameraAcceleratorConnectionState connection;
@@ -631,7 +677,7 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
                 2U * sizeof(std::uint32_t) +
                 iokit_abi::display_vsync::async_reference_count *
                     sizeof(std::uint32_t);
-            write_word(
+            put(
                 message.bytes, completion_offset, iokit_abi::bad_argument);
         }
         state.enqueue_mach_message_locked(

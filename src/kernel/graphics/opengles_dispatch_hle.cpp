@@ -636,11 +636,33 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
             values, std::as_writable_bytes(std::span { words }.first(count))))
         return bad_address;
     const auto target = words[attach ? 1U : 0U];
+    auto image_format = gles_abi::bgra_apple;
     if (attach) {
         const auto backing = owner_.surface_store_->find(words[0]);
-        if (!backing || words[3] == 0U || words[4] == 0U ||
-            words[3] != backing->width || words[4] != backing->height ||
-            words[7] != 0U || words[8] != 0U)
+        if (!backing || words[3] == 0U || words[4] == 0U || words[8] != 0U)
+            return bad_value;
+        const auto plane = words[7];
+        if (surface_is_nv12(backing->pixel_format)) {
+            if (target == gles_abi::renderbuffer || plane > 1U)
+                return bad_value;
+            const auto format = words[5];
+            constexpr auto red = 0x1903U, rg = 0x8227U;
+            if (format == gles_abi::luminance || format == red ||
+                format == gles_abi::luminance_alpha || format == rg) {
+                const auto is_chroma =
+                    format == gles_abi::luminance_alpha || format == rg;
+                if (words[6] != gles_abi::unsigned_byte ||
+                    is_chroma != (plane == 1U))
+                    return bad_value;
+                image_format = format;
+            } else if (plane != 0U) {
+                return bad_value;
+            }
+        } else if (plane != 0U) {
+            return bad_value;
+        }
+        if (words[3] != (backing->width >> plane) ||
+            words[4] != (backing->height >> plane))
             return bad_value;
     }
     auto& context = found->second;
@@ -662,8 +684,9 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
     if (attach) {
         // IOSurface image descriptor: ID, target, internal format, width,
         // height, external format, type, plane and storage flags.
-        const auto error = owner_.resources_.import_surface_texture(
-            call.memory(), texture, *owner_.surface_store_, words[0], true);
+        const auto error =
+            owner_.resources_.import_surface_texture(call.memory(), texture,
+                *owner_.surface_store_, words[0], true, image_format);
         if (error != gles_abi::no_error)
             return bad_value;
         context.guest_capabilities =

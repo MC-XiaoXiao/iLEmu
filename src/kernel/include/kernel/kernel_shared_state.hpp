@@ -113,6 +113,7 @@
 #include "network/virtual_udp.hpp"
 
 namespace ilemu {
+namespace kernel_iokit::camera { struct IspClient; struct H3Client; }
 
 class HostFileRenameRequest;
 class HostFileRenamer;
@@ -1120,6 +1121,8 @@ struct KernelSharedState {
         std::optional<std::uint64_t> next_capture_deadline;
         std::optional<std::uint64_t> warmup_deadline;
         std::shared_ptr<class CameraStreamLease> stream { };
+        std::shared_ptr<kernel_iokit::camera::IspClient> isp;
+        std::shared_ptr<kernel_iokit::camera::H3Client> h3;
     };
     struct IOKitCameraCaptureRequest {
         std::uint32_t connection_object { };

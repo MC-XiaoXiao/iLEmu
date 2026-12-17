@@ -35,6 +35,7 @@
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "surface_plane_reader.hpp"
+#include "video_transform_hle.hpp"
 #include "surface_transport_hle.hpp"
 
 namespace ilemu {
@@ -156,6 +157,7 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
     register_property_symbols(surface_transport::core_surface_client_buffer);
     register_property_symbols(surface_transport::io_surface_client);
     SurfacePlaneReader::register_symbols(registry);
+    VideoTransform::install(registry, surfaces_);
     registry.register_guest_function(
         std::string { core_foundation_image }, "_CFDictionaryGetValue");
     registry.register_guest_function(
@@ -167,6 +169,8 @@ void CoreSurfaceHle::reset()
     buffers_.clear();
     clients_by_id_.clear();
     free_client_buffers_.clear();
+    surface_mappings_.clear();
+    deferred_mapping_releases_.clear();
     free_imported_mappings_.clear();
     unsupported_trace_count_ = 0;
     discard_default_scanout();
@@ -186,6 +190,8 @@ void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
     }
     clients_by_id_ = parent.clients_by_id_;
     free_client_buffers_ = parent.free_client_buffers_;
+    surface_mappings_ = parent.surface_mappings_;
+    deferred_mapping_releases_ = parent.deferred_mapping_releases_;
     free_imported_mappings_ = parent.free_imported_mappings_;
     discard_default_scanout();
     last_scanout_publication_ = parent.last_scanout_publication_;
@@ -356,14 +362,35 @@ void CoreSurfaceHle::finish_create_from_dictionary(
 {
     const auto address = request->properties[client_address];
     auto size = request->properties[allocation_size];
-    const auto surface_width = request->properties[width];
-    const auto surface_height = request->properties[height];
+    auto surface_width = request->properties[width];
+    auto surface_height = request->properties[height];
     auto bytes_per_row = request->properties[pitch];
     auto format = request->properties[pixel_format];
     const auto offset = request->properties[data_offset];
 
     if (format == 0)
         format = surface_pixel_format_bgra;
+    // Bi-planar CoreVideo buffers can describe their stride and allocation
+    // entirely in IOSurfacePlaneInfo. Keep any leading header and plane gaps.
+    if (surface_is_nv12(format) && request->planes.size() == 2) {
+        const auto& luma = request->planes.front();
+        if (!surface_width)
+            surface_width = luma.width;
+        if (!surface_height)
+            surface_height = luma.height;
+        if (!bytes_per_row)
+            bytes_per_row = luma.bytes_per_row;
+        std::uint64_t end = 0;
+        for (auto& plane : request->planes) {
+            const auto extent =
+                std::uint64_t(plane.bytes_per_row) * plane.height;
+            if (!plane.size && extent <= maximum_surface_bytes)
+                plane.size = static_cast<std::uint32_t>(extent);
+            end = std::max(end, std::uint64_t(plane.offset) + plane.size);
+        }
+        if (!size && end + offset <= maximum_surface_bytes)
+            size = static_cast<std::uint32_t>(end + offset);
+    }
     const auto bytes_per_pixel = surface_bytes_per_pixel(format);
     const auto decoded_row_bytes =
         static_cast<std::uint64_t>(surface_width) * bytes_per_pixel;
@@ -431,18 +458,39 @@ void CoreSurfaceHle::finish_create_from_dictionary(
         }
     }
 
-    auto owns_memory = address == 0;
-    auto storage = base;
-    if (owns_memory) {
-        storage = call.allocate_data(usable_size, pixel_buffer_alignment);
-    } else if (!call.memory().mapped(storage, usable_size)) {
-        storage = 0;
+    if (address) {
+        call.set_return(valid_address && call.memory().mapped(base, usable_size)
+                ? create_buffer(call, base, usable_size, surface_width,
+                      surface_height, bytes_per_row, format, false, 0, true,
+                      request->transport, request->planes)
+                : 0);
+        return;
     }
-    call.set_return(
-        storage == 0 ? 0
-                     : create_buffer(call, storage, usable_size, surface_width,
-                           surface_height, bytes_per_row, format, owns_memory,
-                           0, true, request->transport, request->planes));
+
+    // Own complete pages for the lifetime of each surface. Capture sessions
+    // discard entire buffer pools when switching lenses or modes. Recycle
+    // their address ranges, leaving any exported page backings intact.
+    constexpr auto mask = AddressSpace::page_size - 1U;
+    const auto mapped_size = (usable_size + mask) & ~mask;
+    const auto storage = acquire_imported_mapping(call, mapped_size);
+    if (!storage)
+        return call.set_return(0);
+    const auto token =
+        call.memory().map_anonymous_with_lease(storage, mapped_size, { });
+    if (!token) {
+        recycle_imported_mapping(storage, mapped_size);
+        return call.set_return(0);
+    }
+    const auto client = create_buffer(call, storage, usable_size,
+        surface_width, surface_height, bytes_per_row, format, true, 0, true,
+        request->transport, request->planes);
+    if (const auto* buffer = find(client)) {
+        surface_mappings_.emplace(
+            storage, SurfaceMapping { mapped_size, token, { buffer->id } });
+    } else {
+        release_imported_mapping(call.memory(), storage, mapped_size, token);
+    }
+    call.set_return(client);
 }
 
 std::uint32_t CoreSurfaceHle::create_default_buffer(UserlandHleCall& call,
@@ -495,10 +543,18 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
     if (client == clients_by_id_.end()) {
         std::uint32_t created = 0;
         if (const auto local = surfaces_->find(requested_id)) {
+            // A different transport ABI (or MBX alone) already holds this
+            // local backing. Each new client must balance its own release.
+            if (!surfaces_->retain(requested_id))
+                return 0;
             created = create_buffer(call, local->base, local->allocation_size,
                 local->width, local->height, local->bytes_per_row,
                 local->pixel_format, false, requested_id, false, transport,
                 local->planes);
+            if (!created)
+                surfaces_->release(requested_id);
+            else
+                deferred_mapping_releases_.erase(requested_id);
         } else if (const auto shared =
                        surfaces_->shared_mapping(requested_id)) {
             const auto mapping_address =
@@ -512,11 +568,10 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
                         imported->height, imported->bytes_per_row,
                         imported->pixel_format, false, requested_id, false,
                         transport, imported->planes);
-                    if (auto* buffer = find(created)) {
-                        buffer->imported_mapping_base = mapping_address;
-                        buffer->imported_mapping_size = shared->mapping_size;
-                        buffer->imported_mapping_lease_token =
-                            mapping_lease_token;
+                    if (created) {
+                        surface_mappings_.emplace(mapping_address,
+                            SurfaceMapping { shared->mapping_size,
+                                mapping_lease_token, { requested_id } });
                     } else {
                         surfaces_->release(requested_id);
                         release_imported_mapping(call.memory(), mapping_address,
@@ -651,8 +706,10 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
             }
         }
     }
+    if (publish && !owns_memory)
+        update_mapping_references(call.memory(), id, base, size, true);
     buffers_[client] = Buffer { client, id, base, size, width, height,
-        bytes_per_row, pixel_format, 1, 1, transport, owns_memory, 0, 0, 0, { },
+        bytes_per_row, pixel_format, 1, 1, transport, owns_memory, { },
         std::move(planes) };
     clients_by_id_[{ id, transport }] = client;
     call.output().write(
@@ -701,6 +758,16 @@ std::uint32_t CoreSurfaceHle::acquire_imported_mapping(
 {
     if (size == 0 || size % AddressSpace::page_size != 0)
         return 0;
+
+    // MBX can release its independent local reference outside this HLE.
+    // Reap just those deferred ranges before growing the monotonic arena.
+    std::erase_if(deferred_mapping_releases_, [&](const auto& entry) {
+        if (surfaces_->find(entry.first))
+            return false;
+        update_mapping_references(call.memory(), entry.first,
+            entry.second.base, entry.second.size, false);
+        return true;
+    });
 
     auto selected = free_imported_mappings_.end();
     for (auto candidate = free_imported_mappings_.begin();
@@ -775,6 +842,30 @@ void CoreSurfaceHle::recycle_imported_mapping(
     }
     free_imported_mappings_.emplace(
         merged_base, static_cast<std::uint32_t>(merged_end - merged_base));
+}
+
+void CoreSurfaceHle::update_mapping_references(AddressSpace& memory,
+    std::uint32_t id, std::uint32_t base, std::uint32_t size, bool retain)
+{
+    // A wrapped subrange may start inside a lease or span adjacent leases.
+    const auto end = std::uint64_t(base) + size;
+    auto next = surface_mappings_.lower_bound(base);
+    if (next != surface_mappings_.begin())
+        --next;
+    while (next != surface_mappings_.end() && next->first < end) {
+        const auto current = next++;
+        auto& mapping = current->second;
+        if (std::uint64_t(current->first) + mapping.size <= base)
+            continue;
+        if (retain) {
+            mapping.surface_ids.push_back(id);
+        } else if (std::erase(mapping.surface_ids, id) &&
+                   mapping.surface_ids.empty()) {
+            release_imported_mapping(
+                memory, current->first, mapping.size, mapping.token);
+            surface_mappings_.erase(current);
+        }
+    }
 }
 
 void CoreSurfaceHle::release_imported_mapping(AddressSpace& memory,

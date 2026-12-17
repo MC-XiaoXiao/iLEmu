@@ -50,6 +50,10 @@ public:
         };
 
         Profile profile { };
+        std::uint32_t wake_port_name { };
+        std::array<std::uint64_t, iokit_abi::display_vsync::async_reference_count>
+            references { };
+        std::uint32_t reference_count { };
         std::uint32_t selector { };
         std::array<std::uint64_t,
             iokit_abi::connect_method::maximum_scalar_count>
@@ -70,7 +74,8 @@ public:
 
     static std::optional<Request> read(AddressSpace& memory,
         std::uint32_t address, std::uint32_t send_size, DarwinVersion version,
-        std::uint32_t& error, IOKitMethodHle::Call* native_call = nullptr)
+        std::uint32_t& error, IOKitMethodHle::Call* native_call = nullptr,
+        bool asynchronous = false)
     {
         using namespace iokit_abi::connect_method;
         error = darwin::mig::bad_arguments;
@@ -81,10 +86,19 @@ public:
             error = darwin::mach_message::send_message_too_small;
             return std::nullopt;
         }
+        // io_connect_async_method adds a make-send descriptor and a
+        // compressed array of 64-bit references before the selector. The
+        // scalar, structure and OOL fields use the synchronous layout.
+        constexpr auto reference_count_offset =
+            darwin::mig_wire::complex_request_word(1, 0);
+        constexpr auto reference_offset =
+            darwin::mig_wire::complex_request_word(1, 1);
+        constexpr auto maximum_async_prefix = reference_offset - selector_offset +
+            iokit_abi::display_vsync::async_reference_count * scalar_size;
         constexpr auto maximum_request_size =
             scalar_input_offset + inband_count_size +
             maximum_scalar_count * scalar_size + maximum_inband_size +
-            mach_vm64_trailing_request_size;
+            mach_vm64_trailing_request_size + maximum_async_prefix;
         if (static_cast<std::uint64_t>(address) + send_size > (1ULL << 32U)) {
             error = darwin::mach_message::send_invalid_data;
             return std::nullopt;
@@ -106,22 +120,44 @@ public:
                          << (index * 8U);
             return value;
         };
-        const auto minimum_size =
+        const auto scalar = [&](std::size_t offset) {
+            return static_cast<std::uint64_t>(word(offset)) |
+                   (static_cast<std::uint64_t>(word(offset + 4U)) << 32U);
+        };
+        constexpr auto minimum_size =
             scalar_input_offset + inband_count_size + trailing_request_size;
-        if ((word(darwin::mig_wire::header_bits_offset) &
-                darwin::mig_wire::message_complex_bit) != 0 ||
-            send_size < minimum_size)
+        const bool complex = (word(darwin::mig_wire::header_bits_offset) &
+            darwin::mig_wire::message_complex_bit) != 0;
+        if (complex != asynchronous || send_size < minimum_size)
             return std::nullopt;
         Request request;
-        request.selector = word(selector_offset);
-        request.scalar_input_count = word(scalar_input_count_offset);
+        std::uint32_t prefix = 0;
+        if (asynchronous) {
+            namespace wire = darwin::mig_wire;
+            if (word(wire::complex_descriptor_count_offset) != 1U ||
+                (word(wire::descriptor_metadata_offset(0)) & 0xffff0000U) !=
+                    wire::port_descriptor_metadata(wire::disposition_make_send))
+                return std::nullopt;
+            request.wake_port_name = word(wire::descriptor_name_offset(0));
+            request.reference_count = word(reference_count_offset);
+            if (request.reference_count > request.references.size())
+                return std::nullopt;
+            prefix = reference_offset - selector_offset +
+                request.reference_count * scalar_size;
+            if (send_size < minimum_size + prefix)
+                return std::nullopt;
+            for (std::uint32_t i = 0; i < request.reference_count; ++i)
+                request.references[i] = scalar(reference_offset + i * scalar_size);
+        }
+        request.selector = word(prefix + selector_offset);
+        request.scalar_input_count = word(prefix + scalar_input_count_offset);
         if (request.scalar_input_count > maximum_scalar_count)
             return std::nullopt;
         const auto scalar_bytes = request.scalar_input_count * scalar_size;
-        if (send_size < minimum_size + scalar_bytes)
+        if (send_size < minimum_size + prefix + scalar_bytes)
             return std::nullopt;
         const auto input_offset =
-            scalar_input_offset + scalar_bytes + inband_count_size;
+            prefix + scalar_input_offset + scalar_bytes + inband_count_size;
         const auto input_count = word(input_offset - inband_count_size);
         if (input_count > maximum_inband_size)
             return std::nullopt;
@@ -138,12 +174,8 @@ public:
                                   : natural32_ool_request_size;
         for (std::uint32_t index = 0; index < request.scalar_input_count;
             ++index) {
-            const auto offset = scalar_input_offset + index * scalar_size;
             request.scalar_input[index] =
-                static_cast<std::uint64_t>(word(offset)) |
-                (static_cast<std::uint64_t>(
-                     word(offset + sizeof(std::uint32_t)))
-                    << 32U);
+                scalar(prefix + scalar_input_offset + index * scalar_size);
         }
         request.inband_input.assign(bytes.begin() + input_offset,
             bytes.begin() + input_offset + input_count);

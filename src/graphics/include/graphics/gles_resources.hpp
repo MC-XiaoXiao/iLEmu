@@ -209,7 +209,8 @@ public:
         std::uint32_t name, std::uint32_t parameter, std::uint32_t value);
     [[nodiscard]] std::uint32_t import_surface_texture(AddressSpace& memory,
         std::uint32_t name, const SurfaceStore& surfaces,
-        std::uint32_t surface_id, bool render_target_inverted_vertical);
+        std::uint32_t surface_id, bool render_target_inverted_vertical,
+        std::uint32_t image_format = gles_abi::bgra_apple);
     [[nodiscard]] std::uint32_t refresh_surface_texture(
         AddressSpace& memory, std::uint32_t name, const SurfaceStore& surfaces);
     [[nodiscard]] bool needs_texture_render_target(std::uint32_t name,

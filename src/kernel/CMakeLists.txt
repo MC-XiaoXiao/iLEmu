@@ -399,6 +399,8 @@ target_link_libraries(ilemu_kernel_iokit_baseband PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_iokit_camera STATIC
+    iokit/camera/h3.cpp
+    iokit/camera/isp.cpp
     iokit/camera/service.cpp)
 add_library(iLEmu::kernel_iokit_camera ALIAS
     ilemu_kernel_iokit_camera)

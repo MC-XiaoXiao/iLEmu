@@ -146,6 +146,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         HostRectangle destination_rectangle;
         std::uint64_t generation { };
         HostRotation rotation { };
+        bool video { };
     };
     std::vector<PreparedLayer> prepared_layers;
     prepared_layers.reserve(layers_.size());
@@ -164,8 +165,10 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                 backing->provenance.producer_process_id, backing->width,
                 backing->height);
         }
-        const auto source =
-            surface_store_->host_surface(effective_state.surface_id);
+        const bool video = backing && surface_is_nv12(backing->pixel_format);
+        const auto source = video
+            ? surface_store_->video_scanout(call.memory(), state.surface_id)
+            : surface_store_->host_surface(state.surface_id);
         if (debug_submission) {
             std::string message =
                 "[mfb-debug] layer pid=" + std::to_string(call.process_id()) +
@@ -211,7 +214,8 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         // need their direct mapped writes imported before presentation.
         if (source && !source->work_succeeded())
             return SubmissionResult::Failed;
-        if (source && source->gpu_generation() <= source->cpu_generation() &&
+        if (source && !video &&
+            source->gpu_generation() <= source->cpu_generation() &&
             surface_store_->try_synchronize_from_guest(
                 call.memory(), effective_state.surface_id) !=
                 SurfaceStore::CpuImportResult::Completed) {
@@ -221,7 +225,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         const auto destination_rectangle =
             exact_rectangle(effective_state.destination);
         if (!backing ||
-            (backing->pixel_format != surface_pixel_format_bgra &&
+            (!video && backing->pixel_format != surface_pixel_format_bgra &&
                 !surface_is_packed_555(backing->pixel_format)) ||
             !source || !source_rectangle || !destination_rectangle ||
             static_cast<std::uint32_t>(source_rectangle->x) >
@@ -256,8 +260,12 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         prepared_layers.push_back({ layer, effective_state, source,
             *source_rectangle, *destination_rectangle,
             std::max(source->cpu_generation(), source->gpu_generation()),
-            rotation });
+            rotation, video });
     }
+    // The hardware video plane sits below the alpha-bearing graphics
+    // plane. Plane numbers identify hardware slots, not a painter's order.
+    std::stable_partition(prepared_layers.begin(), prepared_layers.end(),
+        [](const PreparedLayer& layer) { return layer.video; });
 
     if (debug_submission) {
         call.output().write(
@@ -547,8 +555,11 @@ void MobileFramebufferHle::await_native_layers(
                 for (const auto& [order, layer] : pending->layers) {
                     static_cast<void>(order);
                     const auto backing = surface_store_->find(layer.state.surface_id);
-                    const auto source = surface_store_->host_surface(layer.state.surface_id);
-                    live = live && backing && source && source->key() == layer.surface_key &&
+                    // Both regular and video scanout surfaces use the
+                    // publication key. A recycled transport ID is insufficient.
+                    live = live && backing &&
+                           layer.surface_key == HostSurfaceKey { 0,
+                               backing->provenance.publication_sequence } &&
                            application_surface_allowed(
                                backing->provenance.producer_process_id,
                                backing->provenance.publication_sequence);

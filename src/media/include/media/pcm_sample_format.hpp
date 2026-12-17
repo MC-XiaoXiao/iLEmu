@@ -22,6 +22,8 @@ public:
     [[nodiscard]] static std::optional<PcmSampleFormat> from_lpcm(
         std::uint32_t flags, std::uint32_t bits);
     [[nodiscard]] std::uint32_t bytes_per_sample() const { return sample_bytes_; }
+    void encode_mono(std::span<const std::int16_t> samples,
+        std::span<std::byte> output, std::uint32_t channels, bool planar) const;
     [[nodiscard]] AudioSamples decode(
         std::span<const std::byte> bytes, std::uint32_t& peak) const;
 

@@ -1194,9 +1194,8 @@ void UserlandHleRegistry::register_guest_data_symbol(
         std::pair { std::move(image_suffix), std::move(symbol) };
     if (std::find(guest_data_symbols_.begin(), guest_data_symbols_.end(),
             dependency) != guest_data_symbols_.end()) {
-        throw std::runtime_error {
-            "duplicate guest data symbol registration: " + dependency.second
-        };
+        // Independent adapters can refer to the same native constant.
+        return;
     }
     guest_data_symbols_.push_back(dependency);
     ++registration_generation_;
