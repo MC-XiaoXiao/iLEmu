@@ -15,6 +15,40 @@ namespace {
     {
         return reinterpret_cast<Function>(eglGetProcAddress(name));
     }
+
+    int export_fence(EGLDisplay display)
+    {
+        const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        const auto duplicate = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
+            "eglDupNativeFenceFDANDROID");
+        const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+        if (!create_sync || !duplicate || !destroy_sync)
+            return -1;
+        const auto sync = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+        if (sync == EGL_NO_SYNC_KHR)
+            return -1;
+        glFlush();
+        const int fd = duplicate(display, sync);
+        destroy_sync(display, sync);
+        return fd;
+    }
+
+    bool queue_wait(EGLDisplay display, ProgramTargetFence& fence)
+    {
+        const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        const auto wait_sync = proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
+        const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+        if (!create_sync || !wait_sync || !destroy_sync)
+            return false;
+        // EGL consumes the fd at invocation, including a failed import.
+        const EGLint attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence.take(), EGL_NONE };
+        const auto sync = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+        if (sync == EGL_NO_SYNC_KHR)
+            return false;
+        const auto waited = wait_sync(display, sync, 0);
+        destroy_sync(display, sync);
+        return waited == EGL_TRUE;
+    }
 }
 
 bool EglAndroidProgramTarget::supported(EGLDisplay display)
@@ -25,8 +59,7 @@ bool EglAndroidProgramTarget::supported(EGLDisplay display)
     const auto gl_extensions = std::string { " " } + (gl ? gl : "") + " ";
     for (const auto* extension : { " EGL_ANDROID_image_native_buffer ",
              " EGL_ANDROID_get_native_client_buffer ",
-             " EGL_ANDROID_native_fence_sync ", " EGL_KHR_image_base ",
-             " EGL_KHR_wait_sync " })
+             " EGL_KHR_image_base ", " EGL_KHR_wait_sync " })
         if (egl_extensions.find(extension) == std::string::npos)
             return false;
     for (const auto* name : { "eglGetNativeClientBufferANDROID", "eglCreateImageKHR",
@@ -34,7 +67,19 @@ bool EglAndroidProgramTarget::supported(EGLDisplay display)
              "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID" })
         if (!eglGetProcAddress(name))
             return false;
-    return gl_extensions.find(" GL_OES_EGL_image ") != std::string::npos;
+    if (gl_extensions.find(" GL_OES_EGL_image ") == std::string::npos)
+        return false;
+    if (egl_extensions.find(" EGL_ANDROID_native_fence_sync ") != std::string::npos)
+        return true;
+
+    // Some Android EGL implementations omit the token even though the
+    // platform supplies native fences. A proc address alone can be a stub.
+    // Verify both directions once on the new worker context before sharing.
+    ProgramTargetFence fence { export_fence(display) };
+    const bool supported = fence.get() >= 0 && queue_wait(display, fence);
+    if (!supported)
+        static_cast<void>(eglGetError());
+    return supported;
 }
 
 class EglAndroidProgramTarget::Image final {
@@ -98,19 +143,7 @@ void EglAndroidProgramTarget::acquire()
     if (fence.get() < 0)
         return;
     acquire_failed_ = true;
-    const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-    const auto wait_sync = proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
-    const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
-    if (!create_sync || !wait_sync || !destroy_sync)
-        throw std::runtime_error { "missing EGL fence import" };
-    // EGL consumes the fd at invocation, including a failed import.
-    const EGLint attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence.take(), EGL_NONE };
-    const auto sync = create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
-    if (sync == EGL_NO_SYNC_KHR)
-        throw std::runtime_error { "import shader input fence" };
-    const auto waited = wait_sync(display_, sync, 0);
-    destroy_sync(display_, sync);
-    if (waited != EGL_TRUE)
+    if (!queue_wait(display_, fence))
         throw std::runtime_error { "queue shader input GPU wait" };
     acquire_failed_ = false;
 }
@@ -120,18 +153,7 @@ EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 bool EglAndroidProgramTarget::publish(DisplayFrame& frame)
 {
     acquire();
-    const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-    const auto duplicate = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
-        "eglDupNativeFenceFDANDROID");
-    const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
-    if (!create_sync || !duplicate || !destroy_sync)
-        return false;
-    const auto sync = create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
-    if (sync == EGL_NO_SYNC_KHR)
-        return false;
-    glFlush();
-    ProgramTargetFence fence { duplicate(display_, sync) };
-    destroy_sync(display_, sync);
+    ProgramTargetFence fence { export_fence(display_) };
     if (fence.get() < 0)
         return false;
     auto& target = static_cast<AndroidProgramTarget&>(*input_);
