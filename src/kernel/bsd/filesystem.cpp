@@ -754,9 +754,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 if (previous_metadata)
                     static_cast<void>(charge_quota(host, previous_metadata->owner, previous_metadata->group,
                         -static_cast<std::int64_t>(hfs::quota_allocation(previous_metadata->data_length)), 0, true));
-                static_cast<void>(
+                const auto truncated_file =
                     shared_state_->guest_file_generation_registry->publish(
-                        host, GuestFileMutationKind::Truncate));
+                        host, GuestFileMutationKind::Truncate);
+                if (truncated_file.generation)
+                    shared_state_->shared_mapping_page_cache->reflect_truncate(
+                        *truncated_file.generation);
                 truncated = true;
             }
         }
@@ -1397,9 +1400,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::darwin_filesystem_error(error));
             return;
         }
-        static_cast<void>(
+        const auto truncated_file =
             shared_state_->guest_file_generation_registry->publish(
-                host, GuestFileMutationKind::Truncate));
+                host, GuestFileMutationKind::Truncate);
+        if (truncated_file.generation)
+            shared_state_->shared_mapping_page_cache->reflect_truncate(
+                *truncated_file.generation);
         publish_fsevent(FseventType::StatChanged, host);
         bsd_success(cpu, 0);
         return;
@@ -1452,6 +1458,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             shared_state_->guest_file_generation_registry->publish_descriptor(
                 file->second, description->host_descriptor(),
                 GuestFileMutationKind::Truncate));
+        // The descriptor can still name a detached vnode after a rename.
+        if (const auto generation = file_descriptor_generation(description->host_descriptor()))
+            shared_state_->shared_mapping_page_cache->reflect_truncate(
+                *generation);
         const auto changed = query_hfs_metadata(file->second, true, false,
             description->host_descriptor());
         if (changed)

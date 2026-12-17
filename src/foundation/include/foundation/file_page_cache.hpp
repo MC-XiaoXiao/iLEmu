@@ -696,6 +696,10 @@ public:
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
 
+    // At the serialized VM boundary, invalidate detached reads and discard
+    // resident bytes beyond the new EOF before the vnode can grow again.
+    void reflect_truncate(const GuestFileGeneration& generation);
+
     [[nodiscard]] std::size_t page_count() const;
     [[nodiscard]] FilePageCacheStats stats() const;
 
