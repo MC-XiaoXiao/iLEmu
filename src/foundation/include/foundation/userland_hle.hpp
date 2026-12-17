@@ -30,6 +30,8 @@
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/firmware_routine.hpp"
+#include "foundation/event_delivery.hpp"
+#include "foundation/host_completion.hpp"
 
 namespace ilemu {
 
@@ -90,7 +92,7 @@ public:
     // An implementation wait on host work retains the Guest execution turn.
     // Actual Guest waits continue to use suspend_until.
     void suspend_for_host(std::function<bool()> ready, Continuation completion,
-        std::uint64_t completion_sequence = 0);
+        HostCompletionTicket ticket = { });
     // The image gate must also guarantee that the next register-only
     // handlers cannot block, redirect or access guest memory.
     void allow_register_calls() { allow_register_calls_ = true; }
@@ -205,7 +207,8 @@ private:
     Continuation original_continuation_;
     std::function<bool()> pending_ready_;
     Continuation pending_completion_;
-    std::uint64_t pending_sequence_ { };
+    HostCompletionTicket pending_ticket_;
+    bool reparking_ { };
     bool pending_host_continuation_ { };
     std::optional<std::array<std::uint32_t, 16>> saved_arguments_;
     enum class ReturnBoundary { LinkRegister, SavedProgramCounter };
@@ -370,15 +373,21 @@ public:
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
     [[nodiscard]] bool pending_call_uses_host_wake(std::size_t processor) const;
-    void set_pending_call_wake(std::function<void()> wake)
+    void set_pending_call_wake(std::function<void(std::size_t)> wake)
     {
         pending_call_wake_ = std::move(wake);
     }
     [[nodiscard]] bool pending_call_ready(std::size_t processor) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_call_sequence(
         std::size_t processor) const;
-    [[nodiscard]] bool complete_pending_call(
-        Cpu& cpu, std::uint32_t process_id);
+    [[nodiscard]] HostCompletionTicket pending_call_ticket(std::size_t processor) const;
+    [[nodiscard]] EventDelivery complete_pending_call(
+        Cpu& cpu, std::uint32_t process_id, bool defer_siblings = false);
+    template <class Visit> void visit_pending_calls(Visit visit) const
+    {
+        for (const auto& [slot, pending] : pending_host_calls_)
+            visit(slot, pending.ready());
+    }
     void cancel_pending_call(std::size_t processor);
     void cancel_pending_calls();
     void set_process_incarnation(std::uint64_t incarnation)
@@ -580,7 +589,7 @@ private:
         std::uint8_t prefix_arguments;
         std::uint32_t entry_address;
         std::uint16_t registration_id;
-        std::uint64_t sequence;
+        HostCompletionTicket ticket;
         bool host_continuation;
         bool host_wake;
         std::function<bool()> ready;
@@ -596,7 +605,7 @@ private:
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
         call_gates_;
-    std::function<void()> pending_call_wake_;
+    std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
     std::uint64_t process_incarnation_ { }, mapping_generation_ { 1 };

@@ -423,7 +423,7 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
             // already owns attributes/uniforms/textures; do not replay draw().
             submit_program_draw(resumed, binding, dimensions, prepared);
         },
-        result->sequence());
+        result->ticket());
 }
 
 void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
@@ -480,7 +480,7 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
             collect_program_draw_errors();
         };
         call.suspend_for_host([result] { return result->ready(); },
-            [lease](UserlandHleCall&) { lease->consume(); }, result->sequence());
+            [lease](UserlandHleCall&) { lease->consume(); }, result->ticket());
         return;
     }
     auto* target = pending_target(binding.key);

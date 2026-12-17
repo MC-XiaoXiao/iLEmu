@@ -44,6 +44,7 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
         }
         shared_state_->semaphore_wakeups.erase(waiter);
         shared_state_->semaphore_terminations.erase(waiter);
+        shared_state_->clear_display_observations_locked(process_.pid, slot);
     }
 
     exception_delivery_.cancel(*shared_state_, processor);
@@ -53,6 +54,8 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     alternate_signal_stacks_.erase(processor);
     signal_state_.retire(processor);
     userland_hle_.cancel_pending_call(processor);
+    if (processor < graphics_waits_.size())
+        graphics_waits_[processor].reset();
     opengles_hle_.retire_thread(processor, memory_);
     mbx2d_hle_.retire_thread(processor);
     mobile_framebuffer_hle_.retire_thread(processor);

@@ -1688,7 +1688,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 await_graphics_call(resumed, [this, indexed](UserlandHleCall& ready) {
                     draw(ready, indexed);
                 });
-            }, completion->sequence());
+            }, completion->ticket());
         return;
     }
     std::vector<GlesRasterVertex> transient;
@@ -2006,7 +2006,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                         await_graphics_call(resumed, [this, indexed](UserlandHleCall& ready) {
                             draw(ready, indexed);
                         });
-                    }, writer->sequence());
+                    }, writer->ticket());
                 return;
             }
             if (writer && !writer->succeeded())
@@ -2106,7 +2106,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                             [this, indexed](UserlandHleCall& ready) {
                                 draw(ready, indexed);
                             });
-                    }, writer->sequence());
+                    }, writer->ticket());
                 return;
             }
             if (writer && !writer->succeeded()) {

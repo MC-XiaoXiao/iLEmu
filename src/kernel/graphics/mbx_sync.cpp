@@ -234,7 +234,7 @@ void Mbx2dHle::await_submission(UserlandHleCall& call,
             resumed.set_return(
                 success ? mbx2d_abi::success : mbx2d_abi::failure);
         },
-        result->sequence());
+        result->ticket());
 }
 
 } // namespace ilemu

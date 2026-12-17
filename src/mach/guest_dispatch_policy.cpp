@@ -83,6 +83,18 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
         }
     }
     const auto finish = [&] {
+        // A host continuation, input hint or ordinary grant can name the
+        // same issuer as a yielded frame. Honor the yield across all hints.
+        const auto yielded = observation.realtime_yielded_thread;
+        if (!guest_control && yielded && (!result.preferred_thread || result.preferred_thread == yielded)) {
+            if (const auto peer = scheduler.oldest_runnable_thread_except(yielded)) {
+                result.preferred_thread = peer;
+                result.reason = GuestDispatchReason::RealtimeYieldDependency;
+            } else if (result.preferred_thread == yielded) {
+                result.preferred_thread.reset();
+                result.reason = GuestDispatchReason::Ordinary;
+            }
+        }
         if (host_continuation && !guest_control && result.preferred_thread != host_continuation &&
             continuation_bypasses_ < preferred_process_burst_limit)
             ++continuation_bypasses_;
@@ -95,45 +107,71 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     // A burst break can return an empty hint. Arbitrate on the processor
     // that the input/frame owner was bypassing even on that ordinary turn.
     auto target = result.preferred_thread;
-    if (!target && observation.frame_preference_thread)
+    if (!target && (observation.frame_preference_thread || observation.frame_continuation_thread)) {
         target = observation.input_target_thread ? observation.input_target_thread
-                                                 : observation.frame_preference_thread;
+                                                 : observation.frame_continuation_thread;
+        if (!target)
+            target = observation.frame_preference_thread;
+    }
     const auto info = target ? scheduler.info(*target) : std::nullopt;
     const auto processor = info && info->bound_processor
         ? *info->bound_processor : 0U;
-    auto& turns = preference_turns_[processor];
-    const auto ordinary_head = scheduler.peek_next_for_processor(processor);
-    if (guest_control || !ordinary_head ||
-        result.preferred_thread == ordinary_head)
+    if (guest_control)
         return finish();
 
-    auto turn = std::find_if(turns.begin(), turns.end(), [&](const auto& entry) {
-        return entry.ordinary_head == *ordinary_head;
-    });
-    if (turn == turns.end()) {
-        if (!result.preferred_thread)
-            return finish();
-        // Retain debt across head changes and implementation waits. Drop
-        // entries for threads now in a Guest wait or retired.
-        std::erase_if(turns, [&](const auto& entry) {
-            const auto state = scheduler.info(entry.ordinary_head);
-            return !state || state->state == XnuThreadState::Waiting;
+    // Admission may stop after the primary (serial work, a lane limit or
+    // dependent VMs). Charge distinct displaced heads before admission.
+    // Actual service on any admitted lane repays that head's debt.
+    std::optional<XnuThreadId> shared_head;
+    std::optional<XnuThreadId> grant;
+    std::optional<std::chrono::steady_clock::time_point> earliest;
+    for (std::size_t lane = 0; lane < scheduler.processor_count(); ++lane) {
+        const auto cpu = lane == 0 ? processor : lane <= processor ? lane - 1 : lane;
+        const auto ordinary_head = scheduler.peek_next_for_processor(cpu);
+        if (!ordinary_head || result.preferred_thread == ordinary_head || ordinary_head == shared_head)
+            continue;
+        auto queue = cpu;
+        if (scheduler.processor_count() > 1) {
+            const auto head = scheduler.info(*ordinary_head);
+            if (!head->bound_processor) {
+                // The global queue can be visible on several CPUs. Keep its
+                // debt on one CPU even when successive hints change lanes.
+                shared_head = ordinary_head;
+                queue = 0;
+            }
+            if (cpu != processor && info && head->scheduled_priority < info->scheduled_priority)
+                continue;
+        }
+        auto& turns = preference_turns_[queue];
+        auto turn = std::find_if(turns.begin(), turns.end(), [&](const auto& entry) {
+            return entry.ordinary_head == *ordinary_head;
         });
-        if (turns.capacity() == 0U)
-            turns.reserve(8U);
-        turns.push_back(PreferenceTurn { *ordinary_head,
-            observation.now + realtime_burst_period_, 0U });
-        turn = turns.end() - 1;
+        if (turn == turns.end()) {
+            if (!result.preferred_thread)
+                continue;
+            std::erase_if(turns, [&](const auto& entry) {
+                const auto state = scheduler.info(entry.ordinary_head);
+                return !state || state->state == XnuThreadState::Waiting;
+            });
+            if (turns.capacity() == 0U)
+                turns.reserve(8U);
+            turns.push_back(PreferenceTurn { *ordinary_head,
+                observation.now + realtime_burst_period_, 0U });
+            turn = turns.end() - 1;
+        }
+        if (turn->bypasses >= preferred_process_burst_limit ||
+            (turn->deadline && observation.now >= *turn->deadline)) {
+            if (!grant || turn->deadline < earliest) {
+                grant = ordinary_head;
+                earliest = turn->deadline;
+            }
+        } else if (result.preferred_thread) {
+            ++turn->bypasses;
+        }
     }
-    // A higher-priority head may run between two bypasses of this thread.
-    // Its progress cannot renew the skipped thread's host preference budget.
-    if (turn->bypasses >= preferred_process_burst_limit ||
-        (turn->deadline && observation.now >= *turn->deadline)) {
-        // Keep the exact head, including its processor binding, through admission.
-        result.preferred_thread = ordinary_head;
+    if (grant) {
+        result.preferred_thread = grant;
         result.reason = GuestDispatchReason::Ordinary;
-    } else if (result.preferred_thread) {
-        ++turn->bypasses;
     }
     return finish();
 }
@@ -358,14 +396,24 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         input_target_burst_ = 0U;
     }
 
-    if (observation.frame_dependency_thread &&
-        runnable(scheduler, *observation.frame_dependency_thread)) {
+    // A resumed issuer shares the existing frame burst and ordinary-head
+    // debt. Never displace an IPC provider, a guest yield or a higher priority
+    // queue head for locality, even if the implementation turn has expired.
+    const auto frame = observation.frame_dependency_thread
+        ? observation.frame_dependency_thread : observation.frame_continuation_thread;
+    const auto may_continue = [&] {
+        if (frame != observation.frame_continuation_thread)
+            return true;
+        return frame != observation.realtime_yielded_thread &&
+            (!observation.ipc_dependency_thread || !runnable(scheduler, *observation.ipc_dependency_thread)) &&
+            !outranked_by_run_queue(scheduler, *frame);
+    };
+    if (frame && runnable(scheduler, *frame) && may_continue()) {
         // A compositor wake must not hide a queued foreground frame callback.
         // Follow the real receiver, including after touch input has ended, but
         // return every fourth decision to the existing realtime/XNU paths.
         if (++frame_dependency_burst_ <= preferred_process_burst_limit)
-            return direct(observation.frame_dependency_thread,
-                GuestDispatchReason::FrameDependency);
+            return direct(frame, GuestDispatchReason::FrameDependency);
         // Do not turn the frame burst's ordinary opportunity into an input
         // preference when these two bounded bursts meet.
         if (input_target_burst_ == preferred_process_burst_limit) {

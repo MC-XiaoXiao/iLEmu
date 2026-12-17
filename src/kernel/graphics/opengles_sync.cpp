@@ -264,7 +264,7 @@ bool OpenGlesHle::graphics_call_ready(
             [this, handler = handler.retain()](UserlandHleCall& resumed) {
                 await_graphics_call(resumed, handler);
             },
-            lease->result ? lease->result->sequence() : 0);
+            lease->result ? lease->result->ticket() : HostCompletionTicket { });
         return false;
     }
     sync_lease_.reset();
@@ -312,7 +312,7 @@ bool OpenGlesHle::graphics_call_ready(
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, handler = handler.retain()](UserlandHleCall& resumed) {
                     await_graphics_call(resumed, handler);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return false;
         }
     }
@@ -336,9 +336,9 @@ bool OpenGlesHle::graphics_call_ready(
         issuer && program_renderer_ && !program_renderer_->issuer_ready(issuer)) {
         const auto boundary = program_renderer_->issuer_boundary(issuer);
         call.suspend_for_host(
-            [this, issuer, boundary] {
+            [this, issuer, sequence = boundary.sequence] {
                 return !program_renderer_ ||
-                       program_renderer_->issuer_ready(issuer, boundary);
+                       program_renderer_->issuer_ready(issuer, sequence);
             },
             [handler = handler.retain()](
                 UserlandHleCall& resumed) { handler(resumed); },
@@ -631,7 +631,7 @@ void OpenGlesHle::await_program_flush(UserlandHleCall& call,
                 fail_program_flush(
                     resumed, handler, flush, gles_abi::invalid_operation);
         },
-        result->sequence());
+        result->ticket());
 }
 
 void OpenGlesHle::record_program_error(const ProgramIssuer& issuer, std::uint32_t error)
@@ -829,7 +829,7 @@ void OpenGlesHle::submit_host_work_async(UserlandHleCall& call, std::size_t byte
             [result, lease, completed](UserlandHleCall& resumed) {
                 lease->consume();
                 completed(resumed, result);
-            }, result->sequence());
+            }, result->ticket());
     } catch (const std::exception&) {
         lease->cancelled = true;
         if (lease->ready())

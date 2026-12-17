@@ -67,7 +67,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_executable(jit_poll_test jit_poll_test.cpp)
     target_compile_options(jit_poll_test PRIVATE -UNDEBUG -fno-access-control)
     target_include_directories(jit_poll_test PRIVATE ../src/kernel ../src/runtime)
-    target_link_libraries(jit_poll_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    target_link_libraries(jit_poll_test PRIVATE iLEmu::runtime iLEmu::core iLEmu::media iLEmu::arm)
     add_test(NAME jit.poll COMMAND jit_poll_test)
 endif()
 

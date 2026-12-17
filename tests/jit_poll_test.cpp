@@ -5,8 +5,10 @@
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
 #include "graphics/gles_program_renderer.hpp"
+#include "guest_host_continuation.hpp"
 #include "iokit/environment.hpp"
 #include "jit_event_poll.hpp"
+#include "jit_frame_continuation.hpp"
 #include "jit_lane_policy.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_psynch_runtime.hpp"
@@ -329,7 +331,7 @@ static void poll_publication()
     assert(gate.due(0, 0) && gate.interested(EventPollGate::Io));
     index.record(0, gate);
     index.begin(*dirty, false, false, false, false, false, false, false);
-    assert(index.next() == 0 && index.selections.self_rearm == 1);
+    assert(index.next() == 0 && index.selections.dirty == 1 && !index.selections.self_rearm);
     gate.begin();
     gate.publish(10, EventPollGate::no_probe, EventPollGate::Mach);
     index.record(0, gate);
@@ -342,7 +344,236 @@ static void poll_publication()
     index.include_deadlines([&](auto) { return gate.due(10, 0); });
     assert(index.next() == 0 && index.selections.deadline == 1);
     index.begin(*dirty, false, false, false, false, false, false, false);
-    assert(index.next() == 0 && index.selections.dirty == 1);
+    assert(index.next() == 0 && index.selections.dirty == 2);
+    for (const auto reason : { EventDelivery::AdvancedReparked, EventDelivery::NegativeCached,
+             EventDelivery::TopologyChanged, EventDelivery::ProducerRace, EventDelivery::CompletedRunnable }) {
+        gate.invalidate();
+        index.record(0, gate, { reason, reason });
+        index.begin(*dirty, false, false, false, false, false, false, false);
+        assert(index.next() == 0);
+    }
+    assert(index.rearms.repark == 1 && index.rearms.negative == 1 &&
+        index.rearms.topology == 1 && index.rearms.race == 1 && index.rearms.other == 1);
+    assert(index.selections.self_rearm == 5);
+}
+
+static void frame_continuity()
+{
+    using namespace std::chrono_literals;
+    using Snapshot = CompatibilityKernel::DisplayVSyncSchedulingSnapshot;
+    const auto now = std::chrono::steady_clock::now();
+    const Snapshot::Inflight frame { 1, 9, 3, 10, 101, 1, now };
+    Snapshot display;
+    display.inflight.push_back(frame);
+    runtime_detail::JitFrameContinuation owner;
+    owner.park(display, 1, { 17, {} }, now + 5ms);
+    owner.delivered(1, { 17, {} }, EventDelivery::AdvancedReparked, { 18, {} });
+    assert(!owner.preferred() && owner.waiting(1));
+    owner.delivered(1, { 18, {} }, EventDelivery::CompletedRunnable, {});
+    // Another connection can become first without hiding or renewing ours.
+    display.inflight.insert(display.inflight.begin(), { 0, 2, 4, 11, 102, 1, now + 60ms });
+    assert(owner.observe(display, now + 60ms) == 0 && owner.preferred() == 1);
+    owner.park(display, 1, { 19, {} }, now + 90ms);
+    owner.delivered(1, { 19, {} }, EventDelivery::CompletedRunnable, {});
+    assert(owner.observe(display, now + 100ms) == 0 && !owner.preferred());
+    display.inflight.erase(display.inflight.begin());
+    owner.park(display, 1, { 20, {} }, now + 101ms);
+    assert(!owner.waiting(1) && !owner.observe(display, now + 101ms));
+    display.inflight.front() = { 1, 10, 3, 10, 101, 1, now + 102ms };
+    owner.park(display, 1, { 20, {} }, now + 102ms);
+    owner.delivered(1, { 21, {} }, EventDelivery::CompletedRunnable, {});
+    assert(!owner.waiting(1) && !owner.preferred());
+    owner.park(display, 1, { 21, {} }, now + 102ms);
+    owner.delivered(1, { 21, {} }, EventDelivery::CompletedRunnable, {});
+    assert(owner.preferred() == 1 && owner.resumed(1));
+    runtime_detail::JitFrameYield yield;
+    const XnuThreadId issuer { 2, 1 };
+    yield.record(issuer, display);
+    display.inflight.push_back(frame);
+    yield.observe(display);
+    yield.executed({ 1, 0 }, 0);
+    yield.executed(issuer, 1);
+    assert(yield.issuer() == issuer);
+    display.inflight.pop_back(); // Unrelated submission.
+    yield.observe(display);
+    assert(yield.issuer() == issuer);
+    yield.executed({ 1, 0 }, 1);
+    assert(!yield.issuer());
+    yield.record(issuer, display);
+    display.inflight.clear(); // SwapEnd
+    yield.observe(display);
+    owner.observe(display, now + 103ms);
+    assert(!yield.issuer() && !owner.preferred());
+
+    const XnuThreadId head { 1, 0 }, callback { 2, 1 }, server { 3, 0 };
+    XnuScheduler scheduler;
+    assert(scheduler.register_thread(head));
+    assert(scheduler.register_thread(callback));
+    assert(scheduler.register_thread(server));
+    GuestDispatchObservation observation { };
+    observation.now = now;
+    observation.boost_ui = true;
+    observation.frame_continuation_thread = callback;
+    GuestDispatchPolicy policy;
+    for (int turn = 0; turn < 3; ++turn)
+        assert(policy.decide(scheduler, observation).preferred_thread == callback);
+    const auto debt = policy.decide(scheduler, observation);
+    assert(debt.reason == GuestDispatchReason::Ordinary);
+    policy.observe_execution(0, head, 1);
+    observation.ipc_dependency_thread = server;
+    assert(policy.decide(scheduler, observation).preferred_thread == server);
+    observation.frame_dependency_thread = callback;
+    assert(policy.decide(scheduler, observation).preferred_thread == server);
+    observation.frame_dependency_thread.reset();
+    observation.ipc_dependency_thread.reset();
+    observation.realtime_yielded_thread = callback;
+    assert(policy.decide(scheduler, observation).preferred_thread != callback);
+    observation.frame_preference_thread = callback;
+    observation.input_target_thread = callback;
+    assert(policy.decide(scheduler, observation, callback).preferred_thread != callback);
+    observation.input_target_thread.reset();
+    observation.frame_preference_thread.reset();
+    observation.realtime_yielded_thread.reset();
+    XnuScheduler priority;
+    assert(priority.register_thread(head, xnu::scheduler::default_base_priority + 1));
+    assert(priority.register_thread(callback));
+    assert(policy.decide(priority, observation).preferred_thread != callback);
+
+    XnuScheduler bound(1000, 10000, 2);
+    assert(bound.register_thread(head) && bound.bind_thread(head, 1));
+    assert(bound.register_thread(callback) && bound.bind_thread(callback, 1));
+    GuestDispatchPolicy bound_policy;
+    for (int turn = 0; turn < 3; ++turn)
+        assert(bound_policy.decide(bound, observation).preferred_thread == callback);
+    assert(bound_policy.decide(bound, observation).preferred_thread == head);
+
+    // Alternating bound hints must not split the same global head's debt
+    // across CPUs, nor charge it twice when both see the same queue.
+    {
+        XnuScheduler global(1000, 10000, 2);
+        assert(global.register_thread(head, xnu::scheduler::default_base_priority + 1));
+        assert(global.register_thread(callback) && global.bind_thread(callback, 1));
+        assert(global.register_thread(server) && global.bind_thread(server, 0));
+        assert(global.peek_next_for_processor(0) == head && global.peek_next_for_processor(1) == head);
+        GuestDispatchPolicy alternating;
+        GuestDispatchObservation hint { };
+        hint.now = now;
+        for (const auto target : { callback, server, callback }) {
+            hint.frame_preference_thread = target;
+            assert(alternating.decide(global, hint).preferred_thread == target);
+        }
+        hint.frame_preference_thread = server;
+        assert(alternating.decide(global, hint).preferred_thread == head);
+        alternating.observe_execution(1, head, 1);
+        assert(alternating.decide(global, hint).preferred_thread == server);
+    }
+
+    // One admitted lane. The persistent CPU-1 callback is its own queue
+    // head, but CPU 0 must still receive service within the bypass budget.
+    XnuScheduler split(1000, 10000, 2);
+    assert(split.register_thread(head, xnu::scheduler::default_base_priority + 1));
+    assert(split.bind_thread(head, 0));
+    assert(split.register_thread(callback) && split.bind_thread(callback, 1));
+    GuestDispatchPolicy serial;
+    observation.realtime_inflight = true;
+    observation.realtime_inflight_thread = callback;
+    observation.active_process = callback.process;
+    unsigned skipped = 0, served = 0;
+    for (int turn = 0; turn < 32; ++turn) {
+        const auto hint = serial.decide(split, observation).preferred_thread;
+        const auto processor = hint ? split.info(*hint)->bound_processor.value() : 0U;
+        const auto slice = split.reserve_slice(processor, hint).value();
+        assert(split.activate_reserved_slice(slice));
+        serial.observe_execution(processor, slice.thread, 1);
+        if (slice.thread == head) {
+            ++served;
+            skipped = 0;
+        } else {
+            assert(slice.thread == callback && ++skipped <= 3);
+        }
+        assert(split.complete_slice(slice.thread, 1, XnuSliceCompletion::HostCooperate));
+    }
+    assert(served >= 8 && served < 32);
+}
+
+// Exhaust all order-preserving interleavings of a serial poll, a split
+// invalidate and an independent first-subscription producer. Model the
+// individual gate stores as well as the CAS and the dirty-word exchange.
+static void publication_interleavings()
+{
+    struct Model {
+        int poll { }, invalidator { }, producer { };
+        bool dirty { true }, immediate { }, all { true }, subscribed { };
+        bool observed { }, ready { }, raced { }, retry { }, recorded { }, selected { };
+    };
+    for (const auto outcome : { EventDelivery::AdvancedReparked, EventDelivery::NegativeCached }) {
+        unsigned schedules = 0;
+        const auto visit = [&](auto&& self, Model state) -> void {
+            if (state.poll == 8 && state.invalidator == 3 && state.producer == 2) {
+                ++schedules;
+                // Neither a narrowed interest nor recording a fresh deadline
+                // may acknowledge an invalidation after begin().
+                const bool pending = state.selected || state.dirty;
+                assert(!state.raced || (state.immediate && state.all && pending));
+                assert(state.observed || pending);
+                assert(!state.recorded || pending);
+                return;
+            }
+            if (state.poll < 8) {
+                auto next = state;
+                switch (next.poll++) {
+                case 0: next.dirty = false; break; // exchange before service
+                case 1: next.immediate = false; break; // begin
+                case 2: next.observed = next.ready; break;
+                case 3:
+                    next.subscribed = true;
+                    // A retired command is rechecked under the registration
+                    // protocol. A negative I/O observation uses the earlier
+                    // generation and rejects a newer object stamp.
+                    if (outcome == EventDelivery::AdvancedReparked)
+                        next.observed |= next.ready;
+                    else
+                        next.retry = next.ready && !next.observed;
+                    break;
+                case 4: next.all = false; break;
+                case 5:
+                    if (next.retry)
+                        next.immediate = next.dirty = true;
+                    if (next.immediate) // CAS failed, restore all interests
+                        next.all = true;
+                    break;
+                case 6: next.recorded = next.retry; break;
+                case 7: // The next pass either selects it or leaves a later edge intact.
+                    next.selected = next.dirty;
+                    next.dirty = false;
+                    break;
+                }
+                self(self, next);
+            }
+            if (state.invalidator < 3) {
+                auto next = state;
+                switch (next.invalidator++) {
+                case 0:
+                    next.raced = next.poll >= 2;
+                    next.immediate = true;
+                    break;
+                case 1: next.all = true; break;
+                case 2: next.dirty = true; break;
+                }
+                self(self, next);
+            }
+            if (state.producer < 2) {
+                auto next = state;
+                if (next.producer++ == 0)
+                    next.ready = true;
+                else if (next.subscribed)
+                    next.dirty = true;
+                self(self, next);
+            }
+        };
+        visit(visit, Model { });
+        assert(schedules == 12870); // 13! / (8! 3! 2!)
+    }
 }
 
 static void exclusive_migration()
@@ -567,8 +798,91 @@ static void exclusive_migration()
         live.back().execution.absolute_deadline == now + JitLanePolicy::peer_budget);
 }
 
+// Two independent program backends exercise the real priority queue. Hold
+// the lower-priority command at entry so the higher ticket can be consumed.
+struct PollRenderer final : GlesProgramRenderer {
+    static inline std::latch entered { 1 }, release { 1 };
+    std::optional<Limits> limits() override { return {}; }
+    LinkResult link(std::uint32_t, std::string_view, std::string_view,
+        const std::map<std::string, std::uint32_t, std::less<>>&) override { return {}; }
+    bool erase(std::uint32_t program) override
+    {
+        if (program == 1) {
+            entered.count_down();
+            release.wait();
+        }
+        return true;
+    }
+    bool contains(std::uint32_t) const override { return false; }
+    std::optional<std::array<std::int32_t, 3>> precision(
+        std::uint32_t, std::uint32_t) override { return {}; }
+    bool readback(DisplayFrame&, GlesRenderTargetKey) override { return false; }
+    void discard_target(GlesRenderTargetKey) override { }
+    std::string_view name() const override { return "poll"; }
+    bool draw(const DisplayFrame&, GlesRenderTargetKey, const GlesProgramDraw&,
+        std::uint32_t, const GlesRasterState&) override { return false; }
+};
+
+static void display_ownership(CompatibilityKernel& kernel)
+{
+    using namespace std::chrono_literals;
+    auto& state = *kernel.shared_state_;
+    const auto pid = kernel.process_.pid;
+    state.task_thread_port_objects.set(pid, 0, state.allocate_mach_object());
+    state.task_thread_port_objects.set(pid, 1, state.allocate_mach_object());
+    auto& registrations = state.iokit_display_vsync;
+    const auto begin = [&](std::uint32_t connection, std::uint32_t slot) {
+        auto& registration = registrations[connection];
+        registration.enabled = true;
+        registration.owner_pid = pid;
+        registration.registration_generation = connection;
+        registration.async_reference[iokit_abi::display_vsync::async_refcon_index] = connection;
+        ++registration.sequence;
+        state.observe_display_vsync_callback_locked(pid, connection, slot);
+    };
+    begin(2, 1);
+    const auto start = registrations.at(2).callback_started;
+    begin(1, 0);
+    runtime_detail::JitFrameContinuation owner;
+    auto snapshot = kernel.display_vsync_scheduling_snapshot();
+    assert(snapshot.inflight.size() == 2);
+    owner.park(snapshot, 1, { 1, {} }, start);
+    owner.delivered(1, { 1, {} }, EventDelivery::CompletedRunnable, {});
+    assert(owner.preferred() == 1);
+    state.observe_display_vsync_swap_end_locked(pid, 1);
+    snapshot = kernel.display_vsync_scheduling_snapshot();
+    assert(snapshot.inflight.size() == 1 && snapshot.inflight.front().started == start);
+    assert(!owner.observe(snapshot, start + 100ms) && !owner.preferred());
+    begin(1, 0);
+    begin(2, 1);
+    state.task_thread_port_objects.set(pid, 1, state.allocate_mach_object());
+    assert(kernel.display_vsync_scheduling_snapshot().inflight.size() == 1);
+    begin(2, 1);
+    kernel.retire_thread_continuations(1);
+    assert(!registrations.at(2).last_callback_processor);
+    state.task_thread_port_objects.set(pid, 1, state.allocate_mach_object());
+    state.observe_display_vsync_callback_locked(pid, 2, 1); // stale replay
+    state.observe_display_vsync_swap_end_locked(pid, 1);
+    assert(kernel.display_vsync_scheduling_snapshot().inflight.empty());
+    begin(2, 1);
+    assert(kernel.display_vsync_scheduling_snapshot().inflight.size() == 1);
+    ++state.process_kevent_states[pid].exec_generation;
+    assert(kernel.display_vsync_scheduling_snapshot().inflight.empty());
+    kernel.clear_display_observations();
+    assert(!registrations.at(2).last_callback_processor);
+    const auto pulse = ++registrations.at(2).sequence;
+    state.observe_display_vsync_receive_locked(pid, 2, 2, pulse, 1);
+    assert(kernel.display_vsync_scheduling_snapshot().dependency == 1);
+    state.task_thread_port_objects.set(pid, 1, state.allocate_mach_object());
+    assert(!kernel.display_vsync_scheduling_snapshot().dependency);
+    registrations.clear();
+    state.task_thread_port_objects.erase_slot(pid, 1);
+}
+
 int main()
 {
+    frame_continuity();
+    publication_interleavings();
     lane_policy();
     poll_publication();
     exclusive_migration();
@@ -588,6 +902,11 @@ int main()
             std::filesystem::path { }, DeviceModel::default_model(),
             std::nullopt, LockdownCapabilities { }, std::nullopt, nullptr);
     };
+    {
+        // Thread retirement also redrives the owning process's workqueue.
+        auto display_memory = std::make_unique<AddressSpace>();
+        display_ownership(*make_kernel(*display_memory));
+    }
     auto kernel = make_kernel(*memory);
     auto other = make_kernel(*other_memory);
     auto& state = *kernel->shared_state_;
@@ -612,21 +931,22 @@ int main()
     runtime_detail::JitEventPollIndex index;
     std::vector<std::size_t> candidates;
     const auto poll = [&] {
-        kernel->pending_event_poll_candidates(
+        const auto publication = kernel->pending_event_poll_candidates(
             candidates, CompatibilityKernel::PollMode::Jit, false);
         if (candidates.empty())
-            index.record(0, kernel->event_poll_gate());
+            index.record(0, kernel->event_poll_gate(), publication);
     };
-    const auto finish = [&](bool all_delivered) {
+    const auto finish = [&] {
         assert(!candidates.empty());
-        kernel->finish_event_poll_delivery(all_delivered);
-        index.record(0, kernel->event_poll_gate());
+        const auto outcome = kernel->finish_event_poll_delivery();
+        index.record(0, kernel->event_poll_gate(), outcome);
+        return outcome.outcome;
     };
     const auto deliver = [&](Cpu& target) {
         assert(candidates.size() == 1 && candidates.front() == target.processor_id());
-        const bool delivered = kernel->deliver_pending_event(target);
-        finish(delivered);
-        return delivered;
+        const auto outcome = kernel->deliver_pending_event(target);
+        finish();
+        return outcome == EventDelivery::CompletedRunnable;
     };
     const auto selected = [&](bool io_changed = false) {
         index.begin(*dirty, false, io_changed, false, false, false, false, false);
@@ -643,9 +963,6 @@ int main()
         poll();
         assert(candidates == std::vector<std::size_t> { 0 });
         assert(!deliver(cpu));
-        assert(selected());
-        poll();
-        assert(candidates.empty());
         assert(!selected());
         state.note_io_event_transition();
         assert(!selected(true));
@@ -662,13 +979,18 @@ int main()
     // subscription exists. Delay the scheduler callback and IO notification.
     kernel->wait_on_semaphore_object(cpu, object, { }, { }, false, local);
     kernel->refresh_pending_event_processor_locked(0);
+    assert(selected()); // Drain the initial dirty bit before probing.
     poll();
-    assert(!deliver(cpu));
-    {
+    assert(candidates == std::vector<std::size_t>{0});
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::NegativeCached);
+    assert(!dirty->words[0].load());
+    std::jthread racing_signal([&] {
         std::lock_guard lock { state.mach_mutex };
         assert(other->signal_semaphore_object_locked(
                    object, false, true, nullptr, nullptr) == 0);
-    }
+    });
+    racing_signal.join();
+    finish();
     complete(darwin::mach::success);
     for (auto trap : { 33U, 34U, 35U }) {
         for (bool cross : { false, true }) {
@@ -712,8 +1034,6 @@ int main()
     assert(selected());
     poll();
     assert(!deliver(cpu));
-    assert(selected());
-    poll();
     assert(!selected(true));
     {
         std::lock_guard lock { state.mach_mutex };
@@ -744,9 +1064,7 @@ int main()
         assert(selected());
         poll();
         assert(!deliver(cpu));
-        assert(selected());
-        poll();
-        assert(candidates.empty() && !selected());
+        assert(!selected());
         assert(selected(true) == shared);
     };
     for (bool shared : {false, true}) {
@@ -799,9 +1117,9 @@ int main()
         for (unsigned pass = 0; pass < 4 && selected(); ++pass) {
             poll();
             for (auto slot : candidates)
-                assert(!kernel->deliver_pending_event(slot ? sibling : cpu));
+                assert(kernel->deliver_pending_event(slot ? sibling : cpu) != EventDelivery::CompletedRunnable);
             if (!candidates.empty())
-                finish(false);
+                finish();
         }
         assert(!kernel->event_poll_gate().armed());
         for (unsigned pass = 0; pass < 100; ++pass)
@@ -841,8 +1159,9 @@ int main()
     poll();
     assert(std::find(candidates.begin(), candidates.end(), 1) != candidates.end());
     for (auto slot : candidates)
-        assert(kernel->deliver_pending_event(slot ? sibling : cpu) == (slot == 1));
-    finish(candidates.size() == 1);
+        assert((kernel->deliver_pending_event(slot ? sibling : cpu) ==
+            EventDelivery::CompletedRunnable) == (slot == 1));
+    finish();
     assert(memory->read32(address + 4) == signo);
     settle();
     other->posix_semaphore_descriptors_[fd] = sem;
@@ -969,7 +1288,7 @@ int main()
         assert(candidates == std::vector<std::size_t>{1});
         const auto sampled = state.clock.now();
         assert(state.ambient_light_input.sample(sampled, 100));
-        finish(false); // The sample was consumed outside candidate delivery.
+        finish(); // The sample was consumed outside candidate delivery.
         assert(selected());
         poll();
         assert(candidates.empty() && !selected());
@@ -984,7 +1303,7 @@ int main()
         poll();
         assert(candidates == std::vector<std::size_t>{1});
         assert(state.ambient_light_input.sample(state.clock.now(), 100));
-        finish(false);
+        finish();
         hid.reset(kernel->process_.pid);
         settle();
     }
@@ -1006,8 +1325,8 @@ int main()
     assert(selected());
     poll();
     assert(!candidates.empty() && candidates.front() == 0);
-    assert(kernel->deliver_pending_event(cpu));
-    finish(candidates.size() == 1);
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+    finish();
     assert(selected());
     poll();
     assert(candidates == std::vector<std::size_t>{1});
@@ -1060,7 +1379,205 @@ int main()
     assert(candidates == std::vector<std::size_t>{0});
     assert(deliver(cpu) && cpu.registers()[0] == 42);
     settle();
+
+    // An import may split its work with an immediately ready continuation.
+    // Neither stage enqueues a graphics command to wake a sleeping lane.
+    {
+        XnuScheduler scheduler;
+        const XnuThreadId issuer { kernel->process_.pid, 0 };
+        assert(scheduler.register_thread(issuer));
+        assert(scheduler.choose_next(0, issuer));
+        GuestHostContinuation turn { *kernel, scheduler, issuer, false };
+        UserlandHleCall call { kernel->userland_hle_, cpu, *memory, output, issuer.process, "split" };
+        call.saved_arguments_ = cpu.registers();
+        call.suspend_for_host([] { return true; }, [](UserlandHleCall& next) {
+            next.suspend_for_host([] { return true; },
+                [](UserlandHleCall& done) { done.set_return(43); });
+        });
+        assert(kernel->userland_hle_.finish_call(call));
+        assert(kernel->thread_awaits_host(0));
+        CpuRunResult result { };
+        assert(turn.resume(cpu, result, std::chrono::steady_clock::now() + 1s));
+        assert(cpu.registers()[0] == 43 && !kernel->thread_awaits_host(0));
+        settle();
+    }
+
+    // One executing command and two later commands in the same FIFO. An
+    // unrelated task and a sibling CPU both wait on the last sequence.
+    {
+        std::latch first(1), second(1), third(1);
+        const auto enqueue = [](std::latch& barrier) {
+            return enqueue_gles_host_work(0, [&barrier](DisplayFrame&) {
+                barrier.wait();
+                return true;
+            });
+        };
+        const auto a = enqueue(first), b = enqueue(second), c = enqueue(third);
+        assert(a && b && c);
+        auto& hle = kernel->userland_hle_;
+        assert(hle.run_kernel_operation(cpu, kernel->process_.pid, "chain",
+            [&](UserlandHleCall& call) {
+                call.suspend_for_host([a] { return a->ready(); },
+                    [b](UserlandHleCall& resumed) {
+                        resumed.suspend_for_host([b] { return b->ready(); },
+                            [](UserlandHleCall& done) { done.set_return(51); }, b->ticket());
+                    }, a->ticket());
+            }));
+        kernel->refresh_pending_event_processor_locked(0);
+        other->attach_event_poll_signal(dirty);
+        other->set_event_poll_slot(1);
+        const auto wait_last = [&](CompatibilityKernel& owner, Cpu& target) {
+            assert(owner.userland_hle_.run_kernel_operation(target, owner.process_.pid, "last",
+                [&](UserlandHleCall& call) {
+                    call.suspend_for_host([c] { return c->ready(); },
+                        [](UserlandHleCall& done) { done.set_return(52); }, c->ticket());
+                }));
+            owner.refresh_pending_event_processor_locked(target.processor_id());
+        };
+        wait_last(*kernel, sibling);
+        wait_last(*other, other_cpu);
+        const auto begin_graphics = [&] {
+            index.begin(*dirty, false, false, false, false, false, false, false, true);
+        };
+        begin_graphics();
+        assert(index.next() == 0);
+        poll();
+        assert(candidates.empty());
+        assert(index.next() == 1);
+        std::vector<std::size_t> remote_candidates;
+        const auto poll_other = [&] {
+            other->pending_event_poll_candidates(remote_candidates,
+                CompatibilityKernel::PollMode::Jit, false);
+        };
+        poll_other();
+        assert(remote_candidates.empty());
+        index.record(1, other->event_poll_gate());
+        assert(!kernel->event_poll_gate().interested(EventPollGate::Graphics));
+        assert(!other->event_poll_gate().interested(EventPollGate::Graphics));
+        const auto no_slot = EventPollGate::DirtySet::capacity;
+        begin_graphics();
+        assert(index.next() == no_slot);
+        const auto release_ticket = [&](std::latch& barrier, std::uint64_t mask) {
+            barrier.count_down();
+            await([&] { return (dirty->words[0].load(std::memory_order_acquire) & mask) == mask; });
+            assert(dirty->words[0].load() == mask);
+        };
+        release_ticket(first, 1);
+        begin_graphics();
+        assert(index.next() == 0 && index.next() == no_slot);
+        poll();
+        assert(candidates == std::vector<std::size_t>{0});
+        assert(kernel->deliver_pending_event(cpu) == EventDelivery::AdvancedReparked);
+        assert(kernel->host_wait_sequence(0) == b->sequence());
+        assert(finish() == EventDelivery::AdvancedReparked);
+        assert(!kernel->event_poll_gate().interested(EventPollGate::Graphics));
+        begin_graphics();
+        assert(index.next() == no_slot);
+        release_ticket(second, 1);
+        begin_graphics();
+        assert(index.next() == 0 && index.next() == no_slot);
+        poll();
+        assert(candidates == std::vector<std::size_t>{0});
+        assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+        // A producer racing the final publish for CPU 0 must still reach
+        // both exact observers, including CPU 1 in the same task.
+        release_ticket(third, 3);
+        assert(finish() == EventDelivery::CompletedRunnable);
+        assert(cpu.registers()[0] == 51);
+        begin_graphics();
+        assert(index.next() == 0 && index.next() == 1 && index.next() == no_slot);
+        poll();
+        assert(deliver(sibling) && sibling.registers()[0] == 52);
+        poll_other();
+        assert(remote_candidates == std::vector<std::size_t>{1});
+        assert(other->deliver_pending_event(other_cpu) == EventDelivery::CompletedRunnable);
+        assert(other->finish_event_poll_delivery().outcome == EventDelivery::CompletedRunnable);
+        index.record(1, other->event_poll_gate());
+        assert(other_cpu.registers()[0] == 52);
+        begin_graphics();
+        assert(index.next() == no_slot);
+    }
     shutdown_gles_program_worker();
+
+    const auto park_ticket = [&](Cpu& target, const std::shared_ptr<GlesWorkResult>& result) {
+        assert(kernel->userland_hle_.run_kernel_operation(target, kernel->process_.pid, "ticket",
+            [&](UserlandHleCall& call) {
+                call.suspend_for_host([result] { return result->ready(); },
+                    [](UserlandHleCall& done) { done.set_return(55); }, result->ticket());
+            }));
+        kernel->refresh_pending_event_processor_locked(target.processor_id());
+    };
+    {
+        std::latch old_release(1), new_release(1);
+        const auto old = enqueue_gles_host_work(0, [&](DisplayFrame&) {
+            old_release.wait();
+            return true;
+        });
+        const auto old_owner = old->ticket().source.lock();
+        assert(old_owner);
+        shutdown_gles_program_worker();
+        const auto fresh = enqueue_gles_host_work(0, [&](DisplayFrame&) {
+            new_release.wait();
+            return true;
+        });
+        assert(old->sequence() == fresh->sequence() && old->ticket() != fresh->ticket());
+        // Register both watches only after the replacement executor exists.
+        park_ticket(cpu, old);
+        park_ticket(sibling, fresh);
+        settle();
+        assert(!kernel->event_poll_gate().interested(EventPollGate::Graphics));
+        old_release.count_down();
+        await([&] { return dirty->words[0].load() == 1; });
+        complete(55);
+        assert(!fresh->ready() && !selected());
+        new_release.count_down();
+        await([&] { return dirty->words[0].load() == 1; });
+        assert(selected());
+        poll();
+        assert(deliver(sibling) && !selected());
+    }
+    shutdown_gles_program_worker();
+    configure_gles_program_renderer_factory([](std::string*) -> std::unique_ptr<GlesProgramRenderer> {
+        return std::make_unique<PollRenderer>();
+    });
+    {
+        const auto backend = [&] {
+            std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+            auto worker = GlesProgramWorker::begin_create(init);
+            assert(worker && init);
+            await([&] { return init->completion->ready(); });
+            assert(init->completion->succeeded());
+            worker->complete_initialization(std::move(init->value));
+            return worker;
+        };
+        auto low = backend(), high = backend();
+        std::latch release_queue(1);
+        const auto barrier = enqueue_gles_host_work(0, [&](DisplayFrame&) {
+            release_queue.wait();
+            return true;
+        });
+        assert(barrier);
+        const auto earlier = low->enqueue_erase(1, 2)->completion;
+        const auto later = high->enqueue_erase(2, 0)->completion;
+        assert(earlier->sequence() < later->sequence());
+        park_ticket(cpu, earlier);
+        park_ticket(sibling, later);
+        settle();
+        release_queue.count_down();
+        await([] { return PollRenderer::entered.try_wait(); });
+        assert(later->ready() && !earlier->ready() && selected());
+        poll();
+        assert(candidates == std::vector<std::size_t>{1} && deliver(sibling));
+        kernel->retire_thread_continuations(0);
+        settle();
+        PollRenderer::release.count_down();
+        // A barrier proves observer notification has finished.
+        const auto fence = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; });
+        await([&] { return fence->ready(); });
+        assert(earlier->ready() && !selected());
+    }
+    shutdown_gles_program_worker();
+    configure_gles_program_renderer_factory(nullptr);
 
     bool ready = false;
     assert(kernel->userland_hle_.run_kernel_operation(cpu, kernel->process_.pid,
@@ -1127,7 +1644,7 @@ int main()
         index.selections.deadline && index.selections.self_rearm);
 
     // Exercise the serial poll/deliver/record protocol with real clock waits.
-    // A rejected initial probe must retry once to install a negative snapshot.
+    // Initial negatives publish directly, with both deadlines retained.
     const auto timer = [&](std::size_t slot, std::uint64_t delay) {
         kernel->pending_timers_[slot].deadline = state.clock.now() + delay;
         kernel->note_timer_deadline_transition();
@@ -1147,9 +1664,9 @@ int main()
     assert(selected());
     poll();
     assert((candidates == std::vector<std::size_t>{0, 1}));
-    assert(kernel->deliver_pending_event(cpu));
-    assert(kernel->deliver_pending_event(sibling));
-    finish(true);
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+    assert(kernel->deliver_pending_event(sibling) == EventDelivery::CompletedRunnable);
+    finish();
     check_clean();
 
     timer(0, 100);
@@ -1157,12 +1674,10 @@ int main()
     assert(selected());
     poll();
     assert((candidates == std::vector<std::size_t>{0, 1}));
-    assert(!kernel->deliver_pending_event(cpu));
-    assert(!kernel->deliver_pending_event(sibling));
-    finish(false);
-    assert(selected());
-    poll();
-    assert(candidates.empty());
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::NegativeCached);
+    assert(kernel->deliver_pending_event(sibling) == EventDelivery::NegativeCached);
+    assert(finish() == EventDelivery::NegativeCached);
+    check_clean();
     kernel->advance_time_by(100);
     complete(darwin::mach::success);
     check_clean();
@@ -1173,6 +1688,138 @@ int main()
     assert(selected());
     poll();
     assert(deliver(sibling));
+    check_clean();
+
+    // A chained timed HLE and a first negative timer share one batch.
+    // Publishing the new host probe must preserve the guest deadline.
+    for (const bool race : { false, true }) {
+        bool done = false;
+        timer(1, 200);
+        assert(kernel->userland_hle_.run_kernel_operation(cpu, kernel->process_.pid,
+            "timed", [&](UserlandHleCall& call) {
+                call.suspend_until([] { return true; }, [&](UserlandHleCall& resumed) {
+                    resumed.suspend_until([&] { return done; },
+                        [](UserlandHleCall& final_call) { final_call.set_return(53); });
+                });
+            }));
+        kernel->refresh_pending_event_processor_locked(0);
+        assert(selected());
+        poll();
+        assert((candidates == std::vector<std::size_t>{0, 1}));
+        assert(kernel->deliver_pending_event(cpu) == EventDelivery::AdvancedReparked);
+        assert(kernel->deliver_pending_event(sibling) == EventDelivery::NegativeCached);
+        if (race) {
+            std::jthread producer([&] { kernel->invalidate_event_poll(); });
+        }
+        const auto outcome = finish();
+        if (race) {
+            assert(outcome == EventDelivery::ProducerRace);
+            assert(selected());
+            poll();
+            assert(candidates.empty());
+        } else {
+            assert(outcome == EventDelivery::AdvancedReparked);
+            check_clean();
+        }
+        assert(kernel->event_poll_gate().host_deadline() != std::chrono::steady_clock::time_point::max());
+        assert(kernel->needs_event_poll(state.clock.now() + 200, 0));
+        done = true;
+        kernel->note_local_device_timer_transition();
+        complete(53);
+        kernel->advance_time_by(200);
+        assert(selected());
+        poll();
+        assert(deliver(sibling));
+        check_clean();
+    }
+
+    // The second candidate was ready at scan time, negative at delivery,
+    // then released before publication. The first repark is still asleep.
+    {
+        bool first_ready = false, second_ready = true;
+        unsigned first_probes = 0, second_probes = 0;
+        auto& hle = kernel->userland_hle_;
+        assert(hle.run_kernel_operation(cpu, kernel->process_.pid, "first",
+            [&](UserlandHleCall& call) {
+                call.suspend_until([] { return true; }, [&](UserlandHleCall& resumed) {
+                    resumed.suspend_until([&] { ++first_probes; return first_ready; },
+                        [](UserlandHleCall& done) { done.set_return(56); });
+                });
+            }));
+        assert(hle.run_kernel_operation(sibling, kernel->process_.pid, "second",
+            [&](UserlandHleCall& call) {
+                call.suspend_until([&] { ++second_probes; return second_ready; },
+                    [](UserlandHleCall& done) { done.set_return(57); });
+            }));
+        kernel->refresh_pending_event_processor_locked(0);
+        kernel->refresh_pending_event_processor_locked(1);
+        assert(selected());
+        poll();
+        assert((candidates == std::vector<std::size_t>{0, 1}));
+        assert(kernel->deliver_pending_event(cpu) == EventDelivery::AdvancedReparked);
+        assert(second_probes == 1 && !dirty->words[0].load());
+        second_ready = false;
+        assert(kernel->deliver_pending_event(sibling) == EventDelivery::NegativeCached);
+        second_ready = true;
+        const auto publication = kernel->finish_event_poll_delivery();
+        assert(publication.retry == EventDelivery::NegativeCached);
+        assert(first_probes == 1 && second_probes == 3);
+        index.record(0, kernel->event_poll_gate(), publication);
+        const auto negative = index.rearms.negative;
+        assert(selected() && index.rearms.negative == negative + 1);
+        poll();
+        assert(deliver(sibling) && sibling.registers()[0] == 57);
+        first_ready = true;
+        kernel->note_local_device_timer_transition();
+        complete(56);
+        check_clean();
+    }
+    // Remaining positive candidates must not be probed or notified during
+    // their siblings' delivery. Each readiness predicate runs exactly twice.
+    {
+        unsigned probes = 0;
+        for (auto* target : { &cpu, &sibling }) {
+            assert(kernel->userland_hle_.run_kernel_operation(*target, kernel->process_.pid, "batch",
+                [&](UserlandHleCall& call) {
+                    call.suspend_until([&] { ++probes; return true; },
+                        [](UserlandHleCall& done) { done.set_return(58); });
+                }));
+            kernel->refresh_pending_event_processor_locked(target->processor_id());
+        }
+        assert(selected());
+        poll();
+        assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+        assert(kernel->deliver_pending_event(sibling) == EventDelivery::CompletedRunnable);
+        const auto publication = kernel->finish_event_poll_delivery();
+        assert(!publication.retry && probes == 4 && !dirty->words[0].load());
+        const auto self = index.selections.self_rearm;
+        const auto external = index.selections.dirty;
+        // An invalidation between publication and record is producer-owned.
+        std::jthread producer([&] { kernel->invalidate_event_poll(); });
+        producer.join();
+        index.record(0, kernel->event_poll_gate(), publication);
+        assert(selected() && index.selections.self_rearm == self && index.selections.dirty == external + 1);
+        poll();
+        assert(candidates.empty());
+        check_clean();
+    }
+
+    // A ready follow-up still parks once and gets exactly one retry.
+    assert(kernel->userland_hle_.run_kernel_operation(cpu, kernel->process_.pid,
+        "already-ready", [](UserlandHleCall& call) {
+            call.suspend_until([] { return true; }, [](UserlandHleCall& resumed) {
+                resumed.suspend_until([] { return true; },
+                    [](UserlandHleCall& done) { done.set_return(54); });
+            });
+        }));
+    kernel->refresh_pending_event_processor_locked(0);
+    assert(selected());
+    poll();
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::AdvancedReparked);
+    assert(finish() == EventDelivery::AdvancedReparked);
+    const auto ready_rearms = index.rearms.repark;
+    complete(54);
+    assert(index.rearms.repark == ready_rearms + 1);
     check_clean();
 
     // A producer invalidating after the scan and before publication wins,
@@ -1187,12 +1834,12 @@ int main()
             kernel->invalidate_event_poll();
         });
         if (after_removal)
-            assert(kernel->deliver_pending_event(cpu));
+            assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
         release_producer.count_down();
         producer.join();
         if (!after_removal)
-            assert(kernel->deliver_pending_event(cpu));
-        finish(true);
+            assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+        finish();
         assert(kernel->needs_event_poll(0, 0) && selected());
         poll();
         assert(candidates.empty());
@@ -1212,9 +1859,9 @@ int main()
         std::lock_guard lock { state.mach_mutex };
         assert(other->signal_semaphore_state_locked(*sem, false, true, nullptr) == 0);
     });
-    assert(kernel->deliver_pending_event(sibling));
+    assert(kernel->deliver_pending_event(sibling) == EventDelivery::CompletedRunnable);
     signal_waiter.join();
-    finish(true);
+    finish();
     complete(0);
     check_clean();
 
@@ -1223,8 +1870,8 @@ int main()
     timer(1, 0);
     assert(selected());
     poll();
-    assert(kernel->deliver_pending_event(cpu));
-    finish(false);
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
+    assert(finish() == EventDelivery::TopologyChanged);
     assert(selected());
     poll();
     assert(deliver(sibling));
@@ -1271,8 +1918,7 @@ int main()
     assert(selected());
     poll();
     assert(!deliver(cpu));
-    assert(selected());
-    poll();
+    assert(!selected());
     sibling.registers()[0] = port;
     kernel->dispatch_mach_semaphore_trap(sibling, 33);
     complete(darwin::mach::success);

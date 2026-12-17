@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "resource_policy.hpp"
+#include "jit_frame_continuation.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/host_resource_controller.hpp"
@@ -138,6 +139,7 @@ struct Runtime {
     std::shared_ptr<JitCodeCacheReservation> jit_cache_reservation;
     JitCodeCacheClass jit_cache_class { JitCodeCacheClass::Background };
     JitCacheActivity jit_cache_activity;
+    JitFrameContinuation frame_continuation;
     std::optional<std::chrono::steady_clock::time_point> large_slab_eligible_since;
     std::uint64_t last_recycled_code_bytes { };
     bool task_suspended { };
@@ -192,6 +194,9 @@ struct Runtime {
         HostResourceController& host_resources)
     {
         const auto next_epoch = work_epoch.begin_transition();
+        frame_continuation = { };
+        if (kernel)
+            kernel->clear_display_observations();
         if (jit_work_signal)
             jit_work_signal->notify_work();
         if (execution_prepare_task)

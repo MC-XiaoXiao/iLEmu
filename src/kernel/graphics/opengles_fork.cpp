@@ -38,13 +38,13 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 },
-                lease->result ? lease->result->sequence() : 0);
+                lease->result ? lease->result->ticket() : HostCompletionTicket { });
             return;
         } else if (const auto dependency = frame_draw_dependency()) {
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return;
         } else if (!pending_targets_.empty()) {
             await_program_flush(

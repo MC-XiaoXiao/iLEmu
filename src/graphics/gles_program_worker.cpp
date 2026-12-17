@@ -138,7 +138,8 @@ namespace {
     // jobs can use GPU priority between barriers while each backend retains
     // submission order. No kernel, guest memory or SurfaceStore lock crosses
     // into the worker.
-    class ProgramExecutor {
+    class ProgramExecutor final : public HostCompletionSource,
+                                  public std::enable_shared_from_this<ProgramExecutor> {
     public:
         using Scheduling = CommandScheduling;
         explicit ProgramExecutor(bool jit)
@@ -147,7 +148,7 @@ namespace {
             , thread_ { [this] { run(); } }
         {
         }
-        ~ProgramExecutor()
+        ~ProgramExecutor() override
         {
             {
                 std::lock_guard lock { credits_->mutex };
@@ -236,7 +237,7 @@ namespace {
             if (next_sequence_ == 0)
                 throw std::overflow_error { "GLES sequence space exhausted" };
             const auto sequence = next_sequence_;
-            result->assign_sequence(sequence);
+            result->assign_sequence(sequence, weak_from_this());
             std::shared_ptr<const GlesWorkCompletion> previous;
             if (write_target &&
                 !write_target->begin_write(
@@ -324,8 +325,30 @@ namespace {
                 }
                 command = std::move(commands_.front());
                 commands_.pop_front();
+                active_command_ = &command;
             }
             execute_command(command, true);
+            return true;
+        }
+
+        bool watch(std::uint64_t sequence, const std::shared_ptr<HostCompletionWake>& wake) override
+        {
+            std::lock_guard lock { credits_->mutex };
+            // Commands from different domains may execute out of FIFO order.
+            // Look up the actual live command, never a high-water mark.
+            auto* command = active_command_;
+            if (!command || command->sequence != sequence) {
+                const auto found = std::find_if(commands_.begin(), commands_.end(),
+                    [sequence](const auto& queued) { return queued.sequence == sequence; });
+                if (found == commands_.end())
+                    return false;
+                command = &*found;
+            }
+            auto& wakes = command->wakes;
+            wakes.erase(std::remove_if(wakes.begin(), wakes.end(),
+                            [](const auto& entry) { return entry.expired(); }),
+                wakes.end());
+            wakes.emplace_back(wake);
             return true;
         }
 
@@ -466,6 +489,9 @@ namespace {
             std::function<void(std::shared_ptr<const GlesWorkCompletion>)> execute;
             Scheduling scheduling;
             std::shared_ptr<const GlesWorkCompletion> previous_writer;
+            // Most commands have at most one observer. Keep its registration
+            // inline so the queue mutex need not span a heap allocation.
+            boost::container::small_vector<std::weak_ptr<HostCompletionWake>, 1> wakes { };
         };
         void run()
         {
@@ -527,6 +553,7 @@ namespace {
                     }
                     command = std::move(*selected);
                     commands_.erase(selected);
+                    active_command_ = &command;
                     if (burst_ && commands_.empty() && !stopping_)
                         activity = activity_counter_.load(std::memory_order_relaxed);
                 }
@@ -555,6 +582,7 @@ namespace {
             command.scheduling.domain.reset();
             {
                 std::unique_lock lock { credits_->mutex };
+                active_command_ = nullptr;
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                     : std::min_element(commands_.begin(), commands_.end(),
                           [](const auto& left, const auto& right) {
@@ -567,6 +595,9 @@ namespace {
                     wake_worker_locked(lock);
                 }
             }
+            for (const auto& weak : command.wakes)
+                if (const auto wake = weak.lock())
+                    wake->notify();
             notify_completion();
         }
 
@@ -628,6 +659,8 @@ namespace {
         std::shared_ptr<Credits> credits_;
         std::condition_variable available_;
         std::deque<Command> commands_;
+        // The worker and copy assist are mutually exclusive under credits_.
+        Command* active_command_ { };
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };
         bool waiting_ { }, assisting_ { }, wake_sent_ { };
@@ -1654,13 +1687,12 @@ void GlesProgramWorker::retire_issuer(std::size_t issuer)
     state_->epochs.erase(issuer);
     state_->errors.erase(issuer);
 }
-std::uint64_t GlesProgramWorker::issuer_boundary(std::size_t issuer) const
+HostCompletionTicket GlesProgramWorker::issuer_boundary(std::size_t issuer) const
 {
-    std::uint64_t boundary = 0;
-    for (const auto& entry : state_->pending)
-        if (entry.issuer == issuer && state_->current(issuer, entry.epoch))
-            boundary = entry.sequence;
-    return boundary;
+    for (auto it = state_->pending.rbegin(); it != state_->pending.rend(); ++it)
+        if (it->issuer == issuer && state_->current(issuer, it->epoch))
+            return it->result->ticket();
+    return { };
 }
 bool GlesProgramWorker::issuer_ready(
     std::size_t issuer, std::uint64_t through) const

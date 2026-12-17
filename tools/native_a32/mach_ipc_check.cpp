@@ -150,7 +150,7 @@ int main()
     r[2] = 24;
     kernel->dispatch_mach_message(sender, std::nullopt);
     assert(r[0] == 0 && state.mach_message_count_locked(object) == 0);
-    assert(kernel->deliver_pending_event(cpu));
+    assert(kernel->deliver_pending_event(cpu) == EventDelivery::CompletedRunnable);
     assert(cpu.registers()[0] == 0 && kernel->pending_mach_receives_.empty());
     assert(memory->read32(target + 20) == id);
 

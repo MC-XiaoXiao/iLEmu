@@ -63,6 +63,11 @@ public:
         return (program_renderer_ && program_renderer_->has_pending_work()) ||
                !pending_frame_draws_.empty() || sync_lease_ != nullptr;
     }
+    [[nodiscard]] bool needs_background_poll() const noexcept
+    {
+        return (program_renderer_ && program_renderer_->has_pending_work()) ||
+            !pending_frame_draws_.empty() || (sync_lease_ && sync_lease_->cancelled);
+    }
     void service_graphics_completions(bool process_live = true);
     void cancel_pending_work(std::optional<std::size_t> processor = std::nullopt);
     [[nodiscard]] bool fork_preparation_required() const;

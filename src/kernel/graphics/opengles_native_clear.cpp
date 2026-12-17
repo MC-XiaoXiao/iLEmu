@@ -396,7 +396,7 @@ try {
         return;
     }
     call.suspend_for_host([result] { return result->ready(); },
-        std::move(complete), result->sequence());
+        std::move(complete), result->ticket());
 } catch (const std::bad_alloc&) {
     pending->lease->cancelled = true;
     set_gl_error(call, gles_abi::out_of_memory);

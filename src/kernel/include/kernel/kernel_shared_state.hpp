@@ -1064,6 +1064,9 @@ struct KernelSharedState {
         // a bounded scheduler lease; it is not exposed to the guest and does
         // not affect VSync messages, deadlines, or callback semantics.
         std::optional<std::uint32_t> last_callback_processor;
+        std::uint32_t callback_thread_object { };
+        std::uint64_t callback_image_epoch { };
+        std::chrono::steady_clock::time_point callback_started { };
         // The receive can complete synchronously inside mach_msg while its
         // Guest thread is already running, bypassing the host polling wake
         // path. Retain that exact processor and notification sequence until
@@ -2211,6 +2214,62 @@ struct KernelSharedState {
         std::make_shared<DarwinPsynchRuntime>()
     };
 
+    // Callback observations and thread/object associations share mach_mutex.
+    [[nodiscard]] std::uint32_t display_thread_object_locked(
+        std::uint32_t pid, std::uint32_t processor) const
+    {
+        const auto task = task_thread_port_objects.find(pid);
+        if (task == task_thread_port_objects.end())
+            return 0;
+        const auto thread = task->second.find(processor);
+        return thread == task->second.end() ? 0 : thread->second;
+    }
+
+    [[nodiscard]] std::uint64_t display_image_epoch_locked(std::uint32_t pid) const
+    {
+        const auto events = process_kevent_states.find(pid);
+        return events == process_kevent_states.end() ? 0 : events->second.exec_generation;
+    }
+
+    [[nodiscard]] bool display_callback_current_locked(const IOKitDisplayVSync& registration) const
+    {
+        return registration.last_callback_processor && registration.callback_thread_object &&
+            registration.callback_image_epoch == display_image_epoch_locked(registration.owner_pid) &&
+            registration.callback_thread_object == display_thread_object_locked(
+                registration.owner_pid, *registration.last_callback_processor);
+    }
+
+    void clear_display_observations_locked(std::uint32_t pid,
+        std::optional<std::uint32_t> processor = { })
+    {
+        for (auto& [connection, registration] : iokit_display_vsync) {
+            if (registration.owner_pid != pid)
+                continue;
+            if (!processor || registration.last_callback_processor == processor) {
+                registration.last_callback_processor.reset();
+                registration.callback_thread_object = 0;
+            }
+            if (!processor || registration.last_receiver_processor == processor) {
+                registration.last_receiver_processor.reset();
+                registration.last_receiver_thread_object = 0;
+            }
+        }
+    }
+
+    void begin_display_callback_locked(IOKitDisplayVSync& registration,
+        std::uint32_t processor, std::uint64_t sequence)
+    {
+        // No replay, slot reuse or registration ordering change may renew
+        // the lease or take ownership of a retired sequence.
+        if (sequence <= registration.callback_sequence)
+            return;
+        registration.callback_sequence = sequence;
+        registration.last_callback_processor = processor;
+        registration.callback_thread_object = display_thread_object_locked(registration.owner_pid, processor);
+        registration.callback_image_epoch = display_image_epoch_locked(registration.owner_pid);
+        registration.callback_started = std::chrono::steady_clock::now();
+    }
+
     // The caller holds mach_mutex. Observe only the boundary executed by the
     // firmware callback; no host-generated callback or payload interpretation
     // participates in this bookkeeping.
@@ -2227,7 +2286,6 @@ struct KernelSharedState {
                     framebuffer_refcon) {
                 continue;
             }
-            registration.last_callback_processor = processor_id;
             // Prefer the exact successfully received notification. A later
             // pulse may already be queued after this message left the Mach
             // queue; retiring registration.sequence here would hide that newer
@@ -2236,8 +2294,8 @@ struct KernelSharedState {
                 registration.receiver_sequence > registration.callback_sequence
                     ? registration.receiver_sequence
                     : registration.sequence;
-            registration.callback_sequence = std::min(registration.sequence,
-                std::max(registration.callback_sequence, completed_sequence));
+            begin_display_callback_locked(registration, processor_id,
+                std::min(registration.sequence, completed_sequence));
             observed_sequence = registration.callback_sequence;
         }
         return observed_sequence;
@@ -2266,9 +2324,8 @@ struct KernelSharedState {
                 registration.callback_sequence) {
                 continue;
             }
-            registration.last_callback_processor = processor_id;
-            registration.callback_sequence = std::min(registration.sequence,
-                registration.receiver_sequence);
+            begin_display_callback_locked(registration, processor_id,
+                std::min(registration.sequence, registration.receiver_sequence));
             advanced_sequence = registration.callback_sequence;
         }
         return advanced_sequence;

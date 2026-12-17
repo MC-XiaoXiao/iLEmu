@@ -602,7 +602,7 @@ void MobileFramebufferHle::await_native_layers(
             } catch (...) {
                 finish_swap(resumed, pending->lease, SubmissionResult::Failed);
             }
-        }, result->sequence());
+        }, result->ticket());
 }
 
 void MobileFramebufferHle::publish_native_scanout(UserlandHleCall& call)

@@ -257,7 +257,7 @@ void Mbx2dHle::enter_graphics_call(UserlandHleCall& call,
         call.suspend_for_host([lease] { return lease->ready(); },
             [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
                 enter_graphics_call(resumed, handler, captured);
-            }, lease->result ? lease->result->sequence() : 0);
+            }, lease->result ? lease->result->ticket() : HostCompletionTicket { });
         return;
     }
     sync_lease_.reset();
@@ -297,7 +297,7 @@ void Mbx2dHle::enter_graphics_call(UserlandHleCall& call,
                     UserlandHleCall& resumed) {
                     lease->consume();
                     enter_graphics_call(resumed, handler, true);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return;
         }
     }
@@ -1571,9 +1571,9 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
             transformed_region.source_x);
         const auto destination_offset =
             static_cast<std::size_t>(y * transformed_region.width);
-        std::copy_n(transformed->begin() + source_offset,
+        std::copy_n(transformed->data() + source_offset,
             static_cast<std::size_t>(transformed_region.width),
-            clipped.begin() + destination_offset);
+            clipped.data() + destination_offset);
     }
     if (cpu) {
         write_cpu_draw(call, std::move(cpu),

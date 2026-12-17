@@ -1818,10 +1818,7 @@ void EmulatorSession::run()
     std::optional<XnuThreadId> display_urgent_thread;
     std::optional<XnuThreadId> display_urgent_receiver_thread;
     std::optional<XnuThreadId> display_yielded_thread;
-    std::optional<XnuThreadId> display_inflight_callback_thread;
-    std::uint64_t display_inflight_callback_sequence { };
-    std::optional<std::chrono::steady_clock::time_point>
-        display_inflight_callback_deadline;
+    JitFrameYield frame_yield;
     std::optional<std::chrono::steady_clock::time_point>
         display_urgent_lease_deadline;
     std::optional<std::chrono::steady_clock::time_point>
@@ -2013,6 +2010,7 @@ void EmulatorSession::run()
                 }
                 runtime_ptr->kernel->clear_thread_io_policy(processor);
                 runtime_ptr->kernel->retire_thread_continuations(processor);
+                runtime_ptr->frame_continuation.retire(processor);
                 guest_execution_policy.forget(
                     XnuThreadId { pid, static_cast<std::uint32_t>(processor) });
                 guest_parallelism_policy.forget(
@@ -4082,6 +4080,12 @@ void EmulatorSession::run()
                 // last processor observed at the real callback boundary.
                 const auto display =
                     runtime->kernel->display_vsync_scheduling_snapshot();
+                if (display_urgent_thread && display.callback != display_urgent_thread->thread &&
+                    display.dependency != display_urgent_thread->thread &&
+                    std::ranges::none_of(display.inflight, [&](const auto& frame) {
+                        return frame.processor == display_urgent_thread->thread;
+                    }))
+                    display_urgent_thread.reset();
                 if (const auto processor = display.dependency; processor) {
                     display_receive_pending = true;
                     const XnuThreadId receiver_thread { *display_urgent_process,
@@ -4161,8 +4165,6 @@ void EmulatorSession::run()
         const auto poll_now = initial_runtime->kernel->current_absolute_time();
         const auto poll_host_now_ns = native_a32 ? 0 :
             EventPollGate::host_ns(std::chrono::steady_clock::now());
-        std::optional<std::pair<XnuThreadId, std::uint64_t>>
-            completed_display_graphics;
         // A generation is visible to kernel caches before its last dirty bit
         // is published. In that gap visit every task regardless of the bits.
         const bool full_poll = native_a32 || poll_list_changed || receivers_changed ||
@@ -4196,14 +4198,12 @@ void EmulatorSession::run()
                     ? runtime->kernel->display_vsync_receiver_processor()
                     : std::nullopt;
             using PollMode = CompatibilityKernel::PollMode;
-            runtime->kernel->pending_event_poll_candidates(pending_event_candidates,
+            const auto scan = runtime->kernel->pending_event_poll_candidates(pending_event_candidates,
                 !native_a32 ? PollMode::Jit :
                 runtime_slot == 0 ? PollMode::Shared : PollMode::Local, file_changed);
-            bool all_delivered = true;
             for (const auto processor : pending_event_candidates) {
                 if (processor >= runtime->cpus->size() ||
                     !runtime->allocated[processor]) {
-                    all_delivered = false;
                     continue;
                 }
                 const XnuThreadId thread { runtime->kernel->process().pid,
@@ -4212,10 +4212,14 @@ void EmulatorSession::run()
                 const auto delivered_display_vsync =
                     display_vsync_receiver &&
                     *display_vsync_receiver == processor;
-                std::uint64_t completed_graphics_sequence { };
-                if (runtime->kernel->deliver_pending_event(waiting_cpu,
-                        runtime == display_scanout_owner
-                            ? &completed_graphics_sequence : nullptr)) {
+                auto& continuation = runtime->frame_continuation;
+                const auto ticket = continuation.waiting(processor)
+                    ? runtime->kernel->host_wait_ticket(processor) : HostCompletionTicket { };
+                const auto delivery = runtime->kernel->deliver_pending_event(waiting_cpu);
+                if (continuation.waiting(processor))
+                    continuation.delivered(processor, ticket, delivery,
+                        runtime->kernel->host_wait_ticket(processor));
+                if (delivery == EventDelivery::CompletedRunnable) {
                     // Exception replies and failed signal-frame copyout can
                     // terminate a task during continuation completion. Retire
                     // it before selecting a dead queue head with live peers.
@@ -4223,7 +4227,6 @@ void EmulatorSession::run()
                         scheduler.remove_process(thread.process);
                         guest_execution_policy.forget_process(thread.process);
                         guest_parallelism_policy.forget_process(thread.process);
-                        all_delivered = false;
                         break;
                     }
                     if (delivered_display_vsync) {
@@ -4261,14 +4264,6 @@ void EmulatorSession::run()
                     if (!native_a32 && made_runnable &&
                         scheduler.host_continuation_allowed(thread))
                         guest_execution_policy.host_completed(thread);
-                    if (made_runnable && completed_graphics_sequence != 0U) {
-                        const auto display =
-                            runtime->kernel->display_vsync_scheduling_snapshot();
-                        if (display.inflight_callback &&
-                            display.inflight_callback->first == processor)
-                            completed_display_graphics = std::pair {
-                                thread, display.inflight_callback->second };
-                    }
                     if (made_runnable && delivered_input &&
                         (native_a32 || delivered_input->physical_sequence)) {
                         // A just-delivered input event is a generic interactive
@@ -4283,14 +4278,12 @@ void EmulatorSession::run()
                             performance_counters().record_diagnostic_input_runnable(
                                 *sequence, thread.process, thread.thread);
                     }
-                } else {
-                    all_delivered = false;
                 }
             }
             if (!native_a32) {
-                if (!pending_event_candidates.empty())
-                    runtime->kernel->finish_event_poll_delivery(all_delivered);
-                poll_index.record(runtime_slot, runtime->kernel->event_poll_gate());
+                const auto outcome = pending_event_candidates.empty()
+                    ? scan : runtime->kernel->finish_event_poll_delivery();
+                poll_index.record(runtime_slot, runtime->kernel->event_poll_gate(), outcome);
             }
         }
         serial_phase.detail("event-poll-and-delivery");
@@ -4487,59 +4480,49 @@ void EmulatorSession::run()
             }
         }
         serial_phase.checkpoint(PerfLatencyKind::RuntimeDispatch);
+        // Event delivery may have advanced NotifyFunc or SwapEnd. Validate
+        // the parked identity on every decision, including after an epoch
+        // retry. An unrelated submission cannot renew or retire this lease.
+        const auto dispatch_now = dispatch_clock();
+        std::optional<XnuThreadId> display_inflight_callback_thread;
+        std::optional<XnuThreadId> frame_continuation_thread;
+        const auto frame_now = std::chrono::steady_clock::now();
+        if (const auto yielded = frame_yield.issuer()) {
+            if (auto* owner = runtime_index.find(yielded->process); owner && !owner->kernel->process().exited)
+                frame_yield.observe(owner->kernel->display_vsync_scheduling_snapshot());
+            else
+                frame_yield = { };
+        }
+        const auto observe_frame = [&](Runtime& runtime, const auto& display) {
+            auto& continuation = runtime.frame_continuation;
+            const auto current = continuation.observe(display, frame_now);
+            const auto pid = runtime.kernel->process().pid;
+            if (current && display_urgent_process == pid)
+                display_inflight_callback_thread = XnuThreadId { pid, static_cast<std::uint32_t>(*current) };
+            if (!native_a32 && !frame_continuation_thread) {
+                if (const auto resumed = continuation.preferred())
+                    frame_continuation_thread = XnuThreadId { pid, static_cast<std::uint32_t>(*resumed) };
+            }
+        };
         const auto display_dispatch_snapshot = [&]() {
             if (display_urgent_process) {
                 if (auto* runtime = runtime_index.find(*display_urgent_process);
-                    runtime && !runtime->kernel->process().exited)
-                    return runtime->kernel->display_vsync_scheduling_snapshot();
+                    runtime && !runtime->kernel->process().exited) {
+                    auto display = runtime->kernel->display_vsync_scheduling_snapshot();
+                    observe_frame(*runtime, display);
+                    return display;
+                }
             }
             return CompatibilityKernel::DisplayVSyncSchedulingSnapshot {};
         }();
-        const auto display_callback_pending =
-            display_dispatch_snapshot.callback_pending;
-        // Event delivery above may have advanced NotifyFunc or SwapEnd. Use a
-        // fresh snapshot here, then retain it through this read-only selection.
-        const auto observed_inflight_callback =
-            [&]() -> std::optional<std::pair<XnuThreadId, std::uint64_t>> {
-            if (display_urgent_process && display_dispatch_snapshot.inflight_callback) {
-                const auto& [processor, sequence] =
-                    *display_dispatch_snapshot.inflight_callback;
-                return std::pair {
-                    XnuThreadId { *display_urgent_process,
-                        static_cast<std::uint32_t>(processor) },
-                    sequence };
-            }
-            return std::nullopt;
-        }();
-        if (!observed_inflight_callback) {
-            display_inflight_callback_thread.reset();
-            display_inflight_callback_sequence = 0U;
-            display_inflight_callback_deadline.reset();
-        } else if (!display_inflight_callback_thread ||
-                   *display_inflight_callback_thread !=
-                       observed_inflight_callback->first ||
-                   display_inflight_callback_sequence !=
-                       observed_inflight_callback->second) {
-            display_inflight_callback_thread =
-                observed_inflight_callback->first;
-            display_inflight_callback_sequence =
-                observed_inflight_callback->second;
-            // SwapEnd normally retires this ownership within one display
-            // period. Keep a bounded safety lease so a firmware callback that
-            // elects not to submit cannot retain host preference indefinitely.
-            display_inflight_callback_deadline =
-                dispatch_clock() +
-                std::chrono::milliseconds { 100 };
-        }
-        const auto display_inflight_callback_active =
-            display_inflight_callback_thread &&
-            display_inflight_callback_deadline &&
-            dispatch_clock() < *display_inflight_callback_deadline;
+        const auto display_callback_pending = display_dispatch_snapshot.callback_pending;
+        const bool display_inflight_callback_active = display_inflight_callback_thread.has_value();
         const auto display_callback_work_active =
             display_receive_pending || display_callback_pending ||
             display_inflight_callback_active;
         if (!display_callback_work_active)
             display_yielded_thread.reset();
+        const auto yielded_thread = frame_yield.issuer() ? frame_yield.issuer() : display_yielded_thread;
         if (performance_counters().cpu_source_diagnostics_enabled() &&
             display_callback_pending) {
             const auto now = std::chrono::steady_clock::now();
@@ -4583,7 +4566,6 @@ void EmulatorSession::run()
                       debug_request->thread->process,
                       debug_request->thread->thread - 1U } }
                 : std::nullopt;
-        const auto dispatch_now = dispatch_clock();
         const auto foreground = initial_runtime->kernel->foreground_activity();
         if (!native_a32) {
             if (lane_policy.host_mapped)
@@ -4664,14 +4646,21 @@ void EmulatorSession::run()
             const auto display = display_urgent_process == pid
                 ? display_dispatch_snapshot
                 : runtime.kernel->display_vsync_scheduling_snapshot();
+            if (!native_a32 && display_urgent_process != pid)
+                observe_frame(runtime, display);
             if (native_a32)
                 prefer_runnable(display.preceding_receiver);
             if (!frame_dependency_thread)
                 prefer_runnable(display.dependency);
             if (!frame_dependency_thread && display.callback_pending)
                 prefer_runnable(display.callback);
-            if (!frame_dependency_thread && follow_inflight && display.inflight_callback)
-                prefer_runnable(display.inflight_callback->first);
+            if (!frame_dependency_thread && follow_inflight) {
+                if (native_a32 && !display.inflight.empty())
+                    prefer_runnable(display.inflight.front().processor);
+                else if (display_inflight_callback_thread &&
+                    display_inflight_callback_thread->process == pid && !frame_continuation_thread)
+                    prefer_runnable(display_inflight_callback_thread->thread);
+            }
         };
         const bool interacting = interaction_generation != 0U &&
             dispatch_now - last_input_dispatch < std::chrono::milliseconds { 300 };
@@ -4754,6 +4743,14 @@ void EmulatorSession::run()
                     std::span<const std::uint32_t> { providers });
             }
         }
+        if (!ipc_dependency_thread && frame_continuation_thread &&
+            frame_continuation_thread->process != foreground.process) {
+            if (auto* issuer = runtime_index.find(frame_continuation_thread->process)) {
+                issuer->kernel->queued_mach_dependency_providers(providers);
+                ipc_dependency_thread = scheduler.oldest_runnable_thread(
+                    std::span<const std::uint32_t> { providers });
+            }
+        }
         if (boost_ui && !ipc_dependency_thread && display_scanout_owner &&
             scheduler.process_runnable_count(
                 display_scanout_owner->kernel->process().pid) == 0U) {
@@ -4771,22 +4768,6 @@ void EmulatorSession::run()
         }
         const auto host_continuation = native_a32 || !lane_policy.host_mapped
             ? std::nullopt : guest_execution_policy.host_continuation(scheduler, dispatch_now);
-        // The old implementation turn can expire while the renderer works.
-        // Give its exact frame issuer one bounded handoff after completion.
-        if (!frame_dependency_thread && completed_display_graphics &&
-            display_scanout_owner) {
-            const auto& [thread, sequence] = *completed_display_graphics;
-            if (host_continuation != thread &&
-                display_scanout_owner->kernel->process().pid == thread.process) {
-                const auto display = display_urgent_process == thread.process
-                    ? display_dispatch_snapshot
-                    : display_scanout_owner->kernel->display_vsync_scheduling_snapshot();
-                if (display.inflight_callback &&
-                    display.inflight_callback->first == thread.thread &&
-                    display.inflight_callback->second == sequence)
-                    frame_dependency_thread = thread;
-            }
-        }
         auto dispatch_active_process = active_process;
         if (native_a32 && !dispatch_active_process && display_scanout_owner &&
             !display_scanout_owner->kernel->process().exited &&
@@ -4816,7 +4797,7 @@ void EmulatorSession::run()
         if (protect_frame) {
             const auto critical = [&](XnuThreadId thread) {
                 const auto* runtime = runtime_index.find(thread.process);
-                return runtime && thread != display_yielded_thread && lane_role(*runtime).critical();
+                return runtime && thread != yielded_thread && lane_role(*runtime).critical();
             };
             for (std::size_t processor = 0; processor < guest_processor_count; ++processor) {
                 frame_preference = scheduler.peek_matching_for_processor(processor, critical);
@@ -4834,9 +4815,10 @@ void EmulatorSession::run()
             .realtime_receiver_thread =
                 display_lease_expired ? std::nullopt : display_urgent_receiver_thread,
             .realtime_yielded_thread = native_a32
-                ? native_event_yielded_thread : display_yielded_thread,
+                ? native_event_yielded_thread : yielded_thread,
             .realtime_inflight_thread = display_inflight_callback_thread,
             .frame_dependency_thread = frame_dependency_thread,
+            .frame_continuation_thread = frame_continuation_thread,
             .input_target_thread = input_preferred_thread,
             .queued_input_thread = queued_input_thread,
             .ipc_dependency_thread = ipc_dependency_thread,
@@ -4983,6 +4965,8 @@ void EmulatorSession::run()
                 if (!ordinary_head)
                     continue;
                 const auto eligible = [&](XnuThreadId thread) {
+                    if (thread == yielded_thread)
+                        return false;
                     const auto* runtime = runtime_index.find(thread.process);
                     if (!runtime)
                         return false;
@@ -5524,6 +5508,7 @@ void EmulatorSession::run()
             const auto& slice_result = prepared.execution.result;
             const auto thread = prepared.scheduled.thread;
             // Only actual service by a different thread honors the callback's yield.
+            frame_yield.executed(thread, slice_result.ticks_consumed);
             if (display_yielded_thread && *display_yielded_thread != thread &&
                 slice_result.ticks_consumed != 0)
                 display_yielded_thread.reset();
@@ -5707,6 +5692,11 @@ void EmulatorSession::run()
                     result.reason, Dynarmic::HaltReason::UserDefined5)) {
                 completion = runtime.kernel->thread_awaits_host(index)
                     ? XnuSliceCompletion::HostAwait : XnuSliceCompletion::Block;
+                if (!native_a32 && completion == XnuSliceCompletion::HostAwait) {
+                    const auto display = runtime.kernel->display_vsync_scheduling_snapshot();
+                    runtime.frame_continuation.park(display, index,
+                        runtime.kernel->host_wait_ticket(index), std::chrono::steady_clock::now());
+                }
             } else if (Dynarmic::Has(
                            result.reason, Dynarmic::HaltReason::UserDefined6) &&
                        runtime.pending_exec) {
@@ -5884,10 +5874,15 @@ void EmulatorSession::run()
                       << static_cast<std::uint64_t>(result.reason);
                 throw std::runtime_error { error.str() };
             }
+            if (!native_a32 && completion == XnuSliceCompletion::Yield &&
+                (runtime.frame_continuation.resumed(index) ||
+                    display_inflight_callback_thread == scheduled->thread)) {
+                frame_yield.record(scheduled->thread, runtime.kernel->display_vsync_scheduling_snapshot());
+            }
             if (native_a32 && completion == XnuSliceCompletion::Yield) {
                 native_event_yielded_thread = scheduled->thread;
             } else if (completion == XnuSliceCompletion::Yield &&
-                display_callback_work_active &&
+                frame_yield.issuer() != scheduled->thread && display_callback_work_active &&
                 ((display_urgent_thread &&
                      *display_urgent_thread == scheduled->thread) ||
                     (display_urgent_receiver_thread &&
@@ -5895,12 +5890,8 @@ void EmulatorSession::run()
                     (display_inflight_callback_thread &&
                         *display_inflight_callback_thread ==
                             scheduled->thread))) {
-                // thread_switch is an explicit Guest request for another
-                // runnable dependency to make progress. Suppress this source
-                // for one host selection instead of either immediately
-                // reselecting it (which can spin) or discarding all callback
-                // ownership (which can starve the pending VSync behind
-                // unrelated cold-start work).
+                // A receiver can yield before any frame has begun. Keep
+                // this short-lived handoff separate from a frame yield.
                 display_yielded_thread = scheduled->thread;
             }
             if (!scheduler_completed) {
@@ -6023,9 +6014,6 @@ void EmulatorSession::run()
             display_urgent_thread.reset();
             display_urgent_receiver_thread.reset();
             display_yielded_thread.reset();
-            display_inflight_callback_thread.reset();
-            display_inflight_callback_sequence = 0U;
-            display_inflight_callback_deadline.reset();
             display_urgent_lease_deadline.reset();
         }
         // The coordinator has collected every submitted Guest slice and
@@ -7694,10 +7682,16 @@ void EmulatorSession::run()
             stopped_guest.jit_executor_local_peak_bytes;
         final_snapshot.jit_cache_slots = stopped_guest.jit_cache_slots;
         const auto& polls = poll_index.selections;
+        const auto& rearms = poll_index.rearms;
         output.line(format_performance_summary(final_snapshot) +
             " poll-select=" + std::to_string(polls.full) + "/" + std::to_string(polls.dirty) +
             "/" + std::to_string(polls.epoch) + "/" + std::to_string(polls.deadline) +
             "/" + std::to_string(polls.self_rearm) +
+            " poll-rearm-reason=repark:" + std::to_string(rearms.repark) +
+            "/negative:" + std::to_string(rearms.negative) +
+            "/topology:" + std::to_string(rearms.topology) +
+            "/race:" + std::to_string(rearms.race) +
+            "/other:" + std::to_string(rearms.other) +
             " interactive-pairs=" + std::to_string(lane_policy.pairs) + "/" +
             std::to_string(lane_policy.late_pairs) + "/" + std::to_string(lane_policy.backoffs));
     }

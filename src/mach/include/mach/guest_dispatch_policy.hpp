@@ -33,6 +33,7 @@ struct GuestDispatchObservation {
     // Exact foreground frame receiver or compositor returning from a
     // completed host operation for its current frame.
     std::optional<XnuThreadId> frame_dependency_thread;
+    std::optional<XnuThreadId> frame_continuation_thread { };
     std::optional<XnuThreadId> input_target_thread;
     std::optional<XnuThreadId> queued_input_thread;
     std::optional<XnuThreadId> ipc_dependency_thread;
