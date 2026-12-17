@@ -152,9 +152,11 @@ namespace {
         [[nodiscard]] ArmUnpredictableInstructionPolicy
         unpredictable_instruction_policy() const noexcept override
         {
+            // Both armv7 and armv7s firmware use SP as a general register
+            // in frame-pointer epilogues and indexed transfers.
             return kind_ == ArmCpuModelKind::CortexA8
                        ? ArmUnpredictableInstructionPolicy::CortexA8
-                       : ArmUnpredictableInstructionPolicy::Strict;
+                       : ArmUnpredictableInstructionPolicy::ThumbStackPointer;
         }
 
         [[nodiscard]] std::uint32_t ticks_per_second() const noexcept override

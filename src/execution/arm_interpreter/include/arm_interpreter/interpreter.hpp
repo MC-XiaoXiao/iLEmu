@@ -20,7 +20,7 @@ public:
         const RunRequest&, ExecutorContext&, std::uint64_t instruction_limit,
         std::uint64_t ticks_consumed = 0);
 
-    // Native fallback may execute within one blocked instruction page.
+    // Native fallback stays within the caller's authorized instruction region.
     RunResult run_page(CpuThreadState&, InstructionSource&, InstructionRegion,
         std::chrono::steady_clock::time_point deadline, StopRequests&);
 
@@ -42,6 +42,7 @@ private:
         InstructionRegion region;
         StopRequests& stops;
     };
+    template<bool assisted>
     static RunResult run_slice_impl(CpuThreadState&, InstructionSource&,
         const RunRequest&, ExecutorContext&, std::uint64_t instruction_limit,
         std::uint64_t ticks_consumed, const PageSlice*);

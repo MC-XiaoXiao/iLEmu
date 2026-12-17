@@ -35,7 +35,16 @@ enum class ArmCpuModelKind : std::uint8_t {
 enum class ArmUnpredictableInstructionPolicy : std::uint8_t {
     Strict,
     CortexA8,
+    // Accept Thumb-2 SP operands without assuming the A8's NEON write order.
+    ThumbStackPointer,
 };
+
+[[nodiscard]] constexpr bool permits_thumb_stack_pointer(
+    ArmUnpredictableInstructionPolicy policy) noexcept
+{
+    return policy == ArmUnpredictableInstructionPolicy::CortexA8 ||
+           policy == ArmUnpredictableInstructionPolicy::ThumbStackPointer;
+}
 
 // Darwin CPUFAMILY values, also published at commpage +0x80 for the
 // firmware's memory-routine resolvers (mach/machine.h).

@@ -78,12 +78,13 @@ namespace {
 
 struct ArmInterpreter::PageCache {
     struct Entry {
-        std::uint32_t pc, bits;
+        std::uint32_t bits;
         unsigned it;
         bool thumb;
         std::optional<arm::Instruction> decoded;
     };
-    std::array<Entry, 512> entries {};
+    static constexpr unsigned index_bits = 9;
+    std::array<Entry, 1U << index_bits> entries {};
     std::shared_ptr<const CodeIdentity> identity;
     Profiles profiles {};
 
@@ -118,7 +119,7 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
     InstructionSource& source, const RunRequest& request, ExecutorContext& context,
     std::uint64_t instruction_limit, std::uint64_t ticks_consumed)
 {
-    return run_slice_impl(state, source, request, context, instruction_limit,
+    return run_slice_impl<false>(state, source, request, context, instruction_limit,
         ticks_consumed, nullptr);
 }
 
@@ -131,9 +132,10 @@ RunResult ArmInterpreter::run_page(CpuThreadState& state, InstructionSource& sou
     const PageSlice slice { *page_cache_, region, stops };
     const RunRequest request { .tick_budget = UINT64_MAX, .deadline = deadline,
         .block_end_pc = std::nullopt };
-    return run_slice_impl(state, source, request, context_, 128, 0, &slice);
+    return run_slice_impl<true>(state, source, request, context_, 128, 0, &slice);
 }
 
+template<bool assisted>
 RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
     InstructionSource& source, const RunRequest& request, ExecutorContext& context,
     std::uint64_t instruction_limit, std::uint64_t ticks_consumed, const PageSlice* page)
@@ -142,10 +144,20 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
     RunResult result;
     result.ticks_consumed = ticks_consumed;
     std::uint64_t instructions = 0;
-    const auto profiles = page ? page->cache.bind(source) : Profiles::read(source);
+    const auto profiles = assisted ? page->cache.bind(source) : Profiles::read(source);
     const bool mixed_timing = source.supports_mixed_instruction_timing();
     std::unique_ptr<InstructionLease> lease;
     std::optional<InstructionRegion> leased_region;
+    // Page tables are borrowed for one code lease. Keep checked accesses,
+    // which can change the VM, on the existing release-and-reacquire path.
+    std::optional<DirectMemory> leased_memory;
+    const auto direct_view = [&](MemoryAccess& memory) {
+        if (!assisted || !lease)
+            return memory.direct_memory();
+        if (!leased_memory)
+            leased_memory = memory.direct_memory();
+        return *leased_memory;
+    };
     bool leased_thumb = false;
     unsigned leased_instructions = 0;
     for (;;) {
@@ -153,19 +165,19 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         result.instruction.reset();
         result.memory_fault.reset();
         result.reason = context.stops.consume();
-        if (page)
+        if constexpr (assisted)
             result.reason = result.reason | page->stops.consume();
-        if (!page && result.ticks_consumed >= request.tick_budget &&
+        if (!assisted && result.ticks_consumed >= request.tick_budget &&
             request.mode != ExecutionMode::SingleStep)
             result.reason = result.reason | StopReason::TickBudget;
         const bool timed = request.deadline != std::chrono::steady_clock::time_point::max();
-        if (((page || timed) && GuestCooperationScope::requested()) ||
-            (timed && (!page || instructions % 8 == 0) &&
+        if (((assisted || timed) && GuestCooperationScope::requested()) ||
+            (timed && (!assisted || instructions % 8 == 0) &&
                 std::chrono::steady_clock::now() >= request.deadline))
             result.reason = result.reason | StopReason::HostDeadline;
         if (result.reason != StopReason::None)
             return result;
-        if (instructions == instruction_limit || (page &&
+        if (instructions == instruction_limit || (assisted &&
                 (result.pc < page->region.begin || result.pc >= page->region.end)))
             return result;
         const bool thumb = (state.cpsr & 0x20U) != 0;
@@ -181,12 +193,21 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         }
         // Reuse the source's existing pinned, inspectable view. Bound each
         // lease so a register-only loop also releases pending memory writers.
-        const bool reuse = lease && leased_region && leased_instructions < 32 &&
-            (thumb == leased_thumb || mixed_timing) &&
-            result.pc >= leased_region->begin &&
+        const bool can_continue = lease && leased_region && leased_instructions < 32 &&
+            (thumb == leased_thumb || mixed_timing);
+        if (assisted && can_continue &&
+            (result.pc < leased_region->begin || result.pc >= leased_region->end)) {
+            // A branch between denied pages can stay in the same lease only
+            // when the target is already executable, resident and pinned.
+            const auto view = lease->cached_continuation(result.pc);
+            if (view && view->inspectable)
+                leased_region = view->region;
+        }
+        const bool reuse = can_continue && result.pc >= leased_region->begin &&
             std::uint64_t { result.pc } + 4U <= leased_region->end;
         if (!reuse) {
             lease.reset();
+            leased_memory.reset();
             lease = source.acquire_code_lease(result.pc, thumb);
             leased_thumb = thumb;
             leased_instructions = 0;
@@ -244,13 +265,17 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         // the cache. No lease, translation or guest pointer escapes the run.
         std::optional<arm::Instruction> local;
         const auto& inst = [&]() -> const arm::Instruction& {
-            if (!page)
+            if constexpr (!assisted)
                 return local.emplace(decode());
             auto& table = page->cache.entries;
-            auto& entry = table[(result.pc >> (thumb ? 1 : 2)) % table.size()];
-            if (!entry.decoded || entry.pc != result.pc || entry.bits != bits ||
-                entry.thumb != thumb || entry.it != it)
-                entry = { result.pc, bits, it, thumb, decode() };
+            // The decoder returns PC-relative operands. Identical instruction
+            // words at different addresses can share a decode, and branches
+            // to the same offset in another page no longer evict each other.
+            const auto key = bits ^ (it << 16U) ^ (thumb ? 0x80000000U : 0U);
+            const auto slot = (key * 0x9e3779b9U) >> (32U - PageCache::index_bits);
+            auto& entry = table[slot];
+            if (!entry.decoded || entry.bits != bits || entry.thumb != thumb || entry.it != it)
+                entry = { bits, it, thumb, decode() };
             return *entry.decoded;
         }();
         const bool passed = arm::condition_passed(inst.condition, state.cpsr);
@@ -301,7 +326,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         }
         // Native assists retire instructions without charging guest ticks.
         std::uint64_t ticks = 0;
-        if (!page) {
+        if constexpr (!assisted) {
             ticks = mixed_timing ? source.ticks_for_instruction(thumb, result.pc, bits)
                                  : source.ticks_for_instruction(result.pc, bits);
             if (ticks == 0 || ticks > UINT64_MAX - result.ticks_consumed) {
@@ -312,7 +337,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         if (passed) {
             if (const auto stop = arm::ArchitecturalStop::from(inst)) {
                 stop->retire(state, result, thumb, it, ticks, request.mode);
-                if (page)
+                if constexpr (assisted)
                     ++result.low_address_assisted_instructions;
                 return result;
             }
@@ -377,7 +402,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             case arm::InstructionKind::VectorTransfer: {
                 auto& memory = *source.data_memory();
                 const auto transfer = arm_memory::prepare_vector(state, inst,
-                    memory.direct_memory().permits_unaligned != 0);
+                    direct_view(memory).permits_unaligned != 0);
                 lease.reset();
                 const auto completion =
                     arm_memory::complete_vector(state, memory, transfer);
@@ -390,7 +415,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             }
             case arm::InstructionKind::MultipleTransfer: {
                 auto& memory = *source.data_memory();
-                const auto direct = memory.direct_memory();
+                const auto direct = direct_view(memory);
                 const auto offset = direct.pc_store_offset;
                 if (!inst.load && (inst.registers & 0x8000U) != 0 &&
                     offset != 8 && offset != 12) {
@@ -400,7 +425,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 const auto transfer =
                     arm_memory::prepare_multiple(state, inst, offset);
                 std::optional<arm_memory::Completion> completion;
-                if (page && lease)
+                if (assisted && lease)
                     completion = inst.load
                         ? arm_memory::try_direct_load_multiple(state, direct, transfer)
                         : arm_memory::try_leased_store(state, memory, transfer);
@@ -419,7 +444,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             case arm::InstructionKind::DualTransfer:
             case arm::InstructionKind::Transfer: {
                 auto& memory = *source.data_memory();
-                const auto direct = memory.direct_memory();
+                const auto direct = direct_view(memory);
                 if (inst.rd == 15 && !inst.load &&
                     direct.pc_store_offset != 8 &&
                     direct.pc_store_offset != 12) {
@@ -431,7 +456,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 // Page assists own a stable VM view. Drop the bounded code
                 // lease before any checked access that can change the view.
                 std::optional<arm_memory::Completion> completion;
-                if (page && lease)
+                if (assisted && lease)
                     completion = inst.load
                         ? arm_memory::try_direct_load(state, direct, transfer)
                         : arm_memory::try_leased_store(state, memory, transfer);
@@ -641,7 +666,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 state.cpsr, passed && inst.kind == arm::InstructionKind::IfThen
                                 ? inst.immediate
                                 : arm::advance_it(it));
-        if (page)
+        if constexpr (assisted)
             ++result.low_address_assisted_instructions;
         else
             result.ticks_consumed += ticks;
