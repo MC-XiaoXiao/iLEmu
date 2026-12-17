@@ -346,6 +346,8 @@ void bind_bsd_entries(Table& table, DarwinVersion version)
         (version >= DarwinGeneration::IphoneOs3));
     add(312, "psynch_cvclrprepost", Handler::BsdPsynch, Contract::Psynch,
         (version >= DarwinGeneration::IphoneOs3));
+    add(437, "shared_region_slide_np", Handler::BsdSharedRegion,
+        Contract::SharedRegionSlide);
     add(438, "shared_region_map_and_slide_np", Handler::BsdSharedRegion,
         Contract::SharedRegionSlide, (version >= DarwinGeneration::Ios5));
     add(darwin::syscall::aio_synchronize, "aio_synchronize", Handler::BsdAio);

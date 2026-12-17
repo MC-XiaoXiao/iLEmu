@@ -10,6 +10,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/vm/vm_shared_memory_server.c
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1699.22.73/bsd/vm/vm_unix.c
 
+#include "foundation/file_page_transform.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
 #include "shared_region_slide_v2.hpp"
@@ -19,9 +20,11 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -32,6 +35,22 @@
 #include <vector>
 
 namespace ilemu {
+
+struct LegacySharedRegionPlan {
+    struct Mapping {
+        std::uint32_t address { };
+        std::uint32_t size { };
+        std::uint64_t file_offset { };
+        std::uint32_t maximum_protection { };
+        std::uint32_t initial_protection { };
+    };
+
+    std::shared_ptr<const DyldSharedCache> generation;
+    std::vector<Mapping> mappings;
+    std::uint32_t data_address { };
+    std::shared_ptr<const FilePageTransform> transform;
+};
+
 namespace {
 
     // Legacy ARM calls use natural_t fields, independently of the desktop
@@ -56,13 +75,7 @@ namespace {
     constexpr std::uint32_t maximum_mapping_count =
         (2U * arm_shared_half_size) / AddressSpace::page_size;
 
-    struct Mapping {
-        std::uint32_t address { };
-        std::uint32_t size { };
-        std::uint64_t file_offset { };
-        std::uint32_t maximum_protection { };
-        std::uint32_t initial_protection { };
-    };
+    using Mapping = LegacySharedRegionPlan::Mapping;
 
     struct AppliedMapping {
         std::uint32_t address { };
@@ -526,122 +539,258 @@ namespace {
                byte_count <= slide_info_size - offset;
     }
 
-    [[nodiscard]] std::optional<SlideInfoHeaderV1> read_slide_info_header(
-        const AddressSpace& memory, std::uint32_t address,
-        std::uint32_t size)
+    template <typename T>
+    [[nodiscard]] T little_endian_field(
+        std::span<const std::byte> bytes, std::size_t offset)
     {
-        if (address == 0 || size < slide_info_header_size ||
-            size > maximum_slide_info_size || add_overflows(address, size) ||
-            !memory.accessible(address, size, MemoryPermission::Read)) {
-            return std::nullopt;
-        }
-        const auto version = memory.read32(address);
-        const auto table_offset = memory.read32(address + 4U);
-        const auto table_count = memory.read32(address + 8U);
-        const auto entries_offset = memory.read32(address + 12U);
-        const auto entries_count = memory.read32(address + 16U);
-        if (!version || !table_offset || !table_count || !entries_offset ||
-            !entries_count || *version != 1U ||
-            !slide_info_range_valid(*table_offset,
-                static_cast<std::uint64_t>(*table_count) *
-                    sizeof(std::uint16_t),
-                size) ||
-            !slide_info_range_valid(*entries_offset,
-                static_cast<std::uint64_t>(*entries_count) *
-                    slide_bitmap_size,
-                size)) {
-            return std::nullopt;
-        }
-        return SlideInfoHeaderV1 { *version, *table_offset, *table_count,
-            *entries_offset, *entries_count };
+        T value;
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+        if constexpr (std::endian::native == std::endian::little)
+            return value;
+        else if constexpr (sizeof(T) == 4)
+            return __builtin_bswap32(value);
+        else
+            return __builtin_bswap64(value);
     }
 
-    [[nodiscard]] std::uint32_t apply_slide_info_v1(AddressSpace& memory,
-        const std::vector<Mapping>& mappings, std::uint32_t slide,
-        std::uint32_t slide_info_address, std::uint32_t slide_info_size)
+    [[nodiscard]] std::optional<SlideInfoHeaderV1> read_slide_info_header(
+        std::span<const std::byte> metadata)
     {
-        if (slide == 0)
-            return 0;
-
-        const auto mapping = std::find_if(mappings.begin(), mappings.end(),
-            [](const Mapping& candidate) {
-                return (candidate.initial_protection & vm_protection_slide) !=
-                       0;
-            });
-        const auto header = read_slide_info_header(
-            memory, slide_info_address, slide_info_size);
-        if (mapping == mappings.end() || !header)
-            return bsd_support::invalid_argument;
-
-        const auto mapped_page_count =
-            (static_cast<std::uint64_t>(mapping->size) +
-                AddressSpace::page_size - 1U) /
-            AddressSpace::page_size;
-        if (header->table_count > mapped_page_count)
-            return bsd_support::invalid_argument;
-
-        // XNU consumes the firmware-provided bitmap to rebase only the marked
-        // 32-bit words in the VM_PROT_SLIDE mapping. Eagerly applying the same
-        // bitmap preserves those semantics without leaking the host memory
-        // backend into the Darwin ABI layer.
-        auto writable_permissions = permissions(mapping->initial_protection);
-        writable_permissions |= MemoryPermission::Write;
-        if (!memory.protect(
-                mapping->address, mapping->size, writable_permissions)) {
-            return bsd_support::invalid_argument;
-        }
-        const auto restore_permissions = [&] {
-            static_cast<void>(memory.protect(mapping->address, mapping->size,
-                permissions(mapping->initial_protection)));
+        const auto size = static_cast<std::uint32_t>(metadata.size());
+        if (size < slide_info_header_size)
+            return std::nullopt;
+        const SlideInfoHeaderV1 header {
+            little_endian_field<std::uint32_t>(metadata, 0U),
+            little_endian_field<std::uint32_t>(metadata, 4U),
+            little_endian_field<std::uint32_t>(metadata, 8U),
+            little_endian_field<std::uint32_t>(metadata, 12U),
+            little_endian_field<std::uint32_t>(metadata, 16U)
         };
+        if (header.version != 1U ||
+            !slide_info_range_valid(header.table_offset,
+                static_cast<std::uint64_t>(header.table_count) *
+                    sizeof(std::uint16_t), size) ||
+            !slide_info_range_valid(header.entries_offset,
+                static_cast<std::uint64_t>(header.entries_count) *
+                    slide_bitmap_size, size))
+            return std::nullopt;
+        return header;
+    }
 
-        for (std::uint32_t page = 0; page < header->table_count; ++page) {
-            const auto table_address =
-                static_cast<std::uint64_t>(slide_info_address) +
-                header->table_offset +
-                static_cast<std::uint64_t>(page) * sizeof(std::uint16_t);
-            const auto entry_index =
-                memory.read16(static_cast<std::uint32_t>(table_address));
-            if (!entry_index || *entry_index >= header->entries_count) {
-                restore_permissions();
-                return bsd_support::bad_address;
-            }
-            const auto bitmap_address =
-                static_cast<std::uint64_t>(slide_info_address) +
-                header->entries_offset +
-                static_cast<std::uint64_t>(*entry_index) * slide_bitmap_size;
-            for (std::uint32_t byte = 0; byte < slide_bitmap_size; ++byte) {
-                const auto bitmap = memory.read8(
-                    static_cast<std::uint32_t>(bitmap_address + byte));
-                if (!bitmap) {
-                    restore_permissions();
-                    return bsd_support::bad_address;
-                }
-                for (std::uint32_t bit = 0; bit < 8U; ++bit) {
-                    if ((*bitmap & (1U << bit)) == 0)
-                        continue;
-                    const auto offset =
-                        static_cast<std::uint64_t>(page) *
-                            AddressSpace::page_size +
-                        static_cast<std::uint64_t>(byte * 8U + bit) *
-                            sizeof(std::uint32_t);
-                    if (offset + sizeof(std::uint32_t) > mapping->size) {
-                        restore_permissions();
-                        return bsd_support::invalid_argument;
-                    }
-                    const auto pointer_address = static_cast<std::uint32_t>(
-                        static_cast<std::uint64_t>(mapping->address) + offset);
-                    const auto pointer = memory.read32(pointer_address);
-                    if (!pointer ||
-                        !memory.write32(pointer_address, *pointer + slide)) {
-                        restore_permissions();
-                        return bsd_support::bad_address;
-                    }
-                }
-            }
+    class SharedRegionSlideV1 final : public FilePageTransform {
+    public:
+        SharedRegionSlideV1(std::vector<std::byte> metadata,
+            SlideInfoHeaderV1 header, std::uint64_t file_offset,
+            std::uint32_t slide)
+            : metadata_ { std::move(metadata) }
+            , header_ { header }
+            , file_offset_ { file_offset }
+            , slide_ { slide }
+        {
         }
-        restore_permissions();
-        return 0;
+
+        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const
+        {
+            return std::ranges::equal(metadata_, metadata);
+        }
+
+        [[nodiscard]] std::uint32_t bitmap_index(std::uint32_t page) const
+        {
+            const auto offset = header_.table_offset + page * 2U;
+            return std::to_integer<std::uint32_t>(metadata_[offset]) |
+                   (std::to_integer<std::uint32_t>(metadata_[offset + 1U]) << 8U);
+        }
+
+        [[nodiscard]] bool has_pointers_past(
+            std::uint32_t entry, std::uint32_t byte_count) const
+        {
+            const auto start = header_.entries_offset + entry * slide_bitmap_size;
+            for (auto word = byte_count / sizeof(std::uint32_t);
+                word < slide_bitmap_size * 8U; ++word) {
+                if (std::to_integer<unsigned>(metadata_[start + word / 8U]) &
+                    (1U << (word % 8U)))
+                    return true;
+            }
+            return false;
+        }
+
+        std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
+            std::shared_ptr<GuestPageBacking> source,
+            std::uint64_t file_offset) const override
+        {
+            const auto page =
+                (file_offset - file_offset_) / AddressSpace::page_size;
+            if (page >= header_.table_count)
+                return source;
+            const auto entry = bitmap_index(static_cast<std::uint32_t>(page));
+            const auto start = header_.entries_offset + entry * slide_bitmap_size;
+            const auto bitmap =
+                std::span { metadata_ }.subspan(start, slide_bitmap_size);
+            if (std::all_of(bitmap.begin(), bitmap.end(),
+                    [](std::byte byte) { return byte == std::byte { }; }))
+                return source;
+
+            // Each set bit marks a little-endian ARM pointer. Keep the
+            // original file cache immutable across processes and slides.
+            auto bytes = source->copy_bytes();
+            for (std::size_t index = 0; index < bitmap.size(); ++index) {
+                auto bits = std::to_integer<unsigned>(bitmap[index]);
+                for (; bits; bits &= bits - 1U) {
+                    const auto word = index * 8U +
+                        static_cast<unsigned>(std::countr_zero(bits));
+                    auto* pointer = bytes.data() + word * sizeof(std::uint32_t);
+                    std::uint32_t value;
+                    std::memcpy(&value, pointer, sizeof(value));
+                    if constexpr (std::endian::native != std::endian::little)
+                        value = __builtin_bswap32(value);
+                    value += slide_;
+                    if constexpr (std::endian::native != std::endian::little)
+                        value = __builtin_bswap32(value);
+                    std::memcpy(pointer, &value, sizeof(value));
+                }
+            }
+            return cache.intern_immutable_page(bytes);
+        }
+
+    private:
+        std::vector<std::byte> metadata_;
+        SlideInfoHeaderV1 header_;
+        std::uint64_t file_offset_;
+        std::uint32_t slide_;
+    };
+
+    [[nodiscard]] std::uint32_t apply_slide_info_v1(AddressSpace& memory,
+        const Mapping& mapping, std::uint32_t slide,
+        std::uint32_t slide_info_address, std::uint32_t slide_info_size,
+        std::shared_ptr<const SharedRegionSlideV1>* installed = nullptr)
+    {
+        if (slide_info_address == 0U || slide_info_size < slide_info_header_size ||
+            slide_info_size > maximum_slide_info_size ||
+            add_overflows(slide_info_address, slide_info_size))
+            return bsd_support::invalid_argument;
+        // Validate exactly the bytes retained by the lazy transform, even
+        // if another thread changes the guest buffer during this syscall.
+        auto metadata = memory.read_bytes(slide_info_address, slide_info_size);
+        if (!metadata)
+            return bsd_support::invalid_argument;
+        const auto header = read_slide_info_header(*metadata);
+        const auto page_count = (std::uint64_t { mapping.size } +
+            AddressSpace::page_size - 1U) / AddressSpace::page_size;
+        if (!header || header->table_count > page_count)
+            return bsd_support::invalid_argument;
+        auto transform = std::make_shared<SharedRegionSlideV1>(
+            std::move(*metadata), *header, mapping.file_offset, slide);
+        // Validate every index at syscall time, before publishing any page.
+        for (std::uint32_t page = 0; page < header->table_count; ++page) {
+            if (transform->bitmap_index(page) >= header->entries_count)
+                return bsd_support::bad_address;
+        }
+        const auto tail = mapping.size % AddressSpace::page_size;
+        if (tail && header->table_count == page_count) {
+            const auto last = transform->bitmap_index(header->table_count - 1U);
+            if (transform->has_pointers_past(last, tail))
+                return bsd_support::invalid_argument;
+        }
+        if (!memory.transform_file_mapping(mapping.address, transform))
+            return bsd_support::invalid_argument;
+        if (installed)
+            *installed = std::move(transform);
+        return 0U;
+    }
+
+    // Rebuild the legacy ARM layout from the pinned cache, never from a
+    // task's private pages or its mapping array. dyld maps the code signature
+    // immediately after the last segment, outside the cache mapping table.
+    [[nodiscard]] std::shared_ptr<const LegacySharedRegionPlan>
+    make_legacy_region_plan(std::shared_ptr<const DyldSharedCache> generation,
+        std::uint32_t slide, std::uint32_t data_address,
+        std::shared_ptr<const SharedRegionSlideV1> transform,
+        DarwinAddressBounds bounds)
+    {
+        if (generation->files().size() != 1)
+            return { };
+        const auto file = generation->files()[0];
+        const auto view = generation->immutable_file_view_at(0);
+        if (!view || file.mappings.empty() || file.mappings.front().file_offset ||
+            !(file.mappings.front().initial_protection & 4U))
+            return { };
+
+        const auto header = view->range(0, 72);
+        if (header.empty())
+            return { };
+        const auto mapping_offset = little_endian_field<std::uint32_t>(header, 16);
+        const auto signature_offset = little_endian_field<std::uint64_t>(header, 40);
+        auto signature_size = little_endian_field<std::uint64_t>(header, 48);
+        const auto info_offset = little_endian_field<std::uint64_t>(header, 56);
+        const auto info_size = little_endian_field<std::uint64_t>(header, 64);
+        if (mapping_offset < header.size() || signature_offset > file.file_size ||
+            !transform->matches(view->range(info_offset, info_size)))
+            return { };
+        auto plan = std::make_shared<LegacySharedRegionPlan>();
+        plan->generation = std::move(generation);
+        plan->data_address = data_address;
+        plan->transform = std::move(transform);
+        for (const auto& range : file.mappings) {
+            if (range.address > UINT32_MAX - slide || range.size > UINT32_MAX ||
+                (range.initial_protection & ~7U) != 0 ||
+                range.address < file.mappings.front().address)
+                return { };
+            Mapping mapping { static_cast<std::uint32_t>(range.address) + slide,
+                static_cast<std::uint32_t>(range.size), range.file_offset,
+                range.maximum_protection, range.initial_protection };
+            if (!valid_mapping(mapping, file.file_size, bounds))
+                return { };
+            plan->mappings.push_back(mapping);
+        }
+        if (!signature_size)
+            signature_size = file.file_size - signature_offset;
+        if (signature_size) {
+            if (signature_size > UINT32_MAX)
+                return { };
+            const auto& last = plan->mappings.back();
+            Mapping tail { last.address + last.size,
+                static_cast<std::uint32_t>(signature_size), signature_offset,
+                1U, 1U };
+            if (!valid_mapping(tail, file.file_size, bounds))
+                return { };
+            plan->mappings.push_back(tail);
+        }
+        return plan;
+    }
+
+    [[nodiscard]] bool map_legacy_region(AddressSpace& memory,
+        const LegacySharedRegionPlan& plan, DarwinAddressBounds bounds,
+        ArmArchitectureVersion architecture)
+    {
+        const auto file = plan.generation->files()[0];
+        const auto view = plan.generation->immutable_file_view_at(0);
+        DyldSharedCacheOptions options;
+        options.architecture = architecture == ArmArchitectureVersion::Armv7
+                                   ? "armv7" : "armv6k";
+        // A retained immutable view may outlive its pathname. Revalidate the
+        // generation before installing it into a newly exec'd address space.
+        if (!view || DyldSharedCache::parse(file.path, options).shared() !=
+                         plan.generation ||
+            !choose_slide(memory, plan.mappings, false, bounds))
+            return false;
+
+        std::vector<AppliedMapping> applied;
+        applied.reserve(plan.mappings.size());
+        for (const auto& mapping : plan.mappings) {
+            if (!memory.map_file(mapping.address, mapping.size,
+                    permissions(mapping.initial_protection), file.path,
+                    mapping.file_offset, file.file_generation,
+                    file.content_identity, { }, view)) {
+                rollback(memory, applied);
+                return false;
+            }
+            applied.push_back({ mapping.address, mapping.size });
+        }
+        if (!memory.transform_file_mapping(plan.data_address, plan.transform)) {
+            rollback(memory, applied);
+            return false;
+        }
+        return true;
     }
 
 } // namespace
@@ -703,7 +852,43 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     auto& registers = cpu.registers();
     const auto bounds = darwin_address_bounds(shared_state_->darwin_version);
     if (number == 294) { // shared_region_check_np
-        const auto start_address = first_mapped_shared_region_page(memory_, bounds);
+        auto start_address = first_mapped_shared_region_page(memory_, bounds);
+        if (!start_address && native_thread_execution_ &&
+            !dyld_shared_cache_attempted_ &&
+            memory_.accessible(registers[0], sizeof(std::uint64_t),
+                MemoryPermission::Write)) {
+            std::shared_ptr<const LegacySharedRegionPlan> plan;
+            {
+                std::lock_guard lock { shared_state_->mach_mutex };
+                plan = shared_state_->legacy_shared_region;
+            }
+            const auto architecture =
+                arm_architecture_for_model(device_model_.processor.model);
+            if (plan && map_legacy_region(memory_, *plan, bounds, architecture)) {
+                const auto path =
+                    std::filesystem::path { plan->generation->files()[0].path };
+                // The executable mapping comes first. Installation prepares
+                // this task's HLE plan and publishes its ABI and data symbols.
+                for (const auto& mapping : plan->mappings) {
+                    if (mapping.initial_protection & 4U) {
+                        memory_.mark_translation_profile_stable(
+                            mapping.address, mapping.size);
+                        static_cast<void>(install_mapped_user_image(cpu, path,
+                            mapping.address, mapping.size, mapping.file_offset,
+                            true));
+                    } else {
+                        static_cast<void>(
+                            userland_hle_.resolve_mapped_shared_cache_data_symbols(
+                                path, mapping.address, mapping.size,
+                                mapping.file_offset));
+                    }
+                }
+                start_address = plan->mappings.front().address;
+                output_.write("[shared-region] reuse pid=" +
+                              std::to_string(process_.pid) + " file=" +
+                              path.string() + "\n");
+            }
+        }
         if (!start_address) {
             bsd_error(cpu, 12); // ENOMEM: shared region exists but is empty.
         } else if (!memory_.write64(registers[0], *start_address)) {
@@ -711,6 +896,48 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         } else {
             bsd_success(cpu, 0);
         }
+        return true;
+    }
+    if (number == 437) { // shared_region_slide_np
+        // Legacy ARM dyld maps the cache at its chosen addresses with 295,
+        // then passes (slide, data address, size, slide info, info size).
+        // Recover the backing offset from the unslid cache mapping. The
+        // bitmap describes pointer contents, not a second address slide.
+        const auto slide = registers[0];
+        const auto address = registers[1];
+        const auto size = registers[2];
+        if (dyld_shared_cache_ && page_aligned(slide) && page_aligned(address) &&
+            page_aligned(size) && in_arm_shared_region(address, size, bounds)) {
+            for (const auto file : dyld_shared_cache_->files()) {
+                for (const auto& range : file.mappings) {
+                    if (range.address + slide != address || range.size != size ||
+                        !(range.initial_protection & 2U))
+                        continue;
+                    std::shared_ptr<const SharedRegionSlideV1> transform;
+                    const auto error = apply_slide_info_v1(memory_,
+                        Mapping { address, size, range.file_offset }, slide,
+                        registers[3], registers[4], &transform);
+                    if (error) {
+                        bsd_error(cpu, error);
+                        return true;
+                    }
+                    if (native_thread_execution_) {
+                        if (auto plan = make_legacy_region_plan(
+                                dyld_shared_cache_, slide, address,
+                                std::move(transform), bounds)) {
+                            std::lock_guard lock { shared_state_->mach_mutex };
+                            auto& published = shared_state_->legacy_shared_region;
+                            if (!published ||
+                                published->generation != plan->generation)
+                                published.swap(plan);
+                        }
+                    }
+                    bsd_success(cpu, 0);
+                    return true;
+                }
+            }
+        }
+        bsd_error(cpu, bsd_support::invalid_argument);
         return true;
     }
     if (number == 300) { // shared_region_make_private_np
@@ -1007,9 +1234,13 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                                  std::move(transform))
                     ? 0U
                     : bsd_support::invalid_argument;
+        } else if (content_slide == 0U) {
+            slide_error = 0U;
+        } else if (slide_mapping != mappings->end()) {
+            slide_error = apply_slide_info_v1(memory_, *slide_mapping,
+                content_slide, slide_info_address, slide_info_size);
         } else {
-            slide_error = apply_slide_info_v1(memory_, *mappings, content_slide,
-                slide_info_address, slide_info_size);
+            slide_error = bsd_support::invalid_argument;
         }
         if (diagnostics.enabled())
             diagnostics.record(SharedRegionDiagnosticPhase::ApplySlide,
