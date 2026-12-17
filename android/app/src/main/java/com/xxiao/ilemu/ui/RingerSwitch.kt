@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
@@ -59,7 +60,14 @@ internal class RingerSwitch(context: Context, controls: SessionControls, private
     }
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        info.className = "android.widget.Switch"; info.isCheckable = true; info.isChecked = silent
+        info.className = "android.widget.Switch"
+        info.isCheckable = true
+        if (Build.VERSION.SDK_INT >= 36) {
+            info.setChecked(if (silent) AccessibilityNodeInfo.CHECKED_STATE_TRUE else AccessibilityNodeInfo.CHECKED_STATE_FALSE)
+        } else {
+            @Suppress("DEPRECATION")
+            info.isChecked = silent
+        }
     }
     override fun drawableStateChanged() {
         super.drawableStateChanged()
