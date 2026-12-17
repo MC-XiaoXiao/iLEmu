@@ -2,6 +2,7 @@ package com.xxiao.ilemu
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.system.Os
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.DynamicColorsOptions
 
@@ -14,6 +15,10 @@ class ILEmuApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // libc++ defaults to /data/local/tmp, which app UIDs cannot write.
+        // The dyld shared cache needs a writable directory for immutable views.
+        Os.setenv("TMPDIR", cacheDir.absolutePath, true)
+
         val settings = AppSettings(this)
         settings.applyAppearance()
         val colors = DynamicColorsOptions.Builder()
