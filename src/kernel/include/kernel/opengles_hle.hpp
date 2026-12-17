@@ -54,7 +54,7 @@ public:
         std::shared_ptr<DisplayState> display,
         std::shared_ptr<SurfaceStore> surfaces = { });
     ~OpenGlesHle();
-    void enable_jit_draws() noexcept { jit_draws_ = true; }
+    void enable_fast_draws() noexcept { jit_draws_ = true; }
 
     void reset();
     void retire_thread(std::size_t processor, AddressSpace& memory);
@@ -594,13 +594,36 @@ private:
             std::uint32_t words;
             StateSetter apply;
         };
+        // The original single-page setter queue is a prefix of the
+        // extended producer directory. Draw capture needs its own shadow.
         static const Command commands[63];
+        static const Command extensions[6];
+        static constexpr auto command_count = std::size(commands) + std::size(extensions);
+        static const Command& command(std::size_t opcode)
+        {
+            return opcode < std::size(commands) ? commands[opcode] :
+                extensions[opcode - std::size(commands)];
+        }
+        static std::span<const std::uint8_t> image();
         static constexpr std::uint32_t header_size = 32;
+        static constexpr std::uint32_t draw_header_size = 368;
+        bool extended {};
+        std::uint32_t record_start() const { return extended ? draw_header_size : header_size; }
+        std::uint32_t capacity() const { return extended ? ring_size : AddressSpace::page_size; }
+        static constexpr std::uint32_t ring_size = 8 * AddressSpace::page_size;
+        static constexpr std::uint32_t max_payload = 256;
+        std::uint32_t index_page {}, generation {};
+        std::vector<std::uint32_t> records;
+        std::size_t pending_offset {};
+        UserlandHleCall::HostWait pending {};
+        std::weak_ptr<void> waiting;
         std::uint32_t data {}, host_read_offset { header_size };
         std::size_t owner_processor {};
         bool attempted {}, owner_retired {};
         AddressSpace::MappingObservation mapping;
-        std::string_view install(UserlandHleCall& call);
+        std::vector<UserlandHleCall::ArmFrontendPatch> patches;
+        std::string_view install(UserlandHleCall& call,
+            std::span<const std::uint8_t> code);
         void disarm(AddressSpace& memory);
     };
     std::optional<GuestFrontend> guest_;
@@ -608,10 +631,39 @@ private:
     std::vector<std::uint32_t> retired_guest_programs_;
     ContextState* guest_context();
     bool has_linked_program(const ContextState* context) const;
-    void bind_guest_frontend(UserlandHleCall& call, std::uint32_t context);
+    void bind_guest_frontend(UserlandHleCall& call, std::uint32_t context,
+        std::span<const std::uint8_t> code = GuestFrontend::image());
+    [[nodiscard]] bool retire_guest_frontend(UserlandHleCall& call);
     void sync_guest_frontend(AddressSpace& memory);
-    void drain_guest_frontend(UserlandHleCall& call);
-    void drain_guest_records(AddressSpace& memory, UserlandHleCall* call);
+    void finish_guest_call(UserlandHleCall& call);
+    using Handler = UserlandHleRegistry::Handler;
+    // Borrow the caller's handler while draining synchronously. Only a wait
+    // needs to own its continuation and, for a live GL call, re-enter the gate.
+    struct GuestRetry {
+        const Handler* handler;
+        bool through_gate;
+        [[nodiscard]] Handler retain(OpenGlesHle& owner) const;
+    };
+    [[nodiscard]] bool drain_guest_records(AddressSpace& memory, UserlandHleCall* call,
+        GuestRetry retry = {});
+    [[nodiscard]] bool replay_guest_records(AddressSpace& memory,
+        UserlandHleCall* call, GuestRetry retry);
+    struct GuestDraw {
+        struct Input {
+            std::uint32_t pointer, stride, width;
+            std::span<const std::byte> bytes;
+        };
+        std::array<Input, 19> inputs;
+        std::size_t count {};
+        std::uint32_t first {};
+        std::span<const std::byte> indices;
+        bool decode(const ContextState& context, bool indexed,
+            std::span<const std::uint32_t> words);
+        std::span<const std::byte> vertex(const ContextState::ArrayPointer& array,
+            std::uint32_t index, std::uint32_t width, std::uint32_t vertices = 1) const;
+    };
+    const GuestDraw* guest_draw_ {};
+    std::size_t draw_issuer(UserlandHleCall& call) const;
     void inherit_guest_frontend(const OpenGlesHle& parent,
         std::size_t parent_processor, AddressSpace& memory);
     void set_gl_error(std::size_t processor, std::uint32_t error);
@@ -642,6 +694,7 @@ private:
     void set_front_face(const StateCall& call);
     void set_cull_face(const StateCall& call);
     void set_bind_texture(const StateCall& call);
+    void set_bind_framebuffer(const StateCall& call);
     void set_blend_func(const StateCall& call);
     void set_pixel_storei(const StateCall& call);
     void set_bind_buffer(const StateCall& call);

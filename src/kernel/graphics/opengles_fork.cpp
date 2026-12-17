@@ -20,9 +20,14 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
 {
     bool prepared = false;
     try {
-        drain_guest_frontend(call);
+        const Handler retry = [this, completion](UserlandHleCall& resumed) {
+            prepare_fork(resumed, completion);
+        };
+        const bool drained = drain_guest_records(call.memory(), &call, { &retry, false });
+        if (call.has_pending_completion())
+            return;
         service_graphics_completions();
-        if (program_flush_failed_) {
+        if (!drained || program_flush_failed_) {
             prepared = false;
         } else if (sync_lease_ && !sync_lease_->consumed) {
             const auto lease = sync_lease_;

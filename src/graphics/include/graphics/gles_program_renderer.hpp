@@ -247,7 +247,8 @@ void interrupt_gles_host_wait();
 void wait_gles_host_activity(std::uint64_t observed,
     std::chrono::nanoseconds timeout, bool (*interrupted)() = nullptr);
 // Opt in before the session's first worker submission. Shutdown resets it.
-void enable_jit_gles_worker();
+void enable_gles_worker_spin();
+inline void enable_jit_gles_worker() { enable_gles_worker_spin(); }
 void shutdown_gles_program_worker();
 
 // Core-facing command publisher. The executor above remains a host-only API;

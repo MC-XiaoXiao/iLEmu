@@ -102,9 +102,9 @@ namespace {
     class ProgramExecutor {
     public:
         using Scheduling = CommandScheduling;
-        explicit ProgramExecutor(bool jit)
+        explicit ProgramExecutor(bool spin)
             : credits_ { std::make_shared<Credits>() }
-            , spin_ { jit && std::thread::hardware_concurrency() >= 4 }
+            , spin_ { spin && std::thread::hardware_concurrency() >= 4 }
             , thread_ { [this] { run(); } }
         {
         }
@@ -574,12 +574,12 @@ namespace {
     thread_local bool assist_enabled {};
     thread_local PendingCopy pending_copy;
     std::shared_ptr<ProgramExecutor> executor_instance;
-    bool jit_worker_enabled { };
+    bool worker_spin_enabled { };
     std::shared_ptr<ProgramExecutor> shared_executor()
     {
         std::lock_guard lock { executor_mutex };
         if (!executor_instance)
-            executor_instance = std::make_shared<ProgramExecutor>(jit_worker_enabled);
+            executor_instance = std::make_shared<ProgramExecutor>(worker_spin_enabled);
         return executor_instance;
     }
 
@@ -843,17 +843,17 @@ void wait_gles_host_activity(std::uint64_t observed,
     else
         host_activity.wait_for(lock, timeout, changed);
 }
-void enable_jit_gles_worker()
+void enable_gles_worker_spin()
 {
     std::lock_guard lock { executor_mutex };
-    jit_worker_enabled = true;
+    worker_spin_enabled = true;
 }
 void shutdown_gles_program_worker()
 {
     std::shared_ptr<ProgramExecutor> retiring;
     {
         std::lock_guard lock { executor_mutex };
-        jit_worker_enabled = false;
+        worker_spin_enabled = false;
         retiring = std::move(executor_instance);
     }
     retiring.reset();

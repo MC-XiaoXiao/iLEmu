@@ -660,8 +660,7 @@ void EmulatorSession::run()
             shutdown_gles_renderer();
         }
     } renderer_lifetime { gles_renderer, display_presenter.get() };
-    if (!native_a32)
-        enable_jit_gles_worker();
+    enable_gles_worker_spin();
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }
@@ -1883,8 +1882,7 @@ void EmulatorSession::run()
         runtime.kernel->set_native_thread_execution(native_a32);
         if (poll_dirty)
             runtime.kernel->attach_event_poll_signal(poll_dirty);
-        if (!native_a32)
-            runtime.kernel->enable_jit_graphics();
+        runtime.kernel->enable_graphics_fast_paths();
         runtime.kernel->set_mapped_executable_handler(
             [runtime_ptr, &session_catalog, &catalog_mapped_executable_ranges,
                 &catalog_mapped_entry_hints,

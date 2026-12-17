@@ -34,7 +34,8 @@ namespace {
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_glClientWaitSync" ||
+        return symbol == "_IOMobileFramebufferSwapEnd" ||
+               symbol == "_glClientWaitSync" ||
                symbol == "_glClientWaitSyncAPPLE" ||
                symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
                symbol == "_glFinishFenceAPPLE" ||
@@ -171,10 +172,22 @@ void OpenGlesHle::enter_graphics_call(
     if (symbol.starts_with("_gl") && symbol.size() > 3U &&
         symbol[3] >= 'A' && symbol[3] <= 'Z' && !call.prefix_argument(0U) &&
         dispatch_hle_->uses_context_first_dispatch()) {
+        // A thread preempted in the retired ARM image can still reach its
+        // fallback SVC. Re-enter through the restored public trap so the
+        // persistent trampoline has the correct original entry and ISA.
+        if (guest_ && guest_->data && call.entry_address() < guest_->data &&
+            guest_->data - call.entry_address() <= AddressSpace::page_size &&
+            call.tail_call_registered(symbol))
+            return;
         call.resume_original_persistently();
         return;
     }
-    drain_guest_frontend(call);
+    if (guest_ && guest_->mapping.valid() &&
+        !drain_guest_records(call.memory(), &call, { &handler, true })) {
+        if (!call.has_pending_completion())
+            set_gl_error(call, gles_abi::invalid_operation);
+        return;
+    }
     if (call.symbol() == "_glReadPixels") {
         std::shared_ptr<ReadPixelsOutput> output;
         try {
@@ -189,14 +202,17 @@ void OpenGlesHle::enter_graphics_call(
     } else {
         await_graphics_call(call, handler);
     }
-    // A context switch, draw, resource access or query always traps. The
-    // registered setters only update CPU-side state between those stops.
+    // Live pointer/buffer/VAO changes and asynchronous work can invalidate
+    // the producer's draw eligibility even when its owner hasn't changed.
+    if (guest_ && guest_->mapping.valid()) {
+        finish_guest_call(call);
+        return;
+    }
     // A runner batch and the ARM queue have independent cursors. Mixing
     // them would reorder interleaved setters when the next call drains both.
     // A temporary context switch keeps the mapping. Permanent disarm
     // releases it after draining the owner and clearing the guest header.
-    if ((!guest_ || !guest_->mapping.valid()) &&
-        !call.has_pending_completion() && !sync_lease_ &&
+    if (!call.has_pending_completion() && !sync_lease_ &&
         renderer_lifetime_->active() && !dispatch_hle_->uses_context_first_dispatch())
         call.allow_register_calls();
 }

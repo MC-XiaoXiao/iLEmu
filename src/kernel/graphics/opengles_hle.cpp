@@ -407,6 +407,15 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     registry.register_call_gate(std::string { opengles_image }, gate);
     registry.register_call_gate("/GLEngine.bundle/GLEngine", gate);
     registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib", gate);
+    if (guest_) {
+        registry.register_call_gate("/IOMobileFramebuffer.framework/IOMobileFramebuffer",
+            [this](UserlandHleCall& call, const Handler& handler) {
+                if (call.symbol() == "_IOMobileFramebufferSwapEnd" && guest_->mapping.valid())
+                    enter_graphics_call(call, handler);
+                else
+                    handler(call);
+            });
+    }
     register_eagl(registry);
     register_egl(registry);
     register_gles(registry);
@@ -615,7 +624,7 @@ bool OpenGlesHle::display_write_allowed(UserlandHleCall& call) const
 
 OpenGlesHle::ThreadState& OpenGlesHle::thread(UserlandHleCall& call)
 {
-    return threads_[call.cpu().processor_id()];
+    return threads_[draw_issuer(call)];
 }
 
 OpenGlesHle::ContextState* OpenGlesHle::current_context(UserlandHleCall& call)
@@ -720,7 +729,7 @@ std::uint32_t OpenGlesHle::guest_texture_name(std::uint32_t image) const
 
 void OpenGlesHle::set_gl_error(UserlandHleCall& call, std::uint32_t error)
 {
-    set_gl_error(call.cpu().processor_id(), error);
+    set_gl_error(draw_issuer(call), error);
 }
 
 void OpenGlesHle::set_gl_error(std::size_t processor, std::uint32_t error)
@@ -863,7 +872,7 @@ struct OpenGlesHle::VertexInputs {
 
     VertexInputs(AddressSpace& memory, const ContextState& context,
         const ProgrammableDrawState* program, const LightingDraw* lighting,
-        std::uint32_t minimum, std::uint32_t maximum)
+        std::uint32_t minimum, std::uint32_t maximum, bool captured)
         : programmable { program }
         , mvp { program ? program->vertex_matrix
                         : context.projection_matrix * context.modelview_matrix }
@@ -875,6 +884,8 @@ struct OpenGlesHle::VertexInputs {
             sequential_transform = !std::all_of(values.begin(), values.end(),
                 [](float value) { return std::isfinite(value); });
         }
+        if (captured)
+            return;
         const auto& arrays = context.vertex_arrays();
         cache(memory, program ? program->position_array : arrays.vertex_array,
             maximum, position);
@@ -942,6 +953,10 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
             return false;
         source = std::span { buffer->bytes }.subspan(
             static_cast<std::size_t>(base_offset), byte_count);
+    } else if (guest_draw_) {
+        source = guest_draw_->vertex(array, index, byte_count);
+        if (source.size() != byte_count)
+            return false;
     } else if (!cached.empty()) {
         source = cached.subspan((index - first_cached) * stride, byte_count);
     } else {
@@ -1709,10 +1724,16 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 return set_gl_error(call, gles_abi::invalid_operation);
             indices = std::span { element_buffer->bytes }.subspan(
                 index_pointer, size);
+        } else if (indexed && guest_draw_) {
+            indices = guest_draw_->indices;
+            if (indices.size() != size)
+                return set_gl_error(call, gles_abi::invalid_operation);
         } else if (indexed) {
             if (!client_indices.load(call.memory(), index_pointer, size))
                 return set_gl_error(call, gles_abi::invalid_operation);
             indices = client_indices.bytes;
+            if (guest_ && guest_->owner_processor == call.cpu().processor_id())
+                guest_->index_page = index_pointer >> 12;
         }
         if (es1.points)
             es1.sizes.reserve(vertex_count);
@@ -1758,7 +1779,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         const VertexInputs inputs { call.memory(), *context,
             programmable ? &*programmable : nullptr, lighting ? &*lighting : nullptr,
-            minimum, maximum };
+            minimum, maximum, guest_draw_ != nullptr };
 
         // Store one-based offsets into the reserved output, decoding sparse
         // ranges lazily so unused indices never require a valid vertex.
@@ -2115,11 +2136,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
 }
 
 void OpenGlesHle::bind_guest_frontend(
-    UserlandHleCall& call, std::uint32_t context)
+    UserlandHleCall& call, std::uint32_t context, std::span<const std::uint8_t> code)
 {
-    // GLI may populate its dispatch table after this first EGL bind.
-    // Its public wrappers must remain available for persistent
-    // pass-through.
+    // Public EAGL may export GLI factories without using context-first dispatch.
     if (guest_ && !guest_->attempted && context != 0) {
         // Eligibility can change across contexts. Only install consumes the attempt.
         std::string_view reason;
@@ -2130,11 +2149,14 @@ void OpenGlesHle::bind_guest_frontend(
             reason = "context_first";
         else if (detect_eagl_context_abi(call) != EaglContextAbi::HostManagedPublicAbi)
             reason = "eagl_abi";
-        else if (call.symbol_address("_gliCreateContext") ||
-            call.symbol_address("_gliCreateContextWithShared"))
-            reason = "gli_create";
-        else
-            reason = guest_->install(call);
+        else if ((call.symbol_address("_gliCreateContext") ||
+                     call.symbol_address("_gliCreateContextWithShared")) &&
+                 !call.symbol_address("_glDrawArrays") && !call.symbol_address("_glDrawElements"))
+            reason = "await_public_entries";
+        else {
+            guest_->extended = jit_draws_;
+            reason = guest_->install(call, code);
+        }
         if (!reason.empty() && !guest_skip_logged_) {
             guest_skip_logged_ = true;
             call.output().write("[native-a32] GLES guest skipped pid=" +

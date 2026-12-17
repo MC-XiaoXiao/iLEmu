@@ -638,7 +638,7 @@ public:
     void service_shared_events();
     // Attach once during runtime configuration, before any guest dispatch.
     void attach_event_poll_signal(const std::shared_ptr<EventPollGate::DirtySet>& dirty);
-    void enable_jit_graphics();
+    void enable_graphics_fast_paths();
     void set_event_poll_slot(std::size_t slot) noexcept { poll_gate_.reindex(slot); }
     [[nodiscard]] std::size_t event_poll_slot() const noexcept { return poll_gate_.slot(); }
     [[nodiscard]] const EventPollGate& event_poll_gate() const noexcept { return poll_gate_; }

@@ -35,9 +35,14 @@ namespace {
     {
         if (address == 0U ||
             count > GlesProgramState::maximum_uniform_components ||
-            count > (std::numeric_limits<std::uint32_t>::max() - address) / 4U)
+            count > ((std::uint64_t { 1 } << 32U) - address) / 4U)
             return std::nullopt;
         std::vector<float> values(count);
+        if constexpr (std::endian::native == std::endian::little) {
+            if (!call.memory().copy_out(address, std::as_writable_bytes(std::span { values })))
+                return std::nullopt;
+            return values;
+        }
         for (std::size_t index = 0; index < count; ++index) {
             const auto word = call.memory().read32(
                 address + static_cast<std::uint32_t>(index * 4U));
@@ -529,7 +534,8 @@ void OpenGlesHle::set_uniform_scalar(const StateCall& call)
     const auto scalar =
         call.symbol == "_glUniform1i" ? Scalar::Int : Scalar::Float;
     set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
-        scalar, 1, call.symbol == "_glUniform4f" ? 4U : 1U, false);
+        scalar, 1, static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 2] - '0'),
+        false);
 }
 
 void OpenGlesHle::set_uniform_data(const StateCall& call)

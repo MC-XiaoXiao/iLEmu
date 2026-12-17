@@ -34,16 +34,24 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
         if (range > gles_abi::maximum_resource_bytes)
             return false;
         vertex_count = static_cast<std::uint32_t>(range);
-        referenced.resize(vertex_count);
+        if (!guest_draw_)
+            referenced.resize(vertex_count);
         for (auto& index : indices) {
             index = static_cast<Index>(index - first);
-            referenced[index] = true;
+            if (!guest_draw_)
+                referenced[index] = true;
         }
         return true;
     };
     if (!rebase(draw.indices) || !rebase(draw.indices_u32))
         return false;
+    // An empty mask means every element in the rebased range is used.
+    if (!referenced.empty() &&
+        referenced.size() <= draw.indices.size() + draw.indices_u32.size() &&
+        std::find(referenced.begin(), referenced.end(), false) == referenced.end())
+        referenced.clear();
     const auto& arrays = context.vertex_arrays().generic_arrays;
+    draw.attributes.reserve(draw.state->attributes.size());
     for (const auto& [name, location] : draw.state->attributes) {
         static_cast<void>(name);
         if (location >= context.current_generic_attributes.size())
@@ -90,6 +98,15 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             attribute.buffer = std::span { buffer->bytes }.subspan(
                 static_cast<std::size_t>(start),
                 static_cast<std::size_t>(extent));
+        } else if (guest_draw_) {
+            // Replay has validated and packed all referenced client vertices.
+            // Borrow them until prepare_draw snapshots the worker packet, just
+            // like a VBO. No per-vertex lookup or temporary client allocation.
+            attribute.stride = element_size;
+            attribute.buffer = guest_draw_->vertex(
+                array, base, element_size, count);
+            if (attribute.buffer.empty())
+                return false;
         } else {
             if (start > std::numeric_limits<std::uint32_t>::max() ||
                 extent > (std::uint64_t { 1 } << 32U) - start)
@@ -97,17 +114,21 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             attribute.stride = element_size;
             attribute.client.resize(
                 static_cast<std::size_t>(count) * element_size);
+            if (referenced.empty() && stride == element_size) {
+                if (!call.memory().copy_out(
+                        static_cast<std::uint32_t>(start), attribute.client))
+                    return false;
+                continue;
+            }
             // Read only referenced vertices. Sparse client arrays can cross
             // unmapped gaps, and padding need not be readable guest memory.
             for (std::uint32_t index = 0; index < count; ++index) {
                 if (!array.divisor && !referenced.empty() && !referenced[index])
                     continue;
-                if (!call.memory().copy_out(
-                        static_cast<std::uint32_t>(
-                            start + static_cast<std::uint64_t>(index) * stride),
-                        std::span { attribute.client }.subspan(
-                            static_cast<std::size_t>(index) * element_size,
-                            element_size)))
+                const auto out = std::span { attribute.client }.subspan(
+                    static_cast<std::size_t>(index) * element_size, element_size);
+                if (!call.memory().copy_out(static_cast<std::uint32_t>(
+                        start + static_cast<std::uint64_t>(index) * stride), out))
                     return false;
             }
         }
@@ -119,7 +140,7 @@ void OpenGlesHle::retire_thread(std::size_t processor, AddressSpace& memory)
 {
     if (guest_ && guest_->attempted && !guest_->owner_retired &&
         guest_->owner_processor == processor) {
-        drain_guest_records(memory, nullptr);
+        static_cast<void>(drain_guest_records(memory, nullptr));
         guest_->disarm(memory);
     }
     cancel_frame_draw(processor);
@@ -180,7 +201,7 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     std::size_t bytes = 0;
     try {
         prepared = program_renderer_->prepare_draw(frame, binding.key, draw,
-            mode, state, call.cpu().processor_id(), bytes,
+            mode, state, draw_issuer(call), bytes,
             !pending_program_target_, binding.host_surface != nullptr,
             *surface_store_);
     } catch (const std::bad_alloc&) {
@@ -281,7 +302,7 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
 {
     const auto release_admission = [&] {
         if (sync_lease_ && !sync_lease_->consumed &&
-            sync_lease_->owner == call.cpu().processor_id())
+            sync_lease_->owner == draw_issuer(call))
             sync_lease_->consume();
     };
     if (!program_renderer_ || !binding_live(binding)) {

@@ -2135,10 +2135,10 @@ void CompatibilityKernel::attach_event_poll_signal(
     poll_gate_.attach(signal);
 }
 
-void CompatibilityKernel::enable_jit_graphics()
+void CompatibilityKernel::enable_graphics_fast_paths()
 {
-    surface_store_->enable_jit_imports();
-    opengles_hle_.enable_jit_draws();
+    surface_store_->enable_incremental_imports();
+    opengles_hle_.enable_fast_draws();
 }
 
 CompatibilityKernel::PollEpoch CompatibilityKernel::poll_epoch() const

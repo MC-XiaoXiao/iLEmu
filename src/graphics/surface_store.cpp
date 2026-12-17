@@ -720,7 +720,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         if (!guest_changed) {
             std::copy(mapping->frame().pixels.begin(),
                 mapping->frame().pixels.end(), pixels->begin());
-        } else if (jit_imports_ && sync->matching_cpu_generation &&
+        } else if (incremental_imports_ && sync->matching_cpu_generation &&
             mapping->generation() == sync->matching_cpu_generation) {
             std::copy(pixels->begin(), pixels->end(), mapping->frame().pixels.begin());
             baseline = *pixels;
@@ -730,7 +730,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
             // Preserve those pixels unless the guest changed them since its
             // last import; the guest baseline records guest bytes, not the
             // merged host image.
-            if (jit_imports_)
+            if (incremental_imports_)
                 sync->matching_cpu_generation = 0;
             auto& current = mapping->frame().pixels;
             for (std::size_t index = 0; index < pixels->size(); ++index) {
@@ -745,7 +745,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
             baseline = *pixels;
-            if (jit_imports_)
+            if (incremental_imports_)
                 sync->matching_cpu_generation = mapping->commit_write();
         }
         // GPU writes are excluded by this mapping's lock until it is released.
@@ -1194,7 +1194,7 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
             sync_state->shared_page_generations = generation->page_generations;
     }
     sync_state->guest_gpu_generation = captured.gpu_generation;
-    if (jit_imports_)
+    if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
     // Never replace newer host CPU/GPU contents; a failed cache commit leaves
     // native damage intact for the next reader. Guest pixels still describe
@@ -1272,7 +1272,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         // Raw JIT publication marks every page, even on an unchanged unlock.
         // Keep the packed no-op shortcut for guest-owned frames so these
         // unlocks do not cause full uploads or advance the CPU generation.
-        if ((!jit_imports_ || sync_state->matching_cpu_generation) &&
+        if ((!incremental_imports_ || sync_state->matching_cpu_generation) &&
             backing->pixel_format == surface_pixel_format_bgra &&
             backing->bytes_per_row == visible_row_bytes &&
             visible_row_bytes * backing->height == snapshot.size() &&
@@ -1359,14 +1359,14 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 return CpuImportResult::PendingGpu;
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
-            if (jit_imports_)
+            if (incremental_imports_)
                 sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
         sync_state->shared_page_generations = shared_changes->page_generations;
         return CpuImportResult::Completed;
     }
-    if (jit_imports_) {
+    if (incremental_imports_) {
         const auto surface = host_surface(id);
         if (!surface)
             return CpuImportResult::Failed;
@@ -1824,7 +1824,7 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
     if (!sync_state)
         return false;
     std::lock_guard sync_lock { sync_state->mutex };
-    if (jit_imports_)
+    if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
     auto& snapshot = sync_state->guest_pixel_snapshot;
     const bool packed =
