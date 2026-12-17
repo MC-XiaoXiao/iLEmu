@@ -43,14 +43,15 @@ internal class ContainerRepository(context: Context) {
         val container = get(id)
         // A migrated rootfs remains owned by the user; remove only its list entry.
         if (!container.legacy) PosixFiles.delete(home(container))
-        PosixFiles.delete(File(context.cacheDir, "containers/$id"))
+        PosixFiles.delete(ownedCache(id))
         synchronized(lock) { write(list().filterNot { it.id == id }) }
     }
 
     fun home(container: Container) = File(directory, container.id)
     fun rootfs(container: Container) = if (container.legacy) File(context.filesDir, "rootfs") else File(home(container), "rootfs")
+    fun ownedCache(id: String) = File(context.cacheDir, "containers/$id")
     fun cache(container: Container) = if (container.legacy) File(context.cacheDir, "emulator")
-        else File(context.cacheDir, "containers/${container.id}")
+        else ownedCache(container.id)
 
     fun migrateLegacy() = synchronized(lock) {
         val preferences = context.getSharedPreferences("containers", Context.MODE_PRIVATE)

@@ -2,6 +2,7 @@ package com.xxiao.ilemu
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.Os
 import com.xxiao.ilemu.containers.ContainerTasks
 import java.io.File
 import java.security.KeyStore
@@ -28,7 +29,20 @@ internal object NativeBridge {
         return true
     }
 
-    fun releaseActivity() { activeContainerId = null; activityReserved = false }
+    // SDL sessions are exclusive. Keep dyld snapshots with their owner and
+    // restore the application directory before another session can start.
+    private val appTemp = Os.getenv("TMPDIR")
+
+    fun useContainerCache(directory: File) {
+        check(directory.isDirectory || directory.mkdirs()) { "无法创建容器缓存目录" }
+        Os.setenv("TMPDIR", directory.absolutePath, true)
+    }
+
+    @Synchronized fun releaseActivity() {
+        if (activeContainerId != null && appTemp != null) Os.setenv("TMPDIR", appTemp, true)
+        activeContainerId = null
+        activityReserved = false
+    }
 
     fun ownsRunningSession(id: String): Boolean = activityReserved && activeContainerId == id && isRunning()
 
