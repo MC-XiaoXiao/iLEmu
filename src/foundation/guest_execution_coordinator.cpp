@@ -328,7 +328,14 @@ void GuestExecutionCoordinator::execute_on_channel(GuestExecutionRequest& reques
         ~ChannelScope() { execution_channel_active = previous; }
     } scope;
     const auto cpu_started = impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
-    execute(request);
+    if (auto* timing = request.native_dispatch ? request.native_dispatch->timing : nullptr) {
+        timing->pc = request.cpu->registers()[15];
+        const auto begin = std::chrono::steady_clock::now();
+        execute(request);
+        timing->wall = std::chrono::steady_clock::now() - begin;
+    } else {
+        execute(request);
+    }
     if (request.commit_signal && request.result.svc)
         request.commit_signal->notify();
     if (impl_->cpu_time_source)
