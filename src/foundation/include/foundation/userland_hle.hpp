@@ -140,14 +140,36 @@ public:
     [[nodiscard]] bool call_arm_frontend(std::span<const std::uint8_t> image,
         std::span<const std::byte> arguments, std::uint32_t frame_bytes,
         std::function<void(UserlandHleCall&, std::uint32_t)> completion);
+    // A Thumb frontend overwrites up to six bytes beyond the SVC. Keep
+    // those bytes as well as the trap for later firmware pass-through.
+    struct ArmFrontendPatch {
+        std::uint32_t address;
+        std::uint16_t registration;
+        std::uint8_t size;
+        std::array<std::byte, 8> original, replacement;
+    };
     // Redirect exact ARM bridge entries to a position-independent guest
     // image. Each export starts with an (entry, fallback SVC) offset pair
-    // in the image directory. Returns the adjacent private data page.
+    // in the image directory. Returns the adjacent private data region.
     [[nodiscard]] std::optional<std::uint32_t> install_arm_frontend(
         std::span<const std::string_view> symbols,
         std::span<const std::uint8_t> image, std::span<const std::byte> initial,
         std::string_view* failed_symbol = nullptr, bool allow_sparse = false,
-        std::size_t* installed_count = nullptr);
+        std::size_t* installed_count = nullptr,
+        std::vector<ArmFrontendPatch>* saved_patches = nullptr,
+        std::uint32_t data_pages = 1);
+    // Replay a captured frontend command through the ordinary handler without
+    // replacing the trapping call's ABI. A suspended command must be resumed
+    // with its own arguments before the outer call can continue.
+    [[nodiscard]] UserlandHleCall frontend_command(std::string_view symbol,
+        std::span<const std::uint32_t> arguments) const;
+    struct HostWait {
+        std::function<bool()> ready;
+        Continuation resume;
+        std::uint64_t sequence;
+    };
+    [[nodiscard]] HostWait take_host_wait();
+    [[nodiscard]] bool restore_arm_frontend(std::span<const ArmFrontendPatch> patches);
     // Verify the firmware at the intercepted entry before installing an ARMv7
     // argument gate. Calls outside the inclusive range stay in the guest.
     [[nodiscard]] bool guard_unsigned_argument(
@@ -173,6 +195,7 @@ public:
     [[nodiscard]] Output& output() const { return output_; }
     [[nodiscard]] std::uint32_t process_id() const { return process_id_; }
     [[nodiscard]] std::string_view symbol() const { return symbol_; }
+    [[nodiscard]] std::uint32_t entry_address() const { return entry_address_; }
 
 private:
     friend class UserlandHleRegistry;
@@ -422,7 +445,7 @@ private:
         std::uint8_t prefix_arguments { };
         std::uint32_t original_entry { };
         std::shared_ptr<const ArgumentGuardPatch> argument_guard_patch { };
-        bool thumb_patchable_8 { };
+        bool thumb_patchable_8 { }; // Eight-byte frontend jump fits in either instruction set.
     };
     struct CachedMappedSymbol {
         std::uint32_t symbol_index { };
@@ -431,7 +454,7 @@ private:
         std::uint8_t patch_size { };
         bool guest_function { };
         bool guest_data_symbol { };
-        bool thumb_patchable_8 { };
+        bool patchable_8 { };
     };
     struct HleRuleKey {
         std::string image_suffix;
@@ -453,7 +476,7 @@ private:
         bool guest_function { };
         std::string symbol;
         std::optional<HleRuleKey> rule;
-        bool thumb_patchable_8 { };
+        bool patchable_8 { };
     };
     struct HleRuleView {
         std::string_view image_suffix;
@@ -474,7 +497,7 @@ private:
         bool guest_function { };
         std::string_view symbol;
         std::optional<HleRuleView> rule;
-        bool thumb_patchable_8 { };
+        bool patchable_8 { };
     };
     struct SharedHlePlan {
         ContentIdentity generation_identity;
