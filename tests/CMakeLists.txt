@@ -89,7 +89,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ../src/foundation/jit_native_cache.cpp)
         ilemu_configure_target(jit_native_cache_test)
         target_compile_options(jit_native_cache_test PRIVATE -UNDEBUG)
-        target_link_options(jit_native_cache_test PRIVATE -Wl,--wrap=fstatvfs)
+        target_link_options(jit_native_cache_test PRIVATE -Wl,--wrap=fstatvfs -Wl,--wrap=pread -Wl,--wrap=LZ4_decompress_safe)
         target_compile_definitions(jit_native_cache_test PRIVATE
             ILEMU_NATIVE_CACHE_TESTING
             ILEMU_DYNARMIC_BUILD_FINGERPRINT=${ILEMU_DYNARMIC_BUILD_FINGERPRINT}

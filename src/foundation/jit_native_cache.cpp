@@ -251,7 +251,16 @@ struct JitNativeCache::Impl {
         if (a.record.group != b.record.group) return a.record.group > b.record.group;
         return a.record.offset > b.record.offset;
     }
-    struct CachedGroup { std::shared_ptr<const Bytes> bytes; std::list<std::size_t>::iterator position; };
+    struct CachedGroup {
+        std::shared_ptr<const Bytes> bytes;
+        std::list<std::size_t>::iterator position;
+        bool protected_group{};
+    };
+    struct Inflation {
+        std::condition_variable ready;
+        std::shared_ptr<const Bytes> result;
+        bool done{};
+    };
     struct Pending { std::shared_ptr<const BlockArtifact> artifact; std::size_t charge; };
     Fd directory, ownership, reservation, pack;
     std::string pack_name, commit_name, index_name, index_temp_name;
@@ -267,7 +276,10 @@ struct JitNativeCache::Impl {
     std::vector<IndexedRecord> new_records;
     std::vector<Group> groups;
     std::unordered_map<std::size_t, CachedGroup> expanded_groups;
-    std::list<std::size_t> group_lru;
+    std::unordered_map<std::size_t, std::shared_ptr<Inflation>> inflating;
+    std::list<std::size_t> probation, protected_groups;
+    std::size_t protected_bytes{}, reserved_bytes{};
+    std::uint64_t joined_inflations{};
     std::size_t group_bytes{}, group_peak_bytes{};
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest{EVP_MD_CTX_new(), &EVP_MD_CTX_free};
     std::mutex mutex;
@@ -664,6 +676,7 @@ struct JitNativeCache::Impl {
             invalidate_prefix();
             // A whole-prefix mismatch cannot identify one bad group. Keep
             // verified hot snapshots, but retire all further cold reads.
+            const std::lock_guard lock{mutex};
             retiring.store(true);
             return false;
         }
@@ -763,18 +776,61 @@ struct JitNativeCache::Impl {
         }
         bucket_offsets.back() = static_cast<std::uint32_t>(record);
     }
-    std::shared_ptr<const Bytes> expanded_group(std::size_t group) {
-        Group source{};
-        {
-            const std::lock_guard lock{mutex};
-            if (quarantined.contains(group)) return {};
-            if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
-                group_lru.splice(group_lru.end(), group_lru, found->second.position);
-                return found->second.bytes;
-            }
-            if (group >= groups.size() || retiring.load()) return {};
-            source = groups[group];
+    // Only a second access earns protection. Reserve at least a quarter of
+    // the background partition for probation, measured in bytes, not entries.
+    void touch_group(CachedGroup& entry) {
+        if (interactive) {
+            probation.splice(probation.end(), probation, entry.position);
+            return;
         }
+        if (entry.protected_group) {
+            protected_groups.splice(protected_groups.end(), protected_groups, entry.position);
+            return;
+        }
+        protected_groups.splice(protected_groups.end(), probation, entry.position);
+        entry.protected_group = true;
+        protected_bytes += entry.bytes->size();
+        while (protected_bytes > group_budget * 3U / 4U) {
+            auto& oldest = expanded_groups.at(protected_groups.front());
+            oldest.protected_group = false;
+            protected_bytes -= oldest.bytes->size();
+            probation.splice(probation.end(), protected_groups, oldest.position);
+        }
+    }
+    bool reserve_group(std::size_t size) {
+        // Charge concurrent output buffers before allocating them. Even under
+        // extreme parallelism, optional misses cannot overrun the partition.
+        if (size > group_budget - reserved_bytes) return false;
+        const auto target = group_budget - reserved_bytes - size;
+        if (group_bytes > target) {
+            // Check that enough space can be freed before evicting anything.
+            // While mutex is held readers can release pins but cannot add any.
+            const auto trim = [&](auto& segment, std::size_t& remaining, bool evict) {
+                for (auto it = segment.begin(); it != segment.end() && remaining > target;) {
+                    const auto oldest = expanded_groups.find(*it);
+                    const auto& entry = oldest->second;
+                    // Readers and newly awakened joiners may still own this
+                    // buffer. Keep charging it until eviction can free the bytes.
+                    if (entry.bytes.use_count() != 1) { ++it; continue; }
+                    remaining -= entry.bytes->size();
+                    if (!evict) { ++it; continue; }
+                    if (entry.protected_group) protected_bytes -= entry.bytes->size();
+                    expanded_groups.erase(oldest);
+                    it = segment.erase(it);
+                }
+            };
+            auto projected = group_bytes;
+            trim(probation, projected, false);
+            trim(protected_groups, projected, false);
+            if (projected > target) return false;
+            trim(probation, group_bytes, true);
+            trim(protected_groups, group_bytes, true);
+        }
+        reserved_bytes += size;
+        group_peak_bytes = std::max(group_peak_bytes, group_bytes + reserved_bytes);
+        return true;
+    }
+    std::shared_ptr<const Bytes> inflate(std::size_t group, const Group& source, bool& reserved) {
         Bytes compressed(source.bytes);
         {
             // Serialize descriptor lifetime with discard, never hold the
@@ -792,27 +848,78 @@ struct JitNativeCache::Impl {
             invalidate_prefix();
             return {};
         }
+        {
+            const std::lock_guard lock{mutex};
+            if (retiring.load() || !reserve_group(source.expanded)) return {};
+            reserved = true;
+        }
         auto bytes = std::make_shared<Bytes>(source.expanded);
         if (LZ4_decompress_safe(reinterpret_cast<const char*>(compressed.data()),
                 reinterpret_cast<char*>(bytes->data()), static_cast<int>(source.bytes), static_cast<int>(source.expanded)) !=
             static_cast<int>(source.expanded)) return {};
-        const std::lock_guard lock{mutex};
-        if (quarantined.contains(group)) return {};
-        ++group_inflations;
-        if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
-            group_lru.splice(group_lru.end(), group_lru, found->second.position);
-            return found->second.bytes;
-        }
-        while (group_bytes > group_budget - bytes->size() && !group_lru.empty()) {
-            const auto oldest = expanded_groups.find(group_lru.front());
-            group_bytes -= oldest->second.bytes->size();
-            expanded_groups.erase(oldest); group_lru.pop_front();
-        }
-        group_lru.push_back(group);
-        try { expanded_groups.emplace(group, CachedGroup{bytes, std::prev(group_lru.end())}); }
-        catch (...) { group_lru.pop_back(); throw; }
-        group_bytes += bytes->size(); group_peak_bytes = std::max(group_peak_bytes, group_bytes);
         return bytes;
+    }
+    std::shared_ptr<const Bytes> expanded_group(const Record& record) {
+        const auto group = record.group;
+        std::shared_ptr<Inflation> flight;
+        {
+            std::unique_lock lock{mutex};
+            // Only the rejection flag is mutable in the startup index.
+            if (record.rejected) return {};
+            if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
+                touch_group(found->second);
+                return found->second.bytes;
+            }
+            if (group >= groups.size() || retiring.load() || quarantined.contains(group)) return {};
+            if (const auto found = inflating.find(group); found != inflating.end()) {
+                flight = found->second;
+                ++joined_inflations;
+                flight->ready.wait(lock, [&] { return flight->done; });
+                // The shared result pins the charged bytes until all joiners
+                // have acquired their own reference, including after discard.
+                return flight->result;
+            }
+            flight = std::make_shared<Inflation>();
+            inflating.emplace(group, flight);
+        }
+
+        // groups is immutable after startup. Every exit after registration,
+        // including allocation and digest failures, publishes to all joiners.
+        const auto& source = groups[group];
+        bool reserved = false;
+        std::shared_ptr<const Bytes> bytes;
+        try {
+            bytes = inflate(group, source, reserved);
+        } catch (...) {
+            // A failed allocation or digest is a shared cache miss.
+        }
+        {
+            const std::lock_guard lock{mutex};
+            if (reserved) reserved_bytes -= source.expanded;
+            // Retirement and resident publication linearize under mutex.
+            // An already reserved decompression may outlive descriptor close.
+            if (retiring.load()) bytes.reset();
+            if (bytes) {
+                ++group_inflations;
+                try {
+                    probation.push_back(group);
+                    try {
+                        expanded_groups.emplace(group, CachedGroup{bytes, std::prev(probation.end())});
+                    } catch (...) {
+                        probation.pop_back();
+                        throw;
+                    }
+                    group_bytes += bytes->size();
+                } catch (...) {
+                    bytes.reset();
+                }
+            }
+            flight->result = std::move(bytes);
+            flight->done = true;
+            inflating.erase(group);
+        }
+        flight->ready.notify_all();
+        return flight->result;
     }
     // At exclusive startup only, rotate an oversized generation at
     // a complete group boundary. Authenticate every retained byte against
@@ -1098,13 +1205,8 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
         auto candidate = std::lower_bound(begin, end, hash,
             [](const Impl::IndexedRecord& record, std::size_t value) { return record.hash < value; });
         for (; candidate != end && candidate->hash == hash; ++candidate) {
-            Impl::Record source;
-            {
-                const std::lock_guard lock{impl_->mutex};
-                source = candidate->record;
-            }
-            if (source.rejected) continue;
-            const auto expanded = impl_->expanded_group(source.group);
+            const auto& source = candidate->record;
+            const auto expanded = impl_->expanded_group(source);
             if (!expanded || source.offset > expanded->size() || source.bytes > expanded->size() - source.offset)
                 continue;
             const auto bytes = std::span{*expanded}.subspan(source.offset, source.bytes);
@@ -1125,6 +1227,12 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
         }
         return {};
     } catch (...) { return {}; }
+}
+JitNativeCache::GroupStats JitNativeCache::group_stats(bool high_priority) const {
+    if (interactive_ && high_priority) return interactive_->group_stats();
+    const std::lock_guard lock{impl_->mutex};
+    return {impl_->group_inflations, impl_->joined_inflations, impl_->group_bytes,
+        impl_->group_peak_bytes, impl_->group_budget, impl_->reserved_bytes, impl_->retiring.load()};
 }
 JitNativeCache::WriterStats JitNativeCache::writer_stats(bool high_priority) const {
     if (interactive_ && high_priority)
@@ -1172,9 +1280,9 @@ bool JitNativeCache::discard_persistence() noexcept {
     const std::lock_guard retirement{impl_->retirement_mutex};
     if (impl_->persistence_discarded) return true;
     if (interactive_ && !interactive_->discard_persistence()) return false;
-    impl_->retiring.store(true);
     {
         const std::lock_guard lock{impl_->mutex};
+        impl_->retiring.store(true);
         impl_->writable = false; impl_->stopping = true;
         impl_->queue.clear(); impl_->pending_keys.clear(); impl_->queue_bytes = 0;
     }
@@ -1248,6 +1356,7 @@ std::size_t JitNativeCache::indexed_records() const noexcept { return 0; }
 JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&) noexcept { return {}; }
 JitNativeCache::WriterStats JitNativeCache::writer_stats(bool) const { return {}; }
+JitNativeCache::GroupStats JitNativeCache::group_stats(bool) const { return {}; }
 JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtifact>, bool) noexcept {
     return Admission::Rejected;
 }

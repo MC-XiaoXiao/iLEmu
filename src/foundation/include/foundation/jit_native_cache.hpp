@@ -48,6 +48,12 @@ public:
         std::uint64_t dropped_saturated, dropped_busy, dropped_queue, dropped_oversize;
     };
     [[nodiscard]] WriterStats writer_stats(bool high_priority = true) const;
+    struct GroupStats {
+        std::uint64_t inflations, joined;
+        std::size_t resident_bytes, peak_bytes, budget, reserved_bytes;
+        bool retiring;
+    };
+    [[nodiscard]] GroupStats group_stats(bool high_priority = false) const;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
     // portable payload takes the shared disk budget. Cached groups remain

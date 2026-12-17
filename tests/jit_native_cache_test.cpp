@@ -9,12 +9,52 @@
 #include <atomic>
 #include <semaphore>
 #include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <thread>
+#include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+
+// Pause the cold read until every other lane has joined its flight.
+enum class ReadFailure { None, Io, Checksum, Decompression };
+static std::atomic<ReadFailure> failure_mode{};
+static std::atomic_bool pause_read{}, pause_expansion{}, pin_readers{};
+static std::binary_semaphore expanding{0}, resume_expansion{0};
+static std::counting_semaphore<64> pinned{0}, unpin{0};
+extern "C" int __real_LZ4_decompress_safe(const char*, char*, int, int);
+extern "C" int __wrap_LZ4_decompress_safe(const char* input, char* output, int bytes, int size)
+{
+    if (failure_mode == ReadFailure::Decompression) return -1;
+    const auto result = __real_LZ4_decompress_safe(input, output, bytes, size);
+    if (pause_expansion.exchange(false)) {
+        expanding.release();
+        resume_expansion.acquire();
+    }
+    return result;
+}
+static std::binary_semaphore reading{0}, resume_read{0};
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+extern "C" ssize_t __wrap_pread(int fd, void* destination, std::size_t size, off_t offset)
+{
+    if (pause_read.exchange(false)) {
+        reading.release();
+        resume_read.acquire();
+        if (failure_mode == ReadFailure::Io) {
+            errno = EIO;
+            return -1;
+        }
+        if (failure_mode == ReadFailure::Checksum) {
+            const auto count = __real_pread(fd, destination, size, offset);
+            assert(count > 0);
+            static_cast<unsigned char*>(destination)[0] ^= 1U;
+            return count;
+        }
+    }
+    return __real_pread(fd, destination, size, offset);
+}
 
 // Simulate changes between individual writes without filling the host disk.
 // Byte-sized fragments allow testing exact manifest and index boundaries.
@@ -61,6 +101,10 @@ std::vector<std::uint8_t> SerializeNativeCodeTemplate(const NativeCodeTemplate& 
 std::shared_ptr<const NativeCodeTemplate> DeserializeNativeCodeTemplate(
     std::span<const std::uint8_t> bytes) noexcept
 {
+    if (pin_readers) {
+        pinned.release();
+        unpin.acquire();
+    }
     std::uint64_t location{};
     if (bytes.size() < sizeof(location)) return {};
     std::memcpy(&location, bytes.data(), sizeof(location));
@@ -102,7 +146,8 @@ auto artifact(unsigned id, std::size_t size)
 void check_budgets(std::size_t requested, std::size_t resident,
     std::size_t data, std::size_t disk, std::size_t groups)
 {
-    auto* log = std::tmpfile();
+    // The two diagnostic lines should not depend on the host's /tmp quota.
+    auto* log = ::fdopen(::memfd_create("jit-cache-log", MFD_CLOEXEC), "w+");
     assert(log);
     const auto saved = ::dup(STDERR_FILENO);
     assert(saved >= 0 && ::dup2(::fileno(log), STDERR_FILENO) >= 0);
@@ -424,9 +469,9 @@ int main()
     // fits. Neither closure may discard the original authenticated hits.
     constexpr std::uint64_t floor = 128 * mib;
     constexpr auto manifest = JitNativeCache::commit_metadata_bytes;
-    const auto wait_for_drain = [](const auto& cache) {
+    const auto wait_for_drain = [](const auto& cache, bool interactive = true) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (cache->writer_stats().pending_keys) {
+        while (cache->writer_stats(interactive).pending_keys) {
             assert(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
@@ -480,6 +525,156 @@ int main()
         auto restored = open();
         assert(restored->lookup(key(405)) && fs::exists(index));
         assert(sha256_file(index) != old_index);
+    }
+    {
+        // Each record occupies its own group. The scan is over twice the
+        // smallest background partition and uses the normal writer format.
+        auto cache = JitNativeCache::open("scan", 32 * mib, 16 * mib);
+        assert(cache);
+        for (unsigned id = 1; id <= 96; ++id) {
+            if (id % 16 == 0) wait_for_drain(cache, false);
+            const auto kib = id == 96 ? 256U : 128U;
+            assert(admit(cache, artifact(id, kib * 1024 - record_overhead), false));
+        }
+    }
+    {
+        auto cache = JitNativeCache::open("scan", 32 * mib, 16 * mib);
+        assert(cache && cache->indexed_records() == 96);
+        const auto simultaneous = [&](unsigned id, ReadFailure failure) {
+            const auto before = cache->group_stats();
+            constexpr unsigned lanes = 12;
+            pause_read = true;
+            failure_mode = failure;
+            std::vector<std::jthread> threads;
+            for (unsigned lane = 0; lane < lanes; ++lane)
+                threads.emplace_back([cache, id, failure] {
+                    const auto hit = cache->lookup(key(id));
+                    if (failure != ReadFailure::None) assert(!hit);
+                    else assert(hit && hit->key == key(id) &&
+                        hit->data.native_template->LocationDescriptor() == key(id).location_descriptor);
+                });
+            assert(reading.try_acquire_for(std::chrono::seconds{5}));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            while (cache->group_stats().joined - before.joined != lanes - 1) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+            resume_read.release();
+            threads.clear();
+            failure_mode = ReadFailure::None;
+            const auto after = cache->group_stats();
+            assert(after.inflations == before.inflations + (failure == ReadFailure::None ? 1U : 0U));
+            assert(!after.reserved_bytes && after.peak_bytes <= after.budget);
+        };
+        simultaneous(1, ReadFailure::Io);
+        simultaneous(1, ReadFailure::None); // A transient error allows a retry.
+        simultaneous(2, ReadFailure::Decompression);
+        simultaneous(2, ReadFailure::None);
+        for (unsigned pass = 0; pass < 8; ++pass)
+            for (unsigned id = 1; id <= 4; ++id) assert(cache->lookup(key(id)));
+        for (unsigned id = 5; id <= 96; ++id) assert(cache->lookup(key(id)));
+        const auto scanned = cache->group_stats();
+        assert(scanned.inflations == 96 && scanned.budget == 8 * mib - 8 * mib / 3);
+        assert(scanned.resident_bytes <= scanned.peak_bytes && scanned.peak_bytes <= scanned.budget);
+        for (unsigned id = 1; id <= 4; ++id) assert(cache->lookup(key(id)));
+        assert(cache->group_stats().inflations == scanned.inflations);
+        assert(cache->lookup(key(5))); // Probation was actually evicted.
+        assert(cache->group_stats().inflations == scanned.inflations + 1);
+        std::vector<std::jthread> readers;
+        for (unsigned lane = 0; lane < 6; ++lane)
+            readers.emplace_back([cache, lane] {
+                for (unsigned n = 0; n < 200; ++n) {
+                    assert(cache->lookup(key(1 + (n * 13 + lane) % 96)));
+                    assert(cache->lookup(key(1)));
+                }
+            });
+        readers.clear();
+        assert(cache->group_stats().peak_bytes <= scanned.budget);
+        // Quarantine invalidates the pack manifest. Run on an independent
+        // fixture so the remaining tests still use authenticated cold reads.
+        cache.reset();
+        cache = JitNativeCache::open("corrupt", 32 * mib, 16 * mib);
+        assert(cache && admit(cache, artifact(1, 16384), false));
+        cache.reset();
+        cache = JitNativeCache::open("corrupt", 32 * mib, 16 * mib);
+        assert(cache && cache->indexed_records() == 1);
+        simultaneous(1, ReadFailure::Checksum);
+        assert(!cache->lookup(key(1)));
+    }
+    {
+        // Pin every resident buffer at the real record decoding boundary.
+        // When all victims are pinned, a cold miss must decline admission.
+        auto cache = JitNativeCache::open("scan", 32 * mib, 16 * mib);
+        assert(cache);
+        const auto groups = static_cast<unsigned>(cache->group_stats().budget / (128 * 1024));
+        assert(groups && groups < 64);
+        pin_readers = true;
+        std::vector<std::jthread> readers;
+        for (unsigned id = 1; id < groups; ++id)
+            readers.emplace_back([cache, id] { assert(cache->lookup(key(id))); });
+        for (unsigned i = 1; i < groups; ++i)
+            assert(pinned.try_acquire_for(std::chrono::seconds{5}));
+        pin_readers = false;
+        assert(cache->lookup(key(groups)));
+        const auto full = cache->group_stats();
+        assert(full.resident_bytes == groups * 128U * 1024U);
+        // One unpinned 128 KiB group cannot make room for a 256 KiB
+        // expansion. Declining it must preserve the smaller resident hit.
+        assert(!cache->lookup(key(96)));
+        assert(cache->group_stats().resident_bytes == full.resident_bytes);
+        pin_readers = true;
+        readers.emplace_back([cache, groups] { assert(cache->lookup(key(groups))); });
+        assert(pinned.try_acquire_for(std::chrono::seconds{5}));
+        pin_readers = false;
+        assert(cache->group_stats().inflations == full.inflations);
+        assert(!cache->lookup(key(groups + 1)));
+        assert(cache->group_stats().resident_bytes == full.resident_bytes);
+        unpin.release(groups);
+        readers.clear();
+        assert(cache->lookup(key(groups + 1)));
+        assert(cache->group_stats().peak_bytes <= full.budget);
+    }
+    {
+        // Stop one leader under the descriptor's shared lock and another
+        // after decompression while it still owns an expansion reservation.
+        auto cache = JitNativeCache::open("scan", 32 * mib, 16 * mib);
+        assert(cache && cache->lookup(key(1)));
+        pause_read = true;
+        std::jthread reader([cache] { assert(!cache->lookup(key(2))); });
+        assert(reading.try_acquire_for(std::chrono::seconds{5}));
+        assert(cache->lookup(key(1)) && cache->lookup(key(3)));
+        const auto before = cache->group_stats();
+        pause_expansion = true;
+        std::jthread leader([cache] { assert(!cache->lookup(key(4))); });
+        assert(expanding.try_acquire_for(std::chrono::seconds{5}));
+        assert(cache->group_stats().reserved_bytes == 128 * 1024);
+        std::jthread joiner([cache] { assert(!cache->lookup(key(4))); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (cache->group_stats().joined == before.joined) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        std::atomic_bool retired{};
+        std::jthread retire([cache, &retired] {
+            assert(cache->discard_persistence());
+            retired = true;
+        });
+        while (!cache->group_stats().retiring) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        assert(!retired && cache->lookup(key(1)) && !cache->lookup(key(5)));
+        resume_read.release();
+        retire.join();
+        reader.join();
+        assert(retired && cache->group_stats().reserved_bytes == 128 * 1024);
+        resume_expansion.release();
+        leader.join();
+        joiner.join();
+        const auto after = cache->group_stats();
+        assert(!after.reserved_bytes && after.inflations == before.inflations &&
+            after.resident_bytes == before.resident_bytes);
+        assert(cache->lookup(key(1)) && !cache->lookup(key(2)) && !cache->lookup(key(4)));
     }
     configure_jit_native_cache({}, nullptr);
     fs::remove_all(path);
