@@ -651,7 +651,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     register_dns_configuration_hle(userland_hle_);
     register_app_support_hle(userland_hle_);
     register_lockdown_hle(userland_hle_, activated, lockdown_capabilities);
-    register_bluetooth_manager_hle(userland_hle_);
+    register_bluetooth_manager_hle(userland_hle_, shared_state_->darwin_version);
     register_core_crypto_hle(userland_hle_);
     const auto architecture = arm_architecture_for_model(device_model_.processor.model);
     if (architecture == ArmArchitectureVersion::Armv6K &&
