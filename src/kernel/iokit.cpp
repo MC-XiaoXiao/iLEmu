@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "foundation/address_space.hpp"
+#include "foundation/content_identity.hpp"
 #include "foundation/output.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_audio.hpp"
@@ -74,6 +75,18 @@ namespace {
     constexpr std::uint32_t mach_ndr_little_endian = 0x00000001U;
     constexpr std::uint32_t mig_reply_id_delta = 100;
     constexpr std::string_view apple_h1clcd_class { "AppleH1CLCD" };
+    // The built-in mobile LCD has been published under both names. A
+    // concrete class query must resolve to the same panel as its base class.
+    constexpr std::string_view apple_clcd_class { "AppleCLCD" };
+    constexpr std::string_view apple_m2clcd_class { "AppleM2CLCD" };
+    constexpr std::string_view alternate_lcd_class(std::string_view name)
+    {
+        if (name == apple_clcd_class)
+            return apple_m2clcd_class;
+        if (name == apple_m2clcd_class)
+            return apple_clcd_class;
+        return {};
+    }
     constexpr std::string_view mobile_framebuffer_class {
         "IOMobileFramebuffer"
     };
@@ -601,8 +614,11 @@ namespace {
             KernelSharedState::IOKitRegistryProperty {
                 KernelSharedState::IOKitRegistryProperty::Kind::Boolean,
                 { std::byte { 0 } } });
-        if (!external)
+        if (!external) {
+            if (const auto alias = alternate_lcd_class(service.class_name); !alias.empty())
+                service.conforms_to.emplace_back(alias);
             kernel_iokit::BacklightControl::publish(service);
+        }
         shared_state.iokit_services.emplace(port, std::move(service));
         return port;
     }
@@ -1009,7 +1025,9 @@ namespace {
             shared_state.framebuffer_service_class.empty()
                 ? apple_h1clcd_class
                 : std::string_view { shared_state.framebuffer_service_class };
+        const auto alternate = alternate_lcd_class(framebuffer_service_class);
         if (contains_text(matching, framebuffer_service_class) ||
+            (!alternate.empty() && contains_text(matching, alternate)) ||
             contains_text(matching, mobile_framebuffer_class) ||
             kernel_iokit::BacklightControl::matches(matching)) {
             services.push_back(
@@ -1753,11 +1771,29 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     [&path](const auto& candidate) {
                         return candidate.second.registry_path == path;
                     });
-            entry_object =
-                service != shared_state.iokit_services.end()
-                    ? service->first
-                    : resolve_task_name_locked(shared_state, process.pid,
-                          process.io_registry_options_port);
+            if (service != shared_state.iokit_services.end()) {
+                entry_object = service->first;
+            } else if (path == "IODeviceTree:/chosen") {
+                // MobileGestalt reads an eight-byte CFData here to derive
+                // UniqueDeviceID on newer boards. Keep the virtual chip
+                // stable across boots, independent of the host device.
+                const auto identity = "iLEmu-chip-v1/" + shared_state.device_product_type +
+                    "/" + shared_state.device_board_config + "/" + shared_state.device_model_number;
+                const auto digest = sha256(std::as_bytes(std::span { identity })).digest;
+                auto properties = registry_options_properties(shared_state);
+                properties.emplace("unique-chip-id", KernelSharedState::IOKitRegistryProperty {
+                    KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                    { digest.begin(), digest.begin() + 8 } });
+                entry_object = shared_state.allocate_mach_object();
+                static_cast<void>(shared_state.mach_port_objects.create(entry_object));
+                shared_state.mach_queues.try_emplace(entry_object);
+                shared_state.iokit_services.emplace(entry_object,
+                    KernelSharedState::IOKitService { "IORegistryEntry", {},
+                        std::move(properties), path });
+            } else {
+                entry_object = resolve_task_name_locked(shared_state, process.pid,
+                    process.io_registry_options_port);
+            }
             entry_name =
                 copyout_send_locked(shared_state, process.pid, entry_object);
         }
