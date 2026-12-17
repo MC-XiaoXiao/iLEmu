@@ -5,6 +5,11 @@ target_include_directories(hid_identity_test PRIVATE
 add_test(NAME hid.identity.sequential COMMAND hid_identity_test sequential)
 add_test(NAME hid.identity.concurrent COMMAND hid_identity_test concurrent)
 
+add_executable(hid_service_delivery_test hid_service_delivery_test.cpp)
+ilemu_configure_target(hid_service_delivery_test)
+target_include_directories(hid_service_delivery_test PRIVATE ../src/kernel)
+add_test(NAME hid.service_delivery COMMAND hid_service_delivery_test)
+
 add_executable(jit_pressure_test jit_pressure_test.cpp)
 ilemu_configure_target(jit_pressure_test)
 target_link_libraries(jit_pressure_test PRIVATE iLEmu::foundation)
