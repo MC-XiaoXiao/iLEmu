@@ -9,6 +9,7 @@
 #include "runtime/emulator_session.hpp"
 #include "crypto/key_store.hpp"
 #include "debug/control_channel.hpp"
+#include "execution/native_a32_layout.hpp"
 #include "foundation/host_file_mapping.hpp"
 #include "foundation/host_memory.hpp"
 #include "foundation/camera_input.hpp"
@@ -770,8 +771,9 @@ void EmulatorSession::run()
 
     auto initial_memory = std::make_unique<AddressSpace>();
     initial_memory->set_parallel_access(native_a32 || guest_processor_count > 1);
+    const auto pie_floor = native_a32 ? execution::native_a32::low_address_limit : 0U;
     ProcessLoader loader { rootfs, *initial_memory, guest_architecture,
-        session_catalog.index(), darwin_version };
+        session_catalog.index(), darwin_version, pie_floor };
     std::vector<std::string> initial_environment {
         "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "SHELL=/bin/sh"
     };
@@ -2314,7 +2316,7 @@ void EmulatorSession::run()
                     };
                     ProcessLoader loader { rootfs, *child_runtime->memory,
                         guest_architecture, session_catalog.index(),
-                        darwin_version };
+                        darwin_version, pie_floor };
                     loaded =
                         loader.load(std::move(image), environment);
                 }
@@ -5644,7 +5646,7 @@ void EmulatorSession::run()
                     runtime_reaper.retire_exec_image(*runtime.memory);
                     ProcessLoader exec_loader { rootfs, *runtime.memory,
                         guest_architecture, session_catalog.index(),
-                        darwin_version };
+                        darwin_version, pie_floor };
                     auto loaded = exec_loader.load(
                         std::move(pending.image), pending.environment);
                     if (native_a32)

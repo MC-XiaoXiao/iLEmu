@@ -235,6 +235,7 @@ private:
     std::uint32_t file_type_ { };
     std::uint32_t flags_ { };
     std::uint32_t command_count_ { };
+    std::uint32_t load_slide_ { };
     ContentIdentity content_identity_;
     // The parser and the later lazy file-backed mapping must agree on the
     // opened vnode/file generation. If it changed, map_into copies this

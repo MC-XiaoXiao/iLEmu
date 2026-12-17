@@ -6,6 +6,7 @@
 #include "mirror_page_map.hpp"
 #include "data_alias_backing.hpp"
 #include "runner/read_shadow.h"
+#include "execution/native_a32_layout.hpp"
 #include "execution/run.hpp"
 
 #include <algorithm>
@@ -25,7 +26,7 @@
 
 namespace ilemu::execution::native_a32 {
 
-inline constexpr std::uint32_t low_address_limit = 0x10000;
+static_assert(low_address_limit == READ_SHADOW_LOW_LIMIT);
 static_assert(native_page_size == ILEMU_A32_PAGE_SIZE);
 static_assert(unsigned(NativeAccess::Read) == ILEMU_A32_READ);
 static_assert(unsigned(NativeAccess::Write) == ILEMU_A32_WRITE);

@@ -1102,10 +1102,21 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     constexpr std::uint32_t maximum_method_lists = 4096U;
     constexpr std::uint32_t maximum_methods_per_list = 4096U;
 
+    // The immutable file still contains preferred addresses. Walk Objective-C
+    // metadata in that coordinate system, translating only local reads and
+    // the returned IMP. Shared-cache strings keep their original addresses.
+    const auto read_word = [&](std::uint32_t address)
+        -> std::optional<std::uint32_t> {
+        if (address > std::numeric_limits<std::uint32_t>::max() - load_slide_)
+            return std::nullopt;
+        return read_vm_u32(address + load_slide_);
+    };
     const auto string_equals = [&](std::uint32_t address,
                                    std::string_view expected) {
-        if (const auto local = vm_c_string(byte_span(), segments_, address)) {
-            return *local == expected;
+        if (address <= std::numeric_limits<std::uint32_t>::max() - load_slide_) {
+            if (const auto local =
+                    vm_c_string(byte_span(), segments_, address + load_slide_))
+                return *local == expected;
         }
         if (!external_string)
             return false;
@@ -1114,7 +1125,9 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     };
 
     const auto executable = [&](std::uint32_t implementation) {
-        const auto address = implementation & ~1U;
+        if (implementation > std::numeric_limits<std::uint32_t>::max() - load_slide_)
+            return false;
+        const auto address = (implementation + load_slide_) & ~1U;
         return std::any_of(segments_.begin(), segments_.end(),
             [&](const MachSegment& segment) {
                 return (segment.initial_protection & 4) != 0 &&
@@ -1131,7 +1144,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
         if (list > std::numeric_limits<std::uint32_t>::max() - 4U) {
             return std::nullopt;
         }
-        const auto count = read_vm_u32(list + 4U);
+        const auto count = read_word(list + 4U);
         if (!count || *count > maximum_methods_per_list)
             return std::nullopt;
         for (std::uint32_t index = 0; index < *count; ++index) {
@@ -1142,12 +1155,12 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 return std::nullopt;
             }
             const auto entry = static_cast<std::uint32_t>(entry64);
-            const auto name = read_vm_u32(entry);
-            const auto implementation = read_vm_u32(entry + 8U);
+            const auto name = read_word(entry);
+            const auto implementation = read_word(entry + 8U);
             if (!name || !implementation)
                 continue;
             if (string_equals(*name, selector) && executable(*implementation)) {
-                return implementation;
+                return *implementation + load_slide_;
             }
         }
         return std::nullopt;
@@ -1157,7 +1170,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                                          objc2_class_data_offset) {
             return false;
         }
-        const auto data = read_vm_u32(object + objc2_class_data_offset);
+        const auto data = read_word(object + objc2_class_data_offset);
         if (!data)
             return false;
         const auto class_ro = *data & ~objc2_data_pointer_flags;
@@ -1166,7 +1179,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                            objc2_class_ro_name_offset) {
             return false;
         }
-        const auto name = read_vm_u32(class_ro + objc2_class_ro_name_offset);
+        const auto name = read_word(class_ro + objc2_class_ro_name_offset);
         if (!name)
             return false;
         return string_equals(*name, class_name);
@@ -1183,20 +1196,20 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section_offset + sizeof(std::uint32_t) <= section.size;
                 section_offset += sizeof(std::uint32_t)) {
                 const auto pointer64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (pointer64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 auto object =
-                    read_vm_u32(static_cast<std::uint32_t>(pointer64));
+                    read_word(static_cast<std::uint32_t>(pointer64));
                 if (!object || *object == 0U ||
                     *object > std::numeric_limits<std::uint32_t>::max() -
                                   objc2_class_data_offset) {
                     continue;
                 }
                 if (class_method) {
-                    object = read_vm_u32(*object);
+                    object = read_word(*object);
                     if (!object || *object == 0U ||
                         *object > std::numeric_limits<std::uint32_t>::max() -
                                       objc2_class_data_offset) {
@@ -1204,7 +1217,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                     }
                 }
                 const auto data =
-                    read_vm_u32(*object + objc2_class_data_offset);
+                    read_word(*object + objc2_class_data_offset);
                 if (!data)
                     continue;
                 const auto class_ro = *data & ~objc2_data_pointer_flags;
@@ -1214,16 +1227,16 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                     continue;
                 }
                 const auto name =
-                    read_vm_u32(class_ro + objc2_class_ro_name_offset);
+                    read_word(class_ro + objc2_class_ro_name_offset);
                 if (!name)
                     continue;
                 if (!string_equals(*name, class_name))
                     continue;
                 const auto methods =
-                    read_vm_u32(class_ro + objc2_class_ro_methods_offset);
+                    read_word(class_ro + objc2_class_ro_methods_offset);
                 if (!methods || *methods == 0U)
                     break;
-                const auto entsize_and_flags = read_vm_u32(*methods);
+                const auto entsize_and_flags = read_word(*methods);
                 if (!entsize_and_flags)
                     break;
                 const auto entry_size =
@@ -1247,29 +1260,29 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section_offset + sizeof(std::uint32_t) <= section.size;
                 section_offset += sizeof(std::uint32_t)) {
                 const auto pointer64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (pointer64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 const auto category =
-                    read_vm_u32(static_cast<std::uint32_t>(pointer64));
+                    read_word(static_cast<std::uint32_t>(pointer64));
                 if (!category || *category == 0U ||
                     *category > std::numeric_limits<std::uint32_t>::max() -
                                     objc2_category_class_methods_offset) {
                     continue;
                 }
                 const auto object =
-                    read_vm_u32(*category + objc2_category_class_offset);
+                    read_word(*category + objc2_category_class_offset);
                 if (!object || !class_has_name(*object))
                     continue;
                 const auto methods_offset =
                     class_method ? objc2_category_class_methods_offset
                                  : objc2_category_instance_methods_offset;
-                const auto methods = read_vm_u32(*category + methods_offset);
+                const auto methods = read_word(*category + methods_offset);
                 if (!methods || *methods == 0U)
                     continue;
-                const auto entsize_and_flags = read_vm_u32(*methods);
+                const auto entsize_and_flags = read_word(*methods);
                 if (!entsize_and_flags)
                     continue;
                 const auto entry_size =
@@ -1296,26 +1309,26 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section.size;
                 section_offset += alignof(std::uint32_t)) {
                 const auto object64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (object64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 const auto object = static_cast<std::uint32_t>(object64);
-                const auto name = read_vm_u32(object + objc1_class_name_offset);
+                const auto name = read_word(object + objc1_class_name_offset);
                 if (!name)
                     continue;
                 if (!string_equals(*name, class_name))
                     continue;
                 const auto method_object =
-                    class_method ? read_vm_u32(object)
+                    class_method ? read_word(object)
                                  : std::optional<std::uint32_t> { object };
                 if (!method_object || *method_object == 0U ||
                     *method_object > std::numeric_limits<std::uint32_t>::max() -
                                          objc1_class_method_lists_offset) {
                     continue;
                 }
-                const auto lists = read_vm_u32(
+                const auto lists = read_word(
                     *method_object + objc1_class_method_lists_offset);
                 if (!lists || *lists == 0U || *lists == 0xffffffffU) {
                     continue;
@@ -1335,7 +1348,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                         std::numeric_limits<std::uint32_t>::max()) {
                         break;
                     }
-                    const auto pointer = read_vm_u32(
+                    const auto pointer = read_word(
                         static_cast<std::uint32_t>(pointer_address));
                     if (!pointer || *pointer == 0U || *pointer == 0xffffffffU) {
                         break;
@@ -1386,6 +1399,7 @@ void MachOImage::apply_load_slide(std::uint32_t slide)
         address = shifted(address);
     if (entry_point_)
         *entry_point_ = shifted(*entry_point_);
+    load_slide_ = shifted(load_slide_);
 }
 
 void MachOImage::map_into(

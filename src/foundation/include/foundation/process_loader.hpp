@@ -73,7 +73,8 @@ class ProcessLoader {
 public:
     ProcessLoader(std::filesystem::path rootfs, AddressSpace& memory,
         ArmArchitectureVersion architecture = ArmArchitectureVersion::Armv6K,
-        ExecutableCatalog* catalog = nullptr, DarwinVersion version = { });
+        ExecutableCatalog* catalog = nullptr, DarwinVersion version = { },
+        std::uint32_t minimum_pie_address = 0);
 
     LoadedProcess load(std::string guest_executable,
         std::vector<std::string> arguments = { },
@@ -87,6 +88,7 @@ private:
     AddressSpace& memory_;
     ExecutableCatalog* catalog_ { };
     DarwinVersion version_;
+    std::uint32_t minimum_pie_address_;
 };
 
 } // namespace ilemu

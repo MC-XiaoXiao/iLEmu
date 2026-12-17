@@ -26,6 +26,29 @@
 namespace ilemu {
 namespace {
 
+    constexpr std::uint32_t mh_execute = 0x2U;
+    constexpr std::uint32_t mh_pie = 0x00200000U;
+    constexpr std::uint64_t page_mask = AddressSpace::page_size - 1U;
+
+    struct ImageRange {
+        std::uint64_t begin = std::uint64_t { 1 } << 32U;
+        std::uint64_t end = 0;
+    };
+
+    ImageRange mapped_range(const MachOImage& image)
+    {
+        ImageRange range;
+        for (const auto& segment : image.segments()) {
+            if (segment.name == "__PAGEZERO" || !segment.vm_size)
+                continue;
+            const auto base = std::uint64_t { segment.vm_address };
+            range.begin = std::min(range.begin, base & ~page_mask);
+            range.end = std::max(range.end,
+                (base + segment.vm_size + page_mask) & ~page_mask);
+        }
+        return range;
+    }
+
     constexpr std::size_t maximum_interpreter_line = 256;
     constexpr std::size_t maximum_interpreter_depth = 4;
     constexpr std::string_view launch_services_directory_name {
@@ -117,11 +140,12 @@ ProcessImageLoader::ProcessImageLoader(std::filesystem::path rootfs,
 
 ProcessLoader::ProcessLoader(std::filesystem::path rootfs, AddressSpace& memory,
     ArmArchitectureVersion architecture, ExecutableCatalog* catalog,
-    DarwinVersion version)
+    DarwinVersion version, std::uint32_t minimum_pie_address)
     : images_ { std::move(rootfs), architecture, catalog }
     , memory_ { memory }
     , catalog_ { catalog }
     , version_ { version }
+    , minimum_pie_address_ { minimum_pie_address }
 {
 }
 
@@ -207,47 +231,53 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
         static_cast<void>(catalog_->register_image(executable));
         static_cast<void>(catalog_->register_image(dynamic_linker));
     }
-    // Read-only segments of each image reuse one validated descriptor. The
-    // executable and dyld backing contexts track independent generations.
-    FileMappingBatchContext executable_mapping_context;
-    executable.map_into(memory_, &executable_mapping_context);
-    // XNU places a dyld whose header segment declares vmaddr zero just after
-    // the main image. Fixed-address dyld images retain their declared VMAs.
+    const auto bounds = darwin_address_bounds(version_);
+    const auto first_reserved = std::min<std::uint64_t>(
+        bounds.stack_top - initial_user_stack_size, bounds.shared_region_base);
     const auto dyld_without_load_address = std::any_of(
         dynamic_linker.segments().begin(), dynamic_linker.segments().end(),
         [](const MachSegment& segment) {
             return segment.vm_address == 0U && segment.file_offset == 0U &&
                    segment.file_size != 0U;
         });
-    if (dyld_without_load_address) {
-        std::uint64_t main_end = 0U;
-        std::uint64_t dyld_end = 0U;
-        for (const auto& segment : executable.segments()) {
-            if (segment.name != "__PAGEZERO")
-                main_end = std::max(main_end,
-                    static_cast<std::uint64_t>(segment.vm_address) +
-                        segment.vm_size);
+    const auto main_range = mapped_range(executable);
+    const auto dyld_range = mapped_range(dynamic_linker);
+    auto main_end = main_range.end;
+    if (executable.file_type() == mh_execute && (executable.flags() & mh_pie) &&
+        main_range.begin < minimum_pie_address_) {
+        // Keep the catalog and in-memory load commands at link-time addresses.
+        // The guest dyld derives the slide from the actual header on the stack
+        // and applies its own rebases. Retain the original layout if moving the
+        // image would displace another mapping or crowd out dyld.
+        const auto begin = (minimum_pie_address_ + page_mask) & ~page_mask;
+        const auto slide = begin - main_range.begin;
+        const auto end = main_range.end + slide;
+        const auto layout_end =
+            dyld_without_load_address ? end + dyld_range.end : end;
+        if (layout_end <= first_reserved &&
+            (dyld_without_load_address || end <= dyld_range.begin ||
+                begin >= dyld_range.end)) {
+            const auto next = memory_.mapping_region_at_or_after(
+                static_cast<std::uint32_t>(begin));
+            if (!next || next->address >= layout_end) {
+                executable.apply_load_slide(static_cast<std::uint32_t>(slide));
+                main_end = end;
+            }
         }
-        for (const auto& segment : dynamic_linker.segments()) {
-            if (segment.name != "__PAGEZERO")
-                dyld_end = std::max(dyld_end,
-                    static_cast<std::uint64_t>(segment.vm_address) +
-                        segment.vm_size);
-        }
-        const auto page_mask = AddressSpace::page_size - 1U;
-        const auto slide = (main_end + page_mask) &
-            ~static_cast<std::uint64_t>(page_mask);
-        const auto bounds = darwin_address_bounds(version_);
-        const auto first_reserved = std::min<std::uint64_t>(
-            bounds.stack_top - initial_user_stack_size,
-            bounds.shared_region_base);
-        if (slide == 0U || slide + dyld_end > first_reserved)
-            throw std::runtime_error { "no address space for dynamic linker" };
-        dynamic_linker.apply_load_slide(static_cast<std::uint32_t>(slide));
     }
+    // XNU places a dyld whose header segment declares vmaddr zero just after
+    // the main image. Fixed-address dyld images retain their declared VMAs.
+    if (dyld_without_load_address) {
+        if (!main_end || main_end + dyld_range.end > first_reserved)
+            throw std::runtime_error { "no address space for dynamic linker" };
+        dynamic_linker.apply_load_slide(static_cast<std::uint32_t>(main_end));
+    }
+    // The executable and dyld backing contexts track independent generations.
+    FileMappingBatchContext executable_mapping_context;
+    executable.map_into(memory_, &executable_mapping_context);
     FileMappingBatchContext dynamic_linker_mapping_context;
     dynamic_linker.map_into(memory_, &dynamic_linker_mapping_context);
-    const auto stack_top = darwin_address_bounds(version_).stack_top;
+    const auto stack_top = bounds.stack_top;
     const auto stack_base = stack_top - initial_user_stack_size;
     if (!memory_.map(stack_base, initial_user_stack_size,
             MemoryPermission::Read | MemoryPermission::Write)) {
