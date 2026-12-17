@@ -1643,8 +1643,18 @@ public:
         // Pinned immutable reads cannot fault or record VM events. Switch the
         // observation scope only when the checked path may make a page resident.
         const TaskVmEvents::Scope observation { nullptr };
-        if (!prepare_file_access(address, 4, MemoryPermission::Execute))
+        if (!prepare_file_access(address, 4, MemoryPermission::Execute)) {
+            // A missing code word translates to a NoExecuteFault block. Fence
+            // its publication now: another slot can see the file page through
+            // an alias before the faulting slot processes its completion.
+            // Include the first halfword of a straddling Thumb instruction.
+            if constexpr (JitBackendCapabilities::shared_native_cache) {
+                const auto overlap = std::min(address, std::uint32_t { 2 });
+                if (owner_)
+                    owner_->invalidate_cache_range(address - overlap, 4U + overlap);
+            }
             return std::nullopt;
+        }
         immutable_code_page_ = memory_.pin_immutable_executable_page(address);
         if (immutable_code_page_) {
             if (const auto value = immutable_code_page_->read32(memory_, address))
