@@ -35,6 +35,7 @@ public:
     void set_host_graphics(
         std::shared_ptr<HostGraphicsDevice> graphics) override;
     void set_measured_display_period(std::chrono::nanoseconds period) override;
+    void set_source_paced(bool paced) override;
     void present(DisplayFrame frame) override;
     [[nodiscard]] bool needs_event_pump_after_present() const override;
     void flush_presentation() override;

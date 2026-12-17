@@ -3300,6 +3300,11 @@ void EmulatorSession::run()
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now.time_since_epoch()).count());
             if (observed.frame_ns != last_panel_sample) {
+                // A nonzero sample also covers a verified nominal 60 Hz panel.
+                // Re-enable presenter pacing if observations expire on pause.
+                if (native_a32 && display_presenter &&
+                    (observed.frame_ns != 0) != (last_panel_sample != 0))
+                    display_presenter->set_source_paced(observed.frame_ns != 0);
                 last_panel_sample = observed.frame_ns;
                 const auto period = observed.period_ns ? observed.period_ns
                     : iokit_abi::display_vsync::period_absolute_time;

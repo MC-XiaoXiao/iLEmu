@@ -34,6 +34,8 @@ public:
         std::shared_ptr<HostGraphicsDevice> graphics) = 0;
     // Zero restores the frontend's nominal refresh interval.
     virtual void set_measured_display_period(std::chrono::nanoseconds) { }
+    // A panel-synchronized source already paces its own submissions.
+    virtual void set_source_paced(bool) { }
     virtual void present(DisplayFrame frame) = 0;
     // Direct admission can hand a frame to the presenter without an owner poll.
     [[nodiscard]] virtual bool needs_event_pump_after_present() const { return true; }

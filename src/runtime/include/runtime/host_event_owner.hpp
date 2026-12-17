@@ -245,6 +245,10 @@ class HostEventOwner {
         {
             real_->set_measured_display_period(period);
         }
+        void set_source_paced(bool paced) override
+        {
+            real_->set_source_paced(paced);
+        }
         void present(DisplayFrame frame) override
         {
             // SdlDisplay admission already owns its frame mutex. Native direct
