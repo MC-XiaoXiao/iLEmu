@@ -918,15 +918,21 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         });
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionGetEmergencyCallStatus",
-        [offline_transport](UserlandHleCall& call) {
+        [offline_transport, version](UserlandHleCall& call) {
             if (!offline_transport || !call.argument(0) || !call.argument(1) ||
                 !call.argument(2)) {
                 call.resume_original();
                 return;
             }
-            // CTError*, connection, Boolean*: the native error path clears
-            // only this byte when emergency call status is unavailable.
-            static_cast<void>(call.memory().write8(call.argument(2), 0));
+            // CTError*, connection, Boolean*. With an offline radio there
+            // is no active emergency call. iOS 7 treats ENODEV as a lost
+            // CommCenter connection and retries every second, relaying out
+            // the icon list even while a page transition is in progress.
+            const bool written = call.memory().write8(call.argument(2), 0);
+            if (version == DarwinGeneration::Ios7 && written) {
+                return_server_success(call, call.argument(0));
+                return;
+            }
             return_server_failure(
                 call, call.argument(0), 0, equipment_info_unavailable_error);
         });
