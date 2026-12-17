@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "graphics/host_graphics.hpp"
+#include "kernel/graphics_call_lease.hpp"
 
 namespace ilemu {
 
@@ -30,7 +31,6 @@ class SurfaceTransportLease;
 class UserlandHleCall;
 class UserlandHleRegistry;
 class SurfaceStore;
-struct GraphicsCallLease;
 
 class MobileFramebufferHle {
 public:
@@ -42,7 +42,7 @@ public:
     void reset();
     [[nodiscard]] bool needs_completion_poll() const noexcept
     {
-        return sync_lease_ != nullptr;
+        return sync_lease_ && sync_lease_->cancelled;
     }
     void service_graphics_completions();
     void cancel_pending_work();

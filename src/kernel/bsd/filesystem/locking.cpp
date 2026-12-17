@@ -100,8 +100,11 @@ bool AdvisoryFileLockRegistry::try_acquire(
     if (kind == AdvisoryLockKind::Shared) {
         if (file_lock.exclusive_owner && *file_lock.exclusive_owner != owner)
             return false;
+        const bool downgraded = file_lock.exclusive_owner.has_value();
         file_lock.exclusive_owner.reset();
         file_lock.shared_owners.insert(owner);
+        if (downgraded && notify_)
+            notify_(description.permanent_file_id());
         return true;
     }
 
@@ -144,9 +147,11 @@ void AdvisoryFileLockRegistry::release(
     if (found == locks_.end())
         return;
     const auto owner = description.identifier();
-    if (found->second.exclusive_owner == owner)
+    const bool exclusive = found->second.exclusive_owner == owner;
+    if (exclusive)
         found->second.exclusive_owner.reset();
-    found->second.shared_owners.erase(owner);
+    if ((found->second.shared_owners.erase(owner) || exclusive) && notify_)
+        notify_(description.permanent_file_id());
     if (!found->second.exclusive_owner && found->second.shared_owners.empty())
         locks_.erase(found);
 }
@@ -188,12 +193,15 @@ bool AdvisoryFileLockRegistry::try_set_record_lock(
     // Preserve any non-overlapping prefix/suffix when changing lock type.
     std::vector<OwnedRecordLock> replacement;
     replacement.reserve(file.size() + 1U);
+    bool downgraded = false;
     for (const auto& candidate : file) {
         if (candidate.owner != owner ||
             !ranges_overlap(candidate, request)) {
             replacement.push_back(candidate);
             continue;
         }
+        downgraded |= candidate.kind == AdvisoryLockKind::Exclusive &&
+            request.kind == AdvisoryLockKind::Shared;
         if (candidate.start < request.start) {
             replacement.push_back(OwnedRecordLock {
                 candidate.kind, candidate.start, request.start, owner });
@@ -206,6 +214,9 @@ bool AdvisoryFileLockRegistry::try_set_record_lock(
     replacement.push_back(OwnedRecordLock {
         request.kind, request.start, request.end, owner });
     file = std::move(replacement);
+    // A partial conversion to shared can admit another reader.
+    if (downgraded && notify_)
+        notify_(permanent_file_id);
     return true;
 }
 
@@ -219,12 +230,14 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
         return;
     std::vector<OwnedRecordLock> replacement;
     replacement.reserve(found->second.size() + 1U);
+    bool released = false;
     for (const auto& candidate : found->second) {
         if (candidate.owner != owner ||
             !ranges_overlap(candidate, range)) {
             replacement.push_back(candidate);
             continue;
         }
+        released = true;
         if (candidate.start < range.start) {
             replacement.push_back(OwnedRecordLock {
                 candidate.kind, candidate.start, range.start, owner });
@@ -239,6 +252,8 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
     } else {
         found->second = std::move(replacement);
     }
+    if (released && notify_)
+        notify_(permanent_file_id);
 }
 
 void AdvisoryFileLockRegistry::release_process_record_locks(
@@ -246,9 +261,11 @@ void AdvisoryFileLockRegistry::release_process_record_locks(
 {
     std::lock_guard lock { mutex_ };
     for (auto file = record_locks_.begin(); file != record_locks_.end();) {
-        std::erase_if(file->second, [owner_pid](const auto& candidate) {
+        const auto released = std::erase_if(file->second, [owner_pid](const auto& candidate) {
             return candidate.owner == RecordLockOwner::process(owner_pid);
         });
+        if (released && notify_)
+            notify_(file->first);
         if (file->second.empty()) {
             file = record_locks_.erase(file);
         } else {
@@ -590,7 +607,8 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     if (guest->type == darwin::record_lock::unlock) {
         shared_state_->advisory_file_locks->unlock_record_lock(
             permanent_file_id, owner, range);
-        shared_state_->note_io_event_transition();
+        if (!poll_gate_.attached())
+            shared_state_->note_io_event_transition();
         output_.write("[vfs] fcntl unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);
@@ -651,7 +669,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_locking(
 
     if ((how & darwin::flock_operation::unlock) != 0) {
         shared_state_->advisory_file_locks->release(*description);
-        shared_state_->note_io_event_transition();
+        if (!poll_gate_.attached())
+            shared_state_->note_io_event_transition();
         output_.write("[vfs] flock unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);

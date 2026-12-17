@@ -60,8 +60,9 @@ class EventPollGate {
 public:
     enum Interest : std::uint8_t {
         Io = 1, Hid = 2, File = 4, Vnode = 8, Process = 16, Fsevents = 32,
+        Graphics = 64, Mach = 128,
         SharedIo = Io | Vnode | Process | Fsevents,
-        All = SharedIo | Hid | File
+        All = SharedIo | Hid | File | Graphics | Mach
     };
     static constexpr auto never = std::numeric_limits<std::uint64_t>::max();
     static constexpr auto no_probe = std::numeric_limits<std::int64_t>::max();
@@ -76,6 +77,7 @@ public:
         std::atomic_bool exits_pending { };
         std::atomic_bool policy_changed { };
         std::atomic_size_t interactive_callbacks { };
+        std::atomic_uint64_t page_completions { };
     };
     struct Signal final : xnu::ipc::ReceiveQueueGeneration::Notifier {
         explicit Signal(const std::shared_ptr<DirtySet>& set) : dirty { set } { }
@@ -95,6 +97,7 @@ public:
     };
 
     [[nodiscard]] bool attached() const noexcept { return bool(signal_); }
+    [[nodiscard]] const std::shared_ptr<Signal>& signal() const noexcept { return signal_; }
     void attach(const std::shared_ptr<Signal>& signal) noexcept { signal_ = signal; }
     void reindex(std::size_t slot) noexcept
     {
@@ -113,7 +116,7 @@ public:
 
     struct Epoch {
         std::uint64_t io, hid, receivers, file;
-        std::uint64_t vnode { }, process { }, fsevents { };
+        std::uint64_t vnode { }, process { }, fsevents { }, graphics { };
         bool operator==(const Epoch&) const = default;
     };
 
@@ -151,6 +154,14 @@ public:
         // A racing invalidate wins even when it preceded the interest store.
         if (!poll_after_.compare_exchange_strong(expected, guest, std::memory_order_release))
             poll_shared_interest_.store(All, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::chrono::steady_clock::time_point host_deadline() const noexcept
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto ns = poll_host_after_ns_.load(std::memory_order_acquire);
+        return ns == no_probe ? Clock::time_point::max() : Clock::time_point {
+            std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds { ns }) };
     }
 
     [[nodiscard]] bool armed() const noexcept

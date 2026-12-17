@@ -209,7 +209,7 @@ UserlandHleCall::HostWait UserlandHleCall::take_host_wait()
         throw std::logic_error { "expected a frontend host continuation" };
     pending_host_continuation_ = false;
     return { std::exchange(pending_ready_, {}), std::exchange(pending_completion_, {}),
-        std::exchange(pending_sequence_, 0) };
+        std::exchange(pending_ticket_, {}) };
 }
 
 bool UserlandHleCall::restore_arm_frontend(std::span<const ArmFrontendPatch> patches)

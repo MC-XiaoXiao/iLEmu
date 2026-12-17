@@ -25,6 +25,8 @@ public:
     public:
         ~Subscription();
         [[nodiscard]] bool sampled() const;
+        // Serial commit calls this under the event lock. Atomics only.
+        void set_commit_wake(std::function<void()> wake);
     private:
         friend class HostSocketEvents;
         Subscription(std::uint64_t resource, std::uint64_t identifier);

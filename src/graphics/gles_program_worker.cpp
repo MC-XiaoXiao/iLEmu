@@ -99,7 +99,8 @@ namespace {
     // jobs can use GPU priority between barriers while each backend retains
     // submission order. No kernel, guest memory or SurfaceStore lock crosses
     // into the worker.
-    class ProgramExecutor {
+    class ProgramExecutor final : public HostCompletionSource,
+                                  public std::enable_shared_from_this<ProgramExecutor> {
     public:
         using Scheduling = CommandScheduling;
         explicit ProgramExecutor(bool spin)
@@ -186,7 +187,7 @@ namespace {
             if (next_sequence_ == 0)
                 throw std::overflow_error { "GLES sequence space exhausted" };
             const auto sequence = next_sequence_;
-            result->assign_sequence(sequence);
+            result->assign_sequence(sequence, weak_from_this());
             std::shared_ptr<const GlesWorkCompletion> previous;
             if (write_target &&
                 !write_target->begin_write(
@@ -269,8 +270,30 @@ namespace {
                 }
                 command = std::move(commands_.front());
                 commands_.pop_front();
+                active_command_ = &command;
             }
             execute_command(command, true);
+            return true;
+        }
+
+        bool watch(std::uint64_t sequence, const std::shared_ptr<HostCompletionWake>& wake) override
+        {
+            std::lock_guard lock { credits_->mutex };
+            // Commands from different domains may execute out of FIFO order.
+            // Look up the actual live command, never a high-water mark.
+            auto* command = active_command_;
+            if (!command || command->sequence != sequence) {
+                const auto found = std::find_if(commands_.begin(), commands_.end(),
+                    [sequence](const auto& queued) { return queued.sequence == sequence; });
+                if (found == commands_.end())
+                    return false;
+                command = &*found;
+            }
+            auto& wakes = command->wakes;
+            wakes.erase(std::remove_if(wakes.begin(), wakes.end(),
+                            [](const auto& entry) { return entry.expired(); }),
+                wakes.end());
+            wakes.emplace_back(wake);
             return true;
         }
 
@@ -401,6 +424,7 @@ namespace {
             std::size_t bytes;
             std::function<void()> execute;
             Scheduling scheduling;
+            std::vector<std::weak_ptr<HostCompletionWake>> wakes { };
         };
         void run()
         {
@@ -449,6 +473,7 @@ namespace {
                     }
                     command = std::move(*selected);
                     commands_.erase(selected);
+                    active_command_ = &command;
                     if (burst_ && commands_.empty() && !stopping_)
                         activity = activity_counter_.load(std::memory_order_relaxed);
                 }
@@ -480,6 +505,7 @@ namespace {
                 // Replace the record even for unrelated commands. Only the
                 // last executed job can vouch for an empty Guest stream.
                 last_compositor_ = std::move(submitted_compositor);
+                active_command_ = nullptr;
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                     : std::min_element(commands_.begin(), commands_.end(),
                           [](const auto& left, const auto& right) {
@@ -492,6 +518,9 @@ namespace {
                     wake_worker_locked(lock);
                 }
             }
+            for (const auto& weak : command.wakes)
+                if (const auto wake = weak.lock())
+                    wake->notify();
             notify_completion();
         }
 
@@ -553,6 +582,7 @@ namespace {
         std::shared_ptr<Credits> credits_;
         std::condition_variable available_;
         std::deque<Command> commands_;
+        Command* active_command_ { };
         std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };

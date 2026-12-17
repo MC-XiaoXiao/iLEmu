@@ -96,6 +96,8 @@ struct RegisterCallBatch {
     struct Call { std::uint32_t index, arguments[4]; };
     std::array<Entry, capacity> entries {};
     std::array<Call, capacity> calls {};
+    // A prefixed bridge must stop before a different explicit context.
+    std::optional<std::uint32_t> required_r0;
     unsigned completed = 0;
 };
 struct RunRequest {

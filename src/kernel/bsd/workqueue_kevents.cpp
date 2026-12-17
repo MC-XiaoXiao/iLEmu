@@ -194,7 +194,7 @@ std::optional<std::uint64_t>
 CompatibilityKernel::workqueue_kevent_deadline() const
 {
     if (workqueue_timer_snapshot_ &&
-        workqueue_timer_snapshot_->generation == local_io_event_generation_)
+        workqueue_timer_snapshot_->generation == workqueue_observation_generation_)
         return workqueue_timer_snapshot_->deadline;
     std::optional<std::uint64_t> deadline;
     const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
@@ -219,7 +219,7 @@ CompatibilityKernel::workqueue_kevent_deadline() const
         }
     }
     workqueue_timer_snapshot_ =
-        TimerDeadlineSnapshot { local_io_event_generation_, deadline };
+        TimerDeadlineSnapshot { workqueue_observation_generation_, deadline };
     return deadline;
 }
 
@@ -233,22 +233,29 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     auto& cached = workqueue_mach_poll_cache_;
     const bool same_queue = cached && cached->registrations == registrations.data() &&
         cached->registration_count == registrations.size() &&
-        (!poll_gate_.attached() || cached->local_generation == local_io_event_generation_);
+        (!poll_gate_.attached() || cached->local_generation == workqueue_observation_generation_);
     IoObjectGeneration::Mask objects;
     const auto object_generation = poll_gate_.attached()
         ? shared_state_->io_object_generation->snapshot() : 0U;
     const auto interest = !poll_gate_.attached() ? std::uint8_t { 0 } : same_queue
         ? cached->interest : descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
-    const auto scoped = poll_gate_.attached() ? scoped_io_generation_locked(interest) : 0;
+    // Queue-local mutations have their own generation. A local semaphore
+    // wake must not re-probe every descriptor in the workqueue.
+    const auto scoped = poll_gate_.attached()
+        ? scoped_io_generation_locked(interest) - local_io_event_generation_ : 0;
     if (poll_gate_.attached()) {
         // A request can discard the workqueue cache after probing. On that
         // first rebuild, unrelated traffic must not force another redrive.
         const auto& before = probe_start ? *probe_start : previous_poll_io_;
-        const auto prior = same_queue ? cached->scoped_generation : before.scoped(interest);
+        const auto prior = same_queue ? cached->scoped_generation : before.scoped(interest) - before.local;
         const auto observed = same_queue ? cached->object_generation : before.objects;
         io_changed = prior != scoped || shared_state_->io_object_generation->latest(
             same_queue ? cached->io_objects : objects) > observed;
     }
+    // A stale queue can hide local readiness (e.g. NOTE_TRIGGER on a
+    // nested kqueue) with no shared I/O edge. Request one descriptor scan.
+    // The zero-capacity probe already did that scan before rearming here.
+    const bool rebuild_descriptors = poll_gate_.attached() && !same_queue && !probe_start;
     MachPollDependencies nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
@@ -271,6 +278,8 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return false;
         if (registration.filter == darwin::kqueue::filter_read ||
             registration.filter == darwin::kqueue::filter_write) {
+            if (rebuild_descriptors)
+                return false;
             const auto fd = static_cast<std::uint32_t>(registration.ident);
             // A nested readable queue can also be woken by a Mach message.
             // Do not publish its negative result without those reverse links.
@@ -302,7 +311,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
                 return true;
             return false;
         }
-        if (registration.inactive_source_io_generation == io_generation)
+        if (registration.inactive_source_io_generation == io_generation &&
+            !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
+                registration.filter == darwin::kqueue::filter_write)))
             return true;
         return query_source(registration);
     };
@@ -338,7 +349,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     candidate.registrations = registrations.data();
     candidate.registration_count = registrations.size();
     candidate.interest = interest;
-    candidate.local_generation = local_io_event_generation_;
+    candidate.local_generation = workqueue_observation_generation_;
     candidate.io_objects = same_queue ? cached->io_objects : objects;
     candidate.object_generation = object_generation;
     candidate.scoped_generation = scoped;
@@ -389,6 +400,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         workqueue_mach_subscription_.mask != candidate.dependencies) {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         queues.update_subscription(workqueue_mach_subscription_, candidate.dependencies);
+        if (poll_gate_.attached())
+            workqueue_mach_subscription_.dirty->generation.store(
+                queues.latest(candidate.dependencies), std::memory_order_release);
     }
     cached = std::move(candidate);
     return false;
@@ -397,6 +411,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
 void CompatibilityKernel::note_workqueue_kevent_transition()
 {
     workqueue_kevent_redrive_ = true;
+    ++workqueue_observation_generation_;
     workqueue_timer_snapshot_.reset();
     note_timer_deadline_transition();
 }
@@ -427,6 +442,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     // generation: an enqueue racing this request must still redrive the next
     // poll. JIT subscriptions survive arbitrary unrelated journal traffic.
     const bool mach_sources_empty = cached &&
+        cached->local_generation == workqueue_observation_generation_ &&
         cached->registrations == registrations.data() &&
         cached->registration_count == registrations.size() &&
         !(poll_gate_.attached()
@@ -501,8 +517,14 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         if (poll_gate_.attached()) {
             std::optional<std::uint64_t> now;
             if (workqueue_kevent_poll_required(registrations, now,
-                    before.scoped(EventPollGate::SharedIo) + before.objects, false, &before))
-                note_workqueue_kevent_transition();
+                    before.scoped(EventPollGate::SharedIo) + before.objects, false, &before)) {
+                // Missing knote observations retain their sources and a
+                // bounded probe in the outer gate. A rebuild is not a new
+                // registration mutation and must not redirty every pass.
+                workqueue_mach_poll_cache_.reset();
+                if (requesting_cpu)
+                    invalidate_event_poll();
+            }
         }
         return true;
     }

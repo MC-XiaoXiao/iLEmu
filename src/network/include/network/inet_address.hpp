@@ -35,8 +35,8 @@ namespace ilemu::bsd::inet_address {
         std::span<const std::byte> address, std::uint32_t family)
     {
         const auto size = address_size(family);
-        std::vector<std::byte> normalized(
-            address.begin(), address.begin() + size);
+        const auto bytes = address.first(size);
+        std::vector<std::byte> normalized(bytes.begin(), bytes.end());
         normalized[sockaddr_length_offset] = static_cast<std::byte>(size);
         return normalized;
     }

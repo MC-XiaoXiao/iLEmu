@@ -122,9 +122,12 @@ void CompatibilityKernel::update_host_socket_watches(std::size_t processor,
         return;
     }
     std::vector<HostSocketWatch> watches;
-    for (const auto& [fd, request] : requests)
-        watches.push_back({ fd, request.first, request.second,
-            request.first->observe(request.second) });
+    for (const auto& [fd, request] : requests) {
+        auto subscription = request.first->observe(request.second);
+        if (auto signal = poll_gate_.signal())
+            subscription->set_commit_wake([signal] { signal->notify(); });
+        watches.push_back({ fd, request.first, request.second, std::move(subscription) });
+    }
     host_socket_watches_.insert_or_assign(processor, std::move(watches));
 }
 

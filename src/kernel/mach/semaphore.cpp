@@ -86,8 +86,14 @@ std::uint32_t CompatibilityKernel::signal_semaphore_object_locked(
     if (semaphore == shared_state_->mach_semaphores.end()) {
         return 4; // KERN_INVALID_ARGUMENT
     }
-    return signal_semaphore_state_locked(
+    const bool waking = !semaphore->second.waiters.empty();
+    const auto result = signal_semaphore_state_locked(
         semaphore->second, all, prepost, woken_thread, woken_threads);
+    // Publish under mach_mutex, before the scheduler handoff. A JIT waiter
+    // either observes the new object generation or receives a dirty bit.
+    if (waking && shared_state_->io_object_generation)
+        shared_state_->mach_queue_generation.note_enqueue(object);
+    return result;
 }
 
 SemaphoreState* CompatibilityKernel::pending_semaphore_state_locked(
@@ -106,6 +112,7 @@ std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
     std::vector<WokenThread>* woken_threads)
 {
     auto& waiters = semaphore.waiters;
+    const bool wake_posix = !waiters.empty() && semaphore.io_object_id;
     if (all) {
         if (woken_threads)
             woken_threads->reserve(waiters.size());
@@ -125,6 +132,8 @@ std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
     } else if (prepost) {
         ++semaphore.count;
     }
+    if (wake_posix)
+        shared_state_->note_io_object_transition(semaphore.io_object_id);
     return 0;
 }
 
@@ -175,6 +184,8 @@ std::uint32_t CompatibilityKernel::signal_semaphore_thread_locked(
     if (woken_thread)
         *woken_thread = *waiter;
     waiters.erase(waiter);
+    if (shared_state_->io_object_generation)
+        shared_state_->mach_queue_generation.note_enqueue(*semaphore_object);
     return 0;
 }
 
@@ -292,6 +303,8 @@ void CompatibilityKernel::wait_on_semaphore_object(Cpu& cpu,
         } else {
             const auto processor =
                 static_cast<std::uint32_t>(cpu.processor_id());
+            if (posix_semaphore && shared_state_->io_object_generation && !wait->io_object_id)
+                wait->io_object_id = allocate_io_object_id();
             wait->waiters.emplace_back(process_.pid, processor);
             pending_semaphore_waits_[cpu.processor_id()] =
                 PendingSemaphoreWait { wait_object, cpu.processor_id(),

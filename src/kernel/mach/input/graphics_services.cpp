@@ -1607,6 +1607,8 @@ void record_bootstrap_registration_locked(
     ++generation;
     if (generation == 0U)
         generation = 1U;
+    if (state.io_object_generation)
+        state.note_io_event_transition();
 }
 
 ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
@@ -2142,10 +2144,8 @@ namespace {
             std::find(process->second.arguments.begin(),
                 process->second.arguments.end(),
                 "--suspended") != process->second.arguments.end();
-        const auto timing_client =
-            process_has_display_timing_client_locked(state, process_id);
-        const auto resolved = resolve_flattened_display_scene_locked(
-            state, process_id, *attempt, requests_userspace_prewarm, scenes);
+        static_cast<void>(resolve_flattened_display_scene_locked(
+            state, process_id, *attempt, requests_userspace_prewarm, scenes));
         const auto resumes_locked_scene =
             attempt->phase ==
                 KernelSharedState::ApplicationLaunchPhase::Suspended &&

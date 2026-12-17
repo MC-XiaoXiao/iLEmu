@@ -594,12 +594,12 @@ void AddressSpace::track_exclusive_access(
         // Keep every local alias guarded, including already guarded aliases
         // when another granule on the physical page acquires a reservation.
         const auto* backing = page->backing.get();
-        for (auto marker = exclusive_write_tracked_pages_.begin();
-            marker != exclusive_write_tracked_pages_.end(); ++marker) {
-            const auto* alias = find_page_locked(marker.key());
+        for (auto tracked = exclusive_write_tracked_pages_.begin();
+            tracked != exclusive_write_tracked_pages_.end(); ++tracked) {
+            const auto* alias = find_page_locked(tracked.key());
             if (alias != nullptr && alias->shared_writable &&
                 alias->backing.get() == backing)
-                marker.value() |= mask;
+                tracked.value() |= mask;
         }
         std::vector<std::uint32_t> aliases;
         for (const auto alias_address : direct_shared_jit_write_pages_) {
@@ -1974,10 +1974,19 @@ bool AddressSpace::unmap_mapping_lease(std::uint64_t mapping_lease_token,
 AddressSpace::MappingObservation AddressSpace::observe_mapping(
     std::uint32_t address, std::size_t size)
 {
-    MappingObservation result;
     if (size == 0 || range_overflows(address, size))
-        return result;
+        return {};
     auto lock = write_lock();
+    auto observation = observe_mapping_locked(address, size);
+    // Observing an existing mapping never grants code-page write access.
+    observation.token_ = 0;
+    return observation;
+}
+
+AddressSpace::MappingObservation AddressSpace::observe_mapping_locked(
+    std::uint32_t address, std::size_t size)
+{
+    MappingObservation result;
     if (!range_accessible_locked(address, size, MemoryPermission::None))
         return result;
     std::erase_if(mapping_leases_, [](const auto& entry) {
@@ -1991,7 +2000,33 @@ AddressSpace::MappingObservation AddressSpace::observe_mapping(
     mapping_leases_.emplace(
         token, MappingLease { page_base(address), page_range_end(address, size),
                    true, result.live_ });
+    result.token_ = token;
     return result;
+}
+
+bool AddressSpace::write_code_page(std::uint32_t address,
+    std::span<const std::byte> code, MappingObservation& owner)
+{
+    const auto page = page_base(address);
+    const auto end = page_range_end(page, page_size);
+    if (code.empty() || code.size() > end - address)
+        return false;
+    auto lock = write_lock();
+    if (!owner.valid()) {
+        // Never revive aliases in the unused tail of a revoked page.
+        if (address != page || vm_map_.overlaps(page, end) ||
+            !admit_native_mapping_locked(page, end))
+            return false;
+        constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+        map_range_locked(page, end, rx, { rx });
+        owner = observe_mapping_locked(page, page_size);
+    }
+    const auto lease = mapping_leases_.find(owner.token_);
+    if (lease == mapping_leases_.end() || lease->second.begin != page ||
+        lease->second.end != end || lease->second.observation.lock() != owner.live_)
+        return false;
+    const CopyInOperation operation { address, code };
+    return copy_in_batch_locked({ &operation, 1U }, false);
 }
 
 std::optional<std::vector<std::byte>> AddressSpace::read_bytes(

@@ -22,6 +22,7 @@ struct HostSocketEvents::Impl {
     struct Watch {
         std::uint8_t events;
         std::uint64_t sampled_version {}, committed_version {};
+        std::function<void()> wake { };
     };
     struct Resource {
         int descriptor;
@@ -236,17 +237,24 @@ void HostSocketEvents::commit()
         impl_->generation.load(std::memory_order_acquire))
         return;
     std::lock_guard lock { impl_->mutex };
+    std::vector<const std::function<void()>*> notifications;
     for (auto& [identifier, resource] : impl_->resources) {
         if (!resource.notification_mask)
             continue;
         resource.committed = (resource.committed & ~resource.notification_mask) |
                              resource.notification_bits;
         resource.notification_mask = resource.notification_bits = 0;
-        for (auto& [watch_id, watch] : resource.watches)
+        for (auto& [watch_id, watch] : resource.watches) {
             watch.committed_version = watch.sampled_version;
+            if (watch.wake)
+                notifications.push_back(&watch.wake);
+        }
     }
     impl_->committed_generation.store(impl_->generation.load(std::memory_order_relaxed),
         std::memory_order_release);
+    // The version and all level snapshots precede the task dirty bits.
+    for (const auto* notify : notifications)
+        (*notify)();
 }
 
 std::uint64_t HostSocketEvents::committed_generation() const
@@ -266,6 +274,19 @@ HostSocketEvents::Subscription::Subscription(std::uint64_t resource, std::uint64
 HostSocketEvents::Subscription::~Subscription()
 {
     HostSocketEvents::instance().unsubscribe(resource_, identifier_);
+}
+
+void HostSocketEvents::Subscription::set_commit_wake(std::function<void()> wake)
+{
+    auto& impl = *HostSocketEvents::instance().impl_;
+    std::lock_guard lock { impl.mutex };
+    const auto resource = impl.resources.find(resource_);
+    if (resource == impl.resources.end())
+        return;
+    auto& watch = resource->second.watches.at(identifier_);
+    watch.wake = std::move(wake);
+    if (watch.wake && watch.committed_version == resource->second.version)
+        watch.wake();
 }
 
 bool HostSocketEvents::Subscription::sampled() const

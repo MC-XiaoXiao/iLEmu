@@ -158,7 +158,7 @@ CompatibilityKernel::display_vsync_callback_processor()
         static_cast<void>(connection_object);
         if (!registration.enabled || registration.owner_pid != process_.pid ||
             registration.callback_sequence >= registration.receiver_sequence ||
-            !registration.last_callback_processor) {
+            !shared_state_->display_callback_current_locked(registration)) {
             continue;
         }
         // Prefer the registration whose receive is currently pending. Multiple
@@ -194,11 +194,12 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
         const auto callback_pending =
             registration.callback_sequence < registration.receiver_sequence;
         snapshot.callback_pending = snapshot.callback_pending || callback_pending;
-        if (!snapshot.inflight_callback && registration.last_callback_processor &&
-            registration.swap_sequence < registration.callback_sequence) {
-            snapshot.inflight_callback = std::pair {
-                static_cast<std::size_t>(*registration.last_callback_processor),
-                registration.callback_sequence };
+        const bool current = shared_state_->display_callback_current_locked(registration);
+        if (current && registration.swap_sequence < registration.callback_sequence) {
+            snapshot.inflight.push_back({ *registration.last_callback_processor,
+                registration.callback_sequence, registration.registration_generation,
+                connection_object, registration.callback_thread_object,
+                registration.callback_image_epoch, registration.callback_started });
         }
         const auto awaiting_callback =
             registration.callback_sequence < registration.sequence;
@@ -208,11 +209,11 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
         const auto receiver =
             (awaiting_callback && !blocked_dependency) ||
                     (callback_pending &&
-                        registration.last_callback_processor && !preferred_callback)
+                        current && !preferred_callback)
                 ? preferred_pending_mach_receiver_locked(
                       registration.notification_port)
                 : std::nullopt;
-        if (callback_pending && registration.last_callback_processor) {
+        if (callback_pending && current) {
             if (!snapshot.callback || (receiver && !preferred_callback))
                 snapshot.callback = *registration.last_callback_processor;
             if (receiver)
@@ -224,21 +225,15 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
             blocked_dependency = receiver;
             continue;
         }
-        if (!delivered && registration.last_receiver_processor &&
-            registration.receiver_sequence > registration.callback_sequence)
+        // A copied-out callback can outlive its receiver just as an unread
+        // notification can. A recycled slot is not the original dependency.
+        if (!registration.last_receiver_processor || !registration.last_receiver_thread_object ||
+            shared_state_->display_thread_object_locked(process_.pid, *registration.last_receiver_processor) !=
+                registration.last_receiver_thread_object)
+            continue;
+        if (!delivered && registration.receiver_sequence > registration.callback_sequence)
             delivered = &registration;
-        if (!unread && registration.last_receiver_processor &&
-            registration.last_receiver_thread_object != 0U &&
-            registration.sequence > registration.receiver_sequence) {
-            const auto task =
-                shared_state_->task_thread_port_objects.find(process_.pid);
-            if (task == shared_state_->task_thread_port_objects.end())
-                continue;
-            const auto thread =
-                task->second.find(*registration.last_receiver_processor);
-            if (thread == task->second.end() ||
-                thread->second != registration.last_receiver_thread_object)
-                continue;
+        if (!unread && registration.sequence > registration.receiver_sequence) {
             const auto queue =
                 shared_state_->mach_queues.find(registration.notification_port);
             if (queue != shared_state_->mach_queues.end() &&

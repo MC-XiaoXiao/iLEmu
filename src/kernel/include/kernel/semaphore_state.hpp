@@ -17,6 +17,7 @@ struct SemaphoreState {
     std::int64_t count { };
     std::uint32_t owner_pid { };
     std::deque<std::pair<std::uint32_t, std::uint32_t>> waiters;
+    std::uint32_t io_object_id { };
 };
 
 } // namespace ilemu

@@ -72,7 +72,7 @@ namespace {
     constexpr auto create_legacy_acceleration =
         "_IOHIDEventCreateAccelerometerEvent";
     constexpr auto set_float = "_IOHIDEventSetFloatValue";
-    constexpr auto dispatch_event = "__IOHIDEventSystemDispatchEvent";
+    constexpr auto dispatch_event = HidServiceDelivery::system_dispatch;
     constexpr auto session_callback = "___IOHIDEventSystemEventCallback";
     constexpr auto dispatch_service = HidServiceDelivery::legacy_callback;
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";

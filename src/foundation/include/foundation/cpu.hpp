@@ -301,6 +301,7 @@ public:
     void clear_exclusive_state(std::size_t execution_slot = 0);
 
 private:
+    friend class GuestExecutionCoordinator;
     friend class CpuCluster;
     friend class JitExecutor;
     friend class JitCallbacks;
@@ -315,6 +316,8 @@ private:
     // Execution binding only: ARM local exclusive state is not saved in the
     // thread register context and cannot follow a thread between native slots.
     std::optional<std::size_t> last_native_execution_slot_;
+    std::optional<std::size_t> last_scheduled_processor_;
+    std::uint64_t execution_incarnation_ { };
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
     struct SvcOffer;
@@ -400,6 +403,7 @@ public:
     void set_jit_work_signal(
         std::shared_ptr<JitWorkObservationSignal> signal);
     [[nodiscard]] std::uint64_t jit_code_cache_bytes();
+    [[nodiscard]] std::uint64_t jit_recycled_code_bytes() const;
     // Diagnostic copy only; does not construct an executor or a JIT.
     [[nodiscard]] CpuNativeCodeSnapshot native_code_ranges(
         std::size_t maximum_ranges) const;

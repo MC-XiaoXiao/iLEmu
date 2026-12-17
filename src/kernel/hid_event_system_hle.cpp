@@ -112,7 +112,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
                     !state_->user_interface_geometry.valid())
                     return;
                 const bool dispatch = completed.symbol_address(
-                    "__IOHIDEventSystemDispatchEvent").has_value();
+                    HidServiceDelivery::system_dispatch).has_value();
                 const bool session_callback = completed.symbol_address(
                     "___IOHIDEventSystemEventCallback").has_value();
                 if ((!dispatch && !session_callback) ||
@@ -252,7 +252,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
     for (const auto symbol : { "_IOHIDEventCreateDigitizerEvent",
              "_IOHIDEventCreateDigitizerFingerEvent",
              "_IOHIDEventCreateKeyboardEvent", "_IOHIDEventAppendEvent",
-             "__IOHIDEventSystemDispatchEvent",
+             HidServiceDelivery::system_dispatch,
             "___IOHIDEventSystemEventCallback",
             "_IOHIDEventCreateAccelerometerEvent", "_IOHIDEventCreate",
             "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",

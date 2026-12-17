@@ -265,7 +265,7 @@ try {
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, pending](UserlandHleCall& resumed) {
                     await_native_draw(resumed, pending);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return;
         }
         std::function<bool()> can_assist;
@@ -323,7 +323,7 @@ try {
             }
             lease->consume();
             resumed.set_return(mbx2d_abi::success);
-        }, result->sequence());
+        }, result->ticket());
 } catch (...) {
     pending->lease->cancelled = true;
     if (pending->lease->ready())

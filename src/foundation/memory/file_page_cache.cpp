@@ -2711,6 +2711,58 @@ std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int de
     return identity;
 }
 
+void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
+{
+    const auto end = generation.file_size;
+    const auto first = end & ~(std::uint64_t { guest_memory_page_size } - 1U);
+    std::vector<std::shared_ptr<GuestPageBacking>> pages;
+    {
+        const std::scoped_lock lock { mutex_ };
+        // The same live vnode may have multiple pathname aliases. Also
+        // reject detached page-ins over a truncate/regrow cycle, even on
+        // hosts with coarse timestamps and no resident pages yet.
+        const auto owner = file_objects_.find(
+            { generation.device, generation.inode });
+        if (owner != file_objects_.end()) {
+            if (const auto vnode = owner->second.lock())
+                vnode->writeback_revision.fetch_add(1, std::memory_order_release);
+        }
+        auto it = mutable_pages_.lower_bound(
+            { generation.device, generation.inode, first });
+        while (it != mutable_pages_.end() &&
+            it->first.device == generation.device &&
+            it->first.inode == generation.inode) {
+            if (auto page = it->second.lock()) {
+                pages.push_back(std::move(page));
+                ++it;
+            } else {
+                it = mutable_pages_.erase(it);
+            }
+        }
+    }
+
+    for (const auto& page : pages) {
+        const auto offset = static_cast<std::uint32_t>(
+            end > page->file_offset_ ? end - page->file_offset_ : 0);
+        if (offset >= page->file_byte_count_)
+            continue;
+        auto instruction_write = page->lock_instruction_write();
+        {
+            const std::scoped_lock page_lock { page->mutex_ };
+            // Unfaulted pages will read the updated descriptor. Private
+            // copies detached on write are not in the vnode index.
+            if (page->file_backing_)
+                continue;
+            auto& bytes = page->writable_bytes();
+            std::fill(bytes.begin() + offset,
+                bytes.begin() + page->file_byte_count_, std::byte { });
+            page->file_flushed_bytes_.reset();
+        }
+        page->invalidate_reservation_identity(offset, page->file_byte_count_ - offset);
+        page->publish_shared_write();
+    }
+}
+
 std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
     std::uint64_t file_offset, std::span<const std::byte> bytes)
 {

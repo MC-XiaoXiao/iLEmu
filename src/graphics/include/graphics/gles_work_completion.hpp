@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "foundation/host_completion.hpp"
+
 #include <atomic>
 #include <cstdint>
 
@@ -16,7 +18,8 @@ class GlesWorkCompletion final {
 public:
     enum class Status { Pending, Completed, Failed };
 
-    [[nodiscard]] std::uint64_t sequence() const { return sequence_; }
+    [[nodiscard]] std::uint64_t sequence() const { return ticket_.sequence; }
+    [[nodiscard]] const HostCompletionTicket& ticket() const { return ticket_; }
     [[nodiscard]] bool ready() const
     {
         return status_.load(std::memory_order_acquire) != Status::Pending;
@@ -29,7 +32,7 @@ public:
 private:
     friend struct GlesWorkResult;
     // Assigned once under queue admission before this observer is exposed.
-    std::uint64_t sequence_ { };
+    HostCompletionTicket ticket_;
     std::atomic<Status> status_ { Status::Pending };
 };
 } // namespace ilemu

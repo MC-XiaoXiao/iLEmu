@@ -34,11 +34,30 @@ public:
     // never call the platform signing service.
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
+    // Reuse the resident table's JitArtifactKeyHash across both partitions.
+    // The hash only selects candidates. Each hit requires an exact key match.
+    [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
+        const JitArtifactKey& key, std::size_t hash) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
-    // Low-priority (background daemon) offers yield the top 24 MiB of a
-    // >=64 MiB pack quota so BootCritical and Foreground UI blocks persist.
-    void offer(std::shared_ptr<const BlockArtifact> artifact,
+    // Interactive demand and background work have independent queues,
+    // authenticated commits and bounded disk partitions.
+    // Admission never waits on the writer. Only Busy denotes lock contention.
+    enum class Admission { Accepted, Busy, Rejected };
+    Admission offer(std::shared_ptr<const BlockArtifact> artifact,
         bool high_priority = true) noexcept;
+    struct WriterStats {
+        bool saturated;
+        std::size_t queued_bytes;
+        std::size_t pending_keys;
+        std::uint64_t dropped_saturated, dropped_busy, dropped_queue, dropped_oversize;
+    };
+    [[nodiscard]] WriterStats writer_stats(bool high_priority = true) const;
+    struct GroupStats {
+        std::uint64_t inflations, joined;
+        std::size_t resident_bytes, peak_bytes, budget, reserved_bytes;
+        bool retiring;
+    };
+    [[nodiscard]] GroupStats group_stats(bool high_priority = false) const;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
     // portable payload takes the shared disk budget. Cached groups remain
@@ -53,6 +72,8 @@ private:
     struct Impl;
     explicit JitNativeCache(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
+    // Destroy the secondary writer before releasing the namespace lease.
+    std::unique_ptr<JitNativeCache> interactive_;
 };
 
 } // namespace ilemu

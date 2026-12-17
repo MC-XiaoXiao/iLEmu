@@ -35,7 +35,7 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 },
-                lease->result ? lease->result->sequence() : 0);
+                lease->result ? lease->result->ticket() : HostCompletionTicket { });
             return;
         } else if (!retired_guest_programs_.empty()) {
             erase_host_programs(call,
@@ -48,7 +48,7 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return;
         } else if (pending_program_target_) {
             await_program_flush(

@@ -303,6 +303,10 @@ public:
     {
         return userland_hle_.pending_host_continuation(processor);
     }
+    [[nodiscard]] HostCompletionTicket host_wait_ticket(std::size_t processor) const
+    {
+        return userland_hle_.pending_call_ticket(processor);
+    }
     [[nodiscard]] std::uint64_t host_wait_sequence(std::size_t processor) const
     {
         return userland_hle_.pending_call_sequence(processor).value_or(0);
@@ -622,9 +626,11 @@ public:
     }
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
-    // The optional sequence identifies graphics work whose HLE resumed here.
-    bool deliver_pending_event(Cpu& cpu,
-        std::uint64_t* completed_graphics_sequence = nullptr);
+    [[nodiscard]] EventDelivery deliver_pending_event_outcome(Cpu& cpu);
+    [[nodiscard]] bool deliver_pending_event(Cpu& cpu)
+    {
+        return deliver_pending_event_outcome(cpu) == EventDelivery::CompletedRunnable;
+    }
     bool handle_cpu_exception(Cpu& cpu, const CpuRunResult& result);
     [[nodiscard]] bool cpu_exception_pending(std::size_t slot) const
     { return exception_delivery_.waiting(slot); }
@@ -664,8 +670,10 @@ public:
         return shared_state_->mach_queue_generation.notification_complete_for(sampled);
     }
     enum class PollMode { Local, Shared, Indexed };
-    void pending_event_poll_candidates(std::vector<std::size_t>& processors,
+    EventPublication pending_event_poll_candidates(std::vector<std::size_t>& processors,
         PollMode mode, bool file_changed);
+    // Complete each nonempty JIT batch before recording the gate in the index.
+    [[nodiscard]] EventPublication finish_event_poll_delivery();
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
@@ -708,6 +716,11 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> next_display_vsync_process() const;
     [[nodiscard]] std::optional<std::size_t> display_vsync_receiver_processor();
     [[nodiscard]] std::optional<std::size_t> display_vsync_callback_processor();
+    void clear_display_observations()
+    {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        shared_state_->clear_display_observations_locked(process_.pid);
+    }
     struct DisplayVSyncSchedulingSnapshot {
         // Blocked receive, bounded unread continuation, or delivered receiver
         // awaiting the real firmware NotifyFunc boundary.
@@ -718,7 +731,15 @@ public:
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
         // NotifyFunc has begun but SwapEnd has not retired its sequence.
-        std::optional<std::pair<std::size_t, std::uint64_t>> inflight_callback;
+        struct Inflight {
+            std::size_t processor;
+            std::uint64_t sequence, registration;
+            std::uint32_t connection, thread_object;
+            std::uint64_t image_epoch;
+            std::chrono::steady_clock::time_point started;
+            bool operator==(const Inflight&) const = default;
+        };
+        boost::container::small_vector<Inflight, 1> inflight;
         bool callback_pending { };
     };
     // Read the related host scheduling hints under one ownership boundary.
@@ -1152,6 +1173,8 @@ private:
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
+    [[nodiscard]] bool workqueue_poll_clean_locked() const;
+    [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
@@ -1160,7 +1183,7 @@ private:
     [[nodiscard]] bool append_pending_io_mach_dependencies_locked(
         std::size_t processor, std::uint64_t io_generation);
     [[nodiscard]] std::uint64_t io_event_generation_snapshot_locked() const;
-    void note_local_io_event_transition_locked() noexcept;
+    void note_local_io_event_transition_locked(bool descriptors_changed = false) noexcept;
     [[nodiscard]] std::uint32_t socket_io_object_locked(std::uint32_t fd) const;
     [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
         IoObjectGeneration::Mask& objects) const;
@@ -1223,8 +1246,8 @@ private:
         std::uint32_t cpsr;
     };
     void refresh_pending_event_processor_locked(std::size_t processor,
-        const BsdSyscallContext* entry = nullptr);
-    void note_timer_deadline_transition() noexcept;
+        const BsdSyscallContext* entry = nullptr, bool retiring_candidate = false);
+    void note_timer_deadline_transition(bool poll = true) noexcept;
     void note_local_device_timer_transition() noexcept;
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> defunct_socket_send_error(
@@ -1446,6 +1469,7 @@ private:
     bool workqueue_kevent_redrive_ { };
     std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;
     // Knote changes key the timer view; workqueue slot changes invalidate it.
+    std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
     struct WorkqueueMachPollCache {
         std::uint64_t generation { };
@@ -1732,6 +1756,34 @@ private:
     boost::container::flat_set<std::size_t> pending_event_processors_;
     // Zero forces a poll. Only the serial poller may publish a future deadline.
     EventPollGate poll_gate_;
+    struct GraphicsWait final : HostCompletionWake {
+        GraphicsWait(HostCompletionTicket dependency, std::shared_ptr<EventPollGate::Signal> target)
+            : ticket { std::move(dependency) }, signal { std::move(target) } { }
+        void notify() noexcept override
+        {
+            fired.store(true, std::memory_order_release);
+            signal->notify();
+        }
+        HostCompletionTicket ticket;
+        std::shared_ptr<EventPollGate::Signal> signal;
+        std::atomic_bool fired { };
+    };
+    std::vector<std::shared_ptr<GraphicsWait>> graphics_waits_;
+    [[nodiscard]] bool probe_pending_call_locked(std::size_t processor,
+        std::chrono::steady_clock::time_point& host_probe, bool known_unready = false);
+    struct DeliveryBatch {
+        std::size_t visited { }, retired { };
+        bool advanced_hle { };
+        boost::container::small_vector<std::size_t, 2> reparked;
+        EventDelivery outcome { EventDelivery::CompletedRunnable };
+    };
+    std::optional<DeliveryBatch> jit_delivery_;
+    [[nodiscard]] EventDelivery deliver_pending_event_locked(Cpu& cpu);
+    void record_delivery_locked(std::size_t processor, EventDelivery outcome);
+    [[nodiscard]] bool retain_negative_locked(std::size_t processor);
+    void subscribe_pending_mach_locked(bool jit);
+    [[nodiscard]] bool file_poll_pending_locked() const;
+    EventPublication publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
         PollMode mode, const IoSample& before);
     std::uint64_t pending_event_topology_generation_ { 1 };

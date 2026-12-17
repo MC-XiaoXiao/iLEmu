@@ -842,8 +842,11 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
         }
         userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_,
             arm_architecture_for_model(device_model_.processor.model));
+    } else {
+        // Never publish a stale generation after a failed revalidation.
+        dyld_shared_cache_.reset();
     }
-    return dyld_shared_cache_ ? dyld_shared_cache_.get() : nullptr;
+    return dyld_shared_cache_.get();
 }
 
 bool CompatibilityKernel::dispatch_bsd_shared_region(
@@ -867,8 +870,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             if (plan && map_legacy_region(memory_, *plan, bounds, architecture)) {
                 const auto path =
                     std::filesystem::path { plan->generation->files()[0].path };
-                // The executable mapping comes first. Installation prepares
-                // this task's HLE plan and publishes its ABI and data symbols.
+                // map_legacy_region already validated the generation. Pin it
+                // before the executable mapping installs the shared HLE plan.
+                dyld_shared_cache_attempted_ = true;
+                dyld_shared_cache_path_ = path;
+                dyld_shared_cache_ = plan->generation;
+                userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_, architecture);
                 for (const auto& mapping : plan->mappings) {
                     if (mapping.initial_protection & 4U) {
                         memory_.mark_translation_profile_stable(

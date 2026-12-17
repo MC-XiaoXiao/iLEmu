@@ -158,6 +158,7 @@ public:
     {
         return completion_->sequence();
     }
+    [[nodiscard]] const HostCompletionTicket& ticket() const { return completion_->ticket(); }
     [[nodiscard]] bool ready() const { return completion_->ready(); }
     [[nodiscard]] bool succeeded() const { return completion_->succeeded(); }
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> completion() const
@@ -173,9 +174,9 @@ public:
         credits_ = credits;
         credit_bytes_ = bytes;
     }
-    void assign_sequence(std::uint64_t sequence) noexcept
+    void assign_sequence(std::uint64_t sequence, std::weak_ptr<HostCompletionSource> source = { }) noexcept
     {
-        completion_->sequence_ = sequence;
+        completion_->ticket_ = { sequence, std::move(source) };
     }
     void publish(bool succeeded) noexcept
     {

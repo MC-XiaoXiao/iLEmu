@@ -14,11 +14,11 @@
 namespace ilemu {
 
 std::optional<std::vector<std::uint32_t>> Mbx2dHle::CpuDraw::Output::merge(
-    std::vector<std::uint32_t> destination) const
+    std::vector<std::uint32_t> destination_pixels) const
 {
     auto result = blend
         ? Mbx2dHle::composite_pixels(*blend, pixels,
-              coverage ? destination : std::move(destination))
+              coverage ? destination_pixels : std::move(destination_pixels))
         : std::optional { pixels };
     if (!result)
         return std::nullopt;
@@ -31,7 +31,7 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::CpuDraw::Output::merge(
             if (!Mbx2dHle::quad_covers(*coverage,
                     { static_cast<float>(x) + 0.5F,
                         static_cast<float>(y) + 0.5F }))
-                (*result)[index] = destination[index];
+                (*result)[index] = destination_pixels[index];
         }
     }
     return result;
@@ -95,14 +95,14 @@ try {
     auto cpu = std::make_shared<CpuDraw>();
     cpu->output = std::make_shared<CpuDraw::Output>();
     cpu->output_bytes = bytes;
-    const auto frame_bytes = [limit](const ResolvedSurface& surface) {
+    const auto frame_bytes = [](const ResolvedSurface& surface) {
         const auto count =
             static_cast<std::uint64_t>(surface.width) * surface.height;
         if (count > limit / sizeof(std::uint32_t))
             throw std::length_error { "MBX framebuffer exceeds its budget" };
         return static_cast<std::size_t>(count) * sizeof(std::uint32_t);
     };
-    const auto add_budget = [limit, &bytes](std::size_t extra) {
+    const auto add_budget = [&bytes](std::size_t extra) {
         if (extra > limit - bytes)
             throw std::length_error { "MBX framebuffer exceeds its budget" };
         bytes += extra;
@@ -235,7 +235,7 @@ try {
         call.suspend_for_host([dependency] { return dependency->ready(); },
             [this, cpu](UserlandHleCall& resumed) {
                 await_cpu_write(resumed, cpu);
-            }, dependency->sequence());
+            }, dependency->ticket());
         return;
     }
     const auto r = cpu->output->rectangle;

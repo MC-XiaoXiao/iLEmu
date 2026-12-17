@@ -647,7 +647,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     register_dns_configuration_hle(userland_hle_);
     register_app_support_hle(userland_hle_);
     register_lockdown_hle(userland_hle_, activated, lockdown_capabilities);
-    register_bluetooth_manager_hle(userland_hle_);
+    register_bluetooth_manager_hle(userland_hle_, shared_state_->darwin_version);
     register_core_crypto_hle(userland_hle_);
     const auto architecture = arm_architecture_for_model(device_model_.processor.model);
     if (architecture == ArmArchitectureVersion::Armv6K &&
@@ -1231,6 +1231,7 @@ std::optional<std::uint32_t> CompatibilityKernel::display_scanout_producer() con
 
 void CompatibilityKernel::prepare_exec(std::size_t processor_id)
 {
+    clear_display_observations();
     process_.execution_policy->importance()->reset_legacy();
     abandon_file_io();
     signal_state_.exec(processor_id);
@@ -1382,6 +1383,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_event_poll_hid_generation_ = 0;
     pending_event_poll_mach_generation_ = 0;
     pending_graphics_generation_ = 0;
+    graphics_waits_.clear();
     pending_event_poll_deadline_.reset();
     pending_event_host_probe_ = std::chrono::steady_clock::time_point::max();
     local_timer_deadline_cache_.reset();
@@ -1442,7 +1444,7 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             std::optional<std::uint64_t> image_header_offset,
             std::optional<ContentIdentity> source_identity,
             std::shared_ptr<const MachOImage> parsed_image = { }) {
-            const auto path = std::string { logical_image_path };
+            const auto path = logical_image_path;
             if (path.ends_with(legacy_system_image) &&
                 architecture == ArmArchitectureVersion::Armv6K &&
                 userland_hle_.routine_policy() ==
@@ -1533,7 +1535,10 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             }
         };
     std::size_t installed = 0;
-    const auto* cache = dyld_shared_cache_for(image_path, descriptor);
+    // A shared-region transaction already validated and pinned this entire
+    // generation, including split members. Ordinary mmap still revalidates.
+    const auto* cache = shared_cache_mapping ? dyld_shared_cache_.get()
+                                             : dyld_shared_cache_for(image_path, descriptor);
     if (cache != nullptr) {
         if (mapping_size == 0U ||
             file_offset >
@@ -1551,37 +1556,24 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
         static_cast<void>(
             userland_hle_.resolve_mapped_shared_cache_data_symbols(
                 image_path, mapping_address, mapping_size, file_offset));
-        const auto image_indices = cache->images_intersecting_file_range(
+        const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
-        for (const auto image_index : image_indices) {
-            if (image_index >= cache->images().size())
-                continue;
-            const auto& image = cache->images()[image_index];
-            const auto header = std::find_if(image.executable_ranges.begin(),
-                image.executable_ranges.end(),
-                [&](const DyldCacheRange& range) {
-                    return range.address == image.unslid_load_address &&
-                           range.file_index == source_file_index;
-                });
-            if (header == image.executable_ranges.end())
-                continue;
-            const auto& source = *source_file;
+        const auto source = *source_file;
+        for (const auto& image : *images) {
             const auto profile_relevant =
                 image.path.ends_with(graphics_services_image) ||
                 image.path.ends_with(quartz_core_image) ||
                 image.path.ends_with(ioaccelerator_image);
             std::shared_ptr<const MachOImage> parsed_image;
-            if (profile_relevant) {
+            if (profile_relevant)
                 parsed_image = cache->parse_image(image.index, architecture);
-
-            }
             installed += userland_hle_.install_mapped_shared_cache_image(cpu,
-                process_.pid, image.path, std::filesystem::path { source.path },
-                header->file_offset, mapping_address, mapping_size, file_offset,
+                process_.pid, image.path, image_path,
+                image.header_offset, mapping_address, mapping_size, file_offset,
                 source.content_identity, architecture, parsed_image,
                 source_file_index, image.index);
             apply_image_abi(image.path,
-                std::filesystem::path { source.path }, header->file_offset,
+                image_path, image.header_offset,
                 source.content_identity, std::move(parsed_image));
         }
     } else if (!shared_cache_mapping) {
@@ -1940,13 +1932,14 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
         if (!transfer.kqueue_registrations.empty() ||
             transfer.virtual_type == "kqueue") {
             kqueues_[*fd] = transfer.kqueue_registrations;
-            if (poll_gate_.attached())
-                note_local_io_event_transition_locked();
         }
     }
     // SCM_RIGHTS never propagates FD_CLOEXEC to the newly installed fd.
     descriptor_flags_[*fd] = 0;
-    ++host_poll_descriptor_generation_;
+    if (poll_gate_.attached())
+        note_local_io_event_transition_locked(true);
+    else
+        ++host_poll_descriptor_generation_;
     return fd;
 }
 
@@ -1974,44 +1967,57 @@ bool CompatibilityKernel::deliver_pending_io(Cpu& cpu)
     return delivered;
 }
 
-bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
-    std::uint64_t* completed_graphics_sequence)
+EventDelivery CompatibilityKernel::deliver_pending_event_outcome(Cpu& cpu)
 {
-    if (completed_graphics_sequence)
-        *completed_graphics_sequence = 0U;
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventDelivery,
         performance_counters().cpu_source_diagnostics_enabled() };
     std::lock_guard lock { mutex_ };
-    if (exception_delivery_.waiting(cpu.processor_id())) {
+    const auto outcome = deliver_pending_event_locked(cpu);
+    if (jit_delivery_)
+        record_delivery_locked(cpu.processor_id(), outcome);
+    return outcome;
+}
+
+EventDelivery CompatibilityKernel::deliver_pending_event_locked(Cpu& cpu)
+{
+    const auto processor = cpu.processor_id();
+    if (exception_delivery_.waiting(processor)) {
         const auto completion = exception_delivery_.poll(*shared_state_, process_, cpu);
-        return complete_cpu_exception(cpu, completion);
+        return complete_cpu_exception(cpu, completion) ? EventDelivery::CompletedRunnable
+                                                      : EventDelivery::ProducerRace;
     }
     if (deliver_pending_signal(cpu))
-        return true;
-    bool delivered = false;
-    const auto processor = cpu.processor_id();
+        return EventDelivery::CompletedRunnable;
+    // Only the timer and topology bookkeeping for retiring this candidate
+    // can wait for the batch. Nested wakeups still invalidate immediately.
+    const bool deferred = jit_delivery_.has_value();
     if (userland_hle_.pending_call(processor)) {
-        const auto graphics_sequence = completed_graphics_sequence &&
-                userland_hle_.pending_host_continuation(processor)
-            ? userland_hle_.pending_call_sequence(processor).value_or(0U)
-            : 0U;
-        delivered = !process_.exited &&
-                    userland_hle_.complete_pending_call(cpu, process_.pid);
-        if (delivered) {
-            if (completed_graphics_sequence)
-                *completed_graphics_sequence = graphics_sequence;
+        if (processor < graphics_waits_.size())
+            graphics_waits_[processor].reset();
+        const auto outcome = process_.exited ? EventDelivery::TopologyChanged
+            : userland_hle_.complete_pending_call(cpu, process_.pid, deferred);
+        if (deferred && (outcome == EventDelivery::CompletedRunnable ||
+                outcome == EventDelivery::AdvancedReparked)) {
+            jit_delivery_->advanced_hle = true;
+            if (outcome == EventDelivery::AdvancedReparked)
+                jit_delivery_->reparked.push_back(processor);
+        }
+        const bool completed = outcome == EventDelivery::CompletedRunnable;
+        if (completed) {
             if (!pending_thread_aborts_.empty())
                 static_cast<void>(complete_thread_abort(cpu));
             if (signal_state_.ready(processor))
                 static_cast<void>(process_pending_signals(processor));
             static_cast<void>(deliver_pending_signal(cpu));
         }
-        refresh_pending_event_processor_locked(processor);
-        return delivered;
+        refresh_pending_event_processor_locked(processor, nullptr, deferred && completed);
+        return outcome;
     }
+    bool delivered = false;
+    auto unready = EventDelivery::TopologyChanged;
     if (pending_mach_sends_.contains(processor)) {
         delivered = complete_pending_mach_send(cpu);
-        note_timer_deadline_transition();
+        note_timer_deadline_transition(!deferred);
     } else if (const auto pending = pending_mach_receives_.find(processor);
         pending != pending_mach_receives_.end() && pending->second.hid_callback_allowed &&
         [&] {
@@ -2035,7 +2041,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         }()) {
         // Post has already selected this receiver. Complete that invocation
         // before a firmware callback can retire or retry its receive boundary.
-        note_timer_deadline_transition();
+        note_timer_deadline_transition(!deferred);
         delivered = true;
     } else if (pending != pending_mach_receives_.end() && pending->second.hid_callback_allowed &&
         hid_event_system_hle_.prepare_pending_event(
@@ -2053,19 +2059,19 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         process_.waiting_for_events = !pending_mach_receives_.empty();
         cpu.clear_halt();
         pending_io_poll_cache_.erase(processor);
-        note_timer_deadline_transition();
+        note_timer_deadline_transition(!deferred);
         delivered = true;
     } else if (pending_mach_receives_.contains(processor)) {
         delivered = deliver_pending_mach_if_ready_locked(cpu, true);
         if (delivered)
-            note_timer_deadline_transition();
-        else if (pending_event_mach_snapshot_valid_ &&
-            std::binary_search(pending_event_mach_candidates_.begin(),
-                pending_event_mach_candidates_.end(), processor)) {
-            // A colliding bucket or another receiver can leave the port
-            // empty. Rebuild the dependency on the next change instead of
-            // replaying a stale positive candidate on unrelated messages.
-            pending_event_mach_snapshot_valid_ = false;
+            note_timer_deadline_transition(!deferred);
+        else if (const auto receive = pending_mach_receives_.find(processor);
+            receive != pending_mach_receives_.end() &&
+            !mach_receive_poll_required_locked(receive->second, shared_state_->clock.now())) {
+            // A competing receiver can empty the queue between scan and copyout.
+            unready = EventDelivery::NegativeCached;
+            if (!deferred)
+                pending_event_mach_snapshot_valid_ = false;
         }
     } else if (pending_io_poll_required_locked(processor)) {
         const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
@@ -2078,10 +2084,12 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         delivered = deliver_pending_io_locked(cpu);
         if (delivered) {
             pending_io_poll_cache_.erase(processor);
-            note_timer_deadline_transition();
+            note_timer_deadline_transition(!deferred);
         } else {
             remember_pending_io_not_ready_locked(
                 processor, io_generation, mach_generation, before);
+            unready = pending_io_poll_cache_.find(processor) ? EventDelivery::NegativeCached
+                                                            : EventDelivery::ProducerRace;
         }
     }
     if (!pending_thread_aborts_.empty())
@@ -2092,8 +2100,8 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
     if (process_.exited)
         cpu.halt(Dynarmic::HaltReason::UserDefined1);
     delivered = deliver_pending_signal(cpu) || delivered;
-    refresh_pending_event_processor_locked(processor);
-    return delivered;
+    refresh_pending_event_processor_locked(processor, nullptr, deferred && delivered);
+    return delivered ? EventDelivery::CompletedRunnable : unready;
 }
 
 void CompatibilityKernel::service_due_wifi_driver_events_locked()
@@ -2119,6 +2127,8 @@ void CompatibilityKernel::attach_event_poll_signal(
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     if (!shared_state_->io_object_generation) {
         auto events = std::make_shared<IoObjectGeneration>();
+        shared_state_->advisory_file_locks->set_change_notifier(
+            [events](std::uint32_t file) { events->note_enqueue(file); });
         shared_state_->guest_file_generation_registry->set_watch_notifier(
             [events](std::uint32_t id) { events->note_enqueue(id); });
         shared_state_->baseband_device_state.set_sink_error_notifier(
@@ -2132,6 +2142,12 @@ void CompatibilityKernel::attach_event_poll_signal(
     workqueue_mach_subscription_.set_notifier(signal);
     process_.execution_policy->set_policy_dirty_flag({ dirty, &dirty->policy_changed });
     hid_event_system_hle_.set_interactive_counter({ dirty, &dirty->interactive_callbacks });
+    userland_hle_.set_pending_call_wake([this, signal](std::size_t processor) {
+        // A core-side release can satisfy a lease without a worker edge.
+        if (processor < graphics_waits_.size())
+            graphics_waits_[processor].reset();
+        signal->notify();
+    });
     poll_gate_.attach(signal);
 }
 
@@ -2147,14 +2163,15 @@ CompatibilityKernel::PollEpoch CompatibilityKernel::poll_epoch() const
     // already invalidate their owner. Shared sources run once per pass.
     if (poll_gate_.attached())
         return { shared_state_->descriptor_generation(),
-            shared_state_->hid_event_queue.delivery_generation_snapshot(),
+            shared_state_->hid_poll_generation(),
             shared_state_->hid_event_queue.receiver_generation_snapshot(),
-            shared_state_->io_generations->file.load(std::memory_order_acquire),
+            shared_state_->io_generations->file.load(std::memory_order_acquire) +
+                poll_gate_.signal()->dirty->page_completions.load(std::memory_order_acquire),
             shared_state_->guest_file_generation_registry->mutation_generation(),
             shared_state_->io_generations->process.load(std::memory_order_acquire),
-            shared_state_->fsevents.generation() };
+            shared_state_->fsevents.generation(), gles_completion_generation() };
     return { shared_state_->io_event_generation_snapshot(),
-        shared_state_->hid_event_queue.delivery_generation_snapshot(),
+        shared_state_->hid_poll_generation(),
         shared_state_->hid_event_queue.receiver_generation_snapshot(),
         shared_state_->io_generations->file.load(std::memory_order_acquire) };
 }
@@ -2187,7 +2204,21 @@ void CompatibilityKernel::service_shared_events()
     }
 }
 
-void CompatibilityKernel::pending_event_poll_candidates(
+bool CompatibilityKernel::graphics_poll_pending_locked() const
+{
+    return core_surface_hle_.default_scanout_pending() || opengles_hle_.needs_background_poll() ||
+        mbx2d_hle_.needs_completion_poll() || mobile_framebuffer_hle_.needs_completion_poll();
+}
+
+bool CompatibilityKernel::file_poll_pending_locked() const
+{
+    return !pending_file_mappings_.empty() || !pending_file_renames_.empty() ||
+        !pending_filesystem_dispatches_.empty() || !pending_file_page_faults_.empty() ||
+        !pending_file_ios_.empty() || !pending_aio_suspends_.empty() ||
+        !file_rename_effects_.empty();
+}
+
+EventPublication CompatibilityKernel::pending_event_poll_candidates(
     std::vector<std::size_t>& processors, PollMode mode, bool file_changed)
 {
     processors.clear();
@@ -2199,9 +2230,7 @@ void CompatibilityKernel::pending_event_poll_candidates(
     if (poll_gate_.due(0, 0))
         published_io_valid_ = false;
     poll_gate_.begin();
-    const bool file_wait = mode == PollMode::Indexed &&
-        (!pending_file_mappings_.empty() || !pending_file_renames_.empty() ||
-            !pending_filesystem_dispatches_.empty());
+    const bool file_wait = mode == PollMode::Indexed && file_poll_pending_locked();
     // A mapping, rename or FIFO drain can unblock a cached negative wait
     // without a local commit. The session sampled this epoch before polling.
     if (file_changed && file_wait)
@@ -2210,23 +2239,229 @@ void CompatibilityKernel::pending_event_poll_candidates(
     // before probing and project that sample onto the final mask below.
     const auto before = mode == PollMode::Indexed ? sample_io_locked() : IoSample { };
     poll_candidates_locked(processors, mode, before);
-    if (mode == PollMode::Indexed)
+    if (mode == PollMode::Indexed) {
         previous_poll_io_ = before;
-    const auto& queue = shared_state_->file_io;
-    const bool owns_file_io = !queue.empty() && queue.owns(process_.pid);
-    if (mode == PollMode::Shared || !processors.empty() ||
-        !pending_thread_aborts_.empty() || !pending_file_page_faults_.empty() ||
-        !file_rename_effects_.empty() ||
-        (owns_file_io && (mode != PollMode::Indexed || queue.requires_host_poll() ||
-            queue.needs_service(process_.pid))) ||
-        (mode != PollMode::Indexed && pending_event_host_probe_ !=
-            std::chrono::steady_clock::time_point::max()) ||
-        userland_hle_.has_pending_calls() || core_surface_hle_.default_scanout_pending() ||
-        opengles_hle_.needs_completion_poll() || mbx2d_hle_.needs_completion_poll() ||
-        mobile_framebuffer_hle_.needs_completion_poll() || !mach_poll_clean_locked()) {
+        if (!processors.empty()) {
+            // Leave begin() outstanding. Never clear a producer's dirty bit
+            // or restart the gate between the readiness scan and delivery.
+            published_io_valid_ = false;
+            jit_delivery_.emplace();
+            return { };
+        }
+    }
+    if (mode == PollMode::Shared || !processors.empty()) {
         published_io_valid_ = false;
         invalidate_event_poll();
+        return { EventDelivery::TopologyChanged, EventDelivery::TopologyChanged };
+    }
+    return publish_event_poll_locked(mode, before, file_wait);
+}
+
+bool CompatibilityKernel::probe_pending_call_locked(std::size_t processor,
+    std::chrono::steady_clock::time_point& host_probe, bool known_unready)
+{
+    const bool graphics = userland_hle_.pending_call_uses_host_wake(processor);
+    const auto ticket = graphics ? userland_hle_.pending_call_ticket(processor) : HostCompletionTicket { };
+    if (ticket && processor < graphics_waits_.size()) {
+        const auto& watch = graphics_waits_[processor];
+        if (watch && watch->ticket == ticket && !watch->fired.load(std::memory_order_acquire))
+            return false;
+    }
+    if (!known_unready && userland_hle_.pending_call_ready(processor))
+        return true;
+    if (!graphics) {
+        host_probe = std::min(host_probe,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds { 3 });
+        return false;
+    }
+    if (ticket) {
+        if (processor >= graphics_waits_.size())
+            graphics_waits_.resize(processor + 1);
+        auto watch = std::make_shared<GraphicsWait>(ticket, poll_gate_.signal());
+        const auto source = ticket.source.lock();
+        const bool registered = source && source->watch(ticket.sequence, watch);
+        // Recheck the retained level after registration, including when the
+        // owner has gone away. Composite leases may still need another edge.
+        graphics_waits_[processor].reset();
+        if (userland_hle_.pending_call_ready(processor))
+            return true;
+        if (registered) {
+            graphics_waits_[processor] = std::move(watch);
+            return false;
+        }
+    }
+    snapshot_io_interest_ |= EventPollGate::Graphics;
+    return false;
+}
+
+bool CompatibilityKernel::retain_negative_locked(std::size_t processor)
+{
+    // Candidates were excluded from the snapshot. Add back only this wait's
+    // newly proven dependencies, retaining the original pre-scan watermarks.
+    if (caught_signal_ready(processor))
+        return false;
+    if (const auto receive = pending_mach_receives_.find(processor);
+        receive != pending_mach_receives_.end()) {
+        const auto& wait = receive->second;
+        const auto now = shared_state_->clock.now();
+        if (mach_receive_poll_required_locked(wait, now) ||
+            (wait.hid_callback_allowed &&
+                hid_event_system_hle_.pending_event_ready(process_.pid, processor, now)))
+            return false;
+        pending_event_mach_dependencies_.push_back({
+            *wait.receive_object, wait.observed_queue_generation });
+    } else {
+        const auto cached = pending_io_poll_cache_.find(processor);
+        if (!cached || !cached->mach_cached ||
+            cached->local_io_generation != local_io_event_generation_ ||
+            cached->descriptor_generation != host_poll_descriptor_generation_)
+            return false;
+        snapshot_io_interest_ |= cached->interest;
+        snapshot_io_objects_.merge(cached->io_objects);
+        pending_event_host_probe_ = std::min(pending_event_host_probe_, cached->next_host_probe);
+        if (cached->mach_untracked)
+            snapshot_io_interest_ |= EventPollGate::Mach;
+        else
+            pending_event_mach_dependencies_.insert(pending_event_mach_dependencies_.end(),
+                cached->mach_dependencies.begin(), cached->mach_dependencies.end());
+    }
+    if (const auto deadline = pending_io_deadline_locked(processor);
+        deadline && (!pending_event_poll_deadline_ || *deadline < *pending_event_poll_deadline_))
+        pending_event_poll_deadline_ = deadline;
+    return true;
+}
+
+void CompatibilityKernel::record_delivery_locked(std::size_t processor, EventDelivery outcome)
+{
+    auto& batch = *jit_delivery_;
+    const auto& candidates = pending_event_mach_candidates_;
+    if (batch.visited >= candidates.size() || candidates[batch.visited++] != processor) {
+        batch.outcome = EventDelivery::TopologyChanged;
         return;
+    }
+    const bool retained = pending_event_processors_.contains(processor);
+    if (outcome == EventDelivery::CompletedRunnable) {
+        if (retained)
+            batch.outcome = EventDelivery::TopologyChanged;
+        else
+            ++batch.retired;
+        return;
+    }
+    if (!retained || outcome == EventDelivery::TopologyChanged) {
+        batch.outcome = EventDelivery::TopologyChanged;
+        return;
+    }
+    if (batch.outcome == EventDelivery::TopologyChanged || batch.outcome == EventDelivery::ProducerRace)
+        return;
+    if (outcome == EventDelivery::ProducerRace) {
+        batch.outcome = outcome;
+        return;
+    }
+    if (!userland_hle_.pending_call(processor) &&
+        (outcome != EventDelivery::NegativeCached || !retain_negative_locked(processor))) {
+        batch.outcome = EventDelivery::ProducerRace;
+        return;
+    }
+    if (batch.outcome == EventDelivery::CompletedRunnable || outcome == EventDelivery::AdvancedReparked)
+        batch.outcome = outcome;
+}
+
+EventPublication CompatibilityKernel::finish_event_poll_delivery()
+{
+    std::lock_guard lock { mutex_ };
+    const auto batch = std::exchange(jit_delivery_, std::nullopt);
+    if (!batch)
+        return { EventDelivery::TopologyChanged };
+
+    // A lease released by the last continuation may satisfy an earlier
+    // repark or a previously negative sibling. Probe survivors once, even
+    // when a separate invalidation already requires rebuilding the snapshot.
+    std::optional<EventDelivery> ready_cause;
+    if (batch->advanced_hle) {
+        auto candidate = pending_event_mach_candidates_.begin();
+        auto repark = batch->reparked.begin();
+        userland_hle_.visit_pending_calls([&](std::size_t slot, bool ready) {
+            // Both the scan and the pending-call map visit slots in order.
+            while (candidate != pending_event_mach_candidates_.end() && *candidate < slot)
+                ++candidate;
+            while (repark != batch->reparked.end() && *repark < slot)
+                ++repark;
+            const bool delivered = candidate != pending_event_mach_candidates_.end() && *candidate == slot;
+            if (!ready && delivered)
+                ready = probe_pending_call_locked(slot, pending_event_host_probe_, true);
+            if (!ready)
+                return;
+            if (slot < graphics_waits_.size()) {
+                auto& watch = graphics_waits_[slot];
+                // A retained sibling's worker has already committed to
+                // notifying the next pass. Preserve that producer-owned edge.
+                if (!delivered && watch && watch->fired.load(std::memory_order_acquire))
+                    return;
+                watch.reset();
+            }
+            if (!ready_cause)
+                ready_cause = repark != batch->reparked.end() && *repark == slot
+                    ? EventDelivery::AdvancedReparked : EventDelivery::NegativeCached;
+        });
+    }
+
+    const auto retry = [&](EventDelivery reason) {
+        pending_event_poll_observed_ = false;
+        invalidate_event_poll();
+        return EventPublication { reason, reason };
+    };
+    if (!pending_event_poll_observed_ || !pending_event_mach_snapshot_valid_ ||
+        batch->outcome == EventDelivery::ProducerRace)
+        return retry(EventDelivery::ProducerRace);
+    if (batch->outcome == EventDelivery::TopologyChanged ||
+        batch->visited != pending_event_mach_candidates_.size() ||
+        pending_event_topology_generation_ - pending_event_poll_topology_generation_ != batch->retired ||
+        !pending_thread_aborts_.empty() || process_.exited)
+        return retry(EventDelivery::TopologyChanged);
+    if (poll_gate_.due(0, 0)) {
+        pending_event_poll_observed_ = false;
+        return { EventDelivery::ProducerRace };
+    }
+    if (ready_cause)
+        return retry(*ready_cause);
+
+    if (batch->retired != batch->visited) {
+        if (!batch->advanced_hle)
+            for (const auto processor : pending_event_mach_candidates_)
+                if (userland_hle_.pending_call(processor) &&
+                    probe_pending_call_locked(processor, pending_event_host_probe_))
+                    return retry(EventDelivery::NegativeCached);
+        snapshot_io_generation_ = previous_poll_io_.scoped(snapshot_io_interest_);
+        subscribe_pending_mach_locked(true);
+    }
+    pending_event_mach_candidates_.clear();
+    pending_event_poll_topology_generation_ = pending_event_topology_generation_;
+    if ((!pending_event_processors_.empty() && !snapshot_io_current_locked()) ||
+        !mach_poll_clean_locked())
+        return retry(EventDelivery::ProducerRace);
+    if (workqueue_kevent_queued_ || pthread_runtime_.has_pending_workitems() ||
+        !workqueue_poll_clean_locked())
+        return retry(EventDelivery::TopologyChanged);
+    auto publication = publish_event_poll_locked(PollMode::Indexed, previous_poll_io_, file_poll_pending_locked());
+    if (!publication.retry && publication.outcome != EventDelivery::ProducerRace)
+        publication.outcome = batch->outcome;
+    return publication;
+}
+
+EventPublication CompatibilityKernel::publish_event_poll_locked(
+    PollMode mode, const IoSample& before, bool file_wait)
+{
+    const auto& queue = shared_state_->file_io;
+    const bool owns_file_io = !queue.empty() && queue.owns(process_.pid);
+    const bool indexed = mode == PollMode::Indexed;
+    if (!mach_poll_clean_locked() ||
+        (!indexed && (!pending_thread_aborts_.empty() || !pending_file_page_faults_.empty() ||
+            !file_rename_effects_.empty() || owns_file_io || !workqueue_poll_clean_locked() ||
+            pending_event_host_probe_ != std::chrono::steady_clock::time_point::max() ||
+            userland_hle_.has_pending_calls() || graphics_poll_pending_locked()))) {
+        published_io_valid_ = false;
+        invalidate_event_poll();
+        return { EventDelivery::ProducerRace, EventDelivery::ProducerRace };
     }
     const bool parked = !pending_event_processors_.empty();
     auto next = parked ? pending_event_poll_deadline_.value_or(EventPollGate::never)
@@ -2266,7 +2501,20 @@ void CompatibilityKernel::pending_event_poll_candidates(
         }
         if (sample)
             interest |= EventPollGate::Hid | EventPollGate::Io;
-        if (workqueue_mach_poll_cache_) {
+        const auto probe_after = [&](auto interval) {
+            host = std::min(host, EventPollGate::host_ns(std::chrono::steady_clock::now() + interval));
+        };
+        if (graphics_poll_pending_locked())
+            interest |= EventPollGate::Graphics;
+        if (!workqueue_poll_clean_locked()) {
+            // An active bucket or unresolved knote may have no reusable
+            // negative probe. Preserve its sources and all sibling links.
+            interest |= EventPollGate::Mach;
+            interest |= descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
+            probe_after(std::chrono::milliseconds { 3 });
+            if (const auto timer = workqueue_kevent_deadline())
+                next = std::min(next, *timer);
+        } else if (workqueue_mach_poll_cache_) {
             interest |= workqueue_mach_poll_cache_->interest;
             objects.merge(workqueue_mach_poll_cache_->io_objects);
             host = std::min(host, EventPollGate::host_ns(workqueue_mach_poll_cache_->host_probe));
@@ -2275,6 +2523,10 @@ void CompatibilityKernel::pending_event_poll_candidates(
         }
         if (owns_file_io || file_wait)
             interest |= EventPollGate::File;
+        if (!file_rename_effects_.empty() || (owns_file_io && queue.requires_host_poll()))
+            probe_after(std::chrono::milliseconds { 1 });
+        else if (owns_file_io && queue.needs_service(process_.pid))
+            probe_after(std::chrono::microseconds { 100 });
         // The idle path must compare the same subset as the index. Otherwise
         // an unrelated mutation could keep a sleeping descriptor task busy
         // forever, since it will never be selected to update its aggregate.
@@ -2286,11 +2538,23 @@ void CompatibilityKernel::pending_event_poll_candidates(
         if (!published_io_current_locked()) {
             published_io_valid_ = false;
             invalidate_event_poll();
-            return;
+            return { EventDelivery::ProducerRace, EventDelivery::ProducerRace };
         }
     }
     poll_gate_.publish(next, host, interest);
-    published_io_valid_ = mode == PollMode::Indexed && !poll_gate_.due(0, 0);
+    // Recheck after arming. A later producer owns a dirty bit or an epoch
+    // newer than the scheduler's pre-service sample, even on first subscribe.
+    if (indexed && (!mach_poll_clean_locked() || !published_io_current_locked() ||
+            ((interest & EventPollGate::Hid) &&
+                pending_event_poll_hid_generation_ != shared_state_->hid_poll_generation()))) {
+        invalidate_event_poll();
+        published_io_valid_ = false;
+        return { EventDelivery::ProducerRace, EventDelivery::ProducerRace };
+    }
+    published_io_valid_ = indexed && !poll_gate_.due(0, 0);
+    if (next == 0 && poll_gate_.attached())
+        return { EventDelivery::CompletedRunnable, EventDelivery::CompletedRunnable };
+    return { indexed && !published_io_valid_ ? EventDelivery::ProducerRace : EventDelivery::CompletedRunnable };
 }
 
 void CompatibilityKernel::poll_candidates_locked(
@@ -2355,7 +2619,7 @@ void CompatibilityKernel::poll_candidates_locked(
             (!pending_event_mach_snapshot_valid_ || !snapshot_io_current_locked()))
             return false;
         return !workqueue || (workqueue->scoped_generation ==
-            scoped_io_generation_locked(workqueue->interest) &&
+            scoped_io_generation_locked(workqueue->interest) - local_io_event_generation_ &&
             shared_state_->io_object_generation->latest(workqueue->io_objects) <=
                 workqueue->object_generation);
     };
@@ -2368,9 +2632,9 @@ void CompatibilityKernel::poll_candidates_locked(
         (pending_event_host_probe_ == no_host_probe ||
             (indexed && HostClock::now() < pending_event_host_probe_)) &&
         pending_event_poll_hid_generation_ ==
-            shared_state_->hid_event_queue.delivery_generation_snapshot() &&
+            shared_state_->hid_poll_generation() &&
         !userland_hle_.has_pending_calls() && future(pending_hid_sample_deadline()) &&
-        mach_poll_clean_locked())
+        mach_poll_clean_locked() && workqueue_poll_clean_locked())
         return;
     const auto mach_generation = shared_state_->mach_queue_generation_snapshot();
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Deadline);
@@ -2384,7 +2648,8 @@ void CompatibilityKernel::poll_candidates_locked(
     // Each filter retains its own wake source. Unrelated IPC need not rescan
     // unchanged I/O filters; timers are independently driven by their deadline.
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Probe);
-    const bool rebuild_workqueue = mode == PollMode::Indexed && !workqueue_mach_poll_cache_ &&
+    const bool rebuild_workqueue = indexed &&
+        (!workqueue || workqueue->local_generation != workqueue_observation_generation_) &&
         kqueues_.contains(darwin::kqueue::workqueue_descriptor);
     if (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due || rebuild_workqueue ||
         pending_event_poll_mach_generation_ != mach_generation ||
@@ -2416,7 +2681,7 @@ void CompatibilityKernel::poll_candidates_locked(
             pending_event_poll_deadline_.reset();
             pending_event_host_probe_ = no_host_probe;
             pending_event_poll_hid_generation_ =
-                shared_state_->hid_event_queue.delivery_generation_snapshot();
+                shared_state_->hid_poll_generation();
         }
         pending_event_poll_io_generation_ = io_generation;
         pending_event_poll_mach_generation_ = mach_generation;
@@ -2427,9 +2692,10 @@ void CompatibilityKernel::poll_candidates_locked(
     // Host graphics waits park HLE calls. Unrelated processes keep their own
     // Mach/I/O generations and deadlines instead of walking every waiter.
     const auto graphics_generation = gles_completion_generation();
-    const auto graphics_changed =
-        graphics_generation != pending_graphics_generation_ &&
-        userland_hle_.has_pending_calls();
+    // A selected task may have received a local continuation wake (audio
+    // return, chained HLE or cancellation) without a renderer generation.
+    const auto graphics_changed = userland_hle_.has_pending_calls() &&
+        (indexed || graphics_generation != pending_graphics_generation_);
     pending_graphics_generation_ = graphics_generation;
     // Delivery may have rejected a positive candidate and cached a negative
     // descriptor probe. Rebuild its dependencies once, even in a quiet system.
@@ -2444,7 +2710,7 @@ void CompatibilityKernel::poll_candidates_locked(
         (indexed && pending_event_mach_snapshot_valid_ ? !snapshot_io_current_locked()
             : pending_event_poll_io_generation_ != io_generation);
     const auto hid_generation =
-        shared_state_->hid_event_queue.delivery_generation_snapshot();
+        shared_state_->hid_poll_generation();
     // Registration can move a queued report to a newly eligible task even
     // without a delivery, Mach enqueue or descriptor transition.
     const auto hid_changed = pending_hid_poll_required_locked(hid_generation) ||
@@ -2499,7 +2765,7 @@ void CompatibilityKernel::poll_candidates_locked(
     std::optional<std::uint64_t> next_deadline;
     auto next_host_probe = no_host_probe;
     bool needs_periodic_probe = false;
-    bool mach_snapshot_valid = pending_thread_aborts_.empty();
+    bool mach_snapshot_valid = indexed || pending_thread_aborts_.empty();
     // Untimed waits only inspect readiness. Share one clock sample across
     // timed waits, including any workqueue or sensor check above.
     const auto time_for = [&](const std::optional<std::uint64_t>& deadline) {
@@ -2516,19 +2782,17 @@ void CompatibilityKernel::poll_candidates_locked(
     }
     for (const auto processor : pending_event_processors_) {
         if (userland_hle_.pending_call(processor)) {
-            if (userland_hle_.pending_call_ready(processor))
+            if (indexed ? probe_pending_call_locked(processor, next_host_probe)
+                    : userland_hle_.pending_call_ready(processor))
                 append_processor(processor);
-            else
+            else if (!indexed)
                 mach_snapshot_valid = false;
             continue;
         }
         // Sample before probing readiness. A timer expiring during the probe
         // must either wake now or remain scheduled for the next pass.
-        if (const auto deadline = pending_io_deadline_locked(processor);
-            deadline && *deadline > guest_time() &&
-            (!next_deadline || *deadline < *next_deadline)) {
-            next_deadline = deadline;
-        }
+        const auto deadline = pending_io_deadline_locked(processor);
+        const bool future_deadline = deadline && *deadline > guest_time();
         const auto send = pending_mach_sends_.find(processor);
         const auto receive = pending_mach_receives_.find(processor);
         // HID callbacks enter independently of the Mach queue, but registration
@@ -2543,11 +2807,6 @@ void CompatibilityKernel::poll_candidates_locked(
         const auto timer = indexed && receive == pending_mach_receives_.end()
             ? pending_timers_.find(processor) : pending_timers_.end();
         const bool clock_wait = timer != pending_timers_.end() && !timer->second.bootstrap_retry;
-        if (indexed && receive == pending_mach_receives_.end() && !clock_wait) {
-            snapshot_io_interest_ |= cached ? cached->interest : EventPollGate::SharedIo;
-            if (cached)
-                snapshot_io_objects_.merge(cached->io_objects);
-        }
         if (caught_signal_ready(processor) ||
             (exception_waiting ? exception_delivery_.ready(*shared_state_, processor) :
             send != pending_mach_sends_.end() ? send->second.ticket->ready(
@@ -2557,25 +2816,50 @@ void CompatibilityKernel::poll_candidates_locked(
                                       receive->second, time_for(receive->second.deadline))
                 : pending_io_poll_required_locked(processor))) {
             append_processor(processor);
+            // Delivery merges retained candidates back into this snapshot.
+            // Start with only the unaffected siblings' dependencies.
+            if (indexed)
+                continue;
         } else if (mach_snapshot_valid) {
             if (exception_waiting || send != pending_mach_sends_.end()) {
-                mach_snapshot_valid = false;
+                if (indexed) {
+                    const auto object = exception_waiting ? exception_delivery_.reply_object(processor)
+                        : send->second.ticket->destination;
+                    // Never acknowledge a grant/reply that followed the probe.
+                    pending_event_mach_dependencies_.push_back({ object, std::min(mach_generation,
+                        shared_state_->mach_receive_generation_snapshot(object)) });
+                } else
+                    mach_snapshot_valid = false;
             } else if (receive != pending_mach_receives_.end()) {
                 // Reuse the negative receive observation above. The captured
                 // outer generation leaves a racing enqueue visible next pass.
-                if (!receive->second.receive_object) {
-                    mach_snapshot_valid = false;
-                } else {
-                    pending_event_mach_dependencies_.push_back({
-                        *receive->second.receive_object,
-                        receive->second.observed_queue_generation });
-                }
+                // An unresolved right is always a positive candidate above
+                // and completes with receive_port_changed under mach_mutex.
+                pending_event_mach_dependencies_.push_back({
+                    receive->second.receive_object.value(),
+                    receive->second.observed_queue_generation });
             } else {
                 // A negative clock wait remains valid across unrelated I/O.
                 // Its deadline below is independent of the descriptor cache.
-                mach_snapshot_valid = clock_wait ||
-                    append_pending_io_mach_dependencies_locked(processor, io_generation);
+                if (!clock_wait && !(indexed && pending_file_page_faults_.contains(processor)) &&
+                    !append_pending_io_mach_dependencies_locked(processor, io_generation)) {
+                    // An unknown dependency is different from an empty set.
+                    // Keep collecting other threads' exact reverse links.
+                    if (indexed)
+                        snapshot_io_interest_ |= EventPollGate::Mach;
+                    else
+                        mach_snapshot_valid = false;
+                }
             }
+        }
+        if (future_deadline && (!next_deadline || *deadline < *next_deadline))
+            next_deadline = deadline;
+        if (indexed && receive == pending_mach_receives_.end() && !clock_wait &&
+            !exception_waiting && send == pending_mach_sends_.end() &&
+            !pending_file_page_faults_.contains(processor)) {
+            snapshot_io_interest_ |= cached ? cached->interest : std::uint8_t { EventPollGate::SharedIo };
+            if (cached)
+                snapshot_io_objects_.merge(cached->io_objects);
         }
         // Preserve each wait's actual host deadline across unrelated IPC.
         // Only unclassified waits still need a provisional periodic probe.
@@ -2587,9 +2871,13 @@ void CompatibilityKernel::poll_candidates_locked(
                 cached->topology_generation == pending_event_topology_generation_ &&
                 cached->descriptor_generation == host_poll_descriptor_generation_ &&
                 pending_file_page_faults_.empty()) {
-                needs_periodic_probe = cached->host_probe_required;
+                next_host_probe = std::min(next_host_probe, cached->next_host_probe);
             } else {
-                needs_periodic_probe = pending_io_requires_host_poll_locked(processor);
+                if (indexed)
+                    next_host_probe = std::min(next_host_probe,
+                        pending_io_host_probe_deadline_locked(processor));
+                else
+                    needs_periodic_probe = pending_io_requires_host_poll_locked(processor);
             }
         }
     }
@@ -2612,19 +2900,29 @@ void CompatibilityKernel::poll_candidates_locked(
         }
     }
     if (mach_snapshot_valid) {
-        pending_event_mach_dependency_mask_.reset();
-        for (const auto& dependency : pending_event_mach_dependencies_)
-            xnu::ipc::ReceiveQueueGeneration::add_dependency(
-                pending_event_mach_dependency_mask_, dependency.object);
-        auto& generation = shared_state_->mach_queue_generation;
-        if (pending_mach_subscription_.source != &generation ||
-            pending_mach_subscription_.mask != pending_event_mach_dependency_mask_) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            generation.update_subscription(pending_mach_subscription_,
-                pending_event_mach_dependency_mask_);
-        }
+        subscribe_pending_mach_locked(indexed);
         pending_event_mach_candidates_ = processors;
         pending_event_mach_snapshot_valid_ = true;
+    }
+}
+
+void CompatibilityKernel::subscribe_pending_mach_locked(bool jit)
+{
+    pending_event_mach_dependency_mask_.reset();
+    for (const auto& dependency : pending_event_mach_dependencies_)
+        xnu::ipc::ReceiveQueueGeneration::add_dependency(
+            pending_event_mach_dependency_mask_, dependency.object);
+    auto& generation = shared_state_->mach_queue_generation;
+    if (pending_mach_subscription_.source != &generation ||
+        pending_mach_subscription_.mask != pending_event_mach_dependency_mask_) {
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        generation.update_subscription(pending_mach_subscription_,
+            pending_event_mach_dependency_mask_);
+        // The writer lock covers both registration and the bucket sample.
+        // An unrelated message must not invalidate a new subscription.
+        if (jit)
+            pending_mach_subscription_.dirty->generation.store(
+                generation.latest(pending_event_mach_dependency_mask_), std::memory_order_release);
     }
 }
 
@@ -2658,33 +2956,40 @@ bool CompatibilityKernel::pending_hid_poll_required_locked(
 
 bool CompatibilityKernel::mach_poll_clean_locked() const
 {
-    // Only complete negative observations can bypass the global fallback.
-    // Recheck receiver ownership even if no HID report has arrived yet.
-    if (workqueue_kevent_redrive_)
-        return false;
+    // An adapter without a resolved object keeps the Mach epoch, while
+    // tracked siblings continue to receive exact dirty notifications.
     if (!pending_event_processors_.empty() &&
         (!pending_event_poll_observed_ || !pending_event_mach_snapshot_valid_ ||
             !pending_event_mach_candidates_.empty() ||
             pending_event_poll_topology_generation_ != pending_event_topology_generation_ ||
-            !pending_thread_aborts_.empty() ||
+            (!poll_gate_.attached() && !pending_thread_aborts_.empty()) ||
+            ((snapshot_io_interest_ & EventPollGate::Mach) &&
+                pending_event_poll_mach_generation_ != shared_state_->mach_queue_generation_snapshot()) ||
             pending_event_mach_snapshot_receiver_generation_ !=
                 shared_state_->hid_event_queue.receiver_generation_snapshot() ||
             shared_state_->mach_queue_generation.dirty_since(
                 pending_mach_subscription_, pending_event_poll_mach_generation_)))
         return false;
 
-    // A parked worker may be the only receiver. Attached gates also index
+    return true;
+}
+
+bool CompatibilityKernel::workqueue_poll_clean_locked() const
+{
+    // A parked worker may be the only receiver. JIT gates also index
     // non-Mach sources and the separately armed workqueue timer.
     const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
     if (queue == kqueues_.end())
         return true;
+    if (workqueue_kevent_redrive_)
+        return false;
     const auto& cache = workqueue_mach_poll_cache_;
     return workqueue_timer_snapshot_ &&
         (poll_gate_.attached() || !workqueue_timer_snapshot_->deadline) &&
-        workqueue_timer_snapshot_->generation == local_io_event_generation_ &&
+        workqueue_timer_snapshot_->generation == workqueue_observation_generation_ &&
         cache && cache->registrations == queue->second.data() &&
         cache->registration_count == queue->second.size() &&
-        (poll_gate_.attached() ? cache->local_generation == local_io_event_generation_
+        (poll_gate_.attached() ? cache->local_generation == workqueue_observation_generation_
                                : cache->other_indices.empty()) &&
         !shared_state_->mach_queue_generation.dirty_since(
             workqueue_mach_subscription_, cache->generation);
@@ -2698,7 +3003,9 @@ bool CompatibilityKernel::pending_mach_poll_snapshot_current_locked(
         // Receiver registration can change outside this task's wait topology.
         pending_event_mach_snapshot_receiver_generation_ !=
             shared_state_->hid_event_queue.receiver_generation_snapshot() ||
-        !pending_thread_aborts_.empty())
+        (!poll_gate_.attached() && !pending_thread_aborts_.empty()) ||
+        ((snapshot_io_interest_ & EventPollGate::Mach) &&
+            pending_event_poll_mach_generation_ != shared_state_->mach_queue_generation_snapshot()))
         return false;
     if (poll_gate_.attached()) {
         if (!snapshot_io_current_locked())
@@ -2736,7 +3043,7 @@ bool CompatibilityKernel::append_pending_io_mach_dependencies_locked(
     std::size_t processor, std::uint64_t io_generation)
 {
     const auto cached = pending_io_poll_cache_.find(processor);
-    if (!cached || cached->io_generation != io_generation)
+    if (!cached || (!poll_gate_.attached() && cached->io_generation != io_generation))
         return false;
     if (poll_gate_.attached() && cached->mach_cached) {
         if (!cached->tracks_mach(local_io_event_generation_, pending_event_topology_generation_))
@@ -2766,11 +3073,28 @@ CompatibilityKernel::next_host_event_poll_deadline(bool use_poll_interest)
     const auto workqueue_probe = use_poll_interest && workqueue_mach_poll_cache_
         ? workqueue_mach_poll_cache_->host_probe : std::chrono::steady_clock::time_point::max();
     const bool indexed = use_poll_interest && poll_gate_.attached();
-    // Incomplete observations (e.g. a semaphore wait) have no scoped epoch.
+    // Include auxiliary probes even without a parked CPU (e.g. workqueue,
+    // asynchronous file service). A pending dirty word must precede sleep.
+    if (indexed) {
+        const auto slot = poll_gate_.slot();
+        if (poll_gate_.due(0, 0) ||
+            (slot < EventPollGate::DirtySet::capacity &&
+                (poll_gate_.signal()->dirty->words[slot / 64].load(std::memory_order_acquire) &
+                    (std::uint64_t { 1 } << (slot % 64)))))
+            return std::chrono::steady_clock::now();
+    }
     if (indexed && (!pending_event_processors_.empty() || workqueue_mach_poll_cache_)) {
         if (published_io_valid_ ? !published_io_current_locked()
                 : pending_event_poll_io_generation_ != io_event_generation_snapshot_locked())
             return std::chrono::steady_clock::now();
+    }
+    if (indexed && published_io_valid_) {
+        if (poll_gate_.interested(EventPollGate::Hid) &&
+            pending_event_poll_hid_generation_ != shared_state_->hid_poll_generation())
+            return std::chrono::steady_clock::now();
+        const auto host = poll_gate_.host_deadline();
+        return host == std::chrono::steady_clock::time_point::max()
+            ? std::nullopt : std::optional { host };
     }
     if (pending_event_processors_.empty())
         return workqueue_probe == std::chrono::steady_clock::time_point::max()
@@ -2783,7 +3107,7 @@ CompatibilityKernel::next_host_event_poll_deadline(bool use_poll_interest)
         ((!indexed || (published_io_valid_ && poll_gate_.due(0, 0))) &&
             pending_event_poll_io_generation_ != io_event_generation_snapshot_locked()) ||
         pending_hid_poll_required_locked(
-            shared_state_->hid_event_queue.delivery_generation_snapshot()) ||
+            shared_state_->hid_poll_generation()) ||
         (!mach_poll_clean_locked() && pending_event_poll_mach_generation_ !=
             shared_state_->mach_queue_generation_snapshot())) {
         return std::chrono::steady_clock::now();
@@ -2830,7 +3154,7 @@ bool CompatibilityKernel::has_pending_event_locked(
 }
 
 void CompatibilityKernel::refresh_pending_event_processor_locked(
-    std::size_t processor, const BsdSyscallContext* entry)
+    std::size_t processor, const BsdSyscallContext* entry, bool retiring_candidate)
 {
     refresh_host_socket_watches(processor);
     const auto event = has_pending_event_locked(processor);
@@ -2843,6 +3167,8 @@ void CompatibilityKernel::refresh_pending_event_processor_locked(
     else if (!blocked && !pending_bsd_entries_.empty())
         pending_bsd_entries_.erase(processor);
     const auto pending = event || caught_signal_ready(processor);
+    if (processor < graphics_waits_.size() && !userland_hle_.pending_call(processor))
+        graphics_waits_[processor].reset();
     const auto indexed = pending_event_processors_.contains(processor);
     if (pending == indexed)
         return;
@@ -2851,7 +3177,8 @@ void CompatibilityKernel::refresh_pending_event_processor_locked(
     else
         pending_event_processors_.erase(processor);
     ++pending_event_topology_generation_;
-    invalidate_event_poll();
+    if (pending || !retiring_candidate)
+        invalidate_event_poll();
 }
 
 std::uint64_t CompatibilityKernel::io_event_generation_snapshot_locked() const
@@ -3018,15 +3345,45 @@ std::uint8_t CompatibilityKernel::wait_interest_locked(std::size_t processor,
     // ulock wakes only this task's wait table. psynch supports shared queues.
     if (pending_ulock_waits_.contains(processor))
         return 0;
-    if (pending_psynch_waits_.contains(processor) || pending_semaphore_waits_.contains(processor))
+    if (const auto wait = pending_psynch_waits_.find(processor); wait != pending_psynch_waits_.end())
+        return wait->second.process_shared ? EventPollGate::Io : 0;
+    if (const auto wait = pending_semaphore_waits_.find(processor); wait != pending_semaphore_waits_.end()) {
+        if (!poll_gate_.attached())
+            return EventPollGate::Io;
+        if (const auto& posix = wait->second.posix_semaphore)
+            IoObjectGeneration::add_dependency(objects, posix->io_object_id);
+        return 0;
+    }
+    // The lock registry reports conversions, explicit unlock, final close
+    // and process exit against the same permanent file identity.
+    if (const auto wait = pending_record_locks_.find(processor); wait != pending_record_locks_.end()) {
+        IoObjectGeneration::add_dependency(objects, wait->second.permanent_file_id);
+        return 0;
+    }
+    if (const auto wait = pending_flocks_.find(processor); wait != pending_flocks_.end()) {
+        IoObjectGeneration::add_dependency(objects, wait->second.description->permanent_file_id());
+        return 0;
+    }
+    if (pending_signal_waits_.contains(processor) || pending_signal_suspends_.contains(processor))
+        return 0;
+    if (pending_host_readiness_.contains(processor) || pending_host_connects_.contains(processor) ||
+        pending_host_accepts_.contains(processor) || pending_host_writes_.contains(processor) ||
+        pending_baseband_writes_.contains(processor) || pending_timers_.contains(processor))
         return EventPollGate::Io;
+    if (pending_file_ios_.contains(processor) || pending_aio_suspends_.contains(processor) ||
+        pending_file_mappings_.contains(processor) || pending_file_renames_.contains(processor) ||
+        pending_filesystem_dispatches_.contains(processor) || pending_process_images_.contains(processor))
+        return EventPollGate::File;
     return EventPollGate::SharedIo;
 }
 
-void CompatibilityKernel::note_local_io_event_transition_locked() noexcept
+void CompatibilityKernel::note_local_io_event_transition_locked(bool descriptors_changed) noexcept
 {
     ++local_io_event_generation_;
-    ++host_poll_descriptor_generation_;
+    if (descriptors_changed) {
+        ++workqueue_observation_generation_;
+        ++host_poll_descriptor_generation_;
+    }
     invalidate_event_poll();
 }
 
@@ -3068,12 +3425,27 @@ bool CompatibilityKernel::pending_io_mach_observation_current_locked(
             return true;
         }
     }
+    // These waits have no Mach input. They are driven by a local change,
+    // an object, a committed host snapshot, the file epoch or a timed probe.
+    if (poll_gate_.attached() && (pending_record_locks_.contains(processor) ||
+            pending_flocks_.contains(processor) || pending_signal_waits_.contains(processor) ||
+            pending_signal_suspends_.contains(processor) || pending_host_readiness_.contains(processor) ||
+            pending_host_connects_.contains(processor) || pending_host_accepts_.contains(processor) ||
+            pending_host_writes_.contains(processor) || pending_baseband_writes_.contains(processor) ||
+            pending_file_renames_.contains(processor) || pending_process_images_.contains(processor) ||
+            pending_file_ios_.contains(processor) || pending_aio_suspends_.contains(processor) ||
+            pending_file_mappings_.contains(processor) || pending_filesystem_dispatches_.contains(processor) ||
+            pending_timers_.contains(processor)))
+        return true;
     // Signals publish I/O readiness. Both explicit destruction and owner
     // exit terminate the semaphore port after recording the wait results.
     // Its bucket and the global snapshot share one monotonic sequence.
-    if (native_thread_execution_ && !pending_thread_aborts_.contains(processor)) {
+    if (poll_gate_.attached() ||
+        (native_thread_execution_ && !pending_thread_aborts_.contains(processor))) {
         if (const auto wait = pending_semaphore_waits_.find(processor);
-            wait != pending_semaphore_waits_.end() && !wait->second.posix_semaphore) {
+            wait != pending_semaphore_waits_.end()) {
+            if (wait->second.posix_semaphore)
+                return poll_gate_.attached();
             const auto object = wait->second.semaphore;
             const auto generation =
                 shared_state_->mach_receive_generation_snapshot(object);
@@ -3095,8 +3467,8 @@ bool CompatibilityKernel::pending_io_mach_observation_current_locked(
     // Descriptor receives use I/O generations, host probes and deadlines,
     // independently of Mach queues. Pthread/user-lock wakes publish I/O
     // readiness before scheduler callbacks.
-    // Ordinary clock waits depend only on their retained deadline. Bootstrap
-    // retries also observe service registration and must keep their Mach probe.
+    // Ordinary clock waits depend only on their retained deadline. JIT
+    // bootstrap retries above also subscribe to service registration.
     if (pending_socket_reads_.contains(processor) ||
         (poll_gate_.attached() && pending_unix_accepts_.contains(processor)) ||
         pending_recvmsgs_.contains(processor) ||
@@ -3134,16 +3506,19 @@ bool CompatibilityKernel::pending_io_poll_required_locked(
     if (const auto fault = pending_file_page_faults_.find(processor);
         fault != pending_file_page_faults_.end())
         return fault->second.read->ready();
-    // Readiness is published before the completion generation and host wake.
-    // Do not hold a completed syscall/mapping behind an earlier negative probe.
+    // A finished host transfer may still be behind another owner's FIFO
+    // head. Only the head can commit, and its retirement publishes File.
     if (const auto file = pending_file_ios_.find(processor);
         file != pending_file_ios_.end() &&
-        (file->second->committed || file->second->ready() ||
+        (file->second->committed ||
+            (file->second->ready() && (!poll_gate_.attached() ||
+                shared_state_->file_io.completed(process_.pid) == file->second)) ||
             (file->second->mapping_sync && file->second->mapping_sync->ready())))
         return true;
     if (const auto mapping = pending_file_mappings_.find(processor);
         mapping != pending_file_mappings_.end() &&
-        mapping->second.preparation && mapping->second.preparation->ready())
+        mapping->second.preparation && mapping->second.preparation->ready() &&
+        (!poll_gate_.attached() || !shared_state_->shared_file_writer->pending()))
         return true;
     const auto cached = pending_io_poll_cache_.find(processor);
     if (!cached)
@@ -3176,6 +3551,8 @@ bool CompatibilityKernel::pending_io_poll_required_locked(
         cached->mach_untracked = !pending_io_mach_observation_current_locked(
             processor, cached->mach_generation, &cached->mach_dependencies);
         cached->topology_generation = pending_event_topology_generation_;
+        if (cached->mach_untracked && !cached->host_probe_required)
+            return true;
     }
     if (cached->mach_generation != mach_generation) {
         if (poll_gate_.attached() && cached->mach_cached) {
@@ -3207,7 +3584,7 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
 {
     // Rebuild the negative dependencies after a previously eligible I/O wait
     // observes no readiness. An always-eligible HID receive keeps its cadence.
-    if (pending_event_mach_snapshot_valid_ &&
+    if (!jit_delivery_ && pending_event_mach_snapshot_valid_ &&
         std::binary_search(pending_event_mach_candidates_.begin(),
             pending_event_mach_candidates_.end(), processor))
         pending_event_mach_snapshot_valid_ = false;
@@ -3222,7 +3599,8 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
         ? before.scoped(interest) != scoped ||
             shared_state_->io_object_generation->latest(objects) > before.objects
         : io_generation != io_event_generation_snapshot_locked();
-    if (io_raced || mach_generation != shared_state_->mach_queue_generation_snapshot()) {
+    if (io_raced || (!poll_gate_.attached() &&
+            mach_generation != shared_state_->mach_queue_generation_snapshot())) {
         pending_io_poll_cache_.erase(processor);
         return;
     }
@@ -3262,11 +3640,18 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
         next_host_probe, next_host_probe != never, descriptor_only_wait, interest, scoped,
         objects, before.objects
     };
-    if (poll_gate_.attached() && (pending_kevents_.contains(processor) ||
-            pending_selects_.contains(processor) || pending_polls_.contains(processor))) {
+    if (poll_gate_.attached()) {
         observation.mach_cached = true;
         observation.mach_untracked = !pending_io_mach_observation_current_locked(
             processor, mach_generation, &observation.mach_dependencies);
+        // The saved generation predates delivery. Recheck only dependencies
+        // actually probed, including a first subscription racing a producer.
+        // Missing observations keep a Mach epoch and a bounded retry.
+        if (observation.mach_untracked) {
+            observation.host_probe_required = true;
+            observation.next_host_probe = std::min(next_host_probe,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds { 3 });
+        }
     }
     pending_io_poll_cache_.store(processor, std::move(observation));
 }
@@ -4309,10 +4694,11 @@ std::optional<std::uint64_t> CompatibilityKernel::next_timer_deadline() const
     return timer_deadline_snapshot().deadline;
 }
 
-void CompatibilityKernel::note_timer_deadline_transition() noexcept
+void CompatibilityKernel::note_timer_deadline_transition(bool poll) noexcept
 {
     ++local_timer_deadline_generation_;
-    invalidate_event_poll();
+    if (poll)
+        invalidate_event_poll();
     local_timer_deadline_cache_valid_ = false;
     shared_state_->note_kernel_event_transition();
 }
@@ -4994,8 +5380,8 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     // Guest kernel entries conservatively invalidate timer topology. I/O
     // readiness has a narrower producer generation so drawing and unrelated
     // syscalls cannot force every blocked descriptor tree to be rescanned.
-    note_timer_deadline_transition();
-    std::lock_guard lock { mutex_ };
+    note_timer_deadline_transition(!poll_gate_.attached());
+    std::lock_guard dispatch_lock { mutex_ };
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);
@@ -5068,6 +5454,13 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     }
     refresh_pending_event_processor_locked(cpu.processor_id(),
         bsd_entry ? &*bsd_entry : nullptr);
+    // Wait membership, knotes, signals and descriptors publish at mutation.
+    // A graphics submission can create asynchronous work without parking a
+    // thread. Arm it once, including work submitted from an immediate SVC.
+    if (poll_gate_.attached() &&
+        ((!poll_gate_.interested(EventPollGate::Graphics) && graphics_poll_pending_locked()) ||
+            (!poll_gate_.interested(EventPollGate::File) && shared_state_->file_io.owns(process_.pid))))
+        invalidate_event_poll();
     if (!pending_thread_aborts_.empty())
         static_cast<void>(complete_thread_abort(cpu));
     if (signal_state_.ready(cpu.processor_id()) &&
@@ -5543,7 +5936,7 @@ void CompatibilityKernel::copy_kqueue_descriptor_state(
             queue != kqueues_.end()) {
             kqueues_[destination] = queue->second;
             if (poll_gate_.attached())
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
             return;
         }
         const auto duplicate = duplicated_descriptors_.find(source);

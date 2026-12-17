@@ -72,15 +72,14 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
                 return false;
         }
         const auto started = std::chrono::steady_clock::now();
-        bool completed;
+        auto delivery = EventDelivery::CompletedRunnable;
         if (result.file_page_fault) {
             cpu.complete_file_page_fault(*result.file_page_fault);
             result.file_page_fault.reset();
-            completed = true;
         } else {
             if (GlesCopyAssist::pending())
                 GlesCopyAssist::run(kernel_.host_wait_sequence(thread_.thread));
-            completed = kernel_.deliver_pending_event(cpu);
+            delivery = kernel_.deliver_pending_event_outcome(cpu);
             kernel_.invalidate_event_poll();
         }
         result.host_execution_ns += static_cast<std::uint64_t>(
@@ -90,7 +89,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             result.reason = Dynarmic::HaltReason::UserDefined1;
             return false;
         }
-        if (completed) {
+        if (delivery == EventDelivery::CompletedRunnable) {
             result.reason = cpu.consume_requested_halt_reason();
             if (result.reason != Dynarmic::HaltReason {})
                 return false;
@@ -101,6 +100,10 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
                 input_pending();
             return false;
         }
+        // A follow-up import can already be ready without producing another
+        // graphics edge. Probe it once under the same deadline and budget.
+        if (delivery == EventDelivery::AdvancedReparked)
+            continue;
         if (!kernel_.thread_awaits_host(thread_.thread) || !eligible())
             break;
         if (peer_deadline_ && peer_runnable())
