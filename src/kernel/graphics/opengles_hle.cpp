@@ -4713,7 +4713,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     });
 
     context_state("_glBindTexture", setter(&OpenGlesHle::set_bind_texture));
-    add("_glBindBuffer", setter(&OpenGlesHle::set_bind_buffer));
+    context_state("_glBindBuffer", setter(&OpenGlesHle::set_bind_buffer));
     add("_glDeleteTextures",
         [this](UserlandHleCall& call) { delete_names(call); });
     add("_glDeleteBuffers",
@@ -4842,9 +4842,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    state("_glTexParameteri", setter(&OpenGlesHle::set_tex_parameteri));
-    add("_glTexParameterf", setter(&OpenGlesHle::set_tex_parameterf));
-    add("_glTexParameterx", setter(&OpenGlesHle::set_tex_parameterx));
+    context_state("_glTexParameteri", setter(&OpenGlesHle::set_tex_parameteri));
+    context_state("_glTexParameterf", setter(&OpenGlesHle::set_tex_parameterf));
+    context_state("_glTexParameterx", setter(&OpenGlesHle::set_tex_parameterx));
     add("_glTexEnvi", setter(&OpenGlesHle::set_tex_envi));
     add("_glTexEnvf", setter(&OpenGlesHle::set_tex_envf));
     add("_glTexEnvx", setter(&OpenGlesHle::set_tex_envx));

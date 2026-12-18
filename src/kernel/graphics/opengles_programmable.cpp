@@ -453,7 +453,7 @@ void OpenGlesHle::set_use_program(const StateCall& call)
     } else if (context->feedback().capturing() ||
                (name != 0U && (program == nullptr || !program->linked))) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else {
+    } else if (context->current_program != name) {
         // A queue drain can run without a live call. Defer host erases
         // until the next graphics call owns the renderer gate.
         if (!call.live)
@@ -709,7 +709,9 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     });
     add("_glLinkProgram",
         [this](UserlandHleCall& call) { link_program(call); });
-    add("_glUseProgram", setter(&OpenGlesHle::set_use_program));
+    registry.register_state_function(std::string { opengles_image },
+        "_glUseProgram", setter(&OpenGlesHle::set_use_program),
+        UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glDeleteProgram",
         [this](UserlandHleCall& call) { delete_program(call); });
     add("_glGetUniformLocation", [this](UserlandHleCall& call) {
