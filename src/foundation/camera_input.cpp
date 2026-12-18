@@ -140,6 +140,20 @@ CameraDeviceDescriptor CameraInput::device(CameraFacing f) const
                                    : CameraDeviceDescriptor { };
 }
 
+void CameraInput::prepare_stream(CameraFacing f, CameraStreamConfig config)
+{
+    auto& s = *state_;
+    std::unique_lock lock { s.mutex };
+    if (f >= CameraFacing::Count || !s.channels[index(f)].device.available ||
+        !s.controller || !s.controller->on_prepare_stream ||
+        std::ranges::any_of(
+            s.channels, [](const auto& ch) { return ch.leases; }))
+        return;
+    s.pending.emplace_back(
+        [c = s.controller, f, config] { c->on_prepare_stream(f, config); });
+    s.drain(lock);
+}
+
 std::shared_ptr<CameraStreamLease> CameraInput::acquire_stream(
     CameraFacing f, CameraStreamConfig config)
 {

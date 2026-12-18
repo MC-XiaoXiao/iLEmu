@@ -39,6 +39,7 @@ struct CameraStreamController {
     std::function<void(CameraFacing, CameraStreamConfig)> on_open_stream;
     std::function<void(CameraFacing)> on_close_stream;
     std::function<void(CameraFacing, unsigned, unsigned)> on_request_still;
+    std::function<void(CameraFacing, CameraStreamConfig)> on_prepare_stream;
 };
 
 class CameraStreamLease;
@@ -80,6 +81,9 @@ public:
     using FrameHandler = std::function<void(CameraFrameSnapshot)>;
     [[nodiscard]] std::shared_ptr<void> subscribe(CameraFacing, FrameHandler);
     [[nodiscard]] CameraFrameSnapshot acquire_latest(CameraFacing) const;
+    // A sensor power-up hint may prepare an idle device, but does not
+    // authorize capture or count as an active stream.
+    void prepare_stream(CameraFacing, CameraStreamConfig);
     [[nodiscard]] std::shared_ptr<CameraStreamLease> acquire_stream(
         CameraFacing, CameraStreamConfig);
     // A continuous high-resolution stream can satisfy this hint directly.

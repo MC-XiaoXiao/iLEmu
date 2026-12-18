@@ -18,7 +18,7 @@ using namespace ilemu;
 struct Receiver {
     JavaVM* vm { };
     jobject host { };
-    jmethodID open { }, close { }, still { };
+    jmethodID open { }, close { }, still { }, prepare { };
 };
 std::mutex receiver_mutex;
 Receiver receiver;
@@ -84,6 +84,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
     const auto cls = env->GetObjectClass(host);
     if (!cls)
         return;
+    next.prepare = env->GetMethodID(cls, "prepareStream", "(IIII)V");
+    if (!next.prepare)
+        return;
     next.open = env->GetMethodID(cls, "openStream", "(IIII)V");
     if (!next.open)
         return;
@@ -103,6 +106,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
         receiver = next;
     }
     auto controller = std::make_shared<CameraStreamController>();
+    controller->on_prepare_stream = [](CameraFacing f, CameraStreamConfig config) {
+        invoke(&Receiver::prepare, f, config.width, config.height, config.fps);
+    };
     controller->on_open_stream = [](CameraFacing f, CameraStreamConfig config) {
         invoke(&Receiver::open, f, config.width, config.height, config.fps);
     };

@@ -29,6 +29,7 @@ namespace {
     constexpr std::uint32_t clock_rate = 24'000'000;
     constexpr std::uint32_t image_pool = 1, metadata_pool = 2;
     constexpr std::size_t queue_limit = 64;
+    constexpr CameraStreamConfig photo_stream { 1600, 1200, 30 };
 
     // The ISP clock is independent of mach_absolute_time and wraps at 32 bits.
     std::uint32_t ticks(std::uint64_t ns)
@@ -135,6 +136,7 @@ struct IspClient {
     bool running { };
     bool paired { };
     bool powered { true };
+    bool awaiting_rear_calibration { };
     struct Search {
         std::uint8_t first, target;
         unsigned step { };
@@ -193,9 +195,8 @@ struct IspClient {
             const auto size = camera_sensors(state.camera_profile)[channel]
                                   .modes[mode[channel]];
             const bool wide = size.width * 3 > size.height * 4;
-            stream = state.camera_input->acquire_stream(
-                facing(), wide ? CameraStreamConfig { 1920, 1080, 30 }
-                               : CameraStreamConfig { 1600, 1200, 30 });
+            stream = state.camera_input->acquire_stream(facing(),
+                wide ? CameraStreamConfig { 1920, 1080, 30 } : photo_stream);
         }
         state.note_kernel_event_transition();
     }
@@ -236,6 +237,7 @@ void abort_isp_locked(KernelSharedState& state, std::uint32_t connection)
         return;
     auto& client = *it->second.isp;
     client.running = false;
+    client.awaiting_rear_calibration = false;
     ++client.generation;
     client.pending_stills = 0;
     if (auto& h3 = it->second.h3) {
@@ -558,6 +560,8 @@ MethodResult isp_method_locked(KernelSharedState& state, AddressSpace& memory,
     case 13: // Power down
         if (scalars.size() != 1 || scalars[0] > 1)
             return { invalid, { } };
+        if (scalars[0] == 0)
+            client.awaiting_rear_calibration = selector == 12;
         if (selector == 12)
             client.powered = true;
         else if (scalars[0] == client.channel) {
@@ -580,6 +584,15 @@ MethodResult isp_method_locked(KernelSharedState& state, AddressSpace& memory,
         const auto size = selector == 15 ? 0x598U : 8U;
         if (output_capacity < size)
             return { invalid, { } };
+        // Boot-time enumeration powers both lenses but skips calibration.
+        // Prepare once on the first calibration read, never speculatively
+        // opening a front camera (which may be motorized).
+        if (selector == 15 && client.awaiting_rear_calibration) {
+            client.awaiting_rear_calibration = false;
+            if (!client.running && state.camera_input)
+                state.camera_input->prepare_stream(
+                    CameraFacing::Back, photo_stream);
+        }
         return { success, { }, std::vector<std::byte>(size) };
     }
     case 23: // EnableSensorPower

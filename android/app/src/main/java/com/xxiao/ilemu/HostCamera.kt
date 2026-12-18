@@ -29,7 +29,7 @@ internal class HostCamera(context: Context) {
     private companion object {
         const val TAG = "HostCamera"
         const val CLOSE_TIMEOUT_MS = 3000L
-        // Bound both the ImageReader queue and the native three-frame mailbox.
+        // Bound both the ImageReader queue and the native exposure pool.
         const val MAX_STREAM_PIXELS = 1920 * 1080
         var lastClose = CountDownLatch(0)
     }
@@ -115,6 +115,17 @@ internal class HostCamera(context: Context) {
         }
     }
 
+    fun prepareStream(facing: Int, reqWidth: Int, reqHeight: Int, reqFps: Int) {
+        if (running) handler.post {
+            if (!running || requests.isNotEmpty() || outstanding.isNotEmpty()) return@post
+            val stream = cameras[facing] ?: return@post
+            // Leave an idle front camera alone until the next explicit start.
+            if (active != null && active !== stream) return@post
+            active = stream
+            stream.prepare(stream.configFor(reqWidth, reqHeight, reqFps))
+        }
+    }
+
     fun openStream(facing: Int, reqWidth: Int, reqHeight: Int, reqFps: Int) {
         if (running) handler.post {
             if (!running) return@post
@@ -186,6 +197,7 @@ internal class HostCamera(context: Context) {
         private val modes = info[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES] ?: intArrayOf()
         private var device: CameraDevice? = null
         private var session: CameraCaptureSession? = null
+        private var pendingPreview: CaptureRequest.Builder? = null
         private var reader: ImageReader? = null
         private var startupFrames = 0
         private val executor = Executor { task ->
@@ -234,12 +246,26 @@ internal class HostCamera(context: Context) {
             return Config(size, rate)
         }
 
+        // Overlap Camera2 setup with ISP calibration. No capture request
+        // is submitted until the guest starts streaming. A probe that never
+        // starts is bounded by the same idle timeout as a stopped stream.
+        fun prepare(defaults: Config) {
+            if (reader != null) return
+            val request = config ?: defaults
+            config = request
+            open(request)
+            deferClose()
+        }
+
         fun start(request: Config) {
             handler.removeCallbacks(closeRunnable)
-            if (config == request && reader != null) return
+            if (config == request && reader != null) {
+                startPreview()
+                return
+            }
             // A switch between photo and movie sizes only changes the
             // output surface. Keep the same sensor and its 3A state open.
-            if (device != null && session != null) {
+            if (device != null) {
                 closeSession()
                 config = request
                 retries = 0
@@ -292,6 +318,7 @@ internal class HostCamera(context: Context) {
         private fun closeSession(failed: Boolean = false) {
             val oldSession = session
             val oldReader = reader
+            pendingPreview = null
             session = null
             reader = null
             if (running) streamClosed(facing, failed)
@@ -385,6 +412,28 @@ internal class HostCamera(context: Context) {
             }
         }
 
+        private fun startPreview() {
+            val current = session ?: return
+            val preview = pendingPreview ?: return
+            if (this !in requests) return
+            pendingPreview = null
+            try {
+                current.setRepeatingRequest(preview.build(), null, handler)
+            } catch (e: Exception) {
+                Log.w(TAG, "Preview failed", e)
+                fail()
+                return
+            }
+            if (autofocus == CaptureRequest.CONTROL_AF_MODE_AUTO) {
+                try {
+                    preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    current.capture(preview.build(), null, handler)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Autofocus trigger failed for $id", e)
+                }
+            }
+        }
+
         private fun configure(camera: CameraDevice, sink: ImageReader, fps: Int) {
             try {
                 val preview = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -403,21 +452,8 @@ internal class HostCamera(context: Context) {
                             return
                         }
                         session = value
-                        try {
-                            value.setRepeatingRequest(preview.build(), null, handler)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Preview failed", e)
-                            fail()
-                            return
-                        }
-                        if (autofocus == CaptureRequest.CONTROL_AF_MODE_AUTO) {
-                            try {
-                                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                                value.capture(preview.build(), null, handler)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Autofocus trigger failed for $id", e)
-                            }
-                        }
+                        pendingPreview = preview
+                        startPreview()
                     }
                     override fun onConfigureFailed(value: CameraCaptureSession) {
                         value.close()
