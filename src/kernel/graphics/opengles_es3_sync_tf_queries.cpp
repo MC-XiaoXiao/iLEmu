@@ -80,8 +80,15 @@ void OpenGlesHle::record_draw_queries(ContextState& context, std::uint32_t mode,
     }
 }
 
-// A draw worker ticket only covers host submission. Poll a renderer finish
-// ordered behind those submissions, retaining no frame data or result credit.
+std::shared_ptr<OpenGlesHle::GpuTimeline::Fence>
+OpenGlesHle::GpuTimeline::covering(std::uint64_t sequence) const
+{
+    for (const auto& fence : fences)
+        if (sequence <= fence->sequence)
+            return fence;
+    return { };
+}
+
 bool OpenGlesHle::GpuTimeline::signaled(std::uint64_t sequence)
 {
     if (completion && completion->ready()) {
@@ -89,22 +96,68 @@ bool OpenGlesHle::GpuTimeline::signaled(std::uint64_t sequence)
             finished = std::max(finished, polling);
         completion.reset();
     }
+    // A FIFO ticket only publishes the probe. The Vulkan submission itself
+    // must also have signaled before advancing the guest timeline.
+    while (!fences.empty()) {
+        const auto& fence = *fences.front();
+        if (fence.sequence > finished) {
+            if (!fence.issued->ready())
+                break;
+            if (fence.issued->succeeded()) {
+                if (fence.probe && !fence.probe(false))
+                    break;
+                finished = fence.sequence;
+            }
+        }
+        fences.pop_front();
+    }
     return sequence <= finished;
 }
 
-bool OpenGlesHle::poll_gpu(std::uint64_t sequence)
+void OpenGlesHle::insert_gpu_fence()
+{
+    if (gpu_.signaled(gpu_.submitted) || pending_program_target_ ||
+        gpu_.covering(gpu_.submitted))
+        return;
+    // Bound retained submissions even if the driver stops making progress.
+    // Fall back to the existing FIFO finish when under pressure.
+    if (gpu_.fences.size() >= 16) {
+        static_cast<void>(poll_gpu(gpu_.submitted, true));
+        return;
+    }
+    auto fence = std::make_shared<GpuTimeline::Fence>();
+    fence->sequence = gpu_.submitted;
+    fence->renderer = renderer_;
+    const auto result = enqueue_gles_host_work(0,
+        [fence, lifetime = renderer_lifetime_, key = gpu_.target](DisplayFrame&) {
+            return fence->renderer->insert_fence(key, fence->probe);
+        });
+    if (result) {
+        fence->issued = result->completion();
+        gpu_.fences.push_back(std::move(fence));
+    }
+}
+
+bool OpenGlesHle::poll_gpu(std::uint64_t sequence, bool wait)
 {
     if (gpu_.signaled(sequence))
         return true;
     if ((gpu_.completion && sequence <= gpu_.polling) || pending_program_target_)
         return false;
+    const auto fence = gpu_.covering(sequence);
+    if (fence && !wait)
+        return false;
     const auto result = enqueue_gles_host_work(
         0, [renderer = renderer_, lifetime = renderer_lifetime_,
-               key = gpu_.target](
-               DisplayFrame&) { return renderer->finish(key); });
+               key = gpu_.target, fence](DisplayFrame&) {
+            if (fence)
+                return fence->issued->succeeded() &&
+                       (!fence->probe || fence->probe(true));
+            return renderer->finish(key);
+        });
     if (!result)
         return false;
-    gpu_.polling = gpu_.submitted;
+    gpu_.polling = fence ? fence->sequence : gpu_.submitted;
     gpu_.completion = result->completion();
     return gpu_.signaled(sequence);
 }
@@ -114,7 +167,8 @@ void OpenGlesHle::await_gpu(UserlandHleCall& call, std::uint64_t sequence,
 {
     if (program_flush_failed_)
         return;
-    if (gpu_.signaled(sequence))
+    if (gpu_.signaled(sequence) ||
+        (gpu_.covering(sequence) && poll_gpu(sequence, true)))
         return completed(call);
     // Reuse a pending finish when it covers this fence. Keep only immutable
     // completion data across the wait, so deleting the name cannot invalidate
@@ -441,7 +495,7 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                 return set_gl_error(call, gl::invalid_value);
             if (!next_sync_)
                 return set_gl_error(call, gl::out_of_memory);
-            static_cast<void>(poll_gpu(gpu_.submitted));
+            insert_gpu_fence();
             context.sharegroup->syncs.emplace(next_sync_, gpu_.submitted);
             call.set_return(next_sync_++);
         });
@@ -482,7 +536,7 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                                       auto retry, UserlandHleCall& waiting) -> void {
                     if (owner != renderer_owner_)
                         return set_gl_error(waiting, gl::invalid_operation);
-                    if (poll_gpu(sequence))
+                    if (poll_gpu(sequence, true))
                         return waiting.set_return(condition_satisfied);
                     if (!gpu_.completion || sequence > gpu_.polling) {
                         waiting.suspend_for_host(
@@ -566,7 +620,7 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
             const auto id = call.argument(0);
             if (!id)
                 return set_gl_error(call, gl::invalid_operation);
-            static_cast<void>(poll_gpu(gpu_.submitted));
+            insert_gpu_fence();
             context.fences[id] = gpu_.submitted;
         });
     add({ "_glIsFenceAPPLE" }, [](UserlandHleCall& call, Context& context) {

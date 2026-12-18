@@ -506,6 +506,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const GlesRasterState& state) override;
         bool flush(GlesRenderTargetKey target) override;
         bool finish(GlesRenderTargetKey target) override;
+        bool insert_fence(GlesRenderTargetKey target, FenceProbe& probe) override;
         bool synchronize(DisplayFrame& frame, GlesRenderTargetKey target,
             std::optional<HostRectangle>* readback_damage,
             ReadbackStamp* stamp) override;
@@ -567,7 +568,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool retire_resources(std::uint64_t owner,
             std::span<const GlesRenderTargetKey> selected);
         bool finish_commands(PerfSubmitReason reason,
-            std::optional<GlesRenderTargetKey> target = std::nullopt);
+            std::optional<GlesRenderTargetKey> target = std::nullopt,
+            FenceProbe* probe = nullptr);
         void acknowledge_target_readback(GlesRenderTargetKey target,
             const ReadbackStamp& stamp, bool cache_committed);
         bool synchronize_impl(DisplayFrame& frame, GlesRenderTargetKey target,
@@ -3832,8 +3834,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         return finish_commands(PerfSubmitReason::GlesSync, target);
     }
 
+    bool VulkanGlesRenderer::insert_fence(
+        GlesRenderTargetKey, FenceProbe& probe)
+    {
+        // A deleted framebuffer does not cancel work already on the queue.
+        return finish_commands(PerfSubmitReason::GlesSync, std::nullopt, &probe);
+    }
+
     bool VulkanGlesRenderer::finish_commands(PerfSubmitReason reason,
-        std::optional<GlesRenderTargetKey> target)
+        std::optional<GlesRenderTargetKey> target, FenceProbe* probe)
     {
         std::unique_lock lock { mutex_ };
         last_failure_reason_.store(
@@ -3848,6 +3857,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // resetting this exact boundary while the worker waits unlocked.
             const auto completion = last_submission_;
             lock.unlock();
+            if (probe) {
+                *probe = [completion](bool wait) {
+                    return !completion ||
+                           (wait ? completion->wait(fence_timeout_nanoseconds)
+                                 : completion->status()) == VK_SUCCESS;
+                };
+                return true;
+            }
             if (completion)
                 require_success(completion->wait(fence_timeout_nanoseconds),
                     "vkWaitForFences");
