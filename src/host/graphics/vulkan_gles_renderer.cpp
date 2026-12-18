@@ -1041,6 +1041,29 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool command_recording_ { };
         std::vector<TargetSnapshot> guest_snapshots_;
         bool render_pass_open_ { };
+        bool isolate_feedback_ { };
+        // The pending rectangles only describe the current color pass.
+        std::array<VkRect2D, maximum_batch_draws> color_writes_ {};
+        std::size_t color_write_count_ {};
+
+        void track_color_write(VkRect2D bounds)
+        {
+            if (color_write_count_ < color_writes_.size())
+                color_writes_[color_write_count_++] = bounds;
+        }
+
+        bool overlaps_color_write(VkRect2D bounds) const
+        {
+            if (color_write_count_ == color_writes_.size())
+                return true;
+            return std::ranges::any_of(std::span(color_writes_).first(color_write_count_),
+                [bounds](const VkRect2D& r) {
+                    return bounds.offset.x < std::int64_t(r.offset.x) + r.extent.width &&
+                        r.offset.x < std::int64_t(bounds.offset.x) + bounds.extent.width &&
+                        bounds.offset.y < std::int64_t(r.offset.y) + r.extent.height &&
+                        r.offset.y < std::int64_t(bounds.offset.y) + bounds.extent.height;
+                });
+        }
         VkFramebuffer render_pass_framebuffer_ { };
         std::optional<GlesRenderTargetKey> render_pass_target_;
         std::string renderer_name_;
@@ -1551,6 +1574,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkPhysicalDeviceProperties physical_properties { };
             vkGetPhysicalDeviceProperties(
                 physical_device_, &physical_properties);
+            // Older Adreno drivers can read the attachment's load value
+            // after a same-subpass color write despite a by-region barrier.
+            // Keep disjoint feedback draws together, but store and reload
+            // the attachment before a fetch overlapping an earlier write.
+            isolate_feedback_ = physical_properties.vendorID == 0x5143 &&
+                physical_properties.apiVersion < VK_API_VERSION_1_2;
             const auto uniform_alignment = std::max<VkDeviceSize>(
                 1, physical_properties.limits.minUniformBufferOffsetAlignment);
             uniform_stride_ =
@@ -3019,6 +3048,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             vkBeginCommandBuffer(slot.command, &begin), "vkBeginCommandBuffer");
         command_recording_ = true;
         render_pass_open_ = false;
+        color_write_count_ = 0;
     }
 
     void VulkanGlesRenderer::wait_for_slot(CommandSlot& slot)
@@ -3062,6 +3092,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return;
         vkCmdEndRenderPass(command_slot().command);
         render_pass_open_ = false;
+        color_write_count_ = 0;
         render_pass_target_.reset();
         render_pass_framebuffer_ = VK_NULL_HANDLE;
     }
@@ -3165,6 +3196,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         recording_present_ = false;
         render_pass_open_ = false;
+        color_write_count_ = 0;
         render_pass_target_.reset();
         render_pass_framebuffer_ = VK_NULL_HANDLE;
         slot.draw_count = 0;
@@ -4849,6 +4881,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 clear.layerCount = 1;
                 vkCmdClearAttachments(
                     command_slot().command, 1, &attachment, 1, &clear);
+                if (isolate_feedback_)
+                    track_color_write(clear.rect);
                 record_damage(target, rectangle);
             }
             destination.mark_gpu_synchronized(
@@ -5357,6 +5391,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         vkCmdDraw(commands.command,
             static_cast<std::uint32_t>(vertices.size()), 1U, 0U, 0U);
+        if (isolate_feedback_ && !panel && !ordered_quad)
+            track_color_write(vulkan_scissor);
         ++commands.draw_count;
         commands.vertex_bytes_used += vertex_bytes;
         return true;
@@ -6735,6 +6771,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
             auto render_begin = make_vulkan_structure<VkRenderPassBeginInfo>(
                 VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+            VkRect2D written {};
+            if (isolate_feedback_ && !depth_framebuffer) {
+                written = framebuffer_fetch_region(expanded, viewport, scissor,
+                    { frame.width, frame.height });
+                if (pipeline_key.input_attachment && overlaps_color_write(written))
+                    end_render_pass();
+            }
             render_begin.renderPass = render_pass_;
             render_begin.framebuffer = framebuffer;
             render_begin.renderArea.extent = { frame.width, frame.height };
@@ -6882,6 +6925,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             vkCmdDraw(commands.command,
                 static_cast<std::uint32_t>(expanded.size()), 1, 0, 0);
+            if (isolate_feedback_ && !depth_framebuffer)
+                track_color_write(written);
             record_damage(gpu_target,
                 HostRectangle { static_cast<std::int32_t>(scissor_left),
                     static_cast<std::int32_t>(
