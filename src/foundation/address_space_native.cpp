@@ -171,11 +171,17 @@ public:
             constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
             const bool demand_zero = (!page || (!page->backing && !page->instructions)) &&
                 translated_permissions(base, page) == rw && !memory_.find_file_mapping_locked(base);
-            if (demand_zero || (page && page->copy_may_observe_shared)) {
-                // Materialize an anonymous page on the actual store fault so
-                // its first snapshot can use private write guards. A COW page
-                // observing a shared writer must also detach before retrying.
-                // Only commit_dirty_page publishes the write.
+            // Resolve private COW on the actual store fault so the retry can
+            // use a guarded write and publish in the same RUN. Only the dirty
+            // journal commits the guest bytes. A mutable file must still see
+            // descriptor writes up to the normal three-way merge.
+            const bool private_cow = page && page->backing && !page->instructions &&
+                (page->file_cached || page->copy_on_write_possible) &&
+                !page->shared_writable && !page->file_writeback_capable &&
+                !page->backing->shared_write_tracking_enabled() &&
+                translated_permissions(base, page) == rw &&
+                !mutable_file_source(*page->backing);
+            if (demand_zero || private_cow || (page && page->copy_may_observe_shared)) {
                 auto* target = memory_.ensure_page_locked(base);
                 static_cast<void>(memory_.writable_backing_locked(*target, nullptr, true));
                 memory_.refresh_jit_page_locked(base);
@@ -242,9 +248,7 @@ public:
                 return {};
             // FilePageCache reflects descriptor writes into mutable resident
             // pages before COW, even when there is no writable guest alias.
-            const auto& file = backing.file_writeback_;
-            const bool mutable_file = file && !file->immutable_file_view && !file->immutable_snapshot;
-            if (shares_writes ? can_track_external_writes(backing) : mutable_file) {
+            if (shares_writes ? can_track_external_writes(backing) : mutable_file_source(backing)) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
                     std::memory_order_acquire);
@@ -620,6 +624,12 @@ private:
         constexpr std::uint32_t stl = 0xe180fc91U;
         if (std::memcmp(instruction, &str, sizeof(str)) == 0)
             std::memcpy(instruction, &stl, sizeof(stl));
+    }
+
+    static bool mutable_file_source(const GuestPageBacking& backing)
+    {
+        const auto& file = backing.file_writeback_;
+        return file && !file->immutable_file_view && !file->immutable_snapshot;
     }
 
     static bool can_track_external_writes(const GuestPageBacking& backing)
