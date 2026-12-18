@@ -2,6 +2,7 @@
 
 #include "execution/native_memory.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/file_page_transform.hpp"
 #include "foundation/native_host_load_guard.hpp"
 #include "foundation/native_canonical_storage.hpp"
 #include "jit_backend_capabilities.hpp"
@@ -311,7 +312,7 @@ public:
             return {};
         const auto* mapping = memory_.find_file_mapping_locked(first);
         if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
-            mapping->needs_copy || mapping->transform || base >= mapping->end)
+            mapping->needs_copy || base >= mapping->end)
             return {};
         const auto region = memory_.vm_map_.region_at_or_after(first);
         if (!region || region->address > first || std::uint64_t { base } + page_size > region->end ||
@@ -339,7 +340,16 @@ public:
             return {};
         const auto count = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(page_size, mapping->backing->end_offset - offset));
-        auto cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        std::shared_ptr<GuestPageBacking> cached;
+        if (mapping->transform) {
+            // A raw cache hit is not a valid substitute for relocated bytes.
+            const auto& view = mapping->backing->immutable_file_view;
+            if (!view || count != page_size)
+                return {};
+            cached = mapping->transform->try_resident_page(*view, offset);
+        } else {
+            cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        }
         if (!cached || cached->shared_write_tracking_enabled())
             return {};
         return mirror_page(base, true, std::move(cached));

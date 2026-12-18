@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -581,11 +582,13 @@ namespace {
     public:
         SharedRegionSlideV1(std::vector<std::byte> metadata,
             SlideInfoHeaderV1 header, std::uint64_t file_offset,
-            std::uint32_t slide)
+            std::uint32_t slide, std::shared_ptr<const ImmutableFileView> view)
             : metadata_ { std::move(metadata) }
             , header_ { header }
             , file_offset_ { file_offset }
             , slide_ { slide }
+            , view_ { std::move(view) }
+            , relocated_(view_ ? header.table_count : 0)
         {
         }
 
@@ -612,6 +615,18 @@ namespace {
                     return true;
             }
             return false;
+        }
+
+        std::shared_ptr<GuestPageBacking> try_resident_page(
+            const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+            if (&view != view_.get() || offset < file_offset_ || !page_aligned(offset))
+                return {};
+            const auto page = (offset - file_offset_) / AddressSpace::page_size;
+            if (page >= relocated_.size())
+                return {};
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            return lock ? relocated_[page].lock() : nullptr;
         }
 
         std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
@@ -649,7 +664,15 @@ namespace {
                     std::memcpy(pointer, &value, sizeof(value));
                 }
             }
-            return cache.intern_immutable_page(bytes);
+            auto result = cache.intern_immutable_page(bytes);
+            // Only remember full pages borrowed from the pinned cache. A
+            // mutable descriptor or a zero-padded tail must fault normally.
+            if (view_ && page_aligned(file_offset) &&
+                source->bytes().data() == view_->range(file_offset, bytes.size()).data()) {
+                const std::lock_guard lock { mutex_ };
+                relocated_[page] = result;
+            }
+            return result;
         }
 
     private:
@@ -657,12 +680,18 @@ namespace {
         SlideInfoHeaderV1 header_;
         std::uint64_t file_offset_;
         std::uint32_t slide_;
+        // The plan fixes both the slide and its validated bitmap. Preserve
+        // the existing page cache budget by retaining no strong page owners.
+        std::shared_ptr<const ImmutableFileView> view_;
+        mutable std::mutex mutex_;
+        mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
     };
 
     [[nodiscard]] std::uint32_t apply_slide_info_v1(AddressSpace& memory,
         const Mapping& mapping, std::uint32_t slide,
         std::uint32_t slide_info_address, std::uint32_t slide_info_size,
-        std::shared_ptr<const SharedRegionSlideV1>* installed = nullptr)
+        std::shared_ptr<const SharedRegionSlideV1>* installed,
+        const DyldSharedCache* cache)
     {
         if (slide_info_address == 0U || slide_info_size < slide_info_header_size ||
             slide_info_size > maximum_slide_info_size ||
@@ -679,7 +708,8 @@ namespace {
         if (!header || header->table_count > page_count)
             return bsd_support::invalid_argument;
         auto transform = std::make_shared<SharedRegionSlideV1>(
-            std::move(*metadata), *header, mapping.file_offset, slide);
+            std::move(*metadata), *header, mapping.file_offset, slide,
+            cache && cache->files().size() == 1 ? cache->immutable_file_view_at(0) : nullptr);
         // Validate every index at syscall time, before publishing any page.
         for (std::uint32_t page = 0; page < header->table_count; ++page) {
             if (transform->bitmap_index(page) >= header->entries_count)
@@ -955,7 +985,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                     std::shared_ptr<const SharedRegionSlideV1> transform;
                     const auto error = apply_slide_info_v1(memory_,
                         Mapping { address, size, range.file_offset }, slide,
-                        registers[3], registers[4], &transform);
+                        registers[3], registers[4], &transform,
+                        native_thread_execution_ ? dyld_shared_cache_.get() : nullptr);
                     if (error) {
                         bsd_error(cpu, error);
                         return true;
@@ -1274,7 +1305,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         } else if (slide_mapping != mappings->end()) {
             std::shared_ptr<const SharedRegionSlideV1> transform;
             slide_error = apply_slide_info_v1(memory_, *slide_mapping,
-                content_slide, slide_info_address, slide_info_size, &transform);
+                content_slide, slide_info_address, slide_info_size, &transform,
+                native_thread_execution_ ? shared_cache : nullptr);
             if (!slide_error && native_thread_execution_ && shared_cache &&
                 page_aligned(content_slide)) {
                 auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
