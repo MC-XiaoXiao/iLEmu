@@ -74,7 +74,7 @@ namespace {
     }
 
     void set_interpolation(GlesTextureEnvironment& environment,
-        bool previous_is_first, float factor)
+        bool previous_is_first, std::uint32_t factor_source, float factor = 0.0F)
     {
         environment.mode = gles_abi::combine;
         environment.combine_rgb = gles_abi::interpolate;
@@ -84,10 +84,8 @@ namespace {
             previous_is_first ? gles_abi::previous : gles_abi::texture_source;
         environment.rgb_sources[1] =
             previous_is_first ? gles_abi::texture_source : gles_abi::previous;
-        environment.rgb_sources[2] = gles_abi::constant;
-        environment.alpha_sources[0] = environment.rgb_sources[0];
-        environment.alpha_sources[1] = environment.rgb_sources[1];
-        environment.alpha_sources[2] = gles_abi::constant;
+        environment.rgb_sources[2] = factor_source;
+        environment.alpha_sources = environment.rgb_sources;
     }
 
     float scalar_uniform(const GlesProgramState& programs,
@@ -204,13 +202,19 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
     auto& unit1 = result.texture_environments[1];
     using Expression = GlesProgramInterfaceProfile::TextureExpression;
     switch (profile.texture_expression) {
+    case Expression::MixTexturesByVertexAlpha:
+        // mix(s1, s0, color.a) uses the original interpolated vertex alpha
+        // even after the first texture has replaced the primary color.
+        unit0.mode = gles_abi::replace;
+        set_interpolation(unit1, true, gles_abi::primary_color);
+        break;
     case Expression::MixTextures:
         unit0.mode = gles_abi::replace;
-        set_interpolation(unit1, true,
+        set_interpolation(unit1, true, gles_abi::constant,
             scalar_uniform(programs_, context.current_program, "function_arg", 0.0F));
         break;
     case Expression::MixColor:
-        set_interpolation(unit0, false,
+        set_interpolation(unit0, false, gles_abi::constant,
             scalar_uniform(programs_, context.current_program, "function_arg", 0.0F));
         break;
     case Expression::InverseMask:

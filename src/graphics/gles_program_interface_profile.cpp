@@ -342,7 +342,13 @@ namespace {
             return;
         const auto expression = fragment.substr(output);
         const auto color = std::string { profile.color_varying };
-        if (expression.find("mix (s1, s0, function_arg)") != expression.npos)
+        Cursor rhs { expression.substr(profile.fragment_output.size()) };
+        if (rhs.token("=") && rhs.token("mix") && rhs.token("(") &&
+            rhs.token("s1") && rhs.token(",") && rhs.token("s0") &&
+            rhs.token(",") && rhs.token(color) && rhs.token(".") &&
+            rhs.token("a") && rhs.token(")") && rhs.token(";"))
+            profile.texture_expression = Expression::MixTexturesByVertexAlpha;
+        else if (expression.find("mix (s1, s0, function_arg)") != expression.npos)
             profile.texture_expression = Expression::MixTextures;
         else if (expression.find("mix (" + color + ", s0, function_arg)") != expression.npos)
             profile.texture_expression = Expression::MixColor;
@@ -984,7 +990,7 @@ static GlesProgramInterfaceProfile analyze_interface(
     }
     if (fragment.find("gl_FragData[0]") != std::string_view::npos)
         result.fragment_output = "gl_FragData[0]";
-    classify_texture_expression(result, fragment);
+    classify_texture_expression(result, uncommented);
 
     const auto vertex_vec4_uniforms =
         names(vertex_declarations, "uniform", "vec4");

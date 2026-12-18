@@ -61,7 +61,8 @@ struct GlesProgramInterfaceProfile {
     // Immutable texture-environment choices. Uniform values and attribute
     // bindings remain per-program draw state.
     enum class TextureExpression {
-        Modulate, Replace, MixTextures, MixColor, Mask, InverseMask, Alpha
+        Modulate, Replace, MixTextures, MixColor, Mask, InverseMask, Alpha,
+        MixTexturesByVertexAlpha
     };
     TextureExpression texture_expression { };
     std::array<bool, gles_abi::texture_unit_count> sampled_textures { };
