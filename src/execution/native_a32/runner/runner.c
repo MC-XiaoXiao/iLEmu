@@ -590,38 +590,58 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
 static int repair_run_page(const IlemuA32RunRepair *repair, const uint8_t *data, uint32_t data_size);
 static bool valid_inline_batch_request(size_t previous_count, const IlemuA32RunRepair *repair);
 static bool terminal_guest_stop(void);
+static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error);
 
-// Fault retries can carry previously granted pages across a direct handoff.
-// Let the command loop publish their bytes and rearm guards on a terminal stop.
+// A terminal stop with one guarded page fits in the shared reply. Snapshot
+// and rearm it while the guest is stopped, before offering the next RUN.
+// Multi-page publication still uses the command loop's range protection.
 static bool next_shared_run(struct Carrier *carrier)
 {
-    if (!short_run_opcode || ((short_previous_count || dirty_count) && terminal_guest_stop()) ||
-        reply_bytes || streaming_reply || request_offer != NO_OFFER ||
+    if (!short_run_opcode || reply_bytes || streaming_reply || request_offer != NO_OFFER ||
         (shared_request && request_offset != request_end))
         return false;
-    expose_frame(0);
+    const uint32_t opcode = (uint32_t)short_run_opcode;
+    const uint32_t count = (uint32_t)dirty_count;
+    const uint32_t inline_count = inline_limit(opcode) && terminal_guest_stop()
+        ? count + (uint32_t)short_previous_count : 0;
+    if (inline_count > 1)
+        return false;
+    expose_frame(inline_count ? sizeof(IlemuA32InlineDirtyPage) : 0);
     if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
         return false;
-    const uint32_t opcode = (uint32_t)short_run_opcode;
     uint8_t *records = exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result);
-    // A nonterminal fault reports only the addresses of new grants. The
-    // parent acknowledges them before sending its next retry list.
-    const uint32_t count = (uint32_t)dirty_count;
+    // Previously granted pages are already known to the parent. Only
+    // newly promoted addresses appear in the journal, even on a retry.
     for (uint32_t i = 0; i < count; ++i)
         __builtin_memcpy_inline(records + i * sizeof(uint32_t), &run_output.dirty_pages[i],
                                 sizeof(uint32_t));
     const uint32_t bytes_written = count * sizeof(uint32_t);
-    const uint32_t extra = bytes_written + append_run_records(records + bytes_written, opcode);
+    uint32_t extra = bytes_written + append_run_records(records + bytes_written, opcode);
+    if (inline_count) {
+        const uint32_t base = count ? run_output.dirty_pages[0]
+                                    : run_request.inline_data.previous_pages[0];
+        uint8_t *page = records + extra;
+        __builtin_memcpy_inline(page + offsetof(IlemuA32InlineDirtyPage, bytes),
+                                (const void *)(uintptr_t)base, ILEMU_A32_PAGE_SIZE);
+        const int error = syscall_error(CALL(__NR_mprotect, base, ILEMU_A32_PAGE_SIZE, PROT_READ));
+        record_inline_rearm(page, base, error);
+        extra += sizeof(IlemuA32InlineDirtyPage);
+    }
     const IlemuA32Header response = {
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode, sizeof(run_output.result) + extra, 0,
     };
-    // A late withdrawal leaves the new request offer to the ordinary reply path.
     offer_next_request();
     __builtin_memcpy_inline(exchange->reply_bytes, &response, sizeof(response));
     __builtin_memcpy_inline(exchange->reply_bytes + sizeof(response), &run_output.result,
                             sizeof(run_output.result));
-    if (!publish_reply(sizeof(response) + response.payload_size))
+    if (!publish_reply(sizeof(response) + response.payload_size)) {
+        // The client withdrew its offer during the copy. Send the already
+        // committed result exactly once, without rearming the guard again.
+        struct iovec part = { exchange->reply_bytes, sizeof(response) + response.payload_size };
+        write_stream(&part, 1);
+        carrier->phase = REPLIED;
         return false;
+    }
 
     carrier->phase = REPLIED;
     receive_next_frame();
@@ -2055,7 +2075,7 @@ static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error)
         *flags = *flags == TRACKED_RW_PAGE ? TRACKED_RO_PAGE : PRIVATE_RO_PAGE;
     }
     const uint32_t fields[] = { base, (uint32_t)error };
-    memcpy(dirty_page, fields, sizeof(fields));
+    __builtin_memcpy_inline(dirty_page, fields, sizeof(fields));
 }
 
 static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint32_t *bases, size_t count)
