@@ -116,7 +116,8 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         context->bound_framebuffer != prior->framebuffer)
         return std::nullopt;
     if (const auto* program = programs_.program(context->current_program);
-        program && program->native_execution)
+        program && program->native_execution &&
+        !can_copy_opaque_texture(*context, *program))
         return std::nullopt;
     const auto& binding = prior->binding;
     const auto& target = binding.host_surface;
@@ -171,7 +172,10 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     if (target->presentation_leased() || target->writer() != completion ||
         (reader && !reader->ready()))
         return std::nullopt;
-    for (const auto& unit : context->texture_units) {
+    // The native raster path only captures the fixed raster units. Programs
+    // requiring any other bindings were excluded before inspecting the target.
+    for (const auto& unit :
+        std::span(context->texture_units).first(gles_abi::texture_unit_count)) {
         for (const auto name : { context->texture_2d(unit), unit.bound_texture_rectangle }) {
             if (!name)
                 continue;
@@ -230,7 +234,10 @@ try {
             found->second.color_attachments[0].renderbuffer;
     pending->predecessor = std::move(predecessor);
     pending->host = std::move(host);
-    pending->lease = program_wait(call);
+    // A native draw normally publishes its own FIFO observer in this turn.
+    // It needs a store lease only if admission must suspend the caller.
+    if (!binding.host_surface || sync_lease_)
+        pending->lease = program_wait(call);
     await_frame_draw(call, std::move(pending));
 } catch (const std::bad_alloc&) {
     set_gl_error(call, gles_abi::out_of_memory);
@@ -246,7 +253,8 @@ try {
     // Native inputs are validated while retaining their owner during
     // preparation. Native admission always runs in that same core turn.
     if (pending->owner != renderer_owner_ || !binding_live(pending->binding)) {
-        pending->lease->cancelled = true;
+        if (pending->lease)
+            pending->lease->cancelled = true;
         return set_gl_error(call, gles_abi::invalid_operation);
     }
     if (!pending->result) {
@@ -273,6 +281,8 @@ try {
                 // A shared source can change while admission is unavailable.
                 // Nothing was accepted: release live inputs, keep the store
                 // gate, and prepare again after capacity returns.
+                if (!pending->lease)
+                    pending->lease = program_wait(call);
                 pending->lease->complete_core = { };
                 pending->host.reset();
                 const auto predecessor = pending->predecessor;
@@ -301,7 +311,8 @@ try {
         performance_counters().record_draw();
     }
     if (pending->binding.host_surface) {
-        pending->lease->consume();
+        if (pending->lease)
+            pending->lease->consume();
         return;
     }
     pending->lease->result = pending->result;
@@ -330,15 +341,18 @@ try {
     call.suspend_for_host([result] { return result->ready(); },
         std::move(complete), result->ticket());
 } catch (const std::bad_alloc&) {
-    pending->lease->cancelled = true;
+    if (pending->lease)
+        pending->lease->cancelled = true;
     set_gl_error(call, gles_abi::out_of_memory);
 } catch (const std::invalid_argument&) {
-    pending->lease->cancelled = true;
+    if (pending->lease)
+        pending->lease->cancelled = true;
     set_gl_error(call, gles_abi::invalid_operation);
 } catch (const std::runtime_error&) {
     // If saving the observer fails after acceptance, keep its ticket in the
     // canceled lease until the normal core poll sees real host completion.
-    pending->lease->cancelled = true;
+    if (pending->lease)
+        pending->lease->cancelled = true;
     set_gl_error(call, gles_abi::invalid_operation);
 }
 

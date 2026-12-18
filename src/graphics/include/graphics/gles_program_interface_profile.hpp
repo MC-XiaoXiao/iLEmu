@@ -57,6 +57,15 @@ struct GlesProgramInterfaceProfile {
     bool requires_glsl_execution { };
     GlesFilterProfile filter;
     bool transparent_output { };
+    bool opaque_texture_copy { };
+    // Immutable texture-environment choices. Uniform values and attribute
+    // bindings remain per-program draw state.
+    enum class TextureExpression {
+        Modulate, Replace, MixTextures, MixColor, Mask, InverseMask, Alpha
+    };
+    TextureExpression texture_expression { };
+    std::array<bool, gles_abi::texture_unit_count> sampled_textures { };
+    std::array<bool, gles_abi::texture_unit_count> rectangle_textures { };
     bool framebuffer_fetch { };
     enum class MatrixOrder {
         None,

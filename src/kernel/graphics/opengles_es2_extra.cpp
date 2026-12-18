@@ -270,7 +270,7 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
     }
 
     std::span<const std::uint32_t> words;
-    std::array<std::uint32_t, 4> scalars;
+    std::array<std::uint32_t, 16> local;
     std::vector<std::uint32_t> data;
     if (!call.live) {
         // The ARM producer inlines exactly one vector or matrix in place
@@ -281,15 +281,21 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
         words = call.words.subspan(offset);
     } else if (vector) {
         const auto address = call.argument(input);
-        data.resize(count * components);
-        if (!address || !call.live->memory().copy_out(address,
-                            std::as_writable_bytes(std::span { data })))
+        const auto size = count * components;
+        std::span<std::uint32_t> storage = local;
+        if (size > local.size()) {
+            data.resize(size);
+            storage = data;
+        }
+        const auto payload = storage.first(size);
+        if (!address || !call.live->memory().copy_out(
+                            address, std::as_writable_bytes(payload)))
             return set_gl_error(call.processor, gl::invalid_operation);
-        words = data;
+        words = payload;
     } else {
         for (std::size_t i = 0; i < components; ++i)
-            scalars[i] = call.argument(first + i);
-        words = std::span { scalars }.first(components);
+            local[i] = call.argument(first + i);
+        words = std::span { local }.first(components);
     }
     if (!programs_.set_uniform(
             program, location, scalar, columns, rows, words, transpose))

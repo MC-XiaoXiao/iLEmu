@@ -239,6 +239,123 @@ namespace {
 
     using shader::Cursor;
 
+    bool copy_directives(std::string_view source)
+    {
+        // The compositor declares these numeric constants even on unfiltered
+        // copies. Reject other directives: tokenization cannot expand macros.
+        for (auto hash = source.find('#'); hash != source.npos;
+            hash = source.find('#')) {
+            source.remove_prefix(hash + 1);
+            const auto line = source.substr(0, source.find('\n'));
+            if (line != "define NOISE_SIZE 32" &&
+                line != "define DITHER_SCALE 128.0")
+                return false;
+        }
+        return true;
+    }
+
+    // Match the complete fragment body. Replacing just a vec4 constructor
+    // would lose operations such as masking, discard or a second output.
+    bool opaque_texture_copy(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source, std::string_view fragment)
+    {
+        const auto body = fragment.find('{');
+        if (body == fragment.npos)
+            return false;
+        Cursor c { fragment.substr(body + 1) };
+        const auto texel = c.typed_name("vec4");
+        if (texel.empty() || !c.token("=") || !c.token("texture2D") ||
+            !c.token("(") || !c.token("texture0") || !c.token(",") ||
+            !c.token("texcoord0_0") || !c.token(")") || !c.token(";"))
+            return false;
+        const auto color = c.typed_name("vec4");
+        if (color.empty() || !c.token("=") || !c.token("vec4") ||
+            !c.token("(") || !c.token(texel) || !c.token(".") ||
+            !c.token("rgb") || !c.token(",") || !c.number("1") ||
+            !c.token(")") || !c.token(";") ||
+            !(c.token("gl_FragColor") || (c.take("gl_FragData") &&
+                c.token("[") && c.token("0") && c.token("]"))) ||
+            !c.token("=") || !c.token(color) || !c.token(";") || !c.token("}"))
+            return false;
+        c.spaces();
+        if (!c.rest.empty())
+            return false;
+        constexpr std::string_view position[] {
+            "gl_Position", "=", "vertex_matrix", "*", "vertex_position", ";"
+        };
+        constexpr std::string_view coordinate[] {
+            "texcoord0_0", "=", "vertex_texcoord0", "*", "texmat0", ".",
+            "xy", "+", "texmat0", ".", "zw", ";"
+        };
+        if (!copy_directives(vertex_source) || !copy_directives(fragment) ||
+            has_helper_functions(vertex))
+            return false;
+        // Other outputs may be present but cannot change either input to
+        // this fragment. Only permit straight-line assignments, with no
+        // side effects in unused expressions.
+        auto it = std::ranges::find(vertex, "{");
+        if (it == vertex.end())
+            return false;
+        ++it;
+        bool has_position = false, has_coordinate = false;
+        while (it != vertex.end() && *it != "}") {
+            const auto end = std::find(it, vertex.end(), ";");
+            if (end == vertex.end())
+                return false;
+            const std::span statement { it, end + 1 };
+            if (!has_position && std::ranges::equal(statement, position))
+                has_position = true;
+            else if (!has_coordinate && std::ranges::equal(statement, coordinate))
+                has_coordinate = true;
+            else {
+                constexpr std::string_view unused[] { "color0", "color1",
+                    "texcoord1_0", "texcoord2_0", "texcoordD", "texcoordN",
+                    "normal" };
+                if (statement.size() < 4 || statement[1] != "=" ||
+                    std::ranges::find(unused, *it) == std::end(unused))
+                    return false;
+                for (auto token = it + 2; token != end; ++token) {
+                    if (*token == "=" || *token == "{" || *token == "}" ||
+                        ((*token == "+" || *token == "-") && token[1] == *token))
+                        return false;
+                }
+            }
+            it = end + 1;
+        }
+        return has_position && has_coordinate && it != vertex.end() &&
+               it + 1 == vertex.end();
+    }
+
+    void classify_texture_expression(
+        GlesProgramInterfaceProfile& profile, std::string_view fragment)
+    {
+        using Expression = GlesProgramInterfaceProfile::TextureExpression;
+        for (std::size_t unit = 0; unit < profile.sampled_textures.size(); ++unit) {
+            const auto sampler = "texture" + std::to_string(unit);
+            profile.rectangle_textures[unit] =
+                fragment.find("sampler2DRect " + sampler) != fragment.npos;
+            profile.sampled_textures[unit] = profile.rectangle_textures[unit] ||
+                fragment.find("sampler2D " + sampler) != fragment.npos;
+        }
+        const auto output = fragment.find(profile.fragment_output);
+        if (output == fragment.npos)
+            return;
+        const auto expression = fragment.substr(output);
+        const auto color = std::string { profile.color_varying };
+        if (expression.find("mix (s1, s0, function_arg)") != expression.npos)
+            profile.texture_expression = Expression::MixTextures;
+        else if (expression.find("mix (" + color + ", s0, function_arg)") != expression.npos)
+            profile.texture_expression = Expression::MixColor;
+        else if (expression.find(color + " * s0 * (1.0 - s1.a)") != expression.npos)
+            profile.texture_expression = Expression::InverseMask;
+        else if (expression.find(color + " * s0 * s1.a") != expression.npos)
+            profile.texture_expression = Expression::Mask;
+        else if (expression.find(color + " * s0.a") != expression.npos)
+            profile.texture_expression = Expression::Alpha;
+        else if (expression.find("= s0") != expression.npos)
+            profile.texture_expression = Expression::Replace;
+    }
+
     bool transparent_main(std::string_view text)
     {
         while (true) {
@@ -801,6 +918,7 @@ static GlesProgramInterfaceProfile analyze_interface(
     result.transparent_output = transparent_main(uncommented);
     const auto vertex_tokens = tokenize(vertex);
     const auto fragment_tokens = tokenize(fragment);
+    result.opaque_texture_copy = opaque_texture_copy(vertex_tokens, vertex, uncommented);
     const auto vertex_declarations = declarations(vertex_tokens);
     const auto fragment_declarations = declarations(fragment_tokens);
     // The compositor adapter bypasses host linking. Retain the same typed
@@ -866,6 +984,7 @@ static GlesProgramInterfaceProfile analyze_interface(
     }
     if (fragment.find("gl_FragData[0]") != std::string_view::npos)
         result.fragment_output = "gl_FragData[0]";
+    classify_texture_expression(result, fragment);
 
     const auto vertex_vec4_uniforms =
         names(vertex_declarations, "uniform", "vec4");

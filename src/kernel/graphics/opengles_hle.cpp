@@ -864,6 +864,9 @@ struct OpenGlesHle::VertexInputs {
     GlesMatrix mvp;
     bool sequential_transform { };
     std::uint32_t first;
+    // One bounded read for a small interleaved client mesh. Each client
+    // array keeps its own view and the original stride for vertex decoding.
+    std::array<std::byte, 512> interleaved;
     ClientBytes position, color, normal;
     std::array<ClientBytes, gles_abi::texture_unit_count> textures;
 
@@ -883,6 +886,8 @@ struct OpenGlesHle::VertexInputs {
         }
         if (captured)
             return;
+        if (program && cache_interleaved(memory, *program, maximum))
+            return;
         const auto& arrays = context.vertex_arrays();
         cache(memory, program ? program->position_array : arrays.vertex_array,
             maximum, position);
@@ -896,6 +901,56 @@ struct OpenGlesHle::VertexInputs {
                                         : arrays.texture_arrays[unit];
             cache(memory, array, maximum, textures[unit]);
         }
+    }
+
+    bool cache_interleaved(AddressSpace& memory,
+        const ProgrammableDrawState& program, std::uint32_t last)
+    {
+        const auto& base = program.position_array;
+        if (!base.enabled || !base.stride || base.buffer || first == last)
+            return false;
+        const auto span = static_cast<std::uint64_t>(last - first) * base.stride;
+        const auto address = base.pointer + static_cast<std::uint64_t>(first) * base.stride;
+        if (span >= interleaved.size() || address > UINT32_MAX)
+            return false;
+
+        // Restrict the union to overlapping ranges beginning with position.
+        // An inaccessible padding byte or sparse index retains the original
+        // per-attribute and ultimately per-vertex validation path.
+        std::uint32_t end = 0;
+        const auto include = [&](const ContextState::ArrayPointer& array) {
+            if (!array.enabled)
+                return true;
+            if (array.buffer || array.stride != base.stride || array.pointer < base.pointer ||
+                !array.size || array.size > 4)
+                return false;
+            const auto offset = array.pointer - base.pointer;
+            const auto width = gles_vertex_width(array.type, array.size);
+            if (!width || offset >= base.stride || width > base.stride - offset)
+                return false;
+            end = std::max(end, offset + width);
+            return true;
+        };
+        if (!include(base) || !include(program.color_array) ||
+            !std::ranges::all_of(program.texture_arrays, include) ||
+            span + end > interleaved.size() || address + span + end > (1ULL << 32))
+            return false;
+        const auto bytes = std::span { interleaved }.first(span + end);
+        try {
+            if (!memory.copy_out(static_cast<std::uint32_t>(address), bytes))
+                return false;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        position.bytes = bytes;
+        if (program.color_array.enabled)
+            color.bytes = bytes.subspan(program.color_array.pointer - base.pointer);
+        for (std::size_t i = 0; i < textures.size(); ++i) {
+            const auto& array = program.texture_arrays[i];
+            if (array.enabled)
+                textures[i].bytes = bytes.subspan(array.pointer - base.pointer);
+        }
+        return true;
     }
 
     void cache(AddressSpace& memory, const ContextState::ArrayPointer& array,
@@ -1597,19 +1652,24 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
     std::optional<GlesProgramDraw> program_draw;
-    if (program && program->linked && program->native_execution &&
+    const bool opaque_copy = program && program->linked && program->native_execution &&
+        instances == 1 && can_copy_opaque_texture(*context, *program);
+    if (program && program->linked && program->native_execution && !opaque_copy &&
         (!program_renderer_ ||
             !program_renderer_->contains(context->current_program))) {
         restore_program_for_draw(call, indexed);
         return;
     }
-    if (program && program->linked && program->native_execution) {
+    if (program && program->linked && program->native_execution && !opaque_copy) {
         program_draw.emplace();
         program_draw->program = context->current_program;
         program_draw->instance_count = static_cast<std::uint32_t>(instances);
         program_draw->vertex_count = static_cast<std::uint32_t>(count);
         constexpr auto units = gles_abi::programmable_texture_unit_count;
+        const auto sampled = program->sampled_units();
         for (std::size_t unit = 0; unit < units; ++unit) {
+            if (!sampled[unit])
+                continue;
             program_draw->textures[unit] =
                 context->texture_2d(context->texture_units[unit]);
             const auto& bindings = context->texture_units[unit];
@@ -1981,6 +2041,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             program_draw   ? program_draw->textures[unit_index] != 0U
             : programmable ? programmable->sampled_textures[unit_index]
                            : rectangle_enabled || unit.texture_2d_enabled;
+        if (opaque_copy)
+            raster_unit.base_format = gles_abi::rgb;
         raster_unit.rectangle = rectangle_enabled;
         raster_unit.projected =
             programmable && programmable->projected_textures[unit_index];

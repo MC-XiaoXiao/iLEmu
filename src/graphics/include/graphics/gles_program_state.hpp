@@ -81,6 +81,22 @@ public:
             std::optional<std::uint32_t> filter_coordinate;
         };
 
+        // Only locations are stable across copies of the program. Always
+        // resolve against this program's current values, including after fork.
+        struct DrawUniforms {
+            using Location = std::optional<std::int32_t>;
+            Location vertex_matrix, texture0;
+            std::array<Location, gles_abi::texture_unit_count> transforms, scales;
+        };
+        DrawUniforms draw_uniforms;
+        [[nodiscard]] const UniformValue* uniform_at(DrawUniforms::Location location) const
+        {
+            if (!location)
+                return nullptr;
+            const auto value = uniforms.find(*location);
+            return value == uniforms.end() ? nullptr : &value->second;
+        }
+
         std::vector<std::uint32_t> shaders;
         std::map<std::string, std::uint32_t, std::less<>> attributes;
         // Programmable compositor draws ask for the profile's conventional
@@ -102,6 +118,8 @@ public:
         std::vector<ActiveVariable> active_uniforms;
         std::vector<UniformBlock> uniform_blocks;
         FragmentLocations fragment_locations;
+        using SampledUnits = std::array<bool, gles_abi::programmable_texture_unit_count>;
+        [[nodiscard]] SampledUnits sampled_units() const;
         [[nodiscard]] std::vector<std::byte> binary() const;
         [[nodiscard]] bool load_binary(
             std::span<const std::byte> data, BinaryState& saved);
