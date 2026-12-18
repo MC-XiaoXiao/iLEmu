@@ -1786,18 +1786,21 @@ namespace {
     uint8x8_t blend_luma(
         uint16x8_t a, uint16x8_t b, std::uint16_t weight, bool full)
     {
-        const auto blend = [weight, full](uint16x4_t u, uint16x4_t v) {
+        const auto blend = [weight](uint16x4_t u, uint16x4_t v) {
             auto total = vmull_n_u16(u, std::uint16_t(256 - weight));
             total = vmlal_n_u16(total, v, weight);
-            auto value = vrshrn_n_u32(total, 16);
-            if (full) {
-                value = vqsub_u16(value, vdup_n_u16(16));
-                value = vrshrn_n_u32(vmull_n_u16(value, 9539), 13);
-            }
-            return value;
+            return vrshrn_n_u32(total, 16);
         };
-        return vqmovn_u16(vcombine_u16(blend(vget_low_u16(a), vget_low_u16(b)),
-            blend(vget_high_u16(a), vget_high_u16(b))));
+        auto value = vcombine_u16(blend(vget_low_u16(a), vget_low_u16(b)),
+            blend(vget_high_u16(a), vget_high_u16(b)));
+        if (full) {
+            // 9539/8192 = 1 + 5388/32768. Apply the fractional part
+            // to all eight lanes at once, rounding as in full_range_luma.
+            value = vqsubq_u16(value, vdupq_n_u16(16));
+            value = vaddq_u16(value, vreinterpretq_u16_s16(vqrdmulhq_n_s16(
+                                         vreinterpretq_s16_u16(value), 5388)));
+        }
+        return vqmovn_u16(value);
     }
 #endif
 
@@ -1881,7 +1884,10 @@ namespace {
             uint16x8_t weight;
         };
         std::vector<Filter> filters;
+        std::vector<std::uint8_t> expanded;
         if (stride >= 16 && scale <= 1.0) {
+            if (full)
+                expanded.resize(stride);
             filters.resize(width / 8);
             for (unsigned x = 0; x < filters.size() * 8; x += 8) {
                 auto& f = filters[x / 8];
@@ -1914,9 +1920,20 @@ namespace {
                 cached[slot] = y;
                 unsigned x = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                auto* source = (plane ? uv : src) + y * stride;
+                if (plane && !expanded.empty()) {
+                    // Adjacent enlargement filters share most of their
+                    // samples. Expand each source row once before gathering.
+                    unsigned i = 0;
+                    for (; i + 16 <= stride; i += 16)
+                        vst1q_u8(expanded.data() + i,
+                            expand_chroma(vld1q_u8(source + i)));
+                    for (; i < stride; ++i)
+                        expanded[i] = full_range_chroma[source[i]];
+                    source = expanded.data();
+                }
                 for (const auto& f : filters) {
-                    const auto* in = (plane ? uv : src) + y * stride + f.base;
-                    auto data = vld1q_u8(in);
+                    const auto data = vld1q_u8(source + f.base);
                     if (!plane) {
                         const auto a = vqtbl1_u8(data, f.index);
                         const auto b =
@@ -1926,8 +1943,6 @@ namespace {
                         vst1q_u16(out + x, vmlaq_u16(vshll_n_u8(a, 8),
                                                vsubl_u8(b, a), f.weight));
                     } else {
-                        if (full)
-                            data = expand_chroma(data);
                         vst1q_u16(
                             out + x, vaddl_u8(vqtbl1_u8(data, f.chroma_left),
                                          vqtbl1_u8(data, f.chroma_right)));
