@@ -274,8 +274,26 @@ public:
     std::optional<execution::NativePage> read_ahead_page(std::uint32_t first,
         std::uint32_t base, unsigned permissions, bool sequential) override
     {
-        if (permissions != unsigned(MemoryPermission::Read) || base <= first ||
-            base != native_page_base(base))
+        if (base <= first || base != native_page_base(base))
+            return {};
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        if (sequential && permissions == unsigned(rw)) {
+            // A compositor often scans a whole resident shared surface.
+            // Never fault in a file, cross a region, or prepare a COW store.
+            const auto region = memory_.vm_map_.region_at_or_after(first);
+            if (!region || region->address > first || region->permissions != rw ||
+                std::uint64_t { base } + page_size > region->end)
+                return {};
+            const auto* page = memory_.find_page_locked(base);
+            if (!page || !page->shared_writable || !page->backing || page->instructions ||
+                page->file_writeback_capable || page->backing->file_backed() ||
+                page->backing->has_immutable_bytes() || memory_.find_file_mapping_locked(base))
+                return {};
+            memory_.account_vm_access_locked(base, page_size, MemoryPermission::Read,
+                true, nullptr);
+            return mirror_page(base, true);
+        }
+        if (permissions != unsigned(MemoryPermission::Read))
             return {};
         const auto* mapping = memory_.find_file_mapping_locked(first);
         if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||

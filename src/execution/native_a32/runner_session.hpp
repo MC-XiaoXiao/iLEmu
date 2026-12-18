@@ -508,8 +508,9 @@ public:
         }
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
-        if (access == NativeAccess::Read && base >= low_address_limit &&
-            !result.page->shared_storage && !alias &&
+        if (access == NativeAccess::Read && base >= low_address_limit && !alias &&
+            ((permissions == ILEMU_A32_READ && !result.page->shared_storage) ||
+                permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD)) &&
             try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
         const bool needs_data = result.page->bytes != zero_page;
@@ -1041,12 +1042,18 @@ private:
             const auto bytes = static_cast<std::uint32_t>((end - i) * native_page_size);
             runner.unmap(revoked[i], bytes);
             remember_clear(revoked[i], bytes);
+            // A bulk revocation (for example, sharing a surface) can
+            // invalidate hundreds of pages that the process never reads
+            // again. Once unmapped, let the next access take a fresh
+            // snapshot under its own lease. Keep isolated hot pages warm.
+            const bool rebuild = end == i + 1;
             released_since_trim_ += end - i;
             for (; i < end; ++i) {
                 const auto base = revoked[i];
                 canonical_pages_.erase(base);
                 recent_canonical(base) = base;
-                rebuild_canonical_mirror(memory, base);
+                if (rebuild)
+                    rebuild_canonical_mirror(memory, base);
             }
         }
         if (complete || canonical_pages_.empty()) {
@@ -1240,9 +1247,23 @@ private:
             if (pages_.contains(next) || has_canonical_page(next))
                 break;
             auto page = memory.read_ahead_page(base, next, demand.permissions, sequential);
-            if (!page || page->shared_storage || page->permissions != demand.permissions ||
+            if (!page || page->permissions != demand.permissions ||
                 mirror_access(*page, {}).armed != armed)
                 break;
+            if (demand.shared_storage) {
+                // Each physical page must have a single guarded snapshot.
+                // A second VA needs the demand path's alias promotion.
+                const auto storage = page->shared_storage;
+                const auto peer = find_shared_page(storage, 0);
+                if (!storage || !page->external_write_token || storage == demand.shared_storage ||
+                    (peer != shared_pages_.end() && peer->key.first == storage) ||
+                    std::ranges::any_of(read_ahead_, [storage](const auto& item) {
+                        return item.shared_storage == storage;
+                    }))
+                    break;
+            } else if (page->shared_storage) {
+                break;
+            }
             if (read_ahead_.empty()) {
                 read_ahead_.reserve(max_pages);
                 read_ahead_.push_back(demand);
