@@ -5,6 +5,7 @@
 // Render guest GLES state and shared surfaces through Vulkan.
 
 #include "vulkan_gles_renderer.hpp"
+#include "vulkan_fetch_batch.hpp"
 #include "panel_presenter.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "vulkan_memory_allocator.hpp"
@@ -58,7 +59,9 @@ namespace {
 
     constexpr VkFormat color_format = VK_FORMAT_B8G8R8A8_UNORM;
     constexpr std::uint64_t fence_timeout_nanoseconds = 5'000'000'000ULL;
-    constexpr std::size_t maximum_batch_draws = 128;
+    // Keep a full multi-pass compositor frame in one slot. Ordered quads
+    // still need a unique, nonzero eight-bit stencil reference per draw.
+    constexpr std::size_t maximum_batch_draws = 192;
     constexpr std::size_t guest_slot_count = 6;
     constexpr std::size_t present_slot_count = 2;
     constexpr std::size_t command_ring_size = guest_slot_count + present_slot_count;
@@ -236,6 +239,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #include "gles.frag.inc"
         ;
 
+    constexpr std::uint32_t fetch_shader_code[] =
+#include "gles_fetch.frag.inc"
+        ;
     constexpr std::uint32_t copy_shader_code[] =
 #include "host_copy.frag.inc"
         ;
@@ -396,6 +402,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkBlendOp color_blend_op { VK_BLEND_OP_ADD };
         VkBlendOp alpha_blend_op { VK_BLEND_OP_ADD };
         bool host_copy { };
+        bool input_attachment { };
         std::uint32_t simple_units { };
         VkFormat panel_format { VK_FORMAT_UNDEFINED };
 
@@ -999,6 +1006,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] VkSampler texture_sampler(const GlesSamplerState& state);
         VkShaderModule vertex_shader_ { };
         VkShaderModule fragment_shader_ { };
+        VkShaderModule fetch_shader_ { };
         VkShaderModule copy_shader_ { };
         std::map<PipelineKey, VkPipeline> pipelines_;
         const std::uint64_t renderer_incarnation_ {
@@ -1733,7 +1741,28 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             render_pass_info.pSubpasses = &subpass;
             render_pass_info.dependencyCount = 1;
             render_pass_info.pDependencies = &dependency;
-            require_success(vkCreateRenderPass(device_, &render_pass_info,
+            // Keep the color attachment tile-local across ordinary draws and
+            // framebuffer fetches. The pass still begins and ends in the
+            // color layout expected by uploads, sampling and presentation.
+            const VkAttachmentReference feedback { 0, VK_IMAGE_LAYOUT_GENERAL };
+            auto color_pass = subpass;
+            color_pass.pColorAttachments = &feedback;
+            color_pass.inputAttachmentCount = 1;
+            color_pass.pInputAttachments = &feedback;
+            auto incoming = dependency;
+            incoming.dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            incoming.dstAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+            const VkSubpassDependency between_draws { 0, 0,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT };
+            const std::array dependencies { incoming, between_draws };
+            auto color_info = render_pass_info;
+            color_info.pSubpasses = &color_pass;
+            color_info.dependencyCount = static_cast<std::uint32_t>(dependencies.size());
+            color_info.pDependencies = dependencies.data();
+            require_success(vkCreateRenderPass(device_, &color_info,
                                 nullptr, &render_pass_),
                 "vkCreateRenderPass");
 
@@ -1787,7 +1816,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 "vkCreateRenderPass(depth)");
 
             std::array<VkDescriptorSetLayoutBinding,
-                1 + gles_abi::texture_unit_count>
+                2 + gles_abi::texture_unit_count>
                 bindings { };
             bindings[0].binding = 0;
             bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1801,6 +1830,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 bindings[binding].descriptorCount = 1;
                 bindings[binding].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             }
+            bindings.back().descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
             auto descriptor_layout_info =
                 make_vulkan_structure<VkDescriptorSetLayoutCreateInfo>(
                     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
@@ -1826,7 +1856,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     device_, &pipeline_layout_info, nullptr, &pipeline_layout_),
                 "vkCreatePipelineLayout");
 
-            std::array<VkDescriptorPoolSize, 2> pool_sizes { };
+            std::array<VkDescriptorPoolSize, 3> pool_sizes { };
             pool_sizes[0] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 static_cast<std::uint32_t>(
                     maximum_batch_draws * command_ring_size) };
@@ -1834,6 +1864,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 static_cast<std::uint32_t>(maximum_batch_draws *
                                            command_ring_size *
                                            gles_abi::texture_unit_count) };
+            pool_sizes[2] = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                static_cast<std::uint32_t>(maximum_batch_draws * command_ring_size) };
             auto descriptor_pool_info =
                 make_vulkan_structure<VkDescriptorPoolCreateInfo>(
                     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
@@ -1873,6 +1905,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
             vertex_shader_ = create_shader_module(vertex_shader_code);
             fragment_shader_ = create_shader_module(fragment_shader_code);
+            fetch_shader_ = create_shader_module(fetch_shader_code);
             copy_shader_ = create_shader_module(copy_shader_code);
         } catch (...) {
             destroy();
@@ -2264,6 +2297,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             texture_samplers_.clear();
             if (copy_shader_ != VK_NULL_HANDLE)
                 vkDestroyShaderModule(device_, copy_shader_, nullptr);
+            if (fetch_shader_ != VK_NULL_HANDLE)
+                vkDestroyShaderModule(device_, fetch_shader_, nullptr);
             if (fragment_shader_ != VK_NULL_HANDLE) {
                 vkDestroyShaderModule(device_, fragment_shader_, nullptr);
             }
@@ -2622,7 +2657,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         target.incarnation = incarnation;
         target.image = create_image(width, height,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                 VK_IMAGE_USAGE_SAMPLED_BIT,
             true, false);
         auto framebuffer_info = make_vulkan_structure<VkFramebufferCreateInfo>(
@@ -3209,7 +3244,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = key.host_copy ? copy_shader_ : fragment_shader_;
+        stages[1].module = key.host_copy ? copy_shader_
+                         : key.input_attachment ? fetch_shader_ : fragment_shader_;
         stages[1].pName = "main";
         constexpr VkSpecializationMapEntry entry {
             0, 0, sizeof(std::uint32_t)
@@ -5826,8 +5862,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return draw_batch(frame, target, vertices, mode, state);
 
         // Framebuffer fetch is coherent between primitives, including those in
-        // one guest draw. Refresh the existing GPU snapshot before each
-        // primitive instead of sampling a stale snapshot of the whole batch.
+        // one guest draw. Only pixel-local, disjoint reads can share a snapshot.
+        const auto local_fetch = std::ranges::none_of(state.texture_units,
+            [](const auto& u) { return u.samples_render_target && !u.framebuffer_fetch; });
         const auto batch =
             GlesPrimitiveAssembler::assemble(vertices, mode, state);
         if (!batch)
@@ -5842,9 +5879,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 frame, target, triangle, gles_abi::triangles, primitive_state);
         };
         if (batch->mode() == gles_abi::triangles) {
-            for (std::size_t i = 0; i + 2U < source.size(); i += 3U)
-                if (!emit(i, i + 1U, i + 2U))
+            auto remaining = source;
+            while (remaining.size() >= 3) {
+                const auto n = local_fetch ? fetch_batch_vertices(remaining) : 3U;
+                if (!draw_batch(frame, target, remaining.first(n),
+                        gles_abi::triangles, primitive_state))
                     return false;
+                remaining = remaining.subspan(n);
+            }
         } else if (batch->mode() == gles_abi::triangle_strip) {
             for (std::size_t i = 2U; i < source.size(); ++i)
                 if (!emit(i - 2U + (i & 1U), i - 1U - (i & 1U), i))
@@ -6050,6 +6092,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         try {
             pipeline_key.simple_units = simple_texture_units(state);
+            // Depth/stencil passes and nonlocal feedback retain the sampled
+            // snapshot. Only the destination operation reads this subpass.
+            const auto dest = state.fragment_operation_texture_unit;
+            pipeline_key.input_attachment = !pipeline_key.depth_function &&
+                !pipeline_key.guest_stencil && dest < state.texture_units.size() &&
+                state.texture_units[dest].enabled &&
+                state.texture_units[dest].framebuffer_fetch &&
+                state.texture_units[dest].samples_render_target &&
+                state.fragment_operation != GlesFragmentOperation::TextureEnvironment &&
+                state.filter.operation == GlesFilterProfile::Operation::None &&
+                std::ranges::none_of(state.texture_units, [](const auto& u) {
+                    return u.samples_render_target && !u.framebuffer_fetch;
+                });
             const auto selected_pipeline = pipeline(pipeline_key);
             if (selected_pipeline == VK_NULL_HANDLE) {
                 last_failure_reason_.store(
@@ -6166,7 +6221,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 const auto width = level ? level->width : 1U;
                 const auto height = level ? level->height : 1U;
-                if (unit.samples_render_target) {
+                if (unit.samples_render_target && !pipeline_key.input_attachment) {
                     selected_render_target_snapshots[index] = true;
                     continue;
                 }
@@ -6433,7 +6488,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 image_infos[index] = { sampler, image.view,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             }
-            std::array<VkWriteDescriptorSet, 1 + gles_abi::texture_unit_count>
+            std::array<VkWriteDescriptorSet, 2 + gles_abi::texture_unit_count>
                 writes { };
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = descriptor;
@@ -6451,9 +6506,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 write.pImageInfo = &image_infos[index];
             }
-            vkUpdateDescriptorSets(device_,
-                static_cast<std::uint32_t>(writes.size()), writes.data(), 0,
-                nullptr);
+            const VkDescriptorImageInfo input { VK_NULL_HANDLE,
+                gpu_target.image.view, VK_IMAGE_LAYOUT_GENERAL };
+            auto write_count = static_cast<std::uint32_t>(writes.size() - 1);
+            if (pipeline_key.input_attachment) {
+                auto& write = writes.back();
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = descriptor;
+                write.dstBinding = write_count++;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                write.pImageInfo = &input;
+            }
+            vkUpdateDescriptorSets(device_, write_count, writes.data(), 0, nullptr);
 
             begin_commands();
             snapshot_guest_target(gpu_target);
@@ -6784,6 +6849,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 set_face(VK_STENCIL_FACE_FRONT_BIT, true);
                 set_face(
                     VK_STENCIL_FACE_BACK_BIT, primitive->ignores_culling());
+            }
+            if (pipeline_key.input_attachment) {
+                // A self-dependency permits this barrier, but does not provide
+                // ordering by itself. Publish earlier writes at the same pixel.
+                const VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
+                vkCmdPipelineBarrier(commands.command,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT,
+                    1, &barrier, 0, nullptr, 0, nullptr);
             }
             vkCmdDraw(commands.command,
                 static_cast<std::uint32_t>(expanded.size()), 1, 0, 0);

@@ -1723,18 +1723,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    if (predecessor && programmable && programmable->framebuffer_fetch) {
-        // The draw implicitly samples its destination. Use the normal
-        // preparation boundary after the preceding writer has completed.
-        const auto completion = predecessor->completion;
-        call.suspend_for_host([completion] { return completion->ready(); },
-            [this, indexed](UserlandHleCall& resumed) {
-                await_graphics_call(resumed, [this, indexed](UserlandHleCall& ready) {
-                    draw(ready, indexed);
-                });
-            }, completion->ticket());
-        return;
-    }
+    // A native framebuffer fetch reads the destination on the worker. The
+    // admitted predecessor orders that read just like blending. Explicit
+    // texture aliases still go through the normal preparation boundary.
     std::vector<GlesRasterVertex> transient;
     const bool small = jit_draws_ && !program_draw &&
         static_cast<std::size_t>(count) <= scratch_limit;
