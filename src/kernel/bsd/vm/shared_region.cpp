@@ -758,6 +758,32 @@ namespace {
         return plan;
     }
 
+    // Only publish the layout independently reconstructed from the pinned
+    // cache. A partial mapping, a second slide target or a zero-fill range
+    // belongs to the calling task alone.
+    [[nodiscard]] bool matches_fixed_region(const LegacySharedRegionPlan& plan,
+        std::span<const Mapping> requested)
+    {
+        if (requested.size() != plan.mappings.size())
+            return false;
+        for (std::size_t i = 0; i < requested.size(); ++i) {
+            const auto& actual = requested[i];
+            const auto& expected = plan.mappings[i];
+            // dyld rounds the final code-signature mapping up to a page.
+            // The plan keeps the exact file length and maps the same zero tail.
+            const auto rounded = (std::uint64_t { expected.size } + AddressSpace::page_size - 1U) &
+                                 ~std::uint64_t { AddressSpace::page_size - 1U };
+            const auto slide_flag = expected.address == plan.data_address ? vm_protection_slide : 0U;
+            if (actual.address != expected.address ||
+                actual.file_offset != expected.file_offset ||
+                (actual.size != expected.size && (i + 1 != requested.size() || actual.size != rounded)) ||
+                actual.initial_protection != (expected.initial_protection | slide_flag) ||
+                (actual.maximum_protection & ~slide_flag) != expected.maximum_protection)
+                return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] bool map_legacy_region(AddressSpace& memory,
         const LegacySharedRegionPlan& plan, DarwinAddressBounds bounds,
         ArmArchitectureVersion architecture)
@@ -905,6 +931,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         return true;
     }
+    const auto publish_region = [&](std::shared_ptr<const LegacySharedRegionPlan> plan) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        auto& published = shared_state_->legacy_shared_region;
+        if (!published || published->generation != plan->generation)
+            published.swap(plan);
+    };
     if (number == 437) { // shared_region_slide_np
         // Legacy ARM dyld maps the cache at its chosen addresses with 295,
         // then passes (slide, data address, size, slide info, info size).
@@ -932,11 +964,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                         if (auto plan = make_legacy_region_plan(
                                 dyld_shared_cache_, slide, address,
                                 std::move(transform), bounds)) {
-                            std::lock_guard lock { shared_state_->mach_mutex };
-                            auto& published = shared_state_->legacy_shared_region;
-                            if (!published ||
-                                published->generation != plan->generation)
-                                published.swap(plan);
+                            publish_region(std::move(plan));
                         }
                     }
                     bsd_success(cpu, 0);
@@ -1244,8 +1272,16 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         } else if (content_slide == 0U) {
             slide_error = 0U;
         } else if (slide_mapping != mappings->end()) {
+            std::shared_ptr<const SharedRegionSlideV1> transform;
             slide_error = apply_slide_info_v1(memory_, *slide_mapping,
-                content_slide, slide_info_address, slide_info_size);
+                content_slide, slide_info_address, slide_info_size, &transform);
+            if (!slide_error && native_thread_execution_ && shared_cache &&
+                page_aligned(content_slide)) {
+                auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
+                    slide_mapping->address, std::move(transform), bounds);
+                if (plan && matches_fixed_region(*plan, *mappings))
+                    publish_region(std::move(plan));
+            }
         } else {
             slide_error = bsd_support::invalid_argument;
         }
