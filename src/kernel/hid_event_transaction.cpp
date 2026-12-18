@@ -113,10 +113,6 @@ namespace {
         auto position_x = touch.x;
         auto position_y = touch.y;
         using Profile = Arm32DigitizerEventProfile;
-        // Firmware starting with iOS 7 reads edge information on the hand.
-        // iOS 10 BackBoard also needs it on individual finger events.
-        const auto edge_abi =
-            finger ? DarwinGeneration::Ios10 : DarwinGeneration::Ios7;
         // The iOS 6 native dispatcher expects lifecycle bits on the fingers.
         const bool lifecycle = finger || collection_contact_changes ||
             digitizer_abi < DarwinGeneration::Ios6 ||
@@ -132,7 +128,9 @@ namespace {
                 if (phase == TouchPhase::Cancel)
                     mask |= Profile::cancelled;
             }
-            if (digitizer_abi >= edge_abi) {
+            // Clients can receive a hand rebuilt from its individual fingers.
+            // Preserve the same origin qualifiers on both levels.
+            if (digitizer_abi >= DarwinGeneration::Ios7) {
                 const bool horizontal_edge =
                     origin[0] < Profile::edge_extent ||
                     origin[0] >= width - Profile::edge_extent;

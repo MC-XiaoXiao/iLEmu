@@ -170,7 +170,8 @@ class EmulatorActivity : SDLActivity() {
         root.addView(toolbar, LinearLayout.LayoutParams(-1, resources.getDimensionPixelSize(com.google.android.material.R.dimen.m3_appbar_size_compact)))
 
         (mSurface.parent as ViewGroup).removeView(mSurface)
-        val phoneFrame = PhoneFrame(this, mSurface, aspect, controls, deviceChassis).apply {
+        val phoneFrame = PhoneFrame(this, mSurface, aspect, controls, deviceChassis,
+            edgeGestures = intent.getBooleanExtra("edgeGestures", false)).apply {
             borderless = settings.emulatorBorderless
         }
         frame = phoneFrame

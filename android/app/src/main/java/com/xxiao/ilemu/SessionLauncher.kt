@@ -100,9 +100,11 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
                     val model = FirmwareMetadata.models().firstOrNull { it.identifier == device }
                     val aspect = model?.let { it.width.toFloat() / it.height }
                         ?.takeIf { it.isFinite() && it > 0 } ?: (2f / 3f)
+                    val iosMajor = entry?.version?.substringBefore('.')?.toIntOrNull() ?: 0
                     Intent(context, EmulatorActivity::class.java)
                         .putExtra("arguments", arguments).putExtra("containerId", id)
                         .putExtra("device", device).putExtra("aspect", aspect)
+                        .putExtra("edgeGestures", iosMajor >= 7)
                         .putExtra("title", entry?.name ?: "iLEmu")
                         .putExtra("subtitle", listOfNotNull(model?.name ?: device,
                             entry?.version?.takeIf { it.isNotEmpty() }?.let { "iOS $it" }
