@@ -2861,6 +2861,14 @@ void EmulatorSession::run()
                         runtime->cpus->native_code_ranges(0));
                 }
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            // One shared code pool backs firmware blocks in many processes.
+            // Reserve (pid, context) = (0, 0) for it instead of charging
+            // shared executable addresses to an arbitrary guest process.
+            if (immutable_code_cache)
+                native_code_map_begins.push_back(
+                    { 0, 0, immutable_code_cache->slab->GetCodeRanges(0) });
+#endif
             native_code_map_begin_complete = true;
         } catch (const std::exception& error) {
             output.marker(std::string { "[perf-native-map] begin-error=" } + error.what());
@@ -2887,13 +2895,7 @@ void EmulatorSession::run()
             // Truncation loses attribution for code emitted later in a pool.
             constexpr auto maximum_ranges_per_context =
                 std::numeric_limits<std::size_t>::max();
-            for (const auto& runtime : runtimes) {
-                if (!runtime->cpus)
-                    continue;
-                const auto snapshot = runtime->cpus->native_code_ranges(
-                    maximum_ranges_per_context);
-                if (snapshot.context_id == 0)
-                    continue;
+            const auto write_pool = [&](const CpuNativeCodeSnapshot& snapshot) {
                 ++contexts;
                 const auto begin = std::find_if(native_code_map_begins.begin(),
                     native_code_map_begins.end(), [&](const auto& entry) {
@@ -2924,7 +2926,20 @@ void EmulatorSession::run()
                 }
                 retained += count;
                 dropped += omitted;
+            };
+            for (const auto& runtime : runtimes) {
+                if (!runtime->cpus)
+                    continue;
+                const auto snapshot = runtime->cpus->native_code_ranges(
+                    maximum_ranges_per_context);
+                if (snapshot.context_id)
+                    write_pool(snapshot);
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (immutable_code_cache)
+                write_pool({ 0, 0, immutable_code_cache->slab->GetCodeRanges(
+                    maximum_ranges_per_context) });
+#endif
             map << "end " << contexts << ' ' << retained << ' ' << dropped << '\n';
             map.close();
             output.marker("[perf-native-map] label=" + label + " path=" +
