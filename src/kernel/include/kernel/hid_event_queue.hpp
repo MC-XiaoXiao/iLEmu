@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -390,12 +391,45 @@ private:
         native_touch_moves_delivered_ = 0;
     }
 
+    // Compare a sample with the straight path between its neighbours at
+    // the original report time. All three events are from the same finger.
+    struct MoveCost {
+        bool turn;
+        double error_squared;
+        std::uint64_t span;
+
+        auto operator<=>(const MoveCost&) const = default;
+    };
+
+    static MoveCost move_cost(const Event& before, const Event& sample,
+        const Event& after)
+    {
+        const auto& a = std::get<TouchInput>(before.input);
+        const auto& b = std::get<TouchInput>(sample.input);
+        const auto& c = std::get<TouchInput>(after.input);
+        const auto dx = static_cast<double>(b.x) - a.x;
+        const auto dy = static_cast<double>(b.y) - a.y;
+        const auto sx = static_cast<double>(c.x) - b.x;
+        const auto sy = static_cast<double>(c.y) - b.y;
+        const auto dot = dx * sx + dy * sy;
+        const auto cross = dx * sy - dy * sx;
+        const bool timed = before.timestamp < sample.timestamp &&
+            sample.timestamp < after.timestamp;
+        const auto fraction = timed
+            ? static_cast<double>(sample.timestamp - before.timestamp) /
+                static_cast<double>(after.timestamp - before.timestamp)
+            : 0.5;
+        const auto x = dx - (dx + sx) * fraction;
+        const auto y = dy - (dy + sy) * fraction;
+        return { dot <= 0 || cross * cross > dot * dot / 16.0,
+            x * x + y * y, after.input_sequence - before.input_sequence };
+    }
+
     void prefer_recent_native_move_locked()
     {
         if (native_touch_moves_delivered_ < initial_native_move_count)
             return;
         const auto& last = *last_native_touch_handoff_;
-        const auto& origin = std::get<TouchInput>(last.input);
         while (events_.size() >= 3) {
             const auto& first_event = events_[0];
             if (first_event.contacts.size() != 1 ||
@@ -406,15 +440,10 @@ private:
 
             // Keep two recent moves so a pan can continue after crossing its
             // recognition threshold, even if Up is already queued.
-            const auto& first = std::get<TouchInput>(first_event.input);
-            const auto& next = std::get<TouchInput>(events_[1].input);
-            const auto dx = static_cast<double>(first.x) - origin.x;
-            const auto dy = static_cast<double>(first.y) - origin.y;
-            const auto step_x = static_cast<double>(next.x) - first.x;
-            const auto step_y = static_cast<double>(next.y) - first.y;
-            const auto dot = dx * step_x + dy * step_y;
-            const auto cross = dx * step_y - dy * step_x;
-            if (dot <= 0 || cross * cross > dot * dot / 16.0)
+            // A straight drag can still brake sharply. Retain speed
+            // changes exceeding half a guest point at the sample time.
+            const auto cost = move_cost(last, first_event, events_[1]);
+            if (cost.turn || cost.error_squared > 0.25)
                 return;
             events_.pop_front();
         }
@@ -459,16 +488,18 @@ private:
             }))
             return;
 
-        // Keep the first and last moves and thin the most closely spaced
-        // interior samples. A firmware pan needs motion after its first move
-        // passes the recognition threshold, even when the host delivers a burst.
-        const auto sample_span = [](auto sample) {
-            return (sample + 1)->input_sequence - (sample - 1)->input_sequence;
-        };
+        // Preserve the onset and endpoint. At the existing queue limit,
+        // drop the least disruptive interior point, preferring straight
+        // segments over turns even when reports are evenly spaced.
+        const auto cost = [](auto it) { return move_cost(it[-1], *it, it[1]); };
         auto discard = first + 1;
+        auto least = cost(discard);
         for (auto sample = discard + 1; sample != queue.end() - 1; ++sample) {
-            if (sample_span(sample) < sample_span(discard))
+            const auto candidate = cost(sample);
+            if (candidate < least) {
                 discard = sample;
+                least = candidate;
+            }
         }
         queue.erase(discard);
     }
