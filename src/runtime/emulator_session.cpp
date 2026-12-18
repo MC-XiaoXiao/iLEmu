@@ -2967,6 +2967,16 @@ void EmulatorSession::run()
     };
     const auto refresh_jit_runtime_classes = [&](bool quota_sample = false,
         std::size_t growth_budget = 0) {
+        // Native dispatch only consumes task QoS and foreground roles from
+        // this pass. Their changes, including adaptive boosts, are published
+        // by the policy gate. Fork, exec and retirement invalidate the list.
+        if (native_a32) {
+            const bool changed = poll_dirty->policy_changed.exchange(
+                false, std::memory_order_acq_rel);
+            if (!jit_classes_dirty && !changed)
+                return;
+            jit_classes_dirty = false;
+        }
         const auto active_process =
             initial_runtime->kernel->active_client_process_id();
         // Display stability is observational; live launch ownership controls
