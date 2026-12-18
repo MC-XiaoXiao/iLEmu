@@ -695,6 +695,12 @@ bool HostSurface::work_succeeded(std::uint64_t through) const
            writer_->succeeded();
 }
 
+HostSurface::Generations HostSurface::generations() const
+{
+    std::lock_guard lock { mutex_ };
+    return { cpu_generation_, gpu_generation_ };
+}
+
 std::uint64_t HostSurface::cpu_generation() const
 {
     std::lock_guard lock { mutex_ };
@@ -927,6 +933,14 @@ void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 void HostSurface::record_damage_locked(
     std::uint64_t generation, std::span<const HostRectangle> rectangles)
 {
+    // Older consumers already need every pixel. Consumers at this
+    // generation only need subsequent writes, including partial ones.
+    if (rectangles.size() == 1 && descriptor_.width && descriptor_.height &&
+        rectangles.front() == HostRectangle { 0, 0, descriptor_.width, descriptor_.height }) {
+        damage_history_.clear();
+        discarded_damage_generation_ = generation;
+        return;
+    }
     constexpr std::size_t maximum_damage_history = 64;
     std::vector<HostRectangle> normalized;
     for (const auto rectangle : rectangles)

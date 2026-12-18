@@ -4468,8 +4468,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         HostSurface& surface, PerfCpuMapReason reason)
     {
         SurfacePreparation preparation;
-        preparation.cpu_generation = surface.cpu_generation();
-        preparation.gpu_generation = surface.gpu_generation();
+        const auto versions = surface.generations();
+        preparation.cpu_generation = versions.cpu;
+        preparation.gpu_generation = versions.gpu;
         // A stale CPU shadow cannot supply an upload, even on a target miss.
         if (preparation.cpu_generation < preparation.gpu_generation)
             return preparation;
@@ -5874,7 +5875,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // may publish the surface cache after that input was prepared;
             // it does not change which image this draw must sample.
             if (level->second.pixels().empty() ||
-                surface.gpu_generation() > surface.cpu_generation())
+                surface.generations().gpu_newer())
                 gpu_newer_host_surfaces[index] = level->second.host_surface;
         }
         std::lock_guard lock { mutex_ };

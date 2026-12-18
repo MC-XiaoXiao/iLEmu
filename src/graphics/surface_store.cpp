@@ -319,8 +319,6 @@ public:
         }
     }
 
-private:
-    friend class SurfaceStore;
     SurfaceTransportLease(
         std::shared_ptr<SurfaceStore::SharedRegistry> registry,
         std::uint32_t id, std::uint64_t publication_sequence)
@@ -330,6 +328,7 @@ private:
     {
     }
 
+private:
     std::shared_ptr<SurfaceStore::SharedRegistry> registry_;
     std::uint32_t id_ { };
     std::uint64_t publication_sequence_ { };
@@ -505,20 +504,35 @@ std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
 }
 
 std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
-    std::uint32_t id) const
+    std::uint32_t id, const HostSurface* expected) const
 {
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
-    const auto object = registry->objects.find(id);
-    if (object == registry->objects.end() ||
-        object->second.store_references ==
-            std::numeric_limits<std::size_t>::max()) {
+    const auto found = registry->objects.find(id);
+    if (found == registry->objects.end())
         return { };
-    }
-    ++object->second.store_references;
-    return std::shared_ptr<SurfaceTransportLease> { new SurfaceTransportLease {
-        registry, id,
-        object->second.metadata.provenance.publication_sequence } };
+    auto& object = found->second;
+    if (expected && object.host_surface.get() != expected)
+        return { };
+    if (auto retained = object.transport.lock())
+        return retained;
+    if (object.store_references == std::numeric_limits<std::size_t>::max())
+        return { };
+    // Allocate before publishing the hold so allocation failure cannot
+    // leak a reference or run a lease destructor under the registry lock.
+    auto lease = std::make_shared<SurfaceTransportLease>(
+        registry, id, object.metadata.provenance.publication_sequence);
+    ++object.store_references;
+    object.transport = lease;
+    return lease;
+}
+
+bool SurfaceStore::matches_publication(std::uint32_t id, std::uint64_t sequence) const
+{
+    std::lock_guard lock { mutex_ };
+    const auto found = backings_.find(id);
+    return found != backings_.end() &&
+           found->second.provenance.publication_sequence == sequence;
 }
 
 std::optional<SurfaceStore::Backing> SurfaceStore::import(
