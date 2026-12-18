@@ -4866,15 +4866,6 @@ CompatibilityKernel::next_display_vsync_deadline() const
     return kernel_iokit::display::next_vsync_deadline_locked(*shared_state_);
 }
 
-void CompatibilityKernel::set_jit_panel_cadence(
-    std::uint64_t period, std::uint64_t anchor)
-{
-    set_panel_cadence(period, anchor);
-    std::lock_guard lock { shared_state_->mach_mutex };
-    if (shared_state_->display_period_ns == period)
-        shared_state_->jit_panel_phase = anchor ? std::optional { anchor % period } : std::nullopt;
-}
-
 void CompatibilityKernel::set_panel_cadence(
     std::uint64_t period, std::uint64_t anchor)
 {
@@ -4886,11 +4877,14 @@ void CompatibilityKernel::set_panel_cadence(
         const auto now = state.clock.now();
         // A scheduled edge is immutable, even across a period change. All
         // registrations share that edge. Only subsequent intervals change.
-        if (!state.iokit_display_vsync_deadlines.empty()) {
-            if (period == state.display_period_ns)
-                return;
+        const bool active = !state.iokit_display_vsync_deadlines.empty();
+        if (active && period != state.display_period_ns)
             kernel_iokit::display::deliver_due_vsync_locked(state, now);
-        }
+        // An unchanged period can still drift against the physical display.
+        // Expiring the sample stops phase correction without moving a pulse.
+        state.panel_phase = anchor ? std::optional { anchor % period } : std::nullopt;
+        if (active && period == state.display_period_ns)
+            return;
         // Selector-off can be transient. Keep even a disabled client's
         // pending future edge, so rapid re-enable cannot get a second pulse.
         state.display_anchor_ns = anchor % period;

@@ -711,7 +711,6 @@ public:
     [[nodiscard]] std::optional<std::uint64_t>
     next_display_vsync_deadline() const;
     void set_panel_cadence(std::uint64_t period, std::uint64_t anchor);
-    void set_jit_panel_cadence(std::uint64_t period, std::uint64_t anchor);
     // Owner of the earliest registered pulse, independent of this kernel task.
     [[nodiscard]] std::optional<std::uint32_t> next_display_vsync_process() const;
     [[nodiscard]] std::optional<std::size_t> display_vsync_receiver_processor();

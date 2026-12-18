@@ -3312,20 +3312,17 @@ void EmulatorSession::run()
                 // from before session start cannot clamp to the clock epoch.
                 auto edge = std::chrono::steady_clock::time_point {
                     std::chrono::nanoseconds { observed.frame_ns } };
-                const bool valid_edge = observed.period_ns || (!native_a32 && observed.frame_ns > 0);
+                const bool valid_edge = observed.frame_ns > 0;
                 if (valid_edge) {
                     const auto step = std::chrono::nanoseconds { period };
                     if (edge < now)
                         edge += step * (1 + (now - edge) / step);
                 }
                 const auto anchor = valid_edge ? realtime_pacer->device_time_at(edge) : 0;
-                if (!native_a32) {
-                    initial_runtime->kernel->set_jit_panel_cadence(period, anchor);
-                    if (display_presenter && observed.period_ns != last_panel_period)
-                        display_presenter->set_measured_display_period(
-                            std::chrono::nanoseconds { observed.period_ns });
-                } else if (valid_edge || last_panel_period)
-                    initial_runtime->kernel->set_panel_cadence(period, anchor);
+                initial_runtime->kernel->set_panel_cadence(period, anchor);
+                if (!native_a32 && display_presenter && observed.period_ns != last_panel_period)
+                    display_presenter->set_measured_display_period(
+                        std::chrono::nanoseconds { observed.period_ns });
                 if ((last_panel_period != observed.period_ns || !panel_clock_reports) &&
                     panel_clock_reports < 6) {
                     ++panel_clock_reports;
