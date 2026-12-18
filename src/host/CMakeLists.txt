@@ -64,6 +64,8 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
         "${ILEMU_VULKAN_SHADER_DIR}/gles.vert.inc")
     set(ILEMU_VULKAN_FRAGMENT_SHADER
         "${ILEMU_VULKAN_SHADER_DIR}/gles.frag.inc")
+    set(ILEMU_VULKAN_FETCH_SHADER
+        "${ILEMU_VULKAN_SHADER_DIR}/gles_fetch.frag.inc")
     set(ILEMU_VULKAN_COPY_SHADER
         "${ILEMU_VULKAN_SHADER_DIR}/host_copy.frag.inc")
     add_custom_command(
@@ -71,6 +73,7 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
             "${ILEMU_VULKAN_COPY_SHADER}"
             "${ILEMU_VULKAN_VERTEX_SHADER}"
             "${ILEMU_VULKAN_FRAGMENT_SHADER}"
+            "${ILEMU_VULKAN_FETCH_SHADER}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
             "${ILEMU_VULKAN_SHADER_DIR}"
         COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
@@ -80,6 +83,10 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
         COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
             -fshader-stage=frag
             -o "${ILEMU_VULKAN_FRAGMENT_SHADER}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/graphics/shaders/gles.frag"
+        COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
+            -fshader-stage=frag -DILEMU_INPUT_ATTACHMENT=1
+            -o "${ILEMU_VULKAN_FETCH_SHADER}"
             "${CMAKE_CURRENT_SOURCE_DIR}/graphics/shaders/gles.frag"
         COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
             -fshader-stage=frag
@@ -93,7 +100,8 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
     add_custom_target(ilemu_vulkan_shaders DEPENDS
         "${ILEMU_VULKAN_COPY_SHADER}"
         "${ILEMU_VULKAN_VERTEX_SHADER}"
-        "${ILEMU_VULKAN_FRAGMENT_SHADER}")
+        "${ILEMU_VULKAN_FRAGMENT_SHADER}"
+        "${ILEMU_VULKAN_FETCH_SHADER}")
     target_sources(ilemu_host_graphics PRIVATE
         graphics/vulkan_gles_renderer.cpp
         graphics/vulkan_present_timing.cpp

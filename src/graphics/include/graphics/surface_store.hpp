@@ -207,7 +207,9 @@ public:
     // A kernel transport port retains its shared backing independently of
     // every process-local client until the port object itself is reclaimed.
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease>
-    acquire_transport_lease(std::uint32_t id) const;
+    acquire_transport_lease(std::uint32_t id, const HostSurface* expected = nullptr) const;
+    [[nodiscard]] bool matches_publication(
+        std::uint32_t id, std::uint64_t sequence) const;
     [[nodiscard]] std::optional<Backing> import(
         AddressSpace& memory, std::uint32_t id, std::uint32_t mapping_address);
     [[nodiscard]] std::optional<Backing> import(AddressSpace& memory,
@@ -310,6 +312,9 @@ private:
         std::shared_ptr<HostSurface> host_surface;
         std::shared_ptr<GlesRendererOwner> renderer_lifetime;
         std::shared_ptr<SyncState> sync_state;
+        // Concurrent readers of this publication share one registry hold.
+        // Do not keep the hold alive from the registry itself.
+        std::weak_ptr<SurfaceTransportLease> transport;
         std::size_t store_references { };
     };
     struct SharedRegistry {

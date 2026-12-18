@@ -98,6 +98,15 @@ public:
         std::uint32_t mode, const GlesRasterState& state) = 0;
     // Makes recorded work visible to the host queue without waiting for it.
     [[nodiscard]] virtual bool flush(GlesRenderTargetKey target) = 0;
+    // Capture the exact submission in FIFO order. A successful empty probe
+    // means completion was synchronous. Polls never wait, blocking calls run
+    // only on the render worker. The caller retains the renderer until release.
+    using FenceProbe = std::function<bool(bool wait)>;
+    [[nodiscard]] virtual bool insert_fence(GlesRenderTargetKey target,
+        FenceProbe& /* probe */)
+    {
+        return finish(target);
+    }
     // Waits for recorded work without materializing the target on the CPU.
     [[nodiscard]] virtual bool finish(GlesRenderTargetKey target) = 0;
     // Materializes GPU-resident draws in a host-endian CPU frame at an

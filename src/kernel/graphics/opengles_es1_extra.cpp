@@ -92,13 +92,8 @@ namespace {
         std::uint32_t target, std::uint32_t name, double& value,
         bool& enumerated)
     {
-        const auto& params = texture.parameters;
         const auto sampler = GlesSamplerState::from_parameters(
-            params, target == gl::texture_rectangle_apple);
-        const auto read = [&](std::uint32_t fallback) {
-            const auto it = params.find(name);
-            return it == params.end() ? fallback : it->second;
-        };
+            texture, target == gl::texture_rectangle_apple);
         enumerated = true;
         switch (name) {
         case gl::texture_min_filter:
@@ -123,7 +118,7 @@ namespace {
             enumerated = false;
             switch (name) {
             case gl::generate_mipmap:
-                value = read(0) != 0;
+                value = texture.generate_mipmap;
                 break;
             case 0x813cU:
                 value = texture.base_level;

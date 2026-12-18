@@ -157,6 +157,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->feedback_varyings.clear();
     program_value->uniforms.clear();
     program_value->uniform_locations.clear();
+    program_value->draw_uniforms = { };
     const auto has_compiled = [&](std::uint32_t type) {
         return std::any_of(program_value->shaders.begin(),
             program_value->shaders.end(), [&](std::uint32_t shader_name) {
@@ -299,8 +300,29 @@ std::optional<std::uint32_t> GlesProgramState::attribute(
                : std::optional<std::uint32_t> { found->second };
 }
 
+GlesProgramState::Program::SampledUnits
+GlesProgramState::Program::sampled_units() const
+{
+    // Only active sampler values consume bindings. A stale binding on another
+    // unit must not force a CPU readback of an unrelated framebuffer.
+    SampledUnits sampled { };
+    for (const auto& [location, uniform] : uniforms) {
+        if (!uniform.sampler)
+            continue;
+        for (const auto index : uniform.integers) {
+            if (static_cast<std::size_t>(index) >= sampled.size()) {
+                sampled.fill(true);
+                return sampled;
+            }
+            sampled[static_cast<std::size_t>(index)] = true;
+        }
+    }
+    return sampled;
+}
+
 void GlesProgramState::initialize_uniforms(Program& object)
 {
+    object.draw_uniforms = { };
     object.uniform_locations.clear();
     object.uniforms.clear();
     std::int32_t location = 0;
@@ -368,6 +390,19 @@ void GlesProgramState::initialize_uniforms(Program& object)
         }
         object.uniforms.emplace(location, std::move(value));
         location += static_cast<std::int32_t>(active.size);
+    }
+    const auto lookup = [&](std::string_view name) -> Program::DrawUniforms::Location {
+        const auto it = object.uniform_locations.find(name);
+        if (it == object.uniform_locations.end())
+            return std::nullopt;
+        return it->second;
+    };
+    auto& cached = object.draw_uniforms;
+    cached.vertex_matrix = lookup("vertex_matrix");
+    cached.texture0 = lookup("texture0");
+    for (std::size_t unit = 0; unit < cached.transforms.size(); ++unit) {
+        cached.transforms[unit] = lookup("texmat" + std::to_string(unit));
+        cached.scales[unit] = lookup("texscale" + std::to_string(unit));
     }
 }
 

@@ -853,6 +853,7 @@ std::optional<std::uint32_t> UserlandHleCall::callable_entry(
         alias != registry_.callable_aliases_.end()) {
         if (registry_.owns_trampoline(alias->second))
             return alias->second;
+        registry_.dispatch_cache_ = {};
         registry_.installed_calls_.erase(alias->second);
         registry_.callable_aliases_.erase(alias);
     }
@@ -2674,6 +2675,8 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
             hle_invalidation_ranges.fetch_add(
                 coalesced_invalidations.size(), std::memory_order_relaxed);
         }
+        // Reinstalling a site can replace its ID and erase guard aliases.
+        dispatch_cache_ = {};
         for (auto& pending : pending_patches) {
             if (pending.installed_symbol) {
                 publish_symbol(pending.installed_symbol->first,
@@ -2910,31 +2913,32 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
         cpu.set_cpsr(cpsr);
         return true;
     }
-    const auto installed = installed_calls_.find(entry);
-    const auto id = thumb && installed != installed_calls_.end()
-                        ? installed->second.id
-                        : static_cast<std::uint16_t>(
-                              svc_immediate & userland_hle_call_mask);
-    const auto* registration = find_registration(id);
-    if (registration == nullptr ||
-        (thumb && (installed == installed_calls_.end() ||
-                      !installed->second.thumb))) {
+    const auto encoded = static_cast<std::uint16_t>(svc_immediate & userland_hle_call_mask);
+    auto& slot = dispatch_cache_[((entry >> 2U) ^ (entry >> 10U)) % dispatch_cache_.size()];
+    const bool hit = slot.id && slot.address == entry && slot.thumb == thumb &&
+        (thumb || slot.id == encoded);
+    const auto installed = hit ? installed_calls_.end() : installed_calls_.find(entry);
+    const bool mapped = installed != installed_calls_.end();
+    if (!hit && thumb && (!mapped || !installed->second.thumb))
         return false;
-    }
+    const auto id = hit ? slot.id : thumb ? installed->second.id : encoded;
+    const auto* registration = find_registration(id);
+    if (!registration)
+        return false;
 
-    // The mapping supplies the concrete symbol for prefix HLEs.
-    const std::string_view symbol =
-        installed != installed_calls_.end()
-            ? std::string_view { installed->second.symbol }
-            : std::string_view { registration->symbol };
-    UserlandHleCall call { *this, cpu, memory_, output_, process_id, symbol,
-        installed == installed_calls_.end() ? std::uint8_t { 0U }
-                                           : installed->second.prefix_arguments };
+    // Prefix registrations still need the mapping's concrete symbol. ARM
+    // traps may also encode a valid ID without an installed entry.
+    const auto symbol = std::string_view { mapped ? installed->second.symbol : registration->symbol };
+    const auto prefix = hit ? slot.prefix_arguments
+                            : mapped ? installed->second.prefix_arguments : std::uint8_t {};
+    const bool exact_id = hit || (mapped && installed->second.id == id);
+    if (mapped && exact_id && installed->second.thumb == thumb && symbol == registration->symbol)
+        slot = { entry, id, prefix, thumb };
+    UserlandHleCall call { *this, cpu, memory_, output_, process_id, symbol, prefix };
     call.entry_address_ = entry;
     call.registration_id_ = id;
     const bool eligible = calls && routine_policy_ == RoutinePolicy::PreferFirmware &&
-        call.prefix_argument_count_ <= 1 && installed != installed_calls_.end() &&
-        installed->second.id == id;
+        call.prefix_argument_count_ <= 1 && exact_id;
     invoke(call, *registration);
     if (eligible && call.allow_register_calls_ && !call.pending_ready_ &&
         !call.tail_call_address_ && !call.resume_original_ &&
@@ -3063,22 +3067,22 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
             throw std::logic_error { "kernel operation cannot redirect a function return" };
         return true;
     }
-    const auto entry = call.entry_address_;
-    const auto installed = installed_calls_.find(entry);
-    const auto* registration = find_registration(call.registration_id_);
     auto& registers = cpu.registers();
-    if (call.tail_call_address_ && !call.resume_original_) {
-        const auto target = *call.tail_call_address_;
+    if (!call.resume_original_ &&
+        (call.tail_call_address_ || !call.resume_original_persistently_)) {
+        // ARM interworking is identical for a direct return and a tail
+        // call. Neither needs the saved instructions at the SVC entry.
+        const auto target = call.tail_call_address_.value_or(registers[14]);
         registers[15] = target & ~1U;
-        auto cpsr = cpu.cpsr();
-        if ((target & 1U) != 0) {
-            cpsr |= arm_thumb_state_bit;
-        } else {
-            cpsr &= ~arm_thumb_state_bit;
-        }
-        cpu.set_cpsr(cpsr);
+        const auto cpsr = cpu.cpsr();
+        const auto next = (target & 1U) ? cpsr | arm_thumb_state_bit
+                                        : cpsr & ~arm_thumb_state_bit;
+        if (next != cpsr)
+            cpu.set_cpsr(next);
         return true;
     }
+    const auto entry = call.entry_address_;
+    const auto installed = installed_calls_.find(entry);
     const auto original_entry =
         installed != installed_calls_.end() && installed->second.original_entry
             ? installed->second.original_entry
@@ -3129,47 +3133,36 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
         cpu.set_cpsr(cpsr);
         return true;
     }
-    if (call.resume_original_) {
-        if (installed == installed_calls_.end())
+    if (installed == installed_calls_.end())
+        return false;
+    const auto* registration = find_registration(call.registration_id_);
+    if (registration && uses_instruction_overlay(registration->patch)) {
+        // A new mapping can occupy this address. Instruction overlays
+        // always expose its current data-visible bytes when removed.
+        const auto bytes =
+            memory_.read_bytes(original_entry, installed->second.original.size());
+        if (!bytes)
             return false;
-        if (registration && uses_instruction_overlay(registration->patch)) {
-            // A new mapping can occupy this address. Instruction overlays
-            // always expose its current data-visible bytes when removed.
-            const auto bytes =
-                memory_.read_bytes(original_entry, installed->second.original.size());
-            if (!bytes)
-                return false;
-            const AddressSpace::CopyInOperation original { original_entry, *bytes };
-            if (!memory_.overlay_instructions({ &original, 1U }))
-                return false;
-        } else if (!memory_.copy_in(original_entry, installed->second.original)) {
+        const AddressSpace::CopyInOperation original { original_entry, *bytes };
+        if (!memory_.overlay_instructions({ &original, 1U }))
             return false;
-        }
-        const bool original_thumb = installed->second.thumb;
-        cpu.invalidate_cache_range(
-            original_entry, installed->second.original.size());
-        register_calls_image_.clear();
-        installed_calls_.erase(installed);
-        persistent_trampolines_.erase(original_entry);
-        if (original_entry != entry)
-            installed_calls_.erase(original_entry);
-        const auto target = call.tail_call_address_.value_or(
-            original_entry | static_cast<std::uint32_t>(original_thumb));
-        registers[15] = target & ~1U;
-        auto cpsr = cpu.cpsr();
-        if ((target & 1U) != 0) {
-            cpsr |= arm_thumb_state_bit;
-        } else {
-            cpsr &= ~arm_thumb_state_bit;
-        }
-        cpu.set_cpsr(cpsr);
-        return true;
+    } else if (!memory_.copy_in(original_entry, installed->second.original)) {
+        return false;
     }
-
-    const auto return_address = registers[14];
-    registers[15] = return_address & ~1U;
+    const bool original_thumb = installed->second.thumb;
+    cpu.invalidate_cache_range(
+        original_entry, installed->second.original.size());
+    register_calls_image_.clear();
+    dispatch_cache_ = {};
+    installed_calls_.erase(installed);
+    persistent_trampolines_.erase(original_entry);
+    if (original_entry != entry)
+        installed_calls_.erase(original_entry);
+    const auto target = call.tail_call_address_.value_or(
+        original_entry | static_cast<std::uint32_t>(original_thumb));
+    registers[15] = target & ~1U;
     auto cpsr = cpu.cpsr();
-    if ((return_address & 1U) != 0) {
+    if ((target & 1U) != 0) {
         cpsr |= arm_thumb_state_bit;
     } else {
         cpsr &= ~arm_thumb_state_bit;
@@ -3594,6 +3587,7 @@ void UserlandHleRegistry::reset_mappings()
 {
     cancel_pending_calls();
     register_calls_image_.clear();
+    dispatch_cache_ = {};
     installed_calls_.clear();
     callable_aliases_.clear();
     installed_symbols_.reset();
@@ -3639,6 +3633,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     // A fork inherits mapped HLE code, never another thread's in-flight call.
     cancel_pending_calls();
     register_calls_image_.clear();
+    dispatch_cache_ = {};
     installed_calls_ = parent.installed_calls_;
     callable_aliases_ = parent.callable_aliases_;
     installed_symbols_ = parent.installed_symbols_;

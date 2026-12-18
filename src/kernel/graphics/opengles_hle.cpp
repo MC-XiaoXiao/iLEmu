@@ -300,11 +300,8 @@ namespace {
         if (!texture)
             return gles_abi::invalid_operation;
         const auto first = uploaded_level.value_or(0U);
-        if (uploaded_level) {
-            const auto flag = texture->parameters.find(gles_abi::generate_mipmap);
-            if (flag == texture->parameters.end() || !flag->second)
-                return gles_abi::no_error;
-        }
+        if (uploaded_level && !texture->generate_mipmap)
+            return gles_abi::no_error;
         if (!texture->levels.contains(first))
             return gles_abi::invalid_operation;
         const auto& base = texture->levels.at(first);
@@ -867,6 +864,9 @@ struct OpenGlesHle::VertexInputs {
     GlesMatrix mvp;
     bool sequential_transform { };
     std::uint32_t first;
+    // One bounded read for a small interleaved client mesh. Each client
+    // array keeps its own view and the original stride for vertex decoding.
+    std::array<std::byte, 512> interleaved;
     ClientBytes position, color, normal;
     std::array<ClientBytes, gles_abi::texture_unit_count> textures;
 
@@ -886,6 +886,8 @@ struct OpenGlesHle::VertexInputs {
         }
         if (captured)
             return;
+        if (program && cache_interleaved(memory, *program, maximum))
+            return;
         const auto& arrays = context.vertex_arrays();
         cache(memory, program ? program->position_array : arrays.vertex_array,
             maximum, position);
@@ -899,6 +901,56 @@ struct OpenGlesHle::VertexInputs {
                                         : arrays.texture_arrays[unit];
             cache(memory, array, maximum, textures[unit]);
         }
+    }
+
+    bool cache_interleaved(AddressSpace& memory,
+        const ProgrammableDrawState& program, std::uint32_t last)
+    {
+        const auto& base = program.position_array;
+        if (!base.enabled || !base.stride || base.buffer || first == last)
+            return false;
+        const auto span = static_cast<std::uint64_t>(last - first) * base.stride;
+        const auto address = base.pointer + static_cast<std::uint64_t>(first) * base.stride;
+        if (span >= interleaved.size() || address > UINT32_MAX)
+            return false;
+
+        // Restrict the union to overlapping ranges beginning with position.
+        // An inaccessible padding byte or sparse index retains the original
+        // per-attribute and ultimately per-vertex validation path.
+        std::uint32_t end = 0;
+        const auto include = [&](const ContextState::ArrayPointer& array) {
+            if (!array.enabled)
+                return true;
+            if (array.buffer || array.stride != base.stride || array.pointer < base.pointer ||
+                !array.size || array.size > 4)
+                return false;
+            const auto offset = array.pointer - base.pointer;
+            const auto width = gles_vertex_width(array.type, array.size);
+            if (!width || offset >= base.stride || width > base.stride - offset)
+                return false;
+            end = std::max(end, offset + width);
+            return true;
+        };
+        if (!include(base) || !include(program.color_array) ||
+            !std::ranges::all_of(program.texture_arrays, include) ||
+            span + end > interleaved.size() || address + span + end > (1ULL << 32))
+            return false;
+        const auto bytes = std::span { interleaved }.first(span + end);
+        try {
+            if (!memory.copy_out(static_cast<std::uint32_t>(address), bytes))
+                return false;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        position.bytes = bytes;
+        if (program.color_array.enabled)
+            color.bytes = bytes.subspan(program.color_array.pointer - base.pointer);
+        for (std::size_t i = 0; i < textures.size(); ++i) {
+            const auto& array = program.texture_arrays[i];
+            if (array.enabled)
+                textures[i].bytes = bytes.subspan(array.pointer - base.pointer);
+        }
+        return true;
     }
 
     void cache(AddressSpace& memory, const ContextState::ArrayPointer& array,
@@ -1600,19 +1652,24 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
     std::optional<GlesProgramDraw> program_draw;
-    if (program && program->linked && program->native_execution &&
+    const bool opaque_copy = program && program->linked && program->native_execution &&
+        instances == 1 && can_copy_opaque_texture(*context, *program);
+    if (program && program->linked && program->native_execution && !opaque_copy &&
         (!program_renderer_ ||
             !program_renderer_->contains(context->current_program))) {
         restore_program_for_draw(call, indexed);
         return;
     }
-    if (program && program->linked && program->native_execution) {
+    if (program && program->linked && program->native_execution && !opaque_copy) {
         program_draw.emplace();
         program_draw->program = context->current_program;
         program_draw->instance_count = static_cast<std::uint32_t>(instances);
         program_draw->vertex_count = static_cast<std::uint32_t>(count);
         constexpr auto units = gles_abi::programmable_texture_unit_count;
+        const auto sampled = program->sampled_units();
         for (std::size_t unit = 0; unit < units; ++unit) {
+            if (!sampled[unit])
+                continue;
             program_draw->textures[unit] =
                 context->texture_2d(context->texture_units[unit]);
             const auto& bindings = context->texture_units[unit];
@@ -1666,18 +1723,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    if (predecessor && programmable && programmable->framebuffer_fetch) {
-        // The draw implicitly samples its destination. Use the normal
-        // preparation boundary after the preceding writer has completed.
-        const auto completion = predecessor->completion;
-        call.suspend_for_host([completion] { return completion->ready(); },
-            [this, indexed](UserlandHleCall& resumed) {
-                await_graphics_call(resumed, [this, indexed](UserlandHleCall& ready) {
-                    draw(ready, indexed);
-                });
-            }, completion->ticket());
-        return;
-    }
+    // A native framebuffer fetch reads the destination on the worker. The
+    // admitted predecessor orders that read just like blending. Explicit
+    // texture aliases still go through the normal preparation boundary.
     std::vector<GlesRasterVertex> transient;
     const bool small = jit_draws_ && !program_draw &&
         static_cast<std::size_t>(count) <= scratch_limit;
@@ -1984,6 +2032,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             program_draw   ? program_draw->textures[unit_index] != 0U
             : programmable ? programmable->sampled_textures[unit_index]
                            : rectangle_enabled || unit.texture_2d_enabled;
+        if (opaque_copy)
+            raster_unit.base_format = gles_abi::rgb;
         raster_unit.rectangle = rectangle_enabled;
         raster_unit.projected =
             programmable && programmable->projected_textures[unit_index];
@@ -2009,29 +2059,34 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         if (!raster_unit.enabled)
             continue;
-        bool refresh_shared_image = false;
+        // A cache miss will validate physical page stamps in
+        // refresh_surface_texture after the writer check. Only a potential
+        // pixmap cache hit needs the (possibly full-image) scan here.
+        bool refresh = !pixmap_surface ||
+            !pixmap_surface->refreshed_textures.contains(raster_unit.texture);
         if (const auto* texture = resources_.texture(raster_unit.texture)) {
             const auto level = texture->levels.find(0U);
-            if (context->client_api == 1U && level != texture->levels.end())
-                raster_unit.base_format = level->second.base_format();
-            const auto [source, client_written] = level == texture->levels.end()
-                ? SurfaceStore::TextureSource { }
-                : level->second.surface_id
-                    ? surface_store_->texture_source(*level->second.surface_id)
-                    : SurfaceStore::TextureSource { level->second.host_surface };
-            // A retained pixmap can sample the same texture name for many
-            // draws while a separate producer rewrites its CoreSurface.
-            // The destination's reload boundary says nothing about that source.
-            if (level != texture->levels.end() && level->second.surface_id) {
+            std::shared_ptr<HostSurface> source;
+            if (level != texture->levels.end()) {
                 const auto& image = level->second;
-                // NV12 textures read guest planes directly without a host
-                // target.
-                refresh_shared_image =
-                    !source || client_written ||
-                    surface_is_yuv422(source->descriptor().pixel_format) ||
-                    source != image.host_surface ||
-                    image.host_generation != std::max(source->cpu_generation(),
-                                                 source->gpu_generation());
+                if (context->client_api == 1U)
+                    raster_unit.base_format = image.base_format();
+                if (!image.surface_id) {
+                    source = image.host_surface;
+                } else if (refresh) {
+                    source = surface_store_->host_surface(*image.surface_id);
+                } else {
+                    // A different producer can change this source independently
+                    // of the destination's reload boundary.
+                    auto shared = surface_store_->texture_source(*image.surface_id);
+                    source = std::move(shared.surface);
+                    // NV12 planes can change in guest memory without a host target.
+                    refresh = !source || shared.client_written ||
+                        surface_is_yuv422(source->descriptor().pixel_format) ||
+                        source != image.host_surface ||
+                        image.host_generation != std::max(source->cpu_generation(),
+                            source->gpu_generation());
+                }
             }
             const auto writer = source ? source->writer() : nullptr;
             if (writer && !writer->ready()) {
@@ -2051,8 +2106,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 return;
             }
         }
-        if (refresh_shared_image || pixmap_surface == nullptr ||
-            !pixmap_surface->refreshed_textures.contains(raster_unit.texture)) {
+        if (refresh) {
             const auto refresh_error = resources_.refresh_surface_texture(
                 call.memory(), raster_unit.texture, *surface_store_);
             if (refresh_error != gles_abi::no_error) {

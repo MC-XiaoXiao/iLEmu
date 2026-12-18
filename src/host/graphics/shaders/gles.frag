@@ -78,6 +78,9 @@ layout(binding = 1) uniform sampler2D image0;
 layout(binding = 2) uniform sampler2D image1;
 layout(binding = 3) uniform sampler2D image2;
 layout(binding = 4) uniform sampler2D image3;
+#ifdef ILEMU_INPUT_ATTACHMENT
+layout(input_attachment_index = 0, binding = 5) uniform subpassInput current_color;
+#endif
 
 layout(location = 0) in vec4 primary_color;
 layout(location = 1) in vec2 texture0;
@@ -223,11 +226,15 @@ vec4 apply_unit(int unit, sampler2D image, vec2 coordinate, vec4 previous) {
 vec4 sample_unit_offset(int unit, vec2 offset) {
     TextureEnvironment environment = fixed_state.units[unit];
     if (environment.mode_combine_enabled.w == 3) {
+#ifdef ILEMU_INPUT_ATTACHMENT
+        return subpassLoad(current_color);
+#else
         ivec2 pixel = ivec2(gl_FragCoord.xy);
         if (unit == 0) return texelFetch(image0, pixel, 0);
         if (unit == 1) return texelFetch(image1, pixel, 0);
         if (unit == 2) return texelFetch(image2, pixel, 0);
         return texelFetch(image3, pixel, 0);
+#endif
     }
     bool projected = environment.mode_combine_enabled.w > 1;
     if (unit == 0) return sample_image(image0,

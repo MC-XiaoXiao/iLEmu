@@ -168,22 +168,8 @@ namespace {
                 throw std::length_error { "GLES result exceeds 64 MiB" };
             auto result = std::make_shared<GlesWorkResult>();
             Command command { 0, command_bytes,
-                [result, bytes, write_target, predecessor,
-                    execute = std::move(execute)] {
-                    static_cast<void>(write_target);
-                    bool success = false;
-                    try {
-                        success = (!predecessor || predecessor->succeeded()) &&
-                                  execute(result->frame);
-                    } catch (...) {
-                    }
-                    if (result->frame.pixels.size() >
-                        bytes / sizeof(std::uint32_t)) {
-                        std::vector<std::uint32_t>().swap(result->frame.pixels);
-                        success = false;
-                    }
-                    result->publish(success);
-                }, std::move(scheduling) };
+                { result, bytes, write_target, predecessor, std::move(execute) },
+                std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
             if (!capacity_locked(bytes, command_bytes))
                 return { };
@@ -422,10 +408,36 @@ namespace {
             available_.notify_one();
         }
 
+        // Store the work envelope inline. Wrapping the callback in another
+        // std::function allocated a second closure for every surface draw.
+        struct Work {
+            std::shared_ptr<GlesWorkResult> result;
+            std::size_t result_bytes { };
+            std::shared_ptr<HostSurface> write_target;
+            std::shared_ptr<const GlesWorkCompletion> predecessor;
+            std::function<bool(DisplayFrame&)> execute;
+
+            void run()
+            {
+                bool success = false;
+                try {
+                    success = (!predecessor || predecessor->succeeded()) &&
+                              execute(result->frame);
+                } catch (...) {
+                }
+                if (result->frame.pixels.size() >
+                    result_bytes / sizeof(std::uint32_t)) {
+                    std::vector<std::uint32_t>().swap(result->frame.pixels);
+                    success = false;
+                }
+                result->publish(success);
+            }
+        };
+
         struct Command {
             std::uint64_t sequence;
             std::size_t bytes;
-            std::function<void()> execute;
+            Work work;
             Scheduling scheduling;
             std::vector<std::weak_ptr<HostCompletionWake>> wakes { };
         };
@@ -480,11 +492,12 @@ namespace {
                     if (burst_ && commands_.empty() && !stopping_)
                         activity = activity_counter_.load(std::memory_order_relaxed);
                 }
-                execute_command(command, false);
-                // Wake completed command observers before native retirement
-                // can wait for unrelated GPU submissions.
+                const bool retiring = execute_command(command, false);
+                // A later retirement sets maintenance_ and wakes the worker.
+                // Do not acquire the queue lock again on every ordinary draw.
                 retire_ready_backends();
-                retire_ready_owners();
+                if (retiring)
+                    retire_ready_owners();
                 // Bridge short gaps only after a burst. The next
                 // locked queue check closes the race between timeout and park.
                 if (activity)
@@ -495,13 +508,14 @@ namespace {
             startup_renderer_.reset();
         }
 
-        void execute_command(Command& command, bool assisted)
+        bool execute_command(Command& command, bool assisted)
         {
+            bool retiring;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
-            command.execute();
+            command.work.run();
             executing_work_sequence = 0;
-            command.execute = { };
+            command.work = { };
             command.scheduling.domain.reset();
             {
                 std::unique_lock lock { credits_->mutex };
@@ -509,11 +523,11 @@ namespace {
                 // last executed job can vouch for an empty Guest stream.
                 last_compositor_ = std::move(submitted_compositor);
                 active_command_ = nullptr;
+                // Admission appends monotonically. Priority selection only
+                // erases an entry, so the oldest gap stays at the front.
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
-                    : std::min_element(commands_.begin(), commands_.end(),
-                          [](const auto& left, const auto& right) {
-                              return left.sequence < right.sequence;
-                          })->sequence - 1U;
+                                                        : commands_.front().sequence - 1U;
+                retiring = owners_retiring_ != 0;
                 --credits_->count;
                 credits_->bytes -= command.bytes;
                 if (assisted) {
@@ -525,6 +539,7 @@ namespace {
                 if (const auto wake = weak.lock())
                     wake->notify();
             notify_completion();
+            return retiring;
         }
 
         void retire_ready_backends()

@@ -17,6 +17,17 @@
 namespace ilemu {
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
+    // These setters only change CPU state. Every accepted draw owns its
+    // inputs, so they need the store gate, but no framebuffer preparation.
+    bool state_setter(std::string_view symbol)
+    {
+        return symbol.starts_with("_glUniform") ||
+               symbol == "_glBindTexture" || symbol == "_glActiveTexture" ||
+               symbol == "_glVertexAttribPointer" || symbol == "_glScissor" ||
+               symbol == "_glEnable" || symbol == "_glDisable" ||
+               symbol == "_glBlendFunc" || symbol == "_glBlendFuncSeparate";
+    }
+
     bool reads_framebuffer(std::string_view symbol)
     {
         return symbol == "_glReadPixels" || symbol == "_glCopyTexImage2D" ||
@@ -71,13 +82,10 @@ namespace {
 
 bool OpenGlesHle::binding_live(const RenderTargetBinding& binding) const
 {
-    if (binding.backing_identifier) {
-        const auto backing = surface_store_->find(*binding.backing_identifier);
-        if (!backing ||
-            binding.key != GlesRenderTargetKey {
-                               0, backing->provenance.publication_sequence })
-            return false;
-    }
+    if (binding.backing_identifier && (binding.key.owner != 0 ||
+            !surface_store_->matches_publication(
+                *binding.backing_identifier, binding.key.surface)))
+        return false;
     if (binding.host_surface && binding.host_surface->key() != binding.key)
         return false;
     // Compare addresses and lifetime tokens, never a retired store entry.
@@ -280,6 +288,11 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 bool OpenGlesHle::graphics_call_ready(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
+    // Defer collecting completed draws until the next observer or core
+    // poll. Errors from setters are ordered by defer_frame_draw_error().
+    if (jit_draws_ && !sync_lease_ && retired_guest_programs_.empty() &&
+        renderer_lifetime_->active() && state_setter(call.symbol()))
+        return true;
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
         !pending_program_target_ && retired_guest_programs_.empty() &&
         call.symbol() != "_glGetError" &&

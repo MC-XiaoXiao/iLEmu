@@ -71,14 +71,26 @@ namespace {
         return result;
     }
 
-    auto textures(const GlesRasterState& raster)
-    {
-        std::array<std::uint32_t, gles_abi::texture_unit_count> names { };
-        for (std::size_t index = 0; index < names.size(); ++index)
-            if (raster.texture_units[index].enabled)
-                names[index] = raster.texture_units[index].texture;
-        return names;
-    }
+    // A sampled name can be bound on multiple units. The immutable
+    // snapshot, physical ownership and FIFO read registration are per image.
+    struct SampledTextures {
+        std::array<std::uint32_t, gles_abi::texture_unit_count> names;
+        std::size_t count { };
+
+        void collect(const GlesRasterState& raster)
+        {
+            for (const auto& unit : raster.texture_units) {
+                if (unit.enabled && unit.texture &&
+                    std::ranges::find(view(), unit.texture) == view().end())
+                    names[count++] = unit.texture;
+            }
+        }
+
+        [[nodiscard]] std::span<const std::uint32_t> view() const
+        {
+            return std::span { names }.first(count);
+        }
+    };
 }
 
 struct GlesFrameDraw::State {
@@ -91,7 +103,9 @@ struct GlesFrameDraw::State {
     HostSurfaceKey target;
     std::vector<GlesRasterVertex> vertices;
     GlesResourceStore textures;
-    std::vector<std::shared_ptr<SurfaceTransportLease>> transports;
+    SampledTextures sampled;
+    std::shared_ptr<SurfaceTransportLease> first_transport;
+    std::vector<std::shared_ptr<SurfaceTransportLease>> extra_transports;
     GlesRasterState raster;
     std::uint32_t mode { };
     std::size_t result_bytes { };
@@ -137,9 +151,11 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
                             : frame.pixels.size();
     add(sizeof(std::uint32_t), pixels);
     add(sizeof(GlesRasterVertex), vertices.capacity());
-    const auto names = textures(raster);
-    const bool has_textures = raster.resources &&
-        std::ranges::any_of(names, [](auto name) { return name != 0; });
+    SampledTextures sampled { };
+    if (raster.resources)
+        sampled.collect(raster);
+    const auto names = sampled.view();
+    const bool has_textures = !names.empty();
     // Input image ownership and reader ordering are independent of whether
     // the destination is a native surface or an owned CPU result frame.
     constexpr auto content = GlesResourceStore::TextureSnapshot::NativeImages;
@@ -167,7 +183,9 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     auto state = std::make_shared<State>();
     state->credit = std::move(credit);
     state->native_lifetime = std::move(native_lifetime);
-    state->transports.reserve(transports);
+    state->sampled = sampled;
+    if (transports > 1)
+        state->extra_transports.reserve(transports - 1);
     // No reader callback or guest-owned view crosses the queue. Native
     // Destinations retain their owner; display input retains its content lease.
     state->frame = DisplayFrame { frame.width, frame.height, 0, frame.pixels,
@@ -189,14 +207,15 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
                 if (!image.host_surface)
                     continue;
                 if (image.surface_id) {
-                    auto transport =
-                        surfaces.acquire_transport_lease(*image.surface_id);
-                    if (!transport ||
-                        surfaces.host_surface(*image.surface_id) !=
-                            image.host_surface)
+                    auto transport = surfaces.acquire_transport_lease(
+                        *image.surface_id, image.host_surface.get());
+                    if (!transport)
                         throw std::invalid_argument {
                             "stale GLES frame source" };
-                    state->transports.push_back(std::move(transport));
+                    if (!state->first_transport)
+                        state->first_transport = std::move(transport);
+                    else
+                        state->extra_transports.push_back(std::move(transport));
                 } else if (!image.native_lifetime) {
                     throw std::invalid_argument {
                         "unowned GLES frame source" };
@@ -271,7 +290,7 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
         // All guest publication is serial on the core. No later producer can
         // enter between acceptance and this registration. One FIFO executes
         // every accepted reader, so the newest ready reader covers earlier ones.
-        for (const auto name : textures(state_->raster)) {
+        for (const auto name : state_->sampled.view()) {
             const auto* texture = state_->textures.texture(name);
             if (!texture)
                 continue;
@@ -304,7 +323,8 @@ bool GlesFrameDraw::complete()
     // The store still owns the image; retirement itself remains worker-owned.
     state_->native_lifetime.reset();
     state_->textures.reset();
-    state_->transports.clear();
+    state_->first_transport.reset();
+    state_->extra_transports.clear();
     return result_->succeeded();
 }
 

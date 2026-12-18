@@ -114,6 +114,10 @@ public:
         [[nodiscard]] std::optional<double> get(std::uint32_t parameter) const;
     };
     struct TextureParameters : Sampler {
+        // Rectangle defaults differ from 2D for exactly these three fields.
+        // Explicitly setting a 2D default must still override a rectangle default.
+        bool min_filter_set { }, wrap_s_set { }, wrap_t_set { };
+        bool generate_mipmap { };
         bool immutable_format { };
         std::uint32_t immutable_levels { }, base_level { }, max_level { 1000 };
         std::array<std::uint32_t, 4> swizzle { 0x1903, 0x1904, 0x1905, 0x1906 };
@@ -121,7 +125,6 @@ public:
     struct Texture : TextureParameters {
         std::uint32_t name { };
         std::map<std::uint32_t, TextureLevel> levels;
-        std::map<std::uint32_t, std::uint32_t> parameters;
         std::array<std::int32_t, 4> crop_rect { };
         std::uint32_t target { };
     };
@@ -250,7 +253,6 @@ private:
     // Mapping tokens are local to the owning task's VM.
     AddressSpace* mapping_memory_ { };
     std::map<std::uint32_t, Buffer> buffers_;
-    std::set<std::uint32_t> generated_textures_;
     std::set<std::uint32_t> generated_buffers_;
     std::uint32_t next_texture_ { 1 };
     std::uint32_t next_buffer_ { 1 };

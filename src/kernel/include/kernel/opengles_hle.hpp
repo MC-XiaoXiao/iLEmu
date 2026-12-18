@@ -494,6 +494,8 @@ private:
         std::map<std::uint32_t, std::uint32_t> active_queries;
         std::map<std::uint32_t, std::optional<std::uint64_t>> fences;
     };
+    [[nodiscard]] bool can_copy_opaque_texture(const ContextState& context,
+        const GlesProgramState::Program& program) const;
     struct ProgrammableDrawState {
         GlesRasterFilter filter;
         struct TextureMatrix {
@@ -1097,6 +1099,15 @@ private:
         std::uint64_t submitted { }, finished { }, polling { };
         GlesRenderTargetKey target { };
         std::shared_ptr<const GlesWorkCompletion> completion;
+        struct Fence {
+            std::uint64_t sequence { };
+            // Release the captured submission before its Vulkan device.
+            std::shared_ptr<GlesRenderer> renderer;
+            GlesRenderer::FenceProbe probe;
+            std::shared_ptr<const GlesWorkCompletion> issued;
+        };
+        std::deque<std::shared_ptr<Fence>> fences;
+        std::shared_ptr<Fence> covering(std::uint64_t sequence) const;
         bool signaled(std::uint64_t sequence);
         void submit(GlesRenderTargetKey key)
         {
@@ -1105,7 +1116,8 @@ private:
         }
     } gpu_;
     std::uint32_t next_sync_ { 1 };
-    bool poll_gpu(std::uint64_t sequence);
+    void insert_gpu_fence();
+    bool poll_gpu(std::uint64_t sequence, bool wait = false);
     void await_gpu(UserlandHleCall& call, std::uint64_t sequence,
         UserlandHleRegistry::Handler completed);
 };

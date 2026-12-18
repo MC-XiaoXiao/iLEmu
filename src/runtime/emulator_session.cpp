@@ -2861,6 +2861,14 @@ void EmulatorSession::run()
                         runtime->cpus->native_code_ranges(0));
                 }
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            // One shared code pool backs firmware blocks in many processes.
+            // Reserve (pid, context) = (0, 0) for it instead of charging
+            // shared executable addresses to an arbitrary guest process.
+            if (immutable_code_cache)
+                native_code_map_begins.push_back(
+                    { 0, 0, immutable_code_cache->slab->GetCodeRanges(0) });
+#endif
             native_code_map_begin_complete = true;
         } catch (const std::exception& error) {
             output.marker(std::string { "[perf-native-map] begin-error=" } + error.what());
@@ -2887,13 +2895,7 @@ void EmulatorSession::run()
             // Truncation loses attribution for code emitted later in a pool.
             constexpr auto maximum_ranges_per_context =
                 std::numeric_limits<std::size_t>::max();
-            for (const auto& runtime : runtimes) {
-                if (!runtime->cpus)
-                    continue;
-                const auto snapshot = runtime->cpus->native_code_ranges(
-                    maximum_ranges_per_context);
-                if (snapshot.context_id == 0)
-                    continue;
+            const auto write_pool = [&](const CpuNativeCodeSnapshot& snapshot) {
                 ++contexts;
                 const auto begin = std::find_if(native_code_map_begins.begin(),
                     native_code_map_begins.end(), [&](const auto& entry) {
@@ -2924,7 +2926,20 @@ void EmulatorSession::run()
                 }
                 retained += count;
                 dropped += omitted;
+            };
+            for (const auto& runtime : runtimes) {
+                if (!runtime->cpus)
+                    continue;
+                const auto snapshot = runtime->cpus->native_code_ranges(
+                    maximum_ranges_per_context);
+                if (snapshot.context_id)
+                    write_pool(snapshot);
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (immutable_code_cache)
+                write_pool({ 0, 0, immutable_code_cache->slab->GetCodeRanges(
+                    maximum_ranges_per_context) });
+#endif
             map << "end " << contexts << ' ' << retained << ' ' << dropped << '\n';
             map.close();
             output.marker("[perf-native-map] label=" + label + " path=" +
@@ -4605,37 +4620,60 @@ void EmulatorSession::run()
         const auto& hid_queue = initial_runtime->kernel->hid_event_queue();
         // A physical callback can outlive its queue entry. A queued report
         // can also depend on completion of an ordinary sensor callback.
-        const bool scan_callbacks = !indexed_polling
-            ? hid_queue.delivery_generation_snapshot() != 0U
-            : hid_queue.has_pending_events() ||
-                poll_dirty->interactive_callbacks.load(std::memory_order_acquire) != 0U;
-        if (!input_preferred_thread && scan_callbacks) {
+        const bool hid_pending = hid_queue.has_pending_events();
+        const auto callbacks = indexed_polling
+            ? poll_dirty->interactive_callbacks.load(std::memory_order_acquire)
+            : hid_queue.delivery_generation_snapshot();
+        std::optional<XnuThreadId> queued_input_thread;
+        if (!input_preferred_thread && (hid_pending || callbacks)) {
             input_receivers.clear();
-            for (const auto& runtime : runtimes) {
-                runtime->kernel->visit_interactive_input_processors(
-                    [&input_receivers, process = runtime->kernel->process().pid](
+            const auto visit = [&](Runtime& runtime) {
+                runtime.kernel->visit_interactive_input_processors(
+                    [&input_receivers, process = runtime.kernel->process().pid](
                         std::size_t processor) {
                         input_receivers.push_back({ process,
                             static_cast<std::uint32_t>(processor) });
                     });
+            };
+            // Native queues have exactly one consumer and no observers. In
+            // the serial dispatch phase we can resolve that task directly.
+            // A pending report can promote a sensor callback, so a nonempty
+            // result alone does not prove we found all physical callbacks.
+            const auto consumer = hid_queue.consumer();
+            const bool exclusive = consumer &&
+                consumer->client_delivery == HidEventQueue::ClientDelivery::NativeQueues;
+            auto* owner = exclusive ? runtime_index.find(consumer->process) : nullptr;
+            bool complete = false;
+            if (indexed_polling && owner && (!hid_pending || !callbacks)) {
+                visit(*owner);
+                complete = !callbacks || input_receivers.size() == callbacks;
+            }
+            if (!complete) {
+                input_receivers.clear();
+                for (const auto& runtime : runtimes)
+                    visit(*runtime);
             }
             // A continuously active receiver must not hide later receivers.
             // Reuse their scheduler FIFO age within the existing input share.
             input_preferred_thread = scheduler.oldest_runnable_thread(
                 std::span<const XnuThreadId> { input_receivers });
-        }
-        std::optional<XnuThreadId> queued_input_thread;
-        if (!input_preferred_thread && hid_queue.has_pending_events()) {
-            for (const auto& runtime : runtimes) {
-                const auto processor = hid_queue.pending_processor(runtime->kernel->process().pid);
-                if (!processor)
-                    continue;
-                const XnuThreadId thread { runtime->kernel->process().pid,
-                    static_cast<std::uint32_t>(*processor) };
-                const auto info = scheduler.info(thread);
-                if (info && info->state == XnuThreadState::Runnable) {
-                    queued_input_thread = thread;
-                    break;
+            if (!input_preferred_thread && hid_pending) {
+                const auto consider = [&](std::uint32_t pid, std::size_t processor) {
+                    const XnuThreadId thread { pid, static_cast<std::uint32_t>(processor) };
+                    const auto info = scheduler.info(thread);
+                    if (info && info->state == XnuThreadState::Runnable)
+                        queued_input_thread = thread;
+                };
+                if (owner) {
+                    consider(consumer->process, consumer->processor);
+                } else {
+                    for (const auto& runtime : runtimes) {
+                        const auto pid = runtime->kernel->process().pid;
+                        if (const auto processor = hid_queue.pending_processor(pid))
+                            consider(pid, *processor);
+                        if (queued_input_thread)
+                            break;
+                    }
                 }
             }
         }

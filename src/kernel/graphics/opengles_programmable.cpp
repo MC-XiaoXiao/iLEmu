@@ -101,6 +101,36 @@ namespace {
 
 } // namespace
 
+bool OpenGlesHle::can_copy_opaque_texture(const ContextState& context,
+    const GlesProgramState::Program& program) const
+{
+    if (!program.interface_profile.opaque_texture_copy || context.client_api != 2 ||
+        context.bound_samplers[0] || !program.uniform_blocks.empty() ||
+        !program.feedback_varyings.empty() || program.attributes.size() != 2)
+        return false;
+    // Adreno also reflects uniforms feeding unused vertex outputs. Validate
+    // the inputs consumed by this expression instead of the total count.
+    const auto* matrix = program.uniform_at(program.draw_uniforms.vertex_matrix);
+    const auto* transform = program.uniform_at(program.draw_uniforms.transforms[0]);
+    if (!matrix || matrix->values.size() != 16 || !transform ||
+        transform->values.size() != 4)
+        return false;
+    const auto* sampler = program.uniform_at(program.draw_uniforms.texture0);
+    if (!sampler || sampler->type != 0x8b5eU || sampler->integers.size() != 1 ||
+        sampler->integers.front() != 0)
+        return false;
+    const auto& arrays = context.vertex_arrays().generic_arrays;
+    const auto enabled = [&](const auto& location) {
+        if (!location)
+            return false;
+        const auto it = arrays.find(*location);
+        return it != arrays.end() && it->second.enabled && !it->second.divisor &&
+               !it->second.integer;
+    };
+    return enabled(program.draw_attributes.position) &&
+           enabled(program.draw_attributes.textures[0]);
+}
+
 std::optional<OpenGlesHle::ProgrammableDrawState>
 OpenGlesHle::programmable_draw_state(const ContextState& context) const
 {
@@ -134,77 +164,68 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         if (color != arrays.end())
             result.color_array = color->second;
     }
+    const auto& uniforms = program->draw_uniforms;
     for (std::size_t unit = 0; unit < result.texture_arrays.size(); ++unit) {
-        const auto suffix = std::to_string(unit);
         if (const auto* texture = array_for(attributes.textures[unit])) {
             result.texture_arrays[unit] = *texture;
         }
-        if (const auto* transform = programs_.uniform(
-                context.current_program, std::string { "texmat" } + suffix);
+        if (const auto* transform = program->uniform_at(uniforms.transforms[unit]);
             transform != nullptr && transform->values.size() >= 4U) {
             result.texture_transforms[unit] = { transform->values[0],
                 transform->values[1], transform->values[2],
                 transform->values[3] };
         } else if (const auto* scale =
-                       programs_.uniform(context.current_program,
-                           std::string { "texscale" } + suffix);
+                       program->uniform_at(uniforms.scales[unit]);
             scale != nullptr && scale->values.size() >= 2U) {
             result.texture_transforms[unit][0] = scale->values[0];
             result.texture_transforms[unit][1] = scale->values[1];
         }
     }
-    if (const auto* matrix =
-            programs_.uniform(context.current_program, "vertex_matrix");
+    if (const auto* matrix = program->uniform_at(uniforms.vertex_matrix);
         matrix != nullptr && matrix->values.size() == 16U) {
         std::array<float, 16> values;
         std::copy_n(matrix->values.begin(), values.size(), values.begin());
         result.vertex_matrix = GlesMatrix { values };
     }
 
-    const auto fragment = programs_.shader_source(
-        context.current_program, gles_abi::fragment_shader);
-    for (std::size_t unit = 0; unit < result.sampled_textures.size(); ++unit) {
-        const auto suffix = std::to_string(unit);
-        const auto sampler = std::string { "texture" } + suffix;
-        result.sampled_textures[unit] =
-            fragment.find(std::string { "sampler2D " } + sampler) !=
-                std::string_view::npos ||
-            fragment.find(std::string { "sampler2DRect " } + sampler) !=
-                std::string_view::npos;
-        result.rectangle_textures[unit] =
-            fragment.find(std::string { "sampler2DRect " } + sampler) !=
-            std::string_view::npos;
+    if (program->native_execution && program->interface_profile.opaque_texture_copy) {
+        // RGB REPLACE preserves the incoming alpha. The fragment explicitly
+        // writes one, independent of both texture alpha and vertex color.
+        result.color_array.enabled = false;
+        result.current_color[3] = 1.0F;
+        result.sampled_textures[0] = true;
+        result.texture_environments[0].mode = gles_abi::replace;
+        return result;
     }
-
-    const auto output =
-        fragment.find(program->interface_profile.fragment_output);
-    const auto expression = output == std::string_view::npos
-                                ? std::string_view { }
-                                : fragment.substr(output);
+    const auto& profile = program->interface_profile;
+    result.sampled_textures = profile.sampled_textures;
+    result.rectangle_textures = profile.rectangle_textures;
     auto& unit0 = result.texture_environments[0];
     auto& unit1 = result.texture_environments[1];
-    const auto color = std::string { program->interface_profile.color_varying };
-    if (expression.find("mix (s1, s0, function_arg)") !=
-        std::string_view::npos) {
+    using Expression = GlesProgramInterfaceProfile::TextureExpression;
+    switch (profile.texture_expression) {
+    case Expression::MixTextures:
         unit0.mode = gles_abi::replace;
         set_interpolation(unit1, true,
-            scalar_uniform(
-                programs_, context.current_program, "function_arg", 0.0F));
-    } else if (expression.find("mix (" + color + ", s0, function_arg)") !=
-               std::string_view::npos) {
+            scalar_uniform(programs_, context.current_program, "function_arg", 0.0F));
+        break;
+    case Expression::MixColor:
         set_interpolation(unit0, false,
-            scalar_uniform(
-                programs_, context.current_program, "function_arg", 0.0F));
-    } else if (expression.find(color + " * s0 * (1.0 - s1.a)") !=
-               std::string_view::npos) {
-        set_previous_times_texture_alpha(unit1, true);
-    } else if (expression.find(color + " * s0 * s1.a") !=
-               std::string_view::npos) {
-        set_previous_times_texture_alpha(unit1, false);
-    } else if (expression.find(color + " * s0.a") != std::string_view::npos) {
+            scalar_uniform(programs_, context.current_program, "function_arg", 0.0F));
+        break;
+    case Expression::InverseMask:
+    case Expression::Mask:
+        set_previous_times_texture_alpha(unit1,
+            profile.texture_expression == Expression::InverseMask);
+        break;
+    case Expression::Alpha:
         set_previous_times_texture_alpha(unit0, false);
-    } else if (expression.find("= s0") != std::string_view::npos) {
+        break;
+    case Expression::Replace:
         unit0.mode = gles_abi::replace;
+        break;
+    case Expression::Modulate:
+        break;
     }
 
     for (std::size_t index = 0; index < attributes.matrix_textures.size();
