@@ -115,7 +115,7 @@ internal fun SettingsPage(
             if (unavailable != null) "$base\n$unavailable" else base
         }
         SessionExecutor.NATIVE_A32 ->
-            "${stringResource(R.string.session_executor_native_a32)}\n${stringResource(R.string.session_executor_native_a32_supported)}\n${stringResource(R.string.session_native_scheduling)}"
+            "${stringResource(R.string.session_executor_native_a32)}\n${stringResource(R.string.session_executor_native_a32_supported)}"
     }
 
     val appearanceModes = listOf(-1, 1, 2)
