@@ -5,10 +5,10 @@
 #pragma once
 
 #include "graphics/camera_scanout.hpp"
+#include "graphics/gles_renderer.hpp"
 
 #include <algorithm>
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #include <utility>
 
@@ -20,9 +20,8 @@ struct NativeFrameSignal {
     std::mutex mutex;
     std::condition_variable available;
     std::uint64_t subscription { };
-    // Absorb brief sensor bursts while the UI is submitting a new panel.
-    // Drop stale exposures if the presenter falls more than 100 ms behind.
-    std::deque<CameraFrameSnapshot> pending;
+    // A slow panel transition must not queue old exposures behind it.
+    CameraFrameSnapshot pending;
 };
 
 // Only the native presentation thread uses the two scratch surfaces. The
@@ -71,9 +70,7 @@ public:
                         std::lock_guard lock { signal->mutex };
                         if (generation != signal->subscription)
                             return;
-                        if (signal->pending.size() == 3)
-                            signal->pending.pop_front();
-                        signal->pending.push_back(std::move(frame));
+                        signal->pending = std::move(frame);
                     }
                     signal->available.notify_one();
                 });
@@ -81,10 +78,7 @@ public:
         CameraFrameSnapshot exposure;
         {
             std::lock_guard lock { signal_->mutex };
-            if (!signal_->pending.empty()) {
-                exposure = std::move(signal_->pending.front());
-                signal_->pending.pop_front();
-            }
+            exposure = std::move(signal_->pending);
         }
         if (!exposure)
             exposure = input->acquire_latest(preview.facing);
@@ -115,8 +109,10 @@ public:
         if ((width & 1U) ||
             !ensure_surface(graphics, sensor_, input_key_, width, height) ||
             !ensure_surface(
-                graphics, composed_, output_key_, panel.width, panel.height))
+                graphics, composed_, output_key_, panel.width, panel.height)) {
+            sampled_ = { };
             return { };
+        }
         sample(*exposure, *camera, width, height);
         const HostRectangle full { 0, 0, panel.width, panel.height };
         const auto encoder = graphics.create_command_encoder();
@@ -146,15 +142,30 @@ public:
     }
 
 private:
+    struct Axis {
+        double start, end;
+        Axis reversed() const { return { 1 - end, 1 - start }; }
+        bool operator==(const Axis&) const = default;
+    };
+
+    struct SampleKey {
+        std::uint64_t sequence;
+        unsigned width, height, sensor_width, sensor_height;
+        Axis x, y;
+        bool operator==(const SampleKey&) const = default;
+    };
+    SampleKey sampled_ { };
+
     void disconnect()
     {
         subscription_.reset();
         scanout_.reset();
         sensor_.reset();
+        sampled_ = { };
         composed_.reset();
         std::lock_guard lock { signal_->mutex };
         ++signal_->subscription;
-        signal_->pending.clear();
+        signal_->pending.reset();
     }
 
     static bool ensure_surface(HostGraphicsDevice& graphics,
@@ -162,10 +173,16 @@ private:
         std::uint32_t width, std::uint32_t height)
     {
         if (!surface || surface->descriptor().width != width ||
-            surface->descriptor().height != height)
+            surface->descriptor().height != height) {
+            // The presentation thread restarts on a guest rotation. Its
+            // scratch keys survive, but a new HostSurface starts at generation
+            // one. Never compare it with the old image's upload generation.
+            if (auto* renderer = dynamic_cast<GlesRenderer*>(&graphics))
+                renderer->invalidate(key);
             surface = graphics.create_surface(
                 key, { width, height, width * 4, surface_pixel_format_bgra,
                          PerfSurfaceKind::Scanout });
+        }
         return bool(surface);
     }
 
@@ -174,10 +191,6 @@ private:
     {
         const auto& preview = camera.preview;
         const auto& src = camera.source;
-        struct Axis {
-            double start, end;
-            Axis reversed() const { return { 1 - end, 1 - start }; }
-        };
         Axis x { double(src.x) / camera.width,
             (double(src.x) + src.width) / camera.width };
         Axis y { double(src.y) / camera.height,
@@ -208,6 +221,12 @@ private:
             x = crop(x, preview.x, preview.crop_width, preview.width);
             y = crop(y, preview.y, preview.crop_height, preview.height);
         }
+        // Recompose changed controls without decoding and uploading the
+        // same exposure again. Compare the final crop in sensor coordinates.
+        const SampleKey key { frame.sequence, width, height, preview.width,
+            preview.height, x, y };
+        if (key == sampled_)
+            return;
         const auto scale = std::min(double(frame.width) / preview.width,
             double(frame.height) / preview.height);
         const auto index = [&](unsigned i, unsigned count, Axis axis,
@@ -242,6 +261,7 @@ private:
                 row_.data(), uv_.data(), pixels.first(width), false);
             pixels = pixels.subspan(width);
         }
+        sampled_ = key;
     }
 
     std::shared_ptr<NativeFrameSignal> signal_;

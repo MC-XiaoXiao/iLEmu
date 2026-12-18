@@ -1178,7 +1178,7 @@ struct SdlDisplay::Impl {
                     // Guest transitions always win. A camera exposure may only
                     // refresh a previously displayed, still leased video plane.
                     if (!presentation_draining && !queued_frame_count &&
-                        !frame_signal->pending.empty() && last_presented_frame &&
+                        frame_signal->pending && last_presented_frame &&
                         last_presented_frame->presentation_lease &&
                         last_presented_frame->presentation_lease->camera)
                         return true;
