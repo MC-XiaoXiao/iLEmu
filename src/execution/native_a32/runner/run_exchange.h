@@ -48,7 +48,7 @@ static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
  * A late answer is harmless: only this owner can send the next command. */
 static inline uint8_t *sample_slot(IlemuA32RunExchange *frames)
 {
-    return frames->request_bytes + ILEMU_A32_PAGE_SIZE;
+    return frames->request_bytes + ILEMU_A32_SLOT_EXTENSION;
 }
 
 /* Slot states 0..2 are reserved. A committed size always includes at

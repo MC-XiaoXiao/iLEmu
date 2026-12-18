@@ -668,7 +668,7 @@ static bool next_shared_run(struct Carrier *carrier)
     IlemuA32RunRepair repair;
     const bool repairing = header.opcode == ILEMU_A32_RUN_AFTER_REPAIR;
     if (repairing) {
-        // Only single-page repairs fit in the exchange. Leave the frame
+        // Only chain single-page repairs here. Leave the frame
         // unconsumed until both the RUN and the repair have succeeded.
         if (extra_bytes < sizeof(repair))
             return false;
@@ -905,7 +905,7 @@ static bool sample_svc(mcontext_t *context)
     // Reuse only the protected middle page during a serial trap. Never
     // leave the exchange mapped on return to guest instructions.
     _Static_assert(__atomic_always_lock_free(1, 0), "sample flag");
-    _Static_assert(ILEMU_A32_PAGE_SIZE + 12 + sizeof(IlemuA32Header) +
+    _Static_assert(ILEMU_A32_SLOT_EXTENSION + 12 + sizeof(IlemuA32Header) +
         sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
     if (!exchange_active || parallel_run)
         return false;

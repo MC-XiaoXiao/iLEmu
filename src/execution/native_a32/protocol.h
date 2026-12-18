@@ -12,9 +12,9 @@
 #define ILEMU_A32_ALIAS_CHANNEL_FD 4
 #define ILEMU_A32_REPLY_PIPE_FD 5
 #define ILEMU_A32_EXCHANGE_FD 6
-/* The slot layout changed without changing the backing size. Older
+/* The slot layout and backing size are versioned together. Older
  * peers must stay on the version-independent stream transport. */
-#define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V2"
+#define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V3"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
 /* Only clients accepting both HELLO sizes pass this spawn option. */
 #define ILEMU_A32_HELLO_V2_ENV "ILEMU_A32_HELLO_V2"
@@ -22,9 +22,10 @@
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
-/* The two slots meet in the middle page. Each holds a page plus RUN
- * metadata. Larger batches stay on the stream. */
-#define ILEMU_A32_SLOT_BYTES (3U * ILEMU_A32_PAGE_SIZE / 2U)
+/* The fast handoff stays within the middle page. Either slot can
+ * grow to a full read-ahead range plus RUN metadata on demand. */
+#define ILEMU_A32_SLOT_EXTENSION (ILEMU_A32_MAX_READ_AHEAD * ILEMU_A32_PAGE_SIZE)
+#define ILEMU_A32_SLOT_BYTES (ILEMU_A32_SLOT_EXTENSION + ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
 #define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(16)
