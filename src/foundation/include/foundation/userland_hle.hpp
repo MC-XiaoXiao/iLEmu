@@ -676,6 +676,15 @@ private:
     execution::RegisterCallBatch register_calls_;
     std::string register_calls_image_;
     std::map<std::uint32_t, InstalledCall> installed_calls_;
+    // Only hits with the registration's exact symbol are cached. Retain no
+    // map nodes, symbol views or handlers across a guest call.
+    struct DispatchEntry {
+        std::uint32_t address;
+        std::uint16_t id;
+        std::uint8_t prefix_arguments;
+        bool thumb;
+    };
+    std::array<DispatchEntry, 128> dispatch_cache_ { };
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
         callable_aliases_;
