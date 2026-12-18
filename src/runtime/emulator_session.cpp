@@ -659,7 +659,13 @@ void EmulatorSession::run()
             shutdown_gles_renderer();
         }
     } renderer_lifetime { gles_renderer, display_presenter.get() };
+#if defined(__ANDROID__)
+    // Create the render thread before the native control owner narrows its
+    // affinity. A spinning consumer must let its producer run concurrently.
+    enable_gles_worker_spin(native_a32 && display_presenter && gles_renderer->accelerated());
+#else
     enable_gles_worker_spin();
+#endif
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }

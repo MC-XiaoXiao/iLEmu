@@ -18,6 +18,9 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#if defined(__ANDROID__)
+#include <pthread.h>
+#endif
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
@@ -428,6 +431,9 @@ namespace {
         };
         void run()
         {
+#if defined(__ANDROID__)
+            pthread_setname_np(pthread_self(), "ilemu-gles");
+#endif
             // Driver/display initialization can take several display periods.
             // Do it with the first host graphics work, before a Guest shader
             // call has to wait for it. Reuse the same factory and worker.
@@ -873,10 +879,14 @@ void wait_gles_host_activity(std::uint64_t observed,
     else
         host_activity.wait_for(lock, timeout, changed);
 }
-void enable_gles_worker_spin()
+void enable_gles_worker_spin(bool prewarm)
 {
-    std::lock_guard lock { executor_mutex };
-    worker_spin_enabled = true;
+    {
+        std::lock_guard lock { executor_mutex };
+        worker_spin_enabled = true;
+    }
+    if (prewarm)
+        static_cast<void>(shared_executor());
 }
 void shutdown_gles_program_worker()
 {
