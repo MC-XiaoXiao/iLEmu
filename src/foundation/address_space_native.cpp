@@ -277,17 +277,27 @@ public:
         if (base <= first || base != native_page_base(base))
             return {};
         constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
-        if (sequential && permissions == unsigned(rw)) {
-            // A compositor often scans a whole resident shared surface.
-            // Never fault in a file, cross a region, or prepare a COW store.
+        const auto* demand = sequential ? memory_.find_page_locked(first) : nullptr;
+        if (demand && has_writable_aliases(*demand)) {
+            // A client can scan a compositor surface through a read-only
+            // import, including a COW view. Only install read translations
+            // for resident neighbors with the same access and backing mode.
             const auto region = memory_.vm_map_.region_at_or_after(first);
-            if (!region || region->address > first || region->permissions != rw ||
+            if (!region || region->address > first ||
+                (region->permissions != MemoryPermission::Read && region->permissions != rw) ||
                 std::uint64_t { base } + page_size > region->end)
                 return {};
             const auto* page = memory_.find_page_locked(base);
-            if (!page || !page->shared_writable || !page->backing || page->instructions ||
-                page->file_writeback_capable || page->backing->file_backed() ||
-                page->backing->has_immutable_bytes() || memory_.find_file_mapping_locked(base))
+            if (!page || !page->backing || page->instructions ||
+                page->shared_writable != demand->shared_writable ||
+                page->copy_may_observe_shared != demand->copy_may_observe_shared ||
+                page->backing == demand->backing || page->file_writeback_capable ||
+                page->backing->file_backed() || page->backing->has_immutable_bytes() ||
+                memory_.find_file_mapping_locked(base))
+                return {};
+            const auto access = page->copy_may_observe_shared
+                ? MemoryPermission::Read : region->permissions;
+            if (unsigned(access) != permissions)
                 return {};
             memory_.account_vm_access_locked(base, page_size, MemoryPermission::Read,
                 true, nullptr);

@@ -509,7 +509,8 @@ public:
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
         if (access == NativeAccess::Read && base >= low_address_limit && !alias &&
-            ((permissions == ILEMU_A32_READ && !result.page->shared_storage) ||
+            ((permissions == ILEMU_A32_READ &&
+                 (!result.page->shared_storage || result.page->external_write_token)) ||
                 permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD)) &&
             try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
