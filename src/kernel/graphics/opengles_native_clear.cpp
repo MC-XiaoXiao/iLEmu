@@ -19,6 +19,7 @@ struct OpenGlesHle::NativeClear {
     struct Work {
         std::shared_ptr<void> credit, lifetime;
         std::shared_ptr<GlesRenderer> renderer;
+        std::unique_ptr<CommandEncoder> encoder;
         std::shared_ptr<HostSurface> target, source;
         std::shared_ptr<void> source_lifetime;
         bool flip { };
@@ -48,7 +49,9 @@ struct OpenGlesHle::NativeClear {
                 output = std::move(pixels);
                 return true;
             }
-            const auto encoder = renderer->create_command_encoder();
+            if (!encoder)
+                encoder = renderer->create_command_encoder();
+            auto active = std::move(encoder);
             if (source) {
                 // Linear filtering at the center of each 2x2 sample block
                 // averages all four channels without fragment blending.
@@ -60,12 +63,12 @@ struct OpenGlesHle::NativeClear {
                 input.y *= 2;
                 input.width *= 2;
                 input.height *= 2;
-                filled = encoder && encoder->copy(source, target, input,
+                filled = active && active->copy(source, target, input,
                     rectangle, HostCompositeMode::Copy, 0xff, HostFilter::Linear,
                     flip ? HostRotation::FlipVertical : HostRotation::Identity);
                 return filled;
             }
-            filled = encoder && encoder->fill(target, rectangle, color);
+            filled = active && active->fill(target, rectangle, color);
             if (!filled) {
                 // Preserve the existing CPU fallback without a driver call
                 // from its core writeback. A stale CPU shadow still fails.
@@ -239,8 +242,22 @@ try {
         };
         if (work->target) {
             pending->previous_writer = work->target->writer();
-            pending->result =
-                enqueue_gles_surface_write(work->target, std::move(execute));
+            // A serial continuation can encode a resident rectangular fill
+            // at the idle FIFO head. Copy, allocation and busy slots stay
+            // on the worker. The continuation still observes the same ticket.
+            std::function<bool()> assist;
+            if (jit_draws_ && !work->source && GlesCopyAssist::available()) {
+                assist = [work] {
+                    auto encoder = work->renderer->create_command_encoder();
+                    if (!encoder || !encoder->can_assist_draw(
+                            nullptr, *work->target, HostCompositeMode::Copy, false))
+                        return false;
+                    work->encoder = std::move(encoder);
+                    return true;
+                };
+            }
+            pending->result = enqueue_gles_surface_write(
+                work->target, std::move(execute), {}, std::move(assist));
         } else {
             pending->result = enqueue_gles_host_work(
                 pending->result_bytes, std::move(execute));
