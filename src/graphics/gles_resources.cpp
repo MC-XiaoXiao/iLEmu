@@ -866,7 +866,6 @@ void GlesResourceStore::reset()
     next_sampler_ = 1;
     textures_.clear();
     buffers_.clear();
-    generated_textures_.clear();
     generated_buffers_.clear();
     next_texture_ = 1;
     next_buffer_ = 1;
@@ -896,7 +895,6 @@ void GlesResourceStore::inherit_state(
             buffer.mapped_length = buffer.mapped_access = 0;
         }
     }
-    generated_textures_ = parent.generated_textures_;
     generated_buffers_ = parent.generated_buffers_;
     next_texture_ = parent.next_texture_;
     next_buffer_ = parent.next_buffer_;
@@ -905,9 +903,7 @@ void GlesResourceStore::inherit_state(
 
 std::uint32_t GlesResourceStore::generate_texture()
 {
-    const auto name = next_texture_++;
-    generated_textures_.insert(name);
-    return name;
+    return next_texture_++;
 }
 
 std::uint32_t GlesResourceStore::generate_buffer()
@@ -921,7 +917,6 @@ void GlesResourceStore::ensure_texture(std::uint32_t name)
 {
     if (name == 0)
         return;
-    generated_textures_.insert(name);
     textures_.try_emplace(name).first->second.name = name;
     next_texture_ = std::max(next_texture_, name + 1U);
 }
@@ -938,7 +933,6 @@ void GlesResourceStore::ensure_buffer(std::uint32_t name)
 void GlesResourceStore::erase_texture(std::uint32_t name)
 {
     textures_.erase(name);
-    generated_textures_.erase(name);
 }
 
 void GlesResourceStore::erase_buffer(AddressSpace& memory, std::uint32_t name)
@@ -979,16 +973,13 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
         if (!source)
             continue;
         add(sizeof(*source) + 4 * sizeof(void*));
-        add(2 * sizeof(std::uint32_t) + 4 * sizeof(void*),
-            source->parameters.size());
         for (const auto& [level, image] : source->levels) {
             static_cast<void>(level);
             add(sizeof(image) + 4 * sizeof(void*));
             if (image.texels)
                 add(1, image.texels->size());
             if (content != TextureSnapshot::NativeImages || !image.host_surface ||
-                image.host_surface->gpu_generation() <=
-                    image.host_surface->cpu_generation())
+                !image.host_surface->generations().gpu_newer())
                 add(sizeof(std::uint32_t), image.pixels().size());
         }
     }
@@ -1000,22 +991,22 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
 {
     GlesResourceStore snapshot;
     for (const auto name : names) {
-        if (snapshot.has_texture(name))
-            continue;
-        const auto* source = texture(name);
+        const auto* source = name ? texture(name) : nullptr;
         if (!source)
             continue;
-        snapshot.ensure_texture(name);
-        auto& copied = *snapshot.texture(name);
+        const auto [texture_entry, inserted] = snapshot.textures_.try_emplace(name);
+        if (!inserted)
+            continue;
+        auto& copied = texture_entry->second;
+        copied.name = name;
+        snapshot.next_texture_ = std::max(snapshot.next_texture_, name + 1U);
         static_cast<TextureParameters&>(copied) = *source;
-        copied.parameters = source->parameters;
         copied.crop_rect = source->crop_rect;
         copied.target = source->target;
         for (const auto& [level, image] : source->levels) {
             const auto native = content == TextureSnapshot::NativeImages;
             if (native && image.host_surface &&
-                image.host_surface->gpu_generation() >
-                    image.host_surface->cpu_generation()) {
+                image.host_surface->generations().gpu_newer()) {
                 const auto entry = copied.levels.try_emplace(level, image.width,
                     image.height, image.internal_format,
                     std::vector<std::uint32_t> { }, image.surface_id,
@@ -1620,11 +1611,18 @@ std::uint32_t GlesResourceStore::set_texture_parameter(
         object.max_level = value;
     else if (parameter >= 0x8e42 && parameter <= 0x8e45)
         object.swizzle[parameter - 0x8e42] = value;
-    else if (parameter != gles_abi::generate_mipmap) {
+    else if (parameter == gles_abi::generate_mipmap)
+        object.generate_mipmap = value != 0;
+    else {
         if (const auto error = object.set(parameter, value))
             return error;
+        if (parameter == gles_abi::texture_min_filter)
+            object.min_filter_set = true;
+        else if (parameter == gles_abi::texture_wrap_s)
+            object.wrap_s_set = true;
+        else if (parameter == gles_abi::texture_wrap_t)
+            object.wrap_t_set = true;
     }
-    object.parameters.insert_or_assign(parameter, value);
     return gles_abi::no_error;
 }
 
@@ -1643,15 +1641,16 @@ std::uint32_t GlesResourceStore::import_surface_texture(AddressSpace& memory,
         return gles_abi::invalid_enum;
     }
     const auto host_surface = surfaces.host_surface(surface_id);
-    if (host_surface &&
-        host_surface->gpu_generation() > host_surface->cpu_generation()) {
+    const auto versions = host_surface ? host_surface->generations()
+                                       : HostSurface::Generations { };
+    if (versions.gpu_newer()) {
         TextureLevel imported;
         imported.width = backing->width;
         imported.height = backing->height;
         imported.internal_format = gles_abi::bgra_apple;
         imported.surface_id = backing->id;
         imported.revision = allocate_texture_revision();
-        imported.host_generation = host_surface->gpu_generation();
+        imported.host_generation = versions.gpu;
         imported.host_surface = host_surface;
         imported.render_target_inverted_vertical =
             render_target_inverted_vertical;
@@ -1689,9 +1688,10 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
         level->second.render_target_inverted_vertical;
     const auto [host_surface, client_written] =
         surfaces.texture_source(*level->second.surface_id);
-    if (host_surface &&
-        host_surface->gpu_generation() > host_surface->cpu_generation()) {
-        const auto generation = host_surface->gpu_generation();
+    const auto versions = host_surface ? host_surface->generations()
+                                       : HostSurface::Generations { };
+    if (versions.gpu_newer()) {
+        const auto generation = versions.gpu;
         if (level->second.host_surface == host_surface &&
             level->second.host_generation == generation &&
             level->second.width == backing->width &&
@@ -1716,7 +1716,7 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
     if (!client_written && !surface_is_yuv422(backing->pixel_format) &&
         host_surface &&
         level->second.host_surface == host_surface &&
-        level->second.host_generation == host_surface->cpu_generation() &&
+        level->second.host_generation == versions.cpu &&
         level->second.width == backing->width &&
         level->second.height == backing->height &&
         level->second.internal_format == gles_abi::bgra_apple &&

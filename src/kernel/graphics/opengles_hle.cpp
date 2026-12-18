@@ -300,11 +300,8 @@ namespace {
         if (!texture)
             return gles_abi::invalid_operation;
         const auto first = uploaded_level.value_or(0U);
-        if (uploaded_level) {
-            const auto flag = texture->parameters.find(gles_abi::generate_mipmap);
-            if (flag == texture->parameters.end() || !flag->second)
-                return gles_abi::no_error;
-        }
+        if (uploaded_level && !texture->generate_mipmap)
+            return gles_abi::no_error;
         if (!texture->levels.contains(first))
             return gles_abi::invalid_operation;
         const auto& base = texture->levels.at(first);
@@ -2009,26 +2006,33 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         if (!raster_unit.enabled)
             continue;
-        bool refresh_shared_image = false;
+        // A cache miss will validate physical page stamps in
+        // refresh_surface_texture after the writer check. Only a potential
+        // pixmap cache hit needs the (possibly full-image) scan here.
+        bool refresh = !pixmap_surface ||
+            !pixmap_surface->refreshed_textures.contains(raster_unit.texture);
         if (const auto* texture = resources_.texture(raster_unit.texture)) {
             const auto level = texture->levels.find(0U);
-            if (context->client_api == 1U && level != texture->levels.end())
-                raster_unit.base_format = level->second.base_format();
-            const auto [source, client_written] = level == texture->levels.end()
-                ? SurfaceStore::TextureSource { }
-                : level->second.surface_id
-                    ? surface_store_->texture_source(*level->second.surface_id)
-                    : SurfaceStore::TextureSource { level->second.host_surface };
-            // A retained pixmap can sample the same texture name for many
-            // draws while a separate producer rewrites its CoreSurface.
-            // The destination's reload boundary says nothing about that source.
-            if (source && level->second.surface_id) {
+            std::shared_ptr<HostSurface> source;
+            if (level != texture->levels.end()) {
                 const auto& image = level->second;
-                refresh_shared_image = client_written ||
-                    surface_is_yuv422(source->descriptor().pixel_format) ||
-                    source != image.host_surface ||
-                    image.host_generation != std::max(source->cpu_generation(),
-                        source->gpu_generation());
+                if (context->client_api == 1U)
+                    raster_unit.base_format = image.base_format();
+                if (!image.surface_id) {
+                    source = image.host_surface;
+                } else if (refresh) {
+                    source = surface_store_->host_surface(*image.surface_id);
+                } else {
+                    // A different producer can change this source independently
+                    // of the destination's reload boundary.
+                    auto shared = surface_store_->texture_source(*image.surface_id);
+                    source = std::move(shared.surface);
+                    refresh = !source || shared.client_written ||
+                        surface_is_yuv422(source->descriptor().pixel_format) ||
+                        source != image.host_surface ||
+                        image.host_generation != std::max(source->cpu_generation(),
+                            source->gpu_generation());
+                }
             }
             const auto writer = source ? source->writer() : nullptr;
             if (writer && !writer->ready()) {
@@ -2048,8 +2052,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 return;
             }
         }
-        if (refresh_shared_image || pixmap_surface == nullptr ||
-            !pixmap_surface->refreshed_textures.contains(raster_unit.texture)) {
+        if (refresh) {
             const auto refresh_error = resources_.refresh_surface_texture(
                 call.memory(), raster_unit.texture, *surface_store_);
             if (refresh_error != gles_abi::no_error) {

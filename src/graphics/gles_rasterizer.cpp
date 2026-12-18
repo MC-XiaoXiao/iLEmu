@@ -559,7 +559,7 @@ namespace {
         if (!std::isfinite(s) || !std::isfinite(t))
             return 0xffffffffU;
         const auto sampling = GlesSamplerState::from_parameters(
-            texture->parameters, unit.rectangle);
+            *texture, unit.rectangle);
         const auto coordinate = [](float value, std::uint32_t dimension,
                                     std::uint32_t wrap, bool rectangle) {
             if (rectangle)

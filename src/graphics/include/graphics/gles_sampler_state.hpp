@@ -7,12 +7,10 @@
 #pragma once
 
 #include "graphics/gles_abi.hpp"
+#include "graphics/gles_resources.hpp"
 
-#include <bit>
-#include <cmath>
 #include <compare>
 #include <cstdint>
-#include <map>
 
 namespace ilemu {
 
@@ -35,42 +33,16 @@ struct GlesSamplerState {
     }
 
     [[nodiscard]] static GlesSamplerState from_parameters(
-        const std::map<std::uint32_t, std::uint32_t>& parameters,
-        bool rectangle)
+        const GlesResourceStore::TextureParameters& texture, bool rectangle)
     {
-        GlesSamplerState result;
-        if (rectangle) {
-            result.min_filter = gles_abi::linear;
-            result.wrap_s = result.wrap_t = gles_abi::clamp_to_edge;
-        }
-        const auto read = [&](auto key, auto fallback) {
-            const auto found = parameters.find(key);
-            return found == parameters.end() ? fallback : found->second;
+        // Sampler::set validates the values before they enter the store.
+        return {
+            rectangle && !texture.min_filter_set ? gles_abi::linear : texture.min_filter,
+            texture.mag_filter,
+            rectangle && !texture.wrap_s_set ? gles_abi::clamp_to_edge : texture.wrap_s,
+            rectangle && !texture.wrap_t_set ? gles_abi::clamp_to_edge : texture.wrap_t,
+            texture.max_anisotropy,
         };
-        const auto min = read(gles_abi::texture_min_filter, result.min_filter);
-        const auto mag = read(gles_abi::texture_mag_filter, result.mag_filter);
-        if (min == gles_abi::nearest || min == gles_abi::linear ||
-            (min >= gles_abi::nearest_mipmap_nearest &&
-                min <= gles_abi::linear_mipmap_linear))
-            result.min_filter = min;
-        if (mag == gles_abi::nearest || mag == gles_abi::linear)
-            result.mag_filter = mag;
-        const auto wrap = [&](auto key, auto fallback) {
-            const auto value = read(key, fallback);
-            return value == gles_abi::repeat ||
-                           value == gles_abi::mirrored_repeat ||
-                           value == gles_abi::clamp_to_edge
-                       ? value
-                       : fallback;
-        };
-        result.wrap_s = wrap(gles_abi::texture_wrap_s, result.wrap_s);
-        result.wrap_t = wrap(gles_abi::texture_wrap_t, result.wrap_t);
-        const auto anisotropy =
-            std::bit_cast<float>(read(gles_abi::texture_max_anisotropy,
-                std::bit_cast<std::uint32_t>(1.0F)));
-        if (std::isfinite(anisotropy) && anisotropy >= 1.0F)
-            result.max_anisotropy = anisotropy;
-        return result;
     }
 };
 

@@ -6401,7 +6401,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     if (const auto* texture =
                             state.resources->texture(unit.texture)) {
                         auto sampling = GlesSamplerState::from_parameters(
-                            texture->parameters, unit.rectangle);
+                            *texture, unit.rectangle);
                         sampling.lod_bias = unit.environment.lod_bias;
                         sampler = texture_sampler(sampling);
                     }
