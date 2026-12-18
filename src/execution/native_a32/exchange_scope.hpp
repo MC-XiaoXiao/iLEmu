@@ -50,6 +50,18 @@ public:
 
     bool headless() const noexcept { return mode_ == ControlMode::Headless; }
 
+    // A cold runner and its worker manager inherit the spawning thread's
+    // affinity. Give them the helper mask before either can start.
+    template<class Spawn>
+    int spawn_runner(Spawn spawn) const
+    {
+        if (!split_ || sched_setaffinity(0, sizeof(preferred_), &preferred_))
+            return spawn();
+        const int result = spawn();
+        sched_setaffinity(0, sizeof(owner_), &owner_);
+        return result;
+    }
+
     void place_runner(pid_t pid) const noexcept
     {
         cpu_set_t allowed {};
@@ -65,6 +77,13 @@ public:
     // shared mappings, and a third helper displaces the oldest offer.
     void track(const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
     {
+        // Android can reset affinity when a cluster goes offline. Sample
+        // placement occasionally, never on every synchronous handoff.
+        if (split_ && ++exchanges_ % 256U == 0) {
+            const int cpu = sched_getcpu();
+            if (cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &owner_))
+                sched_setaffinity(0, sizeof(owner_), &owner_);
+        }
         if (latest_.lock() == slot)
             return;
         if (auto older = previous_.lock(); older && older != slot)
@@ -92,7 +111,7 @@ public:
 private:
     // Short serial bursts often end before Android migrates a woken
     // helper off an efficiency core. Keep both ends of the exchange on
-    // the faster clusters, leaving placement within them to the scheduler.
+    // the faster clusters when the allowed set has room for both.
     void select_cpus(const cpu_set_t& allowed) noexcept
     {
         unsigned capacity[CPU_SETSIZE] {};
@@ -111,22 +130,35 @@ private:
                 return;
             peak = std::max(peak, capacity[cpu]);
         }
-        cpu_set_t fast {};
+        cpu_set_t fast {}, prime {};
         for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (capacity[cpu] == peak)
+                CPU_SET(cpu, &prime);
             if (capacity[cpu] > peak / 2)
                 CPU_SET(cpu, &fast);
         }
         // Leave room for a compute peer alongside the control owner and
         // both retained helpers when the guest has multiple processors.
         const int minimum = mode_ == ControlMode::InteractiveUniprocessor ? 3 : 4;
-        if (CPU_COUNT(&fast) < minimum || CPU_EQUAL(&fast, &allowed) ||
-            sched_setaffinity(0, sizeof(fast), &fast))
+        if (CPU_COUNT(&fast) < minimum)
             return;
+        // A synchronous wake can preempt the polling owner on the same
+        // CPU. Use a distinct prime core when three fast peers remain.
+        if (CPU_COUNT(&fast) >= 4 && CPU_COUNT(&prime) == 1 &&
+            !sched_setaffinity(0, sizeof(prime), &prime)) {
+            split_ = true;
+            owner_ = prime;
+            CPU_XOR(&fast, &fast, &prime);
+        } else if (CPU_EQUAL(&fast, &allowed) || sched_setaffinity(0, sizeof(fast), &fast)) {
+            return;
+        }
         original_ = allowed;
         preferred_ = fast;
     }
 
-    cpu_set_t original_ {}, preferred_ {};
+    bool split_ {};
+    unsigned exchanges_ {};
+    cpu_set_t original_ {}, preferred_ {}, owner_ {};
 
     static void withdraw(std::weak_ptr<IlemuA32FrameSlot>& offer) noexcept
     {
