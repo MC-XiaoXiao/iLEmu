@@ -410,16 +410,13 @@ namespace mach_support {
         const KernelSharedState& state, std::uint32_t object)
     {
         const auto inflight = state.mach_inflight_send_rights.find(object);
-        const auto has_inflight =
-            inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0;
+        // A queued message, kernel hold or live task capability suffices.
+        if (inflight != state.mach_inflight_send_rights.end() && inflight->second)
+            return true;
         const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        const auto has_kernel_hold =
-            kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0;
-        return state.mach_namespaces.right_reference_count(
-                   object, xnu::ipc::Right::Send) != 0 ||
-               has_inflight || has_kernel_hold;
+        if (kernel_hold != state.mach_kernel_send_rights.end() && kernel_hold->second)
+            return true;
+        return state.mach_namespaces.has_send_rights(object);
     }
 
     bool enqueue_no_senders_notification_locked(
@@ -722,18 +719,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_memory_entries.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         // Erase the backing entry before queue teardown (see the recursion
@@ -748,18 +734,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_fileports.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         state.mach_fileports.erase(object);
@@ -770,18 +745,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_vouchers.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         state.mach_vouchers.erase(object);
@@ -989,18 +953,7 @@ namespace mach_support {
             state.iokit_connections.contains(object) ||
             state.iokit_interest_notifications.contains(object);
         if (!transient_iokit_object ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         // These objects model kernel-owned IOKit ports. Their receive right is
