@@ -18,6 +18,7 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <string>
@@ -26,12 +27,22 @@
 
 #include "foundation/address_space.hpp"
 #include "media/audio.hpp"
+#include "media/audio_input.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
 
 namespace ilemu {
 namespace {
+
+    std::mutex audio_input_mutex;
+    std::shared_ptr<AudioInput> host_audio_input;
+
+    std::shared_ptr<AudioInput> current_audio_input()
+    {
+        const std::lock_guard lock { audio_input_mutex };
+        return host_audio_input;
+    }
 
     constexpr std::string_view core_audio_image {
         "/CoreAudio.framework/CoreAudio"
@@ -317,6 +328,13 @@ namespace {
 
 } // namespace
 
+void set_host_audio_input(std::shared_ptr<AudioInput> input)
+{
+    const std::lock_guard lock { audio_input_mutex };
+    // Release the old stream after dropping the lock.
+    host_audio_input.swap(input);
+}
+
 CoreAudioHle::CoreAudioHle(UserlandHleRegistry& registry,
     std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query)
     : registry_ { registry }
@@ -489,10 +507,14 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
         use_native ? selected_native->second : selected->second;
     const auto* device =
         registration.native ? nullptr : find_device(registration.device);
+    const bool has_output = registration.output_sample_bytes != 0;
+    const bool has_input = registration.input.channels != 0;
     if ((!registration.native && device == nullptr) ||
         registration.memory == nullptr || registration.callback_return == 0 ||
-        registration.output_buffers == 0 || registration.output_samples == 0 ||
-        registration.stack == 0) {
+        (has_output &&
+            (!registration.output_buffers || !registration.output_samples)) ||
+        (has_input && !registration.input.address) ||
+        (!has_output && !has_input) || registration.stack == 0) {
         registration.running = false;
         note_schedule_change();
         return std::nullopt;
@@ -522,23 +544,49 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
 
     const auto stack_pointer = registration.stack + callback_stack_size -
                                callback_stack_argument_space;
+    bool output_ready = true;
+    if (has_output) {
+        const auto planes = registration.output_planes;
+        const auto channels = registration.native
+                                  ? registration.channel_count
+                                  : device_channel_count(device->identifier);
+        const auto plane_bytes = registration.output_sample_bytes / planes;
+        output_ready =
+            registration.memory->copy_in(registration.output_samples,
+                registration.zero_output_samples) &&
+            registration.memory->write32(registration.output_buffers, planes);
+        for (std::uint32_t i = 0; output_ready && i < planes; ++i) {
+            const auto entry = registration.output_buffers + 4U + 12U * i;
+            output_ready =
+                registration.memory->write32(entry, channels / planes) &&
+                registration.memory->write32(entry + 4U, plane_bytes) &&
+                registration.memory->write32(
+                    entry + 8U, registration.output_samples + i * plane_bytes);
+        }
+    }
+    bool input_ready = true;
+    if (has_input) {
+        auto& input = registration.input;
+        const auto source = current_audio_input();
+        const auto count =
+            source ? source->read(registration.sample_rate, input.mono) : 0U;
+        auto mono = std::span { input.mono };
+        std::ranges::fill(mono.subspan(std::min(mono.size(), count)), 0);
+        const auto pcm_size = mono.size() * input.frame_bytes * input.planes;
+        input.format.encode_mono(mono,
+            std::span { input.buffers }.last(pcm_size), input.channels,
+            input.planes > 1);
+        input_ready =
+            registration.memory->copy_in(input.address, input.buffers);
+    }
     const auto memory_ready =
-        registration.memory->copy_in(
-            registration.output_samples, registration.zero_output_samples) &&
-        registration.memory->write32(registration.output_buffers, 1U) &&
-        registration.memory->write32(registration.output_buffers + 4U,
-            registration.native ? registration.channel_count
-                                : device_channel_count(device->identifier)) &&
-        registration.memory->write32(registration.output_buffers + 8U,
-            registration.output_sample_bytes) &&
-        registration.memory->write32(
-            registration.output_buffers + 12U, registration.output_samples) &&
+        output_ready && input_ready &&
         write_timestamp(*registration.memory, registration.timestamp,
             registration.sample_time, registration.next_deadline) &&
         registration.memory->write32(
-            stack_pointer, registration.output_buffers) &&
+            stack_pointer, has_output ? registration.output_buffers : 0U) &&
         registration.memory->write32(
-            stack_pointer + 4U, registration.timestamp) &&
+            stack_pointer + 4U, has_output ? registration.timestamp : 0U) &&
         registration.memory->write32(
             stack_pointer + 8U, registration.client_data);
     if (!memory_ready) {
@@ -550,13 +598,12 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
     ScheduledIoProc callback;
     callback.process_id = registration.process_id;
     callback.native = registration.native;
-    callback.io_proc_id = registration.io_proc_id;
+    callback.io_proc_id = use_native ? selected_native->first : 0U;
     callback.processor = registration.processor;
     callback.registers[0] = registration.device;
     callback.registers[1] = registration.timestamp;
-    callback.registers[2] =
-        0; // no emulated input buffers on this output device
-    callback.registers[3] = 0;
+    callback.registers[2] = has_input ? registration.input.address : 0U;
+    callback.registers[3] = has_input ? registration.timestamp : 0U;
     callback.registers[9] = registration.thread_r9;
     callback.cthread_self = registration.cthread_self;
     callback.registers[13] = stack_pointer;
@@ -567,7 +614,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
         ((registration.callback & 1U) != 0 ? arm_thumb_state_bit : 0U);
     callback.completion = [this, process_id = registration.process_id,
                               native = registration.native,
-                              io_proc_id = registration.io_proc_id](
+                              io_proc_id = callback.io_proc_id](
                               UserlandHleCall& call) {
         complete_io_proc(call, process_id, native, io_proc_id);
     };
@@ -648,12 +695,18 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     if (!native && device == nullptr)
         return;
 
-    const auto produced =
-        call.memory().read32(registration->output_buffers + 8U).value_or(0);
+    const auto planes = registration->output_planes;
+    const auto plane_bytes = registration->output_sample_bytes / planes;
+    auto produced = plane_bytes;
+    for (std::uint32_t i = 0; produced && i < planes; ++i) {
+        produced = std::min(
+            produced, call.memory()
+                          .read32(registration->output_buffers + 8U + 12U * i)
+                          .value_or(0));
+    }
     const auto sample_bytes = registration->sample_format.bytes_per_sample();
-    const auto byte_count =
-        std::min(produced, registration->output_sample_bytes) &
-        ~(sample_bytes - 1U);
+    produced -= produced % sample_bytes;
+    const auto byte_count = produced * planes;
     AudioPlayResult result;
     std::uint32_t peak = 0;
     const auto applied_gain = native
@@ -662,7 +715,22 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     if (byte_count != 0) {
         auto bytes = std::span { registration->captured_output_samples }.first(
             byte_count);
-        if (call.memory().copy_out(registration->output_samples, bytes)) {
+        // Native IOProcs may return a separate PCM buffer for each channel.
+        // The host sink consumes interleaved samples, including short writes.
+        auto source =
+            planes == 1
+                ? bytes
+                : std::span { registration->captured_output_samples }.last(
+                      registration->output_sample_bytes);
+        if (call.memory().copy_out(registration->output_samples, source)) {
+            if (planes > 1) {
+                for (std::uint32_t i = 0; i < planes; ++i) {
+                    for (std::uint32_t j = 0; j < produced; j += sample_bytes)
+                        std::memcpy(
+                            bytes.data() + j * planes + i * sample_bytes,
+                            source.data() + i * plane_bytes + j, sample_bytes);
+                }
+            }
             const auto audible = std::any_of(bytes.begin(), bytes.end(),
                 [](std::byte value) { return value != std::byte { }; });
             const auto service_source_active =
@@ -755,9 +823,13 @@ void CoreAudioHle::stop_io_proc(UserlandHleCall& call,
     // The guest IOProc may hold render-graph locks or reader counts. Let its
     // return trampoline retire the worker once the guest has unwound them.
     call.suspend_until(
-        [this, process_id = registration.process_id,
+        [this, process_id = registration.process_id, device = registration.device,
             native = registration.native, io_proc_id = registration.io_proc_id] {
-            const auto* state = find_io_proc(process_id, native, io_proc_id);
+            const auto record = find_native_io_proc(
+                native_io_procs_, process_id, device, io_proc_id);
+            const auto* state = !native ? find_io_proc(process_id, false, 0)
+                                : record == native_io_procs_.end() ? nullptr
+                                                                   : &record->second;
             return state == nullptr || !state->in_flight || state->running;
         },
         std::move(completion));
@@ -1224,7 +1296,10 @@ void CoreAudioHle::record_native_io_proc(UserlandHleCall& call,
     registration.client_data = client_data;
     registration.memory = &call.memory();
     registration.output = &call.output();
-    native_io_procs_.emplace(io_proc_id, std::move(registration));
+    auto key = io_proc_id;
+    while (!key || native_io_procs_.contains(key))
+        key = next_native_io_proc_id_++;
+    native_io_procs_.emplace(key, std::move(registration));
     call.output().line("[coreaudio-device] native-io-proc create pid=" +
                        std::to_string(call.process_id()) +
                        " device=" + std::to_string(device) +
@@ -1241,14 +1316,17 @@ void CoreAudioHle::dispose_native_io_proc(
     UserlandHleCall& call, std::uint32_t io_proc_id, bool use_native_api)
 {
     const auto process_id = call.process_id();
-    auto* registration = find_io_proc(process_id, true, io_proc_id);
-    if (registration == nullptr || registration->device != call.argument(0)) {
+    const auto record = find_native_io_proc(
+        native_io_procs_, process_id, call.argument(0), io_proc_id);
+    if (record == native_io_procs_.end()) {
         if (use_native_api)
             call.resume_original_persistently();
         else
             call.set_return(parameter_error);
         return;
     }
+    const auto key = record->first;
+    auto* registration = &record->second;
     if (registration->disposing ||
         (registration->in_flight &&
             registration->processor == call.cpu().processor_id())) {
@@ -1257,8 +1335,8 @@ void CoreAudioHle::dispose_native_io_proc(
     }
     if (registration->starting) {
         call.suspend_until(
-            [this, process_id, io_proc_id] {
-                const auto* state = find_io_proc(process_id, true, io_proc_id);
+            [this, process_id, key] {
+                const auto* state = find_io_proc(process_id, true, key);
                 return state == nullptr || !state->starting;
             },
             [this, io_proc_id, use_native_api](UserlandHleCall& completed) {
@@ -1269,19 +1347,33 @@ void CoreAudioHle::dispose_native_io_proc(
     registration->disposing = true;
     const auto was_running = registration->running;
     stop_io_proc(call, *registration,
-        [this, io_proc_id, use_native_api, was_running](UserlandHleCall& stopped) {
+        [this, key, use_native_api, was_running](UserlandHleCall& stopped) {
             if (!use_native_api) {
-                native_io_procs_.erase(io_proc_id);
+                native_io_procs_.erase(key);
                 stopped.set_return(0);
                 return;
             }
             stopped.resume_original_persistently(
-                [this, io_proc_id, was_running](UserlandHleCall& completed) {
-                    const auto found = native_io_procs_.find(io_proc_id);
+                [this, key, was_running](UserlandHleCall& completed) {
+                    const auto found = native_io_procs_.find(key);
                     if (found == native_io_procs_.end())
                         return;
                     if (completed.argument(0) == 0) {
+                        const auto retired = found->second.device;
                         native_io_procs_.erase(found);
+                        // VirtualAudio replaces hardware IOProcs while the
+                        // aggregate device keeps its original callback and
+                        // clock. Its input scope can change in the process.
+                        for (auto& [live_key, live] : native_io_procs_) {
+                            if (live.process_id != completed.process_id() ||
+                                live.device == retired || !live.running ||
+                                !live.channel_count || live.starting ||
+                                live.disposing)
+                                continue;
+                            live.starting = true;
+                            return query_native_io_format(completed, live_key,
+                                NativeFormatQuery::InputStream);
+                        }
                     } else {
                         found->second.running = was_running;
                         found->second.disposing = false;
@@ -1511,18 +1603,9 @@ void CoreAudioHle::stop_io(UserlandHleCall& call)
     const auto device_id = call.argument(0);
     if (find_device(device_id) == nullptr) {
         trace_native_io_entry(call);
-        auto registration = native_io_procs_.find(call.argument(1));
-        if (registration == native_io_procs_.end()) {
-            registration = std::find_if(native_io_procs_.begin(),
-                native_io_procs_.end(), [&](const auto& entry) {
-                    return entry.second.process_id == call.process_id() &&
-                           entry.second.device == device_id &&
-                           entry.second.callback == call.argument(1);
-                });
-        }
+        const auto registration = find_native_io_proc(native_io_procs_,
+            call.process_id(), device_id, call.argument(1), true);
         if (registration == native_io_procs_.end() ||
-            registration->second.process_id != call.process_id() ||
-            registration->second.device != device_id ||
             registration->second.disposing) {
             set_native_io_result(call, parameter_error);
             return;

@@ -4,6 +4,7 @@
 
 #include "graphics/gles_frame_draw.hpp"
 
+#include "graphics/camera_scanout.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_resources.hpp"
@@ -11,12 +12,65 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
 namespace ilemu {
 namespace {
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
+    // A later fixed-pipeline draw may add a focus reticle, toolbar or
+    // translucent control over a GL camera image. Keep its original pixels.
+    // Unknown projections or broad masks invalidate live sampling entirely.
+    std::shared_ptr<const CameraScanout> preserve_camera_controls(
+        const CameraScanout& camera, std::span<const GlesRasterVertex> vertices,
+        std::uint32_t mode, const GlesRasterState& raster)
+    {
+        if (mode != gles_abi::triangles || vertices.size() % 3 ||
+            !raster.render_target_inverted_vertical || raster.viewport_x ||
+            raster.viewport_y || camera.preview.lease.expired())
+            return { };
+        const auto& region = camera.destination;
+        auto result = std::make_shared<CameraScanout>(camera);
+        const auto width = float(raster.viewport_width);
+        const auto height = float(raster.viewport_height);
+        for (; !vertices.empty(); vertices = vertices.subspan(3)) {
+            float left = width, right = 0, top = height, bottom = 0;
+            for (const auto& vertex : vertices.first(3)) {
+                const auto& p = vertex.position;
+                if (!(p[3] > 0))
+                    return { };
+                const auto x = (p[0] / p[3] + 1) * width * 0.5F;
+                const auto y = (p[1] / p[3] + 1) * height * 0.5F;
+                if (!std::isfinite(x) || !std::isfinite(y))
+                    return { };
+                left = std::min(left, x);
+                right = std::max(right, x);
+                top = std::min(top, y);
+                bottom = std::max(bottom, y);
+            }
+            left = std::max(std::floor(left), float(region.x));
+            right = std::min(
+                std::ceil(right), float(region.x) + float(region.width));
+            top = std::max(std::floor(top), float(region.y));
+            bottom = std::min(
+                std::ceil(bottom), float(region.y) + float(region.height));
+            if (left >= right || top >= bottom)
+                continue;
+            const HostRectangle bounds { int(left), int(top),
+                unsigned(right - left), unsigned(bottom - top) };
+            if (std::ranges::find(result->controls, bounds) !=
+                result->controls.end())
+                continue;
+            if (result->controls.size() >= 24 ||
+                std::uint64_t(bounds.width) * bounds.height * 2 >=
+                    std::uint64_t(region.width) * region.height)
+                return { };
+            result->controls.push_back(bounds);
+        }
+        return result;
+    }
+
     auto textures(const GlesRasterState& raster)
     {
         std::array<std::uint32_t, gles_abi::texture_unit_count> names { };
@@ -186,7 +240,12 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
                     !renderer->draw(state->frame, state->target, state->vertices,
                         state->mode, state->raster))
                     return false;
-                static_cast<void>(state->frame.host_surface->mark_gpu_write());
+                auto& surface = *state->frame.host_surface;
+                const auto camera = surface.camera_scanout();
+                static_cast<void>(surface.mark_gpu_write());
+                if (camera)
+                    surface.set_camera_scanout(preserve_camera_controls(
+                        *camera, state->vertices, state->mode, state->raster));
                 return true;
             }
             if (state->source) {

@@ -297,6 +297,7 @@ namespace {
                 AudioHardwareProfile::CodecBasebandVoiceRoutingSpeakerProtection,
             .camera = {
                 .isp_generation = CameraIspGeneration::H4,
+                .sensors = CameraSensorPair::Imx149Ov9760,
                 .iokit_service_class = "AppleH4CamIn",
                 .back_present = true,
                 .front_present = true,

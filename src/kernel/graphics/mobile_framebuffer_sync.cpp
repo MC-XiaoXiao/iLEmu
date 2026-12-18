@@ -300,6 +300,11 @@ void MobileFramebufferHle::submit_layers(UserlandHleCall& call)
                 call.memory().observe_mapping(
                     backing->base, backing->allocation_size) });
         }
+        // Mirror the native compositor's video-under-graphics plane order.
+        std::stable_partition(pending->entries.begin(), pending->entries.end(),
+            [](const SoftwareSubmission::Entry& entry) {
+                return surface_is_nv12(entry.format);
+            });
         pending->bytes =
             (count + display_->width()) * sizeof(std::uint32_t) +
             sizeof(SoftwareSubmission) +

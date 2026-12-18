@@ -41,15 +41,33 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
             prefs.edit().putBoolean("locationPermissionRequested", true).apply()
             permission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)); return
         }
-        if (arguments.firstOrNull() == "boot" &&
-            AppSettings(activity).useHostCamera &&
-            activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED &&
-            !prefs.getBoolean("cameraPermissionRequested", false)) {
-            pendingArguments = arguments
-            pendingId = id
-            prefs.edit().putBoolean("cameraPermissionRequested", true).apply()
-            permission.launch(arrayOf(Manifest.permission.CAMERA))
-            return
+        if (arguments.firstOrNull() == "boot" && AppSettings(activity).useHostCamera) {
+            val hasCamera = activity.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            val requestCamera = !hasCamera && !prefs.getBoolean("cameraPermissionRequested", false)
+            // Existing installations may already have camera access. Ask once
+            // for audio independently and keep silent capture on denial.
+            val requestAudio = (hasCamera || requestCamera) &&
+                activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED &&
+                !prefs.getBoolean("cameraAudioPermissionRequested", false)
+            if (requestCamera || requestAudio) {
+                pendingArguments = arguments
+                pendingId = id
+                val permissions = mutableListOf<String>()
+                val edit = prefs.edit()
+                if (requestCamera) {
+                    permissions.add(Manifest.permission.CAMERA)
+                    edit.putBoolean("cameraPermissionRequested", true)
+                }
+                if (requestAudio) {
+                    permissions.add(Manifest.permission.RECORD_AUDIO)
+                    edit.putBoolean("cameraAudioPermissionRequested", true)
+                }
+                edit.apply()
+                permission.launch(permissions.toTypedArray())
+                return
+            }
         }
         preparing = true
         activity.lifecycleScope.launch {

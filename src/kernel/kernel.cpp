@@ -423,7 +423,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     , system_configuration_hle_ { userland_hle_ }
     , darwin_notify_state_hle_ { userland_hle_ }
     , audio_toolbox_hle_ { userland_hle_ }
-    , core_media_hle_ { userland_hle_ }
+    , core_media_hle_ { userland_hle_,
+        [this](std::uint32_t luma, unsigned width, unsigned height) {
+            return surface_store_->camera_source_at(luma, width, height);
+        } }
     , core_audio_hle_ { userland_hle_, audio_service_,
         [this]() -> std::optional<CoreAudioHle::CallbackThreadLayout> {
             const auto& registration = pthread_runtime_.registration();
@@ -690,6 +693,20 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             }
             call.resume_original_persistently();
         };
+    // Loading the photo library holds an optional suspension assertion.
+    // Without a reply from the assertion service SBS waits indefinitely
+    // on the UI thread. Decline this short-lived self assertion only.
+    userland_hle_.register_function(
+        "/SpringBoardServices.framework/SpringBoardServices",
+        "_SBSProcessAssertionCreateForPID", [](UserlandHleCall& call) {
+            if (call.argument(1) == call.process_id() && call.argument(2) == 1 &&
+                call.argument(3) == 4 && call.objc_string_argument(4, 64) ==
+                    "com.apple.mobileslideshow.loaddatabase") {
+                call.set_return(0);
+                return;
+            }
+            call.resume_original_persistently();
+        });
     userland_hle_.register_function(
         "/BackBoardServices.framework/BackBoardServices",
         "_BKSHIDServicesSetDeviceInterfaceOrientation",

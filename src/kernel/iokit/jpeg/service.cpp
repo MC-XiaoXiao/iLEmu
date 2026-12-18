@@ -14,28 +14,29 @@
 #include <utility>
 
 #include "foundation/address_space.hpp"
+#include "graphics/surface_store.hpp"
 #include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_shared_state.hpp"
 #include "media/jpeg_decoder.hpp"
 #include "media/jpeg_encoder.hpp"
-#include "kernel/kernel_shared_state.hpp"
-#include "graphics/surface_store.hpp"
 
 namespace ilemu::kernel_iokit::jpeg {
 namespace {
 
-    // The base encode ABI ends at height. The extended layout appends
-    // a packed YUV format word. Replies mirror the caller's layout.
     constexpr std::size_t base_request_size = 0x24U;
     constexpr std::size_t extended_request_size = 0x28U;
-    constexpr std::size_t source_surface_offset = 4U;
-    constexpr std::size_t source_size_offset = 8U;
-    constexpr std::size_t destination_surface_offset = 16U;
-    constexpr std::size_t destination_size_offset = 20U;
-    constexpr std::size_t encoded_size_offset = 24U;
-    constexpr std::size_t width_offset = 28U;
-    constexpr std::size_t height_offset = 32U;
-    constexpr std::size_t format_offset = 36U;
-    constexpr std::array<std::uint32_t, 2> packed_yuv422_formats { 4U, 5U };
+    constexpr std::size_t ios4_request_size = 0x2cU;
+    constexpr std::size_t h1_request_size = 0x58U;
+    constexpr std::uint32_t jpeg_format = surface_fourcc('J', 'P', 'E', 'G');
+    constexpr std::uint32_t io_return_overrun = 0xe00002e8U;
+
+    struct Request {
+        std::uint32_t source_id, source_size;
+        std::uint32_t destination_id, destination_size;
+        std::uint32_t width, height;
+        std::uint32_t x { }, y { };
+        int quality { 90 };
+    };
 
     bool contains(std::span<const std::byte> matching, std::string_view value)
     {
@@ -44,12 +45,6 @@ namespace {
                        return std::to_integer<unsigned char>(byte) ==
                               static_cast<unsigned char>(character);
                    }) != matching.end();
-    }
-
-    bool supports_packed_yuv422(std::uint32_t format)
-    {
-        return std::ranges::find(packed_yuv422_formats, format) !=
-               packed_yuv422_formats.end();
     }
 
     std::uint32_t read_word(
@@ -72,49 +67,151 @@ namespace {
         }
     }
 
-    MethodResult decode_surface(AddressSpace& memory, SurfaceStore& surfaces,
-        std::span<const std::byte> input)
+    std::optional<Request> parse_request(
+        Selector method, std::span<const std::byte> input)
     {
-        // The decoder receives an opaque JPEG allocation. The size word
-        // used by the encoder is zero, and offset 24 is not a guest buffer.
-        const auto source =
-            surfaces.find(read_word(input, source_surface_offset));
-        const auto target =
-            surfaces.find(read_word(input, destination_surface_offset));
-        const auto width = read_word(input, width_offset);
-        const auto height = read_word(input, height_offset);
-        const auto capacity = read_word(input, destination_size_offset);
-        const auto row_bytes = static_cast<std::uint64_t>(width) * 2U;
-        if (!source || !target || read_word(input, source_size_offset) != 0 ||
-            source->pixel_format != surface_fourcc('J', 'P', 'E', 'G') ||
-            source->width || source->height || source->bytes_per_row ||
-            source->allocation_size == 0 ||
-            source->allocation_size > maximum_jpeg_input_bytes ||
-            !surface_is_yuv422(target->pixel_format) || !width || !height ||
-            (width & 1U) || width != target->width ||
-            height != target->height || row_bytes > target->bytes_per_row ||
-            capacity > target->allocation_size)
+        const bool compact = input.size() == h1_request_size;
+        Request request { };
+        if (compact) {
+            // JPEGH1 and Celestial (iOS 5/6) pass two IOSurface ID/size
+            // pairs. Unlike the older ABI there are no address words.
+            request = { read_word(input, 0), read_word(input, 4),
+                read_word(input, 8), read_word(input, 12), read_word(input, 20),
+                read_word(input, 24) };
+            if (method == Selector::EncodeSurface) {
+                request.x = read_word(input, 36);
+                request.y = read_word(input, 40);
+            }
+        } else {
+            if (input.size() == extended_request_size &&
+                method == Selector::EncodeSurface) {
+                const auto format = read_word(input, 36);
+                if (format != 4 && format != 5)
+                    return std::nullopt;
+            } else if (input.size() != base_request_size &&
+                       input.size() != ios4_request_size) {
+                return std::nullopt;
+            }
+            if (read_word(input, 0) || read_word(input, 12))
+                return std::nullopt;
+            request = { read_word(input, 4), read_word(input, 8),
+                read_word(input, 16), read_word(input, 20),
+                read_word(input, 28), read_word(input, 32) };
+        }
+
+        if (method == Selector::EncodeSurface &&
+            (compact || input.size() == ios4_request_size)) {
+            // Approximate the driver's seven quantization presets.
+            // Celestial retries with the next lower index on overrun.
+            constexpr std::array quality { 10, 20, 35, 55, 80, 90, 95 };
+            const auto index = read_word(input, compact ? 28 : 36);
+            if (index >= quality.size())
+                return std::nullopt;
+            request.quality = quality[index];
+        }
+        return request;
+    }
+
+    bool is_jpeg_buffer(const SurfaceStore::Backing& surface)
+    {
+        return surface.pixel_format == jpeg_format && !surface.width &&
+               !surface.height && !surface.bytes_per_row;
+    }
+
+    MethodResult decode_surface(AddressSpace& memory, SurfaceStore& surfaces,
+        const Request& request, const SurfaceStore::Backing& source,
+        const SurfaceStore::Backing& target, std::size_t request_size)
+    {
+        // iOS 4.0 leaves the compressed input size zero, while 4.3 and
+        // later supply IOSurfaceGetAllocSize.
+        const auto size =
+            request_size == base_request_size ||
+                    (request_size == ios4_request_size && !request.source_size)
+                ? source.allocation_size
+                : request.source_size;
+        const auto width = request.width;
+        const auto height = request.height;
+        if (!is_jpeg_buffer(source) ||
+            (request_size == base_request_size && request.source_size) ||
+            !size || size > maximum_jpeg_input_bytes || width != target.width ||
+            height != target.height)
             return { iokit_abi::bad_argument, { } };
 
-        const auto extent =
-            static_cast<std::uint64_t>(height - 1U) * target->bytes_per_row +
-            row_bytes;
-        if (extent > capacity ||
-            !memory.accessible(target->base, static_cast<std::size_t>(extent),
+        std::uint64_t extent = target.allocation_size;
+        if (surface_is_yuv422(target.pixel_format)) {
+            const auto row_bytes = static_cast<std::uint64_t>(width) * 2U;
+            if ((width & 1U) || row_bytes > target.bytes_per_row)
+                return { iokit_abi::bad_argument, { } };
+            extent =
+                static_cast<std::uint64_t>(height - 1U) * target.bytes_per_row +
+                row_bytes;
+        } else if (request_size == base_request_size || !target.valid_nv12()) {
+            return { iokit_abi::bad_argument, { } };
+        }
+        if (extent > request.destination_size ||
+            !memory.accessible(target.base, static_cast<std::size_t>(extent),
                 MemoryPermission::Write))
             return { iokit_abi::bad_argument, { } };
 
-        const auto bytes =
-            memory.read_bytes(source->base, source->allocation_size);
+        const auto bytes = memory.read_bytes(source.base, size);
         if (!bytes)
             return { iokit_abi::bad_argument, { } };
         const auto pixels = decode_jpeg_argb(*bytes, width, height);
         if (!pixels)
             return { iokit_abi::unsupported, { } };
-        if (!surfaces.write_argb(memory, target->id, *pixels))
+        if (!surfaces.write_argb(memory, target.id, *pixels))
             return { iokit_abi::bad_argument, { } };
-        return { iokit_abi::success,
-            std::vector<std::byte>(base_request_size) };
+        return { iokit_abi::success, std::vector<std::byte>(request_size) };
+    }
+
+    MethodResult encode_surface(AddressSpace& memory, SurfaceStore& surfaces,
+        const Request& request, const SurfaceStore::Backing& source,
+        const SurfaceStore::Backing& target, std::size_t request_size)
+    {
+        const bool h1 = request_size == h1_request_size;
+        const auto width = request.width;
+        const auto height = request.height;
+        const auto count =
+            static_cast<std::uint64_t>(source.width) * source.height;
+        if (count > 8U * 1024U * 1024U)
+            return { iokit_abi::unsupported, { } };
+        const bool iosurface = h1 || request_size == ios4_request_size;
+        if (iosurface) {
+            if (!is_jpeg_buffer(target) ||
+                (!surface_is_yuv422(source.pixel_format) &&
+                    !source.valid_nv12()) ||
+                request.source_size != source.allocation_size ||
+                width > source.width || height > source.height ||
+                request.x > source.width - width ||
+                request.y > source.height - height)
+                return { iokit_abi::bad_argument, { } };
+        } else if ((request_size == base_request_size &&
+                       !surface_is_yuv422(source.pixel_format)) ||
+                   source.width != width || source.height != height ||
+                   count * 2U > request.source_size) {
+            return { iokit_abi::bad_argument, { } };
+        }
+
+        const auto pixels = surfaces.read_argb(memory, source.id);
+        if (!pixels || pixels->size() != count)
+            return { iokit_abi::bad_argument, { } };
+        const auto first = std::size_t(request.y) * source.width + request.x;
+        const auto length = std::size_t(height - 1U) * source.width + width;
+        const auto encoded =
+            encode_jpeg_argb(std::span { *pixels }.subspan(first, length),
+                width, height, request.quality, source.width);
+        if (!encoded)
+            return { iokit_abi::unsupported, { } };
+        if (encoded->size() > request.destination_size)
+            return { iosurface ? io_return_overrun : iokit_abi::no_memory,
+                { } };
+        if (!surfaces.write_bytes(memory, target.id, *encoded))
+            return { iokit_abi::no_memory, { } };
+
+        std::vector<std::byte> output(request_size);
+        write_word(output, h1 ? 16U : 24U,
+            static_cast<std::uint32_t>(encoded->size()));
+        return { iokit_abi::success, std::move(output) };
     }
 
     bool owns_jpeg_connection_locked(const KernelSharedState& state,
@@ -149,13 +246,13 @@ std::uint32_t ensure_service_locked(
     state.jpeg_accelerator_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
     state.mach_queues.try_emplace(object);
-    state.iokit_services.emplace(object,
-        KernelSharedState::IOKitService { std::string { service_class },
-            { "IOService" }, { },
-            "IOService:/IOPlatformExpertDevice/" +
-                std::string { service_class },
-            platform_expert_object,
-            KernelSharedState::IOKitUserClientKind::JpegAccelerator });
+    state.iokit_services.emplace(
+        object, KernelSharedState::IOKitService { std::string { service_class },
+                    { "IOService" }, { },
+                    "IOService:/IOPlatformExpertDevice/" +
+                        std::string { service_class },
+                    platform_expert_object,
+                    KernelSharedState::IOKitUserClientKind::JpegAccelerator });
     return object;
 }
 
@@ -183,59 +280,23 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     }
     if (method != Selector::EncodeSurface && method != Selector::DecodeSurface)
         return MethodResult { iokit_abi::unsupported, { } };
-    const auto request_size = inband_input.size();
-    if (surfaces == nullptr ||
-        (request_size != base_request_size &&
-            (method != Selector::EncodeSurface ||
-                request_size != extended_request_size)) ||
-        inband_output_capacity < request_size ||
-        read_word(inband_input, 0U) != 0U ||
-        read_word(inband_input, 12U) != 0U ||
-        (request_size == extended_request_size &&
-            !supports_packed_yuv422(read_word(inband_input, format_offset)))) {
+    const auto request = parse_request(method, inband_input);
+    if (!surfaces || !request || inband_output_capacity < inband_input.size() ||
+        !request->width || !request->height ||
+        request->source_id == request->destination_id)
         return MethodResult { iokit_abi::bad_argument, { } };
-    }
 
-    if (method == Selector::DecodeSurface)
-        return decode_surface(memory, *surfaces, inband_input);
-
-    const auto source_id = read_word(inband_input, source_surface_offset);
-    const auto destination_id =
-        read_word(inband_input, destination_surface_offset);
-    const auto source = surfaces->find(source_id);
-    const auto destination = surfaces->find(destination_id);
-    const auto width = read_word(inband_input, width_offset);
-    const auto height = read_word(inband_input, height_offset);
-    const auto source_size = read_word(inband_input, source_size_offset);
-    const auto destination_size =
-        read_word(inband_input, destination_size_offset);
-    const auto expected_source_size =
-        static_cast<std::uint64_t>(width) * height * 2U;
-    if (!source || !destination || width == 0U || height == 0U ||
-        (request_size == base_request_size &&
-            !surface_is_yuv422(source->pixel_format)) ||
-        source->width != width || source->height != height ||
-        expected_source_size > source_size ||
-        source_size > source->allocation_size ||
-        destination_size > destination->allocation_size) {
+    const auto source = surfaces->find(request->source_id);
+    const auto destination = surfaces->find(request->destination_id);
+    if (!source || !destination ||
+        request->source_size > source->allocation_size ||
+        request->destination_size > destination->allocation_size)
         return MethodResult { iokit_abi::bad_argument, { } };
-    }
 
-    const auto pixels = surfaces->read_argb(memory, source_id);
-    if (!pixels)
-        return MethodResult { iokit_abi::bad_argument, { } };
-    const auto encoded = encode_jpeg_argb(*pixels, width, height);
-    if (!encoded)
-        return MethodResult { iokit_abi::unsupported, { } };
-    if (encoded->size() > destination_size ||
-        !surfaces->write_bytes(memory, destination_id, *encoded)) {
-        return MethodResult { iokit_abi::no_memory, { } };
-    }
-
-    std::vector<std::byte> output(request_size);
-    write_word(output, encoded_size_offset,
-        static_cast<std::uint32_t>(encoded->size()));
-    return MethodResult { iokit_abi::success, std::move(output) };
+    const auto handler =
+        method == Selector::DecodeSurface ? decode_surface : encode_surface;
+    return handler(memory, *surfaces, *request, *source, *destination,
+        inband_input.size());
 }
 
 } // namespace ilemu::kernel_iokit::jpeg

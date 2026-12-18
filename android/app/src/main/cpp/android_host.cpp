@@ -21,6 +21,7 @@
 #include "host/ffmpeg_audio_decoder.hpp"
 #include "host/native_gles.hpp"
 #include "host/resource_usage.hpp"
+#include "host/video_encoder.hpp"
 
 namespace ilemu {
 namespace {
@@ -93,7 +94,11 @@ void AndroidHost::run_guest_control(bool jit_control_input,
 std::shared_ptr<CameraInput> AndroidHost::camera() { return android_camera(); }
 std::shared_ptr<SensorInput> AndroidHost::sensors() { return android_sensors(); }
 
-void AndroidHost::initialize_graphics() { register_native_gles_renderer(); }
+void AndroidHost::initialize_graphics()
+{
+    register_native_gles_renderer();
+    register_host_video_encoder();
+}
 
 std::unique_ptr<DisplayPresenter> AndroidHost::create_display(
     const DeviceModel& device)

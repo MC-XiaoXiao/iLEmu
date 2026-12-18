@@ -66,9 +66,8 @@ void CoreSurfaceHle::complete_buffer_release(
     if (buffer.references == 0) {
         const auto client = buffer.client;
         const auto id = buffer.id;
-        const auto mapping_base = buffer.imported_mapping_base;
-        const auto mapping_size = buffer.imported_mapping_size;
-        const auto mapping_token = buffer.imported_mapping_lease_token;
+        const auto base = buffer.base;
+        const auto size = buffer.allocation_size;
         const auto indexed = clients_by_id_.find({ id, buffer.transport });
         if (indexed != clients_by_id_.end() && indexed->second == client)
             clients_by_id_.erase(indexed);
@@ -76,8 +75,15 @@ void CoreSurfaceHle::complete_buffer_release(
         // The shared publication's pre-admitted renderer owner posts bounded
         // worker retirement; removing this store reference never waits for GPU.
         surfaces_->release(id);
-        release_imported_mapping(
-            call.memory(), mapping_base, mapping_size, mapping_token);
+        const auto other = clients_by_id_.lower_bound({ id, { } });
+        if (other == clients_by_id_.end() || other->first.first != id) {
+            if (surfaces_->find(id)) {
+                // An independent graphics client still uses the local address.
+                deferred_mapping_releases_[id] = { base, size };
+            } else {
+                update_mapping_references(call.memory(), id, base, size, false);
+            }
+        }
         if (client_mapping_live)
             recycle_client_buffer(client, abi);
     }

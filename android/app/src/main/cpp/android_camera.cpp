@@ -18,7 +18,7 @@ using namespace ilemu;
 struct Receiver {
     JavaVM* vm { };
     jobject host { };
-    jmethodID open { }, close { }, still { };
+    jmethodID open { }, close { }, still { }, prepare { };
 };
 std::mutex receiver_mutex;
 Receiver receiver;
@@ -76,13 +76,16 @@ std::span<const std::uint8_t> plane(JNIEnv* env, jobject buffer)
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
-    JNIEnv* env, jobject host)
+    JNIEnv* env, jobject host, jboolean microphone_allowed)
 {
     Receiver next;
     if (env->GetJavaVM(&next.vm) != JNI_OK)
         return;
     const auto cls = env->GetObjectClass(host);
     if (!cls)
+        return;
+    next.prepare = env->GetMethodID(cls, "prepareStream", "(IIII)V");
+    if (!next.prepare)
         return;
     next.open = env->GetMethodID(cls, "openStream", "(IIII)V");
     if (!next.open)
@@ -103,6 +106,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
         receiver = next;
     }
     auto controller = std::make_shared<CameraStreamController>();
+    controller->on_prepare_stream = [](CameraFacing f, CameraStreamConfig config) {
+        invoke(&Receiver::prepare, f, config.width, config.height, config.fps);
+    };
     controller->on_open_stream = [](CameraFacing f, CameraStreamConfig config) {
         invoke(&Receiver::open, f, config.width, config.height, config.fps);
     };
@@ -113,6 +119,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
         invoke(&Receiver::still, f, w, h);
     };
     android_camera()->set_controller(std::move(controller));
+    enable_camera_microphone(microphone_allowed == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_detach(
@@ -125,6 +132,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_detach(
         env->DeleteGlobalRef(receiver.host);
         receiver = { };
     }
+    enable_camera_microphone(false);
     android_camera()->reset();
 }
 

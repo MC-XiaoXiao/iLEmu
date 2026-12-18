@@ -39,9 +39,26 @@ struct CameraStreamController {
     std::function<void(CameraFacing, CameraStreamConfig)> on_open_stream;
     std::function<void(CameraFacing)> on_close_stream;
     std::function<void(CameraFacing, unsigned, unsigned)> on_request_still;
+    std::function<void(CameraFacing, CameraStreamConfig)> on_prepare_stream;
 };
 
 class CameraStreamLease;
+class CameraInput;
+
+// A weak reference to the sensor behind an ISP buffer. A video consumer
+// must never extend the stream past the guest's Stop or lens switch.
+struct CameraPreview {
+    std::weak_ptr<CameraInput> input;
+    std::weak_ptr<CameraStreamLease> lease;
+    CameraFacing facing;
+    unsigned rotation;
+    bool mirror;
+    unsigned width, height;
+    // Source region before the preview blit (including stabilization margins).
+    unsigned x { }, y { }, crop_width { }, crop_height { };
+    std::uint64_t timestamp_ns { };
+};
+
 class CameraInput {
 public:
     CameraInput();
@@ -59,7 +76,14 @@ public:
     // Invalidate only on physical close, not a debounced lease release.
     void clear_frames(CameraFacing, bool failed = false);
     [[nodiscard]] bool stream_failed(CameraFacing) const;
+    // Runs on the producer thread. Releasing the subscription does not
+    // join an in-flight callback.
+    using FrameHandler = std::function<void(CameraFrameSnapshot)>;
+    [[nodiscard]] std::shared_ptr<void> subscribe(CameraFacing, FrameHandler);
     [[nodiscard]] CameraFrameSnapshot acquire_latest(CameraFacing) const;
+    // A sensor power-up hint may prepare an idle device, but does not
+    // authorize capture or count as an active stream.
+    void prepare_stream(CameraFacing, CameraStreamConfig);
     [[nodiscard]] std::shared_ptr<CameraStreamLease> acquire_stream(
         CameraFacing, CameraStreamConfig);
     // A continuous high-resolution stream can satisfy this hint directly.

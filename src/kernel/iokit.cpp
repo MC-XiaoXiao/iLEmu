@@ -1154,9 +1154,12 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         resolved_object = resolve_task_name_locked(shared_state, process.pid, remote_port);
     }
     const auto remote_object = *resolved_object;
+    const bool async_method = message_id ==
+        static_cast<std::uint32_t>(iokit_abi::Message::ConnectAsyncMethod);
     if (remote_object == xnu::ipc::null_name) {
-        if (message_id == static_cast<std::uint32_t>(
-                              iokit_abi::Message::ConnectSetNotificationPort) ||
+        if (async_method ||
+            message_id == static_cast<std::uint32_t>(
+                iokit_abi::Message::ConnectSetNotificationPort) ||
             message_id ==
                 static_cast<std::uint32_t>(iokit_abi::Message::ConnectMethod)) {
             output.write("[iokit] invalid-connection pid=" +
@@ -1773,6 +1776,19 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     });
             if (service != shared_state.iokit_services.end()) {
                 entry_object = service->first;
+            } else if (path == "IODeviceTree:/arm-io/isp" &&
+                       shared_state.camera_profile.back_present) {
+                // MobileGestalt reads four-byte device-tree cells. Host
+                // permissions affect frame delivery, not guest capabilities.
+                entry_object = shared_state.allocate_mach_object();
+                static_cast<void>(shared_state.mach_port_objects.create(entry_object));
+                shared_state.mach_queues.try_emplace(entry_object);
+                shared_state.iokit_services.emplace(entry_object,
+                    KernelSharedState::IOKitService { "IORegistryEntry", {},
+                        { { "camera-rear", uint32_data_property(1) },
+                            { "camera-front", uint32_data_property(
+                                  shared_state.camera_profile.front_present) } },
+                        path });
             } else if (path == "IODeviceTree:/chosen") {
                 // MobileGestalt reads an eight-byte CFData here to derive
                 // UniqueDeviceID on newer boards. Keep the virtual chip
@@ -2437,13 +2453,14 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         return write_reply(memory, message_address, reply);
     }
 
-    if (message_id ==
-        static_cast<std::uint32_t>(iokit_abi::Message::ConnectMethod)) {
+    if (async_method || message_id ==
+            static_cast<std::uint32_t>(iokit_abi::Message::ConnectMethod)) {
         std::uint32_t decode_error = 0;
-        const auto request = ConnectMethodCodec::read(memory, message_address,
+        auto request = ConnectMethodCodec::read(memory, message_address,
             send_size, shared_state.darwin_version, decode_error,
-            native_call && native_call->connection == remote_port
-                    ? native_call : nullptr);
+            !async_method && native_call && native_call->connection == remote_port
+                ? native_call : nullptr,
+            async_method);
         if (!request) {
             if (decode_error != darwin::mig::bad_arguments)
                 return decode_error;
@@ -2452,6 +2469,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         }
         using Kind = KernelSharedState::IOKitUserClientKind;
         std::optional<Kind> kind;
+        std::uint32_t wake_port = 0;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
             kind = connection_user_client_kind_locked(shared_state, remote_object);
@@ -2459,6 +2477,22 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 return ConnectMethodCodec::write_error(memory, message_address,
                     local_port, message_id, receive_size,
                     iokit_abi::bad_argument);
+            if (async_method) {
+                // A MAKE_SEND descriptor requires the caller's receive
+                // right. As in is_io_connect_async_method, reference[0] is
+                // reserved for the resolved wake port, never a guest pointer.
+                const auto entry = shared_state.mach_namespaces.lookup(
+                    process.pid, request->wake_port_name);
+                constexpr auto receive =
+                    xnu::ipc::type_mask(xnu::ipc::Right::Receive);
+                if (!entry || (entry->type & receive) == 0U ||
+                    !shared_state.mach_port_objects.contains(entry->object))
+                    return ConnectMethodCodec::write_error(memory,
+                        message_address, local_port, message_id, receive_size,
+                        iokit_abi::bad_argument);
+                wake_port = entry->object;
+                request->references[0] = wake_port;
+            }
         }
         // These virtual clients expose inline structure handlers. Match the
         // IOUserClient legacy bridge: descriptors require a descriptor-aware
@@ -2486,6 +2520,9 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 request->inband_input, request->scalar_output_capacity,
                 request->inband_output_capacity));
         };
+        if (async_method && *kind != Kind::CameraAccelerator)
+            return ConnectMethodCodec::write_error(memory, message_address,
+                local_port, message_id, receive_size, iokit_abi::unsupported);
         switch (*kind) {
         case Kind::None:
         case Kind::CoreSurface:
@@ -2506,10 +2543,20 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             break;
         case Kind::CameraSensor:
         case Kind::CameraAccelerator:
+            if (async_method) {
+                const auto references = std::span { request->references }.first(
+                    request->reference_count);
+                accept(kernel_iokit::camera::dispatch_async_method(shared_state,
+                    process, memory, surfaces, remote_object, request->selector,
+                    wake_port, references, scalars, request->inband_input,
+                    request->scalar_output_capacity,
+                    request->inband_output_capacity, &output));
+                break;
+            }
             accept(kernel_iokit::camera::dispatch_connect_method(shared_state,
                 process, memory, surfaces, remote_object, request->selector,
                 scalars, request->inband_input, request->scalar_output_capacity,
-                &output));
+                &output, request->inband_output_capacity));
             break;
         case Kind::JpegAccelerator:
             dispatch(kernel_iokit::jpeg::dispatch_connect_method,

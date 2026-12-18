@@ -182,7 +182,7 @@ internal fun SettingsPage(
             item(key = "camera", contentType = "switch") {
                 SwitchSettingsItem(
                     title = "使用主机相机",
-                    summary = "关闭时相机取景将显示彩条测试画面",
+                    summary = "开启后可使用设备摄像头和已授权的麦克风。关闭时显示彩条，录像静音。",
                     checked = useHostCamera,
                     onCheckedChange = {
                         useHostCamera = it

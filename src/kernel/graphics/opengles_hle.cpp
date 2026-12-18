@@ -2022,13 +2022,16 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             // A retained pixmap can sample the same texture name for many
             // draws while a separate producer rewrites its CoreSurface.
             // The destination's reload boundary says nothing about that source.
-            if (source && level->second.surface_id) {
+            if (level != texture->levels.end() && level->second.surface_id) {
                 const auto& image = level->second;
-                refresh_shared_image = client_written ||
+                // NV12 textures read guest planes directly without a host
+                // target.
+                refresh_shared_image =
+                    !source || client_written ||
                     surface_is_yuv422(source->descriptor().pixel_format) ||
                     source != image.host_surface ||
                     image.host_generation != std::max(source->cpu_generation(),
-                        source->gpu_generation());
+                                                 source->gpu_generation());
             }
             const auto writer = source ? source->writer() : nullptr;
             if (writer && !writer->ready()) {

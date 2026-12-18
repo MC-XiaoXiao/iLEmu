@@ -79,12 +79,15 @@ enum class HostRotation : std::uint8_t {
     FlipVertical,
 };
 
+struct CameraScanout;
 class GlesWorkCompletion;
 class HostSurface;
 
 class HostSurfacePresentationLease {
 public:
     ~HostSurfacePresentationLease();
+    // Set only during preparation, before handing this lease to the panel.
+    std::shared_ptr<const CameraScanout> camera;
 
 private:
     friend std::shared_ptr<HostSurfacePresentationLease>
@@ -179,6 +182,10 @@ public:
     [[nodiscard]] std::uint64_t cpu_generation() const;
     [[nodiscard]] std::uint64_t gpu_generation() const;
     [[nodiscard]] bool presentation_leased() const;
+    // Published by the render FIFO only after a successful shared-target
+    // flush. Any later writer revokes the region before it can be reused.
+    void set_camera_scanout(std::shared_ptr<const CameraScanout> camera);
+    [[nodiscard]] std::shared_ptr<const CameraScanout> camera_scanout() const;
     void mark_scanout_presentation();
     [[nodiscard]] std::uint64_t scanout_presentation_sequence() const;
     [[nodiscard]] CpuMapping map_cpu(
@@ -239,6 +246,7 @@ private:
     DisplayFrame cpu_frame_;
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
+    std::shared_ptr<const CameraScanout> camera_scanout_;
     std::uint64_t next_generation_ { 1 };
     std::uint64_t cpu_generation_ { 1 };
     std::uint64_t gpu_generation_ { };

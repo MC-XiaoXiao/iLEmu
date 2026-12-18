@@ -13,6 +13,8 @@ add_library(ilemu_media STATIC
     openal_stream_compatibility.cpp
     core_media_hle.cpp
     video_decoder.cpp
+    video_encoder.cpp
+    h264_encoder_hle.cpp
     vxd390_video_hle.cpp
     jpeg_decoder.cpp
     jpeg_encoder.cpp

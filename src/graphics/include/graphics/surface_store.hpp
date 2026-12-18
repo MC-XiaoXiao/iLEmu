@@ -17,13 +17,16 @@
 #include <span>
 #include <vector>
 
+#include "foundation/camera_input.hpp"
 #include "foundation/file_page_cache.hpp"
 #include "graphics/surface_plane.hpp"
 
 namespace ilemu {
 
 class AddressSpace;
-struct CameraFrameView;
+void decode_nv12_row(const std::byte* row, const std::byte* uv,
+    std::span<std::uint32_t> pixels, bool full_range);
+
 class HostSurface;
 class GlesRendererOwner;
 struct SurfaceCpuReadback;
@@ -56,13 +59,28 @@ inline constexpr std::uint32_t surface_pixel_format_argb1555 =
 // CoreVideo's packed 4:2:2 capture format: Y0 Cb Y1 Cr for each pixel pair.
 inline constexpr std::uint32_t surface_pixel_format_yuvs =
     surface_fourcc('y', 'u', 'v', 's');
+inline constexpr std::uint32_t surface_pixel_format_yuvf =
+    surface_fourcc('y', 'u', 'v', 'f');
 // CoreVideo/IOSurface's UYVY spelling for the same packed 4:2:2 samples.
 inline constexpr std::uint32_t surface_pixel_format_2vuy =
     surface_fourcc('2', 'v', 'u', 'y');
 
+// Bi-planar Y and interleaved CbCr. The planes have independent strides.
+inline constexpr std::uint32_t surface_pixel_format_420v =
+    surface_fourcc('4', '2', '0', 'v');
+inline constexpr std::uint32_t surface_pixel_format_420f =
+    surface_fourcc('4', '2', '0', 'f');
+
+constexpr bool surface_is_nv12(std::uint32_t pixel_format)
+{
+    return pixel_format == surface_pixel_format_420v ||
+           pixel_format == surface_pixel_format_420f;
+}
+
 constexpr bool surface_is_yuv422(std::uint32_t pixel_format)
 {
     return pixel_format == surface_pixel_format_yuvs ||
+           pixel_format == surface_pixel_format_yuvf ||
            pixel_format == surface_pixel_format_2vuy;
 }
 
@@ -162,6 +180,8 @@ public:
         std::uint32_t pixel_format { };
         Provenance provenance;
         std::vector<SurfacePlane> planes;
+
+        [[nodiscard]] bool valid_nv12() const;
     };
 
     struct SharedMapping {
@@ -237,6 +257,16 @@ public:
         AddressSpace& memory, std::uint32_t id) const;
     [[nodiscard]] bool synchronize_from_guest(
         AddressSpace& memory, std::uint32_t id) const;
+    // A display-only RGB shadow for a bi-planar hardware layer. It is not a
+    // writable GLES target and is materialized only for visible video buffers.
+    [[nodiscard]] std::shared_ptr<HostSurface> video_scanout(
+        AddressSpace& memory, std::uint32_t id) const;
+    void set_camera_preview(
+        std::uint32_t id, std::optional<CameraPreview>) const;
+    [[nodiscard]] std::optional<CameraPreview> camera_preview(
+        std::uint32_t id) const;
+    [[nodiscard]] std::optional<CameraPreview> camera_source_at(
+        std::uint32_t luma, unsigned width, unsigned height) const;
     [[nodiscard]] bool write_camera_frame(AddressSpace& memory, std::uint32_t id,
         const CameraFrameView& frame, unsigned rotation) const;
     [[nodiscard]] bool write_argb(AddressSpace& memory, std::uint32_t id,
@@ -247,8 +277,16 @@ public:
         HostRectangle rectangle, std::span<const std::uint32_t> pixels) const;
     [[nodiscard]] bool write_bytes(AddressSpace& memory, std::uint32_t id,
         std::span<const std::byte> bytes) const;
+    // Rotate clockwise, then optionally mirror the output left-to-right.
+    // Omitted rectangles cover their entire surface.
     [[nodiscard]] bool transfer_scaled(AddressSpace& memory,
-        std::uint32_t source_id, std::uint32_t destination_id) const;
+        std::uint32_t source_id, std::uint32_t destination_id,
+        unsigned rotation = 0, bool mirror = false,
+        const HostRectangle* source_region = nullptr,
+        const HostRectangle* destination_region = nullptr) const;
+    [[nodiscard]] bool transfer_nv12_scaled(AddressSpace& memory,
+        std::uint32_t source_id, std::uint32_t destination_id,
+        unsigned rotation, bool mirror = false) const;
 
 private:
     friend class SurfaceTransportLease;
@@ -258,6 +296,9 @@ private:
         std::vector<std::uint64_t> shared_page_generations;
         std::vector<std::uint32_t> guest_pixel_snapshot;
         std::uint64_t guest_gpu_generation { };
+        std::shared_ptr<GlesRendererOwner> video_owner;
+        std::shared_ptr<HostSurface> video_surface;
+        std::optional<CameraPreview> preview;
         // Nonzero only when the entire host CPU image matched the guest.
         std::uint64_t matching_cpu_generation { };
     };

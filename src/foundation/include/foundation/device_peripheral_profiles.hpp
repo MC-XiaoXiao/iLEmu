@@ -32,9 +32,11 @@ struct BasebandProfile {
 };
 
 enum class CameraIspGeneration : std::uint8_t { None, H1, H2, H3, H4 };
+enum class CameraSensorPair : std::uint8_t { Imx145Ov7739, Imx149Ov9760 };
 
 struct CameraHardwareProfile {
     CameraIspGeneration isp_generation { CameraIspGeneration::None };
+    CameraSensorPair sensors { CameraSensorPair::Imx145Ov7739 };
     std::string_view iokit_service_class { };
     bool back_present { };
     bool front_present { };

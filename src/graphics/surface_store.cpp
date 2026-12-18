@@ -6,9 +6,10 @@
 // leases.
 
 #include "graphics/surface_store.hpp"
-#include "graphics/surface_twiddle.hpp"
-#include "graphics/surface_cpu_readback.hpp"
+#include "foundation/camera_range.hpp"
 #include "graphics/gles_work_completion.hpp"
+#include "graphics/surface_cpu_readback.hpp"
+#include "graphics/surface_twiddle.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,25 @@
 #include "graphics/host_graphics.hpp"
 
 namespace ilemu {
+
+// Offsets include any CoreVideo header. Short final rows may omit padding.
+bool SurfaceStore::Backing::valid_nv12() const
+{
+    if (!surface_is_nv12(pixel_format) || planes.size() != 2 || !width ||
+        !height || ((width | height) & 1U))
+        return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& plane = planes[i];
+        if (!plane.fits(allocation_size) || plane.width < (width >> i) ||
+            plane.height < (height >> i) ||
+            plane.bytes_per_element != (1U << i) || plane.element_width != 1 ||
+            plane.element_height != 1 || plane.bytes_per_row < width)
+            return false;
+    }
+    return planes[0].offset + planes[0].size <= planes[1].offset ||
+           planes[1].offset + planes[1].size <= planes[0].offset;
+}
+
 namespace {
 
     std::atomic<std::uint64_t> next_host_surface_sequence { 1 };
@@ -47,16 +67,30 @@ namespace {
         return sequence;
     }
 
-    std::uint8_t clamp_channel(std::int32_t value)
+    constexpr std::uint8_t clamp_channel(std::int32_t value)
     {
         return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
     }
 
-    std::uint32_t decode_yuv(std::uint8_t y, std::uint8_t u, std::uint8_t v)
+    std::uint32_t decode_yuv(
+        std::uint8_t y, std::uint8_t u, std::uint8_t v, bool full_range = false)
     {
         const auto luminance = std::max(0, static_cast<std::int32_t>(y) - 16);
         const auto blue_difference = static_cast<std::int32_t>(u) - 128;
         const auto red_difference = static_cast<std::int32_t>(v) - 128;
+        if (full_range) {
+            // Full-range BT.601 (CoreVideo 420f and yuvf).
+            const auto red =
+                clamp_channel(y + ((91881 * red_difference + 32768) >> 16));
+            const auto green = clamp_channel(
+                y +
+                ((-22554 * blue_difference - 46802 * red_difference + 32768) >>
+                    16));
+            const auto blue =
+                clamp_channel(y + ((116130 * blue_difference + 32768) >> 16));
+            return 0xff000000U | (std::uint32_t(red) << 16U) |
+                   (std::uint32_t(green) << 8U) | blue;
+        }
         const auto red =
             clamp_channel((298 * luminance + 409 * red_difference + 128) >> 8);
         const auto green =
@@ -69,32 +103,85 @@ namespace {
                (static_cast<std::uint32_t>(green) << 8U) | blue;
     }
 
-    void decode_yuv_row(
-        const std::byte* source, std::span<std::uint32_t> pixels, bool uyvy)
-    {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    // Packed 4:2:2 and NV12 both supply one CbCr pair per two Y samples.
+    uint8x8x4_t decode_yuv8(uint8x8_t samples, uint8x8_t uv, bool full_range)
+    {
+        if (full_range) {
+            const auto y = vreinterpretq_s16_u16(vmovl_u8(samples));
+            const auto chroma =
+                vreinterpretq_s16_u16(vsubl_u8(uv, vdup_n_u8(128)));
+            const auto pairs =
+                vuzp_s16(vget_low_s16(chroma), vget_high_s16(chroma));
+            const auto u = vmovl_s16(pairs.val[0]);
+            const auto v = vmovl_s16(pairs.val[1]);
+            const auto channel = [y](int32x4_t delta) {
+                // Round the Q16 correction once per pair, then duplicate
+                // each signed low halfword for its two luma samples.
+                const auto d = vreinterpretq_s16_s32(vrshrq_n_s32(delta, 16));
+                return vqmovun_s16(vaddq_s16(y, vtrn1q_s16(d, d)));
+            };
+            return { { channel(vmulq_n_s32(u, 116130)),
+                channel(vmlaq_n_s32(vmulq_n_s32(u, -22554), v, -46802)),
+                channel(vmulq_n_s32(v, 91881)), vdup_n_u8(255) } };
+        }
         // Split each coefficient into a multiple of 256 and a remainder.
         // This keeps the residuals in signed 16-bit lanes and preserves
         // the single rounding step in decode_yuv.
+        const auto y =
+            vreinterpretq_s16_u16(vmovl_u8(vqsub_u8(samples, vdup_n_u8(16))));
+        const auto u =
+            vreinterpretq_s16_u16(vsubl_u8(vtrn1_u8(uv, uv), vdup_n_u8(128)));
+        const auto v =
+            vreinterpretq_s16_u16(vsubl_u8(vtrn2_u8(uv, uv), vdup_n_u8(128)));
+        const auto luma = vmulq_n_s16(y, 42);
+        const auto red =
+            vrsraq_n_s16(vaddq_s16(y, v), vmlaq_n_s16(luma, v, 153), 8);
+        const auto green = vrsraq_n_s16(
+            vsubq_s16(y, v), vmlaq_n_s16(vmlsq_n_s16(luma, u, 100), v, 48), 8);
+        const auto blue = vrsraq_n_s16(
+            vaddq_s16(y, vaddq_s16(u, u)), vmlaq_n_s16(luma, u, 4), 8);
+        return { { vqmovun_s16(blue), vqmovun_s16(green), vqmovun_s16(red),
+            vdup_n_u8(255) } };
+    }
+#endif
+
+} // namespace
+
+void decode_nv12_row(const std::byte* row, const std::byte* uv,
+    std::span<std::uint32_t> pixels, bool full_range)
+{
+    std::size_t x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    for (; x + 8 <= pixels.size(); x += 8) {
+        const auto colors = decode_yuv8(
+            vld1_u8(reinterpret_cast<const std::uint8_t*>(row + x)),
+            vld1_u8(reinterpret_cast<const std::uint8_t*>(uv + x)), full_range);
+        vst4_u8(reinterpret_cast<std::uint8_t*>(pixels.data() + x), colors);
+    }
+#endif
+    for (; x < pixels.size(); x += 2) {
+        const auto u = std::to_integer<std::uint8_t>(uv[x]);
+        const auto v = std::to_integer<std::uint8_t>(uv[x + 1]);
+        pixels[x] =
+            decode_yuv(std::to_integer<std::uint8_t>(row[x]), u, v, full_range);
+        pixels[x + 1] = decode_yuv(
+            std::to_integer<std::uint8_t>(row[x + 1]), u, v, full_range);
+    }
+}
+
+namespace {
+    void decode_yuv_row(const std::byte* source,
+        std::span<std::uint32_t> pixels, std::uint32_t format)
+    {
+        const bool uyvy = format == surface_pixel_format_2vuy;
+        const bool full_range = format == surface_pixel_format_yuvf;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
         while (pixels.size() >= 8) {
             const auto data =
                 vld2_u8(reinterpret_cast<const std::uint8_t*>(source));
-            const auto y = vreinterpretq_s16_u16(
-                vmovl_u8(vqsub_u8(data.val[uyvy ? 1 : 0], vdup_n_u8(16))));
-            const auto uv = data.val[uyvy ? 0 : 1];
-            const auto u = vreinterpretq_s16_u16(
-                vsubl_u8(vtrn1_u8(uv, uv), vdup_n_u8(128)));
-            const auto v = vreinterpretq_s16_u16(
-                vsubl_u8(vtrn2_u8(uv, uv), vdup_n_u8(128)));
-            const auto luma = vmulq_n_s16(y, 42);
-            const auto red =
-                vrsraq_n_s16(vaddq_s16(y, v), vmlaq_n_s16(luma, v, 153), 8);
-            const auto green = vrsraq_n_s16(vsubq_s16(y, v),
-                vmlaq_n_s16(vmlsq_n_s16(luma, u, 100), v, 48), 8);
-            const auto blue = vrsraq_n_s16(
-                vaddq_s16(y, vaddq_s16(u, u)), vmlaq_n_s16(luma, u, 4), 8);
-            const uint8x8x4_t colors { { vqmovun_s16(blue), vqmovun_s16(green),
-                vqmovun_s16(red), vdup_n_u8(255) } };
+            const auto colors = decode_yuv8(
+                data.val[uyvy ? 1 : 0], data.val[uyvy ? 0 : 1], full_range);
             vst4_u8(reinterpret_cast<std::uint8_t*>(pixels.data()), colors);
             source += 16;
             pixels = pixels.subspan(8);
@@ -106,8 +193,8 @@ namespace {
             const auto y1 = std::to_integer<std::uint8_t>(pair[uyvy ? 3 : 2]);
             const auto u = std::to_integer<std::uint8_t>(pair[uyvy ? 0 : 1]);
             const auto v = std::to_integer<std::uint8_t>(pair[uyvy ? 2 : 3]);
-            pixels[x] = decode_yuv(y0, u, v);
-            pixels[x + 1U] = decode_yuv(y1, u, v);
+            pixels[x] = decode_yuv(y0, u, v, full_range);
+            pixels[x + 1U] = decode_yuv(y1, u, v, full_range);
         }
     }
 
@@ -140,11 +227,25 @@ namespace {
         std::uint8_t v { };
     };
 
-    YuvSample encode_yuv(std::uint32_t pixel)
+    YuvSample encode_yuv(std::uint32_t pixel, bool full_range)
     {
         const auto red = static_cast<std::int32_t>((pixel >> 16U) & 0xffU);
         const auto green = static_cast<std::int32_t>((pixel >> 8U) & 0xffU);
         const auto blue = static_cast<std::int32_t>(pixel & 0xffU);
+        if (full_range) {
+            return YuvSample {
+                clamp_channel(
+                    (19595 * red + 38470 * green + 7471 * blue + 32768) >> 16),
+                clamp_channel(
+                    ((-11059 * red - 21709 * green + 32768 * blue + 32768) >>
+                        16) +
+                    128),
+                clamp_channel(
+                    ((32768 * red - 27439 * green - 5329 * blue + 32768) >>
+                        16) +
+                    128),
+            };
+        }
         return YuvSample {
             clamp_channel(
                 ((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16),
@@ -155,46 +256,22 @@ namespace {
         };
     }
 
-    constexpr auto video_range_420 = surface_fourcc('4', '2', '0', 'v');
-
-    // NV12 plane offsets include any CoreVideo header and row padding.
-    bool valid_video_planes(const SurfaceStore::Backing& backing)
-    {
-        if (backing.planes.size() != 2 || !backing.width || !backing.height ||
-            (backing.width & 1U) || (backing.height & 1U))
-            return false;
-        for (unsigned i = 0; i < 2; ++i) {
-            const auto& plane = backing.planes[i];
-            if (!plane.fits(backing.allocation_size) ||
-                plane.width < (backing.width >> i) ||
-                plane.height < (backing.height >> i) ||
-                plane.bytes_per_element != (1U << i) ||
-                plane.element_width != 1 || plane.element_height != 1 ||
-                plane.bytes_per_row < backing.width)
-                return false;
-        }
-        return true;
-    }
-
+    template <class Sample>
     bool write_video_planes(AddressSpace& memory,
-        const SurfaceStore::Backing& backing,
-        std::span<const std::uint32_t> pixels)
+        const SurfaceStore::Backing& backing, Sample sample)
     {
-        if (!valid_video_planes(backing))
+        if (!backing.valid_nv12())
             return false;
         const auto& luma = backing.planes[0];
         const auto& chroma = backing.planes[1];
         const auto width = backing.width;
         std::vector<std::byte> top_y(width), bottom_y(width), uv_row(width);
         for (std::uint32_t y = 0; y < backing.height; y += 2) {
-            const auto top = pixels.subspan(std::size_t(y) * width, width);
-            const auto bottom =
-                pixels.subspan(std::size_t(y + 1) * width, width);
             for (std::uint32_t x = 0; x < width; x += 2) {
-                const auto a = encode_yuv(top[x]);
-                const auto b = encode_yuv(top[x + 1]);
-                const auto c = encode_yuv(bottom[x]);
-                const auto d = encode_yuv(bottom[x + 1]);
+                const auto a = sample(x, y);
+                const auto b = sample(x + 1, y);
+                const auto c = sample(x, y + 1);
+                const auto d = sample(x + 1, y + 1);
                 top_y[x] = std::byte { a.y };
                 top_y[x + 1] = std::byte { b.y };
                 bottom_y[x] = std::byte { c.y };
@@ -217,12 +294,14 @@ namespace {
     }
 
     void encode_yuv_row(std::span<const std::uint32_t> source,
-        std::span<std::byte> row, bool uyvy)
+        std::span<std::byte> row, std::uint32_t format)
     {
+        const bool uyvy = format == surface_pixel_format_2vuy;
+        const bool full_range = format == surface_pixel_format_yuvf;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
         // Limited-range BT.601. Bias chroma before subtracting so all lanes
         // stay unsigned. Round each U/V before averaging adjacent pixels.
-        while (source.size() >= 8) {
+        while (!full_range && source.size() >= 8) {
             const auto bgra =
                 vld4_u8(reinterpret_cast<const std::uint8_t*>(source.data()));
             const auto blue = bgra.val[0];
@@ -252,8 +331,8 @@ namespace {
         }
 #endif
         for (std::size_t x = 0; x < source.size(); x += 2U) {
-            const auto first = encode_yuv(source[x]);
-            const auto second = encode_yuv(source[x + 1U]);
+            const auto first = encode_yuv(source[x], full_range);
+            const auto second = encode_yuv(source[x + 1U], full_range);
             const auto u = static_cast<std::uint8_t>(
                 (static_cast<std::uint32_t>(first.u) + second.u + 1U) / 2U);
             const auto v = static_cast<std::uint8_t>(
@@ -448,6 +527,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
 
     const auto registry = registry_;
     const auto published_id = backing.id;
+    const bool initialize_shadow =
+        surface_bytes_per_pixel(backing.pixel_format) != 0U;
     {
         std::scoped_lock lock { mutex_, registry->mutex };
         if (registry->objects.contains(backing.id) ||
@@ -464,7 +545,7 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         object.page_offset = page_offset;
         object.mapping_size = mapping_size;
         object.pages = std::move(*pages);
-        if (surface_bytes_per_pixel(backing.pixel_format) != 0U) {
+        if (initialize_shadow) {
             const auto renderer = shared_gles_renderer();
             object.renderer_lifetime = std::make_shared<GlesRendererOwner>(
                 renderer,
@@ -489,7 +570,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
     }
     // Keep the page stamps captured by the initial read with its pixels.
     // Sampling again here could acknowledge a later alias write.
-    static_cast<void>(read_argb(memory, published_id));
+    if (initialize_shadow)
+        static_cast<void>(read_argb(memory, published_id));
     return true;
 }
 
@@ -660,6 +742,92 @@ std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
                                             : found->second.sync_state;
 }
 
+void SurfaceStore::set_camera_preview(
+    std::uint32_t id, std::optional<CameraPreview> preview) const
+{
+    if (const auto sync = shared_sync_state(id)) {
+        std::lock_guard lock { sync->mutex };
+        sync->preview = std::move(preview);
+    }
+}
+
+std::optional<CameraPreview> SurfaceStore::camera_preview(
+    std::uint32_t id) const
+{
+    if (const auto sync = shared_sync_state(id)) {
+        std::lock_guard lock { sync->mutex };
+        if (sync->preview && !sync->preview->lease.expired())
+            return sync->preview;
+    }
+    return std::nullopt;
+}
+
+std::optional<CameraPreview> SurfaceStore::camera_source_at(
+    std::uint32_t luma, unsigned width, unsigned height) const
+{
+    std::uint32_t surface = 0;
+    {
+        std::lock_guard lock { mutex_ };
+        for (const auto& [id, b] : backings_) {
+            if (b.width == width && b.height == height && b.valid_nv12() &&
+                b.base + b.planes[0].offset == luma) {
+                surface = id;
+                break;
+            }
+        }
+    }
+    return surface ? camera_preview(surface) : std::nullopt;
+}
+
+std::shared_ptr<HostSurface> SurfaceStore::video_scanout(
+    AddressSpace& memory, std::uint32_t id) const
+{
+    const auto backing = find(id);
+    const auto sync = shared_sync_state(id);
+    constexpr std::size_t maximum_pixels = 64U * 1024U * 1024U / 4U;
+    if (!backing || !backing->valid_nv12() || !sync ||
+        std::uint64_t(backing->width) * backing->height > maximum_pixels)
+        return { };
+
+    // The video producer and compositor can map the same IOSurface at
+    // different addresses. Sample shared page generations before decoding,
+    // so a concurrent producer write remains visible on the following swap.
+    std::unique_lock lock { sync->mutex };
+    if (!sync->video_surface && !memory.track_write_generation(
+            backing->base, backing->allocation_size))
+        return { };
+    auto changes = memory.shared_write_generation_changes(backing->base,
+        backing->allocation_size, sync->shared_page_generations);
+    if (!changes)
+        return { };
+    if (sync->video_surface && changes->ranges.empty())
+        return sync->video_surface;
+
+    auto pixels = read_guest_argb(memory, *backing);
+    if (!pixels)
+        return { };
+    if (!sync->video_surface) {
+        const auto renderer = shared_gles_renderer();
+        const HostSurfaceKey key { 0, backing->provenance.publication_sequence };
+        auto owner = std::make_shared<GlesRendererOwner>(renderer, key);
+        if (!owner->activate())
+            return { };
+        sync->video_surface = renderer->create_surface(key,
+            { backing->width, backing->height, backing->width * 4,
+                surface_pixel_format_bgra, PerfSurfaceKind::CoreSurface });
+        if (!sync->video_surface)
+            return { };
+        sync->video_owner = std::move(owner);
+    }
+    auto mapping = sync->video_surface->try_map_current_cpu(
+        true, PerfCpuMapReason::CoreSurface);
+    if (!mapping)
+        return { };
+    mapping->frame().pixels = std::move(*pixels);
+    sync->shared_page_generations = std::move(changes->page_generations);
+    return sync->video_surface;
+}
+
 std::optional<std::vector<std::uint32_t>> SurfaceStore::read_argb(
     AddressSpace& memory, std::uint32_t id) const
 {
@@ -683,8 +851,14 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
                         !surface_is_yuv422(backing->pixel_format) &&
-                        backing->pixel_format != video_range_420))
+                        !surface_is_nv12(backing->pixel_format)))
         return { };
+    if (surface_is_nv12(backing->pixel_format)) {
+        auto pixels = read_guest_argb(memory, *backing);
+        if (!pixels)
+            return { };
+        return { CpuReadResult::State::Completed, std::move(*pixels), 0 };
+    }
     const auto sync = shared_sync_state(id);
     if (!sync)
         return { };
@@ -871,27 +1045,28 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
     if (surface_is_twiddled_1555(backing))
         return read_twiddled_1555(
             memory, backing, { 0, 0, backing.width, backing.height });
-    if (backing.pixel_format == video_range_420) {
-        if (!valid_video_planes(backing))
-            return std::nullopt;
-        const auto source =
-            memory.read_bytes(backing.base, backing.allocation_size);
-        if (!source)
+    if (surface_is_nv12(backing.pixel_format)) {
+        if (!backing.valid_nv12())
             return std::nullopt;
         const auto& luma = backing.planes[0];
         const auto& chroma = backing.planes[1];
+        // Read only the visible rows. A still image may have large auxiliary
+        // areas in the same allocation and the ARGB output is already 4 B/px.
+        std::vector<std::byte> row(backing.width), uv(backing.width);
         std::vector<std::uint32_t> result(
             std::size_t(backing.width) * backing.height);
         for (std::uint32_t y = 0; y < backing.height; ++y) {
-            const auto* row =
-                source->data() + luma.offset + y * luma.bytes_per_row;
-            const auto* uv =
-                source->data() + chroma.offset + y / 2 * chroma.bytes_per_row;
-            for (std::uint32_t x = 0; x < backing.width; ++x)
-                result[std::size_t(y) * backing.width + x] =
-                    decode_yuv(std::to_integer<std::uint8_t>(row[x]),
-                        std::to_integer<std::uint8_t>(uv[x & ~1U]),
-                        std::to_integer<std::uint8_t>(uv[x | 1U]));
+            if (!memory.copy_out(
+                    backing.base + luma.offset + y * luma.bytes_per_row, row) ||
+                ((y & 1U) == 0 &&
+                    !memory.copy_out(backing.base + chroma.offset +
+                                         y / 2 * chroma.bytes_per_row,
+                        uv)))
+                return std::nullopt;
+            decode_nv12_row(row.data(), uv.data(),
+                std::span { result }.subspan(
+                    std::size_t(y) * backing.width, backing.width),
+                backing.pixel_format == surface_pixel_format_420f);
         }
         return result;
     }
@@ -927,8 +1102,8 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
                 static_cast<std::size_t>(y) * backing.bytes_per_row;
             auto destination = std::span { pixels }.subspan(
                 static_cast<std::size_t>(y) * backing.width, backing.width);
-            decode_yuv_row(source->data() + row_offset, destination,
-                backing.pixel_format == surface_pixel_format_2vuy);
+            decode_yuv_row(
+                source->data() + row_offset, destination, backing.pixel_format);
             continue;
         }
         if (packed_555) {
@@ -1547,10 +1722,10 @@ namespace {
             const auto base = static_cast<std::size_t>(y) * backing->width;
             if (!argb.empty()) {
                 encode_yuv_row(argb.subspan(base, backing->width), row,
-                    backing->pixel_format == surface_pixel_format_2vuy);
+                    backing->pixel_format);
                 decode_yuv_row(row.data(),
                     std::span { pixels }.subspan(base, backing->width),
-                    backing->pixel_format == surface_pixel_format_2vuy);
+                    backing->pixel_format);
             } else {
                 for (std::uint32_t x = 0; x < backing->width; x += 2U) {
                     const auto first = sample(x, y);
@@ -1561,8 +1736,11 @@ namespace {
                         (static_cast<std::uint32_t>(first.v) + second.v + 1U) / 2U);
                     // Mirror exactly what guest readback and JPEG see after chroma
                     // sharing.
-                    pixels[base + x] = decode_yuv(first.y, u, v);
-                    pixels[base + x + 1] = decode_yuv(second.y, u, v);
+                    const bool full_range =
+                        backing->pixel_format == surface_pixel_format_yuvf;
+                    pixels[base + x] = decode_yuv(first.y, u, v, full_range);
+                    pixels[base + x + 1] =
+                        decode_yuv(second.y, u, v, full_range);
                     const auto offset = static_cast<std::size_t>(x) * 2U;
                     if (backing->pixel_format == surface_pixel_format_2vuy) {
                         row[offset] = static_cast<std::byte>(u);
@@ -1587,6 +1765,260 @@ namespace {
     // Scratch storage is private to the servicing thread. No surface retains
     // it.
     thread_local std::vector<std::uint32_t> packed_pixels;
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    uint8x16_t expand_chroma(uint8x16_t data)
+    {
+        const auto neutral = vdupq_n_u8(128);
+        const auto diff = vabdq_u8(data, neutral);
+        // The correction to video range is round(abs(c - 128) * 31 / 224).
+        // Q12 is exact up to 112, where the expanded result saturates.
+        const auto correction = [](uint8x8_t d) {
+            const auto magnitude = vmovl_u8(vmin_u8(d, vdup_n_u8(112)));
+            return vmovn_u16(vrshrq_n_u16(vmulq_n_u16(magnitude, 567), 12));
+        };
+        const auto delta = vcombine_u8(
+            correction(vget_low_u8(diff)), correction(vget_high_u8(diff)));
+        return vbslq_u8(vcgeq_u8(data, neutral), vqaddq_u8(data, delta),
+            vqsubq_u8(data, delta));
+    }
+
+    uint8x8_t blend_luma(
+        uint16x8_t a, uint16x8_t b, std::uint16_t weight, bool full)
+    {
+        const auto blend = [weight](uint16x4_t u, uint16x4_t v) {
+            auto total = vmull_n_u16(u, std::uint16_t(256 - weight));
+            total = vmlal_n_u16(total, v, weight);
+            return vrshrn_n_u32(total, 16);
+        };
+        auto value = vcombine_u16(blend(vget_low_u16(a), vget_low_u16(b)),
+            blend(vget_high_u16(a), vget_high_u16(b)));
+        if (full) {
+            // 9539/8192 = 1 + 5388/32768. Apply the fractional part
+            // to all eight lanes at once, rounding as in full_range_luma.
+            value = vqsubq_u16(value, vdupq_n_u16(16));
+            value = vaddq_u16(value, vreinterpretq_u16_s16(vqrdmulhq_n_s16(
+                                         vreinterpretq_s16_u16(value), 5388)));
+        }
+        return vqmovn_u16(value);
+    }
+#endif
+
+    // With a matching sensor layout there is no crop or resampling.
+    // Keep any guest row padding and auxiliary data intact.
+    bool copy_nv12(AddressSpace& memory, const SurfaceStore::Backing& backing,
+        const CameraFrameView& frame)
+    {
+        if (!backing.valid_nv12())
+            return false;
+        const auto width = frame.width;
+        const bool full = backing.pixel_format == surface_pixel_format_420f;
+        std::vector<std::uint8_t> converted(full ? width : 0);
+        auto input = std::span { frame.bytes };
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& plane = backing.planes[i];
+            const auto base = backing.base + plane.offset;
+            const auto rows = frame.height >> i;
+            if (!full && plane.bytes_per_row == width) {
+                const auto size = std::size_t(width) * rows;
+                if (!memory.copy_to_user(
+                        base, std::as_bytes(input.first(size))))
+                    return false;
+                input = input.subspan(size);
+                continue;
+            }
+            for (unsigned y = 0; y < rows; ++y) {
+                auto row = input.first(width);
+                if (full) {
+                    if (i == 0)
+                        std::ranges::transform(
+                            row, converted.begin(), full_range_luma);
+                    else
+                        std::ranges::transform(
+                            row, converted.begin(), [](std::uint8_t c) {
+                                return full_range_chroma[c];
+                            });
+                    row = converted;
+                }
+                if (!memory.copy_to_user(
+                        base + y * plane.bytes_per_row, std::as_bytes(row)))
+                    return false;
+                input = input.subspan(width);
+            }
+        }
+        return true;
+    }
+
+    // The ISP can request an entire 8 MP sensor image for each preview frame.
+    // Cache the horizontal filter for just two source rows, with eight
+    // fractional bits so the vertical pass can round once per output sample.
+    bool scale_nv12(AddressSpace& memory, const SurfaceStore::Backing& backing,
+        const CameraFrameView& frame, double scale, double left, double top)
+    {
+        if (!backing.valid_nv12())
+            return false;
+        const auto width = backing.width;
+        const auto stride = frame.width;
+        const bool full = backing.pixel_format == surface_pixel_format_420f;
+        const auto* src = frame.bytes.data();
+        const auto* uv = src + stride * frame.height;
+        struct Point {
+            unsigned index, weight, chroma;
+        };
+        const auto point = [](double position, unsigned length) {
+            position = std::clamp(position, 0.0, double(length - 1));
+            const auto i = std::min(unsigned(position), length - 2);
+            return Point { i, unsigned((position - i) * 256 + 0.5),
+                unsigned(position + 0.5) & ~1U };
+        };
+        std::vector<Point> columns(width);
+        for (unsigned x = 0; x < width; ++x)
+            columns[x] = point(left + x * scale, stride);
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        // During enlargement each block of eight output bytes samples a
+        // window of at most sixteen contiguous source bytes. Precompute the
+        // shuffle once per column block, including clamped edge samples.
+        struct Filter {
+            unsigned base;
+            uint8x8_t index, chroma_left, chroma_right;
+            uint16x8_t weight;
+        };
+        std::vector<Filter> filters;
+        std::vector<std::uint8_t> expanded;
+        if (stride >= 16 && scale <= 1.0) {
+            if (full)
+                expanded.resize(stride);
+            filters.resize(width / 8);
+            for (unsigned x = 0; x < filters.size() * 8; x += 8) {
+                auto& f = filters[x / 8];
+                f.base = std::min(columns[x].index & ~1U, stride - 16);
+                for (unsigned k = 0; k < 8; ++k) {
+                    const auto& col = columns[x + k];
+                    f.index[k] = std::uint8_t(col.index - f.base);
+                    f.weight[k] = std::uint16_t(col.weight);
+                    const auto pair = x + (k & ~1U);
+                    f.chroma_left[k] =
+                        std::uint8_t(columns[pair].chroma + (k & 1U) - f.base);
+                    f.chroma_right[k] = std::uint8_t(
+                        columns[pair + 1].chroma + (k & 1U) - f.base);
+                }
+            }
+        }
+#endif
+        std::vector<std::uint16_t> rows(std::size_t(width) * 2);
+        std::vector<std::uint8_t> row(width);
+        const auto bytes = std::as_bytes(std::span { row });
+        const auto sample = [full](std::uint8_t c) {
+            return full ? full_range_chroma[c] : c;
+        };
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            std::array<unsigned, 2> cached { UINT32_MAX, UINT32_MAX };
+            const auto filter = [&](unsigned y, unsigned slot) {
+                auto* out = rows.data() + slot * width;
+                if (cached[slot] == y)
+                    return out;
+                cached[slot] = y;
+                unsigned x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                auto* source = (plane ? uv : src) + y * stride;
+                if (plane && !expanded.empty()) {
+                    // Adjacent enlargement filters share most of their
+                    // samples. Expand each source row once before gathering.
+                    unsigned i = 0;
+                    for (; i + 16 <= stride; i += 16)
+                        vst1q_u8(expanded.data() + i,
+                            expand_chroma(vld1q_u8(source + i)));
+                    for (; i < stride; ++i)
+                        expanded[i] = full_range_chroma[source[i]];
+                    source = expanded.data();
+                }
+                for (const auto& f : filters) {
+                    const auto data = vld1q_u8(source + f.base);
+                    if (!plane) {
+                        const auto a = vqtbl1_u8(data, f.index);
+                        const auto b =
+                            vqtbl1_u8(data, vadd_u8(f.index, vdup_n_u8(1)));
+                        // Q8.8 interpolation. The unsigned difference may
+                        // wrap, but the final weighted value fits 16 bits.
+                        vst1q_u16(out + x, vmlaq_u16(vshll_n_u8(a, 8),
+                                               vsubl_u8(b, a), f.weight));
+                    } else {
+                        vst1q_u16(
+                            out + x, vaddl_u8(vqtbl1_u8(data, f.chroma_left),
+                                         vqtbl1_u8(data, f.chroma_right)));
+                    }
+                    x += 8;
+                }
+#endif
+                if (!plane) {
+                    const auto* in = src + y * stride;
+                    for (; x < width; ++x) {
+                        const auto [i, weight, unused] = columns[x];
+                        out[x] = static_cast<std::uint16_t>(
+                            in[i] * (256 - weight) + in[i + 1] * weight);
+                    }
+                } else {
+                    // Sum the two nearest CbCr pairs in this row. The second
+                    // pass completes the 2x2 box filter with just one rounding.
+                    const auto* in = uv + y * stride;
+                    for (; x < width; x += 2) {
+                        const auto l = columns[x].chroma;
+                        const auto r = columns[x + 1].chroma;
+                        out[x] = sample(in[l]) + sample(in[r]);
+                        out[x + 1] = sample(in[l + 1]) + sample(in[r + 1]);
+                    }
+                }
+                return out;
+            };
+            const auto& dst = backing.planes[plane];
+            for (unsigned y = 0; y < (backing.height >> plane); ++y) {
+                const auto line = y << plane;
+                const auto [i, weight, c] =
+                    point(top + line * scale, frame.height);
+                const auto first = plane ? c / 2 : i;
+                const auto last =
+                    plane
+                        ? point(top + (line + 1) * scale, frame.height).chroma /
+                              2
+                        : i + 1;
+                const unsigned slot = cached[1] == first;
+                const auto* a = filter(first, slot);
+                const auto* b = first == last ? a : filter(last, 1 - slot);
+                unsigned x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                for (; x + 8 <= width; x += 8) {
+                    const auto u = vld1q_u16(a + x);
+                    const auto v = vld1q_u16(b + x);
+                    if (plane) {
+                        vst1_u8(
+                            row.data() + x, vrshrn_n_u16(vaddq_u16(u, v), 2));
+                        continue;
+                    }
+                    vst1_u8(row.data() + x,
+                        blend_luma(u, v, std::uint16_t(weight), full));
+                }
+#endif
+                if (!plane) {
+                    for (; x < width; ++x) {
+                        const auto value =
+                            (a[x] * (256 - weight) + b[x] * weight + 32768) >>
+                            16;
+                        row[x] = full ? full_range_luma(value)
+                                      : static_cast<std::uint8_t>(value);
+                    }
+                } else {
+                    for (; x < width; ++x)
+                        row[x] =
+                            static_cast<std::uint8_t>((a[x] + b[x] + 2) / 4);
+                }
+                const auto address =
+                    backing.base + dst.offset + y * dst.bytes_per_row;
+                if (!memory.copy_to_user(address, bytes))
+                    return false;
+            }
+        }
+        return true;
+    }
 }
 
 bool SurfaceStore::write_camera_frame(AddressSpace& memory, std::uint32_t id,
@@ -1602,17 +2034,26 @@ bool SurfaceStore::write_camera_frame(AddressSpace& memory, std::uint32_t id,
         return false;
     const auto dw = backing->width, dh = backing->height;
     const auto pixel_size = surface_bytes_per_pixel(backing->pixel_format);
-    if (!pixel_size ||
-        std::uint64_t(dw) * pixel_size > backing->bytes_per_row ||
-        std::uint64_t(dh - 1U) * backing->bytes_per_row +
-                std::uint64_t(dw) * pixel_size >
-            backing->allocation_size)
+    if (surface_is_nv12(backing->pixel_format)) {
+        if (!rotation && w == dw && h == dh)
+            return copy_nv12(memory, *backing, frame);
+    } else if (!pixel_size ||
+               std::uint64_t(dw) * pixel_size > backing->bytes_per_row ||
+               std::uint64_t(dh - 1U) * backing->bytes_per_row +
+                       std::uint64_t(dw) * pixel_size >
+                   backing->allocation_size) {
         return false;
+    }
+    const bool full_range =
+        backing->pixel_format == surface_pixel_format_420f ||
+        backing->pixel_format == surface_pixel_format_yuvf;
     const bool swap = rotation == 90 || rotation == 270;
     const auto rw = swap ? h : w, rh = swap ? w : h;
     const double scale = std::min(double(rw) / dw, double(rh) / dh);
     const double left = (rw - scale * dw + scale - 1) / 2,
                  top = (rh - scale * dh + scale - 1) / 2;
+    if (!rotation && surface_is_nv12(backing->pixel_format))
+        return scale_nv12(memory, *backing, frame, scale, left, top);
     const auto* data = frame.bytes.data();
     const auto sample = [&](unsigned x, unsigned y) {
         // Map destination pixel centers back through the crop and clockwise
@@ -1645,10 +2086,15 @@ bool SurfaceStore::write_camera_frame(AddressSpace& memory, std::uint32_t id,
         };
         const auto uv = w * h + (static_cast<unsigned>(sy + 0.5) / 2) * w +
                         (static_cast<unsigned>(sx + 0.5) & ~1U);
-        return YuvSample { static_cast<std::uint8_t>(
-                               luma(iy) * (1 - fy) + luma(bottom) * fy + 0.5),
-            data[uv], data[uv + 1] };
+        const auto y_value = static_cast<std::uint8_t>(
+            luma(iy) * (1 - fy) + luma(bottom) * fy + 0.5);
+        if (!full_range)
+            return YuvSample { y_value, data[uv], data[uv + 1] };
+        return YuvSample { full_range_luma(y_value),
+            full_range_chroma[data[uv]], full_range_chroma[data[uv + 1]] };
     };
+    if (surface_is_nv12(backing->pixel_format))
+        return write_video_planes(memory, *backing, sample);
     packed_pixels.resize(std::size_t(dw) * dh);
     if (!surface_is_yuv422(backing->pixel_format)) {
         for (unsigned y = 0; y < dh; ++y)
@@ -1676,7 +2122,7 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
                         !surface_is_yuv422(backing->pixel_format) &&
-                        backing->pixel_format != video_range_420)) {
+                        !surface_is_nv12(backing->pixel_format))) {
         return false;
     }
     const auto pixel_count =
@@ -1684,16 +2130,24 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     if (pixel_count != pixels.size()) {
         return false;
     }
-    if (backing->pixel_format == video_range_420) {
-        if (!write_video_planes(memory, *backing, pixels))
-            return false;
-    } else if (surface_is_yuv422(backing->pixel_format)) {
+    if (surface_is_nv12(backing->pixel_format)) {
+        // Planar images do not have a writable host render target.
+        return write_video_planes(
+            memory, *backing, [&](unsigned x, unsigned y) {
+                return encode_yuv(pixels[std::size_t(y) * backing->width + x],
+                    backing->pixel_format == surface_pixel_format_420f);
+            });
+    }
+    if (surface_is_yuv422(backing->pixel_format)) {
         packed_pixels.resize(pixels.size());
         if (!pack_yuv422(
-                memory, &*backing, packed_pixels, [&](unsigned x, unsigned y) {
+                memory, &*backing, packed_pixels,
+                [&](unsigned x, unsigned y) {
                     return encode_yuv(
-                        pixels[std::size_t(y) * backing->width + x]);
-                }, pixels))
+                        pixels[std::size_t(y) * backing->width + x],
+                        backing->pixel_format == surface_pixel_format_yuvf);
+                },
+                pixels))
             return false;
         pixels = packed_pixels;
     } else if (!write_argb_region_to_guest(memory, *backing,
@@ -1730,51 +2184,221 @@ bool SurfaceStore::write_bytes(AddressSpace& memory, std::uint32_t id,
         !memory.copy_in(backing->base, bytes)) {
         return false;
     }
-    update_guest_sync_generation(memory, *backing);
+    // Video page stamps describe the last decoded scanout, not a raw write.
+    if (!surface_is_nv12(backing->pixel_format))
+        update_guest_sync_generation(memory, *backing);
     return true;
 }
 
-bool SurfaceStore::transfer_scaled(AddressSpace& memory,
-    std::uint32_t source_id, std::uint32_t destination_id) const
+namespace {
+    unsigned sample_center(unsigned pixel, unsigned input, unsigned output)
+    {
+        const auto center = (std::uint64_t(pixel) * 2 + 1) * input;
+        return static_cast<unsigned>(center / (std::uint64_t(output) * 2));
+    }
+
+    bool can_scale_nv12(
+        const SurfaceStore::Backing& src, const SurfaceStore::Backing& dst)
+    {
+        // Overlapping mappings require a snapshot before any writes.
+        return src.pixel_format == dst.pixel_format && src.valid_nv12() &&
+               dst.valid_nv12() &&
+               (std::uint64_t(src.base) + src.allocation_size <= dst.base ||
+                   std::uint64_t(dst.base) + dst.allocation_size <= src.base);
+    }
+
+    // Read one selected sensor row at a time. A quarter turn scatters that
+    // row into a column of the smaller preview, so only the output plane
+    // needs staging. CbCr is sampled as a pair on its own half-size grid.
+    bool blit_nv12(AddressSpace& memory, const SurfaceStore::Backing& source,
+        const SurfaceStore::Backing& destination, unsigned rotation,
+        bool mirror)
+    {
+        const bool transpose = rotation == 90 || rotation == 270;
+        const bool reverse_x = rotation == 180 || rotation == 270;
+        const bool reverse_y = rotation == 90 || rotation == 180;
+        const auto stride = destination.width;
+        std::vector<std::byte> input(source.width);
+        std::vector<std::byte> output(
+            std::size_t(stride) * (transpose ? destination.height : 1));
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            const auto& src = source.planes[plane];
+            const auto& dst = destination.planes[plane];
+            const auto sw = source.width >> plane;
+            const auto sh = source.height >> plane;
+            if (!rotation && !mirror && source.width == destination.width &&
+                source.height == destination.height) {
+                for (unsigned y = 0; y < sh; ++y) {
+                    if (!memory.copy_out(
+                            source.base + src.offset + y * src.bytes_per_row,
+                            input) ||
+                        !memory.copy_to_user(destination.base + dst.offset +
+                                                 y * dst.bytes_per_row,
+                            input))
+                        return false;
+                }
+                continue;
+            }
+            const auto columns =
+                (transpose ? destination.height : destination.width) >> plane;
+            const auto rows =
+                (transpose ? destination.width : destination.height) >> plane;
+            const auto step = transpose ? stride : 1U << plane;
+            std::vector<unsigned> offsets(columns);
+            // Reverse output indices before sampling, so midpoint ties
+            // select the same source pixels for all orientations.
+            const bool flip_x = reverse_x != (!transpose && mirror);
+            const bool flip_y = reverse_y != (transpose && mirror);
+            for (unsigned x = 0; x < columns; ++x) {
+                const auto index = flip_x ? columns - 1 - x : x;
+                offsets[x] = sample_center(index, sw, columns) << plane;
+            }
+            unsigned cached = UINT32_MAX;
+            for (unsigned y = 0; y < rows; ++y) {
+                const auto index = flip_y ? rows - 1 - y : y;
+                const auto row = sample_center(index, sh, rows);
+                if (row != cached) {
+                    if (!memory.copy_out(
+                            source.base + src.offset + row * src.bytes_per_row,
+                            input))
+                        return false;
+                    cached = row;
+                }
+                auto* out = output.data() + (transpose ? y << plane : 0U);
+                for (unsigned x = 0; x < columns; ++x) {
+                    out[x * step] = input[offsets[x]];
+                    if (plane)
+                        out[x * step + 1] = input[offsets[x] + 1];
+                }
+                if (!transpose &&
+                    !memory.copy_to_user(
+                        destination.base + dst.offset + y * dst.bytes_per_row,
+                        output))
+                    return false;
+            }
+            if (transpose) {
+                auto data = std::span { output };
+                for (unsigned y = 0; y < columns; ++y) {
+                    if (!memory.copy_to_user(destination.base + dst.offset +
+                                                 y * dst.bytes_per_row,
+                            data.first(stride)))
+                        return false;
+                    data = data.subspan(stride);
+                }
+            }
+        }
+        return true;
+    }
+}
+
+bool SurfaceStore::transfer_nv12_scaled(AddressSpace& memory,
+    std::uint32_t source_id, std::uint32_t destination_id, unsigned rotation,
+    bool mirror) const
 {
     const auto source = find(source_id);
     const auto destination = find(destination_id);
-    if (!source || !destination || source->width == 0 || source->height == 0 ||
-        destination->width == 0 || destination->height == 0) {
+    return source && destination && rotation < 360 && rotation % 90 == 0 &&
+           can_scale_nv12(*source, *destination) &&
+           blit_nv12(memory, *source, *destination, rotation, mirror);
+}
+
+bool SurfaceStore::transfer_scaled(AddressSpace& memory,
+    std::uint32_t source_id, std::uint32_t destination_id, unsigned rotation,
+    bool mirror, const HostRectangle* source_region,
+    const HostRectangle* destination_region) const
+{
+    auto source = find(source_id);
+    auto destination = find(destination_id);
+    if (!source || !destination || rotation >= 360 || rotation % 90)
         return false;
+    const auto full = [](const Backing& backing) {
+        return HostRectangle { 0, 0, backing.width, backing.height };
+    };
+    const auto src = source_region ? *source_region : full(*source);
+    const auto dst =
+        destination_region ? *destination_region : full(*destination);
+    const auto valid = [](const Backing& backing, HostRectangle r) {
+        if (r.x < 0 || r.y < 0 || !r.width || !r.height ||
+            r.width > backing.width || r.height > backing.height ||
+            unsigned(r.x) > backing.width - r.width ||
+            unsigned(r.y) > backing.height - r.height)
+            return false;
+        // Do not split shared chroma samples at either edge of a crop.
+        if (surface_is_nv12(backing.pixel_format))
+            return backing.valid_nv12() &&
+                   !((unsigned(r.x) | unsigned(r.y) | r.width | r.height) & 1U);
+        const auto bytes = surface_bytes_per_pixel(backing.pixel_format);
+        const auto row = std::uint64_t(backing.width) * bytes;
+        const auto end =
+            std::uint64_t(backing.height - 1) * backing.bytes_per_row + row;
+        return bytes && row <= backing.bytes_per_row &&
+               end <= backing.allocation_size &&
+               (!surface_is_yuv422(backing.pixel_format) ||
+                   !((unsigned(r.x) | r.width) & 1U));
+    };
+    if (!valid(*source, src) || !valid(*destination, dst))
+        return false;
+    if (can_scale_nv12(*source, *destination)) {
+        // Work on the local copies. The two planes have the same byte
+        // displacement in X, but each CbCr row covers two luma rows.
+        const auto crop = [](Backing& backing, HostRectangle r) {
+            backing.width = r.width;
+            backing.height = r.height;
+            for (unsigned i = 0; i < 2; ++i) {
+                auto& plane = backing.planes[i];
+                plane.offset +=
+                    (unsigned(r.y) >> i) * plane.bytes_per_row + unsigned(r.x);
+            }
+        };
+        crop(*source, src);
+        crop(*destination, dst);
+        return blit_nv12(memory, *source, *destination, rotation, mirror);
     }
+
+    // A partial read/modify/write through ARGB would re-quantize unrelated
+    // packed or subsampled pixels. Only 32-bit destinations round-trip exactly.
+    const bool partial = dst != full(*destination);
+    if (partial && !surface_is_32bit(destination->pixel_format))
+        return false;
     const auto source_pixels = read_argb(memory, source_id);
     if (!source_pixels)
         return false;
-    if (source->width == destination->width &&
-        source->height == destination->height)
+    if (!rotation && !mirror && !partial && src == full(*source) &&
+        src.width == dst.width && src.height == dst.height)
         return write_argb(memory, destination_id, *source_pixels);
-    const auto destination_count =
-        static_cast<std::uint64_t>(destination->width) * destination->height;
-    if (destination_count > std::numeric_limits<std::size_t>::max())
-        return false;
-    std::vector<std::uint32_t> scaled(
-        static_cast<std::size_t>(destination_count));
-
-    const auto sample = [](std::uint32_t pixel, std::uint32_t input,
-                            std::uint32_t output) {
-        const auto center =
-            (static_cast<std::uint64_t>(pixel) * 2U + 1U) * input;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            center / (static_cast<std::uint64_t>(output) * 2U), input - 1U));
+    std::vector<std::uint32_t> scaled;
+    if (partial) {
+        auto previous = read_argb(memory, destination_id);
+        if (!previous)
+            return false;
+        scaled = std::move(*previous);
+    } else {
+        if (std::uint64_t(dst.width) * dst.height > scaled.max_size())
+            return false;
+        scaled.resize(std::size_t(dst.width) * dst.height);
+    }
+    const bool transpose = rotation == 90 || rotation == 270;
+    const bool reverse_x = rotation == 180 || rotation == 270;
+    const bool reverse_y = rotation == 90 || rotation == 180;
+    const auto offset = [&](unsigned index, bool horizontal) -> std::size_t {
+        const bool x = horizontal != transpose;
+        const auto length = x ? src.width : src.height;
+        const auto count = horizontal ? dst.width : dst.height;
+        if ((x ? reverse_x : reverse_y) != (horizontal && mirror))
+            index = count - 1 - index;
+        const auto sample = sample_center(index, length, count);
+        return x ? unsigned(src.x) + sample
+                 : std::size_t(unsigned(src.y) + sample) * source->width;
     };
-    // Each row uses the same horizontal samples. Store the indices in the
-    // last row, where each index is overwritten only after its final use.
-    auto columns = std::span { scaled }.last(destination->width);
-    for (std::uint32_t x = 0; x < destination->width; ++x)
-        columns[x] = sample(x, source->width, destination->width);
-    for (std::uint32_t y = 0; y < destination->height; ++y) {
-        const auto source_y = sample(y, source->height, destination->height);
-        const auto* row = source_pixels->data() +
-                          static_cast<std::size_t>(source_y) * source->width;
-        auto* target =
-            scaled.data() + static_cast<std::size_t>(y) * destination->width;
-        for (std::uint32_t x = 0; x < destination->width; ++x)
+    std::vector<std::size_t> columns(dst.width);
+    for (unsigned x = 0; x < dst.width; ++x)
+        columns[x] = offset(x, true);
+    for (unsigned y = 0; y < dst.height; ++y) {
+        const auto* row = source_pixels->data() + offset(y, false);
+        auto* target = scaled.data() +
+                       std::size_t(unsigned(dst.y) + y) * destination->width +
+                       unsigned(dst.x);
+        for (unsigned x = 0; x < dst.width; ++x)
             target[x] = row[columns[x]];
     }
     return write_argb(memory, destination_id, scaled);

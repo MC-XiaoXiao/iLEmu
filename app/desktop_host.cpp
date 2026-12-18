@@ -15,6 +15,7 @@
 #include "host/ffmpeg_video_decoder.hpp"
 #include "host/native_gles.hpp"
 #include "host/resource_usage.hpp"
+#include "host/video_encoder.hpp"
 #include "app/sdl_audio_sink.hpp"
 #include "app/sdl_display.hpp"
 
@@ -24,6 +25,7 @@ void DesktopHost::initialize_graphics()
 {
     register_native_gles_renderer();
     register_ffmpeg_video_decoder();
+    register_host_video_encoder();
 }
 
 std::unique_ptr<DisplayPresenter> DesktopHost::create_display(
