@@ -1969,6 +1969,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             info.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.preTransform = capabilities.currentTransform;
+#if defined(__ANDROID__)
+        // Both the panel draw and the blit use SurfaceView coordinates. We
+        // have not pre-rotated the pixels into the physical display basis.
+        if (capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+            info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
         info.compositeAlpha = composite_alpha;
         // Coalesce live frames in SDL before submission. FIFO preserves
         // lifecycle and panel transitions already accepted by the driver.
@@ -4301,6 +4307,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return recover_for_retry(result);
         if (result == VK_SUBOPTIMAL_KHR ||
             (result == VK_SUCCESS && acquired == VK_SUBOPTIMAL_KHR)) {
+#if defined(__ANDROID__)
+            // Android can report SUBOPTIMAL on every frame when the compositor
+            // handles rotation. Rebuilding an identical swapchain would stall
+            // the GPU without changing the transform.
+            VkSurfaceCapabilitiesKHR caps { };
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_,
+                    presentation_surface_, &caps) == VK_SUCCESS &&
+                (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) &&
+                caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+                caps.currentExtent.width == presentation_extent_.width &&
+                caps.currentExtent.height == presentation_extent_.height)
+                return PresentResult::Queued;
+#endif
             require_success(wait_device_idle(), "vkDeviceWaitIdle");
             const auto recreated = create_presentation_swapchain();
             if (!recreated) {

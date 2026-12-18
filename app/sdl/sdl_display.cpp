@@ -1607,6 +1607,13 @@ void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
 void SdlDisplay::present(DisplayFrame submitted)
 {
 #if defined(ILEMU_HAS_SDL2)
+#if defined(__ANDROID__)
+    // PhoneFrame owns the panel bounds and Android rotates the entire UI.
+    // Keep the raw panel and touch axes together, even when firmware changes
+    // its interface orientation while the host is locked. Normalize before
+    // queue admission so direct Vulkan, CPU fallback and repaint all agree.
+    submitted.orientation = DisplayOrientation::Portrait;
+#endif
     QueuedFrame frame { std::move(submitted) };
     if (frame.width != impl_->guest_geometry.width ||
         frame.height != impl_->guest_geometry.height ||
