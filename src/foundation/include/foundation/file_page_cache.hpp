@@ -27,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -738,12 +739,21 @@ private:
         bool shared_vnode { };
         bool derived_immutable { };
 
-        [[nodiscard]] bool operator<(const Key& other) const;
+        friend bool operator==(const Key&, const Key&) = default;
     };
 
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept;
+    };
+
+    struct PageRecord;
+    // Rehash preserves pointers to entries. Move a node between the two
+    // lists without copying the pathname or looking up the victim again.
+    using PageList = std::list<std::pair<const Key, PageRecord>*>;
     struct PageRecord {
         std::shared_ptr<GuestPageBacking> page;
-        std::list<Key>::iterator lru_position;
+        std::weak_ptr<GuestPageBacking> backing;
+        PageList::iterator position;
     };
 
     struct MutablePageKey {
@@ -759,7 +769,6 @@ private:
         std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode);
     void insert_page_locked(const Key& key, std::shared_ptr<GuestPageBacking> page);
     void maintain_pages_locked();
-    void touch_locked(std::map<Key, PageRecord>::iterator iterator);
     void erase_path_locked(const std::string& path);
     void touch_identity_locked(
         std::map<std::string, Identity>::iterator iterator);
@@ -777,13 +786,11 @@ private:
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
-    std::map<Key, PageRecord> pages_;
-    std::list<Key> lru_;
-    // Eviction releases ownership, but another address space may still map
-    // this exact generation. Reuse that physical page instead of duplicating
-    // it for every process whose working set exceeds the strong-cache limit.
-    std::map<Key, std::weak_ptr<GuestPageBacking>> evicted_pages_;
-    std::size_t evictions_since_prune_ { };
+    std::unordered_map<Key, PageRecord, KeyHash> pages_;
+    PageList lru_;
+    // Eviction drops only our strong reference. A live mapping can still
+    // supply the original physical page for this exact generation.
+    PageList evicted_;
     std::multimap<MutablePageKey, std::weak_ptr<GuestPageBacking>>
         mutable_pages_;
     std::size_t mutable_page_insertions_since_prune_ { };

@@ -21,7 +21,6 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
-#include <tuple>
 
 #include <fcntl.h>
 #include <signal.h>
@@ -1978,23 +1977,20 @@ std::optional<SharedMemoryIdentity> GuestPageBacking::shared_file_identity(
         file_offset_ + offset };
 }
 
-bool FilePageCache::Key::operator<(const Key& other) const
+std::size_t FilePageCache::KeyHash::operator()(const Key& key) const noexcept
 {
-    // Pages of one image share the pathname and complete backing identity.
-    // Compare their cheap offset first; retain every identity field for ties.
-    return std::tie(file_offset, path, generation, generation_revision,
-               content_identity, byte_count, immutable_snapshot, shared_vnode,
-               derived_immutable) <
-           std::tie(other.file_offset, other.path, other.generation,
-               other.generation_revision, other.content_identity,
-               other.byte_count, other.immutable_snapshot, other.shared_vnode,
-               other.derived_immutable);
-}
-
-void FilePageCache::touch_locked(std::map<Key, PageRecord>::iterator iterator)
-{
-    lru_.splice(lru_.end(), lru_, iterator->second.lru_position);
-    iterator->second.lru_position = std::prev(lru_.end());
+    // Offsets are usually page aligned. Spread their high bits across
+    // buckets even on implementations that use a power-of-two table.
+    auto hash = ContentIdentityHash {}(key.content_identity);
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= std::hash<std::uint64_t> {}(value) + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    };
+    mix(key.file_offset / guest_memory_page_size);
+    mix(key.file_offset % guest_memory_page_size);
+    mix(key.generation.inode);
+    mix(key.generation_revision);
+    mix(key.byte_count);
+    return hash;
 }
 
 void FilePageCache::touch_identity_locked(
@@ -2044,8 +2040,6 @@ void FilePageCache::evict_identity_locked()
 
 void FilePageCache::erase_path_locked(const std::string& path)
 {
-    std::erase_if(evicted_pages_,
-        [&](const auto& entry) { return entry.first.path == path; });
     if (const auto identity = identities_.find(path);
         identity != identities_.end()) {
         erase_identity_locked(identity);
@@ -2055,7 +2049,7 @@ void FilePageCache::erase_path_locked(const std::string& path)
             ++page;
             continue;
         }
-        lru_.erase(page->second.lru_position);
+        (page->second.page ? lru_ : evicted_).erase(page->second.position);
         page = pages_.erase(page);
     }
 }
@@ -2064,22 +2058,27 @@ void FilePageCache::evict_locked()
 {
     if (limits_.maximum_pages == 0U)
         return;
-    while (pages_.size() > limits_.maximum_pages && !lru_.empty()) {
-        const auto key = lru_.front();
-        lru_.pop_front();
-        const auto page = pages_.find(key);
-        if (page != pages_.end()) {
-            if (page->second.page.use_count() != 1)
-                evicted_pages_.insert_or_assign(key, page->second.page);
-            pages_.erase(page);
+    while (lru_.size() > limits_.maximum_pages) {
+        // Inspect at most two older weak entries per eviction. This keeps
+        // up with insertion without a full sweep on a page fault.
+        const auto count = std::min<std::size_t>(2, evicted_.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            auto* entry = evicted_.front();
+            if (entry->second.backing.expired()) {
+                evicted_.pop_front();
+                pages_.erase(entry->first);
+            } else {
+                evicted_.splice(evicted_.end(), evicted_, evicted_.begin());
+            }
         }
-        // Amortize the sweep over the live index size. Expired weak pointers
-        // must also be removed because make_shared retains their allocation.
-        if (++evictions_since_prune_ >=
-            std::max<std::size_t>(1024U, evicted_pages_.size())) {
-            std::erase_if(evicted_pages_,
-                [](const auto& entry) { return entry.second.expired(); });
-            evictions_since_prune_ = 0;
+
+        auto* victim = lru_.front();
+        victim->second.page.reset();
+        if (victim->second.backing.expired()) {
+            lru_.pop_front();
+            pages_.erase(victim->first);
+        } else {
+            evicted_.splice(evicted_.end(), lru_, lru_.begin());
         }
     }
 }
@@ -2097,21 +2096,23 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
                 page->shared_vnode_ && page->file_byte_count_ == key.byte_count)
                 return page;
     }
-    if (const auto cached = pages_.find(key); cached != pages_.end()) {
-        touch_locked(cached);
-        return cached->second.page;
-    }
-    const auto evicted = evicted_pages_.find(key);
-    if (evicted == evicted_pages_.end())
-        return { };
-    auto page = evicted->second.lock();
-    evicted_pages_.erase(evicted);
-    if (page) {
-        lru_.push_back(key);
-        pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    const auto cached = pages_.find(key);
+    if (cached == pages_.end())
+        return {};
+    auto& record = cached->second;
+    if (record.page) {
+        lru_.splice(lru_.end(), lru_, record.position);
+    } else {
+        record.page = record.backing.lock();
+        if (!record.page) {
+            evicted_.erase(record.position);
+            pages_.erase(cached);
+            return {};
+        }
+        lru_.splice(lru_.end(), evicted_, record.position);
         evict_locked();
     }
-    return page;
+    return record.page;
 }
 
 FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
@@ -2126,8 +2127,16 @@ FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
 void FilePageCache::insert_page_locked(const Key& key,
     std::shared_ptr<GuestPageBacking> page)
 {
-    lru_.push_back(key);
-    pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    const auto entry = pages_.try_emplace(key).first;
+    auto& record = entry->second;
+    try {
+        record.position = lru_.insert(lru_.end(), &*entry);
+    } catch (...) {
+        pages_.erase(entry);
+        throw;
+    }
+    record.page = page;
+    record.backing = page;
     if (!key.immutable_snapshot) {
         mutable_pages_.emplace(MutablePageKey { key.generation.device,
                                    key.generation.inode, key.file_offset }, page);
@@ -2152,7 +2161,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     if (!cache_lock)
         return {};
     const auto entry = pages_.find(key);
-    if (entry == pages_.end())
+    if (entry == pages_.end() || !entry->second.page)
         return {};
     auto page = entry->second.page;
     cache_lock.unlock();
@@ -2851,7 +2860,7 @@ std::uint64_t native_tracked_write_generation() noexcept
 std::size_t FilePageCache::page_count() const
 {
     const std::scoped_lock lock { mutex_ };
-    return pages_.size();
+    return lru_.size();
 }
 
 FilePageCacheStats FilePageCache::stats() const

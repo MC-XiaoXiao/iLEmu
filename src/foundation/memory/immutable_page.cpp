@@ -27,8 +27,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::intern_immutable_page(
     }
     auto page = std::make_shared<GuestPageBacking>();
     std::copy(bytes.begin(), bytes.end(), page->writable_bytes().begin());
-    lru_.push_back(key);
-    pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    insert_page_locked(key, page);
     evict_locked();
     return page;
 }
