@@ -7,6 +7,7 @@
 // Apple public ABI/behavior references (guest profiles may differ):
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_descrip.c
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_lockf.c
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-2782.1.97/bsd/kern/kern_descrip.c
 
 #include "filesystem/bsd_file_lock.hpp"
 #include "foundation/open_path_cache.hpp"
@@ -436,13 +437,18 @@ void CompatibilityKernel::release_record_locks_for_descriptor(std::uint32_t fd)
 bool CompatibilityKernel::dispatch_bsd_record_locking(
     Cpu& cpu, std::uint32_t command)
 {
+    // F_SETLKWTIMEOUT uses the same flocktimeout as the later OFD command,
+    // but its locks are owned by the process and released on close.
+    constexpr std::uint32_t set_record_lock_timeout = 10;
+    const bool timed_posix = command == set_record_lock_timeout &&
+        shared_state_->darwin_version >= DarwinGeneration::Ios7;
     const bool ofd = command == darwin::fcntl_command::set_ofd_lock ||
                      command == darwin::fcntl_command::set_ofd_lock_wait ||
                      command == darwin::fcntl_command::get_ofd_lock ||
                      command == darwin::fcntl_command::set_ofd_lock_timeout;
     const bool query = command == darwin::fcntl_command::get_record_lock ||
                        command == darwin::fcntl_command::get_ofd_lock;
-    if (!ofd && command != darwin::fcntl_command::get_record_lock &&
+    if (!ofd && !timed_posix && !query &&
         command != darwin::fcntl_command::set_record_lock &&
         command != darwin::fcntl_command::set_record_lock_wait) {
         return false;
@@ -461,6 +467,12 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     }
 
     const auto address = cpu.registers()[2];
+    const bool timed = timed_posix || command == darwin::fcntl_command::set_ofd_lock_timeout;
+    const auto argument_size = darwin::record_lock::size + (timed ? 8U : 0U);
+    if (address > UINT32_MAX - (argument_size - 1U)) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
     const auto guest = read_guest_record_lock(memory_, address);
     if (!guest) {
         bsd_error(cpu, bsd_support::bad_address);
@@ -535,7 +547,7 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     }
 
     std::optional<std::uint64_t> deadline;
-    if (command == darwin::fcntl_command::set_ofd_lock_timeout) {
+    if (timed) {
         // ARM32 flocktimeout appends an eight-byte timespec to flock.
         const auto seconds = memory_.read32(address + darwin::record_lock::size);
         const auto nanoseconds = memory_.read32(address + darwin::record_lock::size + 4U);
