@@ -442,7 +442,13 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (exchange_)
         environment[environment_count] = exchange_environment;
     pid_t child = -1;
-    error = spawn.launch(child, executable.c_str(), args, environment);
+    const auto launch = [&] { return spawn.launch(child, executable.c_str(), args, environment); };
+#if defined(__ANDROID__)
+    const auto* scope = ExchangeScope::current();
+    error = scope ? scope->spawn_runner(launch) : launch();
+#else
+    error = launch();
+#endif
     if (error != 0)
         system_error("launch runner " + executable, error);
     channel_ = channel.release();

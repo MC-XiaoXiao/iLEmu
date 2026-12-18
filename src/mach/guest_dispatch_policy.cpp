@@ -180,8 +180,9 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     const XnuScheduler& scheduler, GuestDispatchObservation observation)
 {
     const auto yielded = observation.realtime_yielded_thread;
-    const auto priority_head = scheduler.processor_count() == 1U
-        ? scheduler.peek_next_for_processor(0U) : std::nullopt;
+    // Native admission chooses the leader before assigning its lane.
+    // Preserve XNU priority across all lanes and bound bypasses below.
+    const auto priority_head = scheduler.peek_next_for_any_processor();
     const auto use_guest_priority = priority_head && priority_head != yielded;
     const auto fifo_turn =
         native_fifo_bypasses_ >= preferred_process_burst_limit;

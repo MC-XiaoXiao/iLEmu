@@ -85,8 +85,7 @@ void AndroidHost::run_guest_control(bool jit_control_input,
     } reset;
     android_touch_timing::set_batch_wake(
         [this] { event_owner_->notify_display_input(); });
-    if (jit_control_input)
-        set_android_control_wake([this] { event_owner_->notify_control_input(); });
+    set_android_control_wake([this] { event_owner_->notify_control_input(); });
     event_owner_->run_guest_control(control, [this] { return stop_.load(); },
         jit_control_input);
 }

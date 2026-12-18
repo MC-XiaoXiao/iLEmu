@@ -28,7 +28,6 @@
     <string name="session_executor_native_a32_missing">未检测到原生执行器，当前仅可使用 JIT</string>
     <string name="session_executor_active">执行模式：%1$s</string>
     <string name="session_jit_cores">JIT 虚拟 CPU 核数</string>
-    <string name="session_native_scheduling">Android 自动调度线程，虚拟 CPU 核数由所选机型决定。</string>
     <string name="navigation_emulators">容器</string>
     <string name="navigation_settings">设置</string>
     <string name="add_container">添加容器</string>

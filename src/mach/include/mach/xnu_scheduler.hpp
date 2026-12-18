@@ -302,6 +302,9 @@ public:
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
         std::size_t processor) const;
+    // Select a leader before choosing its processor. A local winner
+    // must still be reserved on its bound processor.
+    [[nodiscard]] std::optional<XnuThreadId> peek_next_for_any_processor() const;
     // Read-only dispatch hint. Search only queued records, preserving local
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>

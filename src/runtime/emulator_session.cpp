@@ -659,7 +659,13 @@ void EmulatorSession::run()
             shutdown_gles_renderer();
         }
     } renderer_lifetime { gles_renderer, display_presenter.get() };
+#if defined(__ANDROID__)
+    // Create the render thread before the native control owner narrows its
+    // affinity. A spinning consumer must let its producer run concurrently.
+    enable_gles_worker_spin(native_a32 && display_presenter && gles_renderer->accelerated());
+#else
     enable_gles_worker_spin();
+#endif
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }
@@ -2976,6 +2982,16 @@ void EmulatorSession::run()
     };
     const auto refresh_jit_runtime_classes = [&](bool quota_sample = false,
         std::size_t growth_budget = 0) {
+        // Native dispatch only consumes task QoS and foreground roles from
+        // this pass. Their changes, including adaptive boosts, are published
+        // by the policy gate. Fork, exec and retirement invalidate the list.
+        if (native_a32) {
+            const bool changed = poll_dirty->policy_changed.exchange(
+                false, std::memory_order_acq_rel);
+            if (!jit_classes_dirty && !changed)
+                return;
+            jit_classes_dirty = false;
+        }
         const auto active_process =
             initial_runtime->kernel->active_client_process_id();
         // Display stability is observational; live launch ownership controls
@@ -3315,6 +3331,11 @@ void EmulatorSession::run()
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now.time_since_epoch()).count());
             if (observed.frame_ns != last_panel_sample) {
+                // A nonzero sample also covers a verified nominal 60 Hz panel.
+                // Re-enable presenter pacing if observations expire on pause.
+                if (native_a32 && display_presenter &&
+                    (observed.frame_ns != 0) != (last_panel_sample != 0))
+                    display_presenter->set_source_paced(observed.frame_ns != 0);
                 last_panel_sample = observed.frame_ns;
                 const auto period = observed.period_ns ? observed.period_ns
                     : iokit_abi::display_vsync::period_absolute_time;
@@ -3322,20 +3343,17 @@ void EmulatorSession::run()
                 // from before session start cannot clamp to the clock epoch.
                 auto edge = std::chrono::steady_clock::time_point {
                     std::chrono::nanoseconds { observed.frame_ns } };
-                const bool valid_edge = observed.period_ns || (!native_a32 && observed.frame_ns > 0);
+                const bool valid_edge = observed.frame_ns > 0;
                 if (valid_edge) {
                     const auto step = std::chrono::nanoseconds { period };
                     if (edge < now)
                         edge += step * (1 + (now - edge) / step);
                 }
                 const auto anchor = valid_edge ? realtime_pacer->device_time_at(edge) : 0;
-                if (!native_a32) {
-                    initial_runtime->kernel->set_jit_panel_cadence(period, anchor);
-                    if (display_presenter && observed.period_ns != last_panel_period)
-                        display_presenter->set_measured_display_period(
-                            std::chrono::nanoseconds { observed.period_ns });
-                } else if (valid_edge || last_panel_period)
-                    initial_runtime->kernel->set_panel_cadence(period, anchor);
+                initial_runtime->kernel->set_panel_cadence(period, anchor);
+                if (!native_a32 && display_presenter && observed.period_ns != last_panel_period)
+                    display_presenter->set_measured_display_period(
+                        std::chrono::nanoseconds { observed.period_ns });
                 if ((last_panel_period != observed.period_ns || !panel_clock_reports) &&
                     panel_clock_reports < 6) {
                     ++panel_clock_reports;

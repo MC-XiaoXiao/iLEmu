@@ -2092,7 +2092,7 @@ struct KernelSharedState {
     std::uint64_t iokit_display_vsync_registration_generation { };
     std::uint64_t display_period_ns { iokit_abi::display_vsync::period_absolute_time };
     std::uint64_t display_anchor_ns {};
-    std::optional<std::uint64_t> jit_panel_phase;
+    std::optional<std::uint64_t> panel_phase;
     [[nodiscard]] std::uint64_t next_panel_pulse(std::uint64_t now) const
     {
         if (now < display_anchor_ns)

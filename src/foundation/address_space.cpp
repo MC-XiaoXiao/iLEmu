@@ -2781,9 +2781,7 @@ void AddressSpace::note_native_range_change_locked(
 {
     note_canonical_range_change_locked(first, end);
     auto* session = native_memory_session_.get();
-    if (session)
-        session->mapping_changed(first, end);
-    if (!session || session->needs_full_refresh())
+    if (!session || session->mapping_changed(first, end) || session->needs_full_refresh())
         return;
     for (auto page = native_write_tracked_pages_.next(first, end); page < end;
          page = native_write_tracked_pages_.next(page + page_size, end)) {

@@ -1746,6 +1746,20 @@ static void *worker_loop(void *argument)
     char name[16];
     snprintf(name, sizeof(name), "ilemu-a32-%u", (unsigned)(carrier - carriers));
     pthread_setname_np(pthread_self(), name);
+#if defined(__ANDROID__)
+    // A prewarmed runner creates its manager before the control owner
+    // places the leader. Workers inherit the manager's original mask.
+    // Match the leader without widening this thread's allowed CPU set.
+    if (exchange_active) {
+        cpu_set_t allowed, leader_cpus;
+        if (!sched_getaffinity(0, sizeof(allowed), &allowed) &&
+            !sched_getaffinity(process_id, sizeof(leader_cpus), &leader_cpus)) {
+            CPU_AND(&leader_cpus, &allowed, &leader_cpus);
+            if (CPU_COUNT(&leader_cpus) >= 2 && !CPU_EQUAL(&allowed, &leader_cpus))
+                (void)sched_setaffinity(0, sizeof(leader_cpus), &leader_cpus);
+        }
+    }
+#endif
     struct SignalStack stack;
     if (prepare_carrier(carrier, &stack)) {
         publish_state(state, UNAVAILABLE);

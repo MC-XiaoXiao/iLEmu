@@ -188,6 +188,10 @@ public:
         // resume on their own Cpu, with the ordinary per-thread pager scope.
         auto& leader = *requests.front();
         if (requests.size() == 1) {
+            // A singleton owns the whole VM. Keep the command loop on its
+            // leader instead of waking another pthread on each Mach switch.
+            // Concurrent requests still need distinct carrier slots.
+            dispatch_.front().slot = 0;
             coordinator.run_on_control_owner(leader, service_host);
             return;
         }
@@ -365,9 +369,8 @@ private:
             timings_[batch.size()] = {};
             dispatch.timing = &timings_[batch.size()];
         }
-        // A serial VM can retain the carrier across Mach thread switches.
-        // The guest registers and TLS still come from the scheduled thread.
-        dispatch.slot = processor_threads_.size() == 1 ? 0 : thread.thread;
+        // Reserve distinct slots until the complete batch is known.
+        dispatch.slot = thread.thread;
         dispatch.background = info->scheduled_priority < xnu::scheduler::default_base_priority;
         next_processor_ = (processor + 1U) % processor_threads_.size();
         batch.push_back(*scheduled);

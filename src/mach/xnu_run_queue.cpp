@@ -192,6 +192,17 @@ std::optional<XnuThreadId> XnuScheduler::peek_next_for_processor(
     return peek_highest(*selected_queue).id;
 }
 
+std::optional<XnuThreadId> XnuScheduler::peek_next_for_any_processor() const
+{
+    auto best = candidate_for_queue(processor_set_run_queue_, false);
+    for (const auto& queue : processor_run_queues_) {
+        const auto local = candidate_for_queue(queue, true);
+        if (local && (!best || candidate_is_better(*local, *best)))
+            best = local;
+    }
+    return best ? std::optional { best->thread } : std::nullopt;
+}
+
 void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
 {
     if (!record.queued)

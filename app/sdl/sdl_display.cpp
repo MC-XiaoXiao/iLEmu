@@ -386,6 +386,7 @@ struct SdlDisplay::Impl {
     std::thread cpu_presentation_thread;
     std::atomic<std::uint64_t> presented_frames { };
     std::atomic<std::int64_t> measured_period_ns { };
+    bool source_paced { }; // protected by frame_mutex
     std::size_t queued_frame_count { };
     bool presentation_stopping { };
     bool presentation_draining { };
@@ -1212,7 +1213,10 @@ struct SdlDisplay::Impl {
                 // releases frame_mutex and admission may even remove the tail
                 // for event processing. Never retain a reference across it.
                 const auto pace_live_tail = [&] {
-                    if (pending_native_frames.size() != 1 ||
+                    // When the guest already tracks panel VSync, let FIFO
+                    // provide backpressure. A second software wait can drop
+                    // a ready frame as soon as the following one arrives.
+                    if (source_paced || pending_native_frames.size() != 1 ||
                         queued_frame_count != 1 || presentation_stopping ||
                         presentation_draining ||
                         native_fallback_active || !native_fallback_frames.empty())
@@ -1565,6 +1569,15 @@ void SdlDisplay::set_measured_display_period(std::chrono::nanoseconds period)
     impl_->presentation_available.notify_one();
 }
 
+void SdlDisplay::set_source_paced(bool paced)
+{
+    {
+        std::lock_guard lock { impl_->frame_mutex };
+        impl_->source_paced = paced;
+    }
+    impl_->presentation_available.notify_one();
+}
+
 void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
 {
     flush_presentation();
@@ -1579,6 +1592,7 @@ void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
         // is destroyed would let Vulkan tear down a Wayland surface after SDL
         // has already destroyed its window.
         impl_->abandon_queued_frames_locked();
+        impl_->source_paced = false;
         impl_->last_presented_frame.reset();
         impl_->host_graphics = std::move(graphics);
         impl_->presentation_failed = false;

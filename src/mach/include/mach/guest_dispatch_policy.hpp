@@ -91,7 +91,7 @@ public:
     [[nodiscard]] GuestDispatchDecision decide(const XnuScheduler& scheduler,
         const GuestDispatchObservation& observation,
         std::optional<XnuThreadId> host_continuation = std::nullopt);
-    // Direct native execution honors Guest priority on one processor and
+    // Direct native execution honors Guest priority across processors and
     // reserves a bounded FIFO grant even while semantic hints stay active.
     [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
         const XnuScheduler& scheduler, GuestDispatchObservation observation);

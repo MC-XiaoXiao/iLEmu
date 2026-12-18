@@ -179,6 +179,8 @@ public:
         probed_image_.reset();
         canonical_scan_.reset();
         full_next_.reset();
+        range_next_.reset();
+        range_end_ = 0;
         shared_next_.reset();
         discard_untracked_ = false;
         descriptor_generation_.reset();
@@ -191,7 +193,7 @@ public:
         allocations_[next_allocation_++ % allocations_.size()] = { base, end };
     }
 
-    void mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
+    bool mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
     {
         if (last_read_ >= base && last_read_ < end)
             last_read_ = 0;
@@ -200,6 +202,17 @@ public:
         for (auto& extent : allocations_)
             if (extent.base < end && extent.end > base)
                 extent = {};
+
+        // Large surface mappings can overflow the sparse journal. Validate
+        // their mirrors directly instead of walking the whole process.
+        if (end - base <= change_capacity * native_page_size || needs_full_refresh())
+            return false;
+        const auto first = pages_.lower_bound(base);
+        if (first != pages_.end() && first->first < end) {
+            range_next_ = std::min(range_next_.value_or(first->first), first->first);
+            range_end_ = std::max(range_end_, end);
+        }
+        return true;
     }
 
     bool has_canonical_page(std::uint32_t base) const noexcept override
@@ -245,6 +258,8 @@ public:
             // Open a fresh journal BEFORE yielding the lease. Changes behind
             // the cursor must be replayed, and overflow starts a new full pass.
             validate_mirrors();
+            range_next_.reset();
+            range_end_ = 0;
             full_next_ = 0;
             descriptor_generation_ = descriptor;
         }
@@ -259,6 +274,20 @@ public:
                 full_next_.reset();
             else
                 full_next_ = page->first;
+        }
+        // A new mapping behind the cursor rewinds it on the next lease.
+        // Keep keys across checkpoints, never iterators into the mirror map.
+        while (range_next_) {
+            if (const auto reason = before_chunk(); reason != StopReason::None)
+                return reason;
+            auto page = pages_.lower_bound(*range_next_);
+            refresh_range(memory, page, range_end_);
+            if (page == pages_.end() || page->first >= range_end_) {
+                range_next_.reset();
+                range_end_ = 0;
+            } else {
+                range_next_ = page->first;
+            }
         }
         while (!changed_pages().empty()) {
             if (const auto reason = before_chunk(); reason != StopReason::None)
@@ -1636,6 +1665,8 @@ private:
     std::optional<CanonicalScan> canonical_scan_;
     std::vector<std::uint32_t> canonical_changes_;
     std::optional<std::uint32_t> full_next_;
+    std::optional<std::uint32_t> range_next_;
+    std::uint64_t range_end_ = 0;
     std::optional<std::pair<std::uint64_t, std::uint32_t>> shared_next_;
     std::optional<std::uint64_t> shared_sample_;
     bool discard_untracked_ = false;

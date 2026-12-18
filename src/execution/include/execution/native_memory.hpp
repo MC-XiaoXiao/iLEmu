@@ -52,6 +52,7 @@ struct NativeHostLoad {
 
 class NativeMemorySession {
 public:
+    static constexpr std::size_t change_capacity = 256;
     virtual ~NativeMemorySession() = default;
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
@@ -67,7 +68,9 @@ public:
     // VmMap coalesces adjacent mappings. Keep a bounded history of original
     // allocation boundaries, invalidating a whole hint on any overlap.
     virtual void anonymous_allocation(std::uint32_t, std::uint64_t) noexcept {}
-    virtual void mapping_changed(std::uint32_t, std::uint64_t) noexcept {}
+    // Return true if the session has queued its own validation of the
+    // entire interval and does not need per-page mirror notifications.
+    virtual bool mapping_changed(std::uint32_t, std::uint64_t) noexcept { return false; }
 
     // Notify only while the address space owns the memory gate. Bound the
     // change list so notification after a guest write cannot fail allocation.
@@ -122,7 +125,7 @@ public:
 private:
     // Cover one MiB of consecutive 4 KiB pages without scanning the
     // entire mirror set when a temporary mapping is released.
-    std::array<std::uint32_t, 256> changed_pages_ {};
+    std::array<std::uint32_t, change_capacity> changed_pages_ {};
     std::size_t changed_count_ = 0;
     bool full_refresh_ = true;
 };
