@@ -242,7 +242,7 @@ void OpenGlesHle::finish_guest_call(UserlandHleCall& call)
             [this, resume = std::move(wait.resume)](UserlandHleCall& resumed) {
                 resume(resumed);
                 finish_guest_call(resumed);
-            }, wait.sequence);
+            }, wait.ticket);
         return;
     }
     if (sync_lease_ && sync_lease_->consumed)
@@ -535,7 +535,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
                 }
                 if (next)
                     next(outer);
-            }, guest.pending.sequence);
+            }, guest.pending.ticket);
         return false;
     };
     if (call && guest.pending.ready && !guest.pending.ready())

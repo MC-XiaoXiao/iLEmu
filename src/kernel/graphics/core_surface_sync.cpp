@@ -202,7 +202,7 @@ void CoreSurfaceHle::await_cpu_access(
             complete_cpu_access(
                 resumed, pending, pending->result->completion->succeeded());
         },
-        result->sequence());
+        result->ticket());
 }
 
 void CoreSurfaceHle::complete_cpu_access(UserlandHleCall& call,

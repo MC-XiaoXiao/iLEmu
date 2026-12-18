@@ -135,7 +135,7 @@ void OpenGlesHle::await_gpu(UserlandHleCall& call, std::uint64_t sequence,
             [ticket, finish](UserlandHleCall& resumed) {
                 finish(resumed, ticket->succeeded());
             },
-            ticket->sequence());
+            ticket->ticket());
         return;
     }
     // The call gate already drained frame draws and published the program

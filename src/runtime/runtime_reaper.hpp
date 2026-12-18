@@ -68,6 +68,11 @@ public:
     {
         {
             const std::lock_guard lock { mutex_ };
+            // Exec and promotion can coincide with a pressure retirement.
+            // Destroy overflow synchronously after unlocking, preserving the
+            // outstanding charge even while the worker is outside the lock.
+            if (retired_jit_code_bytes_)
+                return;
             retired_jit_code_ = std::move(cache);
             retired_jit_code_bytes_ = bytes;
         }

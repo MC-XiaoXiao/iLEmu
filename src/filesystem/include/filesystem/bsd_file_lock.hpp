@@ -117,6 +117,13 @@ public:
     [[nodiscard]] std::shared_ptr<RegularFileOpenDescription> open(
         std::uint32_t permanent_file_id, int host_descriptor);
 
+    // Called under the registry lock, including on final description release.
+    void set_change_notifier(std::function<void(std::uint32_t)> notify)
+    {
+        std::lock_guard lock { mutex_ };
+        notify_ = std::move(notify);
+    }
+
     // Returns false only when another open description owns an incompatible
     // lock.  Conversion of a description's own lock is atomic.
     [[nodiscard]] bool try_acquire(
@@ -147,6 +154,7 @@ private:
     };
 
     mutable std::mutex mutex_;
+    std::function<void(std::uint32_t)> notify_;
     std::uint64_t next_description_identifier_ { 1 };
     std::map<std::uint32_t, FileLock> locks_;
     std::map<std::uint32_t, std::vector<OwnedRecordLock>> record_locks_;

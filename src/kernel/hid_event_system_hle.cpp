@@ -112,7 +112,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
                     !state_->user_interface_geometry.valid())
                     return;
                 const bool dispatch = completed.symbol_address(
-                    "__IOHIDEventSystemDispatchEvent").has_value();
+                    HidServiceDelivery::system_dispatch).has_value();
                 const bool session_callback = completed.symbol_address(
                     "___IOHIDEventSystemEventCallback").has_value();
                 if ((!dispatch && !session_callback) ||
@@ -252,7 +252,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
     for (const auto symbol : { "_IOHIDEventCreateDigitizerEvent",
              "_IOHIDEventCreateDigitizerFingerEvent",
              "_IOHIDEventCreateKeyboardEvent", "_IOHIDEventAppendEvent",
-             "__IOHIDEventSystemDispatchEvent",
+             HidServiceDelivery::system_dispatch,
             "___IOHIDEventSystemEventCallback",
             "_IOHIDEventCreateAccelerometerEvent", "_IOHIDEventCreate",
             "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",
@@ -488,8 +488,15 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     auto event = state_->hid_event_queue.take(process, processor);
     std::optional<std::uint32_t> sampled_lux;
     if (!event) {
-        event = state_->ambient_light_input.sample(
-            state_->clock.now(), state_->sensors->ambient_light());
+        auto lux = state_->sensors->ambient_light();
+        if (state_->darwin_version >= DarwinGeneration::IphoneOs1 &&
+            state_->darwin_version <= DarwinGeneration::Ios6) {
+            // Model a dimly lit room at the low end. The firmware still
+            // controls manual brightness, automatic fades and display power.
+            constexpr std::uint32_t minimum_lux = 50U;
+            lux = std::max(lux, minimum_lux);
+        }
+        event = state_->ambient_light_input.sample(state_->clock.now(), lux);
         if (event)
             state_->note_kernel_event_transition();
         // Native sessions run the guest constructor and serializer on every

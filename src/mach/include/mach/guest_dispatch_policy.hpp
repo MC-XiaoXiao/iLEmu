@@ -33,9 +33,12 @@ struct GuestDispatchObservation {
     // Exact foreground frame receiver or compositor returning from a
     // completed host operation for its current frame.
     std::optional<XnuThreadId> frame_dependency_thread;
+    std::optional<XnuThreadId> frame_continuation_thread { };
     std::optional<XnuThreadId> input_target_thread;
     std::optional<XnuThreadId> queued_input_thread;
     std::optional<XnuThreadId> ipc_dependency_thread;
+    std::optional<XnuThreadId> frame_preference_thread;
+    std::optional<XnuThreadId> deferred_thread;
     std::optional<std::uint32_t> input_receiver_process;
     std::optional<std::uint32_t> foreground_transition_process;
     std::optional<std::uint32_t> active_process;
@@ -66,6 +69,8 @@ enum class GuestDispatchReason : std::uint8_t {
     ForegroundProcess,
     QueuedInput,
     IpcDependency,
+    FramePreference,
+    DeferredThread,
 };
 
 struct GuestDispatchDecision {
@@ -118,12 +123,15 @@ private:
     std::uint64_t observed_interaction_generation_ { };
     std::optional<std::uint32_t> input_process_;
     std::optional<std::uint32_t> preferred_process_;
-    // Only a granted role hint advances this cursor; overridden or ordinary
-    // selections retain the next foreground process's opportunity.
+    // A skipped JIT grant must not rotate the foreground cursor.
+    std::optional<XnuThreadId> foreground_grant_;
     std::optional<std::uint32_t> last_foreground_preference_;
     std::size_t preferred_process_burst_ { };
     std::size_t input_target_burst_ { };
     std::size_t frame_dependency_burst_ { };
+    std::optional<XnuThreadId> continuation_thread_;
+    std::optional<XnuThreadId> age_grant_;
+    std::size_t continuation_bypasses_ { };
     std::size_t ui_dispatches_ { };
     std::size_t native_bypasses_ { };
     std::size_t native_fifo_bypasses_ { };

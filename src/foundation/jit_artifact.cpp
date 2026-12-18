@@ -2546,11 +2546,12 @@ JitArtifactStore::JitArtifactStore(
                 }
                 portable_bytes += bytes;
             }
-            constexpr auto native_commit_bytes = JitNativeCache::commit_metadata_bytes;
-            if (!available || portable_bytes >= native_budget || native_budget - portable_bytes <= native_commit_bytes) {
+            // The native cache partitions its entire allowance, including
+            // both manifests and temporary publication files.
+            if (!available || portable_bytes >= native_budget) {
                 available = false;
             } else {
-                native_budget -= static_cast<std::size_t>(portable_bytes) + native_commit_bytes;
+                native_budget -= static_cast<std::size_t>(portable_bytes);
                 available = native_budget >= JitNativeCache::minimum_quota_bytes;
             }
         }
@@ -2716,7 +2717,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             // Guest dependency before importing the returned native template.
             const auto cache = native_persistent_cache_;
             lock.unlock();
-            auto artifact = cache->lookup(key);
+            auto artifact = cache->lookup(key, resident_key.hash());
             lock.lock();
             if (artifact) {
                 if (const auto resident = promote_retention_locked(resident_key, retention);
@@ -3402,6 +3403,7 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
     const ResidentKey resident_key { &key };
     std::shared_ptr<const BlockArtifact> result;
     bool notify_writeback = false;
+    std::shared_ptr<const BlockArtifact> native_offer;
     {
         const std::lock_guard lock { mutex_ };
         ++stats_.publish_calls;
@@ -3456,13 +3458,17 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         if (result) {
             publication_generation_.fetch_add(1, std::memory_order_release);
         }
+        // Interactive demand has a separately bounded queue. A pinned
+        // resident LRU or suppressed portable writer must not veto it.
+        if (native_persistent_cache_ && artifact->data.native_only() &&
+            (result || retention != JitArtifactRetention::Background))
+            native_offer = std::move(artifact);
     }
     if (notify_writeback)
         writeback_condition_.notify_one();
-    if (result && result->data.native_only() && native_persistent_cache_ &&
-        !writeback_pressure_.load(std::memory_order_relaxed))
+    if (native_offer && !writeback_pressure_.load(std::memory_order_relaxed))
         native_persistent_cache_->offer(
-            result, retention != JitArtifactRetention::Background);
+            std::move(native_offer), retention != JitArtifactRetention::Background);
     return result;
 }
 

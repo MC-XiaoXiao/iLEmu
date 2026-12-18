@@ -16,7 +16,7 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
     fun commandOptions(container: Container): Array<String> = when (this) {
         JIT -> arrayOf(
             "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
-            "--jit-artifact-disk-mib", "128"
+            "--jit-artifact-disk-mib", "256"
         )
         NATIVE_A32 -> arrayOf(FLAG, argument)
     }

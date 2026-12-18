@@ -15,7 +15,7 @@ namespace {
 
     constexpr auto image = "/IOKit";
     constexpr auto callback_symbol = "_ilemu_HidServiceDelivery";
-    constexpr auto dispatch_event = "__IOHIDServiceDispatchEvent";
+    constexpr auto dispatch_event = HidServiceDelivery::service_dispatch;
 
     class NativeServiceCallback
         : public std::enable_shared_from_this<NativeServiceCallback> {
@@ -114,18 +114,6 @@ void HidServiceDelivery::register_functions(UserlandHleRegistry& registry)
         "/CoreFoundation", "_kCFTypeArrayCallBacks");
     registry.register_guest_function("/libdispatch.dylib", "_dispatch_async_f");
     registry.register_guest_function("/libdispatch.dylib", "_dispatch_release");
-}
-
-bool HidServiceDelivery::available(const UserlandHleCall& call)
-{
-    return call.symbol_address("__IOHIDServiceCopyDispatchQueue") &&
-           (call.symbol_address(dispatch_event) ||
-               call.symbol_address(legacy_callback)) &&
-           call.symbol_address("_CFArrayCreate") &&
-           call.symbol_address("_CFArrayGetValueAtIndex") &&
-           call.symbol_address("_kCFTypeArrayCallBacks") &&
-           call.symbol_address("_dispatch_async_f") &&
-           call.symbol_address("_dispatch_release");
 }
 
 std::optional<std::uint32_t> HidServiceDelivery::callback(UserlandHleCall& call)

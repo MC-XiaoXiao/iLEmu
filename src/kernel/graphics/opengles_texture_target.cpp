@@ -81,7 +81,7 @@ bool OpenGlesHle::prepare_texture_target(
             [this, lease, handler = handler.retain()](UserlandHleCall& resumed) {
                 lease->consume();
                 await_graphics_call(resumed, handler);
-            }, dependency->sequence());
+            }, dependency->ticket());
         return true;
     };
     if (copy || symbol == "_glBlitFramebuffer") {
@@ -347,6 +347,6 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
             }
             await_graphics_call(resumed, handler);
         },
-        pending->result->sequence());
+        pending->result->ticket());
 }
 } // namespace ilemu

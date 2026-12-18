@@ -143,6 +143,10 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
             return { };
         }
         shared_state_->file_io.push(operation);
+        // A failed asynchronous copyin has no worker to publish completion.
+        // File interest may already be armed for an unrelated page read.
+        if (poll_gate_.attached() && shared_state_->file_io.needs_service(process_.pid))
+            invalidate_event_poll();
     } else {
         // Synchronous backpressure retains only the description, cursor and
         // user arguments. Copyin occurs after reserving payload capacity.

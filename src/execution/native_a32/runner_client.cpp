@@ -1099,6 +1099,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(RegisterCallBatch::capacity == ILEMU_A32_MAX_REGISTER_CALLS);
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
+        if (batch->required_r0)
+            ilemu_a32_require_r0(command_body.previous_pages, *batch->required_r0);
         body = bytes_of(command_body);
     } else if (results) {
         constexpr auto size = sizeof(results->fixed);
@@ -1230,7 +1232,9 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         std::memcpy(batch->calls.data(), tail.data() + outcome.dirty_count, n * sizeof(Call));
         for (unsigned i = 0; i < n; ++i) {
             const auto index = batch->calls[i].index;
-            if (index >= batch->entries.size() || !batch->entries[index].address)
+            if (index >= batch->entries.size() || !batch->entries[index].address ||
+                (batch->required_r0 && (index + 1 == batch->entries.size() ||
+                    batch->calls[i].arguments[0] != *batch->required_r0)))
                 protocol_error("unknown register call");
         }
         batch->completed = n;

@@ -126,14 +126,14 @@ try {
     if (reader && !reader->ready()) {
         call.suspend_for_host([reader] { return reader->ready(); },
             [pending](UserlandHleCall& resumed) { resume(resumed, pending); },
-            reader->sequence());
+            reader->ticket());
         return;
     }
     const auto writer = pending->surface ? pending->surface->writer() : nullptr;
     if (writer && !writer->ready()) {
         call.suspend_for_host([writer] { return writer->ready(); },
             [pending](UserlandHleCall& resumed) { resume(resumed, pending); },
-            writer->sequence());
+            writer->ticket());
         return;
     }
     if (writer && !writer->succeeded())
@@ -219,12 +219,12 @@ try {
             return;
         }
     }
-    const auto ticket = host->completion;
+    const auto result = host->completion;
     if (pending->lease)
-        pending->lease->result = ticket;
-    call.suspend_for_host([ticket] { return ticket->ready(); },
+        pending->lease->result = result;
+    call.suspend_for_host([result] { return result->ready(); },
         [pending](UserlandHleCall& resumed) { resume(resumed, pending); },
-        ticket->sequence());
+        result->ticket());
 } catch (...) {
     pending->finish(call, false);
 }

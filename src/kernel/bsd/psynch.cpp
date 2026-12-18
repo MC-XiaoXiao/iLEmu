@@ -108,7 +108,8 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         }
         wake_threads_and_maybe_preempt(cpu, scheduler_threads);
     };
-    const auto begin_wait = [&](DarwinPsynchRuntime::WaitOutcome outcome,
+    const auto begin_wait = [&](const DarwinPsynchObject& object,
+                                DarwinPsynchRuntime::WaitOutcome outcome,
                                 std::uint32_t address,
                                 DarwinPsynchWaitKind kind,
                                 std::optional<std::uint64_t> deadline =
@@ -120,7 +121,7 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
             return;
         }
         pending_psynch_waits_.insert_or_assign(cpu.processor_id(),
-            PendingPsynchWait { address, kind, cpu.processor_id(), deadline });
+            PendingPsynchWait { object.shared.has_value(), address, kind, cpu.processor_id(), deadline });
         process_.waiting_for_events = true;
         if (psynch_trace_count_ < maximum_psynch_traces) {
             output_.write("[psynch] wait pid=" +
@@ -178,7 +179,7 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         auto outcome = shared_state_->psynch_runtime->wait_rwlock(current_thread,
             *object, registers[1], registers[2], registers[3], registers[4],
             DarwinPsynchWaitKind::ReadLock);
-        begin_wait(std::move(outcome),
+        begin_wait(*object, std::move(outcome),
             registers[0], DarwinPsynchWaitKind::ReadLock);
         return;
     }
@@ -192,7 +193,7 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         auto outcome = shared_state_->psynch_runtime->wait_rwlock(current_thread,
             *object, registers[1], registers[2], registers[3], registers[4],
             DarwinPsynchWaitKind::WriteLock);
-        begin_wait(std::move(outcome),
+        begin_wait(*object, std::move(outcome),
             registers[0], DarwinPsynchWaitKind::WriteLock);
         return;
     }
@@ -230,7 +231,7 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         auto outcome = shared_state_->psynch_runtime->wait_mutex(
             current_thread, *object, registers[1], registers[2],
             registers[5], context);
-        begin_wait(std::move(outcome),
+        begin_wait(*object, std::move(outcome),
             registers[0], DarwinPsynchWaitKind::Mutex);
         return;
     }
@@ -268,11 +269,11 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         std::optional<DarwinPsynchThread> target;
         if (registers[4] != 0U) {
             std::lock_guard mach_lock { shared_state_->mach_mutex };
-            if (const auto object = mach_support::resolve_name_with_right(
+            if (const auto thread_object = mach_support::resolve_name_with_right(
                     *shared_state_, process_.pid, registers[4],
                     xnu::ipc::Right::Send)) {
                 if (const auto owner =
-                        mach_support::find_thread_owner(*shared_state_, *object)) {
+                        mach_support::find_thread_owner(*shared_state_, *thread_object)) {
                     target = DarwinPsynchThread { owner->first, owner->second };
                 }
             }
@@ -331,7 +332,7 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
             mutex_drop = DarwinPsynchRuntime::MutexDrop {
                 *mutex, registers[5], registers[6] };
         }
-        begin_wait(shared_state_->psynch_runtime->wait_condition(current_thread,
+        begin_wait(*object, shared_state_->psynch_runtime->wait_condition(current_thread,
                        *object, joined_words(registers[1], registers[2]),
                        registers[3], mutex_drop, *flags),
             registers[0], DarwinPsynchWaitKind::Condition, deadline);

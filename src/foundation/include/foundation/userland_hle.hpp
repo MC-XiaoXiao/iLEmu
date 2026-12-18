@@ -26,13 +26,15 @@
 #include <vector>
 
 #include "execution/run.hpp"
+#include "foundation/address_space.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/firmware_routine.hpp"
+#include "foundation/event_delivery.hpp"
+#include "foundation/host_completion.hpp"
 
 namespace ilemu {
 
-class AddressSpace;
 class Cpu;
 class DyldSharedCache;
 class ImmutableArtifactView;
@@ -90,7 +92,7 @@ public:
     // An implementation wait on host work retains the Guest execution turn.
     // Actual Guest waits continue to use suspend_until.
     void suspend_for_host(std::function<bool()> ready, Continuation completion,
-        std::uint64_t completion_sequence = 0);
+        HostCompletionTicket ticket = { });
     // The image gate must also guarantee that the next register-only
     // handlers cannot block, redirect or access guest memory.
     void allow_register_calls() { allow_register_calls_ = true; }
@@ -166,7 +168,7 @@ public:
     struct HostWait {
         std::function<bool()> ready;
         Continuation resume;
-        std::uint64_t sequence;
+        HostCompletionTicket ticket;
     };
     [[nodiscard]] HostWait take_host_wait();
     [[nodiscard]] bool restore_arm_frontend(std::span<const ArmFrontendPatch> patches);
@@ -230,7 +232,8 @@ private:
     Continuation original_continuation_;
     std::function<bool()> pending_ready_;
     Continuation pending_completion_;
-    std::uint64_t pending_sequence_ { };
+    HostCompletionTicket pending_ticket_;
+    bool reparking_ { };
     bool pending_host_continuation_ { };
     std::optional<std::array<std::uint32_t, 16>> saved_arguments_;
     enum class ReturnBoundary { LinkRegister, SavedProgramCounter };
@@ -266,8 +269,11 @@ public:
         RoutineKind kind = RoutineKind::Bridge);
     // Synchronous void bridge. Only r0..r3 are inputs. No access to
     // guest memory, registers, callbacks, scheduling or other threads.
+    // ContextFirst also permits one leading context word. The remaining
+    // inputs must fit r1..r3 and touch only CPU context state.
+    enum class StateAbi { None, Direct, ContextFirst };
     void register_state_function(std::string image_suffix, std::string symbol,
-        Handler handler);
+        Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
@@ -391,11 +397,22 @@ public:
     [[nodiscard]] bool pending_call(std::size_t processor) const;
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
+    [[nodiscard]] bool pending_call_uses_host_wake(std::size_t processor) const;
+    void set_pending_call_wake(std::function<void(std::size_t)> wake)
+    {
+        pending_call_wake_ = std::move(wake);
+    }
     [[nodiscard]] bool pending_call_ready(std::size_t processor) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_call_sequence(
         std::size_t processor) const;
-    [[nodiscard]] bool complete_pending_call(
-        Cpu& cpu, std::uint32_t process_id);
+    [[nodiscard]] HostCompletionTicket pending_call_ticket(std::size_t processor) const;
+    [[nodiscard]] EventDelivery complete_pending_call(
+        Cpu& cpu, std::uint32_t process_id, bool defer_siblings = false);
+    template <class Visit> void visit_pending_calls(Visit visit) const
+    {
+        for (const auto& [slot, pending] : pending_host_calls_)
+            visit(slot, pending.ready());
+    }
     void cancel_pending_call(std::size_t processor);
     void cancel_pending_calls();
     void set_process_incarnation(std::uint64_t incarnation)
@@ -423,7 +440,7 @@ private:
         RoutineKind kind { RoutineKind::Bridge };
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
-        bool register_only { };
+        StateAbi state_abi { StateAbi::None };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
@@ -601,8 +618,9 @@ private:
         std::uint8_t prefix_arguments;
         std::uint32_t entry_address;
         std::uint16_t registration_id;
-        std::uint64_t sequence;
+        HostCompletionTicket ticket;
         bool host_continuation;
+        bool host_wake;
         std::function<bool()> ready;
         Handler completion;
         UserlandHleCall::ReturnBoundary return_boundary {
@@ -611,10 +629,12 @@ private:
     void park_call(UserlandHleCall& call);
     void invoke(UserlandHleCall& call, const Registration& registration);
     execution::RegisterCallBatch* register_calls(
-        const Registration& registration, std::uint32_t entry);
+        const Registration& registration, std::uint32_t entry,
+        std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
         call_gates_;
+    std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
     std::uint64_t process_incarnation_ { }, mapping_generation_ { 1 };
@@ -638,8 +658,9 @@ private:
         std::string symbol;
     };
 
-    void prepare_shared_cache_data_symbols(
-        const DyldSharedCache& cache, ArmArchitectureVersion architecture);
+    struct PreparedSharedCache;
+    [[nodiscard]] std::vector<SharedCacheDataSymbol> prepare_shared_cache_data_symbols(
+        const DyldSharedCache& cache, ArmArchitectureVersion architecture, bool& complete);
 
     AddressSpace& memory_;
     Output& output_;
@@ -647,13 +668,10 @@ private:
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;
-    std::vector<SharedCacheDataSymbol> shared_cache_data_symbols_;
+    std::shared_ptr<const PreparedSharedCache> prepared_cache_;
     std::uint64_t registration_generation_ { };
     std::map<std::string, ParsedImageCacheEntry, std::less<>>
         parsed_image_cache_;
-    std::shared_ptr<const SharedHlePlan> shared_hle_plan_;
-    ContentIdentity shared_hle_plan_generation_identity_;
-    ArmArchitectureVersion shared_hle_plan_architecture_ { };
     std::uint64_t shared_hle_plan_registration_generation_ { };
     execution::RegisterCallBatch register_calls_;
     std::string register_calls_image_;
@@ -699,6 +717,10 @@ private:
     std::uint32_t string_cursor_ { };
     std::set<std::uint32_t> data_pages_;
     std::uint32_t data_cursor_ { };
+    [[nodiscard]] bool owns_trampoline(std::uint32_t address) const;
+    [[nodiscard]] std::optional<std::uint32_t> allocate_trampoline(Cpu& cpu,
+        std::uint32_t& cursor, std::uint32_t limit, std::span<const std::byte> code);
+    std::map<std::uint32_t, AddressSpace::MappingObservation> trampoline_pages_;
     std::map<std::uint32_t, std::uint32_t> persistent_trampolines_;
     std::uint32_t persistent_trampoline_cursor_ { 0x60000000U };
     std::map<std::uint32_t, PendingContinuation> pending_continuations_;

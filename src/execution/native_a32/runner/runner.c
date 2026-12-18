@@ -118,7 +118,7 @@ static struct {
             uint32_t previous_page;
         } single;
         uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
-        uint32_t entries[ILEMU_A32_MAX_REGISTER_CALLS][2];
+        uint32_t entries[2 * ILEMU_A32_MAX_REGISTER_CALLS];
         uint32_t copyout_value;
         struct {
             uint32_t fixed[ILEMU_A32_MAX_SVC_RESULTS][2];
@@ -809,8 +809,8 @@ static bool record_register_call(mcontext_t *context)
     if ((instruction >> 24U) != 0xefU)
         return false;
     for (unsigned k = 0; k < ILEMU_A32_MAX_REGISTER_CALLS; ++k) {
-        if (pc != run_request.inline_data.entries[k][0] ||
-            instruction != run_request.inline_data.entries[k][1])
+        if (!ilemu_a32_register_match(run_request.inline_data.entries, k,
+                pc, instruction, context->arm_r0))
             continue;
         register_calls[n][0] = k;
         __builtin_memcpy_inline(&register_calls[n][1], &context->arm_r0, 16);

@@ -38,9 +38,9 @@ GuestExecutionPolicy::GuestExecutionPolicy(
     }
 }
 
-std::chrono::nanoseconds GuestExecutionPolicy::budget(
+GuestExecutionPolicy::Budget GuestExecutionPolicy::plan_budget(
     const XnuScheduler& scheduler,
-    const GuestExecutionBudgetRequest& request)
+    const GuestExecutionBudgetRequest& request) const
 {
     PerformanceLatencyScope latency { PerfLatencyKind::GuestExecutionBudget,
         performance_counters().cpu_source_diagnostics_enabled() };
@@ -50,7 +50,8 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
             "guest execution budget requires a registered XNU thread"
         };
     }
-    auto& turn = histories_[request.thread];
+    const auto found = histories_.find(request.thread);
+    const auto turn = found == histories_.end() ? ThreadHistory { } : found->second;
     const auto saturation_level = turn.saturation_level;
     const auto translation_active = turn.translation_active;
     auto policy_cap = throughput_budget_;
@@ -117,26 +118,25 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
     limit_for_deadline(request.host_control_delay);
     limit_for_deadline(request.guest_realtime_deadline_delay);
     result = std::clamp(result, minimum_budget_, throughput_budget_);
-    if (turn.deadline <= request.now) {
-        turn.deadline = request.now + result;
-        turn.continuation_host_ns = 0;
-        turn.continuation_budget_ns = static_cast<std::uint64_t>(result.count());
-    } else {
+    if (turn.deadline > request.now) {
         // Host waits and short deferred returns share one fixed response
         // deadline. A different dispatch hint cannot renew this turn.
         result = std::min(result,
             std::max(minimum_budget_, std::chrono::duration_cast<
                 std::chrono::nanoseconds>(turn.deadline - request.now)));
-        turn.deadline = std::min(turn.deadline, request.now + result);
+        return { result, std::min(turn.deadline, request.now + result), false };
     }
-    return result;
+    return { result, request.now + result, true };
 }
 
-bool GuestExecutionPolicy::has_active_turn(XnuThreadId thread,
-    std::chrono::steady_clock::time_point now) const
+void GuestExecutionPolicy::commit_budget(XnuThreadId thread, const Budget& budget)
 {
-    const auto history = histories_.find(thread);
-    return history != histories_.end() && history->second.deadline > now;
+    auto& turn = histories_[thread];
+    turn.deadline = budget.deadline;
+    if (budget.new_turn) {
+        turn.continuation_host_ns = 0;
+        turn.continuation_budget_ns = static_cast<std::uint64_t>(budget.duration.count());
+    }
 }
 
 bool GuestExecutionPolicy::needs_progress_step(XnuThreadId thread) const

@@ -293,7 +293,7 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
             // already owns attributes/uniforms/textures; do not replay draw().
             submit_program_draw(resumed, binding, dimensions, prepared);
         },
-        result->sequence());
+        result->ticket());
 }
 
 void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
@@ -366,7 +366,7 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
                     return set_gl_error(resumed, gles_abi::invalid_operation);
             }
         },
-        result->sequence());
+        result->ticket());
 }
 
 } // namespace ilemu

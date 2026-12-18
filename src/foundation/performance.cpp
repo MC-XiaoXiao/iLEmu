@@ -525,6 +525,12 @@ namespace {
         case PerfLatencyKind::JitBlockCompile:
         case PerfLatencyKind::RuntimeDestructor:
         case PerfLatencyKind::GlesTargetRelease:
+        case PerfLatencyKind::VmMappingCommit:
+        case PerfLatencyKind::VmPageCommit:
+        case PerfLatencyKind::VmCachePublish:
+        case PerfLatencyKind::VmCachePrune:
+        case PerfLatencyKind::VmFileMap:
+        case PerfLatencyKind::VmFileFault:
         case PerfLatencyKind::Count:
             return false;
         }
@@ -607,6 +613,8 @@ void PerformanceCounters::reset(bool enabled)
     draws_.store(0, std::memory_order_relaxed);
     submits_.store(0, std::memory_order_relaxed);
     for (auto& counter : submit_reasons_)
+        counter.store(0, std::memory_order_relaxed);
+    for (auto& counter : gles_sync_)
         counter.store(0, std::memory_order_relaxed);
     fence_waits_.store(0, std::memory_order_relaxed);
     fence_wait_nanoseconds_.store(0, std::memory_order_relaxed);
@@ -843,6 +851,9 @@ bool PerformanceCounters::begin_display_window()
         diagnostic_work_baseline.submit_reasons[index] =
             submit_reasons_[index].load(std::memory_order_relaxed);
     }
+    for (std::size_t i = 0; i < gles_sync_.size(); ++i)
+        diagnostic_work_baseline.gles_sync[i] =
+            gles_sync_[i].load(std::memory_order_relaxed);
     diagnostic_work_baseline.fence_waits =
         fence_waits_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.fence_wait_nanoseconds =
@@ -1078,6 +1089,10 @@ std::optional<PerformanceSnapshot> PerformanceCounters::end_display_window()
             submit_reasons_[index].load(std::memory_order_relaxed),
             diagnostic_work_baseline.submit_reasons[index]);
     }
+    for (std::size_t i = 0; i < gles_sync_.size(); ++i)
+        result.gles_sync[i] = diagnostic_delta(
+            gles_sync_[i].load(std::memory_order_relaxed),
+            diagnostic_work_baseline.gles_sync[i]);
     result.fence_waits =
         diagnostic_delta(fence_waits_.load(std::memory_order_relaxed),
             diagnostic_work_baseline.fence_waits);
@@ -1692,6 +1707,13 @@ void PerformanceCounters::record_submit(PerfSubmitReason reason)
     const auto index = static_cast<std::size_t>(reason);
     if (enabled() && index < submit_reasons_.size())
         submit_reasons_[index].fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceCounters::record_gles_sync(PerfGlesSync reason)
+{
+    const auto index = static_cast<std::size_t>(reason);
+    if (enabled() && index < gles_sync_.size())
+        gles_sync_[index].fetch_add(1, std::memory_order_relaxed);
 }
 
 void PerformanceCounters::record_fence_wait(std::uint64_t nanoseconds)
@@ -2955,6 +2977,8 @@ PerformanceSnapshot PerformanceCounters::snapshot() const
         result.submit_reasons[index] =
             submit_reasons_[index].load(std::memory_order_relaxed);
     }
+    for (std::size_t i = 0; i < gles_sync_.size(); ++i)
+        result.gles_sync[i] = gles_sync_[i].load(std::memory_order_relaxed);
     result.fence_waits = fence_waits_.load(std::memory_order_relaxed);
     result.fence_wait_nanoseconds =
         fence_wait_nanoseconds_.load(std::memory_order_relaxed);
@@ -3386,6 +3410,15 @@ void append_diagnostic_process_summary(std::ostringstream& text,
     }
 }
 
+static void append_gles_sync(std::ostringstream& text, const PerformanceSnapshot& snapshot)
+{
+    text << "gles-sync[flush/finish/target-export/target-import/"
+            "clean-elided/covered-elided/target-reused/deferred-clear/"
+            "clear-elided-export/resident-sample/resident-publish-evict]:";
+    for (std::size_t i = 0; i < snapshot.gles_sync.size(); ++i)
+        text << (i ? "/" : "") << snapshot.gles_sync[i];
+}
+
 std::string format_performance_summary(const PerformanceSnapshot& snapshot)
 {
     std::uint64_t fallback_total = 0;
@@ -3465,8 +3498,9 @@ std::string format_performance_summary(const PerformanceSnapshot& snapshot)
          << " cpu-ticks=" << snapshot.cpu_ticks << " svc=" << snapshot.svc_calls
          << " page-misses=" << snapshot.page_misses
          << " page-faults=" << snapshot.page_faults
-         << " draw=" << snapshot.draws << " submit=" << snapshot.submits
-         << " fence-wait=" << snapshot.fence_waits
+         << " draw=" << snapshot.draws << " submit=" << snapshot.submits << ' ';
+    append_gles_sync(text, snapshot);
+    text << " fence-wait=" << snapshot.fence_waits
          << " fence-wait-ns=" << snapshot.fence_wait_nanoseconds
          << " upload-bytes=" << snapshot.upload_bytes
          << " readback-bytes=" << snapshot.readback_bytes
@@ -3842,11 +3876,11 @@ std::string format_display_performance_summary(
     if (diagnostic_scheduler_dispatches.empty()) {
         text << "none";
     } else {
-        bool first = true;
+        bool first_dispatch = true;
         for (const auto& entry : diagnostic_scheduler_dispatches) {
-            if (!first)
+            if (!first_dispatch)
                 text << ',';
-            first = false;
+            first_dispatch = false;
             const auto& context = entry.context;
             text << entry.process_id << ':' << entry.thread_id << ':'
                  << entry.runnable_generation << ':'
@@ -4017,6 +4051,8 @@ std::string format_display_performance_summary(
             text << '/';
         text << snapshot.submit_reasons[index];
     }
+    text << ',';
+    append_gles_sync(text, snapshot);
     text << ",fence:" << snapshot.fence_waits << '/'
          << snapshot.fence_wait_nanoseconds
          << ",upload-readback:" << snapshot.upload_bytes << '/'

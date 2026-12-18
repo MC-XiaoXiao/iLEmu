@@ -90,7 +90,7 @@ namespace {
 
     std::optional<ArgumentGuard> make_arm_guard(
         std::span<const std::byte> original, std::uint32_t entry,
-        std::uint32_t address, std::uint32_t index, std::uint32_t minimum,
+        std::uint32_t index, std::uint32_t minimum,
         std::uint32_t maximum, std::uint16_t id)
     {
         const auto low = arm_immediate(minimum);
@@ -109,13 +109,17 @@ namespace {
         append_word(code, 0xe51ff004U); // ldr pc,[pc,#-4]
         append_word(code, entry + 12U);
 
+        return guard;
+    }
+
+    void patch_arm_guard(ArgumentGuard& guard, std::uint32_t address)
+    {
         append_word(guard.patch, 0xe300c000U | ((address & 0xf000U) << 4U) |
                                      (address & 0xfffU)); // movw ip,lo16
         append_word(
             guard.patch, 0xe340c000U | ((address & 0xf0000000U) >> 12U) |
                              ((address >> 16U) & 0xfffU)); // movt ip,hi16
         append_word(guard.patch, 0xe12fff1cU); // bx ip
-        return guard;
     }
 
     void append_thumb_prologue_return(
@@ -194,7 +198,7 @@ namespace {
 
     std::optional<ArgumentGuard> make_thumb_guard(
         std::span<const std::byte> original, std::uint32_t entry,
-        std::uint32_t address, std::uint32_t index, std::uint32_t minimum,
+        std::uint32_t index, std::uint32_t minimum,
         std::uint32_t maximum)
     {
         const auto low = thumb_immediate(minimum);
@@ -231,6 +235,11 @@ namespace {
             return std::nullopt;
         }
 
+        return guard;
+    }
+
+    void patch_thumb_guard(ArgumentGuard& guard, std::uint32_t address)
+    {
         const auto low_target = (address & 0xffffU) | 1U;
         const auto high_target = address >> 16U;
         append_thumb_immediate(guard.patch, 0xf240U | (low_target >> 12U),
@@ -238,7 +247,6 @@ namespace {
         append_thumb_immediate(guard.patch, 0xf2c0U | (high_target >> 12U),
             0x0c00U, high_target); // movt ip,hi16
         append_halfword(guard.patch, 0x4760U); // bx ip
-        return guard;
     }
 
 } // namespace
@@ -286,37 +294,31 @@ bool UserlandHleCall::guard_unsigned_argument(
                          installed->second.original.end(), original->begin()))
         return false;
 
-    const auto address = (registry_.persistent_trampoline_cursor_ + 3U) & ~3U;
     const auto register_index = static_cast<std::uint32_t>(index);
     auto guard = thumb
-                     ? make_thumb_guard(*original, entry, address,
-                           register_index, minimum, maximum)
-                     : make_arm_guard(*original, entry, address, register_index,
+                     ? make_thumb_guard(*original, entry, register_index,
+                           minimum, maximum)
+                     : make_arm_guard(*original, entry, register_index,
                            minimum, maximum, installed->second.id);
     if (!guard)
         return false;
-    const auto code_size = static_cast<std::uint32_t>(guard->trampoline.size());
-    if (address > 0x61000000U - code_size)
+    auto& cursor = registry_.persistent_trampoline_cursor_;
+    cursor = (cursor + 3U) & ~3U;
+    const auto address = registry_.allocate_trampoline(
+        cpu_, cursor, 0x61000000U, guard->trampoline);
+    if (!address)
         return false;
-    const auto first_page = address & ~(AddressSpace::page_size - 1U);
-    const auto last_page =
-        (address + code_size - 1U) & ~(AddressSpace::page_size - 1U);
-    for (auto page = first_page;; page += AddressSpace::page_size) {
-        if (!memory_.mapped(page, AddressSpace::page_size) &&
-            !memory_.map(page, AddressSpace::page_size,
-                MemoryPermission::Read | MemoryPermission::Write |
-                    MemoryPermission::Execute))
-            return false;
-        if (page == last_page)
-            break;
-    }
-    if (!memory_.copy_in(address, guard->trampoline))
-        return false;
+    // Only the entry patch depends on the chosen page. The allocator can
+    // skip a foreign mapping or a page with insufficient remaining space.
+    if (thumb)
+        patch_thumb_guard(*guard, *address);
+    else
+        patch_arm_guard(*guard, *address);
     auto guarded = installed->second;
     guarded.original = *original;
     guarded.original_entry = entry;
     const auto [alias, inserted] = registry_.installed_calls_.emplace(
-        address + guard->svc_offset, std::move(guarded));
+        *address + guard->svc_offset, std::move(guarded));
     if (!inserted)
         return false;
     // Instruction overlays are deliberately invisible to data loads. Build
@@ -334,9 +336,7 @@ bool UserlandHleCall::guard_unsigned_argument(
         std::make_shared<const UserlandHleRegistry::ArgumentGuardPatch>(
             routine, std::move(guard->patch));
     registry_.persistent_trampolines_.insert_or_assign(
-        entry, address + guard->original_offset);
-    registry_.persistent_trampoline_cursor_ = address + code_size;
-    cpu_.invalidate_cache_range(address, code_size);
+        entry, *address + guard->original_offset);
     cpu_.invalidate_cache_range(entry, patch_size);
     return true;
 }

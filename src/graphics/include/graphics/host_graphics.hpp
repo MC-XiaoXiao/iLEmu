@@ -228,6 +228,11 @@ private:
         std::vector<HostRectangle> rectangles;
     };
 
+    [[nodiscard]] std::size_t pixel_count() const
+    {
+        return static_cast<std::size_t>(descriptor_.width) * descriptor_.height;
+    }
+    void ensure_cpu_pixels_locked();
     void mark_cpu_write_locked(
         std::optional<HostRectangle> damage = std::nullopt);
     void record_damage_locked(

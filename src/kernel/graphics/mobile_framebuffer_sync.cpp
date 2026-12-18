@@ -200,7 +200,7 @@ void MobileFramebufferHle::enter_swap_call(
             [this, handler = std::move(handler)](UserlandHleCall& resumed) {
                 enter_swap_call(resumed, handler);
             },
-            lease->result ? lease->result->sequence() : 0);
+            lease->result ? lease->result->ticket() : HostCompletionTicket { });
         return;
     }
     sync_lease_.reset();

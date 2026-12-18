@@ -127,6 +127,7 @@ void CoreAudioHle::finish_native_io_start(UserlandHleCall& call,
         // triggered it, even if the route disappeared during the query.
         if (state->running)
             result = 0;
+        note_schedule_change();
     }
     set_native_io_result(call, result);
 }

@@ -307,7 +307,7 @@ bool OpenGlesHle::graphics_call_ready(
             [this, handler = handler.retain()](UserlandHleCall& resumed) {
                 await_graphics_call(resumed, handler);
             },
-            lease->result ? lease->result->sequence() : 0);
+            lease->result ? lease->result->ticket() : HostCompletionTicket { });
         return false;
     }
     sync_lease_.reset();
@@ -364,7 +364,7 @@ bool OpenGlesHle::graphics_call_ready(
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, handler = handler.retain()](UserlandHleCall& resumed) {
                     await_graphics_call(resumed, handler);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return false;
         }
     }
@@ -395,7 +395,7 @@ bool OpenGlesHle::graphics_call_ready(
             },
             [handler = handler.retain()](
                 UserlandHleCall& resumed) { handler(resumed); },
-            boundary);
+            HostCompletionTicket { boundary, {} });
         return false;
     }
     if (pending_program_target_ &&
@@ -510,7 +510,7 @@ void OpenGlesHle::await_program_flush(
                 fail_program_flush(
                     resumed, handler, gles_abi::invalid_operation);
         },
-        result->sequence());
+        result->ticket());
 }
 
 void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
@@ -613,7 +613,7 @@ void OpenGlesHle::submit_host_work_async(UserlandHleCall& call, std::size_t byte
             [result, lease, completed](UserlandHleCall& resumed) {
                 lease->consume();
                 completed(resumed, result);
-            }, result->sequence());
+            }, result->ticket());
     } catch (const std::exception&) {
         lease->cancelled = true;
         if (lease->ready())

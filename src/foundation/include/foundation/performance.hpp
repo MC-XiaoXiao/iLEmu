@@ -87,6 +87,16 @@ enum class PerfSubmitReason : std::uint8_t {
 inline constexpr auto perf_submit_reason_count =
     static_cast<std::size_t>(PerfSubmitReason::Count);
 
+// The first four values partition actual GlesSync queue submissions.
+// Elisions and cache hits never contribute to the submission total.
+enum class PerfGlesSync : std::uint8_t {
+    Flush, Finish, TargetExport, TargetImport,
+    CleanElided, CoveredElided, TargetReused, DeferredClear, ClearElidedExport,
+    ResidentSample, ResidentPublishEvict, Count
+};
+inline constexpr auto perf_gles_sync_count =
+    static_cast<std::size_t>(PerfGlesSync::Count);
+
 // Temporary per-frame HLE work probe. Remove after the cold unlock stall is
 // localized.
 enum class PerfDiagnosticGraphicsHleKind : std::uint8_t {
@@ -325,6 +335,7 @@ struct PerformanceSnapshot {
     std::uint64_t draws { };
     std::uint64_t submits { };
     std::array<std::uint64_t, perf_submit_reason_count> submit_reasons { };
+    std::array<std::uint64_t, perf_gles_sync_count> gles_sync { };
     std::uint64_t fence_waits { };
     std::uint64_t fence_wait_nanoseconds { };
     std::uint64_t upload_bytes { };
@@ -520,6 +531,7 @@ public:
     void record_page_fault();
     void record_draw();
     void record_submit(PerfSubmitReason reason = PerfSubmitReason::Other);
+    void record_gles_sync(PerfGlesSync reason);
     void record_fence_wait(std::uint64_t nanoseconds);
     void record_upload(std::uint64_t bytes,
         PerfSurfaceKind surface = PerfSurfaceKind::Unknown);
@@ -730,6 +742,7 @@ private:
     std::atomic<std::uint64_t> submits_ { };
     std::array<std::atomic<std::uint64_t>, perf_submit_reason_count>
         submit_reasons_ { };
+    std::array<std::atomic<std::uint64_t>, perf_gles_sync_count> gles_sync_ { };
     std::atomic<std::uint64_t> fence_waits_ { };
     std::atomic<std::uint64_t> fence_wait_nanoseconds_ { };
     std::atomic<std::uint64_t> upload_bytes_ { };

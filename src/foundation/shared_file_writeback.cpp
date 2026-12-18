@@ -12,10 +12,16 @@ namespace {
     {
         const auto& file = range.file;
         const auto descriptor = file->io_state->file_descriptor;
+        // A mapping can outlive a truncate. Flushing its original extent
+        // must not grow the vnode again or resurrect a discarded suffix.
+        const auto current = file_descriptor_generation(descriptor);
+        const auto count = current && current->file_size > range.offset
+            ? std::min<std::uint64_t>(range.bytes.size(), current->file_size - range.offset)
+            : 0;
         std::size_t written = 0;
-        while (written < range.bytes.size()) {
+        while (written < count) {
             const auto result = ::pwrite(descriptor,
-                range.bytes.data() + written, range.bytes.size() - written,
+                range.bytes.data() + written, count - written,
                 static_cast<off_t>(range.offset + written));
             if (result < 0 && errno == EINTR)
                 continue;
@@ -41,7 +47,7 @@ namespace {
                     owner->pending_writeback_pages.erase(entry);
             }
         }
-        return written == range.bytes.size();
+        return current && written == count;
     }
 }
 

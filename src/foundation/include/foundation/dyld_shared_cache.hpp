@@ -132,7 +132,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;
@@ -192,7 +193,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;
@@ -286,6 +288,14 @@ public:
     [[nodiscard]] std::shared_ptr<const MachOImage> parse_image(
         std::uint32_t image_index, ArmArchitectureVersion architecture,
         ImageRetention retention = ImageRetention::Generation) const;
+    struct InstallationImage {
+        std::uint32_t index;
+        std::uint64_t header_offset;
+        std::string path;
+    };
+    using InstallationImages = std::vector<InstallationImage>;
+    [[nodiscard]] std::shared_ptr<const InstallationImages> installation_images(
+        std::uint32_t file_index, std::uint64_t file_offset, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint32_t> images_intersecting_file_range(
         std::uint32_t file_index, std::uint64_t file_offset,
         std::uint64_t size) const;

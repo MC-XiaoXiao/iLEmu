@@ -111,6 +111,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
                 : now + wifi_operation_completion_delay;
         scheduled_wifi_driver_events_.emplace(
             deadline, wifi_driver::event_association_completed);
+        note_timer_deadline_transition();
         output_.write("[wifi-driver] associate ssid=" + ssid + "\n");
         bsd_success(cpu, 0);
         return;
@@ -127,6 +128,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
                 : now + wifi_operation_completion_delay;
         scheduled_wifi_driver_events_.emplace(
             deadline, wifi_driver::event_scan_completed);
+        note_timer_deadline_transition();
         output_.write(
             "[wifi-driver] scan-start pid=" + std::to_string(process_.pid) +
             " fd=" + std::to_string(fd) + "\n");

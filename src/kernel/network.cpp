@@ -1747,10 +1747,17 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
                 continue;
             // pending_io_deadline_locked covers timers below readable
             // queues. Keep the conservative probe on all other paths.
-            if ((untracked && registration.timer) ||
-                (registration.filter == darwin::kqueue::filter_mach_port &&
-                    !mach_kevent_observation_current(registration)))
+            if (untracked && registration.timer)
                 return true;
+            if (registration.filter == darwin::kqueue::filter_mach_port &&
+                !mach_kevent_observation_current(registration)) {
+                // A nested descriptor probe may have short-circuited before
+                // this knote. Resolve it under the IPC lock before deciding
+                // that the whole wait has an unknown Mach dependency.
+                if (!poll_gate_.attached() || ready_mach_kevent_name(registration) ||
+                    !mach_kevent_observation_current(registration))
+                    return true;
+            }
             if (dependencies &&
                 registration.filter == darwin::kqueue::filter_mach_port) {
                 dependencies->push_back({ registration.empty_mach_queue_object,
@@ -1933,8 +1940,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::optional<std::uint32_t> required_qos_bucket)
 {
     // Delivery can erase or disable registrations and install a servicer.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
+    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+        ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
+    }
     const KeventWireFormat wire { format };
     const auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
@@ -1997,7 +2006,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 return std::nullopt;
             ++written;
             if (poll_gate_.attached())
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
             registration = queue->second.erase(registration);
             continue;
         }
@@ -2055,7 +2064,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 kqueues_.contains(descriptor)) {
                 // The last scan may have omitted this suppressed edge.
                 note_timer_deadline_transition();
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
             }
             registration->clear_delivered = false;
             ++registration;
@@ -2131,12 +2140,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
             continue;
         }
-        result_flags |= registration->flags &
+        result_flags |= static_cast<std::uint16_t>(registration->flags &
             (darwin::kqueue::event_add | darwin::kqueue::event_enable |
                 darwin::kqueue::event_clear |
                 darwin::kqueue::event_dispatch |
                 darwin::kqueue::event_one_shot |
-                darwin::kqueue::event_udata_specific);
+                darwin::kqueue::event_udata_specific));
         if (clears_after_delivery)
             result_flags |= darwin::kqueue::event_clear;
         const auto event = event_address + written * wire.size();
@@ -2213,7 +2222,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 // observe a drain. A still-active parent will rearm this bit.
                 if (suppressed_kqueue_read_) {
                     suppressed_kqueue_read_ = false;
-                    note_local_io_event_transition_locked();
+                    note_local_io_event_transition_locked(true);
                 }
             }
         }
@@ -2237,7 +2246,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                     darwin::kqueue::event_udata_specific);
         if (poll_gate_.attached() && (one_shot_delivery ||
                 (registration->flags & darwin::kqueue::event_dispatch) != 0U))
-            note_local_io_event_transition_locked();
+            note_local_io_event_transition_locked(true);
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
         } else {

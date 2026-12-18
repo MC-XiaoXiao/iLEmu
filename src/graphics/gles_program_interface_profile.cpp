@@ -5,12 +5,15 @@
 // Classify conventional compositor shader inputs from their GLSL contract.
 
 #include "graphics/gles_program_interface_profile.hpp"
+#include "gles_shader_scan.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <functional>
+#include <list>
+#include <mutex>
 #include <optional>
-#include <regex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -84,6 +87,7 @@ namespace {
     bool has_helper_functions(const std::vector<std::string_view>& tokens)
     {
         unsigned depth { };
+        std::size_t next_close { };
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             if (tokens[index] == "{") {
                 ++depth;
@@ -92,10 +96,11 @@ namespace {
                     --depth;
             } else if (depth == 0U && tokens[index] == "(" && index != 0U &&
                        tokens[index - 1U] != "main") {
-                auto end = index + 1U;
-                while (end < tokens.size() && tokens[end] != ")")
-                    ++end;
-                if (end + 1U < tokens.size() && tokens[end + 1U] == "{")
+                next_close = std::max(next_close, index + 1U);
+                while (next_close < tokens.size() && tokens[next_close] != ")")
+                    ++next_close;
+                if (next_close + 1U < tokens.size() &&
+                    tokens[next_close + 1U] == "{")
                     return true;
             }
         }
@@ -232,12 +237,105 @@ namespace {
         return { };
     }
 
+    using shader::Cursor;
+
+    bool transparent_main(std::string_view text)
+    {
+        while (true) {
+            const auto start = text.find("void");
+            if (start == text.npos)
+                return false;
+            text.remove_prefix(start + 4);
+            Cursor c { text };
+            if (!c.spaces() || !c.take("main") || !c.token("("))
+                continue;
+            c.token("void");
+            if (!c.token(")") || !c.token("{"))
+                continue;
+            const auto zero = c.typed_name("vec4");
+            if (zero.empty() || !c.token("=") || !c.token("vec4") ||
+                !c.token("(") || !c.number("0") || !c.token(")") ||
+                !c.token(";"))
+                continue;
+            if (!c.token("gl_FragColor") &&
+                !(c.take("gl_FragData") && c.token("[") && c.token("0") &&
+                    c.token("]")))
+                continue;
+            if (!c.token("="))
+                continue;
+            c.spaces();
+            const auto lhs = c.word();
+            if (lhs.empty())
+                continue;
+            if (c.token("*")) {
+                c.spaces();
+                const auto rhs = c.word();
+                if (rhs.empty() || (lhs != zero && rhs != zero))
+                    continue;
+            } else if (lhs != zero)
+                continue;
+            if (c.token(";") && c.token("}"))
+                return true;
+        }
+    }
+
+    struct LuminanceHelper {
+        std::string_view function;
+        bool inverse;
+    };
+
+    std::optional<LuminanceHelper> luminance_helper(std::string_view text)
+    {
+        while (true) {
+            const auto start = text.find("vec4");
+            if (start == text.npos)
+                return std::nullopt;
+            text.remove_prefix(start + 4);
+            Cursor c { text };
+            if (!c.spaces())
+                continue;
+            const auto function = c.word();
+            if (function.empty() || !c.token("("))
+                continue;
+            const auto src = c.typed_name("vec4");
+            if (src.empty() || !c.token(","))
+                continue;
+            const auto dst = c.typed_name("vec4");
+            if (dst.empty() || !c.token(")") || !c.token("{"))
+                continue;
+            const auto value = c.typed_name("float");
+            if (value.empty() || !c.token("="))
+                continue;
+            const bool inverse = c.number("1");
+            const auto coefficient = [&](std::string_view fraction) {
+                c.token("0");
+                return c.take(fraction);
+            };
+            const auto square = [&] {
+                return c.token("(") && c.token(value) && c.token("*") &&
+                       c.token(value) && c.token(")");
+            };
+            if ((!inverse || c.token("-")) && c.token("dot") && c.token("(") &&
+                c.token(dst) && c.take(".rgb") && c.token(",") &&
+                c.token("vec3") && c.token("(") && coefficient(".2125") &&
+                c.token(",") && coefficient(".7154") && c.token(",") &&
+                coefficient(".0721") && c.token(")") && c.token(")") &&
+                c.token(";") && c.token(src) && c.token("=") && c.token(src) &&
+                c.token("*") && square() && c.token("*") && square() &&
+                c.token(";") && c.token("return") && c.spaces() &&
+                c.take(dst) && c.token("*") && c.token("(") && c.number("1") &&
+                c.token("-") && c.token(src) && c.take(".a") && c.token(")") &&
+                c.token("+") && c.token(src) && c.token(";") && c.token("}"))
+                return LuminanceHelper { function, inverse };
+        }
+    }
+
     GlesFragmentOperation classify_fragment_operation(
         const std::vector<std::string_view>& tokens,
+        const std::vector<LocalAssignment>& assignments,
         std::string_view color_varying, std::string_view sampled,
-        const std::string& fragment)
+        std::string_view fragment)
     {
-        const auto assignments = local_vec4_assignments(tokens);
         auto source = assigned_from(tokens, assignments, color_varying);
         if (source.empty()) {
             for (const auto output : { std::string_view { "gl_FragColor" },
@@ -254,22 +352,13 @@ namespace {
         // Match the complete helper contract, including its parameters and
         // call site. Names are guest supplied; only the expression determines
         // the operation.
-        static const std::regex luminance_source_over(
-            R"((?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*\(\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+))"
-            R"(\s*,\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*\)\s*\{)"
-            R"(\s*(?:(?:lowp|mediump|highp)\s+)?float\s+(\w+)\s*=\s*(1(?:\.0*)?\s*-\s*)?dot\s*\(\s*\3\.rgb\s*,\s*vec3\s*\()"
-            R"(\s*0?\.2125\s*,\s*0?\.7154\s*,\s*0?\.0721\s*\)\s*\)\s*;\s*\2\s*=\s*\2\s*\*\s*\(\s*\4\s*\*)"
-            R"(\s*\4\s*\)\s*\*\s*\(\s*\4\s*\*\s*\4\s*\)\s*;\s*return\s+\3\s*\*\s*\(\s*1(?:\.0*)?\s*-)"
-            R"(\s*\2\.a\s*\)\s*\+\s*\2\s*;\s*\})");
-        std::smatch luminance_match;
-        if (std::regex_search(
-                fragment, luminance_match, luminance_source_over)) {
-            const auto function = luminance_match[1].str();
+        if (const auto helper = luminance_helper(fragment)) {
+            const auto function = helper->function;
             const std::array call { std::string_view { function },
                 std::string_view { "(" }, source, std::string_view { "," },
                 destination, std::string_view { ")" } };
             if (contains_sequence(tokens, call))
-                return luminance_match[5].matched
+                return helper->inverse
                            ? GlesFragmentOperation::InverseLuminanceSourceOver
                            : GlesFragmentOperation::LuminanceSourceOver;
         }
@@ -702,23 +791,14 @@ GlesProgramInterfaceProfile::fragment_outputs(std::string_view source)
     return outputs;
 }
 
-GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
+static GlesProgramInterfaceProfile analyze_interface(
     std::string_view vertex, std::string_view fragment)
 {
+    using MatrixOrder = GlesProgramInterfaceProfile::MatrixOrder;
     GlesProgramInterfaceProfile result;
-    result.filter = GlesFilterProfile::from_sources(vertex, fragment);
-    // A constant zero source is used for empty compositor content. Preserve
-    // its transparent output even when the vertex color is opaque. Restrict
-    // the contract to a complete main body, so later writes cannot invalidate
-    // the constant expression.
-    const auto uncommented = std::regex_replace(
-        std::string { fragment }, std::regex(R"(/\*[\s\S]*?\*/|//[^\n]*)"), "");
-    const std::regex transparent_main(
-        R"(void\s+main\s*\(\s*(?:void)?\s*\)\s*\{\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*=)"
-        R"(\s*vec4\s*\(\s*0(?:\.0*)?\s*\)\s*;\s*(?:gl_FragColor|gl_FragData\s*\[\s*0\s*\])\s*=\s*(?:\w+)"
-        R"(\s*\*\s*\1|\1\s*\*\s*\w+|\1)\s*;\s*\})");
-    result.transparent_output =
-        std::regex_search(uncommented, transparent_main);
+    const auto uncommented = shader::strip_comments(fragment);
+    result.filter = shader::analyze_filter(vertex, uncommented);
+    result.transparent_output = transparent_main(uncommented);
     const auto vertex_tokens = tokenize(vertex);
     const auto fragment_tokens = tokenize(fragment);
     const auto vertex_declarations = declarations(vertex_tokens);
@@ -747,7 +827,7 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
             if (declaration.array_size)
                 name += "[0]";
             if (std::ranges::find(result.uniform_declarations, name,
-                    &Variable::name) == result.uniform_declarations.end())
+                    &GlesProgramInterfaceProfile::Variable::name) == result.uniform_declarations.end())
                 result.uniform_declarations.push_back({ std::move(name),
                     type->second, std::max(1U, declaration.array_size) });
         }
@@ -871,7 +951,7 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
             if (const auto sampled = projective_sample_result(
                     fragment_tokens, sampler, varying)) {
                 result.fragment_operation =
-                    classify_fragment_operation(fragment_tokens,
+                    classify_fragment_operation(fragment_tokens, assignments,
                         result.color_varying, *sampled, uncommented);
             }
             break;
@@ -883,8 +963,8 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     if (contains_sequence(fragment_tokens, fetched_pixel)) {
         const auto sampled =
             assigned_from(fragment_tokens, assignments, "gl_LastFragData");
-        result.fragment_operation = classify_fragment_operation(
-            fragment_tokens, result.color_varying, sampled, uncommented);
+        result.fragment_operation = classify_fragment_operation(fragment_tokens,
+            assignments, result.color_varying, sampled, uncommented);
         result.framebuffer_fetch = result.fragment_operation !=
                                    GlesFragmentOperation::TextureEnvironment;
         // An unrecognized destination expression still reads the framebuffer.
@@ -990,6 +1070,58 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
         }
     }
     return result;
+}
+
+std::shared_ptr<const GlesProgramInterfaceProfile> shader::cached_profile(
+    std::string_view vertex, std::string_view fragment)
+{
+    using Profile = const GlesProgramInterfaceProfile;
+    if (vertex.size() > max_source_bytes ||
+        fragment.size() > max_source_bytes - vertex.size())
+        return std::make_shared<Profile>(analyze_interface(vertex, fragment));
+
+    // Own just one copy of each source pair. A hit also reuses the nested
+    // filter. Program bindings and mutable link state never enter the cache.
+    struct Entry {
+        std::size_t hash;
+        std::string vertex, fragment;
+        std::shared_ptr<Profile> profile;
+    };
+    static std::mutex mutex;
+    static std::list<Entry> entries;
+    const auto hash = std::hash<std::string_view> { }(vertex) * 31U +
+                      std::hash<std::string_view> { }(fragment);
+    const auto lookup_locked = [&]() -> std::shared_ptr<Profile> {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->hash == hash && it->vertex == vertex &&
+                it->fragment == fragment) {
+                entries.splice(entries.begin(), entries, it);
+                return it->profile;
+            }
+        }
+        return { };
+    };
+    {
+        std::lock_guard lock { mutex };
+        if (auto hit = lookup_locked())
+            return hit;
+    }
+    auto profile =
+        std::make_shared<Profile>(analyze_interface(vertex, fragment));
+    std::lock_guard lock { mutex };
+    if (auto hit = lookup_locked())
+        return hit;
+    entries.push_front(
+        { hash, std::string(vertex), std::string(fragment), profile });
+    if (entries.size() > cache_capacity)
+        entries.pop_back();
+    return profile;
+}
+
+GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
+    std::string_view vertex, std::string_view fragment)
+{
+    return *shader::cached_profile(vertex, fragment);
 }
 
 } // namespace ilemu
