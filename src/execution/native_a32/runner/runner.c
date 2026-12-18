@@ -207,7 +207,7 @@ static bool read_all(void *buffer, size_t size)
     if (shared_request) {
         if (size > request_end - request_offset)
             finish(1);
-        expose_frame(request_end);
+        expose_frame(REQUEST_PAGE, request_end);
         memcpy(buffer, request_payload(exchange, request_end) + request_offset, size);
         request_offset += size;
         return true;
@@ -606,7 +606,14 @@ static bool next_shared_run(struct Carrier *carrier)
         ? count + (uint32_t)short_previous_count : 0;
     if (inline_count > 1)
         return false;
-    expose_frame(inline_count ? sizeof(IlemuA32InlineDirtyPage) : 0);
+    // A missing code or read page usually comes back with the next RUN.
+    // Open the request side with the slot words while the guest is stopped.
+    const IlemuA32RunResult *result = &run_output.result;
+    if (result->reason == ILEMU_A32_FAULT && result->signal_number == SIGSEGV &&
+        result->fault_access != ILEMU_A32_ACCESS_WRITE && !page_flags(result->fault_address))
+        expose_frame(REQUEST_PAGE, ILEMU_A32_PAGE_SIZE);
+    else
+        expose_frame(REPLY_PAGE, inline_count ? sizeof(IlemuA32InlineDirtyPage) : 0);
     if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
         return false;
     uint8_t *records = exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result);
@@ -648,7 +655,7 @@ static bool next_shared_run(struct Carrier *carrier)
     IlemuA32Header header;
     if (!shared_request || request_end < sizeof(header) + sizeof(run_request.run))
         return false;
-    expose_frame(request_end);
+    expose_frame(REQUEST_PAGE, request_end);
     const uint8_t *bytes = request_payload(exchange, request_end);
     __builtin_memcpy_inline(&header, bytes, sizeof(header));
     if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
@@ -902,7 +909,7 @@ static bool sample_svc(mcontext_t *context)
         sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
     if (!exchange_active || parallel_run)
         return false;
-    expose_frame(0);
+    expose_frame(CONTROL_PAGE, 0);
     bool accepted = false;
     if (frame_state(&exchange->reply) == ILEMU_A32_LISTENING) {
         uint8_t *slot = sample_slot(exchange);

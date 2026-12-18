@@ -27,6 +27,8 @@ _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
                sizeof(exchange->reply_bytes), "a single-page reply fits with all promoted addresses");
 
 enum { short_exchange_offset = ILEMU_A32_PAGE_SIZE };
+_Static_assert(sizeof(exchange->request_bytes) == sizeof(exchange->reply_bytes),
+               "frame slots have equal space in the center page");
 _Static_assert(sizeof(exchange->request_bytes) >= short_exchange_offset +
                sizeof(IlemuA32Header) + sizeof(IlemuA32InlineBatchRequestV2),
                "short RUN request stays in the middle page");
@@ -58,37 +60,39 @@ static void prepare_exchange(void)
 }
 
 // Only the command owner changes access, with guest execution stopped.
-// Grow from the middle page to the full mapping for large frames. Seal
-// the entire exposed range before any guest (including a peer) resumes.
-enum ExchangeAccess { EXCHANGE_CLOSED, EXCHANGE_SHORT, EXCHANGE_FULL };
+// Both slot words reside on the center page. A page-bearing request grows
+// left, a page-bearing reply grows right. Leave the unused side sealed.
+enum ExchangePage { REQUEST_PAGE = 1, CONTROL_PAGE = 2, REPLY_PAGE = 4 };
 static volatile sig_atomic_t exchange_access;
 
-static void set_exchange_access(enum ExchangeAccess access)
+static void protect_exchange(unsigned mask, int protection)
 {
-    const int protection = access == EXCHANGE_CLOSED ? PROT_NONE : PROT_READ | PROT_WRITE;
-    const bool full = access == EXCHANGE_FULL || exchange_access == EXCHANGE_FULL;
-    uint8_t *base = (uint8_t *)exchange + (full ? 0 : short_exchange_offset);
-    if (CALL(__NR_mprotect, base, full ? sizeof(*exchange) : ILEMU_A32_PAGE_SIZE, protection) != 0)
+    // Every changed range is contiguous. When extending an active exchange
+    // only the new outer page needs a protection change.
+    const unsigned first = (mask & REQUEST_PAGE) ? 0 : (mask & CONTROL_PAGE) ? 1 : 2;
+    const unsigned end = (mask & REPLY_PAGE) ? 3 : (mask & CONTROL_PAGE) ? 2 : 1;
+    uint8_t *base = (uint8_t *)exchange + first * ILEMU_A32_PAGE_SIZE;
+    if (CALL(__NR_mprotect, base, (end - first) * ILEMU_A32_PAGE_SIZE, protection) != 0)
         finish(1);
-    exchange_access = access;
 }
 
-// A zero size requests just the middle page for the slot words and
-// statically bounded direct handoffs. Both slots grow out from the center.
-static void expose_frame(size_t size)
+static void expose_frame(enum ExchangePage side, size_t size)
 {
-    if (size > sizeof(exchange->request_bytes) - short_exchange_offset) {
-        if (exchange_access != EXCHANGE_FULL)
-            set_exchange_access(EXCHANGE_FULL);
-    } else if (exchange_access == EXCHANGE_CLOSED) {
-        set_exchange_access(EXCHANGE_SHORT);
+    const unsigned required = CONTROL_PAGE |
+        (size > sizeof(exchange->request_bytes) - short_exchange_offset ? side : 0);
+    const unsigned missing = required & ~(unsigned)exchange_access;
+    if (missing) {
+        protect_exchange(missing, PROT_READ | PROT_WRITE);
+        exchange_access |= missing;
     }
 }
 
 static void seal_exchange(void)
 {
-    if (exchange_access != EXCHANGE_CLOSED)
-        set_exchange_access(EXCHANGE_CLOSED);
+    if (exchange_access) {
+        protect_exchange((unsigned)exchange_access, PROT_NONE);
+        exchange_access = 0;
+    }
 }
 
 static void offer_next_request(void)
@@ -164,15 +168,13 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         return false;
     const size_t size = sizeof(*header) + header->payload_size;
     const bool fits = size <= sizeof(exchange->reply_bytes) - reply_bytes;
-    expose_frame(fits ? reply_bytes + size : 0);
+    expose_frame(REPLY_PAGE, fits ? reply_bytes + size : 0);
 
     // Only MAP+PUSH and PULL+PROTECT use pipelined stream commands.
     // Never wait between their already queued headers.
     const bool complete = shared_request ? request_offset == request_end :
         header->opcode != ILEMU_A32_MAP && header->opcode != ILEMU_A32_PULL &&
         header->opcode != ILEMU_A32_PROTECT && header->opcode != ILEMU_A32_HELLO;
-    // A withdrawn reply may fall back from the signal handler to the
-    // command loop. Keep the original request offer across that handoff.
     if (complete && request_offer == NO_OFFER)
         offer_next_request();
     // MAP+PUSH has no shared reply offer on the stream. An isolated
