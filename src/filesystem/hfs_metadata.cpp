@@ -580,8 +580,21 @@ std::optional<Metadata> MetadataProvider::query(
                 }
             }
         }
-        result.owner = owner.value_or(0);
-        result.group = group.value_or(0);
+        // Older data-volume imports retained modes but lost the ownership
+        // records, including the one on the mobile home itself. Use the
+        // same guest identity as factory data volumes, after explicit and
+        // inherited HFS attributes. Keep this out of the sibling cache:
+        // /var/mobile and /var/root share a parent.
+        std::uint32_t fallback = 0;
+        if ((!owner || !group) && is_descendant) {
+            std::string_view name = relative.native();
+            if (name.starts_with("private/"))
+                name.remove_prefix(sizeof("private/") - 1);
+            if (name == "var/mobile" || name.starts_with("var/mobile/"))
+                fallback = 501;
+        }
+        result.owner = owner.value_or(fallback);
+        result.group = group.value_or(fallback);
         if (check_record && needs_common(attribute::common_flags))
             result.flags = numeric_xattr(path, "user.hfsfuse.record.bsd_flags",
                 follow_symlink, host_descriptor).value_or(0);
