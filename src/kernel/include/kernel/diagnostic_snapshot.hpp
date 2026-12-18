@@ -69,6 +69,13 @@ public:
         : enabled_ { policy.periodic_samples } { }
     void enable(bool value) { enabled_.store(value, std::memory_order_relaxed); }
     [[nodiscard]] bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool sample_due_within(std::uint64_t now, std::uint64_t interval) const
+    {
+        if (!enabled())
+            return false;
+        const auto deadline = next_sample_.load(std::memory_order_relaxed);
+        return deadline <= now || deadline - now <= interval;
+    }
     [[nodiscard]] bool claim_sample(std::uint64_t now);
     void record(std::uint32_t processor, std::uint64_t wall_ns,
         const Task& task, const Thread& thread);

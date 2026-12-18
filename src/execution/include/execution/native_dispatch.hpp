@@ -35,6 +35,7 @@ struct NativeDispatch {
     // Slot numbers are local to one address space. Scheduling order and
     // the number of virtual CPUs never select the host thread.
     static constexpr unsigned capacity = 576;
+    static constexpr std::chrono::milliseconds max_watchdog { 8 };
     bool background = false;
     std::uint32_t slot = 0;
     std::span<NativePeer> peers {};
