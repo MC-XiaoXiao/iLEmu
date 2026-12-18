@@ -494,6 +494,10 @@ private:
         std::map<std::uint32_t, std::uint32_t> active_queries;
         std::map<std::uint32_t, std::optional<std::uint64_t>> fences;
     };
+    [[nodiscard]] bool has_simple_texture_inputs(const ContextState& context,
+        const GlesProgramState::Program& program) const;
+    [[nodiscard]] bool can_composite_texture(const ContextState& context,
+        const GlesProgramState::Program& program) const;
     [[nodiscard]] bool can_copy_opaque_texture(const ContextState& context,
         const GlesProgramState::Program& program) const;
     struct ProgrammableDrawState {

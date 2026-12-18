@@ -254,32 +254,9 @@ namespace {
         return true;
     }
 
-    // Match the complete fragment body. Replacing just a vec4 constructor
-    // would lose operations such as masking, discard or a second output.
-    bool opaque_texture_copy(const std::vector<std::string_view>& vertex,
-        std::string_view vertex_source, std::string_view fragment)
+    bool simple_texture_vertex(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source)
     {
-        const auto body = fragment.find('{');
-        if (body == fragment.npos)
-            return false;
-        Cursor c { fragment.substr(body + 1) };
-        const auto texel = c.typed_name("vec4");
-        if (texel.empty() || !c.token("=") || !c.token("texture2D") ||
-            !c.token("(") || !c.token("texture0") || !c.token(",") ||
-            !c.token("texcoord0_0") || !c.token(")") || !c.token(";"))
-            return false;
-        const auto color = c.typed_name("vec4");
-        if (color.empty() || !c.token("=") || !c.token("vec4") ||
-            !c.token("(") || !c.token(texel) || !c.token(".") ||
-            !c.token("rgb") || !c.token(",") || !c.number("1") ||
-            !c.token(")") || !c.token(";") ||
-            !(c.token("gl_FragColor") || (c.take("gl_FragData") &&
-                c.token("[") && c.token("0") && c.token("]"))) ||
-            !c.token("=") || !c.token(color) || !c.token(";") || !c.token("}"))
-            return false;
-        c.spaces();
-        if (!c.rest.empty())
-            return false;
         constexpr std::string_view position[] {
             "gl_Position", "=", "vertex_matrix", "*", "vertex_position", ";"
         };
@@ -287,8 +264,7 @@ namespace {
             "texcoord0_0", "=", "vertex_texcoord0", "*", "texmat0", ".",
             "xy", "+", "texmat0", ".", "zw", ";"
         };
-        if (!copy_directives(vertex_source) || !copy_directives(fragment) ||
-            has_helper_functions(vertex))
+        if (!copy_directives(vertex_source) || has_helper_functions(vertex))
             return false;
         // Other outputs may be present but cannot change either input to
         // this fragment. Only permit straight-line assignments, with no
@@ -324,6 +300,35 @@ namespace {
         }
         return has_position && has_coordinate && it != vertex.end() &&
                it + 1 == vertex.end();
+    }
+
+    // Match the complete fragment body. Replacing just a vec4 constructor
+    // would lose operations such as masking, discard or a second output.
+    bool opaque_texture_copy(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source, std::string_view fragment)
+    {
+        const auto body = fragment.find('{');
+        if (body == fragment.npos)
+            return false;
+        Cursor c { fragment.substr(body + 1) };
+        const auto texel = c.typed_name("vec4");
+        if (texel.empty() || !c.token("=") || !c.token("texture2D") ||
+            !c.token("(") || !c.token("texture0") || !c.token(",") ||
+            !c.token("texcoord0_0") || !c.token(")") || !c.token(";"))
+            return false;
+        const auto color = c.typed_name("vec4");
+        if (color.empty() || !c.token("=") || !c.token("vec4") ||
+            !c.token("(") || !c.token(texel) || !c.token(".") ||
+            !c.token("rgb") || !c.token(",") || !c.number("1") ||
+            !c.token(")") || !c.token(";") ||
+            !(c.token("gl_FragColor") || (c.take("gl_FragData") &&
+                c.token("[") && c.token("0") && c.token("]"))) ||
+            !c.token("=") || !c.token(color) || !c.token(";") || !c.token("}"))
+            return false;
+        c.spaces();
+        if (!c.rest.empty())
+            return false;
+        return copy_directives(fragment) && simple_texture_vertex(vertex, vertex_source);
     }
 
     void classify_texture_expression(
@@ -445,6 +450,74 @@ namespace {
                 c.token("+") && c.token(src) && c.token(";") && c.token("}"))
                 return LuminanceHelper { function, inverse };
         }
+    }
+
+    // Recognize a color dodge followed by inverse-luminance source-over.
+    // Both stages must use the same unmodulated sample. Match the complete
+    // expressions so extra operations or a different fetch keep the GLSL path.
+    bool composite_fetch(std::string_view source,
+        const std::vector<std::string_view>& tokens)
+    {
+        const auto helper = luminance_helper(source);
+        if (!helper || !helper->inverse)
+            return false;
+        for (auto hash = source.find('#'); hash != source.npos;
+            hash = source.find('#')) {
+            source.remove_prefix(hash + 1);
+            const auto line = source.substr(0, source.find('\n'));
+            if (line != "extension GL_EXT_shader_framebuffer_fetch : require" &&
+                line != "define NOISE_SIZE 32" && line != "define DITHER_SCALE 128.0")
+                return false;
+        }
+        // Check the helper and its call as one token stream. Function names
+        // and local identifiers are independent of the program's identity.
+        const auto begin = std::ranges::find(tokens, helper->function);
+        if (begin == tokens.end() || begin - tokens.begin() < 2 ||
+            begin[-2] != "lowp" || begin[-1] != "vec4" ||
+            std::find(tokens.begin(), begin, "{") != begin)
+            return false;
+        const auto end = std::find(begin, tokens.end(), "}");
+        if (end == tokens.end())
+            return false;
+        static const auto pattern = tokenize(R"(
+            lowp vec4 dodge(lowp vec4 src, lowp vec4 dst) {
+                lowp vec4 outColor = dst*(1.-src.a)+src*(1.-dst.a);
+                outColor.rgb += mix(src.aaa, dst.rgb*src.a*src.a/max(src.a-src.rgb,.005),
+                    step(.005,src.a-src.rgb));
+                outColor.a += dst.a*src.a;
+                outColor.rgb = min(outColor.rgb,outColor.a);
+                return outColor;
+            }
+            lowp vec4 composite(lowp vec4 texel, lowp vec4 pixel) {
+                return lighten(texel*color_lighten,dodge(texel*color_dodge,pixel));
+            }
+            void main(void) {
+                lowp vec4 pixel = gl_LastFragData[0];
+                lowp vec4 texel = texture2D(texture0,texcoord0_0);
+                gl_FragData[0] = composite(texel,pixel);
+            }
+        )");
+        const std::span body { end + 1, tokens.end() };
+        if (body.size() != pattern.size())
+            return false;
+        constexpr std::string_view variables[] = {
+            "lighten", "dodge", "composite", "src", "dst", "outColor", "texel", "pixel"
+        };
+        std::array<std::string_view, std::size(variables)> names { helper->function };
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const auto var = std::ranges::find(variables, pattern[i]);
+            if (var == std::end(variables)) {
+                if (body[i] != pattern[i])
+                    return false;
+            } else {
+                auto& name = names[static_cast<std::size_t>(var - variables)];
+                if (name.empty())
+                    name = body[i];
+                if (name != body[i])
+                    return false;
+            }
+        }
+        return true;
     }
 
     GlesFragmentOperation classify_fragment_operation(
@@ -1084,6 +1157,13 @@ static GlesProgramInterfaceProfile analyze_interface(
             assigned_from(fragment_tokens, assignments, "gl_LastFragData");
         result.fragment_operation = classify_fragment_operation(fragment_tokens,
             assignments, result.color_varying, sampled, uncommented);
+        if (result.fragment_operation == GlesFragmentOperation::TextureEnvironment &&
+            simple_texture_vertex(vertex_tokens, vertex) &&
+            composite_fetch(uncommented, fragment_tokens)) {
+            result.fragment_operation = GlesFragmentOperation::ColorDodgeThenInverseLuminance;
+            // Link on the host for reflection and for unsupported draw state.
+            result.requires_glsl_execution = true;
+        }
         result.framebuffer_fetch = result.fragment_operation !=
                                    GlesFragmentOperation::TextureEnvironment;
         // An unrecognized destination expression still reads the framebuffer.
