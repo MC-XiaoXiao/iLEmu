@@ -4362,6 +4362,14 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         registry.register_state_function(std::string { opengles_image },
             std::move(symbol), std::move(handler));
     };
+    // GLI reserves r0 for the context. Only synchronous setters whose
+    // entire argument list fits in r1-r3 can use the prefixed journal.
+    const auto context_state = [&registry](std::string symbol,
+                                   UserlandHleRegistry::Handler handler) {
+        registry.register_state_function(std::string { opengles_image },
+            std::move(symbol), std::move(handler),
+            UserlandHleRegistry::StateAbi::ContextFirst);
+    };
     add("_glGetError", [this](UserlandHleCall& call) {
         collect_program_draw_errors();
         auto& current = thread(call);
@@ -4408,8 +4416,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         call.set_return(call.intern_string(value));
     });
-    add("_glActiveTexture", setter(&OpenGlesHle::set_active_texture));
-    state("_glClientActiveTexture", setter(&OpenGlesHle::set_client_active_texture));
+    context_state("_glActiveTexture", setter(&OpenGlesHle::set_active_texture));
+    context_state("_glClientActiveTexture", setter(&OpenGlesHle::set_client_active_texture));
     add("_glColor4f", setter(&OpenGlesHle::set_color4f));
     state("_glColor4ub", setter(&OpenGlesHle::set_color4ub));
     add("_glLineWidth", setter(&OpenGlesHle::set_line_width));
@@ -4628,7 +4636,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glViewport", setter(&OpenGlesHle::set_viewport));
     add("_glScissor", setter(&OpenGlesHle::set_scissor));
     add("_glColorMask", setter(&OpenGlesHle::set_color_mask));
-    add("_glDepthMask", setter(&OpenGlesHle::set_depth_mask));
+    context_state("_glDepthMask", setter(&OpenGlesHle::set_depth_mask));
     add("_glClearDepthx", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (!context) {
@@ -4639,11 +4647,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         context->depth_clear =
             static_cast<float>(std::clamp(value, 0, 65'536)) / 65'536.0F;
     });
-    add("_glStencilMask", setter(&OpenGlesHle::set_stencil_mask));
-    add("_glFrontFace", setter(&OpenGlesHle::set_front_face));
-    add("_glCullFace", setter(&OpenGlesHle::set_cull_face));
-    state("_glEnable", setter(&OpenGlesHle::set_enable));
-    state("_glDisable", setter(&OpenGlesHle::set_disable));
+    context_state("_glStencilMask", setter(&OpenGlesHle::set_stencil_mask));
+    context_state("_glFrontFace", setter(&OpenGlesHle::set_front_face));
+    context_state("_glCullFace", setter(&OpenGlesHle::set_cull_face));
+    context_state("_glEnable", setter(&OpenGlesHle::set_enable));
+    context_state("_glDisable", setter(&OpenGlesHle::set_disable));
     add("_glIsEnabled", [this, client_array](UserlandHleCall& call) {
         const auto* context = current_context(call);
         if (context == nullptr) {
@@ -4704,13 +4712,13 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                         resources_.has_buffer(call.argument(0)));
     });
 
-    state("_glBindTexture", setter(&OpenGlesHle::set_bind_texture));
+    context_state("_glBindTexture", setter(&OpenGlesHle::set_bind_texture));
     add("_glBindBuffer", setter(&OpenGlesHle::set_bind_buffer));
     add("_glDeleteTextures",
         [this](UserlandHleCall& call) { delete_names(call); });
     add("_glDeleteBuffers",
         [this](UserlandHleCall& call) { delete_names(call); });
-    add("_glPixelStorei", setter(&OpenGlesHle::set_pixel_storei));
+    context_state("_glPixelStorei", setter(&OpenGlesHle::set_pixel_storei));
     const auto generate_mipmap = [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto target = call.argument(0);
@@ -5039,11 +5047,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     });
     state("_glBlendFuncSeparate", setter(&OpenGlesHle::set_blend_func));
     state("_glBlendFuncSeparateOES", setter(&OpenGlesHle::set_blend_func));
-    state("_glBlendFunc", setter(&OpenGlesHle::set_blend_func));
-    add("_glBlendEquation", setter(&OpenGlesHle::set_blend_equation));
-    add("_glBlendEquationOES", setter(&OpenGlesHle::set_blend_equation));
-    add("_glBlendEquationSeparate", setter(&OpenGlesHle::set_blend_equation));
-    add("_glBlendEquationSeparateOES", setter(&OpenGlesHle::set_blend_equation));
+    context_state("_glBlendFunc", setter(&OpenGlesHle::set_blend_func));
+    context_state("_glBlendEquation", setter(&OpenGlesHle::set_blend_equation));
+    context_state("_glBlendEquationOES", setter(&OpenGlesHle::set_blend_equation));
+    context_state("_glBlendEquationSeparate", setter(&OpenGlesHle::set_blend_equation));
+    context_state("_glBlendEquationSeparateOES", setter(&OpenGlesHle::set_blend_equation));
     add("_glDrawArrays", [this](UserlandHleCall& call) { draw(call, false); });
     add("_glDrawElements", [this](UserlandHleCall& call) { draw(call, true); });
     add("_glReadPixels", [this](UserlandHleCall& call) { read_pixels(call); });

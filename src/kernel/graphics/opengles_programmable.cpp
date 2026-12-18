@@ -738,8 +738,12 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             location ? *location : std::numeric_limits<std::uint32_t>::max());
     });
     add("_glVertexAttribPointer", setter(&OpenGlesHle::set_attribute_pointer));
-    add("_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled));
-    add("_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled));
+    registry.register_state_function(std::string { opengles_image },
+        "_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+        UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+        UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glVertexAttrib1f", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib2f", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib3f", setter(&OpenGlesHle::set_current_attribute));

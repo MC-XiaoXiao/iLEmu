@@ -221,7 +221,9 @@ void OpenGlesHle::enter_graphics_call(
     // A temporary context switch keeps the mapping. Permanent disarm
     // releases it after draining the owner and clearing the guest header.
     if (!call.has_pending_completion() && !sync_lease_ &&
-        renderer_lifetime_->active() && !dispatch_hle_->uses_context_first_dispatch())
+        retired_guest_programs_.empty() && renderer_lifetime_->active() &&
+        (!dispatch_hle_->uses_context_first_dispatch() ||
+            (call.prefix_argument(0) && current_context(call))))
         call.allow_register_calls();
 }
 
