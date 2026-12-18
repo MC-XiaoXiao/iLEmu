@@ -445,8 +445,9 @@ class HostEventOwner {
                 }
             }
             const bool closed = buffered_.empty() && real_->closed();
-            const bool input = state_->jit_control_input &&
-                std::any_of(commands.begin(), commands.end(), interactive);
+            // Publish again under the mailbox lock in case the guest
+            // handled the Android wake before the command was collected.
+            const bool input = std::any_of(commands.begin(), commands.end(), interactive);
             bool changed = !commands.empty();
             bool wake;
             {
@@ -570,8 +571,7 @@ public:
                     if (state_->display)
                         state_->display->collect();
                     if (state_->control && control_capacity &&
-                        ((jit_control_input && state_->control_input_pending.exchange(
-                            false, std::memory_order_acq_rel)) ||
+                        (state_->control_input_pending.exchange(false, std::memory_order_acq_rel) ||
                             std::chrono::steady_clock::now() >= control_deadline)) {
                         const bool busy = state_->control->collect(control_capacity);
                         control_deadline = std::chrono::steady_clock::now() +
@@ -625,8 +625,8 @@ public:
             }
             const auto changed = [&] {
                 return state_->done || !state_->tasks.empty() || state_->owner_generation != observed ||
-                    (jit_control_input && !failed && state_->control &&
-                        state_->commands.size() < max_queued_commands &&
+                    (!failed && state_->control &&
+                        (!jit_control_input || state_->commands.size() < max_queued_commands) &&
                         state_->control_input_pending.load(std::memory_order_acquire));
             };
             if (native_wait == NativeWait::None || changed()) {
