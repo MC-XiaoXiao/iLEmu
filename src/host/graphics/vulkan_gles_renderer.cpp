@@ -937,9 +937,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] VkPipeline pipeline(const PipelineKey& key);
         [[nodiscard]] std::optional<VkBlendFactor> blend_factor(
             std::uint32_t factor) const;
-        [[nodiscard]] std::vector<GpuVertex> expand_vertices(
+        void expand_vertices(std::vector<GpuVertex>& result,
             std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-            const GlesRasterState& state) const;
+            const GlesRasterState& state, bool ignore_culling) const;
         [[nodiscard]] GpuFixedFunctionState fixed_function_state(
             const GlesRasterState& state) const;
         void prepare_color_attachment(VkCommandBuffer command, Target& target) const;
@@ -1041,6 +1041,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // Never reacquire recording state while still holding the queue.
         std::mutex present_mutex_;
         std::mutex queue_mutex_;
+        // draw_batch holds mutex_ until upload has copied the vertices.
+        std::vector<GpuVertex> vertex_scratch_;
         mutable std::mutex mutex_;
         // Non-zero only while a native presenter owns mutex_ and has committed
         // to submit every command recorded before releasing it. Encoder::submit
@@ -3383,12 +3385,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         return created;
     }
 
-    std::vector<GpuVertex> VulkanGlesRenderer::expand_vertices(
+    void VulkanGlesRenderer::expand_vertices(std::vector<GpuVertex>& result,
         std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-        const GlesRasterState& state) const
+        const GlesRasterState& state, bool ignore_culling) const
     {
-        std::vector<GpuVertex> result;
-        result.reserve(vertices.size() * 3U);
         const auto emit = [&](std::size_t a, std::size_t b, std::size_t c) {
             const std::array indices { a, b, c };
             const auto& p = vertices[a].position;
@@ -3408,7 +3408,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const auto front_facing =
                 state.front_face == gles_abi::counter_clockwise ? area > 0.0
                                                                 : area < 0.0;
-            if (state.cull_enabled &&
+            if (!ignore_culling && state.cull_enabled &&
                 (state.cull_mode == gles_abi::front_and_back ||
                     (state.cull_mode == gles_abi::front && front_facing) ||
                     (state.cull_mode == gles_abi::back && !front_facing))) {
@@ -3444,7 +3444,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 emit(0, index, index + 1U);
             }
         }
-        return result;
     }
 
     GpuFixedFunctionState VulkanGlesRenderer::fixed_function_state(
@@ -5929,11 +5928,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return false;
         }
         const auto primitive_vertices = primitive->vertices();
-        if (primitive_vertices.empty())
+        if (primitive_vertices.size() < 3)
             return true;
-        auto primitive_state = state;
-        if (primitive->ignores_culling())
-            primitive_state.cull_enabled = false;
         if (state.blend_enabled &&
             (!blend_factor(state.blend_source) ||
                 !blend_factor(state.blend_destination))) {
@@ -5993,8 +5989,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         scissor.extent.height =
             static_cast<std::uint32_t>(scissor_top - scissor_bottom);
 
-        auto expanded = expand_vertices(
-            primitive_vertices, primitive->mode(), primitive_state);
+        const auto triangles = primitive->mode() == gles_abi::triangles
+                                   ? primitive_vertices.size() / 3U
+                                   : primitive_vertices.size() - 2U;
+        if (triangles > std::numeric_limits<std::uint32_t>::max() / 3U)
+            return false;
+        // Keep at most 18 KiB of vertex storage between small UI draws.
+        constexpr std::size_t scratch_limit = 192;
+        std::vector<GpuVertex> large;
+        auto& expanded = triangles * 3U <= scratch_limit ? vertex_scratch_ : large;
+        expanded.clear();
+        expanded.reserve(triangles * 3U);
+        expand_vertices(expanded, primitive_vertices, primitive->mode(),
+            state, primitive->ignores_culling());
         if (expanded.empty())
             return true;
         PipelineKey pipeline_key;
