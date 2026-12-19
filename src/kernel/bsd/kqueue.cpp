@@ -198,10 +198,12 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
         process_.waiting_for_events = true;
         pending_kevents_[cpu.processor_id()] = PendingKevent { fd, registers[3],
             registers[4], cpu.processor_id(), timeout_deadline, format };
-        output_.write(
-            "[network] kevent wait pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) +
-            " registrations=" + std::to_string(queue->second.size()) + "\n");
+        if (output_.enabled("[network]")) {
+            output_.write(
+                "[network] kevent wait pid=" + std::to_string(process_.pid) +
+                " fd=" + std::to_string(fd) +
+                " registrations=" + std::to_string(queue->second.size()) + "\n");
+        }
         bsd_success(cpu, 0);
         cpu.halt(Dynarmic::HaltReason::UserDefined5);
         return;

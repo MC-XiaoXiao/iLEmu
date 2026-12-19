@@ -68,7 +68,9 @@ namespace {
     constexpr std::uint32_t shared_region_range_size =
         2U * sizeof(std::uint32_t);
     constexpr std::uint32_t map_and_slide_maximum_mapping_count = 8U;
-    constexpr std::uint32_t maximum_slide_info_size = 1024U * 1024U;
+    // V1 bitmaps can exceed 1 MiB (the armv7s 13A344 cache uses 1040 KiB).
+    // Bound the copy as for V2, then validate the table and every bitmap index.
+    constexpr std::uint32_t maximum_slide_info_size = 2560U * 1024U;
     constexpr std::uint32_t slide_info_header_size =
         5U * sizeof(std::uint32_t);
     constexpr std::uint32_t slide_bitmap_size =

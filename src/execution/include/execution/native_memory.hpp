@@ -20,8 +20,7 @@ constexpr std::size_t native_canonical_arena_count = 48;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
-struct NativePage {
-    NativePageBytes bytes { };
+struct NativePageState {
     unsigned permissions = 0;
     // Multiple addresses with the same nonzero identity share writes.
     std::uint64_t shared_storage = 0;
@@ -37,6 +36,13 @@ struct NativePage {
     // The canonical page may be copied into a read-only shadow during a
     // native lease. Shared writers and mutable file aliases are excluded.
     bool private_read_safe = false;
+};
+
+struct NativePage : NativePageState {
+    NativePageBytes bytes { };
+    // Optional pin to the identical, permanently read-only image. A runner
+    // may retain this instead of keeping another page-sized allocation.
+    std::shared_ptr<const std::byte> immutable_image;
 };
 
 struct NativePageResult {
@@ -200,7 +206,7 @@ public:
     virtual std::optional<std::span<const std::uint32_t>> canonical_changes(
         std::optional<CanonicalObserverStamp>) { return {}; }
     virtual void reclaim_canonical_storage() {}
-    virtual bool is_page_current(std::uint32_t, const NativePage&) const
+    virtual bool is_page_current(std::uint32_t, const NativePageState&) const
     {
         return false;
     }

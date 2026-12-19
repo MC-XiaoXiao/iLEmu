@@ -400,11 +400,11 @@ public:
         std::uint32_t opcode = 0;
         const auto offset = pc - page_base(pc);
         if (offset <= native_page_size - 4U) {
-            opcode = arm_word(code->second.bytes, offset);
+            opcode = arm_word(code->second.bytes.view(), offset);
         } else {
             // Only a narrow Thumb load can be serviced at the last halfword.
-            opcode = std::to_integer<unsigned>(code->second.bytes[offset]) |
-                     (std::to_integer<unsigned>(code->second.bytes[offset + 1U]) << 8U);
+            opcode = std::to_integer<unsigned>(code->second.bytes.view()[offset]) |
+                     (std::to_integer<unsigned>(code->second.bytes.view()[offset + 1U]) << 8U);
             if (shadow_wide_load(static_cast<std::uint16_t>(opcode)))
                 return false;
         }
@@ -446,7 +446,7 @@ public:
             return {};
         if (page->second.dirty)
             return arm_word(runner.pull(base), pc - base);
-        return arm_word(page->second.bytes, pc - base);
+        return arm_word(page->second.bytes.view(), pc - base);
     }
 
     std::optional<MemoryFault> load(NativeMemoryLease& memory,
@@ -604,7 +604,7 @@ public:
                     complete();
                     throw;
                 }
-                repair.mapping = std::move(static_cast<NativePage&>(pages_.at(base)));
+                repair.mapping = pages_.at(base).snapshot();
                 for (unsigned i = 0; i < count; ++i) {
                     const auto page = pages_.find(base + i * ILEMU_A32_PAGE_SIZE);
                     erase_shared_page(page);
@@ -652,7 +652,7 @@ public:
             const auto page = pages_.emplace(base, MirrorPage { std::move(*repair.mapping) }).first;
             update_shared_page(page);
             if (repair.command.operation == ILEMU_A32_REPAIR_MAP_DATA)
-                repair.command.data = page->second.bytes;
+                repair.command.data = page->second.bytes.view();
         }
         // Include both first-store mappings and protection grants in the
         // inline request. An outer refusal confirms that neither ran.
@@ -706,7 +706,7 @@ public:
         const auto offset = pc - base;
         if (page == pages_.end() || page->second.dirty || offset > native_page_size - 4)
             return true;
-        const auto opcode = arm_word(page->second.bytes, offset);
+        const auto opcode = arm_word(page->second.bytes.view(), offset);
         return thumb ? ilemu_a32_thumb_store_exclusive(static_cast<std::uint16_t>(opcode),
                            static_cast<std::uint16_t>(opcode >> 16U))
                      : ilemu_a32_arm_store_exclusive(opcode);
@@ -902,7 +902,7 @@ private:
         bool aliases(std::uint64_t id) const { return !private_file && storage == id; }
     };
 
-    static SharedKey shared_key(const NativePage& page, std::uint32_t base)
+    static SharedKey shared_key(const NativePageState& page, std::uint32_t base)
     {
         return { page.shared_storage ? page.shared_storage : page.storage,
             !page.shared_storage, base };
@@ -922,7 +922,7 @@ private:
         unsigned remaining_entries = 8;
     };
 
-    static std::uint32_t arm_word(const NativePageBytes& bytes, std::uint32_t offset)
+    static std::uint32_t arm_word(MirrorImage::View bytes, std::uint32_t offset)
     {
         std::uint32_t word = 0;
         for (unsigned i = 0; i < 4; ++i)
@@ -967,7 +967,7 @@ private:
         using Signature = GuardedExclusiveWindow::Signature;
         Signature code;
         const auto base = page_base(pc);
-        const auto current = [&](std::uint32_t address) -> const NativePage* {
+        const auto current = [&](std::uint32_t address) -> const MirrorPage* {
             const auto page = pages_.find(address);
             if (page == pages_.end() || page->second.dirty ||
                 page->second.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
@@ -1228,9 +1228,9 @@ private:
     void commit_page(NativeMemoryLease& memory, std::uint32_t base, const NativePageBytes& bytes)
     {
         auto& page = pages_.at(base);
-        if (!memory.commit_dirty_page(base, page.bytes, bytes))
+        if (!memory.commit_dirty_page(base, page.bytes.writable(), bytes))
             throw std::runtime_error("native-a32 could not publish guest memory writes");
-        page.bytes = bytes;
+        page.bytes.writable() = bytes;
         page.dirty = false;
     }
 
@@ -1514,7 +1514,7 @@ private:
         }
     };
 
-    MirrorAccess mirror_access(const NativePage& page,
+    MirrorAccess mirror_access(const NativePageState& page,
         const std::shared_ptr<DataAliasBacking>& alias) const
     {
         constexpr unsigned rw = ILEMU_A32_READ | ILEMU_A32_WRITE;
@@ -1538,7 +1538,7 @@ private:
         return mirror_access(page, page.alias);
     }
 
-    static bool data_alias_eligible(std::uint32_t base, const NativePage& page)
+    static bool data_alias_eligible(std::uint32_t base, const NativePageState& page)
     {
         return base >= ILEMU_A32_ALIAS_MIN_ADDRESS &&
             (page.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) == ILEMU_A32_READ;
@@ -1697,7 +1697,7 @@ private:
                 runner.push(base, updated.bytes);
                 alias->image = updated.bytes;
             }
-        } else if (!old.alias && updated.bytes != old.bytes) {
+        } else if (!old.alias && !std::ranges::equal(updated.bytes, old.bytes.view())) {
             runner.push(base, updated.bytes);
         }
         if (old.shared_storage != updated.shared_storage ||
@@ -1707,7 +1707,8 @@ private:
         if (old.storage != updated.storage || old.permissions != updated.permissions)
             old.writebacks = 0;
         old.alias = std::move(alias);
-        static_cast<NativePage&>(old) = std::move(updated);
+        static_cast<NativePageState&>(old) = std::move(updated);
+        old.bytes.reset(std::move(updated));
         update_shared_page(page);
     }
 

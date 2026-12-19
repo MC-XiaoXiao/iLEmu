@@ -16,6 +16,7 @@
 #include "exchange_scope.hpp"
 #include "arm/a32_decode.hpp"
 #include "arm/integer_semantics.hpp"
+#include "arm/t32_decode.hpp"
 #include "arm_memory/exclusive.hpp"
 #include "arm_memory/multiple.hpp"
 
@@ -137,14 +138,42 @@ struct ArmInstructionTrap {
     ArmAssist assist;
 };
 
+// Read only the halfwords that executed. A narrow Thumb instruction at
+// the end of an executable page needs no mapping on the following page.
+std::optional<std::uint32_t> thumb_instruction_at(RunnerSession& session, std::uint32_t pc)
+{
+    if (pc & 1U)
+        return {};
+    const auto word = session.arm_instruction_at(pc & ~3U);
+    if (!word)
+        return {};
+    const auto first = static_cast<std::uint16_t>(*word >> ((pc & 2U) * 8U));
+    if (!arm::thumb_is_wide(first))
+        return first;
+    if (!(pc & 2U))
+        return word;
+    const auto next = session.arm_instruction_at(pc + 2U);
+    if (!next)
+        return {};
+    return first | (*next << 16U);
+}
+
+arm::Instruction decode_assist(std::uint32_t bits, std::uint32_t cpsr)
+{
+    if ((cpsr & 0x20U) == 0)
+        return arm::decode_a32(bits);
+    return arm::decode_t32(static_cast<std::uint16_t>(bits),
+        static_cast<std::uint16_t>(bits >> 16U), arm::it_state(cpsr));
+}
+
 using GuestExit = std::variant<RunResult, LowAddressTrap, ArmInstructionTrap>;
 
 // A Linux time slice can end and resume without crossing the helper
 // boundary. The timer only bounds latency to a host event or cancellation.
-std::uint32_t watchdog_ms(Clock::time_point deadline)
+std::uint32_t watchdog_ms(Clock::time_point deadline, Clock::time_point now)
 {
     using namespace std::chrono;
-    const auto remaining = deadline - Clock::now();
+    const auto remaining = deadline - now;
     return static_cast<std::uint32_t>(std::clamp(ceil<milliseconds>(remaining),
         milliseconds { 1 }, NativeDispatch::max_watchdog).count());
 }
@@ -269,13 +298,14 @@ GuestExit run_guest(CpuThreadState& thread,
         // watchdog and explicit/cooperative stops in effect for each entry.
         const bool allow_overrun = allow_setup_overrun &&
             thread.registers[15] == entry && attempts < initial_instruction_attempts;
-        if (const auto reason = checkpoint(allow_overrun); reason != StopReason::None)
+        Clock::time_point checked_at;
+        if (const auto reason = checkpoint(allow_overrun, &checked_at); reason != StopReason::None)
             return stopped(reason, thread.registers[15]);
         if (attempts < initial_instruction_attempts)
             ++attempts;
 
         assist.clear_exclusive_state();
-        const auto timeout_ms = watchdog_ms(deadline);
+        const auto timeout_ms = watchdog_ms(deadline, checked_at);
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             auto* dispatch = NativeDispatchScope::current();
             if (attempts == 1 && dispatch && !svc_batch && !calls) {
@@ -313,18 +343,22 @@ GuestExit run_guest(CpuThreadState& thread,
         const bool legacy_swap_fault = result.signal_number == SIGSEGV &&
             result.fault_address == result.exception_pc &&
             result.fault_access == ILEMU_A32_ACCESS_READ;
-        const bool unaligned_multiple_fault = profile == ArmInstructionProfile::Armv6K &&
-            result.signal_number == SIGBUS && (result.fault_address & 3U) != 0;
-        if ((result.signal_number == SIGILL || legacy_swap_fault ||
-                unaligned_multiple_fault) &&
-            (thread.cpsr & 0x20U) == 0 &&
-            thread.registers[15] == result.exception_pc) {
-            const auto instruction = session.arm_instruction_at(result.exception_pc);
+        // Darwin also encounters packed ARM and Thumb LDM/STM operands on v7.
+        // Only assist an exact alignment trap at the decoded first word.
+        const bool thumb = (thread.cpsr & 0x20U) != 0;
+        const bool unaligned_multiple_fault = result.signal_number == SIGBUS &&
+            (result.fault_address & 3U) != 0 &&
+            (has_armv6t2_extensions(profile) ||
+                (!thumb && profile == ArmInstructionProfile::Armv6K));
+        if (((!thumb && (result.signal_number == SIGILL || legacy_swap_fault)) ||
+                unaligned_multiple_fault) && thread.registers[15] == result.exception_pc) {
+            const auto instruction = thumb ? thumb_instruction_at(session, result.exception_pc)
+                                           : session.arm_instruction_at(result.exception_pc);
             if (result.signal_number == SIGILL)
                 return ArmInstructionTrap { result.exception_pc, instruction,
                     ArmAssist::LegacySwap };
             if (instruction) {
-                const auto inst = arm::decode_a32(*instruction);
+                const auto inst = decode_assist(*instruction, thread.cpsr);
                 if (legacy_swap_fault && inst.kind == arm::InstructionKind::Swap) {
                     const auto operand = thread.registers[inst.rn];
                     // Retry only a translated private RW page that our own
@@ -368,7 +402,6 @@ GuestExit run_guest(CpuThreadState& thread,
                 continue;
             return low_trap();
         }
-        const bool thumb = (thread.cpsr & 0x20U) != 0;
         const bool check_exclusive = access == NativeAccess::Write && result.signal_number == SIGSEGV &&
             thread.registers[15] == result.exception_pc && session.may_store_exclusive(result.exception_pc, thumb);
         const auto permit_write = [&] {
@@ -418,16 +451,36 @@ RunResult assist_arm_instruction(CpuThreadState& thread, InstructionSource& sour
     result.instruction = trap.instruction;
     if (!trap.instruction)
         return result;
-    const auto inst = arm::decode_a32(*trap.instruction);
+    const auto inst = decode_assist(*trap.instruction, thread.cpsr);
     const auto expected = trap.assist == ArmAssist::LegacySwap
         ? arm::InstructionKind::Swap : arm::InstructionKind::MultipleTransfer;
     if (inst.kind != expected)
         return result;
 
-    auto lease = source.acquire_code_lease(trap.pc, false);
-    if (const auto fault = source.prepare_instruction_fetch(trap.pc, inst.size))
+    const bool thumb = (thread.cpsr & 0x20U) != 0;
+    const auto it = arm::it_state(thread.cpsr);
+    auto lease = source.acquire_code_lease(trap.pc, thumb);
+    if (const auto fault = source.prepare_instruction_fetch(trap.pc, thumb ? 2U : 4U))
         return memory_fault(trap.pc, NativeAccess::Execute, *fault);
-    const auto current = source.fetch32(trap.pc);
+    std::optional<std::uint32_t> current;
+    if (thumb) {
+        const auto first = source.fetch16(trap.pc);
+        if (!first)
+            return stopped(StopReason::FetchFault, trap.pc);
+        if (*first != static_cast<std::uint16_t>(*trap.instruction))
+            return stopped(StopReason::None, trap.pc);
+        current = *first;
+        if (inst.size == 4U) {
+            if (const auto fault = source.prepare_instruction_fetch(trap.pc + 2U, 2U))
+                return memory_fault(trap.pc, NativeAccess::Execute, *fault);
+            const auto second = source.fetch16(trap.pc + 2U);
+            if (!second)
+                return stopped(StopReason::FetchFault, trap.pc);
+            *current |= std::uint32_t { *second } << 16U;
+        }
+    } else {
+        current = source.fetch32(trap.pc);
+    }
     if (!current)
         return stopped(StopReason::FetchFault, trap.pc);
     if (current != trap.instruction)
@@ -444,9 +497,14 @@ RunResult assist_arm_instruction(CpuThreadState& thread, InstructionSource& sour
     }
     lease.reset();
 
+    const auto retired = [&] {
+        if (thumb && it)
+            thread.cpsr = arm::with_it_state(thread.cpsr, arm::advance_it(it));
+        return stopped(StopReason::None, thread.registers[15]);
+    };
     if (!arm::condition_passed(inst.condition, thread.cpsr)) {
         thread.registers[15] += inst.size;
-        return stopped(StopReason::None, thread.registers[15]);
+        return retired();
     }
     const auto completion = trap.assist == ArmAssist::LegacySwap
         ? arm_memory::complete_exchange(thread, memory,
@@ -457,7 +515,7 @@ RunResult assist_arm_instruction(CpuThreadState& thread, InstructionSource& sour
     if (completion.reason == StopReason::None) {
         if (trap.assist == ArmAssist::LegacySwap)
             thread.registers[15] += inst.size;
-        return stopped(StopReason::None, thread.registers[15]);
+        return retired();
     }
     result.reason = completion.reason;
     result.memory_fault = completion.fault;
@@ -516,7 +574,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             "native-a32 does not support single-step or control-flow stops");
     constexpr bool timed = !std::is_same_v<Timing, std::nullptr_t>;
     auto assist_deadline = Clock::time_point::max();
-    const auto checkpoint = [&](bool allow_setup_overrun = false) {
+    const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr) {
         const auto requested = stop_.consume();
         if (requested != StopReason::None)
             return requested;
@@ -524,6 +582,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             return StopReason::HostDeadline;
         const auto deadline = std::min(request.deadline, assist_deadline);
         const auto now = Clock::now();
+        if (checked_at)
+            *checked_at = now;
         // Give the first instruction a small, finite repair allowance. A
         // refresh uses the original deadline between every pair of chunks.
         return now >= deadline && (!allow_setup_overrun || now - deadline >= native_quantum)
@@ -565,6 +625,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
                 }
+                if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                    return stopped(reason, thread.registers[15]);
             }
             auto* active = dynamic_cast<RunnerSession*>(session.get());
             // Most resumptions use the identical spelling. Only parse path
@@ -572,8 +634,6 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             if (!active || (active->path.native() != runner_.native() &&
                                active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-                return stopped(reason, thread.registers[15]);
 
             const auto* dispatch = NativeDispatchScope::current();
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
@@ -642,8 +702,12 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         bool first_attempt = true;
         for (;;) {
             const bool allow_setup_overrun = std::exchange(first_attempt, false);
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-                return finish(stopped(reason, thread.registers[15]));
+            // Entry already checked the deadline. Only a software assist can
+            // return here for a subsequent native attempt.
+            if (!allow_setup_overrun) {
+                if (const auto reason = checkpoint(); reason != StopReason::None)
+                    return finish(stopped(reason, thread.registers[15]));
+            }
             const auto outcome = native_attempt(allow_setup_overrun);
             if (const auto* result = std::get_if<RunResult>(&outcome))
                 return finish(*result);

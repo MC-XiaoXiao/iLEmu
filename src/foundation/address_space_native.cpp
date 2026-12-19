@@ -234,7 +234,8 @@ public:
         if (permissions == 0)
             return {};
 
-        execution::NativePage result { .permissions = permissions };
+        execution::NativePage result;
+        result.permissions = permissions;
         if (page && page->backing) {
             auto& backing = *page->backing;
             const auto shares_writes = has_writable_aliases(*page);
@@ -268,6 +269,9 @@ public:
                     MemoryPermission::Read | MemoryPermission::Execute) &&
                 !memory_.range_accessible_locked(base, page_size, MemoryPermission::Write))
                 prepare_release_store(result.bytes, *release);
+            else if (backing.has_immutable_bytes() && !shares_writes &&
+                !(permissions & unsigned(MemoryPermission::Write)))
+                result.immutable_image = { page->backing, backing.bytes().data() };
         } else if (memory_.find_file_mapping_locked(base)) {
             return {};
         }
@@ -356,7 +360,7 @@ public:
     }
 
     bool is_page_current(
-        std::uint32_t base, const execution::NativePage& snapshot) const override
+        std::uint32_t base, const execution::NativePageState& snapshot) const override
     {
         if (!memory_.native_write_tracked_pages_.contains(base))
             return false;
