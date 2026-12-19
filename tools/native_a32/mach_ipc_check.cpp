@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "kernel/kernel.hpp"
+#include "device_state/darwin_configuration.hpp"
+#include "execution/kernel_entry.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -10,6 +12,8 @@
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <future>
+#include <thread>
 
 using namespace ilemu;
 
@@ -21,9 +25,11 @@ int main()
     auto memory = std::make_unique<AddressSpace>();
     Output output(std::cout);
     output.set_verbose(false);
-    auto kernel = std::make_unique<CompatibilityKernel>(*memory, output);
+    // Resolve the dispatch tables as well as the visible Darwin version.
+    auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
+        std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
+        LockdownCapabilities {}, resolve_darwin_configuration({}, "12A365"));
     auto& state = *kernel->shared_state_;
-    state.darwin_version = DarwinGeneration::Ios8;
     const auto pid = kernel->process().pid;
     Dynarmic::ExclusiveMonitor monitor { 2 };
     Cpu cpu(0, *memory, monitor);
@@ -130,14 +136,42 @@ int main()
     const auto set = state.allocate_mach_object();
     assert(state.create_mach_port_set_locked(set));
     receive_name = *state.mach_namespaces.allocate(pid, set, type_mask(Right::PortSet));
-    assert(state.insert_mach_port_set_member_locked(set, object));
+    // The active RUN service owns no task lock. A busy namespace must
+    // decline before changing membership. The same request can then commit.
+    kernel->set_native_thread_execution(true);
+    execution::KernelEntry entry;
+    entry.service = [](std::uint32_t) { return false; };
+    kernel->prepare_thread_entry(cpu, entry);
+    assert(!entry.view); // The initial periodic sample is due.
+    cpu.registers()[12] = 20; // Ordinary getpid entry takes the sample.
+    kernel->dispatch(cpu, 0x80);
+    kernel->prepare_thread_entry(cpu, entry);
+    assert(entry.port_service && entry.view);
+    assert(!entry.port_service({ 31, 0, 0, 0 }));
+    const auto task = mach_task_identity::initial_task_self_name;
+    const IlemuPortCall insert { 22, task, dest, receive_name };
+    std::promise<void> held, release;
+    std::thread holder([&] {
+        std::lock_guard lock { state.mach_mutex };
+        held.set_value();
+        release.get_future().wait();
+    });
+    held.get_future().wait();
+    assert(!entry.port_service(insert));
+    release.set_value();
+    holder.join();
+    assert(entry.port_service(insert) == 0);
+    assert(entry.port_service(insert) == 11); // KERN_ALREADY_IN_SET
+    std::cout << "PASS scalar Mach service, busy decline and membership commit\n";
     put({ disposition_copy_send, 300, dest, 0, 0, id });
     assert(memory->write32(base + 296, id));
     assert(call(base, both | (trailer_audit << trailer_elements_shift), 300, 352) == 0);
     assert(memory->read32(target + 12) == dest);
     assert(memory->read32(target + 296) == id);
     assert(memory->read32(target + 304) == trailer_audit_size);
-    assert(state.extract_mach_port_set_member_locked(set, object));
+    const IlemuPortCall extract { 23, task, dest, receive_name };
+    assert(entry.port_service(extract) == 0);
+    assert(entry.port_service(extract) == 12); // KERN_NOT_IN_SET
 
     // Park the receiver, post from another processor and finish the ticket.
     receive_name = dest;
