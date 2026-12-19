@@ -40,6 +40,8 @@ namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
     std::atomic<std::uint64_t> tracked_write_generation { };
+    std::mutex tracked_write_mutex;
+    std::array<std::uint64_t, 64> tracked_writes {};
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
@@ -1954,7 +1956,10 @@ void GuestPageBacking::publish_shared_write() noexcept
         token->fetch_add(1, std::memory_order_release);
         // Publish the aggregate last. Acquiring it must also observe the
         // individual backing token, including writes from other tasks.
-        tracked_write_generation.fetch_add(1, std::memory_order_release);
+        const std::lock_guard lock { tracked_write_mutex };
+        const auto next = tracked_write_generation.load(std::memory_order_relaxed);
+        tracked_writes[next % tracked_writes.size()] = storage_identity();
+        tracked_write_generation.store(next + 1, std::memory_order_release);
     }
 }
 
@@ -2855,6 +2860,20 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
 std::uint64_t native_tracked_write_generation() noexcept
 {
     return tracked_write_generation.load(std::memory_order_acquire);
+}
+
+bool native_tracked_writes(std::uint64_t from, std::uint64_t to,
+    std::span<std::uint64_t> storage) noexcept
+{
+    if (to < from || to - from != storage.size())
+        return false;
+    const std::lock_guard lock { tracked_write_mutex };
+    const auto current = tracked_write_generation.load(std::memory_order_relaxed);
+    if (to > current || current - from > tracked_writes.size())
+        return false;
+    for (auto& id : storage)
+        id = tracked_writes[from++ % tracked_writes.size()];
+    return true;
 }
 
 std::size_t FilePageCache::page_count() const

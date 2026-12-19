@@ -216,6 +216,10 @@ public:
     {
         return {};
     }
+    // When available, report one NativePage::storage identity per token
+    // publication in (from, to]. An incomplete history requires a full scan.
+    virtual bool tracked_writes(std::uint64_t, std::uint64_t,
+        std::span<std::uint64_t>) const noexcept { return false; }
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,

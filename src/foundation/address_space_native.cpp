@@ -391,6 +391,12 @@ public:
         return native_tracked_write_generation();
     }
 
+    bool tracked_writes(std::uint64_t from, std::uint64_t to,
+        std::span<std::uint64_t> storage) const noexcept override
+    {
+        return native_tracked_writes(from, to, storage);
+    }
+
     std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
     {
         auto* page = memory_.find_page_locked(base);
