@@ -207,6 +207,7 @@ public:
             return {};
         // Take the physical read lock before publishing a speculative
         // translation. A concurrent descriptor writer can decline the offer.
+        const bool cache_hit = static_cast<bool>(cached);
         std::shared_lock<std::shared_mutex> lock;
         if (cached) {
             lock = cached->try_lock_instruction_read();
@@ -221,10 +222,9 @@ public:
             resident.copy_on_write_possible = true;
             memory_.cache_page_locked(base, resident);
             memory_.record_resident_page_locked();
-            // Read-only until the actual first store prepares COW. Do not
-            // report a guest fault for an already-resident cache hit.
-            memory_.set_vm_translation_locked(base / page_size, unsigned(MemoryPermission::Read));
-            memory_.refresh_jit_page_locked(base);
+            // As on a demand read, retain execute only if the mapping
+            // grants it and leave COW stores unarmed. No guest fault charge.
+            memory_.account_vm_access_locked(base, page_size, MemoryPermission::Read, true, nullptr);
         }
         const auto* page = memory_.find_page_locked(base);
         if (page && page->instructions)
@@ -246,7 +246,7 @@ public:
             }
             if (!lock)
                 lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
-            if (!lock || (speculative && backing.has_immutable_bytes()))
+            if (!lock || (speculative && !cache_hit && backing.has_immutable_bytes()))
                 return {};
             // FilePageCache reflects descriptor writes into mutable resident
             // pages before COW, even when there is no writable guest alias.
@@ -312,7 +312,9 @@ public:
                 true, nullptr);
             return mirror_page(base, true);
         }
-        if (permissions != unsigned(MemoryPermission::Read))
+        constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+        const bool executable = permissions == unsigned(rx);
+        if (!executable && permissions != unsigned(MemoryPermission::Read))
             return {};
         const auto* mapping = memory_.find_file_mapping_locked(first);
         if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
@@ -320,7 +322,8 @@ public:
             return {};
         const auto region = memory_.vm_map_.region_at_or_after(first);
         if (!region || region->address > first || std::uint64_t { base } + page_size > region->end ||
-            !memory_.range_accessible_locked(base, page_size, MemoryPermission::Read))
+            (executable && region->permissions != rx) ||
+            !memory_.range_accessible_locked(base, page_size, executable ? rx : MemoryPermission::Read))
             return {};
         const auto start = std::prev(memory_.file_mappings_.upper_bound(first))->first;
         if (!sequential && mapping->end - start > 16 * page_size)
@@ -351,6 +354,8 @@ public:
             if (!view || count != page_size)
                 return {};
             cached = mapping->transform->try_resident_page(*view, offset);
+            if (cached && cached->has_immutable_bytes())
+                return {};
         } else {
             cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
         }

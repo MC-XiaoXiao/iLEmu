@@ -2171,11 +2171,21 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     auto page = entry->second.page;
     cache_lock.unlock();
 
-    // Stronger than !needs_file_read(): exclude lazy immutable views too.
-    // Once materialized, a pinned page cannot revert to a lazy file source.
+    // A lazy page-in is never allowed. Borrowed loader bytes are backed
+    // by a read-only mmap, so an existing cache key alone is insufficient.
     std::unique_lock page_lock { page->mutex_, std::try_to_lock };
-    if (!page_lock || page->file_backing_ || page->has_immutable_bytes())
+    if (!page_lock || page->file_backing_)
         return {};
+    if (page->has_immutable_bytes()) {
+#if defined(__linux__)
+        unsigned char resident = 0;
+        if (::mincore(const_cast<std::byte*>(page->bytes_), guest_memory_page_size, &resident) ||
+            !(resident & 1U))
+            return {};
+#else
+        return {};
+#endif
+    }
     return page;
 }
 

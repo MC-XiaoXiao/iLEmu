@@ -164,7 +164,21 @@ int main(int argc, char** argv)
         } catch (const RunnerResponseError& error) {
             assert(error.code().value() == EINVAL && !ro.applied);
         }
-        std::puts("PASS read-only range store fault and permission rejection");
+        // Fetch from the second page of a fused RX repair. The mirror
+        // may execute but must never keep the staging write permission.
+        const auto pc = state.registers[15];
+        std::memcpy(bytes.data() + page, &svc, sizeof(svc));
+        ro.permissions = ILEMU_A32_READ | ILEMU_A32_EXEC;
+        state.registers[15] = data + page;
+        const auto fetch = runner.run(state, 100, {}, &ro);
+        assert(ro.applied && fetch.result.reason == ILEMU_A32_SVC);
+        assert(fetch.result.exception_pc == data + page);
+        state.registers[15] = pc;
+        const auto denied = runner.run(state, 100);
+        assert(denied.result.reason == ILEMU_A32_FAULT && !denied.dirty_count);
+        assert(denied.result.fault_address == data + page);
+        runner.unmap(data, 2 * page);
+        std::puts("PASS read-only range store fault, RX fetch and permission rejection");
     }
     RunnerClient::Repair guarded { ILEMU_A32_REPAIR_MAP_DATA, data + page,
         ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD, std::span(bytes).first(page) };

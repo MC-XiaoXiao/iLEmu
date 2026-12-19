@@ -175,7 +175,7 @@ public:
     // Empty tells the runner to discard the mapping.
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
     // Offer a clean neighbor from resident storage. A lease may install a
-    // read translation, but must never initiate I/O or charge a guest fault.
+    // read or RX translation, but must never page in a file or charge a guest fault.
     virtual std::optional<NativePage> read_ahead_page(
         std::uint32_t, std::uint32_t, unsigned, bool) { return {}; }
     // Migrate a proven private data page to canonical physical storage.
