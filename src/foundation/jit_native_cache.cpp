@@ -49,6 +49,10 @@ constexpr std::size_t group_target_bytes = 32U * 1024U;
 constexpr std::size_t maximum_group_bytes = maximum_record_bytes + 4U;
 constexpr std::size_t maximum_logical_bytes = 1024U * 1024U * 1024U;
 constexpr std::size_t maximum_records = 1048576U;
+// The high bit of the group count marks an LZ4 body. Legacy readers
+// reject this count and rebuild the optional index from the same pack.
+constexpr std::uint32_t compressed_index = 1U << 31U;
+static_assert(maximum_records < compressed_index);
 static_assert(maximum_pack_bytes + maximum_index_bytes <= maximum_directory_bytes);
 static_assert(maximum_record_bytes == JitNativeCache::minimum_quota_bytes);
 static_assert(8U + 8U + 32U + 32U == JitNativeCache::commit_metadata_bytes);
@@ -363,7 +367,11 @@ struct JitNativeCache::Impl {
         if (!private_file(pack.value) || ::flock(pack.value, LOCK_EX | LOCK_NB) != 0) throw std::runtime_error{"native cache file"};
         // Read the original unsplit namespace using its historical bounds.
         // No reader or writer is published until rotation is durable.
+        const auto load_start = std::chrono::steady_clock::now();
         const bool loaded = load();
+        const char* index_source = unseeded_digest ? "sidecar" : loaded ? "pack" : "empty";
+        const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - load_start).count();
         if (!loaded) {
             const auto& initial = header();
             written = initial.size();
@@ -402,12 +410,13 @@ struct JitNativeCache::Impl {
         low_disk = low_disk || space.headroom < commit_metadata_bytes;
         writable = !saturated && !low_disk;
         std::fprintf(stderr, "[jit-native-cache] pack=%s loaded=%zu authenticated-bytes=%zu logical-bytes=%zu quota-bytes=%zu group-budget=%zu auth-rejected=%llu incompatible=%llu index-bytes=%zu write=%u"
-            " write-reason=%s groups=%zu serialized-index-bytes=%zu disk-limit=%zu free-disk-bytes=%llu\n",
+            " write-reason=%s groups=%zu serialized-index-bytes=%zu disk-limit=%zu free-disk-bytes=%llu index-source=%s load-ms=%lld\n",
             interactive ? "interactive" : "background", records.size(), written, logical_bytes, quota, group_budget,
             static_cast<unsigned long long>(authentication_failures), static_cast<unsigned long long>(incompatible_packs),
             records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U,
             saturated ? "saturated" : low_disk ? "low-disk" : "ok", groups.size(),
-            index_bytes(groups.size(), record_count), disk_limit, static_cast<unsigned long long>(space.available));
+            index_bytes(groups.size(), record_count), disk_limit, static_cast<unsigned long long>(space.available),
+            index_source, static_cast<long long>(load_ms));
         if (writable)
             worker = std::thread{[this] { run(); }};
     }
@@ -515,8 +524,21 @@ struct JitNativeCache::Impl {
         if (!tag || CRYPTO_memcmp(tag->data(), data.data() + payload.size(), tag->size())) return false;
         Reader input{payload};
         std::uint64_t ng{}, nr{};
-        if (!input.integer(ng, 4) || !input.integer(nr, 4) || ng > nr || nr > maximum_records ||
-            input.bytes.size() != ng * sizeof(Group) + nr * sizeof(IndexEntry)) return false;
+        if (!input.integer(ng, 4) || !input.integer(nr, 4)) return false;
+        const bool compressed = (ng & compressed_index) != 0;
+        ng &= ~compressed_index;
+        if (ng > nr || nr > maximum_records) return false;
+        const auto expected = ng * sizeof(Group) + nr * sizeof(IndexEntry);
+        Bytes expanded;
+        if (compressed) {
+            if (expected > maximum_index_bytes - 40U || input.bytes.size() >= expected) return false;
+            expanded.resize(static_cast<std::size_t>(expected));
+            if (LZ4_decompress_safe(reinterpret_cast<const char*>(input.bytes.data()),
+                    reinterpret_cast<char*>(expanded.data()), static_cast<int>(input.bytes.size()),
+                    static_cast<int>(expected)) != static_cast<int>(expected)) return false;
+            input.bytes = expanded;
+        }
+        if (input.bytes.size() != expected) return false;
         std::vector<Group> sources(static_cast<std::size_t>(ng));
         if (!input.take(std::as_writable_bytes(std::span{sources}))) return false;
         std::size_t position = header().size(), logical{};
@@ -619,10 +641,13 @@ struct JitNativeCache::Impl {
     void save_index(const Tag& hash) {
         const auto count = groups.size() + additions.size();
         const auto size = index_bytes(count, record_count);
-        if (size > index_limit || !index_space_available(written, size)) {
-            // The authenticated pack and commit suffice for a later rebuild.
-            ::unlinkat(directory.value, index_name.c_str(), 0);
-            return;
+        if (size > index_limit) return;
+        // The new commit is durable. Reclaim its obsolete sidecar if both
+        // generations would exceed the partition's block allocation.
+        bool compress = false;
+        if (!index_space_available(written, size)) {
+            if (!remove_private_file(directory.value, index_name)) return;
+            compress = !index_space_available(written, size);
         }
         Bytes data;
         data.reserve(size);
@@ -641,6 +666,26 @@ struct JitNativeCache::Impl {
                 item.record.group, item.record.offset, item.record.bytes});
         }
         if (data.size() + sizeof(Tag) != size) return;
+        // A nearly full pack can leave room for the serialized index but
+        // not its final partial filesystem block. Keep the same pack and
+        // quota, and authenticate the exact bytes that will be published.
+        if (compress) {
+            constexpr std::size_t prefix = 8U;
+            const auto body = std::span{data}.subspan(prefix);
+            if (body.empty()) return;
+            Bytes compact;
+            compact.reserve(size);
+            append_u64(compact, count | compressed_index, 4);
+            append_u64(compact, record_count, 4);
+            compact.resize(data.size());
+            const int stored = LZ4_compress_default(reinterpret_cast<const char*>(body.data()),
+                reinterpret_cast<char*>(compact.data() + prefix), static_cast<int>(body.size()),
+                static_cast<int>(body.size() - 1U));
+            if (stored <= 0) return;
+            compact.resize(prefix + static_cast<std::size_t>(stored));
+            if (!index_space_available(written, compact.size() + sizeof(Tag))) return;
+            data.swap(compact);
+        }
         const auto tag = authenticate(index_message(written, hash, data));
         if (!tag) return;
         append(data, *tag);
