@@ -5364,11 +5364,13 @@ void EmulatorSession::run()
                         prepared.scheduled.processor, parallel_guest_batch))
                     prepared.execution.cpu->clear_exclusive_state(
                         prepared.scheduled.processor);
-                // Keep related GPU waits in the same serial turn for at most
-                // half a refresh. After two retries take a normal checkpoint
-                // even if the panel is still overdue.
-                const bool serial_scanout = guest_processor_count == 1 &&
+                // Retain the scanout owner across short GPU waits for at most
+                // half a refresh. On SMP, only extend a singleton turn when
+                // no input or frame dependency is ready to run.
+                const bool serial_scanout = !parallel_guest_batch &&
                     prepared.runtime == display_scanout_owner && !gdb_server &&
+                    (native_up || !NativeProcessRuntime::has_runnable_peer(
+                        scheduler, dispatch_observation)) &&
                     panel > now &&
                     (!host_control_deadline || *host_control_deadline > now);
                 prepared.execution.continue_until_host_deadline = serial_scanout;
