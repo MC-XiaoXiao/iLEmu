@@ -321,7 +321,15 @@ private:
         const auto until = std::min(deadline, Clock::now() + window);
         auto* slot = sample ? sample_slot(frames_) : nullptr;
         unsigned remaining = ILEMU_A32_MAX_SVC_COMPLETIONS;
-        for (unsigned iteration = 1; frame_state(&reply) == ILEMU_A32_LISTENING;
+        // take_frame acquires the payload. During the probe only the
+        // sample handshake needs ordering, independent of the reply slot.
+#if defined(__aarch64__)
+        constexpr unsigned clock_stride = 256;
+#else
+        constexpr unsigned clock_stride = 32;
+#endif
+        for (unsigned iteration = 1;
+             __atomic_load_n(&reply.state, __ATOMIC_RELAXED) == ILEMU_A32_LISTENING;
              ++iteration) {
             if (slot && __atomic_load_n(slot, __ATOMIC_ACQUIRE) == 1) {
                 const auto values = sample->read();
@@ -335,7 +343,7 @@ private:
 #elif defined(__arm__) || defined(__aarch64__)
             __asm__ volatile("yield");
 #endif
-            if (iteration % 32 == 0 && Clock::now() >= until)
+            if (iteration % clock_stride == 0 && Clock::now() >= until)
                 break;
         }
     }
