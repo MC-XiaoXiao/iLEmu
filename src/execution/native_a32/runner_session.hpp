@@ -159,7 +159,7 @@ public:
             return false;
         }
         clear_ranges_.clear();
-        last_read_ = 0;
+        last_read_ = last_fetch_ = 0;
         shared_pages_.clear();
         untracked_shared_pages_ = 0;
         tracked_generation_.reset();
@@ -197,6 +197,8 @@ public:
     {
         if (last_read_ >= base && last_read_ < end)
             last_read_ = 0;
+        if (last_fetch_ >= base && last_fetch_ < end)
+            last_fetch_ = 0;
         if (last_private_store_ >= base && last_private_store_ < end)
             consecutive_private_stores_ = 0;
         for (auto& extent : allocations_)
@@ -508,10 +510,13 @@ public:
         }
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
-        if (access == NativeAccess::Read && base >= low_address_limit && !alias &&
+        const bool code = access == NativeAccess::Execute && !result.page->shared_storage &&
+            permissions == (ILEMU_A32_READ | ILEMU_A32_EXEC);
+        const bool data = access == NativeAccess::Read &&
             ((permissions == ILEMU_A32_READ &&
                  (!result.page->shared_storage || result.page->external_write_token)) ||
-                permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD)) &&
+                permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD));
+        if ((code || data) && base >= low_address_limit && !alias &&
             try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
         const bool needs_data = result.page->bytes != zero_page;
@@ -585,8 +590,9 @@ public:
             const auto count = repair.command.count;
             const auto complete = [&] {
                 for (unsigned i = 0; i < count; ++i) {
-                    last_read_ = base + i * ILEMU_A32_PAGE_SIZE;
-                    acknowledge_page(last_read_);
+                    auto& last = (repair.command.permissions & ILEMU_A32_EXEC) ? last_fetch_ : last_read_;
+                    last = base + i * ILEMU_A32_PAGE_SIZE;
+                    acknowledge_page(last);
                 }
                 repair.command = {};
             };
@@ -610,7 +616,7 @@ public:
                     erase_shared_page(page);
                     pages_.erase(page);
                 }
-                repair.command = { ILEMU_A32_REPAIR_MAP_DATA, base, ILEMU_A32_READ };
+                repair.command = { ILEMU_A32_REPAIR_MAP_DATA, base, repair.command.permissions };
             } catch (...) {
                 runner.retire();
                 throw;
@@ -1303,8 +1309,11 @@ private:
     {
         constexpr std::size_t max_pages = ILEMU_A32_MAX_READ_AHEAD;
         static_assert(max_pages * native_page_size <= ILEMU_A32_MAX_RANGE);
-        const bool sequential = last_read_ + native_page_size == base;
-        last_read_ = base;
+        // Interleaved data misses do not break sequential instruction fetch.
+        const bool code = (armed & ILEMU_A32_EXEC) != 0;
+        auto& last = code ? last_fetch_ : last_read_;
+        const bool sequential = last + native_page_size == base;
+        last = base;
         read_ahead_.clear();
         for (std::size_t i = 1; i < max_pages; ++i) {
             const auto address = std::uint64_t { base } + i * native_page_size;
@@ -1347,7 +1356,7 @@ private:
             read_bytes_.insert(read_bytes_.end(), page.bytes.begin(), page.bytes.end());
         // One outstanding fault per lease. No mirror is installed until the
         // retry checkpoint passes. Cancellation just discards the command.
-        if (repair && runner.supports_range_repair() && armed == ILEMU_A32_READ) {
+        if (repair && runner.supports_range_repair() && (code || armed == ILEMU_A32_READ)) {
             repair->command = { ILEMU_A32_REPAIR_MAP_RANGE, base, armed, read_bytes_ };
             repair->command.count = static_cast<std::uint32_t>(read_ahead_.size());
             return true;
@@ -1357,7 +1366,7 @@ private:
         for (auto& page : read_ahead_) {
             update_shared_page(pages_.emplace(base, MirrorPage { std::move(page) }).first);
             acknowledge_page(base);
-            last_read_ = base;
+            last = base;
             base += ILEMU_A32_PAGE_SIZE;
         }
         return true;
@@ -1739,7 +1748,7 @@ private:
 
     std::map<std::uint32_t, std::uint32_t> clear_ranges_;
     std::uint64_t layout_generation_ = 0;
-    std::uint32_t last_read_ = 0;
+    std::uint32_t last_read_ = 0, last_fetch_ = 0;
     std::vector<NativePage> read_ahead_;
     std::vector<std::byte> read_bytes_;
     bool read_shadow_enabled_ = runner.supports_read_shadow();

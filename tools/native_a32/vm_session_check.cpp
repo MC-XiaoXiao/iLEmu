@@ -23,13 +23,15 @@ using namespace ilemu;
 using namespace ilemu::execution;
 
 namespace ilemu::execution::native_a32 {
-static unsigned finds, unmaps, maps, retries, retirements;
+static unsigned finds, maps, retries, retirements;
+static std::vector<unsigned> unmapped;
 enum class Reply { Success, Reject, AppliedError, Lost };
 static Reply reply;
 static std::size_t pushed;
 static std::weak_ptr<void> pin;
 static constexpr unsigned page = native_page_size;
-RunnerClient::RunnerClient(const std::filesystem::path&, const std::atomic_bool*, const RunnerStartupControl*)
+RunnerClient::RunnerClient(const std::filesystem::path&, const std::atomic_bool*,
+    const RunnerStartupControl*, std::shared_ptr<RunnerReaper>)
 {
     canonical_range_supported_ = canonical_page_supported_ = true;
     alias_channel_ = 1;
@@ -45,7 +47,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState&, std::uint32_t,
     }
     assert(!repair->applied);
     if (repair->operation == ILEMU_A32_REPAIR_MAP_RANGE) {
-        assert(repair->count == 3 && repair->permissions == ILEMU_A32_READ);
+        assert(repair->count == 3 && (repair->permissions == ILEMU_A32_READ ||
+            repair->permissions == (ILEMU_A32_READ | ILEMU_A32_EXEC)));
         assert(repair->data.size() == 3 * page && repair->data[page] == std::byte{42});
     } else if (repair->operation == ILEMU_A32_REPAIR_MAP_DATA) {
         assert(reply == Reply::Reject && repair->data.size() == page);
@@ -64,10 +67,16 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState&, std::uint32_t,
         throw RunnerResponseError(EINVAL, std::generic_category());
     return {};
 }
-void RunnerClient::unmap(unsigned, unsigned bytes)
+void RunnerClient::unmap(unsigned address, unsigned bytes)
 {
-    assert(!pin.expired() && bytes == 6 * page);
-    ++unmaps;
+    // Canonical slots and ordinary mirrors use distinct revocation passes.
+    constexpr auto first_slot = low_address_limit * 32 + page;
+    assert(bytes && !(bytes % page));
+    for (unsigned offset = 0; offset < bytes; offset += page) {
+        if (address + offset == first_slot)
+            assert(!pin.expired());
+        unmapped.push_back(address + offset);
+    }
 }
 bool RunnerClient::try_map_and_push(unsigned, unsigned permissions, std::span<const std::byte> data)
 {
@@ -242,7 +251,10 @@ int main()
     {
         auto lease = bridge.acquire_native_memory();
         assert(session.refresh(*lease, proceed) == StopReason::None);
-        assert(unmaps == 1 && pin.expired() && !session.pages_.size());
+        std::ranges::sort(unmapped);
+        assert(unmapped.size() == 6 && pin.expired() && !session.pages_.size());
+        for (unsigned i = 0; i < unmapped.size(); ++i)
+            assert(unmapped[i] == base + i * page);
     }
     for (auto mode : { Reply::Success, Reply::Reject, Reply::AppliedError, Reply::Lost }) {
         assert(vm->map_anonymous(base, 4 * page, rw, anywhere));
@@ -432,6 +444,31 @@ int main()
         assert(!session.permits(base + page, NativeAccess::Write));
         assert(session.refresh(*lease, proceed) == StopReason::None);
     }
+    // A separately authorized RX mapping can reuse clean file cache
+    // neighbors. A refused range must preserve execute on demand retry.
+    const unsigned text = base + 8 * page;
+    constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+    assert(vm->map_file_backing(text, file_size, rx, file_mapping, cache,
+        AddressSpace::PageMappingMode::CopyOnWrite));
+    {
+        auto lease = bridge.acquire_native_memory();
+        for (auto mode : { Reply::Reject, Reply::Success }) {
+            RunnerSession code("text");
+            code.runner.map_data_supported_ = code.runner.run_repair_supported_ = true;
+            RunnerSession::FaultRepair pending;
+            assert(!code.load(*lease, text, NativeAccess::Execute, &pending));
+            assert(pending.command.operation == ILEMU_A32_REPAIR_MAP_RANGE);
+            assert(pending.command.permissions == unsigned(rx));
+            reply = mode;
+            code.run({}, 1, pending);
+            assert(code.permits(text, NativeAccess::Execute));
+            assert(!code.permits(text, NativeAccess::Write));
+            assert(code.permits(text + page, NativeAccess::Execute) == (mode == Reply::Success));
+        }
+        assert(!lease->read_ahead_page(text, text + 3 * page, unsigned(rx), true));
+    }
+    assert(vm->unmap(text, 3 * page));
+    std::cout << "PASS RX neighbors, range boundary and demand retry permissions\n";
     std::thread update([&] {
         const std::byte value { 7 };
         assert(pwrite(fd, &value, 1, page) == 1);
