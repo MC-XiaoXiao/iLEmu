@@ -30,6 +30,10 @@ abstract class BuildNativeA32Runner @Inject constructor(
 
     @get:InputFile
     @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val kernelEntry: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val conditionHeader: RegularFileProperty
 
     @get:Internal
@@ -136,6 +140,7 @@ val runnerSources = layout.projectDirectory.dir("../../src/execution/native_a32"
 val buildNativeA32Runner = tasks.register<BuildNativeA32Runner>("buildNativeA32Runner") {
     sources.set(runnerSources.dir("runner"))
     protocol.set(runnerSources.file("protocol.h"))
+    kernelEntry.set(layout.projectDirectory.file("../../src/execution/include/execution/kernel_entry.h"))
     conditionHeader.set(layout.projectDirectory.file("../../src/execution/arm/include/arm/condition.h"))
     ndkDirectory.set(androidComponents.sdkComponents.ndkDirectory)
     ndkVersion.set(androidNdkVersion)

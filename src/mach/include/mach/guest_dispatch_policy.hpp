@@ -91,10 +91,6 @@ public:
     [[nodiscard]] GuestDispatchDecision decide(const XnuScheduler& scheduler,
         const GuestDispatchObservation& observation,
         std::optional<XnuThreadId> host_continuation = std::nullopt);
-    // Direct native execution honors Guest priority across processors and
-    // reserves a bounded FIFO grant even while semantic hints stay active.
-    [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
-        const XnuScheduler& scheduler, GuestDispatchObservation observation);
     // A decision alone is not service. Only real Guest progress by the XNU
     // queue head releases the next host-preference turn on that processor.
     void observe_execution(std::size_t processor, XnuThreadId thread,
@@ -133,8 +129,6 @@ private:
     std::optional<XnuThreadId> age_grant_;
     std::size_t continuation_bypasses_ { };
     std::size_t ui_dispatches_ { };
-    std::size_t native_bypasses_ { };
-    std::size_t native_fifo_bypasses_ { };
 };
 
 } // namespace ilemu

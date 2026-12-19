@@ -423,7 +423,6 @@ struct PendingUlockWait {
     std::uint32_t address { };
     std::uint32_t opcode { };
     std::uint32_t flags { };
-    std::uint64_t sequence { };
     std::optional<std::uint64_t> deadline;
     bool awakened { };
 };
@@ -1690,8 +1689,8 @@ struct KernelSharedState {
         std::atomic_uint64_t process { 1 };
     };
     std::shared_ptr<IoGenerations> io_generations { std::make_shared<IoGenerations>() };
-    // Installed once before the first JIT task starts. Native keeps the
-    // original aggregate producer and allocates no reverse index.
+    // Installed before execution when the session attaches its event index.
+    // Producer callbacks retain the index, never a task or file descriptor.
     std::shared_ptr<IoObjectGeneration> io_object_generation;
     Fsevents fsevents;
 

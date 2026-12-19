@@ -90,13 +90,13 @@ struct SignalStack {
 static struct SignalStack leader_stack;
 static struct Carrier carriers[ILEMU_A32_MAX_THREAD_SLOTS];
 static volatile sig_atomic_t parallel_run;
+static IlemuKernelView kernel_view;
+static uint32_t stamp_busy;
 static uint32_t guard_busy;
 static uint32_t group_stopping;
+static uint32_t active_slots;
 static size_t group_count;
 static struct Carrier *group_members[ILEMU_A32_MAX_THREAD_SLOTS];
-enum { hot_pair_reuses = 2, hot_pair_probes = 32768 };
-static struct Carrier *last_pair_peer;
-static unsigned pair_reuses;
 // Any slot can own the command stream. The last mailbox belongs to the
 // pthread creator, which never executes guest instructions.
 static uint32_t worker_states[ILEMU_A32_MAX_THREAD_SLOTS + 1];
@@ -407,8 +407,11 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         // Either the first stop sees this armed timer or the late entrant
         // sees the stop. Keep both publications in one total order.
         __atomic_store_n(&carrier->running, 1, __ATOMIC_SEQ_CST);
+        const uint32_t active = __atomic_add_fetch(&active_slots, 1, __ATOMIC_RELAXED);
         if (__atomic_load_n(&group_stopping, __ATOMIC_SEQ_CST))
             shorten_timer(carrier);
+        else if (carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY)
+            carrier->result->concurrent_slots = (uint16_t)active;
     }
     carrier->phase = GUEST;
     return true;
@@ -479,7 +482,7 @@ static uint32_t fault_access(const IlemuA32RunResult *result, const mcontext_t *
 static void classify_stop(IlemuA32RunResult *result, int signal_number,
                           const siginfo_t *info, const mcontext_t *context)
 {
-    result->signal_number = (uint32_t)signal_number;
+    result->signal_number = (uint16_t)signal_number;
     result->exception_pc = result->state.regs[15];
     if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC && capture_svc(result))
         return;
@@ -511,6 +514,7 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
     __builtin_memcpy_inline(result->state.d, vfp->d, sizeof(vfp->d));
     result->state.fpscr = vfp->fpscr;
     if (parallel_run) {
+        __atomic_sub_fetch(&active_slots, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&carrier->running, 0, __ATOMIC_SEQ_CST);
         if (signal_number != TIMEOUT_SIGNAL)
             interrupt_peers(carrier);
@@ -519,7 +523,7 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
         __builtin_memcpy_inline(&carrier->stop_info, info, sizeof(*info));
         __builtin_memcpy_inline(&carrier->stop_context, &context->uc_mcontext,
                                 sizeof(carrier->stop_context));
-        result->signal_number = (uint32_t)signal_number;
+        result->signal_number = (uint16_t)signal_number;
     } else {
         classify_stop(result, signal_number, info, &context->uc_mcontext);
     }
@@ -737,7 +741,7 @@ static bool next_shared_run(struct Carrier *carrier)
     __builtin_memcpy_inline(&run_request.run, request, sizeof(run_request.run));
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
-    if (run_request.run.reserved != previous || (previous >> 1) != (uint32_t)(carrier - carriers) ||
+    if (run_request.run.reserved != previous || ilemu_a32_run_slot(previous) != (uint32_t)(carrier - carriers) ||
         !valid_run_state(&run_request.run))
         return false;
     const uint32_t pc = run_request.run.state.regs[15];
@@ -941,37 +945,53 @@ static bool sample_svc(mcontext_t *context)
     return accepted;
 }
 
-static bool sample_clock(mcontext_t *context)
+// Keep the filter's single, fixed clock destination. A concurrent
+// reader that cannot claim it immediately takes the ordinary trap.
+static bool read_monotonic(uint64_t *now)
 {
-    const uint32_t number = context->arm_ip;
-    if (parallel_run || (number != 0U - 3U && number != 116U))
+    if (parallel_run && __atomic_exchange_n(&stamp_busy, 1, __ATOMIC_ACQUIRE))
         return false;
-    if (CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &monotonic_stamp, 0) ||
-        monotonic_stamp.seconds < 0 || (uint32_t)monotonic_stamp.nanoseconds >= 1000000000U)
+    const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &monotonic_stamp, 0);
+    const int32_t seconds = monotonic_stamp.seconds;
+    const uint32_t ns = (uint32_t)monotonic_stamp.nanoseconds;
+    if (parallel_run)
+        __atomic_store_n(&stamp_busy, 0, __ATOMIC_RELEASE);
+    if (status || seconds < 0 || ns >= 1000000000U)
         return false;
-    const uint64_t now = (uint64_t)monotonic_stamp.seconds * 1000000000U +
-        (uint32_t)monotonic_stamp.nanoseconds;
-    const IlemuA32ClockOrigin *origin = &run_request.inline_data.results.origin;
-    uint64_t host, value;
-    __builtin_memcpy_inline(&host, origin->host, sizeof(host));
-    __builtin_memcpy_inline(&value, origin->value, sizeof(value));
-    const uint64_t elapsed = now > host ? now - host : 0;
-    value = elapsed > UINT64_MAX - value ? UINT64_MAX : value + elapsed;
-    if (number == 116U) {
+    *now = (uint64_t)seconds * 1000000000U + ns;
+    return true;
+}
+
+static void return_clock(mcontext_t *context, uint64_t value)
+{
+    if (context->arm_ip == 116U) {
         context->arm_r0 = (uint32_t)(value / 1000000000U);
         context->arm_r1 = (uint32_t)(value % 1000000000U) / 1000U;
     } else {
         context->arm_r0 = (uint32_t)value;
         context->arm_r1 = (uint32_t)(value >> 32);
     }
+}
+
+static bool sample_clock(mcontext_t *context)
+{
+    const uint32_t number = context->arm_ip;
+    uint64_t now;
+    if ((number != 0U - 3U && number != 116U) || !read_monotonic(&now))
+        return false;
+    const IlemuA32ClockOrigin *origin = &run_request.inline_data.results.origin;
+    uint64_t host, value;
+    __builtin_memcpy_inline(&host, origin->host, sizeof(host));
+    __builtin_memcpy_inline(&value, origin->value, sizeof(value));
+    const uint64_t elapsed = now > host ? now - host : 0;
+    value = elapsed > UINT64_MAX - value ? UINT64_MAX : value + elapsed;
+    return_clock(context, value);
     return true;
 }
 
-static bool serve_svc_batch(mcontext_t *context)
+static bool darwin_svc(const mcontext_t *context)
 {
-    const uint32_t limit = svc_batch_opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
-        ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
-    if ((uint32_t)svc_count >= limit || (context->arm_cpsr & 0x200U))
+    if (context->arm_cpsr & 0x200U)
         return false;
     const bool thumb = (context->arm_cpsr & THUMB) != 0;
     const uint32_t pc = context->arm_pc - (thumb ? 2U : 4U);
@@ -980,7 +1000,53 @@ static bool serve_svc_batch(mcontext_t *context)
         return false;
     uint32_t instruction = 0;
     copy_instruction(pc, &instruction, thumb);
-    if (instruction != (thumb ? 0xdf80U : 0xef000080U))
+    return instruction == (thumb ? 0xdf80U : 0xef000080U);
+}
+
+// Entry is on the faulting pthread, with guest TLS installed. No libc,
+// guest pointer access, owner rendezvous or peer interrupt on success.
+static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
+{
+    IlemuA32RunResult *result = carrier->result;
+    if (!(carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY) ||
+        result->unix_calls + result->fast_traps >= ILEMU_A32_MAX_SVC_COMPLETIONS ||
+        !darwin_svc(context))
+        return false;
+    const uint32_t number = context->arm_ip;
+    uint32_t value;
+    if (ilemu_kernel_identity(&kernel_view, number, &value)) {
+        context->arm_r0 = value;
+        context->arm_r1 = 0;
+    } else if (number == 0U - 3U || (number == 116U && kernel_view.register_timeofday)) {
+        uint64_t now;
+        if (kernel_view.boot_host_ns == UINT64_MAX || !read_monotonic(&now) ||
+            now < kernel_view.boot_host_ns)
+            return false;
+        now -= kernel_view.boot_host_ns;
+        if (number == 116U) {
+            const uint64_t offset = kernel_view.wall_offset_ns;
+            now = offset > UINT64_MAX - now ? UINT64_MAX : now + offset;
+        }
+        return_clock(context, now);
+    } else if (number == 0x80000000U && context->arm_r3 == 3U) {
+        context->arm_r0 = carrier->request->state.thread_pointer_read_only;
+    } else {
+        return false;
+    }
+    if (number <= INT32_MAX) {
+        context->arm_cpsr &= ~(1U << 29);
+        ++result->unix_calls;
+    } else {
+        ++result->fast_traps;
+    }
+    return true;
+}
+
+static bool serve_svc_batch(mcontext_t *context)
+{
+    const uint32_t limit = svc_batch_opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
+        ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
+    if ((uint32_t)svc_count >= limit || !darwin_svc(context))
         return false;
 
     const bool local_clock = svc_batch_opcode == ILEMU_A32_RUN_SVC_CLOCK;
@@ -1065,7 +1131,8 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             }
         }
         if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
-            ((svc_batch_opcode && serve_svc_batch(&context->uc_mcontext)) ||
+            (enter_thread_kernel(carrier, &context->uc_mcontext) ||
+                (svc_batch_opcode && serve_svc_batch(&context->uc_mcontext)) ||
                 (register_calls_enabled && record_register_call(&context->uc_mcontext))))
             return;
         guest_rw = read_tls_user_rw();
@@ -1816,18 +1883,7 @@ static bool next_group_run(struct Carrier *carrier)
     uint32_t *state = &worker_states[carrier - carriers];
     if (__atomic_load_n(state, __ATOMIC_RELAXED) == DISPATCH)
         return false;
-    // Capture the hint before PARKED releases all per-group state. A short
-    // SVC loop can then catch the next admission without a sleep/wake pair.
-    // await_group still acquires the actual command and blocks if necessary.
-    const bool probe = pair_reuses == hot_pair_reuses && carrier->result->signal_number == SIGSYS;
     publish_state(state, PARKED);
-    if (probe) {
-        for (unsigned i = 0; i < hot_pair_probes; ++i) {
-            if (__atomic_load_n(state, __ATOMIC_RELAXED) != PARKED)
-                break;
-            __asm__ volatile("yield");
-        }
-    }
     return await_group(carrier);
 }
 
@@ -1960,7 +2016,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
         finish(1);
     uint32_t occupied[(ILEMU_A32_MAX_THREAD_SLOTS + 31) / 32] = { 0 };
     for (size_t i = 0; i < count; ++i) {
-        const uint32_t slot = slots ? requests[i].reserved >> 1 : i;
+        const uint32_t slot = slots ? ilemu_a32_run_slot(requests[i].reserved) : i;
         const uint32_t bit = 1U << (slot % 32U);
         if (!valid_run_state(&requests[i]) || (!slots && requests[i].reserved > 1) ||
             slot >= ILEMU_A32_MAX_THREAD_SLOTS || (occupied[slot / 32U] & bit)) {
@@ -1986,20 +2042,6 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     memset(results, 0, count * sizeof(*results));
     begin_run(header->opcode);
     group_count = count;
-    // Only probe for a repeated foreground pair including the command
-    // owner. Several polling peers compete with the owner and each other.
-    struct Carrier *peer = NULL;
-    if (count == 2 && !((requests[0].reserved | requests[1].reserved) & 1U)) {
-        if (group_members[0] == owner)
-            peer = group_members[1];
-        else if (group_members[1] == owner)
-            peer = group_members[0];
-    }
-    if (!peer || peer != last_pair_peer)
-        pair_reuses = 0;
-    else if (pair_reuses < hot_pair_reuses)
-        ++pair_reuses;
-    last_pair_peer = peer;
     __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
     parallel_run = true;
     seal_exchange();
@@ -2181,7 +2223,6 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
                        const IlemuA32RunRepair *repair, const IlemuA32CanonicalPage *canonical,
                        uint32_t data_size)
 {
-    last_pair_peer = NULL;
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
     const bool svc_batch = is_svc_batch(header->opcode);
     const bool journal = header->opcode == ILEMU_A32_RUN_REGISTER_CALLS;
@@ -2233,12 +2274,16 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     }
 
     const uint32_t pc = run_request.run.state.regs[15];
-    const uint32_t slot = run_request.run.reserved >> 1;
+    const uint32_t slot = ilemu_a32_run_slot(run_request.run.reserved);
     if (slot >= ILEMU_A32_MAX_THREAD_SLOTS || !valid_run_state(&run_request.run)) {
         reply(header->opcode, EINVAL, NULL, 0);
         return;
     }
 
+    if (&carriers[slot] != owner && !ensure_worker(slot)) {
+        reply(header->opcode, EAGAIN, NULL, 0);
+        return;
+    }
     memset(&run_output.result, 0, sizeof(run_output.result));
     if (!(page_flags(pc) & ILEMU_A32_EXEC)) {
         run_output.result.state = run_request.run.state;
@@ -2255,7 +2300,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
 
     pending_opcode = header->opcode;
     pending_previous_count = previous_count;
-    if (&carriers[slot] != owner && ensure_worker(slot)) {
+    if (&carriers[slot] != owner) {
         // Publish our availability before transferring sole ownership.
         // The next owner can immediately borrow us for a group. Do not
         // touch parser state again until a later DISPATCH hands it back.
@@ -2263,8 +2308,6 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
         publish_state(&worker_states[slot], DISPATCH);
         await_dispatch(owner);
     }
-    // If pthread creation failed, the current owner can still execute
-    // a singleton with the complete architectural state from the request.
     resume_run(owner);
 }
 
@@ -2430,7 +2473,6 @@ static int reset_image(void)
     }
     dirty_count = 0;
     guarded_run = false;
-    last_pair_peer = NULL;
     memset(&run_request, 0, sizeof(run_request));
     memset(&run_output, 0, sizeof(run_output));
     memset(transfer, 0, sizeof(transfer));
@@ -2622,7 +2664,8 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR };
+        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR |
+            (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
@@ -2667,6 +2710,12 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN_INLINE_BATCH:
         case ILEMU_A32_RUN_INLINE_BATCH_V2:
             handle_run(owner, &header, NULL, NULL, 0);
+            break;
+        case ILEMU_A32_SET_KERNEL_VIEW:
+            if (header.payload_size != sizeof(kernel_view) ||
+                !read_all(&kernel_view, sizeof(kernel_view)))
+                finish(1);
+            reply(header.opcode, 0, NULL, 0);
             break;
         case ILEMU_A32_RUN_THREADS:
         case ILEMU_A32_RUN_SLOTS:

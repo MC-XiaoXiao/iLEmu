@@ -23,12 +23,6 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
     const auto thread = record.id;
     if (record.queued)
         return;
-    const auto priority = record.info.scheduled_priority;
-    auto& run_queue =
-        record.info.bound_processor
-            ? processor_run_queues_.at(*record.info.bound_processor)
-            : processor_set_run_queue_;
-    auto& queue = run_queue.queues[static_cast<std::size_t>(priority)];
     // Cancellation restores the original FIFO/deadline key and runnable age.
     if (position != QueuePosition::Restore)
         record.enqueue_sequence = next_enqueue_sequence_++;
@@ -36,6 +30,22 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
     // its true runnable age until a new runnable generation begins.
     if (record.runnable_enqueue_sequence == 0U)
         record.runnable_enqueue_sequence = record.enqueue_sequence + 1U;
+    if (position != QueuePosition::Restore && dispatch_diagnostics_enabled_ &&
+        record.enqueued_at == std::chrono::steady_clock::time_point { }) {
+        record.enqueued_at = std::chrono::steady_clock::now();
+    }
+    ++runnable_count_;
+    if (native_threads_) {
+        native_threads_->ready_.push_back(&record);
+        record.queued = true;
+        return;
+    }
+    const auto priority = record.info.scheduled_priority;
+    auto& run_queue =
+        record.info.bound_processor
+            ? processor_run_queues_.at(*record.info.bound_processor)
+            : processor_set_run_queue_;
+    auto& queue = run_queue.queues[static_cast<std::size_t>(priority)];
     if (record.info.realtime &&
         priority >= xnu::scheduler::realtime_queue_priority) {
         const auto realtime_key =
@@ -73,11 +83,6 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
     if (position != QueuePosition::Restore)
         record.front_continuation = position == QueuePosition::Front;
     record.queued_processor = record.info.bound_processor;
-    if (position != QueuePosition::Restore && dispatch_diagnostics_enabled_ &&
-        record.enqueued_at == std::chrono::steady_clock::time_point { }) {
-        record.enqueued_at = std::chrono::steady_clock::now();
-    }
-    ++runnable_count_;
     ++run_queue.count;
     ++run_queue.counts[static_cast<std::size_t>(priority)];
     run_queue.bitmap[static_cast<std::size_t>(priority) / 32U] |=
@@ -192,21 +197,16 @@ std::optional<XnuThreadId> XnuScheduler::peek_next_for_processor(
     return peek_highest(*selected_queue).id;
 }
 
-std::optional<XnuThreadId> XnuScheduler::peek_next_for_any_processor() const
-{
-    auto best = candidate_for_queue(processor_set_run_queue_, false);
-    for (const auto& queue : processor_run_queues_) {
-        const auto local = candidate_for_queue(queue, true);
-        if (local && (!best || candidate_is_better(*local, *best)))
-            best = local;
-    }
-    return best ? std::optional { best->thread } : std::nullopt;
-}
-
 void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
 {
     if (!record.queued)
         return;
+    if (native_threads_) {
+        native_threads_->ready_.erase(record);
+        record.queued = false;
+        --runnable_count_;
+        return;
+    }
     const auto priority = record.queued_priority;
     auto& run_queue = record.queued_processor
                           ? processor_run_queues_.at(*record.queued_processor)

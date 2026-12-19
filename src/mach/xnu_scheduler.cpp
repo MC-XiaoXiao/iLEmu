@@ -57,8 +57,9 @@ namespace {
 XnuScheduler::XnuScheduler(std::uint64_t quantum_ticks,
     std::uint64_t scheduler_tick_ticks, std::size_t processor_count,
     std::uint32_t guest_ticks_per_second, std::int32_t minimum_user_priority,
-    SchedulerLoadProfile load_profile)
-    : processor_run_queues_(processor_count)
+    SchedulerLoadProfile load_profile, NativeThreads* native_threads)
+    : native_threads_ { native_threads }
+    , processor_run_queues_(processor_count)
     , processor_contexts_(processor_count)
     , scheduler_load_ { load_profile }
     , quantum_ticks_ { quantum_ticks }
@@ -227,6 +228,12 @@ std::size_t XnuScheduler::runnable_count_at_or_above_priority(
     std::int32_t priority) const
 {
     const auto minimum = clamp_priority(priority);
+    if (native_threads_) {
+        std::size_t count = 0;
+        for (const auto& record : native_threads_->ready_)
+            count += record.info.scheduled_priority >= minimum;
+        return count;
+    }
     // Queue membership already tracks priority changes, binding and blocking.
     // Count only populated priority buckets instead of visiting sleeping and
     // running threads on every host cooperation budget query.
@@ -311,6 +318,8 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread_except(
     std::optional<XnuThreadId> oldest;
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
+    if (native_threads_)
+        return native_threads_->first([&](XnuThreadId id) { return id != excluded; });
     // Dense queues are cheaper to scan directly, without visiting buckets.
     if (runnable_count_ > threads_.size() / 2U) {
         for (const auto& [thread, record] : threads_) {
@@ -788,7 +797,7 @@ bool XnuScheduler::depress(XnuThreadId thread, std::uint64_t duration_ticks)
     auto& record = iterator->second;
     if (record.info.depressed)
         return true;
-    const auto was_queued = record.queued;
+    const auto was_queued = record.queued && !native_threads_;
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.depressed = true;
@@ -816,7 +825,7 @@ bool XnuScheduler::bind_thread(
     auto& record = iterator->second;
     if (record.info.bound_processor == processor)
         return true;
-    const auto was_queued = record.queued;
+    const auto was_queued = record.queued && !native_threads_;
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.bound_processor = processor;
@@ -871,7 +880,7 @@ bool XnuScheduler::set_realtime(XnuThreadId thread, std::uint64_t period_ticks,
     }
     // A queued RT thread can change its deadline without changing priority.
     // Remove its old ordering key before updating either field.
-    const auto was_queued = record.queued;
+    const auto was_queued = record.queued && !native_threads_;
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.timeshare = false;
@@ -947,7 +956,7 @@ bool XnuScheduler::activate_reserved_slice(const XnuScheduledSlice& slice)
         return false;
     record->execution_token = 0;
     record->execution_pending = true;
-    dispatch_slice(*record, slice.processor, false);
+    dispatch_slice(*record, slice.processor);
     return true;
 }
 
@@ -966,7 +975,24 @@ bool XnuScheduler::cancel_reserved_slice(const XnuScheduledSlice& slice)
 std::optional<XnuScheduledSlice> XnuScheduler::reserve_native_slice(
     std::size_t processor, XnuThreadId thread)
 {
-    return choose_next_for_execution(processor, thread, Selection::Native);
+    const auto found = threads_.find(thread);
+    if (found == threads_.end() || !found->second.queued || found->second.execution_pending ||
+        processor >= processor_contexts_.size())
+        return std::nullopt;
+    auto& record = found->second;
+    if (record.info.bound_processor && *record.info.bound_processor != processor)
+        return std::nullopt;
+    auto slice = take_ready_thread(record, processor);
+    slice.native_token = issue_execution_token(record);
+    record.execution_pending = true;
+    if (record.info.depressed)
+        restore_depression(thread, record);
+    if (record.info.last_processor != processor)
+        release_processor_context(record);
+    record.info.last_processor = processor;
+    record.enqueued_at = { };
+    performance_counters().record_scheduler_dispatch();
+    return slice;
 }
 
 bool XnuScheduler::native_slice_pending(const XnuScheduledSlice& slice) const
@@ -1012,37 +1038,39 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next_for_execution(
         selected_record = &peek_highest(*selected_queue);
     }
     auto& record = *selected_record;
-    const auto thread = record.id;
-    XnuScheduledSlice slice { thread, processor, record.info.remaining_quantum,
-        record.enqueued_at, record.runnable_generation, record.front_continuation };
-    remove_from_queue(thread, record);
-    transition_state(thread, record, XnuThreadState::Running);
-    if (selection != Selection::Immediate) {
-        if (++next_execution_token_ == 0)
-            ++next_execution_token_;
-        record.execution_token = next_execution_token_;
-        if (selection == Selection::Reserve) {
-            slice.reservation_token = record.execution_token;
-            return slice;
-        }
-        slice.native_token = record.execution_token;
+    auto slice = take_ready_thread(record, processor);
+    if (selection == Selection::Reserve) {
+        slice.reservation_token = issue_execution_token(record);
+    } else {
+        record.execution_pending = true;
+        dispatch_slice(record, processor);
     }
-    record.execution_pending = true;
-    dispatch_slice(record, processor, selection == Selection::Native);
     return slice;
 }
 
-void XnuScheduler::dispatch_slice(ThreadRecord& record, std::size_t processor, bool native)
+XnuScheduledSlice XnuScheduler::take_ready_thread(ThreadRecord& record, std::size_t processor)
+{
+    XnuScheduledSlice slice { record.id, processor, record.info.remaining_quantum,
+        record.enqueued_at, record.runnable_generation, record.front_continuation };
+    remove_from_queue(record.id, record);
+    transition_state(record.id, record, XnuThreadState::Running);
+    return slice;
+}
+
+std::uint64_t XnuScheduler::issue_execution_token(ThreadRecord& record)
+{
+    if (++next_execution_token_ == 0)
+        ++next_execution_token_;
+    record.execution_token = next_execution_token_;
+    return record.execution_token;
+}
+
+void XnuScheduler::dispatch_slice(ThreadRecord& record, std::size_t processor)
 {
     if (record.info.depressed)
         restore_depression(record.id, record);
     track_usage(record);
-    if (native) {
-        if (record.info.last_processor != processor)
-            release_processor_context(record);
-    } else {
-        install_processor_context(record, processor);
-    }
+    install_processor_context(record, processor);
     record.info.last_processor = processor;
     if (record.info.timeshare &&
         (record.info.remaining_timeslices == 0 ||
@@ -1058,6 +1086,8 @@ void XnuScheduler::dispatch_slice(ThreadRecord& record, std::size_t processor, b
 XnuPreemption XnuScheduler::preemption_for(
     XnuThreadId running_thread, std::size_t processor) const
 {
+    if (native_threads_)
+        return XnuPreemption::None;
     PerformanceLatencyScope latency { PerfLatencyKind::SchedulerPreemptionCheck,
         performance_counters().cpu_source_diagnostics_enabled() };
     const auto observe = [](XnuPreemption result) {
@@ -1121,6 +1151,8 @@ bool XnuScheduler::should_yield(XnuThreadId running_thread) const
     const auto processor = *current->second.info.last_processor;
     if (processor >= processor_run_queues_.size())
         return false;
+    if (native_threads_)
+        return runnable_count_ != 0;
     return processor_run_queues_[processor].count != 0 ||
            processor_set_run_queue_.count != 0;
 }
@@ -1148,31 +1180,28 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     const auto consumed_ticks = charge.usage_ticks;
     record.execution_pending = false;
     record.execution_token = 0;
-    // XNU's thread_timer_delta includes running user and kernel CPU time.
-    // Interactive execution measures that same CPU duration for the quantum;
-    // use it for scheduling pressure too, including translation and HLE work.
-    // Architectural usage/statistics below retain instruction ticks. In
-    // deterministic execution both charges already use instruction ticks.
-    if (record.priority_usage_shift && record.info.timeshare) {
-        record.info.scheduling_usage =
-            saturating_add(record.info.scheduling_usage, charge.quantum_ticks);
-    }
-    record.info.cpu_usage =
-        saturating_add(record.info.cpu_usage, consumed_ticks);
+    record.info.cpu_usage = saturating_add(record.info.cpu_usage, consumed_ticks);
     record.user_ticks = saturating_add(record.user_ticks, consumed_ticks);
-    record.info.remaining_quantum -=
-        std::min(record.info.remaining_quantum, charge.quantum_ticks);
-    if (!record.info.timeshare) {
-        record.info.computation_metered =
-            saturating_add(record.info.computation_metered, charge.quantum_ticks);
-    }
-    // Yield discards the remaining quantum but does not end a runnable
-    // computation. Check the accumulated cost even for repeated short yields.
-    if ((record.info.remaining_quantum == 0 || completion == XnuSliceCompletion::Yield) &&
-        !record.info.timeshare &&
-        record.info.computation_metered >
-            xnu::scheduler::maximum_unsafe_quanta * quantum_ticks_) {
-        apply_failsafe(thread, record);
+    if (!native_threads_) {
+        // Interactive JIT charges host CPU time to the quantum and scheduling
+        // pressure. Native threads only expose Mach usage and wait state.
+        if (record.priority_usage_shift && record.info.timeshare) {
+            record.info.scheduling_usage =
+                saturating_add(record.info.scheduling_usage, charge.quantum_ticks);
+        }
+        record.info.remaining_quantum -=
+            std::min(record.info.remaining_quantum, charge.quantum_ticks);
+        if (!record.info.timeshare) {
+            record.info.computation_metered =
+                saturating_add(record.info.computation_metered, charge.quantum_ticks);
+            // Short yields do not end a runnable computation.
+            if ((record.info.remaining_quantum == 0 || completion == XnuSliceCompletion::Yield) &&
+                record.info.computation_metered >
+                    xnu::scheduler::maximum_unsafe_quanta * quantum_ticks_)
+                apply_failsafe(thread, record);
+        }
+    } else if (consumed_ticks) {
+        track_usage(record);
     }
     if (time_accounting == XnuTimeAccounting::Advance) {
         advance_scheduler_time(consumed_ticks);
@@ -1258,7 +1287,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     if (quantum_expired) {
         performance_counters().record_scheduler_quantum_expiry();
     }
-    if (completion == XnuSliceCompletion::HostCooperate && !quantum_expired) {
+    if (native_threads_ || (completion == XnuSliceCompletion::HostCooperate && !quantum_expired)) {
         // A host wall-time boundary is not an XNU thread_switch/yield and
         // must not reset the Guest quantum, metered computation, or dynamic
         // priority.  It does need to release the emulator's queue-head
@@ -1676,7 +1705,7 @@ void XnuScheduler::recompute_priority(XnuThreadId thread, ThreadRecord& record)
                               : effective_base;
     if (priority == record.info.scheduled_priority)
         return;
-    const auto was_queued = record.queued;
+    const auto was_queued = record.queued && !native_threads_;
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.scheduled_priority = priority;

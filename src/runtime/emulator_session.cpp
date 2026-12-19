@@ -1811,6 +1811,7 @@ void EmulatorSession::run()
     initial_runtime->kernel->set_preferred_wifi_networks(
         preferred_wifi_networks);
     BootGdbTarget debug_target { runtimes };
+    NativeProcessRuntime native_process_runtime { output, guest_processor_count, native_turn_timing };
     XnuScheduler scheduler { guest_ticks_per_second /
                                  xnu::scheduler::default_preemption_rate,
         guest_ticks_per_second / xnu::scheduler::scheduler_ticks_per_second,
@@ -1819,7 +1820,8 @@ void EmulatorSession::run()
             darwin_version < DarwinGeneration::Ios7)
             ? 4
             : xnu::scheduler::minimum_priority,
-        SchedulerLoadProfile::for_version(darwin_version) };
+        SchedulerLoadProfile::for_version(darwin_version),
+        native_a32 ? &native_process_runtime.threads : nullptr };
     GuestExecutionPolicy guest_execution_policy { std::chrono::nanoseconds {
         static_cast<std::int64_t>(
             iokit_abi::display_vsync::period_absolute_time) } };
@@ -1828,7 +1830,6 @@ void EmulatorSession::run()
             iokit_abi::display_vsync::period_absolute_time) } };
     GuestParallelismPolicy guest_parallelism_policy {
         guest_ticks_per_second, guest_processor_count };
-    NativeProcessRuntime native_process_runtime { output, guest_processor_count, native_turn_timing };
     std::optional<XnuThreadId> last_serial_thread;
     std::optional<XnuThreadId> scheduler_handoff_thread;
     std::optional<XnuThreadId> native_event_yielded_thread;
@@ -2037,7 +2038,7 @@ void EmulatorSession::run()
                 if (native_a32)
                     native_process_runtime.forget_thread(
                         { pid, static_cast<std::uint32_t>(processor) });
-                runtime_ptr->native_compute_threads.reset(processor);
+                runtime_ptr->native_parallel_candidates.reset(processor);
                 runtime_ptr->allocated[processor] = false;
                 return true;
             });
@@ -4961,8 +4962,7 @@ void EmulatorSession::run()
         guest_execution_coordinator->arm_host_completions(host_awaiting);
         if (native_a32) {
             native_process_runtime.admit(scheduler, *guest_execution_coordinator,
-                scheduler_handoff_thread,
-                guest_dispatch_policy, dispatch_observation,
+                scheduler_handoff_thread, dispatch_observation,
                 runtime_index, scheduled_batch);
             for (const auto& next : scheduled_batch) {
                 if (native_event_yielded_thread && *native_event_yielded_thread != next.thread)
@@ -5323,8 +5323,8 @@ void EmulatorSession::run()
                     }
                 }
             }
-            // Concurrent workers publish execution state and dirty memory.
-            // The control owner enters a singleton's syscalls directly.
+            // Defer only traps that need the group's published VM or
+            // owner callbacks. Thread-local and service entries retire first.
             prepared.deferred_svc = parallel_guest_batch;
             // Independent processes can each own their address space for this
             // slice. Only threads executing in the same VM need lane-local
@@ -5444,16 +5444,33 @@ void EmulatorSession::run()
                 auto& first = prepared_slices.front();
                 if (!parallel_guest_batch && !scheduler.activate_native_slice(first.scheduled))
                     throw std::logic_error { "native singleton admission is no longer pending" };
-                for (auto& prepared : prepared_slices)
-                    execution_requests.push_back(&prepared.execution);
                 auto* shared_vm = first.runtime == prepared_slices.back().runtime
                     ? first.runtime : nullptr;
+                for (auto& prepared : prepared_slices) {
+                    auto& request = prepared.execution;
+                    if (!gdb_server && !request.single_step && !request.progress_step) {
+                        auto& entry = native_process_runtime.entry(execution_requests.size());
+                        auto* kernel = prepared.runtime->kernel.get();
+                        kernel->prepare_thread_entry(*request.cpu, entry);
+                        // A shared mirror group can enter its immutable view,
+                        // but no single member owns a mutable task until join.
+                        if (!parallel_guest_batch || !shared_vm)
+                            entry.service = [kernel, cpu = request.cpu](std::uint32_t svc) {
+                                return kernel->try_thread_dispatch(*cpu, svc);
+                            };
+                        request.thread_entry = &entry;
+                    }
+                    execution_requests.push_back(&request);
+                }
                 GlesCopyAssist assist { first.execution.continuation != nullptr };
                 const RestoreInput restore;
                 if (physical_input && !host_awaiting && first.execution.continuation)
                     Cpu::serial_input = &serial_input;
                 native_process_runtime.run(*guest_execution_coordinator,
                     execution_requests, shared_vm, service_host);
+                for (auto& prepared : prepared_slices)
+                    native_process_runtime.account_calls(*prepared.runtime->kernel,
+                        prepared.execution, prepared.deferred_svc);
                 if (native_turn_timing)
                     for (const auto& prepared : prepared_slices)
                         native_process_runtime.report_turn(
@@ -5668,8 +5685,11 @@ void EmulatorSession::run()
                 continue;
             if (native_a32) {
                 const auto slot = scheduled->thread.thread;
-                runtime.native_compute_threads.set(slot,
-                    prepared.execution.native_dispatch->watchdog_expired);
+                const auto& lane = *prepared.execution.native_dispatch;
+                // Multiple calls retired on a carrier without returning to
+                // the owner are also evidence of useful parallel progress.
+                runtime.native_parallel_candidates.set(slot,
+                    lane.watchdog_expired || lane.entry.longest_run >= 4);
             }
             const auto index = prepared.thread_index;
             auto& cpu = *prepared.execution.cpu;

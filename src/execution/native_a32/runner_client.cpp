@@ -486,6 +486,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
+        kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
+        confirms_thread_slot_ = (greeting.extensions & ILEMU_A32_EXT_CONFIRM_THREAD_SLOT) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
@@ -963,12 +965,24 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
     }
 }
 
-void RunnerClient::set_thread_slot(std::uint32_t slot, bool background) noexcept
+void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
+    const IlemuKernelView* view)
 {
     if (!thread_slots_supported_ || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
         slot = 0;
     run_slot_flags_ = thread_slots_supported_ ? slot_flags(slot, background) : 0;
-    set_leader_background(slot == 0 && background);
+    if (!slot)
+        set_leader_background(background);
+    if (view && thread_slots_supported_ && kernel_entry_supported_) {
+        auto snapshot = *view;
+        if (!svc_clock_supported_)
+            snapshot.boot_host_ns = UINT64_MAX;
+        if (!kernel_view_ || std::memcmp(&*kernel_view_, &snapshot, sizeof(snapshot))) {
+            command(ILEMU_A32_SET_KERNEL_VIEW, bytes_of(snapshot), {}, {});
+            kernel_view_ = snapshot;
+        }
+        run_slot_flags_ |= ILEMU_A32_KERNEL_ENTRY;
+    }
 }
 
 void RunnerClient::set_leader_background(bool background) noexcept
@@ -1024,7 +1038,8 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         }
         if (thread_slots_supported_ ? slot == 0 : i == 0)
             set_leader_background(background[i]);
-        export_run(requests[i], *threads[i], timeout_ms, slot_flags(slot, background[i]));
+        export_run(requests[i], *threads[i], timeout_ms,
+            slot_flags(slot, background[i]) | (run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY));
     }
     prepare_run_exchange();
     // Worker creation can install private VMAs even on partial failure.
@@ -1069,8 +1084,11 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
     IlemuA32InlineBatchRequestV2 command_body;
     auto& request = command_body.run;
-    // A singleton can silently fall back to the owner if creation fails.
-    if (!active_slots_[run_slot_flags_ >> 1U])
+    // Creating a carrier changes the runner's private VMAs. Older helpers
+    // can silently borrow the owner, so only cache confirmed slots.
+    const auto slot = ilemu_a32_run_slot(run_slot_flags_);
+    const bool new_slot = !active_slots_[slot];
+    if (new_slot)
         ++layout_generation_;
     export_run(request, thread, timeout_ms, run_slot_flags_);
     RunOutcome outcome {};
@@ -1216,6 +1234,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             return end;
         }();
         header = receive_header(opcode, deadline, repair);
+        if (new_slot && confirms_thread_slot_)
+            active_slots_.set(slot);
     } catch (const RunnerResponseError&) {
         // A matched helper reply proves that any canonical transfer FD was closed
         // and the reply stream remains synchronized.

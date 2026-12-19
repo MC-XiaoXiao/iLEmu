@@ -17,6 +17,11 @@ public:
         CompatibilityKernel& kernel, Cpu& cpu, std::uint32_t number) const;
     [[nodiscard]] bool sends_sigsys(std::uint32_t number) const;
 
+    [[nodiscard]] bool has_direct_handler(std::uint32_t number) const
+    {
+        return number < bindings_.size() && bindings_[number].adapter &&
+            bindings_[number].canonical == number;
+    }
 private:
     using Adapter = void (*)(CompatibilityKernel&, Cpu&, std::uint32_t);
     struct Binding {

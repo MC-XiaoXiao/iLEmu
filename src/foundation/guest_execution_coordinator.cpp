@@ -385,6 +385,7 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
                 return;
             }
         }
+        const execution::KernelEntryScope entry { request.thread_entry };
         std::optional<execution::NativeDispatchScope> native;
         if (request.native_dispatch)
             native.emplace(*request.native_dispatch);
@@ -467,6 +468,10 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
                 deadline = request.host_deadline;
             if (!request.continuation->resume(*request.cpu, request.result, deadline))
                 break;
+            // A completion may have delivered a signal or changed kernel
+            // state. Only the next full entry can grant another view.
+            if (request.thread_entry)
+                request.thread_entry->view.reset();
             // The core consumed this implementation boundary. Its Guest
             // ticks remain in result, while the next run supplies the stop.
             request.result.reason = {};

@@ -205,7 +205,28 @@ struct XnuThreadStatistics {
 // the head position while its first timeslice remains; equal-priority threads
 // rotate only when that quantum expires, matching csw_needed().
 class XnuScheduler {
+    struct ThreadRecord;
+    using ReadyQueue = mcl::intrusive_list<ThreadRecord>;
+
 public:
+    // The native control owner needs a set of unblocked contexts, independent
+    // of XNU priorities, processor queues and timeslices. Use the existing
+    // per-thread link so wake, suspend and exit need no extra allocation.
+    class NativeThreads {
+        friend class XnuScheduler;
+        ReadyQueue ready_;
+
+    public:
+        template <class Predicate>
+        [[nodiscard]] std::optional<XnuThreadId> first(Predicate eligible) const
+        {
+            for (const auto& record : ready_)
+                if (eligible(record.id))
+                    return record.id;
+            return std::nullopt;
+        }
+    };
+
     explicit XnuScheduler(
         std::uint64_t quantum_ticks = xnu::scheduler::standard_quantum_ticks,
         std::uint64_t scheduler_tick_ticks =
@@ -214,7 +235,7 @@ public:
         std::uint32_t guest_ticks_per_second =
             xnu::scheduler::default_guest_ticks_per_second,
         std::int32_t minimum_user_priority = xnu::scheduler::minimum_priority,
-        SchedulerLoadProfile load_profile = { });
+        SchedulerLoadProfile load_profile = { }, NativeThreads* native_threads = nullptr);
 
     // Intrusive queue sentinels and accounting pointers require stable owners.
     XnuScheduler(const XnuScheduler&) = delete;
@@ -302,9 +323,6 @@ public:
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
         std::size_t processor) const;
-    // Select a leader before choosing its processor. A local winner
-    // must still be reserved on its bound processor.
-    [[nodiscard]] std::optional<XnuThreadId> peek_next_for_any_processor() const;
     // Read-only dispatch hint. Search only queued records, preserving local
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>
@@ -426,8 +444,6 @@ public:
     }
 
 private:
-    struct ThreadRecord;
-    using ReadyQueue = mcl::intrusive_list<ThreadRecord>;
     struct RealtimeQueueKey {
         std::uint64_t deadline;
         std::uint64_t enqueue_sequence;
@@ -506,7 +522,7 @@ private:
     };
 
     enum class QueuePosition { Front, Back, Restore };
-    enum class Selection { Immediate, Native, Reserve };
+    enum class Selection { Immediate, Reserve };
 
     static std::int32_t clamp_priority(std::int32_t priority);
     static std::uint32_t priority_usage_shift(
@@ -519,7 +535,9 @@ private:
     void install_processor_context(const ThreadRecord& record, std::size_t processor);
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
         std::size_t processor, std::optional<XnuThreadId> preferred, Selection selection);
-    void dispatch_slice(ThreadRecord& record, std::size_t processor, bool native);
+    void dispatch_slice(ThreadRecord& record, std::size_t processor);
+    XnuScheduledSlice take_ready_thread(ThreadRecord& record, std::size_t processor);
+    std::uint64_t issue_execution_token(ThreadRecord& record);
     ThreadRecord* reserved_record(const XnuScheduledSlice& slice);
     void finish_host_await(ThreadRecord& record);
     void enqueue(ThreadRecord& record, QueuePosition position);
@@ -553,6 +571,7 @@ private:
     void release_failsafe(XnuThreadId thread, ThreadRecord& record);
     [[nodiscard]] std::uint32_t timeshare_quanta() const;
 
+    NativeThreads* native_threads_;
     RunQueue processor_set_run_queue_;
     std::vector<RunQueue> processor_run_queues_;
     std::unordered_map<XnuThreadId, ThreadRecord, XnuThreadIdHash> threads_;

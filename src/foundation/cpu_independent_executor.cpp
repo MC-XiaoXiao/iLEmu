@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "cpu_independent_executor.hpp"
 #include "execution/cooperation.hpp"
+#include "execution/kernel_entry.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
 #include <atomic>
@@ -231,6 +232,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     Cpu::SvcOffer offer;
     const bool allow_offers = !single_step && !cpu.guest_debugging_enabled() &&
         !backend_write_observer_ && !performance_counters().cpu_source_diagnostics_enabled();
+    if (!allow_offers) {
+        if (auto* entry = execution::KernelEntryScope::current())
+            entry->view.reset();
+    }
     for (;;) {
         if (callback_fault_) {
             result.fault = callback_fault_;
@@ -334,16 +339,23 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.svc = run.svc;
             ++result.svc_calls;
             performance_counters().record_svc();
-            if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred ||
-                !cpu.svc_handler_) {
-                result.reason =
-                    result.reason | Dynarmic::HaltReason::UserDefined2;
-                break;
+            auto* entry = execution::KernelEntryScope::current();
+            if (allow_offers && entry && entry->view && entry->service &&
+                entry->service(*run.svc)) {
+                ++entry->serviced;
+                result.svc.reset(); // Retired here. Never replay at the join.
+            } else {
+                if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred ||
+                    !cpu.svc_handler_) {
+                    result.reason =
+                        result.reason | Dynarmic::HaltReason::UserDefined2;
+                    break;
+                }
+                if (allow_offers)
+                    cpu.svc_offer_ = &offer;
+                cpu.svc_handler_(cpu, *run.svc);
+                cpu.svc_offer_ = nullptr;
             }
-            if (allow_offers)
-                cpu.svc_offer_ = &offer;
-            cpu.svc_handler_(cpu, *run.svc);
-            cpu.svc_offer_ = nullptr;
             offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             if (!result.host_yielded && cooperative && !single_step &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&

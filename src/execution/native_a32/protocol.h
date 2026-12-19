@@ -2,6 +2,7 @@
 #ifndef ILEMU_NATIVE_A32_PROTOCOL_H
 #define ILEMU_NATIVE_A32_PROTOCOL_H
 
+#include "../include/execution/kernel_entry.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -99,6 +100,7 @@ enum {
     ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
     ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
+    ILEMU_A32_SET_KERNEL_VIEW = 36,
 };
 
 enum {
@@ -206,6 +208,9 @@ enum {
     ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
     /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
     ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+    /* A successful singleton RUN confirms its slot exists, even on fetch faults. */
+    ILEMU_A32_EXT_CONFIRM_THREAD_SLOT = 4,
+    ILEMU_A32_EXT_KERNEL_ENTRY = 8,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -239,6 +244,14 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t reserved;
 } IlemuA32RunRequest;
+
+/* The owner installs a new view only when it changes. Permission to
+ * use it is scoped to one RUN and opt-in for every participating slot. */
+#define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
+static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
+{
+    return (flags & ~ILEMU_A32_KERNEL_ENTRY) >> 1;
+}
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
  * same address space. The reserved word is 0 (normal) or 1 (background).
@@ -346,9 +359,13 @@ typedef struct {
     uint32_t reason;
     uint32_t exception_pc;
     uint32_t fault_address;
-    uint32_t signal_number;
+    /* Old peers send a zero-extended signal and get zero high bytes. */
+    uint16_t signal_number;
+    uint8_t unix_calls;
+    uint8_t fast_traps;
     uint32_t svc_immediate;
-    uint32_t fault_access;
+    uint16_t fault_access;
+    uint16_t concurrent_slots; /* At guest entry, with EXT_KERNEL_ENTRY. */
 } IlemuA32RunResult;
 
 /* RUN_GUARDED uses IlemuA32RunRequest. Its successful reply starts with
@@ -408,6 +425,7 @@ typedef struct {
 #else
 #define ILEMU_A32_STATIC_ASSERT _Static_assert
 #endif
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuKernelView) == 40, "kernel view size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Header) == 20, "wire header size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Hello) == 8, "wire hello size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32CanonicalPage) == 16, "wire canonical page size");

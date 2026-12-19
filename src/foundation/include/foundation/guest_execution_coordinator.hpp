@@ -63,6 +63,7 @@ struct GuestExecutionRequest {
     std::optional<std::size_t> host_channel { };
     std::optional<std::size_t> scheduled_processor { };
     execution::NativeDispatch* native_dispatch { };
+    execution::KernelEntry* thread_entry { };
     // Only a latency-critical lane asks peers to yield on a non-SVC stop.
     bool yield_peers_on_completion { };
     std::optional<std::chrono::steady_clock::time_point> absolute_deadline { };

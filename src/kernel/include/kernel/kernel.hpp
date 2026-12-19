@@ -84,6 +84,7 @@
 
 namespace ilemu {
 
+namespace execution { struct KernelEntry; }
 class MachOImage;
 struct KeventValue;
 class WorkqueueQosProbe;
@@ -206,6 +207,9 @@ public:
         shared_state_->key_store = std::move(key_store);
     }
     void dispatch(Cpu& cpu, std::uint32_t svc_immediate);
+    void prepare_thread_entry(const Cpu&, execution::KernelEntry&) const;
+    void charge_thread_entry(execution::KernelEntry&);
+    [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate);
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked
     // worker from their active-concurrency count and start queued work on a
@@ -828,6 +832,7 @@ private:
 
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
+    [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number);
@@ -1688,7 +1693,8 @@ private:
     std::map<std::size_t, PendingUlockWait> pending_ulock_waits_;
     struct UlockState {
         std::uint32_t opcode;
-        std::size_t waiters { };
+        // FIFO order breaks ties after effective and scheduled priority.
+        std::vector<std::size_t> waiters;
         std::optional<std::size_t> owner;
         XnuUserPromotionToken promotion;
     };
@@ -1698,7 +1704,6 @@ private:
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
-    std::uint64_t next_ulock_wait_sequence_ { 1 };
     std::map<std::size_t, PendingSignalSuspend> pending_signal_suspends_;
     std::map<std::size_t, PendingSignalWait> pending_signal_waits_;
     struct PendingIoPollCache {

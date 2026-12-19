@@ -53,7 +53,8 @@ std::size_t CompatibilityKernel::finish_ulock_wait(std::size_t processor)
     const auto pending = pending_ulock_waits_.find(processor);
     auto lock = ulocks_.find(pending->second.address);
     pending_ulock_waits_.erase(pending);
-    const auto remaining = --lock->second.waiters;
+    std::erase(lock->second.waiters, processor);
+    const auto remaining = lock->second.waiters.size();
     if (remaining == 0) {
         promote_ulock_owner(lock->second, std::nullopt, processor);
         ulocks_.erase(lock);
@@ -155,13 +156,12 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
                 ? std::numeric_limits<std::uint64_t>::max()
                 : now + interval;
         }
-        auto& lock = ulocks_.try_emplace(address, UlockState { opcode, 0, std::nullopt, {} }).first->second;
-        ++lock.waiters;
+        auto& lock = ulocks_.try_emplace(address, UlockState { opcode, {}, std::nullopt, {} }).first->second;
+        lock.waiters.push_back(cpu.processor_id());
         if (opcode == unfair_lock)
             promote_ulock_owner(lock, owner, cpu.processor_id());
         pending_ulock_waits_.insert_or_assign(cpu.processor_id(),
-            PendingUlockWait { address, opcode, flags,
-                next_ulock_wait_sequence_++, deadline, false });
+            PendingUlockWait { address, opcode, flags, deadline, false });
         if (owner)
             scheduler_handoffs_.insert_or_assign(cpu.processor_id(),
                 XnuThreadId { process_.pid, static_cast<std::uint32_t>(*owner) });
@@ -198,14 +198,17 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
     }
 
     std::vector<WokenThread> woken;
-    std::uint64_t first_sequence = std::numeric_limits<std::uint64_t>::max();
     std::int32_t highest_priority = -1;
     std::int32_t highest_scheduled_priority = -1;
     std::optional<std::size_t> first_processor;
-    for (auto& [processor, pending] : pending_ulock_waits_) {
-        if (pending.address != address || pending.awakened)
+    // Registration, cancellation, timeout and selection all hold mutex_.
+    // A selected slot remains counted until its saved return is consumed.
+    const auto now = shared_state_->clock.now();
+    for (const auto processor : lock->second.waiters) {
+        if (target && processor != *target)
             continue;
-        if (pending.opcode != opcode || (target && processor != *target))
+        auto& pending = pending_ulock_waits_.at(processor);
+        if (pending.awakened || (pending.deadline && now >= *pending.deadline))
             continue;
         if ((flags & wake_all) != 0U) {
             pending.awakened = true;
@@ -219,13 +222,9 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
             const auto scheduled = statistics
                 ? statistics->scheduling.scheduled_priority : priority;
             if (priority > highest_priority ||
-                (priority == highest_priority &&
-                    (scheduled > highest_scheduled_priority ||
-                        (scheduled == highest_scheduled_priority &&
-                            pending.sequence < first_sequence)))) {
+                (priority == highest_priority && scheduled > highest_scheduled_priority)) {
                 highest_priority = priority;
                 highest_scheduled_priority = scheduled;
-                first_sequence = pending.sequence;
                 first_processor = processor;
             }
         }
