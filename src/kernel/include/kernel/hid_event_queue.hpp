@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -430,6 +431,7 @@ private:
         if (native_touch_moves_delivered_ < initial_native_move_count)
             return;
         const auto& last = *last_native_touch_handoff_;
+        double path_error = 0;
         while (events_.size() >= 3) {
             const auto& first_event = events_[0];
             if (first_event.contacts.size() != 1 ||
@@ -439,11 +441,16 @@ private:
                 return;
 
             // Keep two recent moves so a pan can continue after crossing its
-            // recognition threshold, even if Up is already queued.
-            // A straight drag can still brake sharply. Retain speed
-            // changes exceeding half a guest point at the sample time.
+            // recognition threshold, even if Up is already queued. A
+            // rounded timestamp cannot establish the original velocity.
+            if (last.timestamp >= first_event.timestamp ||
+                first_event.timestamp >= events_[1].timestamp)
+                return;
             const auto cost = move_cost(last, first_event, events_[1]);
-            if (cost.turn || cost.error_squared > 0.25)
+            // Each replacement moves the line from the last handoff by
+            // at most this distance over the previously skipped samples.
+            path_error += std::sqrt(cost.error_squared);
+            if (cost.turn || path_error > 0.5)
                 return;
             events_.pop_front();
         }

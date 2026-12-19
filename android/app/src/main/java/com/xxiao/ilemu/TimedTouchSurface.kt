@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
+import kotlin.math.sqrt
 
 internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface(context) {
     private companion object {
@@ -47,6 +48,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     private var sentNs = 0L
     private var heldNs = 0L
     private var heldPressure = 0f
+    private var pathError = 0f
     private val finishMove = Runnable {
         drainMove()
         flush()
@@ -61,6 +63,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
 
     private fun sendMove(timeNs: Long, pressure: Float) {
         heldNs = 0L
+        pathError = 0f
         sentX = xs[0]
         sentY = ys[0]
         sentNs = timeNs
@@ -70,7 +73,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     // A fast straight path can still contain a sudden stop or acceleration.
     // Keep the intermediate sample if linear interpolation at its original
     // timestamp misses it by more than one pixel on the guest panel.
-    private fun preservesMotion(x: Float, y: Float, timeNs: Long): Boolean {
+    private fun extendMove(x: Float, y: Float, timeNs: Long): Boolean {
         if (timeNs <= heldNs || timeNs - sentNs >= 2 * SCAN_NS) return false
         val dx = (xs[0] - sentX) * PANEL_WIDTH
         val dy = (ys[0] - sentY) * PANEL_HEIGHT
@@ -82,11 +85,15 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
         val fraction = (heldNs - sentNs).toFloat() / (timeNs - sentNs)
         val errorX = dx - (dx + stepX) * fraction
         val errorY = dy - (dy + stepY) * fraction
-        return errorX * errorX + errorY * errorY <= 1f
+        // Both segments start at sentNs, so their largest separation up
+        // to heldNs is at heldNs itself. Bound the total deviation of all
+        // earlier samples, even when several fit in one scan interval.
+        pathError += sqrt(errorX * errorX + errorY * errorY)
+        return pathError <= 1f
     }
 
     private fun singleMove(x: Float, y: Float, timeNs: Long, pressure: Float) {
-        if (heldNs != 0L && !preservesMotion(x, y, timeNs)) drainMove()
+        if (heldNs != 0L && !extendMove(x, y, timeNs)) drainMove()
         xs[0] = x
         ys[0] = y
         // Advance the scan clock, not a minimum gap between reports. Otherwise
