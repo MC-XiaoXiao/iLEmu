@@ -23,7 +23,7 @@ _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunRepair) +
                sizeof(exchange->request_bytes),
                "a range repair and RUN fit together");
 _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
-               ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) +
+               (ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1) * sizeof(uint32_t) +
                ILEMU_A32_MAX_READ_AHEAD * sizeof(IlemuA32InlineDirtyPage) <=
                sizeof(exchange->reply_bytes), "a full range fits with all promoted addresses");
 

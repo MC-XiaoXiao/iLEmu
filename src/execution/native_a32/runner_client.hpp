@@ -253,6 +253,7 @@ private:
     bool kernel_entry_supported_ = false;
     bool epoch_supported_ = false;
     bool epoch_inline_supported_ = false;
+    bool call_inline_supported_ = false;
     bool measure_run_supported_ = false;
     bool port_call_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;

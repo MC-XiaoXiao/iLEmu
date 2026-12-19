@@ -598,6 +598,16 @@ static bool is_svc_batch(uint32_t opcode)
     return is_svc_copyout(opcode) || svc_results_size(opcode);
 }
 
+// Only the response changes for a call batch. Its request union holds
+// arguments, never previous grants. Both reply paths use the same limit.
+static size_t reply_inline_limit(uint32_t opcode)
+{
+    if ((run_request.run.reserved & ILEMU_A32_INLINE_PROMOTIONS) &&
+        (opcode == ILEMU_A32_RUN_REGISTER_CALLS || is_svc_batch(opcode)))
+        return ILEMU_A32_MAX_READ_AHEAD;
+    return inline_limit(opcode);
+}
+
 static void begin_run(uint32_t opcode)
 {
     guarded_run = opcode != ILEMU_A32_RUN;
@@ -642,7 +652,7 @@ static bool next_shared_run(struct Carrier *carrier)
         return false;
     const uint32_t opcode = (uint32_t)short_run_opcode;
     const uint32_t count = (uint32_t)dirty_count;
-    const size_t batch_limit = inline_limit(opcode);
+    const size_t batch_limit = reply_inline_limit(opcode);
     const uint32_t inline_count = batch_limit && terminal_guest_stop()
         ? count + (uint32_t)short_previous_count : 0;
     if (inline_count > ILEMU_A32_MAX_READ_AHEAD || inline_count > batch_limit)
@@ -778,7 +788,7 @@ static bool next_shared_run(struct Carrier *carrier)
     __builtin_memcpy_inline(&run_request.run, request, sizeof(run_request.run));
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
-    if (((run_request.run.reserved ^ previous) & ~ILEMU_A32_PORT_CALL) ||
+    if (((run_request.run.reserved ^ previous) & ~(ILEMU_A32_PORT_CALL | ILEMU_A32_INLINE_PROMOTIONS)) ||
         ilemu_a32_run_slot(previous) != (uint32_t)(carrier - carriers) ||
         !valid_run_state(&run_request.run))
         return false;
@@ -2151,7 +2161,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
             wait_worker(group_members[i]);
     }
     parallel_run = false;
-    bool terminal = epoch && (requests[0].reserved & ILEMU_A32_EPOCH_INLINE);
+    bool terminal = epoch && (requests[0].reserved & ILEMU_A32_INLINE_PROMOTIONS);
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
         if (!results[i].signal_number)
@@ -2438,7 +2448,7 @@ static void resume_run(struct Carrier *carrier)
     // Direct re-entry can change both the response format and the list
     // of granted pages. The explicit single-page policy never chains.
     const uint32_t opcode = short_run_opcode ? (uint32_t)short_run_opcode : pending_opcode;
-    const size_t limit = inline_limit(opcode);
+    const size_t limit = reply_inline_limit(opcode);
     uint32_t size = sizeof(run_output.result) + (uint32_t)dirty_count * sizeof(uint32_t);
     size += append_run_records((uint8_t *)&run_output + size, opcode);
     if (!error && limit) {
@@ -2761,6 +2771,7 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_MEASURE_RUN |
+            ILEMU_A32_EXT_CALL_INLINE |
             (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL | ILEMU_A32_EXT_REPLY_WAIT : 0) |
             (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
                 ILEMU_A32_EXT_RUN_EPOCH | ILEMU_A32_EXT_EPOCH_INLINE : 0) };
