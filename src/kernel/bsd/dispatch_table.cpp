@@ -109,8 +109,8 @@ BsdDispatchTable::Adapter BsdDispatchTable::adapter_for(
             kernel.dispatch_bsd_network_policy(cpu, number);
         };
     case Handler::BsdDirectoryAttributes:
-        return [](CompatibilityKernel& kernel, Cpu& cpu, std::uint32_t) {
-            static_cast<void>(kernel.dispatch_bsd_directory_attributes(cpu));
+        return [](CompatibilityKernel& kernel, Cpu& cpu, std::uint32_t number) {
+            kernel.dispatch_bsd_directory_attributes(cpu, number);
         };
     case Handler::BsdPthread:
         return [](CompatibilityKernel& kernel, Cpu& cpu, std::uint32_t number) {

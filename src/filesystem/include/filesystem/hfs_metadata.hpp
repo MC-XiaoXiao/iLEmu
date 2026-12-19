@@ -91,6 +91,7 @@ namespace attribute {
     inline constexpr std::uint32_t file_total_size = 0x00000002U;
     inline constexpr std::uint32_t file_allocation_size = 0x00000004U;
     inline constexpr std::uint32_t file_io_block_size = 0x00000008U;
+    inline constexpr std::uint32_t file_clump_size = 0x00000010U;
     inline constexpr std::uint32_t file_device_type = 0x00000020U;
     inline constexpr std::uint32_t file_data_length = 0x00000200U;
     inline constexpr std::uint32_t file_data_allocation_size = 0x00000400U;
@@ -245,6 +246,11 @@ public:
     [[nodiscard]] static std::vector<std::byte> pack_attributes(
         const Metadata& metadata, const AttributeRequest& request,
         std::string_view guest_path = { });
+    [[nodiscard]] static bool valid_directory_request(const AttributeRequest& request);
+    [[nodiscard]] static std::size_t directory_entry_budget(
+        const AttributeRequest& request);
+    [[nodiscard]] static std::vector<std::byte> pack_directory_entry(
+        const Metadata& metadata, const AttributeRequest& request);
     [[nodiscard]] static bool valid_bulk_request(
         const AttributeRequest& request);
     [[nodiscard]] static std::vector<std::byte> pack_returned_attributes(
