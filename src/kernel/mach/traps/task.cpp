@@ -8,6 +8,7 @@
 #include "kernel/mach_clock_abi.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
 #include "../support.hpp"
+#include "../port/register_traps.hpp"
 #include <algorithm>
 #include <limits>
 #include <optional>
@@ -19,30 +20,11 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
 {
     auto& registers = cpu.registers();
     switch (trap) {
-    case 26: { // mach_reply_port
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        const auto port = shared_state_->allocate_mach_object();
-        static_cast<void>(
-            shared_state_->mach_port_objects.create(port, process_.pid));
-        registers[0] =
-            shared_state_->mach_namespaces
-                .allocate(process_.pid, port,
-                    xnu::ipc::type_mask(xnu::ipc::Right::Receive))
-                .value_or(0);
-        return;
-    }
+    case 26: // mach_reply_port
     case 28: // task_self_trap
     case 29: { // host_self_trap
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        const auto task = mach_task_identity::control_port_locked(*shared_state_, process_);
-        const auto object = mach_task_identity::special_port_locked(
-            *shared_state_, task, trap == 28 ? 1U : 2U);
-        if (object == xnu::ipc::null_name) registers[0] = xnu::ipc::null_name;
-        else if (!shared_state_->mach_port_objects.contains(object))
-            registers[0] = xnu::ipc::dead_name;
-        else
-            registers[0] = shared_state_->mach_namespaces.copyout(process_.pid, object,
-                xnu::ipc::type_mask(xnu::ipc::Right::Send)).value_or(0U);
+        registers[0] = port_register_trap_locked(*shared_state_, process_, { trap, 0, 0, 0 });
         return;
     }
     case 44: { // task_name_for_pid(target_task, pid, task_name_out)

@@ -17,6 +17,7 @@ struct KernelEntry {
     std::uint32_t fast_traps {};
     std::uint32_t charged {};
     std::uint32_t serviced {};
+    std::uint32_t port_calls {};
     std::uint32_t longest_run {};
 
     void retire(std::uint32_t bsd, std::uint32_t fast) noexcept
@@ -27,6 +28,9 @@ struct KernelEntry {
             longest_run = bsd + fast;
     }
 
+    // Only the scalar service may run inside a VM lease. Declining it
+    // promises no side effects. All other entries follow VM publication.
+    std::function<std::optional<std::uint32_t>(const IlemuPortCall&)> port_service;
     std::function<bool(std::uint32_t)> service;
 };
 

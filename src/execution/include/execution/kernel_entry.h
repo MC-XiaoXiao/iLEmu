@@ -13,6 +13,17 @@ typedef struct {
     uint64_t wall_offset_ns;
 } IlemuKernelView;
 
+/* A port operation with only scalar arguments and one register result.
+ * The host resolves every name in the live namespace of the admitted task. */
+typedef struct {
+    uint32_t trap, task, member, set;
+} IlemuPortCall;
+
+static inline int ilemu_port_call(uint32_t trap)
+{
+    return trap == 20 || trap == 22 || trap == 23 || trap == 26 || trap == 28 || trap == 29;
+}
+
 static inline int ilemu_kernel_identity(const IlemuKernelView *view, uint32_t number,
                                        uint32_t *value)
 {

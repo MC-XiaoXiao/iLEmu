@@ -92,6 +92,7 @@
 #include <sys/stat.h>
 
 #include "mach/support.hpp"
+#include "mach/port/register_traps.hpp"
 #include "mach/transport/message_trace.hpp"
 
 namespace ilemu {
@@ -5443,6 +5444,20 @@ void CompatibilityKernel::prepare_thread_entry(const Cpu& cpu,
     if (cpu.guest_debugging_enabled() || performance_counters().cpu_source_diagnostics_enabled() ||
         !can_continue_thread(cpu))
         return;
+    // One service owner per admitted task. Never block on a namespace
+    // holder that might itself need this VM. A miss has no effects and
+    // takes the ordinary task -> Mach path after publication.
+    if (entry.service && !entry.port_service) {
+        entry.port_service = [this](const IlemuPortCall& call) -> std::optional<std::uint32_t> {
+            if (!ilemu_port_call(call.trap) || !shared_state_->mach_dispatch_table.has_handler(call.trap))
+                return std::nullopt;
+            const std::unique_lock lock { shared_state_->mach_mutex, std::try_to_lock };
+            if (!lock)
+                return std::nullopt;
+            task_syscalls_->record_mach();
+            return mach_support::port_register_trap_locked(*shared_state_, process_, call);
+        };
+    }
     auto& view = entry.view.emplace(kernel_bsd::identity_view(process_));
     // A clock advanced beyond host time must keep its monotonic floor.
     // Only cache the translation once the host has caught up with it.

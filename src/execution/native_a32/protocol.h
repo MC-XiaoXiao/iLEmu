@@ -213,6 +213,7 @@ enum {
     ILEMU_A32_EXT_CONFIRM_THREAD_SLOT = 4,
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
     ILEMU_A32_EXT_RUN_EPOCH = 16,
+    ILEMU_A32_EXT_PORT_CALL = 32,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -250,9 +251,10 @@ typedef struct {
 /* The owner installs a new view only when it changes. Permission to
  * use it is scoped to one RUN and opt-in for every participating slot. */
 #define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
+#define ILEMU_A32_PORT_CALL UINT32_C(0x40000000)
 static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 {
-    return (flags & ~ILEMU_A32_KERNEL_ENTRY) >> 1;
+    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL)) >> 1;
 }
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the

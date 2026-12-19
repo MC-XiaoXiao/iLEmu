@@ -278,15 +278,36 @@ public:
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
     void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
-        Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample)
+        Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample,
+        KernelEntry* ports)
     {
         auto& reply = frames_->reply;
         // Poll for short handoffs only. Spinning through a compute-bound
         // guest's entire quantum competes with it for a fast host core.
         // A later reply uses the stream with the same absolute deadline.
-        if (frame_state(&reply) == ILEMU_A32_LISTENING)
-            wait_for_reply(reply, deadline, 140us, sample);
-        const auto length = take_frame(&reply);
+        std::uint32_t length;
+        for (;;) {
+            if (frame_state(&reply) == ILEMU_A32_LISTENING)
+                wait_for_reply(reply, deadline, 140us, sample);
+            length = take_frame(&reply);
+            if (length != ILEMU_A32_PORT_REQUEST)
+                break;
+            if (!ports)
+                protocol_error("sent a port request outside its RUN");
+            check_deadline(deadline);
+            IlemuPortCall call;
+            std::memcpy(&call, frames_->reply_bytes, sizeof(call));
+            const auto result = ports->port_service(call);
+            if (result) {
+                ++ports->port_calls;
+                std::memcpy(request_payload(frames_, sizeof(*result)), &*result, sizeof(*result));
+            }
+            // Reopen the final reply before releasing the trapped carrier.
+            // A transport error after the callback retires the whole runner.
+            offer_reply();
+            if (!publish_request(result ? sizeof(*result) : ILEMU_A32_STREAM))
+                protocol_error("lost a committed port reply");
+        }
         if (!length)
             return;
         if (length < sizeof(IlemuA32Header) ||
@@ -490,6 +511,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         confirms_thread_slot_ = (greeting.extensions & ILEMU_A32_EXT_CONFIRM_THREAD_SLOT) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         epoch_supported_ = thread_slots_supported_ && (greeting.extensions & ILEMU_A32_EXT_RUN_EPOCH);
+        port_call_supported_ = (greeting.extensions & ILEMU_A32_EXT_PORT_CALL) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
@@ -1097,7 +1119,12 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const bool new_slot = !active_slots_[slot];
     if (new_slot)
         ++layout_generation_;
-    export_run(request, thread, timeout_ms, run_slot_flags_);
+    auto* ports = KernelEntryScope::current();
+    if (!port_call_supported_ || !exchange_active_ || !(run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY) ||
+        repair || svc_batch || batch || !ports || !ports->port_service)
+        ports = nullptr;
+    export_run(request, thread, timeout_ms,
+        run_slot_flags_ | (ports ? ILEMU_A32_PORT_CALL : 0));
     RunOutcome outcome {};
     if (batch)
         batch->completed = 0;
@@ -1202,7 +1229,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     try {
         deadline = [&] {
             if (!repair)
-                return send_command(opcode, body, {}, sample);
+                return send_command(opcode, body, {}, sample, ports);
             if (canonical_repair) {
                 if (!supports_canonical_run() || repair->count < 2 || !repair->data.empty())
                     throw std::invalid_argument("invalid native-a32 canonical RUN");
@@ -1501,7 +1528,8 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 }
 
 bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
-    std::size_t expected_replies, StreamFallback fallback, const SvcBatch::Sample* sample)
+    std::size_t expected_replies, StreamFallback fallback, const SvcBatch::Sample* sample,
+    KernelEntry* ports)
 {
     bool offered_reply = false;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
@@ -1536,7 +1564,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports);
             return true;
         }
 #if defined(__ANDROID__)
@@ -1580,13 +1608,13 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports);
     return true;
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
     std::span<const std::byte> body, std::span<const std::byte> data,
-    const SvcBatch::Sample* sample)
+    const SvcBatch::Sample* sample, KernelEntry* ports)
 {
     const auto size = static_cast<std::uint32_t>(body.size() + data.size());
     IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
@@ -1597,7 +1625,7 @@ RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
         { const_cast<std::byte*>(data.data()), data.size() }
     };
     const auto deadline = transport_deadline();
-    send_frames(segments, deadline, 1, StreamFallback::Allow, sample);
+    send_frames(segments, deadline, 1, StreamFallback::Allow, sample, ports);
     return deadline;
 }
 

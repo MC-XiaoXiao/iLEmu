@@ -17,6 +17,10 @@ enum {
     ILEMU_A32_STREAM = 0,
     ILEMU_A32_LISTENING = 1,
     ILEMU_A32_WAITING = 2, /* request slot only */
+    /* During a negotiated serial RUN only. The reply slot carries an
+     * IlemuPortCall. The request slot returns a word or STREAM to decline.
+     * Publishing this state transfers sole responsibility to the client. */
+    ILEMU_A32_PORT_REQUEST = 3,
 };
 
 /* Old clients use "1". Old runners only check that the variable exists. */
@@ -51,7 +55,7 @@ static inline uint8_t *sample_slot(IlemuA32RunExchange *frames)
     return frames->request_bytes + ILEMU_A32_SLOT_EXTENSION;
 }
 
-/* Slot states 0..2 are reserved. A committed size always includes at
+/* Slot states 0..3 are reserved. A committed size always includes at
  * least one header. A release publication makes the entire payload visible
  * before the receiver takes the slot. Only the receiver opens a new offer. */
 static inline bool is_run_frame(uint32_t opcode)

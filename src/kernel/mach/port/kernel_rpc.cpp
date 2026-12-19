@@ -15,6 +15,8 @@
 #include "../support.hpp"
 #include "guarded.hpp"
 #include "lifecycle.hpp"
+#include "register_traps.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
 
 #include <mutex>
 
@@ -22,11 +24,45 @@ namespace ilemu {
 
 using namespace mach_support;
 
+std::uint32_t mach_support::port_register_trap_locked(
+    KernelSharedState& state, const ProcessContext& process, const IlemuPortCall& call)
+{
+    const auto pid = process.pid;
+    if (call.trap == 26) { // mach_reply_port
+        const auto port = state.allocate_mach_object();
+        static_cast<void>(state.mach_port_objects.create(port, pid));
+        return state.mach_namespaces.allocate(pid, port,
+            xnu::ipc::type_mask(xnu::ipc::Right::Receive)).value_or(0);
+    }
+    if (call.trap == 28 || call.trap == 29) { // task_self / host_self
+        const auto task = mach_task_identity::control_port_locked(state, process);
+        const auto object = mach_task_identity::special_port_locked(
+            state, task, call.trap == 28 ? 1U : 2U);
+        if (object == xnu::ipc::null_name)
+            return xnu::ipc::null_name;
+        if (!state.mach_port_objects.contains(object))
+            return xnu::ipc::dead_name;
+        return state.mach_namespaces.copyout(pid, object,
+            xnu::ipc::type_mask(xnu::ipc::Right::Send)).value_or(0U);
+    }
+    const auto target = target_task_for_port(state, pid, call.task);
+    if (!target || *target != pid)
+        return darwin::mach_message::send_invalid_destination;
+    const auto operation = call.trap == 20 ? PortMembershipOperation::Move
+        : call.trap == 22 ? PortMembershipOperation::Insert : PortMembershipOperation::Extract;
+    return modify_port_membership_locked(state, pid, call.member, call.set, operation).result;
+}
+
 bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
     Cpu& cpu, std::uint32_t trap)
 {
     auto& registers = cpu.registers();
     std::lock_guard mach_lock { shared_state_->mach_mutex };
+    if (ilemu_port_call(trap)) {
+        registers[0] = port_register_trap_locked(*shared_state_, process_,
+            { trap, registers[0], registers[1], registers[2] });
+        return true;
+    }
     const auto target = target_task_for_port(
         *shared_state_, process_.pid, registers[0]);
     if (trap >= 24U) {
@@ -83,19 +119,6 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
     if (trap == 21U) { // _kernelrpc_mach_port_insert_right_trap
         registers[0] = insert_port_right_locked(*shared_state_, process_.pid,
             *target, registers[1], registers[2], registers[3]);
-        return true;
-    }
-
-    if (trap == 20U || trap == 22U || trap == 23U) {
-        // _kernelrpc_mach_port_{move,insert,extract}_member_trap share the
-        // task/member/port-set register contract.
-        const auto operation =
-            trap == 20U ? PortMembershipOperation::Move
-            : trap == 22U ? PortMembershipOperation::Insert
-                          : PortMembershipOperation::Extract;
-        const auto membership = modify_port_membership_locked(*shared_state_, *target,
-            registers[1], registers[2], operation);
-        registers[0] = membership.result;
         return true;
     }
 

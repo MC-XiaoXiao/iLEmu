@@ -515,9 +515,8 @@ static void classify_stop(IlemuA32RunResult *result, int signal_number,
 static bool park_at_ipc(const mcontext_t *context)
 {
     const uint32_t trap = 0U - context->arm_ip;
-    return ((trap >= 31 && trap <= 39) || // messages and semaphores
-            (trap >= 26 && trap <= 29) || // self and reply rights
-            trap == 20 || trap == 22 || trap == 23) && darwin_svc(context);
+    return ((trap >= 31 && trap <= 39) || trap == 27 || ilemu_port_call(trap)) &&
+        darwin_svc(context);
 }
 
 static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo_t *info,
@@ -769,7 +768,8 @@ static bool next_shared_run(struct Carrier *carrier)
     __builtin_memcpy_inline(&run_request.run, request, sizeof(run_request.run));
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
-    if (run_request.run.reserved != previous || ilemu_a32_run_slot(previous) != (uint32_t)(carrier - carriers) ||
+    if (((run_request.run.reserved ^ previous) & ~ILEMU_A32_PORT_CALL) ||
+        ilemu_a32_run_slot(previous) != (uint32_t)(carrier - carriers) ||
         !valid_run_state(&run_request.run))
         return false;
     const uint32_t pc = run_request.run.state.regs[15];
@@ -1025,8 +1025,42 @@ static bool darwin_svc(const mcontext_t *context)
     return instruction == (thumb ? 0xdf80U : 0xef000080U);
 }
 
-// Entry is on the faulting pthread, with guest TLS installed. No libc,
-// guest pointer access, owner rendezvous or peer interrupt on success.
+// The singleton owns the sealed exchange until it stops. The client can
+// withdraw its reply offer up to the publication CAS. After that point a
+// timeout must never replay a possibly committed namespace operation.
+static bool serve_port_call(mcontext_t *context)
+{
+    IlemuA32FrameSlot *request = &exchange->request;
+    const IlemuPortCall call = { 0U - context->arm_ip,
+        context->arm_r0, context->arm_r1, context->arm_r2 };
+    expose_frame(CONTROL_PAGE, 0);
+    __builtin_memcpy_inline(exchange->reply_bytes, &call, sizeof(call));
+    offer_frame(request);
+    if (!publish_frame(&exchange->reply, ILEMU_A32_PORT_REQUEST)) {
+        take_frame(request);
+        seal_exchange();
+        return false;
+    }
+    wait_for_request(request);
+    // A descheduled owner may outlive the usual 8 ms offer. The same
+    // restricted futex remains armed until the answer or transport failure.
+    for (unsigned waits = 0; frame_state(request) == ILEMU_A32_WAITING; ++waits) {
+        if (waits == 250)
+            finish(1);
+        (void)runner_syscall(__NR_futex, (uintptr_t)&request->state, FUTEX_WAIT,
+                             ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
+    }
+    const uint32_t size = take_frame(request);
+    if (size == sizeof(uint32_t))
+        __builtin_memcpy_inline(&context->arm_r0, request_payload(exchange, size), sizeof(uint32_t));
+    else if (size != ILEMU_A32_STREAM)
+        finish(1);
+    seal_exchange();
+    return size != ILEMU_A32_STREAM;
+}
+
+// Entry is on the faulting pthread, with guest TLS installed. Local calls
+// need no libc, guest pointer access, owner rendezvous or peer interrupt.
 static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
 {
     IlemuA32RunResult *result = carrier->result;
@@ -1052,6 +1086,10 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
             now = offset > UINT64_MAX - now ? UINT64_MAX : now + offset;
         }
         return_clock(context, now);
+    } else if ((carrier->request->reserved & ILEMU_A32_PORT_CALL) &&
+               ilemu_port_call(0U - number) && !parallel_run && exchange_active &&
+               request_wait_enabled) {
+        return serve_port_call(context);
     } else if (number == 0x80000000U && context->arm_r3 == 3U) {
         context->arm_r0 = carrier->request->state.thread_pointer_read_only;
     } else {
@@ -2696,6 +2734,7 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR |
+            (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL : 0) |
             (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
                 ILEMU_A32_EXT_RUN_EPOCH : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));

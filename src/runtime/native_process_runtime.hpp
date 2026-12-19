@@ -264,20 +264,21 @@ public:
     void account_calls(CompatibilityKernel& kernel, GuestExecutionRequest& request, bool deferred)
     {
         auto& entry = request.native_dispatch->entry;
-        const auto count = entry.unix_calls + entry.fast_traps;
+        const auto count = entry.unix_calls + entry.fast_traps + entry.port_calls;
         if (count) {
             kernel.charge_thread_entry(entry);
             request.result.svc_calls += count;
             performance_counters().record_svc(count);
             unix_calls_ += entry.unix_calls;
             fast_traps_ += entry.fast_traps;
+            port_calls_ += entry.port_calls;
         }
         // A RUN reply can carry several traps. Count each one separately
         // from handing an unretired call back to the control thread.
         runner_exits_ += request.native_dispatch->svc_exits;
-        service_calls_ += entry.serviced;
+        service_calls_ += entry.serviced + entry.port_calls;
         if (request.host_channel.value_or(0)) {
-            worker_calls_ += entry.serviced;
+            worker_calls_ += entry.serviced + entry.port_calls;
             worker_handoffs_ += deferred && request.result.svc.has_value();
         }
         deferred_calls_ += deferred && request.result.svc.has_value();
@@ -355,6 +356,7 @@ public:
             " thread-fast-traps=" + std::to_string(fast_traps_) +
             " runner-svc-exits=" + std::to_string(runner_exits_) +
             " service-svc=" + std::to_string(service_calls_) +
+            " inline-port-svc=" + std::to_string(port_calls_) +
             " worker-service-svc=" + std::to_string(worker_calls_) +
             " worker-handoff-svc=" + std::to_string(worker_handoffs_) +
             " deferred-svc=" + std::to_string(deferred_calls_));
@@ -483,7 +485,7 @@ private:
     std::size_t peak_vms_ { 1 };
     std::uint64_t shared_vm_batches_ { };
     std::uint64_t unix_calls_ {}, fast_traps_ {}, service_calls_ {}, deferred_calls_ {};
-    std::uint64_t runner_exits_ {}, worker_calls_ {}, worker_handoffs_ {};
+    std::uint64_t runner_exits_ {}, worker_calls_ {}, worker_handoffs_ {}, port_calls_ {};
     std::size_t next_processor_ { };
     std::uint64_t parallel_host_batches_ { };
     std::uint64_t low_address_assisted_instructions_ { };

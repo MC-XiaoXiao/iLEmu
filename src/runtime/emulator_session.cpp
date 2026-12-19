@@ -5451,13 +5451,13 @@ void EmulatorSession::run()
                     if (!gdb_server && !request.single_step && !request.progress_step) {
                         auto& entry = native_process_runtime.entry(execution_requests.size());
                         auto* kernel = prepared.runtime->kernel.get();
-                        kernel->prepare_thread_entry(*request.cpu, entry);
                         // A shared mirror group can enter its immutable view,
                         // but no single member owns a mutable task until join.
                         if (!parallel_guest_batch || !shared_vm)
                             entry.service = [kernel, cpu = request.cpu](std::uint32_t svc) {
                                 return kernel->try_thread_dispatch(*cpu, svc);
                             };
+                        kernel->prepare_thread_entry(*request.cpu, entry);
                         request.thread_entry = &entry;
                     }
                     execution_requests.push_back(&request);

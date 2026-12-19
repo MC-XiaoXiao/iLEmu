@@ -251,6 +251,35 @@ int main(int argc, char** argv)
         assert(time.fast_traps == 128 && time.unix_calls == 0);
         assert(time.state.regs[0] || time.state.regs[1]);
         std::puts("PASS immutable identity and clock bursts, exact counter limit");
+        if (runner.port_call_supported_ && runner.exchange_active_) {
+            KernelEntry entry;
+            KernelEntryScope bind { &entry };
+            unsigned requests = 0;
+            entry.port_service = [&](const IlemuPortCall& call) -> std::optional<std::uint32_t> {
+                assert(call.trap == 22 && call.member == 17 && call.set == 3 - requests);
+                assert(call.task == 9 + requests);
+                if (++requests == 3)
+                    return std::nullopt;
+                return call.task + 1;
+            };
+            state.registers[12] = 0U - 22U;
+            state.registers[0] = 9;
+            state.registers[1] = 17;
+            state.registers[2] = 3;
+            // A missed speculative offer has no effects. Resume at the
+            // unhandled SVC until the callback explicitly declines it.
+            for (unsigned i = 0; i < 8 && requests < 3; ++i) {
+                const auto reply = runner.run(state, 100).result;
+                assert(reply.reason == ILEMU_A32_SVC && reply.exception_pc == base);
+                assert(reply.state.regs[0] == 9 + entry.port_calls);
+                state.registers[0] = reply.state.regs[0];
+                state.registers[2] = reply.state.regs[2];
+            }
+            assert(entry.port_calls == std::min(requests, 2U));
+            assert(state.registers[2] == 3 - entry.port_calls);
+            std::puts(requests == 3 ? "PASS scalar port replies, single commit and explicit decline"
+                                    : "SKIP scalar port exchange (no timely reply offer)");
+        }
     }
     if (runner.epoch_supported_) {
         // One slot parks at mach_msg. A sibling finishes a counted loop and
