@@ -73,6 +73,7 @@ struct Carrier {
     // Each pthread installs its own seccomp filter. Keep the ARM EABI
     // clock destination private even while several guests read the clock.
     struct { int32_t seconds, nanoseconds; } monotonic_stamp;
+    uint64_t entered_ns;
     uintptr_t host_tls_read_only;
     uint32_t host_tls_user_rw;
     mcontext_t host_context;
@@ -415,8 +416,11 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         const uint32_t active = __atomic_add_fetch(&active_slots, 1, __ATOMIC_RELAXED);
         if (__atomic_load_n(&group_stopping, __ATOMIC_SEQ_CST))
             shorten_timer(carrier);
-        else if (carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY)
+        else if (carrier->window || (carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY))
             carrier->result->concurrent_slots = (uint16_t)active;
+    } else if (carrier->request->reserved & ILEMU_A32_MEASURE_RUN) {
+        if (!read_monotonic(carrier, &carrier->entered_ns))
+            carrier->entered_ns = 0;
     }
     carrier->phase = GUEST;
     return true;
@@ -514,9 +518,7 @@ static void classify_stop(IlemuA32RunResult *result, int signal_number,
 // to a mapping or exposure of the command pages is permitted on this path.
 static bool park_at_ipc(const mcontext_t *context)
 {
-    const uint32_t trap = 0U - context->arm_ip;
-    return ((trap >= 31 && trap <= 39) || trap == 27 || ilemu_port_call(trap)) &&
-        darwin_svc(context);
+    return ilemu_parkable_mach_trap(0U - context->arm_ip) && darwin_svc(context);
 }
 
 static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo_t *info,
@@ -552,6 +554,14 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
                                 sizeof(carrier->stop_context));
         result->signal_number = (uint16_t)signal_number;
     } else {
+        if (carrier->request->reserved & ILEMU_A32_MEASURE_RUN) {
+            uint64_t stop;
+            if (carrier->entered_ns && read_monotonic(carrier, &stop) && stop >= carrier->entered_ns) {
+                const uint64_t elapsed = stop - carrier->entered_ns;
+                result->elapsed_us = elapsed >= UINT16_MAX * 1000U ? UINT16_MAX :
+                    (uint16_t)((uint32_t)elapsed / 1000U);
+            }
+        }
         classify_stop(result, signal_number, info, &context->uc_mcontext);
     }
     carrier->phase = IDLE;
@@ -2733,7 +2743,7 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR |
+        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_MEASURE_RUN |
             (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL : 0) |
             (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
                 ILEMU_A32_EXT_RUN_EPOCH : 0) };

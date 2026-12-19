@@ -512,6 +512,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         epoch_supported_ = thread_slots_supported_ && (greeting.extensions & ILEMU_A32_EXT_RUN_EPOCH);
         port_call_supported_ = (greeting.extensions & ILEMU_A32_EXT_PORT_CALL) != 0;
+        measure_run_supported_ = (greeting.extensions & ILEMU_A32_EXT_MEASURE_RUN) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
@@ -989,11 +990,13 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 }
 
 void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
-    const IlemuKernelView* view)
+    const IlemuKernelView* view, bool measure_run)
 {
     if (!thread_slots_supported_ || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
         slot = 0;
     run_slot_flags_ = thread_slots_supported_ ? slot_flags(slot, background) : 0;
+    if (measure_run && measure_run_supported_)
+        run_slot_flags_ |= ILEMU_A32_MEASURE_RUN;
     if (!slot)
         set_leader_background(background);
     if (view && thread_slots_supported_ && kernel_entry_supported_) {

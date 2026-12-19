@@ -2038,7 +2038,7 @@ void EmulatorSession::run()
                 if (native_a32)
                     native_process_runtime.forget_thread(
                         { pid, static_cast<std::uint32_t>(processor) });
-                runtime_ptr->native_parallel_candidates.reset(processor);
+                runtime_ptr->native_work[processor] = Runtime::NativeWork::Unknown;
                 runtime_ptr->allocated[processor] = false;
                 return true;
             });
@@ -5683,14 +5683,6 @@ void EmulatorSession::run()
             if (!native_a32 && !jit_accounting.commit_entry(*scheduled, prepared.execution,
                     prepared.budget, entered_lanes))
                 continue;
-            if (native_a32) {
-                const auto slot = scheduled->thread.thread;
-                const auto& lane = *prepared.execution.native_dispatch;
-                // Multiple calls retired on a carrier without returning to
-                // the owner are also evidence of useful parallel progress.
-                runtime.native_parallel_candidates.set(slot,
-                    lane.watchdog_expired || lane.entry.longest_run >= 4);
-            }
             const auto index = prepared.thread_index;
             auto& cpu = *prepared.execution.cpu;
             auto quantum_ticks = quantum_elapsed_ticks(prepared.execution);
@@ -6008,6 +6000,9 @@ void EmulatorSession::run()
                 display_yielded_thread = scheduled->thread;
             }
             if (!scheduler_completed) {
+                if (native_a32 && completion != XnuSliceCompletion::Terminate)
+                    native_process_runtime.observe(runtime, *prepared.execution.native_dispatch,
+                        result, completion);
                 if (!native_a32 && lane_policy.host_mapped) {
                     completion = guest_execution_policy.observe(scheduled->thread,
                         completion, result.translated_code, host_execution_ns,

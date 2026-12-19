@@ -206,8 +206,14 @@ int main(int argc, char** argv)
     const unsigned loop = 0xeafffffe;
     std::memcpy(code.data(), &loop, sizeof(loop));
     runner.push(base, code);
-    for (unsigned i = 0; i < 10; ++i)
-        assert(runner.run(state, 1).result.reason == ILEMU_A32_TIMEOUT);
+    runner.set_thread_slot(0, false, nullptr, true);
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto stopped = runner.run(state, 1).result;
+        assert(stopped.reason == ILEMU_A32_TIMEOUT);
+        if (runner.measure_run_supported_)
+            assert(stopped.elapsed_us > 0);
+    }
+    runner.set_thread_slot(0, false);
     std::puts("PASS ten 1-ms watchdog stops");
     std::memcpy(code.data(), &svc, sizeof(svc));
     runner.push(base, code);

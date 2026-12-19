@@ -214,6 +214,7 @@ enum {
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
     ILEMU_A32_EXT_RUN_EPOCH = 16,
     ILEMU_A32_EXT_PORT_CALL = 32,
+    ILEMU_A32_EXT_MEASURE_RUN = 64,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -252,9 +253,10 @@ typedef struct {
  * use it is scoped to one RUN and opt-in for every participating slot. */
 #define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
 #define ILEMU_A32_PORT_CALL UINT32_C(0x40000000)
+#define ILEMU_A32_MEASURE_RUN UINT32_C(0x20000000)
 static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 {
-    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL)) >> 1;
+    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL | ILEMU_A32_MEASURE_RUN)) >> 1;
 }
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
@@ -387,7 +389,10 @@ typedef struct {
     uint8_t fast_traps;
     uint32_t svc_immediate;
     uint16_t fault_access;
-    uint16_t concurrent_slots; /* At guest entry, with EXT_KERNEL_ENTRY. */
+    union {
+        uint16_t concurrent_slots; /* Group only, at guest entry. */
+        uint16_t elapsed_us; /* MEASURE_RUN singletons only, saturating. */
+    };
 } IlemuA32RunResult;
 
 /* RUN_GUARDED uses IlemuA32RunRequest. Its successful reply starts with

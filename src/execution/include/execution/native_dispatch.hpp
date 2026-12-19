@@ -29,6 +29,8 @@ struct NativeTurnTiming {
     std::chrono::nanoseconds wall {}, startup {}, refresh {}, run_ipc {}, publish {};
     std::uint32_t pc {};
     std::uint64_t assist_insns {};
+    std::uint64_t guest_ns {}, inline_pages {}, promoted_pages {};
+    std::uint32_t commands {}, timeouts {}, read_faults {}, write_faults {}, fetch_faults {};
     std::size_t mirrors {};
 };
 
@@ -43,6 +45,9 @@ struct NativeDispatch {
     unsigned peers_run = 0;
     unsigned concurrent_slots = 0;
     unsigned svc_exits = 0;
+    unsigned runs = 0;
+    bool measure_run = false;
+    std::uint32_t longest_us = 0;
     bool watchdog_expired = false;
     bool interrupted = false;
     std::uint64_t window_ns = 0;

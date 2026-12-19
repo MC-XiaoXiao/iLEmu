@@ -24,6 +24,13 @@ static inline int ilemu_port_call(uint32_t trap)
     return trap == 20 || trap == 22 || trap == 23 || trap == 26 || trap == 28 || trap == 29;
 }
 
+/* These traps can wait for the owning VM to join before any IPC effect.
+ * This says nothing about permission to execute the operation locally. */
+static inline int ilemu_parkable_mach_trap(uint32_t trap)
+{
+    return (trap >= 31 && trap <= 39) || trap == 27 || ilemu_port_call(trap);
+}
+
 static inline int ilemu_kernel_identity(const IlemuKernelView *view, uint32_t number,
                                        uint32_t *value)
 {

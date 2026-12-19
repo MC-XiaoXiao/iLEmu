@@ -354,8 +354,15 @@ void GuestExecutionCoordinator::execute_on_channel(GuestExecutionRequest& reques
     if (!request.tick_budget_only && request.yield_peers_on_completion)
         request.completed_at = std::chrono::steady_clock::now();
     if (!request.tick_budget_only && request.commit_signal &&
-        (request.result.svc || request.yield_peers_on_completion))
-        request.commit_signal->notify();
+        (request.result.svc || request.yield_peers_on_completion)) {
+        // Native channels own distinct VMs without writable aliases. IPC
+        // stays deferred until join. Let unrelated work run to its existing
+        // deadline while retaining explicit yields and host event signals.
+        const bool parked = request.native_dispatch && request.result.svc == 0x80U &&
+            ilemu_parkable_mach_trap(0U - request.cpu->registers()[12]);
+        if (!parked || request.yield_peers_on_completion)
+            request.commit_signal->notify();
+    }
     if (impl_->cpu_time_source && !request.skipped_before_entry)
         request.cpu_time_ns = impl_->cpu_time_source() - cpu_started;
 }

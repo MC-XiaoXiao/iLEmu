@@ -319,7 +319,7 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread_except(
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
     if (native_threads_)
-        return native_threads_->first([&](XnuThreadId id) { return id != excluded; });
+        return native_threads_->first([&](XnuThreadId id, auto) { return id != excluded; });
     // Dense queues are cheaper to scan directly, without visiting buckets.
     if (runnable_count_ > threads_.size() / 2U) {
         for (const auto& [thread, record] : threads_) {

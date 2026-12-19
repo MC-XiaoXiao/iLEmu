@@ -90,6 +90,40 @@ public:
 
     XnuScheduler::NativeThreads threads;
 
+    // A slow turn can be a pager or transport stall. Use it only to ask
+    // for a sample on the next entry. A measured carrier interval, a real
+    // watchdog expiry or a local burst can grant parallel admission.
+    static void observe(Runtime& runtime, const execution::NativeDispatch& lane,
+        const CpuRunResult& result, XnuSliceCompletion completion)
+    {
+        using Work = Runtime::NativeWork;
+        auto& work = runtime.native_work[lane.slot];
+        if (!lane.runs)
+            return;
+        if (lane.interrupted) {
+            if (work == Work::Unknown)
+                work = Work::Short;
+            return;
+        }
+        if (lane.watchdog_expired) {
+            work = Work::Compute;
+            return;
+        }
+        // The usual synchronous reply offer lasts 140 us. A shorter
+        // interval rarely pays for a second wake, join and publication.
+        constexpr unsigned useful_us = 140;
+        const bool waiting = completion == XnuSliceCompletion::Block ||
+            completion == XnuSliceCompletion::HostAwait || completion == XnuSliceCompletion::Yield;
+        if (lane.entry.longest_run >= 4 || (!waiting &&
+                (lane.window_ns >= useful_us * 1000U || lane.longest_us >= useful_us)))
+            work = Work::Burst;
+        else if (!waiting && !lane.measure_run && lane.runs == 1 && !lane.window_ns &&
+                 result.host_execution_ns >= useful_us * 1000U)
+            work = Work::Sample;
+        else
+            work = Work::Short;
+    }
+
     // The owner serializes lifetime changes and VM publication. Linux
     // runs the unblocked contexts inside each safe execution window.
     void admit(XnuScheduler& scheduler, GuestExecutionCoordinator& coordinator,
@@ -106,9 +140,10 @@ public:
         if (!first || first->pending_exec || first->kernel->process().exited)
             return;
 
-        // A compute burst or several in-thread calls can amortize a
-        // shared journal. An ordinary blocking call cannot.
-        if (!first->native_parallel_candidates.test(thread->thread))
+        using Work = Runtime::NativeWork;
+        const auto work = first->native_work[thread->thread];
+        dispatch_.front().measure_run = work == Work::Sample;
+        if (work < Work::Burst)
             return;
 
         // Siblings share a single mirror and dirty journal. Independent
@@ -117,22 +152,38 @@ public:
         const bool siblings = scheduler.process_runnable_count(thread->process) > 1;
         if (!siblings && first->memory->native_has_writable_aliases())
             return;
-        const auto limit = std::min(host_concurrency_,
-            std::size_t { execution::NativeDispatch::capacity });
+        const auto limit = std::min(host_concurrency_, processor_threads_.size());
+        // A proven compute owner can discover one new sibling. Prefer
+        // known bursts and do not turn short IPC partners into probes.
+        const bool explore = siblings && work == Work::Compute &&
+            !observation.realtime_work_pending && !observation.input_target_thread;
         while (batch.size() < limit && scheduler.runnable_count()) {
-            const auto peer = threads.first([&](XnuThreadId candidate) {
-                if (siblings)
-                    return candidate.process == thread->process &&
-                        first->native_parallel_candidates.test(candidate.thread);
+            std::optional<XnuThreadId> probe;
+            // Speculation must not turn a busy ready list into a global
+            // search. Older entries still get the ordinary owner turn.
+            auto peer = threads.first([&](XnuThreadId candidate, auto bound) {
+                if (bound && std::ranges::any_of(batch,
+                        [&](const auto& slice) { return slice.processor == *bound; }))
+                    return false;
+                if (siblings) {
+                    if (candidate.process != thread->process)
+                        return false;
+                    const auto kind = first->native_work[candidate.thread];
+                    if (kind == Work::Unknown && explore && !probe && batch.size() == 1)
+                        probe = candidate;
+                    return kind >= Work::Burst;
+                }
                 const auto* other = runtimes_by_pid.find(candidate.process);
                 return other && !other->pending_exec && !other->kernel->process().exited &&
-                    other->native_parallel_candidates.test(candidate.thread) &&
+                    other->native_work[candidate.thread] >= Work::Burst &&
                     scheduler.process_runnable_count(candidate.process) == 1 &&
                     !other->memory->native_has_writable_aliases() &&
                     std::ranges::none_of(batch, [&](const auto& slice) {
                         return runtimes_by_pid.find(slice.thread.process)->memory == other->memory;
                     });
-            });
+            }, 2 * limit);
+            if (!peer)
+                peer = probe;
             if (!peer || (!siblings && coordinator.ensure_channels(batch.size() + 1) <= batch.size()) ||
                 !admit_one(scheduler, *peer, batch))
                 break;
@@ -276,6 +327,7 @@ public:
         // A RUN reply can carry several traps. Count each one separately
         // from handing an unretired call back to the control thread.
         runner_exits_ += request.native_dispatch->svc_exits;
+        runner_runs_ += request.native_dispatch->runs;
         service_calls_ += entry.serviced + entry.port_calls;
         if (request.host_channel.value_or(0)) {
             worker_calls_ += entry.serviced + entry.port_calls;
@@ -333,9 +385,22 @@ public:
         low_address_assisted_instructions_ += instructions;
     }
 
-    void report_turn(std::uint32_t pid, const GuestExecutionRequest& request) const
+    void report_turn(std::uint32_t pid, const GuestExecutionRequest& request)
     {
         const auto& t = *request.native_dispatch->timing;
+        totals_.wall += t.wall;
+        totals_.startup += t.startup;
+        totals_.refresh += t.refresh;
+        totals_.run_ipc += t.run_ipc;
+        totals_.publish += t.publish;
+        totals_.guest_ns += t.guest_ns;
+        totals_.inline_pages += t.inline_pages;
+        totals_.promoted_pages += t.promoted_pages;
+        totals_.commands += t.commands;
+        totals_.timeouts += t.timeouts;
+        totals_.read_faults += t.read_faults;
+        totals_.write_faults += t.write_faults;
+        totals_.fetch_faults += t.fetch_faults;
         if (t.wall <= std::chrono::milliseconds { 20 })
             return;
         std::ostringstream message;
@@ -355,6 +420,7 @@ public:
         output_.marker("[native-a32] thread-unix=" + std::to_string(unix_calls_) +
             " thread-fast-traps=" + std::to_string(fast_traps_) +
             " runner-svc-exits=" + std::to_string(runner_exits_) +
+            " runner-entries=" + std::to_string(runner_runs_) +
             " service-svc=" + std::to_string(service_calls_) +
             " inline-port-svc=" + std::to_string(port_calls_) +
             " worker-service-svc=" + std::to_string(worker_calls_) +
@@ -372,6 +438,21 @@ public:
             " interrupted-slots=" + std::to_string(interrupted_) +
             " slot-us=" + std::to_string(slot_ns_ / 1000) +
             " overlap-us=" + std::to_string(overlap_ns_ / 1000));
+        if (!timings_.empty()) {
+            std::ostringstream profile;
+            profile << "[native-a32] profile-wall-us=" << totals_.wall.count() / 1000
+                    << " startup-us=" << totals_.startup.count() / 1000
+                    << " refresh-us=" << totals_.refresh.count() / 1000
+                    << " run-ipc-us=" << totals_.run_ipc.count() / 1000
+                    << " publish-us=" << totals_.publish.count() / 1000
+                    << " guest-window-us=" << totals_.guest_ns / 1000
+                    << " run-requests=" << totals_.commands << " timeouts=" << totals_.timeouts
+                    << " read-faults=" << totals_.read_faults << " write-faults=" << totals_.write_faults
+                    << " fetch-faults=" << totals_.fetch_faults
+                    << " inline-bytes=" << totals_.inline_pages * execution::native_page_size
+                    << " promoted-pages=" << totals_.promoted_pages;
+            output_.marker(profile.str());
+        }
         output_.marker("[native-a32] low-address-assisted-instructions=" +
             std::to_string(low_address_assisted_instructions_));
     }
@@ -412,7 +493,7 @@ private:
         // Bound consecutive control handoffs, including app activation.
         // The oldest ready context then gets the next VM lease.
         constexpr unsigned max_handoffs = 3;
-        const auto oldest = threads.first([&](XnuThreadId id) {
+        const auto oldest = threads.first([&](XnuThreadId id, auto) {
             return id != hint.realtime_yielded_thread || scheduler.runnable_count() == 1;
         });
         if (scheduler.runnable_count() > 1 && handoffs_ < max_handoffs) {
@@ -422,7 +503,7 @@ private:
             const auto client = hint.foreground_transition_process
                 ? hint.foreground_transition_process : hint.active_process;
             if (!target && client && !hint.realtime_work_pending)
-                target = threads.first([&](XnuThreadId id) {
+                target = threads.first([&](XnuThreadId id, auto) {
                     return id.process == client && id != hint.realtime_yielded_thread;
                 });
             if (target && target != oldest) {
@@ -440,7 +521,14 @@ private:
         const auto info = scheduler.info(thread);
         if (!info)
             return false;
-        const auto processor = info->bound_processor.value_or(next_processor_);
+        auto processor = info->bound_processor.value_or(next_processor_);
+        while (std::ranges::any_of(batch, [&](const auto& prior) {
+            return prior.processor == processor;
+        })) {
+            if (info->bound_processor)
+                return false;
+            processor = (processor + 1U) % processor_threads_.size();
+        }
         const auto scheduled = scheduler.reserve_native_slice(processor, thread);
         if (!scheduled)
             return false;
@@ -472,6 +560,7 @@ private:
     Output& output_;
     std::vector<std::optional<XnuThreadId>> processor_threads_;
     std::vector<execution::NativeTurnTiming> timings_;
+    execution::NativeTurnTiming totals_;
     const std::size_t host_concurrency_;
     std::vector<execution::NativeDispatch> dispatch_;
     std::vector<execution::NativePeer> peers_;
@@ -485,7 +574,7 @@ private:
     std::size_t peak_vms_ { 1 };
     std::uint64_t shared_vm_batches_ { };
     std::uint64_t unix_calls_ {}, fast_traps_ {}, service_calls_ {}, deferred_calls_ {};
-    std::uint64_t runner_exits_ {}, worker_calls_ {}, worker_handoffs_ {}, port_calls_ {};
+    std::uint64_t runner_runs_ {}, runner_exits_ {}, worker_calls_ {}, worker_handoffs_ {}, port_calls_ {};
     std::size_t next_processor_ { };
     std::uint64_t parallel_host_batches_ { };
     std::uint64_t low_address_assisted_instructions_ { };

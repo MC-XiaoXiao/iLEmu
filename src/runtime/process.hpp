@@ -11,7 +11,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -171,7 +170,8 @@ struct Runtime {
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
-    std::bitset<maximum_guest_threads> native_parallel_candidates;
+    enum class NativeWork : std::uint8_t { Unknown, Short, Sample, Burst, Compute };
+    std::array<NativeWork, maximum_guest_threads> native_work {};
     std::size_t native_retry_slot { };
     std::uint32_t last_native_runner_pid { };
 
@@ -206,7 +206,7 @@ struct Runtime {
         execution_prepare_task.reset();
         resume_after_execution_prepare = false;
         reported_native_runner = false;
-        native_parallel_candidates.reset();
+        native_work.fill(NativeWork::Unknown);
         native_retry_slot = 0;
         set_image_activation_pending(false);
         activation_release_deadline.reset();

@@ -117,7 +117,7 @@ public:
     }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
     void set_thread_slot(std::uint32_t slot, bool background,
-        const IlemuKernelView* view = nullptr);
+        const IlemuKernelView* view = nullptr, bool measure_run = false);
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
@@ -250,6 +250,7 @@ private:
     bool confirms_thread_slot_ = false;
     bool kernel_entry_supported_ = false;
     bool epoch_supported_ = false;
+    bool measure_run_supported_ = false;
     bool port_call_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     std::uint32_t run_slot_flags_ = 0;

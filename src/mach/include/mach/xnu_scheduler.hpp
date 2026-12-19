@@ -218,11 +218,15 @@ public:
 
     public:
         template <class Predicate>
-        [[nodiscard]] std::optional<XnuThreadId> first(Predicate eligible) const
+        [[nodiscard]] std::optional<XnuThreadId> first(Predicate eligible,
+            std::size_t limit = SIZE_MAX) const
         {
-            for (const auto& record : ready_)
-                if (eligible(record.id))
+            for (const auto& record : ready_) {
+                if (!limit--)
+                    break;
+                if (eligible(record.id, record.info.bound_processor))
                     return record.id;
+            }
             return std::nullopt;
         }
     };

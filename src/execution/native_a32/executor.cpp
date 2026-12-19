@@ -267,11 +267,12 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
     for (std::size_t i = 1; i < count; ++i) {
         const auto& result = results[i];
         auto& peer = *participants[i];
+        ++peer.lane->runs;
         peer.lane->entry.retire(result.unix_calls, result.fast_traps);
         import_state(peer.state, result.state);
         peer.exception_pc = result.exception_pc;
         if (result.reason == ILEMU_A32_SVC) {
-            ++dispatch.svc_exits;
+            ++peer.lane->svc_exits;
             peer.stop = NativePeer::Stop::Svc;
             peer.svc = result.svc_immediate;
         } else if (result.reason == ILEMU_A32_TIMEOUT) {
@@ -366,8 +367,30 @@ GuestExit run_guest(CpuThreadState& thread,
             return session.run(thread, timeout_ms, repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr));
         });
-        session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
+        if (auto* dispatch = NativeDispatchScope::current()) {
+            ++dispatch->runs;
+            if (dispatch->measure_run && outcome.windows.empty())
+                dispatch->longest_us = std::max<unsigned>(dispatch->longest_us, result.elapsed_us);
+        }
+        if constexpr (!std::is_same_v<decltype(timing), std::nullptr_t>) {
+            ++timing->commands;
+            timing->inline_pages += outcome.inline_pages.size();
+            timing->promoted_pages += outcome.dirty_count;
+            if (outcome.windows.empty())
+                timing->guest_ns += result.elapsed_us * 1000U;
+            else
+                for (const auto& window : outcome.windows)
+                    if (window.entered_ns && window.stopped_ns > window.entered_ns)
+                        timing->guest_ns += window.stopped_ns - window.entered_ns;
+            timing->timeouts += result.reason == ILEMU_A32_TIMEOUT;
+            if (result.reason == ILEMU_A32_FAULT) {
+                timing->read_faults += result.fault_access == ILEMU_A32_ACCESS_READ;
+                timing->write_faults += result.fault_access == ILEMU_A32_ACCESS_WRITE;
+                timing->fetch_faults += result.fault_access == ILEMU_A32_ACCESS_EXEC;
+            }
+        }
+        session.accept_promoted_pages(outcome.promoted_pages());
         if (auto* kernel_entry = KernelEntryScope::current())
             kernel_entry->retire(result.unix_calls, result.fast_traps);
         import_state(thread, result.state);
@@ -693,7 +716,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             const auto* dispatch = NativeDispatchScope::current();
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
                 dispatch && dispatch->background,
-                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr);
+                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
+                dispatch && (dispatch->measure_run || dispatch->timing));
             active->probe_image(memory->image_probe_address());
             if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
