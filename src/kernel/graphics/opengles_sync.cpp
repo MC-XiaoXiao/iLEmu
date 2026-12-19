@@ -24,6 +24,7 @@ namespace {
         return symbol.starts_with("_glUniform") ||
                symbol == "_glBindTexture" || symbol == "_glActiveTexture" ||
                symbol == "_glVertexAttribPointer" || symbol == "_glScissor" ||
+               symbol == "_glEnableVertexAttribArray" || symbol == "_glDisableVertexAttribArray" ||
                symbol == "_glEnable" || symbol == "_glDisable" ||
                symbol == "_glBlendFunc" || symbol == "_glBlendFuncSeparate";
     }
@@ -301,8 +302,18 @@ bool OpenGlesHle::graphics_call_ready(
     // Defer collecting completed draws until the next observer or core
     // poll. Errors from setters are ordered by defer_frame_draw_error().
     if (jit_draws_ && !sync_lease_ && retired_guest_programs_.empty() &&
-        renderer_lifetime_->active() && state_setter(call.symbol()))
-        return true;
+        renderer_lifetime_->active()) {
+        if (state_setter(call.symbol()))
+            return true;
+        if (call.symbol() == "_glUseProgram") {
+            // Rebinding an ordinary program only changes CPU state. Dropping
+            // the final binding of a deleted program can enqueue an erase.
+            const auto* context = current_context(call);
+            const auto* bound = context ? programs_.program(context->current_program) : nullptr;
+            if (!bound || !bound->delete_pending)
+                return true;
+        }
+    }
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
         !pending_program_target_ && retired_guest_programs_.empty() &&
         call.symbol() != "_glGetError" &&
