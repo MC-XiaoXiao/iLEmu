@@ -30,6 +30,9 @@ struct NativeTurnTiming {
     std::uint32_t pc {};
     std::uint64_t assist_insns {};
     std::uint64_t guest_ns {}, inline_pages {}, promoted_pages {};
+    std::uint64_t runnable_ns {}, entered_ns {};
+    std::uint64_t push_bytes {}, pull_bytes {}, repair_bytes {};
+    std::uint32_t call_batches {}, inline_call_batches {};
     std::uint32_t commands {}, timeouts {}, read_faults {}, write_faults {}, fetch_faults {};
     std::size_t mirrors {};
 };

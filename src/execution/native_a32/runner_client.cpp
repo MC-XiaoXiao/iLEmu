@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #if defined(__linux__)
 #include "runner_client.hpp"
+#include "execution/native_dispatch.hpp"
 #include "runner_reaper.hpp"
 #include "runner/run_exchange.h"
 #include "exchange_scope.hpp"
@@ -32,6 +33,12 @@ namespace ilemu::execution::native_a32 {
 namespace {
 
 using namespace std::chrono_literals;
+NativeTurnTiming* active_timing() noexcept
+{
+    const auto* dispatch = NativeDispatchScope::current();
+    return dispatch ? dispatch->timing : nullptr;
+}
+
 constexpr auto transport_timeout = 2s;
 constexpr auto receive_wait = 20ms;
 constexpr unsigned required_capabilities = ILEMU_A32_CAP_VFP |
@@ -538,6 +545,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         call_inline_supported_ = (greeting.extensions & ILEMU_A32_EXT_CALL_INLINE) != 0;
         port_call_supported_ = (greeting.extensions & ILEMU_A32_EXT_PORT_CALL) != 0;
         measure_run_supported_ = (greeting.extensions & ILEMU_A32_EXT_MEASURE_RUN) != 0;
+        const bool shared_clock = shared_monotonic_epoch();
+        entry_time_supported_ = shared_clock && (greeting.extensions & ILEMU_A32_EXT_ENTRY_TIME);
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
@@ -550,7 +559,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         mach_sample_supported_ = svc_sample_supported_ &&
             (hello.capabilities & ILEMU_A32_CAP_RUN_MACH_SAMPLE) != 0;
         svc_clock_supported_ = mach_sample_supported_ &&
-            (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_CLOCK) != 0 && shared_monotonic_epoch();
+            (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_CLOCK) != 0 && shared_clock;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -966,6 +975,8 @@ bool RunnerClient::receive_writeback_range(std::span<const PageRearm> pages,
         if (receive_header(ILEMU_A32_PULL, deadline).payload_size != bytes.size())
             protocol_error("returned an invalid dirty writeback range size");
         receive_stream(remaining, deadline);
+        if (auto* timing = active_timing())
+            timing->pull_bytes += bytes.size();
     } catch (const RunnerResponseError&) {
         if (pages.size() == 1 && !first_error)
             first_error = std::current_exception();
@@ -1020,8 +1031,11 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
     if (!thread_slots_supported_ || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
         slot = 0;
     run_slot_flags_ = thread_slots_supported_ ? slot_flags(slot, background) : 0;
-    if (measure_run && measure_run_supported_)
+    if (measure_run && measure_run_supported_) {
         run_slot_flags_ |= ILEMU_A32_MEASURE_RUN;
+        if (const auto* t = active_timing(); t && !t->entered_ns && entry_time_supported_)
+            run_slot_flags_ |= ILEMU_A32_ENTRY_TIME;
+    }
     if (!slot)
         set_leader_background(background);
     if (view && thread_slots_supported_ && kernel_entry_supported_) {
@@ -1320,13 +1334,14 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
-    if (header.payload_size < result_size)
+    const auto stamp_size = (request.reserved & ILEMU_A32_ENTRY_TIME) ? sizeof(outcome.entered_ns) : 0;
+    if (header.payload_size < result_size + stamp_size)
         protocol_error("missing guarded run result");
     // The largest address + call trailer is shorter than one inline record.
     // Decode the pages independently of the opcode-specific trailer.
     const auto limit = batch_inline ? inline_batch_limit_ : single_inline ? 1U :
         call_inline ? ILEMU_A32_MAX_READ_AHEAD : 0U;
-    const auto tail_size = header.payload_size - result_size;
+    const auto tail_size = header.payload_size - result_size - stamp_size;
     const auto inline_count = limit ? tail_size / sizeof(InlinePage) : 0;
     if (inline_count > limit)
         protocol_error("too many inline dirty pages");
@@ -1374,6 +1389,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             svc_batch->completed = count;
         }
     }
+    if (stamp_size)
+        receive_bytes(writable_bytes_of(outcome.entered_ns), deadline);
     if (inline_count) {
         if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)
             protocol_error("returned inline dirty pages on a nonterminal stop");
@@ -1382,6 +1399,14 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
         receive_inline_pages(outcome,
             std::span(inline_request->previous_pages).first(previous_count), deadline);
+    }
+    if (auto* timing = request.reserved & ILEMU_A32_MEASURE_RUN ? active_timing() : nullptr) {
+        if (repair)
+            timing->repair_bytes += repair->data.size();
+        if (journal || repeat) {
+            ++timing->call_batches;
+            timing->inline_call_batches += inline_count != 0;
+        }
     }
     canonical_cleanup.armed = false;
     return outcome;
@@ -1563,6 +1588,10 @@ void RunnerClient::receive_reply(std::uint32_t opcode, std::span<std::byte> repl
     if (receive_header(opcode, deadline).payload_size != reply.size())
         protocol_error("returned an invalid protocol reply size");
     receive_bytes(reply, deadline);
+    if (opcode == ILEMU_A32_PULL) {
+        if (auto* timing = active_timing())
+            timing->pull_bytes += reply.size();
+    }
 }
 
 void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
@@ -1684,6 +1713,10 @@ void RunnerClient::command(std::uint32_t opcode, std::span<const std::byte> body
 {
     const auto deadline = send_command(opcode, body, data);
     receive_reply(opcode, reply, deadline);
+    if (opcode == ILEMU_A32_PUSH || opcode == ILEMU_A32_MAP_DATA) {
+        if (auto* timing = active_timing())
+            timing->push_bytes += data.size();
+    }
 }
 
 }

@@ -2,6 +2,7 @@
 // Android arm64, link runner_client.cpp and build with -fno-access-control.
 #include "runner_session.hpp"
 #include "exchange_scope.hpp"
+#include "execution/native_dispatch.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -201,7 +202,14 @@ int main(int argc, char** argv)
         fixed.fixed[0] = { 20, 42 };
         SvcBatch batch { fixed };
         const RunnerClient::InlineRequest publish {};
+        NativeTurnTiming timing;
+        NativeDispatch lane;
+        lane.timing = &timing;
+        NativeDispatchScope measured { lane };
+        runner.set_thread_slot(0, false, nullptr, true);
         const auto first = runner.run(caller, 100, publish, nullptr, &batch);
+        if (runner.entry_time_supported_)
+            assert(first.entered_ns);
         assert(first.result.exception_pc == base + 12 && first.result.state.regs[0] == 42);
         assert(batch.completed == 1 && first.dirty_count == 1 && first.inline_pages.size() == 1);
         assert(first.inline_pages[0].bytes[0] == std::byte{0xab});
@@ -214,6 +222,8 @@ int main(int argc, char** argv)
         assert(calls.calls[0].index == 2 && calls.calls[0].arguments[1] == 0x56);
         assert(second.dirty_count == 1 && second.inline_pages.size() == 1);
         assert(second.inline_pages[0].bytes[0] == std::byte{0x56});
+        assert(timing.call_batches == 2 && timing.inline_call_batches == 2);
+        runner.set_thread_slot(0, false);
         runner.unmap(data + page);
         std::memcpy(code.data(), store, sizeof(store));
         runner.push(base, code);

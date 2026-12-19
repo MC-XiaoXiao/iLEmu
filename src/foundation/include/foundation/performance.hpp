@@ -161,6 +161,7 @@ enum class PerfLatencyKind : std::uint8_t {
     SchedulerPreemptionCheck,
     SchedulerSliceCompletion,
     SchedulerRunnableToDispatch,
+    SchedulerRunnableToNativeEntry,
     SchedulerPreemptionRequestToReturn,
     RuntimeHostEvents,
     RuntimeHostCompletions,

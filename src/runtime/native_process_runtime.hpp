@@ -396,6 +396,14 @@ public:
         totals_.guest_ns += t.guest_ns;
         totals_.inline_pages += t.inline_pages;
         totals_.promoted_pages += t.promoted_pages;
+        totals_.push_bytes += t.push_bytes;
+        totals_.pull_bytes += t.pull_bytes;
+        totals_.repair_bytes += t.repair_bytes;
+        totals_.call_batches += t.call_batches;
+        totals_.inline_call_batches += t.inline_call_batches;
+        if (t.runnable_ns && t.entered_ns >= t.runnable_ns)
+            performance_counters().record_latency(PerfLatencyKind::SchedulerRunnableToNativeEntry,
+                t.entered_ns - t.runnable_ns);
         totals_.commands += t.commands;
         totals_.timeouts += t.timeouts;
         totals_.read_faults += t.read_faults;
@@ -450,6 +458,10 @@ public:
                     << " read-faults=" << totals_.read_faults << " write-faults=" << totals_.write_faults
                     << " fetch-faults=" << totals_.fetch_faults
                     << " inline-bytes=" << totals_.inline_pages * execution::native_page_size
+                    << " push-bytes=" << totals_.push_bytes << " pull-bytes=" << totals_.pull_bytes
+                    << " repair-bytes=" << totals_.repair_bytes
+                    << " call-batches=" << totals_.call_batches
+                    << " inline-call-batches=" << totals_.inline_call_batches
                     << " promoted-pages=" << totals_.promoted_pages;
             output_.marker(profile.str());
         }
@@ -542,6 +554,9 @@ private:
                     .selected_priority = info->scheduled_priority,
                     .processor = static_cast<std::uint32_t>(processor),
                 };
+                dispatch.timing->runnable_ns = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        scheduled->runnable_since.time_since_epoch()).count());
                 const auto wait = context.dispatched_at - scheduled->runnable_since;
                 performance_counters().record_diagnostic_scheduler_dispatch(
                     thread.process, thread.thread, scheduled->runnable_generation, false,

@@ -252,6 +252,8 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
             const auto& window = outcome->windows[i];
             if (window.entered_ns && window.stopped_ns > window.entered_ns)
                 lane.window_ns = window.stopped_ns - window.entered_ns;
+            if (lane.timing && !lane.timing->entered_ns)
+                lane.timing->entered_ns = window.entered_ns;
             lane.interrupted = window.stop == ILEMU_A32_SLOT_INTERRUPTED;
             dispatch.parked += window.stop == ILEMU_A32_SLOT_PARKED;
             if (window.stop == ILEMU_A32_SLOT_BARRIER) {
@@ -374,6 +376,8 @@ GuestExit run_guest(CpuThreadState& thread,
                 dispatch->longest_us = std::max<unsigned>(dispatch->longest_us, result.elapsed_us);
         }
         if constexpr (!std::is_same_v<decltype(timing), std::nullptr_t>) {
+            if (!timing->entered_ns)
+                timing->entered_ns = outcome.entered_ns;
             ++timing->commands;
             timing->inline_pages += outcome.inline_pages.size();
             timing->promoted_pages += outcome.dirty_count;

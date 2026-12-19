@@ -486,6 +486,7 @@ namespace {
         case PerfLatencyKind::SchedulerPreemptionCheck:
         case PerfLatencyKind::SchedulerSliceCompletion:
         case PerfLatencyKind::SchedulerRunnableToDispatch:
+        case PerfLatencyKind::SchedulerRunnableToNativeEntry:
         case PerfLatencyKind::SchedulerPreemptionRequestToReturn:
         case PerfLatencyKind::RuntimeHostEvents:
         case PerfLatencyKind::RuntimeHostCompletions:
@@ -3328,6 +3329,8 @@ std::string_view perf_latency_kind_name(PerfLatencyKind kind)
         return "scheduler-slice-completion";
     case PerfLatencyKind::SchedulerRunnableToDispatch:
         return "scheduler-runnable-dispatch";
+    case PerfLatencyKind::SchedulerRunnableToNativeEntry:
+        return "scheduler-runnable-native-entry";
     case PerfLatencyKind::SchedulerPreemptionRequestToReturn:
         return "scheduler-preemption-request-return";
     case PerfLatencyKind::RuntimeHostEvents:
@@ -3782,6 +3785,7 @@ std::string format_display_performance_summary(
         PerfLatencyKind::SchedulerPreemptionCheck,
         PerfLatencyKind::SchedulerSliceCompletion,
         PerfLatencyKind::SchedulerRunnableToDispatch,
+        PerfLatencyKind::SchedulerRunnableToNativeEntry,
         PerfLatencyKind::SchedulerPreemptionRequestToReturn,
         PerfLatencyKind::RuntimeHostEvents,
         PerfLatencyKind::RuntimeHostCompletions,

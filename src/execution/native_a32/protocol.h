@@ -218,6 +218,7 @@ enum {
     ILEMU_A32_EXT_EPOCH_INLINE = 128,
     ILEMU_A32_EXT_REPLY_WAIT = 256,
     ILEMU_A32_EXT_CALL_INLINE = 512,
+    ILEMU_A32_EXT_ENTRY_TIME = 1024,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -258,10 +259,11 @@ typedef struct {
 #define ILEMU_A32_PORT_CALL UINT32_C(0x40000000)
 #define ILEMU_A32_MEASURE_RUN UINT32_C(0x20000000)
 #define ILEMU_A32_INLINE_PROMOTIONS UINT32_C(0x10000000)
+#define ILEMU_A32_ENTRY_TIME UINT32_C(0x08000000)
 static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 {
     return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL |
-        ILEMU_A32_MEASURE_RUN | ILEMU_A32_INLINE_PROMOTIONS)) >> 1;
+        ILEMU_A32_MEASURE_RUN | ILEMU_A32_INLINE_PROMOTIONS | ILEMU_A32_ENTRY_TIME)) >> 1;
 }
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
@@ -442,6 +444,10 @@ typedef struct {
  * INLINE_PROMOTIONS. The reply can then append up to MAX_READ_AHEAD
  * InlineDirtyPages after the count on a terminal stop. All promotions
  * must be present, in order. No previously granted pages are requested.
+ *
+ * With EXT_ENTRY_TIME a measured singleton can request ENTRY_TIME.
+ * A uint64_t CLOCK_MONOTONIC entry time (ns, zero if never entered)
+ * follows the address/call trailer and precedes any inline pages.
  *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the

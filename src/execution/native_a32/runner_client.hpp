@@ -83,6 +83,7 @@ public:
         IlemuA32RunResult result;
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
         std::size_t dirty_count = 0;
+        std::uint64_t entered_ns = 0;
         std::span<const InlinePage> inline_pages; // Valid until the next run.
         std::span<const IlemuA32SlotWindow> windows; // Valid until the next group.
 
@@ -255,6 +256,7 @@ private:
     bool epoch_inline_supported_ = false;
     bool call_inline_supported_ = false;
     bool measure_run_supported_ = false;
+    bool entry_time_supported_ = false;
     bool port_call_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     std::uint32_t run_slot_flags_ = 0;
