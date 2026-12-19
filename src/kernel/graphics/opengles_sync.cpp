@@ -127,10 +127,19 @@ bool OpenGlesHle::native_target_live(const RenderTargetBinding& binding) const
 std::shared_ptr<void> OpenGlesHle::retain_native_target(
     const RenderTargetBinding& binding) const
 {
+    // Validate a pixmap and retain the same publication under one lock.
+    // FBOs also need the attachment check in native_target_live().
+    if (binding.kind == RenderTargetKind::Pixmap) {
+        if (!binding.backing_identifier || !binding.host_surface)
+            return { };
+        return surface_store_->acquire_transport_lease(
+            *binding.backing_identifier, binding.host_surface.get());
+    }
     if (!native_target_live(binding))
         return { };
     if (binding.backing_identifier)
-        return surface_store_->acquire_transport_lease(*binding.backing_identifier);
+        return surface_store_->acquire_transport_lease(
+            *binding.backing_identifier, binding.host_surface.get());
     return resources_.texture(binding.framebuffer_texture)
         ->levels.at(binding.framebuffer_level)
         .native_lifetime;
