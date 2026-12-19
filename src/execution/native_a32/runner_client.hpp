@@ -83,6 +83,7 @@ public:
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
         std::size_t dirty_count = 0;
         std::span<const InlinePage> inline_pages; // Valid until the next run.
+        std::span<const IlemuA32SlotWindow> windows; // Valid until the next group.
 
         [[nodiscard]] std::span<const std::uint32_t> promoted_pages() const noexcept
         {
@@ -246,9 +247,11 @@ private:
     bool thread_slots_supported_ = false;
     bool confirms_thread_slot_ = false;
     bool kernel_entry_supported_ = false;
+    bool epoch_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
+    std::vector<IlemuA32SlotWindow> thread_windows_;
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     std::uint8_t svc_copyout_opcode_ = 0;

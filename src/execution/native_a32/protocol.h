@@ -101,6 +101,7 @@ enum {
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
     ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
     ILEMU_A32_SET_KERNEL_VIEW = 36,
+    ILEMU_A32_RUN_EPOCH = 37,
 };
 
 enum {
@@ -211,6 +212,7 @@ enum {
     /* A successful singleton RUN confirms its slot exists, even on fetch faults. */
     ILEMU_A32_EXT_CONFIRM_THREAD_SLOT = 4,
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
+    ILEMU_A32_EXT_RUN_EPOCH = 16,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -265,6 +267,24 @@ static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
  * encode (slot << 1) | background. Slot zero is the runner leader.
  * Without the capability, single-context RUNs keep reserved zero.
  * EAGAIN on RUN_SLOTS means no thread ran and a later group may retry. */
+
+/* RUN_EPOCH uses the RUN_SLOTS request. Each carrier can park at an IPC
+ * boundary without cancelling the others. The reply contains all results,
+ * then one window per result, then the single VM promotion journal. The
+ * Linux monotonic intervals include preemption and signal handling. */
+enum {
+    ILEMU_A32_SLOT_CHECKPOINT = 0,
+    ILEMU_A32_SLOT_PARKED = 1,
+    ILEMU_A32_SLOT_BARRIER = 2,
+    ILEMU_A32_SLOT_INTERRUPTED = 3,
+};
+
+typedef struct {
+    uint64_t entered_ns;
+    uint64_t stopped_ns;
+    uint32_t stop;
+    uint32_t reserved;
+} IlemuA32SlotWindow;
 
 /* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN
  * body and, for MAP_DATA, one page of bytes. An error with the outer opcode

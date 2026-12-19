@@ -14,11 +14,10 @@ namespace ilemu::execution {
 // One address-space owner can lend additional runnable register contexts to
 // its native helper. Each peer stops before the owner publishes guest memory.
 // Only the runtime may publish mutable kernel state.
+struct NativeDispatch;
 struct NativePeer {
     CpuThreadState state;
-    bool background = false;
-    std::uint32_t slot = 0;
-    KernelEntry* entry = nullptr;
+    NativeDispatch* lane;
     enum class Stop { NotEntered, RetryInstruction, Svc, Timeout, Breakpoint, Undefined };
     Stop stop = Stop::NotEntered;
     std::uint32_t svc = 0;
@@ -45,6 +44,13 @@ struct NativeDispatch {
     unsigned concurrent_slots = 0;
     unsigned svc_exits = 0;
     bool watchdog_expired = false;
+    bool interrupted = false;
+    std::uint64_t window_ns = 0;
+    // Aggregates on the VM owner, set only for a negotiated group.
+    std::uint64_t overlap_ns = 0;
+    unsigned parked = 0;
+    bool svc_barrier = false;
+    bool fault_barrier = false;
     NativeTurnTiming* timing = nullptr;
     KernelEntry entry;
 };

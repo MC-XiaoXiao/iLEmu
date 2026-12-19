@@ -230,7 +230,7 @@ int main(int argc, char** argv)
     session.sync_layout();
     assert(session.clear_ranges_.empty());
     session.remember_clear(base, page);
-    if (runner.kernel_entry_supported_ && runner.svc_clock_supported_) {
+    if (runner.epoch_supported_ && runner.svc_clock_supported_) {
         // svc #0x80; subs r2, #1; bne start; mvn ip, #30; svc #0x80
         const unsigned queries[] { svc, 0xe2522001, 0x1afffffc, 0xe3e0c01e, svc };
         std::memcpy(code.data(), queries, sizeof(queries));
@@ -251,6 +251,41 @@ int main(int argc, char** argv)
         assert(time.fast_traps == 128 && time.unix_calls == 0);
         assert(time.state.regs[0] || time.state.regs[1]);
         std::puts("PASS immutable identity and clock bursts, exact counter limit");
+    }
+    if (runner.epoch_supported_) {
+        // One slot parks at mach_msg. A sibling finishes a counted loop and
+        // faults in a guarded store before reaching its own message boundary.
+        const unsigned mixed[] { svc, 0xe2522001, 0x1afffffd, 0xe5801000, svc,
+            0xe7f000f0, loop };
+        std::memcpy(code.data(), mixed, sizeof(mixed));
+        runner.push(base, code);
+        runner.map(data, ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD);
+        state.registers[12] = 0U - 31U;
+        auto peer = state;
+        peer.registers[15] = base + 4;
+        peer.registers[0] = data;
+        peer.registers[1] = 0x12345678;
+        peer.registers[2] = 100000;
+        states[1] = &peer;
+        assert(!runner.run_threads(states, background, std::array { 5U, 5U }, 100, result));
+        const std::array slots { 5U, 3U };
+        const auto group = runner.run_threads(states, background, slots, 100, result);
+        assert(group && group->windows.size() == 2 && group->dirty_count == 1);
+        assert(group->dirty_pages[0] == data && runner.pull(data)[0] == std::byte{0x78});
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& window = group->windows[i];
+            assert(window.entered_ns && window.stopped_ns >= window.entered_ns);
+            assert(window.stop == ILEMU_A32_SLOT_PARKED && result[i].reason == ILEMU_A32_SVC);
+        }
+        assert(result[1].state.regs[2] == 0 && result[1].state.regs[15] == base + 20);
+        state.registers[15] = base + 20;
+        peer.registers[15] = base + 24;
+        const auto trap = runner.run_threads(states, background, slots, 100, result);
+        assert(trap && result[0].reason == ILEMU_A32_FAULT && result[1].reason == ILEMU_A32_TIMEOUT);
+        assert(trap->windows[0].stop == ILEMU_A32_SLOT_BARRIER);
+        assert(trap->windows[1].stop == ILEMU_A32_SLOT_INTERRUPTED);
+        runner.unmap(data);
+        std::puts("PASS independent IPC stops, guarded write, fault barrier and duplicate slots");
     }
     assert(session.reset_for_exec() && session.clear_ranges_.empty());
     std::puts("PASS range MAP/PUSH, EEXIST eviction, FIND fallback, SMP new/reused slots, reset");

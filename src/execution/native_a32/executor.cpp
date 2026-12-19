@@ -178,6 +178,31 @@ std::uint32_t watchdog_ms(Clock::time_point deadline, Clock::time_point now)
         milliseconds { 1 }, NativeDispatch::max_watchdog).count());
 }
 
+// Sweep intervals in entry order. Count time with at least two active
+// slots once, even if three or more windows overlap. This measures the
+// execution envelope, including any descheduling by Linux.
+std::uint64_t overlapping_time(std::span<const IlemuA32SlotWindow> windows)
+{
+    std::array<const IlemuA32SlotWindow*, NativeDispatch::capacity> order;
+    unsigned count = 0;
+    for (const auto& window : windows)
+        if (window.entered_ns && window.stopped_ns > window.entered_ns)
+            order[count++] = &window;
+    auto active = std::span(order).first(count);
+    std::ranges::sort(active, {}, &IlemuA32SlotWindow::entered_ns);
+    std::uint64_t last = 0, counted = 0, total = 0;
+    for (const auto* window : active) {
+        const auto begin = std::max(window->entered_ns, counted);
+        const auto end = std::min(window->stopped_ns, last);
+        if (end > begin) {
+            total += end - begin;
+            counted = end;
+        }
+        last = std::max(last, window->stopped_ns);
+    }
+    return total;
+}
+
 std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
     RunnerSession& session, const CpuThreadState& leader, NativeDispatch& dispatch,
     std::uint32_t timeout_ms)
@@ -201,9 +226,9 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         if (!session.permits(peer.state.registers[15], NativeAccess::Execute))
             continue;
         participants[count] = &peer;
-        slots[count] = peer.slot;
+        slots[count] = peer.lane->slot;
         states[count] = &peer.state;
-        background[count++] = peer.background;
+        background[count++] = peer.lane->background;
     }
     if (count == 1)
         return {};
@@ -215,14 +240,34 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         timeout_ms, std::span(results).first(count));
     if (!outcome)
         return {};
-    for (const auto& result : std::span(results).first(count))
+    const auto group = std::span(results).first(count);
+    const bool legacy_interrupt = outcome->windows.empty() && std::ranges::any_of(group,
+        [](const auto& result) { return result.reason != ILEMU_A32_TIMEOUT; });
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& result = results[i];
+        auto& lane = i ? *participants[i]->lane : dispatch;
         dispatch.concurrent_slots = std::max<unsigned>(
             dispatch.concurrent_slots, result.concurrent_slots);
+        if (!outcome->windows.empty()) {
+            const auto& window = outcome->windows[i];
+            if (window.entered_ns && window.stopped_ns > window.entered_ns)
+                lane.window_ns = window.stopped_ns - window.entered_ns;
+            lane.interrupted = window.stop == ILEMU_A32_SLOT_INTERRUPTED;
+            dispatch.parked += window.stop == ILEMU_A32_SLOT_PARKED;
+            if (window.stop == ILEMU_A32_SLOT_BARRIER) {
+                dispatch.svc_barrier |= result.reason == ILEMU_A32_SVC;
+                dispatch.fault_barrier |= result.reason == ILEMU_A32_FAULT;
+            }
+        } else {
+            lane.interrupted = legacy_interrupt && result.reason == ILEMU_A32_TIMEOUT;
+        }
+        lane.watchdog_expired = result.reason == ILEMU_A32_TIMEOUT && !lane.interrupted;
+    }
+    dispatch.overlap_ns = overlapping_time(outcome->windows);
     for (std::size_t i = 1; i < count; ++i) {
         const auto& result = results[i];
         auto& peer = *participants[i];
-        if (peer.entry)
-            peer.entry->retire(result.unix_calls, result.fast_traps);
+        peer.lane->entry.retire(result.unix_calls, result.fast_traps);
         import_state(peer.state, result.state);
         peer.exception_pc = result.exception_pc;
         if (result.reason == ILEMU_A32_SVC) {
@@ -337,7 +382,7 @@ GuestExit run_guest(CpuThreadState& thread,
             return boundary;
         }
         if (result.reason == ILEMU_A32_TIMEOUT) {
-            if (auto* dispatch = NativeDispatchScope::current())
+            if (auto* dispatch = NativeDispatchScope::current(); dispatch && !dispatch->interrupted)
                 dispatch->watchdog_expired = true;
             const auto reason = checkpoint();
             return stopped(reason == StopReason::None

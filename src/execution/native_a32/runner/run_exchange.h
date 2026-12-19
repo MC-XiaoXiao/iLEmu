@@ -57,6 +57,7 @@ static inline uint8_t *sample_slot(IlemuA32RunExchange *frames)
 static inline bool is_run_frame(uint32_t opcode)
 {
     return opcode == ILEMU_A32_RUN_THREADS || opcode == ILEMU_A32_RUN_SLOTS ||
+        opcode == ILEMU_A32_RUN_EPOCH ||
         opcode == ILEMU_A32_RUN || opcode == ILEMU_A32_RUN_GUARDED ||
         opcode == ILEMU_A32_RUN_SVC_COPYOUT || opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED ||
         opcode == ILEMU_A32_RUN_SVC_RESULTS ||

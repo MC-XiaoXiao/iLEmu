@@ -168,7 +168,7 @@ public:
         peers_.clear();
         for (std::size_t i = 1; i < requests.size(); ++i)
             peers_.push_back({ requests[i]->cpu->capture_thread_state(),
-                dispatch_[i].background, dispatch_[i].slot, &dispatch_[i].entry });
+                &dispatch_[i] });
         // A group shares one immutable task view. Any peer requiring
         // signal delivery or observation disables it for the whole RUN.
         if (std::ranges::any_of(dispatch_, [](const auto& lane) { return !lane.entry.view; }))
@@ -182,18 +182,20 @@ public:
             ++parallel_host_batches_;
             ++shared_vm_batches_;
             overlapping_batches_ += dispatch.concurrent_slots > 1;
+            overlap_ns_ += dispatch.overlap_ns;
+            parked_ += dispatch.parked;
+            fault_barriers_ += dispatch.fault_barrier;
+            svc_barriers_ += dispatch.svc_barrier && !dispatch.fault_barrier;
+            for (const auto& lane : dispatch_) {
+                slot_ns_ += lane.window_ns;
+                interrupted_ += lane.interrupted;
+            }
             peak_overlap_ = std::max(peak_overlap_, dispatch.concurrent_slots);
             peak_threads_ = std::max(peak_threads_, dispatch.peers_run + 1);
         }
         // Restore the entire group before retrying anything. A slow pager,
         // stop request or error cannot discard another thread's retired SVC.
         using Stop = execution::NativePeer::Stop;
-        // A trap shortens all peer timers. Only a group that ran to
-        // completion provides evidence of sustained computation.
-        if (dispatch.peers_run && std::ranges::any_of(peers_, [](const auto& peer) {
-                return peer.stop != Stop::NotEntered && peer.stop != Stop::Timeout;
-            }))
-            dispatch.watchdog_expired = false;
         std::size_t first_retry = 0;
         std::size_t nearest = maximum_guest_threads;
         for (std::size_t i = 1; i < requests.size(); ++i) {
@@ -209,7 +211,6 @@ public:
                 performance_counters().record_svc();
                 continue;
             case Stop::Timeout:
-                dispatch_[i].watchdog_expired = dispatch.watchdog_expired;
                 request.result.host_yielded = true;
                 continue;
             case Stop::Breakpoint:
@@ -225,7 +226,7 @@ public:
                 break;
             }
             request.result.host_yielded = true;
-            const auto distance = (peer.slot + maximum_guest_threads -
+            const auto distance = (peer.lane->slot + maximum_guest_threads -
                 shared_vm->native_retry_slot) % maximum_guest_threads;
             if (distance < nearest) {
                 nearest = distance;
@@ -239,7 +240,7 @@ public:
         // retry per round and rotate that opportunity by Mach slot even when
         // the leader changes. All additional retries share the original limit.
         shared_vm->native_retry_slot =
-            (peers_[first_retry].slot + 1U) % maximum_guest_threads;
+            (peers_[first_retry].lane->slot + 1U) % maximum_guest_threads;
         for (std::size_t turn = 0; turn < peers_.size(); ++turn) {
             const auto index = (first_retry + turn) % peers_.size();
             const auto stop = peers_[index].stop;
@@ -363,6 +364,12 @@ public:
             " peak-threads=" + std::to_string(peak_threads_) +
             " overlapping-runs=" + std::to_string(overlapping_batches_) +
             " peak-overlap=" + std::to_string(peak_overlap_));
+        output_.marker("[native-a32] parked-ipc=" + std::to_string(parked_) +
+            " fault-barriers=" + std::to_string(fault_barriers_) +
+            " svc-barriers=" + std::to_string(svc_barriers_) +
+            " interrupted-slots=" + std::to_string(interrupted_) +
+            " slot-us=" + std::to_string(slot_ns_ / 1000) +
+            " overlap-us=" + std::to_string(overlap_ns_ / 1000));
         output_.marker("[native-a32] low-address-assisted-instructions=" +
             std::to_string(low_address_assisted_instructions_));
     }
@@ -471,6 +478,8 @@ private:
     unsigned peak_threads_ { 1 };
     unsigned peak_overlap_ { };
     std::uint64_t overlapping_batches_ { };
+    std::uint64_t slot_ns_ {}, overlap_ns_ {}, parked_ {}, interrupted_ {};
+    std::uint64_t fault_barriers_ {}, svc_barriers_ {};
     std::size_t peak_vms_ { 1 };
     std::uint64_t shared_vm_batches_ { };
     std::uint64_t unix_calls_ {}, fast_traps_ {}, service_calls_ {}, deferred_calls_ {};

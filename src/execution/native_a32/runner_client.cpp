@@ -489,6 +489,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
         confirms_thread_slot_ = (greeting.extensions & ILEMU_A32_EXT_CONFIRM_THREAD_SLOT) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
+        epoch_supported_ = thread_slots_supported_ && (greeting.extensions & ILEMU_A32_EXT_RUN_EPOCH);
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
@@ -1046,14 +1047,16 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     // Only a successful group reply proves all requested slots exist.
     if ((occupied & ~active_slots_).any())
         ++layout_generation_;
-    const auto opcode = thread_slots_supported_ ? ILEMU_A32_RUN_SLOTS : ILEMU_A32_RUN_THREADS;
+    const auto opcode = epoch_supported_ ? ILEMU_A32_RUN_EPOCH :
+        thread_slots_supported_ ? ILEMU_A32_RUN_SLOTS : ILEMU_A32_RUN_THREADS;
+    thread_windows_.resize(epoch_supported_ ? threads.size() : 0);
     const auto deadline = send_command(opcode, std::as_bytes(requests), {});
     IlemuA32Header header;
     try {
         header = receive_header(opcode, deadline);
     } catch (const RunnerResponseError& error) {
         // Only an explicit refusal before entry allows replay as a singleton.
-        if (opcode == ILEMU_A32_RUN_SLOTS && error.code().value() == EAGAIN)
+        if (thread_slots_supported_ && error.code().value() == EAGAIN)
             return std::nullopt;
         if (error.code().value() != ENOTSUP)
             throw;
@@ -1062,12 +1065,16 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     }
 
     RunOutcome outcome {};
-    if (header.payload_size < results.size_bytes())
+    auto windows = std::as_writable_bytes(std::span(thread_windows_));
+    const auto fixed = results.size_bytes() + windows.size();
+    if (header.payload_size < fixed)
         protocol_error("returned an incomplete thread group");
-    const auto dirty_bytes = header.payload_size - results.size_bytes();
+    const auto dirty_bytes = header.payload_size - fixed;
     if (dirty_bytes > sizeof(outcome.dirty_pages) || dirty_bytes % sizeof(std::uint32_t))
         protocol_error("returned an invalid thread group journal");
     receive_bytes(std::as_writable_bytes(results), deadline);
+    receive_bytes(windows, deadline);
+    outcome.windows = thread_windows_;
     receive_bytes(writable_bytes_of(outcome.dirty_pages).first(dirty_bytes), deadline);
     outcome.dirty_count = dirty_bytes / sizeof(std::uint32_t);
     active_slots_ |= occupied;
@@ -1515,13 +1522,14 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             std::memcpy(&header, pending.front().iov_base, sizeof(header));
             run = is_run_frame(header.opcode);
             push = header.opcode == ILEMU_A32_PUSH;
-            if (header.opcode == ILEMU_A32_RUN_SLOTS) {
+            if (header.opcode == ILEMU_A32_RUN_SLOTS || header.opcode == ILEMU_A32_RUN_EPOCH) {
                 // The reply can outgrow its slot before the request does.
                 // Keep the whole transaction on the stream in that case.
                 constexpr auto fixed = sizeof(IlemuA32Header) +
                     ILEMU_A32_MAX_DIRTY_PAGES * sizeof(std::uint32_t);
-                constexpr auto capacity = (sizeof(IlemuA32RunExchange::reply_bytes) - fixed) /
-                    sizeof(IlemuA32RunResult);
+                const auto stride = sizeof(IlemuA32RunResult) +
+                    (header.opcode == ILEMU_A32_RUN_EPOCH ? sizeof(IlemuA32SlotWindow) : 0);
+                const auto capacity = (sizeof(IlemuA32RunExchange::reply_bytes) - fixed) / stride;
                 stream_group = header.payload_size > capacity * sizeof(IlemuA32RunRequest);
             }
         }

@@ -80,6 +80,7 @@ struct Carrier {
     unsigned char host_regspace[sizeof(((ucontext_t *)0)->uc_regspace)];
     const IlemuA32RunRequest *request;
     IlemuA32RunResult *result;
+    IlemuA32SlotWindow *window;
     siginfo_t stop_info;
     mcontext_t stop_context;
 };
@@ -386,6 +387,9 @@ static void restore_host(const struct Carrier *carrier, ucontext_t *context)
     memcpy(context->uc_regspace, carrier->host_regspace, sizeof(carrier->host_regspace));
 }
 
+static bool read_monotonic(struct Carrier *carrier, uint64_t *now);
+static bool darwin_svc(const mcontext_t *context);
+
 static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct VfpContext *vfp)
 {
     set_registers(&context->uc_mcontext, &carrier->request->state);
@@ -403,7 +407,9 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         return false;
     }
     if (parallel_run) {
-        // Either the first stop sees this armed timer or the late entrant
+        if (carrier->window)
+            read_monotonic(carrier, &carrier->window->entered_ns);
+        // Either the first barrier sees this armed timer or the late entrant
         // sees the stop. Keep both publications in one total order.
         __atomic_store_n(&carrier->running, 1, __ATOMIC_SEQ_CST);
         const uint32_t active = __atomic_add_fetch(&active_slots, 1, __ATOMIC_RELAXED);
@@ -503,6 +509,17 @@ static void classify_stop(IlemuA32RunResult *result, int signal_number,
     result->fault_access = fault_access(result, context, signal_number, result->fault_address);
 }
 
+// Only identify the boundary here. Even a receive, timeout or signal has
+// no kernel effect until the VM owner joins this epoch. No copyin, change
+// to a mapping or exposure of the command pages is permitted on this path.
+static bool park_at_ipc(const mcontext_t *context)
+{
+    const uint32_t trap = 0U - context->arm_ip;
+    return ((trap >= 31 && trap <= 39) || // messages and semaphores
+            (trap >= 26 && trap <= 29) || // self and reply rights
+            trap == 20 || trap == 22 || trap == 23) && darwin_svc(context);
+}
+
 static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo_t *info,
                        ucontext_t *context, struct VfpContext *vfp, uint32_t guest_rw)
 {
@@ -515,8 +532,20 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
     if (parallel_run) {
         __atomic_sub_fetch(&active_slots, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&carrier->running, 0, __ATOMIC_SEQ_CST);
-        if (signal_number != TIMEOUT_SIGNAL)
+        IlemuA32SlotWindow *window = carrier->window;
+        if (window)
+            read_monotonic(carrier, &window->stopped_ns);
+        if (signal_number == TIMEOUT_SIGNAL) {
+            if (window && __atomic_load_n(&group_stopping, __ATOMIC_SEQ_CST))
+                window->stop = ILEMU_A32_SLOT_INTERRUPTED;
+        } else if (window && signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
+                   park_at_ipc(&context->uc_mcontext)) {
+            window->stop = ILEMU_A32_SLOT_PARKED;
+        } else {
+            if (window)
+                window->stop = ILEMU_A32_SLOT_BARRIER;
             interrupt_peers(carrier);
+        }
         // Decoding an SVC on execute-only code may temporarily change its
         // permissions. Do this on the owner after every guest has stopped.
         __builtin_memcpy_inline(&carrier->stop_info, info, sizeof(*info));
@@ -2003,7 +2032,9 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     // the ARM stack and touch only the prefix actually used by this VM.
     static IlemuA32RunRequest requests[ILEMU_A32_MAX_THREAD_SLOTS];
     static IlemuA32RunResult results[ILEMU_A32_MAX_THREAD_SLOTS];
-    const bool slots = header->opcode == ILEMU_A32_RUN_SLOTS;
+    static IlemuA32SlotWindow windows[ILEMU_A32_MAX_THREAD_SLOTS];
+    const bool epoch = header->opcode == ILEMU_A32_RUN_EPOCH;
+    const bool slots = epoch || header->opcode == ILEMU_A32_RUN_SLOTS;
     const size_t count = header->payload_size / sizeof(*requests);
     if (count < 2 || count > (slots ? ILEMU_A32_MAX_THREAD_SLOTS : ILEMU_A32_MAX_THREADS) ||
         count * sizeof(*requests) != header->payload_size ||
@@ -2035,6 +2066,8 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
         }
     }
     memset(results, 0, count * sizeof(*results));
+    const size_t window_bytes = epoch ? count * sizeof(*windows) : 0;
+    memset(windows, 0, window_bytes);
     begin_run(header->opcode);
     group_count = count;
     __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
@@ -2044,6 +2077,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
         struct Carrier *carrier = group_members[i];
         carrier->request = &requests[i];
         carrier->result = &results[i];
+        carrier->window = epoch ? &windows[i] : NULL;
         carrier->run_error = 0;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -2070,13 +2104,15 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
                       &carrier->stop_info, &carrier->stop_context);
         carrier->request = NULL;
         carrier->result = NULL;
+        carrier->window = NULL;
     }
 
     const size_t result_bytes = count * sizeof(*results);
     const size_t journal_bytes = (size_t)dirty_count * sizeof(uint32_t);
     memcpy(transfer, results, result_bytes);
-    memcpy(transfer + result_bytes, run_output.dirty_pages, journal_bytes);
-    reply(header->opcode, 0, transfer, result_bytes + journal_bytes);
+    memcpy(transfer + result_bytes, windows, window_bytes);
+    memcpy(transfer + result_bytes + window_bytes, run_output.dirty_pages, journal_bytes);
+    reply(header->opcode, 0, transfer, result_bytes + window_bytes + journal_bytes);
 }
 
 static bool valid_inline_request(uint32_t policy, uint32_t previous_page)
@@ -2660,7 +2696,8 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR |
-            (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY : 0) };
+            (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
+                ILEMU_A32_EXT_RUN_EPOCH : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
@@ -2714,6 +2751,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
             break;
         case ILEMU_A32_RUN_THREADS:
         case ILEMU_A32_RUN_SLOTS:
+        case ILEMU_A32_RUN_EPOCH:
             handle_threads(owner, &header);
             break;
         case ILEMU_A32_RUN_AFTER_CANONICAL:
