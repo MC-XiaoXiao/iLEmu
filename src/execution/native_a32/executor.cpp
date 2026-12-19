@@ -146,7 +146,7 @@ std::uint32_t watchdog_ms(Clock::time_point deadline)
     using namespace std::chrono;
     const auto remaining = deadline - Clock::now();
     return static_cast<std::uint32_t>(std::clamp(ceil<milliseconds>(remaining),
-        milliseconds { 1 }, milliseconds { 8 }).count());
+        milliseconds { 1 }, NativeDispatch::max_watchdog).count());
 }
 
 std::optional<native_a32::RunnerClient::RunOutcome> run_peers(

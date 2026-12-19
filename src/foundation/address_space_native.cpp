@@ -2,6 +2,7 @@
 
 #include "execution/native_memory.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/file_page_transform.hpp"
 #include "foundation/native_host_load_guard.hpp"
 #include "foundation/native_canonical_storage.hpp"
 #include "jit_backend_capabilities.hpp"
@@ -171,11 +172,17 @@ public:
             constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
             const bool demand_zero = (!page || (!page->backing && !page->instructions)) &&
                 translated_permissions(base, page) == rw && !memory_.find_file_mapping_locked(base);
-            if (demand_zero || (page && page->copy_may_observe_shared)) {
-                // Materialize an anonymous page on the actual store fault so
-                // its first snapshot can use private write guards. A COW page
-                // observing a shared writer must also detach before retrying.
-                // Only commit_dirty_page publishes the write.
+            // Resolve private COW on the actual store fault so the retry can
+            // use a guarded write and publish in the same RUN. Only the dirty
+            // journal commits the guest bytes. A mutable file must still see
+            // descriptor writes up to the normal three-way merge.
+            const bool private_cow = page && page->backing && !page->instructions &&
+                (page->file_cached || page->copy_on_write_possible) &&
+                !page->shared_writable && !page->file_writeback_capable &&
+                !page->backing->shared_write_tracking_enabled() &&
+                translated_permissions(base, page) == rw &&
+                !mutable_file_source(*page->backing);
+            if (demand_zero || private_cow || (page && page->copy_may_observe_shared)) {
                 auto* target = memory_.ensure_page_locked(base);
                 static_cast<void>(memory_.writable_backing_locked(*target, nullptr, true));
                 memory_.refresh_jit_page_locked(base);
@@ -242,9 +249,7 @@ public:
                 return {};
             // FilePageCache reflects descriptor writes into mutable resident
             // pages before COW, even when there is no writable guest alias.
-            const auto& file = backing.file_writeback_;
-            const bool mutable_file = file && !file->immutable_file_view && !file->immutable_snapshot;
-            if (shares_writes ? can_track_external_writes(backing) : mutable_file) {
+            if (shares_writes ? can_track_external_writes(backing) : mutable_file_source(backing)) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
                     std::memory_order_acquire);
@@ -274,12 +279,40 @@ public:
     std::optional<execution::NativePage> read_ahead_page(std::uint32_t first,
         std::uint32_t base, unsigned permissions, bool sequential) override
     {
-        if (permissions != unsigned(MemoryPermission::Read) || base <= first ||
-            base != native_page_base(base))
+        if (base <= first || base != native_page_base(base))
+            return {};
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        const auto* demand = sequential ? memory_.find_page_locked(first) : nullptr;
+        if (demand && has_writable_aliases(*demand)) {
+            // A client can scan a compositor surface through a read-only
+            // import, including a COW view. Only install read translations
+            // for resident neighbors with the same access and backing mode.
+            const auto region = memory_.vm_map_.region_at_or_after(first);
+            if (!region || region->address > first ||
+                (region->permissions != MemoryPermission::Read && region->permissions != rw) ||
+                std::uint64_t { base } + page_size > region->end)
+                return {};
+            const auto* page = memory_.find_page_locked(base);
+            if (!page || !page->backing || page->instructions ||
+                page->shared_writable != demand->shared_writable ||
+                page->copy_may_observe_shared != demand->copy_may_observe_shared ||
+                page->backing == demand->backing || page->file_writeback_capable ||
+                page->backing->file_backed() || page->backing->has_immutable_bytes() ||
+                memory_.find_file_mapping_locked(base))
+                return {};
+            const auto access = page->copy_may_observe_shared
+                ? MemoryPermission::Read : region->permissions;
+            if (unsigned(access) != permissions)
+                return {};
+            memory_.account_vm_access_locked(base, page_size, MemoryPermission::Read,
+                true, nullptr);
+            return mirror_page(base, true);
+        }
+        if (permissions != unsigned(MemoryPermission::Read))
             return {};
         const auto* mapping = memory_.find_file_mapping_locked(first);
         if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
-            mapping->needs_copy || mapping->transform || base >= mapping->end)
+            mapping->needs_copy || base >= mapping->end)
             return {};
         const auto region = memory_.vm_map_.region_at_or_after(first);
         if (!region || region->address > first || std::uint64_t { base } + page_size > region->end ||
@@ -307,7 +340,16 @@ public:
             return {};
         const auto count = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(page_size, mapping->backing->end_offset - offset));
-        auto cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        std::shared_ptr<GuestPageBacking> cached;
+        if (mapping->transform) {
+            // A raw cache hit is not a valid substitute for relocated bytes.
+            const auto& view = mapping->backing->immutable_file_view;
+            if (!view || count != page_size)
+                return {};
+            cached = mapping->transform->try_resident_page(*view, offset);
+        } else {
+            cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        }
         if (!cached || cached->shared_write_tracking_enabled())
             return {};
         return mirror_page(base, true, std::move(cached));
@@ -347,6 +389,12 @@ public:
     std::optional<std::uint64_t> tracked_write_generation() const noexcept override
     {
         return native_tracked_write_generation();
+    }
+
+    bool tracked_writes(std::uint64_t from, std::uint64_t to,
+        std::span<std::uint64_t> storage) const noexcept override
+    {
+        return native_tracked_writes(from, to, storage);
     }
 
     std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
@@ -592,6 +640,12 @@ private:
         constexpr std::uint32_t stl = 0xe180fc91U;
         if (std::memcmp(instruction, &str, sizeof(str)) == 0)
             std::memcpy(instruction, &stl, sizeof(stl));
+    }
+
+    static bool mutable_file_source(const GuestPageBacking& backing)
+    {
+        const auto& file = backing.file_writeback_;
+        return file && !file->immutable_file_view && !file->immutable_snapshot;
     }
 
     static bool can_track_external_writes(const GuestPageBacking& backing)

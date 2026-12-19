@@ -137,6 +137,7 @@ static struct RunOutput run_output;
 _Static_assert(offsetof(struct RunOutput, dirty_pages) == sizeof(IlemuA32RunResult),
                "RUN_GUARDED trailer layout");
 static volatile sig_atomic_t short_run_opcode;
+static volatile sig_atomic_t short_previous_count;
 static volatile sig_atomic_t svc_count;
 static volatile sig_atomic_t register_calls_enabled;
 static volatile sig_atomic_t register_count;
@@ -206,7 +207,7 @@ static bool read_all(void *buffer, size_t size)
     if (shared_request) {
         if (size > request_end - request_offset)
             finish(1);
-        expose_frame(request_end);
+        expose_frame(REQUEST_PAGE, request_end);
         memcpy(buffer, request_payload(exchange, request_end) + request_offset, size);
         request_offset += size;
         return true;
@@ -586,46 +587,129 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
     return bytes + sizeof(count);
 }
 
-// Chain clean RUNs with no pending page publication. The command loop
-// retains the final opcode for a slow exit, including a dirty stop.
+static int repair_run_page(const IlemuA32RunRepair *repair, const uint8_t *data, uint32_t data_size);
+static bool valid_inline_batch_request(size_t previous_count, const IlemuA32RunRepair *repair);
+static bool terminal_guest_stop(void);
+static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t count);
+
+// Snapshot and rearm a bounded dirty batch while the guest is stopped.
+// Larger replies keep the command loop's stream and full journal path.
 static bool next_shared_run(struct Carrier *carrier)
 {
-    if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply ||
-        request_offer != NO_OFFER || (shared_request && request_offset != request_end))
-        return false;
-    expose_frame(0);
-    if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+    if (!short_run_opcode || reply_bytes || streaming_reply || request_offer != NO_OFFER ||
+        (shared_request && request_offset != request_end))
         return false;
     const uint32_t opcode = (uint32_t)short_run_opcode;
-    const uint32_t extra = append_run_records(
-        exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result), opcode);
+    const uint32_t count = (uint32_t)dirty_count;
+    const size_t batch_limit = inline_limit(opcode);
+    const uint32_t inline_count = batch_limit && terminal_guest_stop()
+        ? count + (uint32_t)short_previous_count : 0;
+    if (inline_count > ILEMU_A32_MAX_READ_AHEAD || inline_count > batch_limit)
+        return false;
+    // A missing code or read page usually comes back with the next RUN.
+    // Open the request side with the slot words while the guest is stopped.
+    const IlemuA32RunResult *result = &run_output.result;
+    if (result->reason == ILEMU_A32_FAULT && result->signal_number == SIGSEGV &&
+        result->fault_access != ILEMU_A32_ACCESS_WRITE && !page_flags(result->fault_address))
+        expose_frame(REQUEST_PAGE, ILEMU_A32_PAGE_SIZE);
+    else
+        expose_frame(REPLY_PAGE, inline_count * sizeof(IlemuA32InlineDirtyPage));
+    if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+        return false;
+    uint8_t *records = exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result);
+    // Previously granted pages are already known to the parent. Only
+    // newly promoted addresses appear in the journal, even on a retry.
+    for (uint32_t i = 0; i < count; ++i)
+        __builtin_memcpy_inline(records + i * sizeof(uint32_t), &run_output.dirty_pages[i],
+                                sizeof(uint32_t));
+    const uint32_t bytes_written = count * sizeof(uint32_t);
+    uint32_t extra = bytes_written + append_run_records(records + bytes_written, opcode);
+    if (inline_count) {
+        // Previous grants and newly promoted guards are disjoint. Keep
+        // their wire order without allocating or copying a combined list.
+        const uint32_t prior = inline_count - count;
+        if (prior)
+            capture_inline_pages(records + extra, run_request.inline_data.previous_pages, prior);
+        if (count)
+            capture_inline_pages(records + extra + prior * sizeof(IlemuA32InlineDirtyPage),
+                                 run_output.dirty_pages, count);
+        extra += inline_count * sizeof(IlemuA32InlineDirtyPage);
+    }
     const IlemuA32Header response = {
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode, sizeof(run_output.result) + extra, 0,
     };
-    // A late withdrawal leaves the new request offer to the ordinary reply path.
     offer_next_request();
     __builtin_memcpy_inline(exchange->reply_bytes, &response, sizeof(response));
     __builtin_memcpy_inline(exchange->reply_bytes + sizeof(response), &run_output.result,
                             sizeof(run_output.result));
-    if (!publish_reply(sizeof(response) + response.payload_size))
+    if (!publish_reply(sizeof(response) + response.payload_size)) {
+        // The client withdrew its offer during the copy. Send the already
+        // committed result exactly once, without rearming the guard again.
+        struct iovec part = { exchange->reply_bytes, sizeof(response) + response.payload_size };
+        write_stream(&part, 1);
+        carrier->phase = REPLIED;
         return false;
+    }
 
     carrier->phase = REPLIED;
     receive_next_frame();
     IlemuA32Header header;
-    if (!shared_request || request_end < sizeof(header) + sizeof(run_request.run) ||
-        request_end > sizeof(header) + sizeof(run_request))
+    if (!shared_request || request_end < sizeof(header) + sizeof(run_request.run))
         return false;
+    expose_frame(REQUEST_PAGE, request_end);
     const uint8_t *bytes = request_payload(exchange, request_end);
     __builtin_memcpy_inline(&header, bytes, sizeof(header));
     if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
         header.status || header.payload_size != request_end - sizeof(header))
         return false;
 
-    // Leave page lists, repairs and malformed requests for the full parser.
-    const size_t extra_bytes = header.payload_size - sizeof(run_request.run);
-    const uint8_t *tail = bytes + sizeof(header) + sizeof(run_request.run);
-    if (header.opcode == ILEMU_A32_RUN_REGISTER_CALLS) {
+    const uint8_t *request = bytes + sizeof(header);
+    size_t extra_bytes = header.payload_size - sizeof(run_request.run);
+    uint32_t data_size = 0;
+    IlemuA32RunRepair repair;
+    const bool repairing = header.opcode == ILEMU_A32_RUN_AFTER_REPAIR;
+    if (repairing) {
+        // Leave the frame unconsumed until both the RUN and its repair
+        // have succeeded. The normal parser handles a rejected range.
+        if (extra_bytes < sizeof(repair))
+            return false;
+        __builtin_memcpy_inline(&repair, request, sizeof(repair));
+        request += sizeof(repair);
+        extra_bytes -= sizeof(repair);
+        if (repair.operation == ILEMU_A32_REPAIR_MAP_RANGE) {
+            uint32_t page_count;
+            if (extra_bytes < sizeof(page_count))
+                return false;
+            __builtin_memcpy_inline(&page_count, request, sizeof(page_count));
+            if (page_count < 2 || page_count > ILEMU_A32_MAX_READ_AHEAD)
+                return false;
+            request += sizeof(page_count);
+            extra_bytes -= sizeof(page_count);
+            data_size = page_count * ILEMU_A32_PAGE_SIZE;
+        } else if (repair.operation == ILEMU_A32_REPAIR_MAP_DATA) {
+            data_size = ILEMU_A32_PAGE_SIZE;
+        } else if (repair.operation != ILEMU_A32_REPAIR_MAP_ZERO &&
+                   repair.operation != ILEMU_A32_REPAIR_PROTECT) {
+            return false;
+        }
+        if (extra_bytes < data_size ||
+            (repair.run_opcode != ILEMU_A32_RUN_GUARDED && !inline_limit(repair.run_opcode)))
+            return false;
+        header.opcode = repair.run_opcode;
+        extra_bytes -= data_size;
+    }
+    const uint8_t *tail = request + sizeof(run_request.run);
+    const size_t limit = inline_limit(header.opcode);
+    const size_t previous_count = limit ? extra_bytes / sizeof(uint32_t) : 0;
+    if (limit) {
+        if (extra_bytes % sizeof(uint32_t) || previous_count > limit)
+            return false;
+        for (size_t i = 0; i < previous_count; ++i)
+            __builtin_memcpy_inline(&run_request.inline_data.previous_pages[i],
+                                    tail + i * sizeof(uint32_t), sizeof(uint32_t));
+        if (!valid_inline_batch_request(previous_count, repairing ? &repair : NULL))
+            return false;
+    } else if (header.opcode == ILEMU_A32_RUN_REGISTER_CALLS) {
         if (extra_bytes != sizeof(run_request.inline_data.entries))
             return false;
         __builtin_memcpy_inline(run_request.inline_data.entries, tail, sizeof(run_request.inline_data.entries));
@@ -646,19 +730,26 @@ static bool next_shared_run(struct Carrier *carrier)
             return false;
         __builtin_memcpy_inline(&run_request.inline_data.copyout_value, tail, sizeof(uint32_t));
     } else if (extra_bytes || (header.opcode != ILEMU_A32_RUN &&
-                   header.opcode != ILEMU_A32_RUN_GUARDED && !inline_limit(header.opcode))) {
+                   header.opcode != ILEMU_A32_RUN_GUARDED)) {
         return false;
     }
     const uint32_t previous = run_request.run.reserved;
-    __builtin_memcpy_inline(&run_request.run, bytes + sizeof(header), sizeof(run_request.run));
+    __builtin_memcpy_inline(&run_request.run, request, sizeof(run_request.run));
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
     if (run_request.run.reserved != previous || (previous >> 1) != (uint32_t)(carrier - carriers) ||
-        !valid_run_state(&run_request.run) ||
-        !(page_flags(run_request.run.state.regs[15]) & ILEMU_A32_EXEC))
+        !valid_run_state(&run_request.run))
+        return false;
+    const uint32_t pc = run_request.run.state.regs[15];
+    if (!(page_flags(pc) & ILEMU_A32_EXEC) &&
+        !(repairing && (repair.protection & ILEMU_A32_EXEC) &&
+          repair.base == (pc & ~(ILEMU_A32_PAGE_SIZE - 1U))))
+        return false;
+    if (repairing && repair_run_page(&repair, tail + extra_bytes, data_size))
         return false;
 
     request_offset = request_end;
+    short_previous_count = (sig_atomic_t)previous_count;
     short_run_opcode = (sig_atomic_t)header.opcode;
     begin_run(header.opcode);
     // stop_guest overwrites the complete register state before publication.
@@ -828,11 +919,11 @@ static bool sample_svc(mcontext_t *context)
     // Reuse only the protected middle page during a serial trap. Never
     // leave the exchange mapped on return to guest instructions.
     _Static_assert(__atomic_always_lock_free(1, 0), "sample flag");
-    _Static_assert(ILEMU_A32_PAGE_SIZE + 12 + sizeof(IlemuA32Header) +
+    _Static_assert(ILEMU_A32_SLOT_EXTENSION + 12 + sizeof(IlemuA32Header) +
         sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
     if (!exchange_active || parallel_run)
         return false;
-    expose_frame(0);
+    expose_frame(CONTROL_PAGE, 0);
     bool accepted = false;
     if (frame_state(&exchange->reply) == ILEMU_A32_LISTENING) {
         uint8_t *slot = sample_slot(exchange);
@@ -1221,6 +1312,14 @@ static bool valid_range(const IlemuA32Range *range)
         (uint64_t)range->address + range->size <= UINT32_MAX;
 }
 
+// Range repairs can run with guest TLS, including their rollback. Prevent
+// the compiler from turning a variable-length flag fill into a libc call.
+static void fill_page_flags(volatile uint8_t *flags, size_t count, uint8_t value)
+{
+    for (size_t i = 0; i < count; ++i)
+        flags[i] = value;
+}
+
 static int map_range(const IlemuA32Range *range)
 {
     const long mapped = runner_syscall(__NR_mmap2, range->address, range->size,
@@ -1242,8 +1341,8 @@ static int map_range(const IlemuA32Range *range)
         }
         return EADDRNOTAVAIL;
     }
-    memset(&pages[range->address / ILEMU_A32_PAGE_SIZE], GUEST_MAPPED | range->protection,
-           range->size / ILEMU_A32_PAGE_SIZE);
+    uint8_t *flags = &pages[range->address / ILEMU_A32_PAGE_SIZE];
+    fill_page_flags(flags, range->size / ILEMU_A32_PAGE_SIZE, GUEST_MAPPED | range->protection);
     return 0;
 }
 
@@ -1533,7 +1632,7 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
     if (status < 0)
         return syscall_error(status);
     if (unmap) {
-        memset(flags, 0, count);
+        fill_page_flags(flags, count, 0);
     } else {
         for (size_t i = 0; i < count; ++i)
             flags[i] = (flags[i] & GUEST_DATA_ALIAS) | GUEST_MAPPED | range->protection;
@@ -1574,7 +1673,7 @@ static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
 
 // Only for fresh private mirrors. Never expose the temporary RW/NX mapping
 // to a guest or acknowledge a failed final protection with a partial range.
-static int map_data(const IlemuA32Range *range)
+static int map_data(const IlemuA32Range *range, const uint8_t *data)
 {
     // A journaled RW/NX grant already has the protection needed to fill
     // the mirror. Keep its tracking bits and avoid a redundant mprotect.
@@ -1584,7 +1683,9 @@ static int map_data(const IlemuA32Range *range)
     int error = map_range(&writable);
     if (error)
         return error;
-    memcpy((void *)(uintptr_t)range->address, transfer, range->size);
+    for (uint32_t offset = 0; offset < range->size; offset += ILEMU_A32_PAGE_SIZE)
+        __builtin_memcpy_inline((void *)(uintptr_t)(range->address + offset),
+                                data + offset, ILEMU_A32_PAGE_SIZE);
     if (range->protection != writable.protection)
         error = change_range(range, ILEMU_A32_PROTECT);
     if (error && change_range(range, ILEMU_A32_UNMAP))
@@ -1634,7 +1735,7 @@ static void handle_range(const IlemuA32Header *header)
         }
         if (!error) {
             if (map)
-                error = initialize ? map_data(&range) : map_range(&range);
+                error = initialize ? map_data(&range, transfer) : map_range(&range);
             else if (opcode == ILEMU_A32_UNMAP || opcode == ILEMU_A32_PROTECT)
                 error = change_range(&range, opcode);
             else {
@@ -1951,11 +2052,14 @@ static bool valid_inline_request(uint32_t policy, uint32_t previous_page)
         (flags == PRIVATE_RW_PAGE || flags == (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE));
 }
 
-static bool valid_inline_batch_request(size_t previous_count)
+static bool valid_inline_batch_request(size_t previous_count, const IlemuA32RunRepair *repair)
 {
     const uint32_t *pages = run_request.inline_data.previous_pages;
     for (size_t i = 0; i < previous_count; ++i) {
-        const uint8_t flags = page_flags(pages[i]);
+        // A first store can include its own pending grant. Validate against
+        // the proposed flags, then require repair_run_page to install them.
+        const uint32_t flags = repair && pages[i] == repair->base
+            ? GUEST_MAPPED | repair->protection : page_flags(pages[i]);
         if ((pages[i] & (ILEMU_A32_PAGE_SIZE - 1)) != 0 ||
             (flags != PRIVATE_RW_PAGE && flags != TRACKED_RW_PAGE))
             return false;
@@ -1992,19 +2096,18 @@ static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error)
         *flags = *flags == TRACKED_RW_PAGE ? TRACKED_RO_PAGE : PRIVATE_RO_PAGE;
     }
     const uint32_t fields[] = { base, (uint32_t)error };
-    memcpy(dirty_page, fields, sizeof(fields));
+    __builtin_memcpy_inline(dirty_page, fields, sizeof(fields));
 }
 
-static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint32_t *bases, size_t count)
+// Also called with guest TLS installed. Use only inline copies and raw syscalls.
+static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t count)
 {
-    memcpy(transfer, &run_output, result_size);
     const size_t stride = sizeof(IlemuA32InlineDirtyPage);
-    uint8_t *records = transfer + result_size;
     // Snapshot every page before changing any of its protections. A failed
     // guard rearm still returns all bytes and an individual result per page.
     for (size_t i = 0; i < count; ++i)
-        memcpy(records + i * stride + offsetof(IlemuA32InlineDirtyPage, bytes),
-               (const void *)(uintptr_t)bases[i], ILEMU_A32_PAGE_SIZE);
+        __builtin_memcpy_inline(records + i * stride + offsetof(IlemuA32InlineDirtyPage, bytes),
+                                (const void *)(uintptr_t)bases[i], ILEMU_A32_PAGE_SIZE);
     for (size_t first = 0; first < count;) {
         size_t end = first + 1;
         while (end < count && bases[end] == (uint64_t)bases[end - 1] + ILEMU_A32_PAGE_SIZE)
@@ -2020,7 +2123,13 @@ static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint
         }
         first = end;
     }
-    reply(opcode, 0, transfer, result_size + (uint32_t)(count * stride));
+}
+
+static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint32_t *bases, size_t count)
+{
+    memcpy(transfer, &run_output, result_size);
+    capture_inline_pages(transfer + result_size, bases, count);
+    reply(opcode, 0, transfer, result_size + (uint32_t)(count * sizeof(IlemuA32InlineDirtyPage)));
 }
 
 static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, size_t limit)
@@ -2033,7 +2142,7 @@ static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, si
     return count;
 }
 
-static int repair_run_page(const IlemuA32RunRepair *repair, uint32_t data_size)
+static int repair_run_page(const IlemuA32RunRepair *repair, const uint8_t *data, uint32_t data_size)
 {
     const IlemuA32Range range = { repair->base, data_size ? data_size : ILEMU_A32_PAGE_SIZE,
                                   repair->protection };
@@ -2062,7 +2171,7 @@ static int repair_run_page(const IlemuA32RunRepair *repair, uint32_t data_size)
         range.protection != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
         return EINVAL;
 
-    return data_size ? map_data(&range) : map_range(&range);
+    return data_size ? map_data(&range, data) : map_range(&range);
 }
 
 static uint32_t pending_opcode;
@@ -2107,7 +2216,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     } else if (repair) {
         if (data_size && !read_all(transfer, data_size))
             finish(1);
-        const int error = repair_run_page(repair, data_size);
+        const int error = repair_run_page(repair, transfer, data_size);
         if (error) {
             reply(ILEMU_A32_RUN_AFTER_REPAIR, error, NULL, 0);
             return;
@@ -2118,7 +2227,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     const uint32_t policy = single_inline ? run_request.inline_data.single.policy : 0;
     const uint32_t previous_page = single_inline ? run_request.inline_data.single.previous_page : 0;
     if ((single_inline && !valid_inline_request(policy, previous_page)) ||
-        (batch_limit && !valid_inline_batch_request(previous_count))) {
+        (batch_limit && !valid_inline_batch_request(previous_count, NULL))) {
         reply(header->opcode, EINVAL, NULL, 0);
         return;
     }
@@ -2169,8 +2278,8 @@ static void resume_run(struct Carrier *carrier)
     carrier->result = &run_output.result;
     begin_run(pending_opcode);
     carrier->run_error = 0;
-    short_run_opcode = exchange_active && !single_inline && !previous_count
-        ? (sig_atomic_t)pending_opcode : 0;
+    short_previous_count = (sig_atomic_t)previous_count;
+    short_run_opcode = exchange_active && !single_inline ? (sig_atomic_t)pending_opcode : 0;
     apply_policy(carrier, run_request.run.reserved & 1U);
     seal_exchange();
     carrier->phase = ENTERING;
@@ -2187,15 +2296,15 @@ static void resume_run(struct Carrier *carrier)
         error = EIO;
     carrier->phase = IDLE;
 
-    // A direct re-entry may have selected a different response format. A
-    // request with previous pages or an explicit page policy never chains.
+    // Direct re-entry can change both the response format and the list
+    // of granted pages. The explicit single-page policy never chains.
     const uint32_t opcode = short_run_opcode ? (uint32_t)short_run_opcode : pending_opcode;
     const size_t limit = inline_limit(opcode);
     uint32_t size = sizeof(run_output.result) + (uint32_t)dirty_count * sizeof(uint32_t);
     size += append_run_records((uint8_t *)&run_output + size, opcode);
     if (!error && limit) {
         uint32_t bases[ILEMU_A32_MAX_INLINE_PAGES_V2];
-        const size_t count = inline_batch_to_publish(bases, previous_count, limit);
+        const size_t count = inline_batch_to_publish(bases, (size_t)short_previous_count, limit);
         if (count != 0) {
             reply_inline_pages(opcode, size, bases, count);
             return;

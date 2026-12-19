@@ -252,8 +252,12 @@ void OpenGlesHle::finish_guest_call(UserlandHleCall& call)
 
 void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
 {
+    // GLI dispatch has no ARM queue to publish. Recheck the observation
+    // under the memory lock before touching a live header.
+    if (!guest_ || !guest_->mapping.valid() || !guest_->records.empty())
+        return;
     const AddressSpace::ExclusiveAccess access { memory };
-    if (!guest_ || !guest_->mapping.valid() || !guest_->records.empty() ||
+    if (!guest_->mapping.valid() ||
         memory.read32(guest_->data + offsetof(Header, publication_busy)) != 0U)
         return;
     // Only overwrite the shadow when all published setters have been applied.

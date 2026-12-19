@@ -10,6 +10,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1228.15.4/bsd/sys/mount.h
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/kern/syscall_sw.c
 
+#include "execution/native_dispatch.hpp"
 #include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
 #include "foundation/host_file_mapping.hpp"
@@ -1261,6 +1262,11 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     install_commpage();
     hid_event_system_hle_.reset(process_.pid);
     iokit_method_hle_.reset();
+    // The probe belongs to the replaced address space. In particular,
+    // xpcproxy may already have mapped the shared region before exec.
+    dyld_shared_cache_attempted_ = false;
+    dyld_shared_cache_path_.clear();
+    dyld_shared_cache_.reset();
     userland_hle_.reset_mappings();
     darwin_notify_state_hle_.reset();
     core_audio_hle_.reset();
@@ -5376,10 +5382,19 @@ void CompatibilityKernel::inherit_process_state(
 bool CompatibilityKernel::can_batch_svc(const Cpu& cpu) const
 {
     const auto processor = cpu.processor_id();
-    return cpu.accepts_svc_offers() && virtual_processor_count_ == 1U &&
+    // The native executor offers a continuation only during an immediate
+    // SVC on the control owner. Multi-thread slices defer every SVC until
+    // the whole group has stopped, regardless of the virtual CPU count.
+    // Leave one full runner watchdog interval before a periodic PC sample.
+    // An enabled sampler need not exclude the entire one-second period.
+    constexpr std::chrono::nanoseconds watchdog = execution::NativeDispatch::max_watchdog;
+    return cpu.accepts_svc_offers() &&
+        (virtual_processor_count_ == 1U || native_thread_execution_) &&
         !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
         pending_thread_aborts_.empty() && shared_state_->file_io.empty() &&
-        !shared_state_->microstackshots.enabled() && !userland_hle_.has_deferred_guest_calls();
+        !userland_hle_.has_deferred_guest_calls() &&
+        !shared_state_->microstackshots.sample_due_within(
+            shared_state_->clock.now(), watchdog.count());
 }
 
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)

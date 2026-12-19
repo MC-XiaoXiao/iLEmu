@@ -220,8 +220,18 @@ void OpenGlesHle::enter_graphics_call(
     // them would reorder interleaved setters when the next call drains both.
     // A temporary context switch keeps the mapping. Permanent disarm
     // releases it after draining the owner and clearing the guest header.
-    if (!call.has_pending_completion() && !sync_lease_ &&
-        renderer_lifetime_->active() && !dispatch_hle_->uses_context_first_dispatch())
+    if (call.has_pending_completion() || sync_lease_ ||
+        !retired_guest_programs_.empty() || !renderer_lifetime_->active() ||
+        (dispatch_hle_->uses_context_first_dispatch() && !call.prefix_argument(0)))
+        return;
+    const auto* context = current_context(call);
+    if (!context)
+        return;
+    // Releasing the last binding of a deleted program can suspend for a
+    // renderer erase. Other pending programs retain their existing bindings
+    // throughout the single-context batch, which cannot delete objects.
+    const auto* bound = programs_.program(context->current_program);
+    if (!bound || !bound->delete_pending)
         call.allow_register_calls();
 }
 

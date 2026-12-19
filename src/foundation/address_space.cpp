@@ -2178,16 +2178,22 @@ bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
     std::uint32_t byte_count)
 {
     const bool shared = mapping.mode != PageMappingMode::CopyOnWrite;
-    auto backing = mapping.cache->load_page(
-        mapping.backing, file_offset, byte_count, shared);
-    // Only publish fully initialized resident bytes to the ordinary read and
-    // JIT fast paths. Shared mappings reuse the same page-in path.
-    backing->materialize();
-    if (mapping.transform) {
-        backing = mapping.transform->apply(
-            *mapping.cache, std::move(backing), file_offset);
-        if (!backing)
-            return false;
+    std::shared_ptr<GuestPageBacking> backing;
+    if (mapping.transform && mapping.backing->immutable_file_view && byte_count == page_size)
+        backing = mapping.transform->try_resident_page(
+            *mapping.backing->immutable_file_view, file_offset);
+    if (!backing) {
+        backing = mapping.cache->load_page(
+            mapping.backing, file_offset, byte_count, shared);
+        // Only publish fully initialized resident bytes to the ordinary read
+        // and JIT fast paths. Shared mappings use the same page-in path.
+        backing->materialize();
+        if (mapping.transform) {
+            backing = mapping.transform->apply(
+                *mapping.cache, std::move(backing), file_offset);
+            if (!backing)
+                return false;
+        }
     }
     if (!page.backing)
         record_resident_page_locked();

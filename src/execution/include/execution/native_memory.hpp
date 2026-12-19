@@ -16,7 +16,7 @@ namespace ilemu::execution {
 constexpr std::size_t native_page_size = 4096;
 // Leave room for long-lived compositors as applications come and go.
 // This is a per-VM ceiling. Storage is allocated one arena at a time.
-constexpr std::size_t native_canonical_arena_count = 16;
+constexpr std::size_t native_canonical_arena_count = 48;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -216,6 +216,10 @@ public:
     {
         return {};
     }
+    // When available, report one NativePage::storage identity per token
+    // publication in (from, to]. An incomplete history requires a full scan.
+    virtual bool tracked_writes(std::uint64_t, std::uint64_t,
+        std::span<std::uint64_t>) const noexcept { return false; }
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,

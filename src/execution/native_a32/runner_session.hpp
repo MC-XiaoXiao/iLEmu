@@ -508,8 +508,10 @@ public:
         }
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
-        if (access == NativeAccess::Read && base >= low_address_limit &&
-            !result.page->shared_storage && !alias &&
+        if (access == NativeAccess::Read && base >= low_address_limit && !alias &&
+            ((permissions == ILEMU_A32_READ &&
+                 (!result.page->shared_storage || result.page->external_write_token)) ||
+                permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD)) &&
             try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
         const bool needs_data = result.page->bytes != zero_page;
@@ -889,8 +891,25 @@ private:
     // Reserve the bounded direct mappings for repeatedly published pages.
     static constexpr std::uint8_t required_writebacks = 4;
 
+    // Index file snapshots by their physical identity as well. Keep them
+    // after writable aliases of the same backing, out of alias promotion.
+    struct SharedKey {
+        std::uint64_t storage;
+        bool private_file;
+        std::uint32_t base;
+
+        auto operator<=>(const SharedKey&) const = default;
+        bool aliases(std::uint64_t id) const { return !private_file && storage == id; }
+    };
+
+    static SharedKey shared_key(const NativePage& page, std::uint32_t base)
+    {
+        return { page.shared_storage ? page.shared_storage : page.storage,
+            !page.shared_storage, base };
+    }
+
     struct SharedPage {
-        std::pair<std::uint64_t, std::uint32_t> key;
+        SharedKey key;
         MirrorPageMap::iterator page;
         const std::atomic<std::uint64_t>* write_token;
         std::uint64_t write_generation;
@@ -1041,12 +1060,18 @@ private:
             const auto bytes = static_cast<std::uint32_t>((end - i) * native_page_size);
             runner.unmap(revoked[i], bytes);
             remember_clear(revoked[i], bytes);
+            // A bulk revocation (for example, sharing a surface) can
+            // invalidate hundreds of pages that the process never reads
+            // again. Once unmapped, let the next access take a fresh
+            // snapshot under its own lease. Keep isolated hot pages warm.
+            const bool rebuild = end == i + 1;
             released_since_trim_ += end - i;
             for (; i < end; ++i) {
                 const auto base = revoked[i];
                 canonical_pages_.erase(base);
                 recent_canonical(base) = base;
-                rebuild_canonical_mirror(memory, base);
+                if (rebuild)
+                    rebuild_canonical_mirror(memory, base);
             }
         }
         if (complete || canonical_pages_.empty()) {
@@ -1055,18 +1080,67 @@ private:
         }
     }
 
+    // Most writes between consecutive RUNs affect only one backing. Resolve
+    // a bounded delta through the alias index before touching scattered tokens.
+    // Save addresses, not iterators: replacement can reindex the same mapping.
+    bool changed_shared_pages(NativeMemoryLease& memory, std::uint64_t generation,
+        std::span<std::uint32_t>& changed)
+    {
+        if (!tracked_generation_ || shared_pages_.size() <= refresh_chunk)
+            return false;
+        const auto count = generation - *tracked_generation_;
+        std::array<std::uint64_t, refresh_chunk> ids;
+        if (count > ids.size())
+            return false;
+        auto writes = std::span { ids }.first(count);
+        if (!memory.tracked_writes(*tracked_generation_, generation, writes))
+            return false;
+        std::size_t size = 0;
+        std::size_t inspected = 0;
+        for (std::size_t i = 0; i < writes.size(); ++i) {
+            const auto id = writes[i];
+            if (std::ranges::find(writes.first(i), id) != writes.first(i).end())
+                continue;
+            for (auto it = find_shared_page({ id, false, 0 });
+                 it != shared_pages_.end() && it->key.storage == id; ++it) {
+                if (++inspected > changed.size())
+                    return false;
+                if (it->write_token->load(std::memory_order_acquire) != it->write_generation)
+                    changed[size++] = it->key.base;
+            }
+        }
+        changed = changed.first(size);
+        return true;
+    }
+
     StopReason refresh_shared_pages(NativeMemoryLease& memory, const auto& before_chunk)
     {
         const auto generation = memory.tracked_write_generation();
-        if (!shared_next_ && generation && generation == tracked_generation_ && !untracked_shared_pages_)
-            return StopReason::None;
+        if (!shared_next_ && generation && !untracked_shared_pages_) {
+            if (generation == tracked_generation_)
+                return StopReason::None;
+            std::array<std::uint32_t, refresh_chunk> bases;
+            std::span<std::uint32_t> changed { bases };
+            if (changed_shared_pages(memory, *generation, changed)) {
+                if (!changed.empty()) {
+                    if (const auto reason = before_chunk(); reason != StopReason::None)
+                        return reason;
+                    for (auto base : changed) {
+                        auto page = pages_.lower_bound(base);
+                        refresh_range(memory, page, std::uint64_t { base } + native_page_size);
+                    }
+                }
+                tracked_generation_ = generation;
+                return StopReason::None;
+            }
+        }
         // Save an ordered key, never an iterator into the mutable alias index.
         // A publication during a suspended scan requires another pass.
         do {
             if (!shared_next_)
                 shared_sample_ = generation;
             auto index = shared_next_ ? static_cast<std::size_t>(
-                find_shared_page(shared_next_->first, shared_next_->second) - shared_pages_.begin()) : 0;
+                find_shared_page(*shared_next_) - shared_pages_.begin()) : 0;
             while (index < shared_pages_.size()) {
                 if (const auto reason = before_chunk(); reason != StopReason::None) {
                     shared_next_ = shared_pages_[index].key;
@@ -1075,7 +1149,7 @@ private:
                     // entries in bounded chunks instead of restarting forever.
                     if ((!generation || untracked_shared_pages_) && !discard_untracked_) {
                         discard_untracked_ = true;
-                        shared_next_ = std::pair { 0ULL, 0U };
+                        shared_next_ = SharedKey {};
                     }
                     return reason;
                 }
@@ -1089,7 +1163,7 @@ private:
                     }
                     const auto key = shared.key;
                     auto page = shared.page;
-                    refresh_range(memory, page, std::uint64_t { key.second } + native_page_size, discard);
+                    refresh_range(memory, page, std::uint64_t { key.base } + native_page_size, discard);
                     if (index < shared_pages_.size() && shared_pages_[index].key == key)
                         ++index;
                 }
@@ -1240,9 +1314,23 @@ private:
             if (pages_.contains(next) || has_canonical_page(next))
                 break;
             auto page = memory.read_ahead_page(base, next, demand.permissions, sequential);
-            if (!page || page->shared_storage || page->permissions != demand.permissions ||
+            if (!page || page->permissions != demand.permissions ||
                 mirror_access(*page, {}).armed != armed)
                 break;
+            if (demand.shared_storage) {
+                // Each physical page must have a single guarded snapshot.
+                // A second VA needs the demand path's alias promotion.
+                const auto storage = page->shared_storage;
+                const auto peer = find_shared_page({ storage, false, 0 });
+                if (!storage || !page->external_write_token || storage == demand.shared_storage ||
+                    (peer != shared_pages_.end() && peer->key.aliases(storage)) ||
+                    std::ranges::any_of(read_ahead_, [storage](const auto& item) {
+                        return item.shared_storage == storage;
+                    }))
+                    break;
+            } else if (page->shared_storage) {
+                break;
+            }
             if (read_ahead_.empty()) {
                 read_ahead_.reserve(max_pages);
                 read_ahead_.push_back(demand);
@@ -1466,15 +1554,15 @@ private:
         bool has_peer = false, dirty = false;
         bool eligible = runner.supports_data_alias() && data_alias_eligible(base, snapshot);
         std::shared_ptr<DataAliasBacking> alias;
-        for (auto entry = find_shared_page(storage, 0);
-            entry != shared_pages_.end() && entry->key.first == storage; ++entry) {
+        for (auto entry = find_shared_page({ storage, false, 0 });
+            entry != shared_pages_.end() && entry->key.aliases(storage); ++entry) {
             dirty |= entry->page->second.dirty;
-            if (entry->key.second == base)
+            if (entry->key.base == base)
                 continue;
             has_peer = true;
             const auto& peer = entry->page->second;
             writable |= (peer.permissions & ILEMU_A32_WRITE) != 0;
-            eligible &= data_alias_eligible(entry->key.second, peer);
+            eligible &= data_alias_eligible(entry->key.base, peer);
             if (peer.alias)
                 alias = peer.alias;
         }
@@ -1501,11 +1589,11 @@ private:
             return ensure_data_alias(memory, base, snapshot);
         }
         alias = std::make_shared<DataAliasBacking>(snapshot.bytes);
-        for (auto entry = find_shared_page(storage, 0);
-            entry != shared_pages_.end() && entry->key.first == storage; ++entry) {
-            if (entry->key.second == base)
+        for (auto entry = find_shared_page({ storage, false, 0 });
+            entry != shared_pages_.end() && entry->key.aliases(storage); ++entry) {
+            if (entry->key.base == base)
                 continue;
-            const auto peer_base = entry->key.second;
+            const auto peer_base = entry->key.base;
             runner.unmap(peer_base);
             runner.map_data_alias(peer_base, alias->fd);
             entry->page->second.alias = alias;
@@ -1518,10 +1606,10 @@ private:
     {
         auto& backing = *mirror.alias;
         alias_writers_.clear();
-        for (auto entry = find_shared_page(mirror.shared_storage, 0);
-            entry != shared_pages_.end() && entry->key.first == mirror.shared_storage; ++entry) {
+        for (auto entry = find_shared_page({ mirror.shared_storage, false, 0 });
+            entry != shared_pages_.end() && entry->key.aliases(mirror.shared_storage); ++entry) {
             if (entry->page->second.dirty)
-                alias_writers_.push_back(entry->key.second);
+                alias_writers_.push_back(entry->key.base);
         }
         const auto base = alias_writers_.front();
         auto update = runner.pull_and_protect(base, mirror_access(pages_.at(base)).armed);
@@ -1544,9 +1632,9 @@ private:
         return update.protection_error;
     }
 
-    std::vector<SharedPage>::iterator find_shared_page(std::uint64_t storage, std::uint32_t base)
+    std::vector<SharedPage>::iterator find_shared_page(SharedKey key)
     {
-        return std::ranges::lower_bound(shared_pages_, std::pair { storage, base }, {}, &SharedPage::key);
+        return std::ranges::lower_bound(shared_pages_, key, {}, &SharedPage::key);
     }
 
     void erase_shared_page(MirrorPageMap::iterator page)
@@ -1555,7 +1643,7 @@ private:
             return;
         if (!page->second.external_write_token)
             --untracked_shared_pages_;
-        shared_pages_.erase(find_shared_page(page->second.shared_storage, page->first));
+        shared_pages_.erase(find_shared_page(shared_key(page->second, page->first)));
     }
 
     void update_shared_page(MirrorPageMap::iterator page)
@@ -1563,8 +1651,8 @@ private:
         const auto& snapshot = page->second;
         if (!snapshot.shared_storage && !snapshot.external_write_token)
             return;
-        const auto key = std::pair { snapshot.shared_storage, page->first };
-        const auto index = find_shared_page(key.first, key.second);
+        const auto key = shared_key(snapshot, page->first);
+        const auto index = find_shared_page(key);
         const SharedPage shared { key, page, snapshot.external_write_token.get(),
             snapshot.external_write_generation };
         if (index != shared_pages_.end() && index->key == key) {
@@ -1613,7 +1701,8 @@ private:
             runner.push(base, updated.bytes);
         }
         if (old.shared_storage != updated.shared_storage ||
-            (!old.shared_storage && old.external_write_token && !updated.external_write_token))
+            (!old.shared_storage && old.external_write_token &&
+                (!updated.external_write_token || old.storage != updated.storage)))
             erase_shared_page(page);
         if (old.storage != updated.storage || old.permissions != updated.permissions)
             old.writebacks = 0;
@@ -1667,7 +1756,7 @@ private:
     std::optional<std::uint32_t> full_next_;
     std::optional<std::uint32_t> range_next_;
     std::uint64_t range_end_ = 0;
-    std::optional<std::pair<std::uint64_t, std::uint32_t>> shared_next_;
+    std::optional<SharedKey> shared_next_;
     std::optional<std::uint64_t> shared_sample_;
     bool discard_untracked_ = false;
     std::size_t released_since_trim_ = 0;

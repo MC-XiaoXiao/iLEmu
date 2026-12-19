@@ -1271,7 +1271,11 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         [backend = state_->backend, packet = draw->packet,
             read_target = draw->read_target, renderer = std::move(renderer),
             surface = std::move(surface)](DisplayFrame&) {
-            if (!packet->textures.capture(renderer))
+            const bool share_images = renderer->program_target_api() ==
+                    GlesProgramTarget::Api::AndroidHardwareBuffer &&
+                renderer->program_target_identity() ==
+                    backend->renderer->program_target_identity();
+            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr))
                 return false;
             for (const auto& output : packet->draw.color_outputs) {
                 if (!renderer->read_surface(*output.surface, *output.frame) ||

@@ -66,6 +66,12 @@ struct GlesProgramDraw : GlesFragmentState {
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
+#if defined(__ANDROID__)
+    // Ordered, immutable copies for the 2D bank only. A texture name may
+    // occur on several units, all of which share the same captured image.
+    std::array<std::shared_ptr<GlesProgramTarget>,
+        gles_abi::programmable_texture_unit_count> sampled_images { };
+#endif
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
     std::vector<std::uint32_t> indices_u32;

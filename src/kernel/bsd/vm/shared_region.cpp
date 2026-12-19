@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -381,13 +382,17 @@ namespace {
     }
 
     [[nodiscard]] std::uint32_t cache_mapping_alignment(
-        const Mapping& mapping)
+        const Mapping& mapping, std::uint32_t slide)
     {
+        // ARM dyld rounds the signature to the cache's alignment before
+        // adding a possibly smaller, page-granular ASLR slide.
+        const auto address = mapping.address >= slide && page_aligned(slide)
+            ? mapping.address - slide : mapping.address;
         constexpr auto maximum_alignment = 16U * 1024U;
         auto alignment = AddressSpace::page_size;
         while (alignment < maximum_alignment) {
             const auto next_alignment = alignment * 2U;
-            if (mapping.address % next_alignment != 0U ||
+            if (address % next_alignment != 0U ||
                 mapping.size % next_alignment != 0U ||
                 mapping.file_offset % next_alignment != 0U) {
                 break;
@@ -398,14 +403,14 @@ namespace {
     }
 
     [[nodiscard]] bool fits_cache_mapping_file_range(const Mapping& mapping,
-        std::uintmax_t file_size)
+        std::uintmax_t file_size, std::uint32_t slide)
     {
         if (mapping.file_offset > file_size)
             return false;
         const auto available = file_size - mapping.file_offset;
         if (mapping.size <= available)
             return true;
-        const auto alignment = cache_mapping_alignment(mapping);
+        const auto alignment = cache_mapping_alignment(mapping, slide);
         const auto remainder = available % alignment;
         const auto padding = remainder == 0U ? 0U : alignment - remainder;
         return available <=
@@ -532,6 +537,31 @@ namespace {
         }
     }
 
+    // A cache-aligned signature may extend past the last file-backed
+    // page. Both initial mapping and reuse must install the same zero tail.
+    [[nodiscard]] bool map_file_range(AddressSpace& memory, std::uint32_t address,
+        const Mapping& mapping, const MappingSource& source,
+        std::vector<AppliedMapping>& applied, FileMappingBatchContext* batch = nullptr)
+    {
+        const auto protection = permissions(mapping.initial_protection);
+        const auto backed = file_backed_mapping_size(mapping, source.file_size);
+        if (backed) {
+            if (!memory.map_file(address, backed, protection, source.path,
+                    source.file_offset, source.expected_generation,
+                    source.expected_content_identity, { }, source.immutable_file_view, batch))
+                return false;
+            applied.push_back({ address, backed });
+        }
+        if (backed < mapping.size) {
+            const auto tail = address + backed;
+            if (!memory.map_anonymous(tail, mapping.size - backed, protection,
+                    AddressSpace::AnonymousMappingMode::Exclusive))
+                return false;
+            applied.push_back({ tail, mapping.size - backed });
+        }
+        return true;
+    }
+
     [[nodiscard]] bool slide_info_range_valid(std::uint32_t offset,
         std::uint64_t byte_count, std::uint32_t slide_info_size)
     {
@@ -581,11 +611,13 @@ namespace {
     public:
         SharedRegionSlideV1(std::vector<std::byte> metadata,
             SlideInfoHeaderV1 header, std::uint64_t file_offset,
-            std::uint32_t slide)
+            std::uint32_t slide, std::shared_ptr<const ImmutableFileView> view)
             : metadata_ { std::move(metadata) }
             , header_ { header }
             , file_offset_ { file_offset }
             , slide_ { slide }
+            , view_ { std::move(view) }
+            , relocated_(view_ ? header.table_count : 0)
         {
         }
 
@@ -612,6 +644,18 @@ namespace {
                     return true;
             }
             return false;
+        }
+
+        std::shared_ptr<GuestPageBacking> try_resident_page(
+            const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+            if (&view != view_.get() || offset < file_offset_ || !page_aligned(offset))
+                return {};
+            const auto page = (offset - file_offset_) / AddressSpace::page_size;
+            if (page >= relocated_.size())
+                return {};
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            return lock ? relocated_[page].lock() : nullptr;
         }
 
         std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
@@ -649,7 +693,15 @@ namespace {
                     std::memcpy(pointer, &value, sizeof(value));
                 }
             }
-            return cache.intern_immutable_page(bytes);
+            auto result = cache.intern_immutable_page(bytes);
+            // Only remember full pages borrowed from the pinned cache. A
+            // mutable descriptor or a zero-padded tail must fault normally.
+            if (view_ && page_aligned(file_offset) &&
+                source->bytes().data() == view_->range(file_offset, bytes.size()).data()) {
+                const std::lock_guard lock { mutex_ };
+                relocated_[page] = result;
+            }
+            return result;
         }
 
     private:
@@ -657,12 +709,18 @@ namespace {
         SlideInfoHeaderV1 header_;
         std::uint64_t file_offset_;
         std::uint32_t slide_;
+        // The plan fixes both the slide and its validated bitmap. Preserve
+        // the existing page cache budget by retaining no strong page owners.
+        std::shared_ptr<const ImmutableFileView> view_;
+        mutable std::mutex mutex_;
+        mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
     };
 
     [[nodiscard]] std::uint32_t apply_slide_info_v1(AddressSpace& memory,
         const Mapping& mapping, std::uint32_t slide,
         std::uint32_t slide_info_address, std::uint32_t slide_info_size,
-        std::shared_ptr<const SharedRegionSlideV1>* installed = nullptr)
+        std::shared_ptr<const SharedRegionSlideV1>* installed,
+        const DyldSharedCache* cache)
     {
         if (slide_info_address == 0U || slide_info_size < slide_info_header_size ||
             slide_info_size > maximum_slide_info_size ||
@@ -679,7 +737,8 @@ namespace {
         if (!header || header->table_count > page_count)
             return bsd_support::invalid_argument;
         auto transform = std::make_shared<SharedRegionSlideV1>(
-            std::move(*metadata), *header, mapping.file_offset, slide);
+            std::move(*metadata), *header, mapping.file_offset, slide,
+            cache && cache->files().size() == 1 ? cache->immutable_file_view_at(0) : nullptr);
         // Validate every index at syscall time, before publishing any page.
         for (std::uint32_t page = 0; page < header->table_count; ++page) {
             if (transform->bitmap_index(page) >= header->entries_count)
@@ -701,7 +760,7 @@ namespace {
     // Rebuild the legacy ARM layout from the pinned cache, never from a
     // task's private pages or its mapping array. dyld maps the code signature
     // immediately after the last segment, outside the cache mapping table.
-    [[nodiscard]] std::shared_ptr<const LegacySharedRegionPlan>
+    [[nodiscard]] std::shared_ptr<LegacySharedRegionPlan>
     make_legacy_region_plan(std::shared_ptr<const DyldSharedCache> generation,
         std::uint32_t slide, std::uint32_t data_address,
         std::shared_ptr<const SharedRegionSlideV1> transform,
@@ -758,6 +817,38 @@ namespace {
         return plan;
     }
 
+    // Only publish the layout independently reconstructed from the pinned
+    // cache. A partial mapping, a second slide target or a zero-fill range
+    // belongs to the calling task alone.
+    [[nodiscard]] bool validate_fixed_region(LegacySharedRegionPlan& plan,
+        std::span<const Mapping> requested, std::uint32_t slide)
+    {
+        if (requested.size() != plan.mappings.size())
+            return false;
+        for (std::size_t i = 0; i < requested.size(); ++i) {
+            const auto& actual = requested[i];
+            auto& expected = plan.mappings[i];
+            const auto slide_flag = expected.address == plan.data_address ? vm_protection_slide : 0U;
+            if (actual.address != expected.address ||
+                actual.file_offset != expected.file_offset ||
+                actual.initial_protection != (expected.initial_protection | slide_flag) ||
+                (actual.maximum_protection & ~slide_flag) != expected.maximum_protection)
+                return false;
+            if (actual.size == expected.size)
+                continue;
+            const auto alignment = cache_mapping_alignment(actual, slide);
+            const auto rounded = (std::uint64_t { expected.size } + alignment - 1U) &
+                                 ~std::uint64_t { alignment - 1U };
+            if (i + 1 != requested.size() || actual.size != rounded ||
+                i != plan.generation->files()[0].mappings.size())
+                return false;
+            // Preserve all pages of the validated signature, including
+            // complete zero pages after the file-backed portion.
+            expected.size = actual.size;
+        }
+        return true;
+    }
+
     [[nodiscard]] bool map_legacy_region(AddressSpace& memory,
         const LegacySharedRegionPlan& plan, DarwinAddressBounds bounds,
         ArmArchitectureVersion architecture)
@@ -775,16 +866,14 @@ namespace {
             return false;
 
         std::vector<AppliedMapping> applied;
-        applied.reserve(plan.mappings.size());
+        applied.reserve(plan.mappings.size() + 1U);
         for (const auto& mapping : plan.mappings) {
-            if (!memory.map_file(mapping.address, mapping.size,
-                    permissions(mapping.initial_protection), file.path,
-                    mapping.file_offset, file.file_generation,
-                    file.content_identity, { }, view)) {
+            const MappingSource source { file.path, mapping.file_offset, file.file_size,
+                file.file_generation, file.content_identity, view };
+            if (!map_file_range(memory, mapping.address, mapping, source, applied)) {
                 rollback(memory, applied);
                 return false;
             }
-            applied.push_back({ mapping.address, mapping.size });
         }
         if (!memory.transform_file_mapping(plan.data_address, plan.transform)) {
             rollback(memory, applied);
@@ -905,6 +994,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         return true;
     }
+    const auto publish_region = [&](std::shared_ptr<const LegacySharedRegionPlan> plan) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        auto& published = shared_state_->legacy_shared_region;
+        if (!published || published->generation != plan->generation)
+            published.swap(plan);
+    };
     if (number == 437) { // shared_region_slide_np
         // Legacy ARM dyld maps the cache at its chosen addresses with 295,
         // then passes (slide, data address, size, slide info, info size).
@@ -923,7 +1018,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                     std::shared_ptr<const SharedRegionSlideV1> transform;
                     const auto error = apply_slide_info_v1(memory_,
                         Mapping { address, size, range.file_offset }, slide,
-                        registers[3], registers[4], &transform);
+                        registers[3], registers[4], &transform,
+                        native_thread_execution_ ? dyld_shared_cache_.get() : nullptr);
                     if (error) {
                         bsd_error(cpu, error);
                         return true;
@@ -932,11 +1028,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                         if (auto plan = make_legacy_region_plan(
                                 dyld_shared_cache_, slide, address,
                                 std::move(transform), bounds)) {
-                            std::lock_guard lock { shared_state_->mach_mutex };
-                            auto& published = shared_state_->legacy_shared_region;
-                            if (!published ||
-                                published->generation != plan->generation)
-                                published.swap(plan);
+                            publish_region(std::move(plan));
                         }
                     }
                     bsd_success(cpu, 0);
@@ -1134,14 +1226,24 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         if (descriptor_file != files.end()) {
             const auto cache_file = *descriptor_file;
             const auto source_size = cache_file.file_size;
-            if (fits_cache_mapping_file_range(mapping, source_size)) {
-                const auto file_index = static_cast<std::size_t>(
-                    std::distance(files.begin(), descriptor_file));
-                return MappingSource { cache_file.path, mapping.file_offset,
-                    source_size, cache_file.file_generation,
-                    cache_file.content_identity,
-                    shared_cache->immutable_file_view_at(file_index) };
+            const auto file_index = static_cast<std::size_t>(
+                std::distance(files.begin(), descriptor_file));
+            const auto view = shared_cache->immutable_file_view_at(file_index);
+            // Only the read-only signature at the end of the slid cache can
+            // use the pre-slide alignment to extend a mapping beyond EOF.
+            if (!fits_cache_mapping_file_range(mapping, source_size, 0)) {
+                if (!view || cache_file.mappings.empty() || !content_slide ||
+                    mapping.initial_protection != 1U || mapping.maximum_protection != 1U ||
+                    !fits_cache_mapping_file_range(mapping, source_size, content_slide))
+                    return std::nullopt;
+                const auto& last = cache_file.mappings.back();
+                const auto header = view->range(0, 48);
+                if (header.empty() || mapping.address != last.address + last.size + content_slide ||
+                    mapping.file_offset != little_endian_field<std::uint64_t>(header, 40))
+                    return std::nullopt;
             }
+            return MappingSource { cache_file.path, mapping.file_offset,
+                source_size, cache_file.file_generation, cache_file.content_identity, view };
         }
         return std::nullopt;
     };
@@ -1187,26 +1289,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             if (mapped)
                 applied.push_back({ address, mapping.size });
         } else {
-            const auto file_backed_size =
-                file_backed_mapping_size(mapping, source->file_size);
-            const auto zero_fill_size = mapping.size - file_backed_size;
-            if (file_backed_size != 0U) {
-                mapped = memory_.map_file(address, file_backed_size,
-                    mapping_permissions, source->path, source->file_offset,
-                    source->expected_generation,
-                    source->expected_content_identity, { },
-                    source->immutable_file_view,
-                    shared_cache == nullptr ? &file_mapping_context : nullptr);
-                if (mapped)
-                    applied.push_back({ address, file_backed_size });
-            }
-            if (mapped && zero_fill_size != 0U) {
-                const auto zero_fill_address = address + file_backed_size;
-                mapped = memory_.map_anonymous(zero_fill_address, zero_fill_size,
-                    mapping_permissions, AddressSpace::AnonymousMappingMode::Exclusive);
-                if (mapped)
-                    applied.push_back({ zero_fill_address, zero_fill_size });
-            }
+            mapped = map_file_range(memory_, address, mapping, *source, applied,
+                shared_cache == nullptr ? &file_mapping_context : nullptr);
         }
         if (diagnostics.enabled())
             map_time += std::chrono::steady_clock::now() - map_started;
@@ -1244,8 +1328,17 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         } else if (content_slide == 0U) {
             slide_error = 0U;
         } else if (slide_mapping != mappings->end()) {
+            std::shared_ptr<const SharedRegionSlideV1> transform;
             slide_error = apply_slide_info_v1(memory_, *slide_mapping,
-                content_slide, slide_info_address, slide_info_size);
+                content_slide, slide_info_address, slide_info_size, &transform,
+                native_thread_execution_ ? shared_cache : nullptr);
+            if (!slide_error && native_thread_execution_ && shared_cache &&
+                page_aligned(content_slide)) {
+                auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
+                    slide_mapping->address, std::move(transform), bounds);
+                if (plan && validate_fixed_region(*plan, *mappings, content_slide))
+                    publish_region(std::move(plan));
+            }
         } else {
             slide_error = bsd_support::invalid_argument;
         }

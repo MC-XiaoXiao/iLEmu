@@ -453,7 +453,7 @@ void OpenGlesHle::set_use_program(const StateCall& call)
     } else if (context->feedback().capturing() ||
                (name != 0U && (program == nullptr || !program->linked))) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else {
+    } else if (context->current_program != name) {
         // A queue drain can run without a live call. Defer host erases
         // until the next graphics call owns the renderer gate.
         if (!call.live)
@@ -709,7 +709,9 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     });
     add("_glLinkProgram",
         [this](UserlandHleCall& call) { link_program(call); });
-    add("_glUseProgram", setter(&OpenGlesHle::set_use_program));
+    registry.register_state_function(std::string { opengles_image },
+        "_glUseProgram", setter(&OpenGlesHle::set_use_program),
+        UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glDeleteProgram",
         [this](UserlandHleCall& call) { delete_program(call); });
     add("_glGetUniformLocation", [this](UserlandHleCall& call) {
@@ -738,8 +740,12 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             location ? *location : std::numeric_limits<std::uint32_t>::max());
     });
     add("_glVertexAttribPointer", setter(&OpenGlesHle::set_attribute_pointer));
-    add("_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled));
-    add("_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled));
+    registry.register_state_function(std::string { opengles_image },
+        "_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+        UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+        UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glVertexAttrib1f", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib2f", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib3f", setter(&OpenGlesHle::set_current_attribute));
