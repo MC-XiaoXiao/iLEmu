@@ -145,11 +145,13 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
                 }
             }
         }
-        output_.write("[process] dirty-control caller=" + std::to_string(process_.pid) +
-                      " target=" + std::to_string(target_pid) +
-                      " operation=" + std::to_string(flavor) +
-                      " flags=" + std::to_string(registers[3]) +
-                      " result=" + std::to_string(error) + "\n");
+        if (error != 0U || output_.verbose()) {
+            output_.write("[process] dirty-control caller=" + std::to_string(process_.pid) +
+                          " target=" + std::to_string(target_pid) +
+                          " operation=" + std::to_string(flavor) +
+                          " flags=" + std::to_string(registers[3]) +
+                          " result=" + std::to_string(error) + "\n");
+        }
         if (error != 0U)
             bsd_error(cpu, error);
         else
@@ -318,9 +320,11 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
         return true;
     }
 
-    output_.write("[process] pid-path caller=" + std::to_string(process_.pid) +
-                  " target=" + std::to_string(target_pid) +
-                  " path=" + executable_path + "\n");
+    if (output_.verbose()) {
+        output_.write("[process] pid-path caller=" + std::to_string(process_.pid) +
+                      " target=" + std::to_string(target_pid) +
+                      " path=" + executable_path + "\n");
+    }
     bsd_success(cpu, 0);
     return true;
 }

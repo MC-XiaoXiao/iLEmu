@@ -255,19 +255,21 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
         return true;
     }
 
-    output_.write(
-        "[vm] map pid=" + std::to_string(process_.pid) + " interface=" +
-        (is_mach_vm ? std::string { "mach_vm" } : std::string { "vm_map" }) +
-        " requested=" + std::to_string(requested_address) + " address=" +
-        std::to_string(*address) + " size=" + std::to_string(size.value_or(0)) +
-        " mask=" + std::to_string(alignment_mask) +
-        " flags=" + std::to_string(*flags) +
-        " object=" + std::to_string(*object_name) + " offset=" +
-        std::to_string(*object_offset) + " copy=" + std::to_string(*copy != 0) +
-        " protection=" + std::to_string(*protection) +
-        " effective-protection=" + std::to_string(effective_protection) +
-        " inheritance=" + std::to_string(*inheritance) +
-        " result=" + std::to_string(result) + "\n");
+    if (output_.enabled("[vm]")) {
+        output_.write(
+            "[vm] map pid=" + std::to_string(process_.pid) + " interface=" +
+            (is_mach_vm ? std::string { "mach_vm" } : std::string { "vm_map" }) +
+            " requested=" + std::to_string(requested_address) + " address=" +
+            std::to_string(*address) + " size=" + std::to_string(size.value_or(0)) +
+            " mask=" + std::to_string(alignment_mask) +
+            " flags=" + std::to_string(*flags) +
+            " object=" + std::to_string(*object_name) + " offset=" +
+            std::to_string(*object_offset) + " copy=" + std::to_string(*copy != 0) +
+            " protection=" + std::to_string(*protection) +
+            " effective-protection=" + std::to_string(effective_protection) +
+            " inheritance=" + std::to_string(*inheritance) +
+            " result=" + std::to_string(result) + "\n");
+    }
     registers[0] = kern_success;
     return true;
 }

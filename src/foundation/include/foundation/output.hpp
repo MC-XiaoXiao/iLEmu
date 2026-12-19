@@ -26,6 +26,7 @@ public:
     // guest tracing cannot become part of the emulation hot path. Diagnostic
     // commands can retain the constructor's verbose default.
     void set_verbose(bool verbose) { verbose_ = verbose; }
+    [[nodiscard]] bool verbose() const { return verbose_; }
     // Query the same filter before formatting a costly diagnostic. A prefix
     // is sufficient when the complete message has the same output category.
     [[nodiscard]] bool enabled(std::string_view text) const;

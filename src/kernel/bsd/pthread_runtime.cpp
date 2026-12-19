@@ -214,15 +214,17 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
             workqueue_kevent_processors_[next_item->kevent_qos_bucket].insert(
                 idle_worker->processor);
-        output_.write(
-            "[pthread] workqueue reuse pid=" + std::to_string(process_.pid) +
-            " slot=" + std::to_string(idle_worker->processor) +
-            " port=" + std::to_string(idle_worker->port_name) +
-            " item=" + std::to_string(next_item->address) +
-            " priority=" + std::to_string(next_item->priority) +
-            " class=" + std::to_string(next_item->thread_class) +
-            " delivery=" + std::to_string(
-                static_cast<unsigned>(next_item->delivery)) + "\n");
+        if (output_.enabled("[pthread]")) {
+            output_.write(
+                "[pthread] workqueue reuse pid=" + std::to_string(process_.pid) +
+                " slot=" + std::to_string(idle_worker->processor) +
+                " port=" + std::to_string(idle_worker->port_name) +
+                " item=" + std::to_string(next_item->address) +
+                " priority=" + std::to_string(next_item->priority) +
+                " class=" + std::to_string(next_item->thread_class) +
+                " delivery=" + std::to_string(
+                    static_cast<unsigned>(next_item->delivery)) + "\n");
+        }
         if (requesting_cpu && wake_result.preemption_needed &&
             scheduler_preemption_query_ &&
             scheduler_preemption_query_(requesting_cpu->processor_id())) {
@@ -920,9 +922,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             }
             pthread_runtime_.park_worker(processor);
             process_.waiting_for_events = true;
-            output_.write(
-                "[pthread] workqueue park pid=" + std::to_string(process_.pid) +
-                " slot=" + std::to_string(processor) + "\n");
+            if (output_.enabled("[pthread]")) {
+                output_.write(
+                    "[pthread] workqueue park pid=" + std::to_string(process_.pid) +
+                    " slot=" + std::to_string(processor) + "\n");
+            }
             cpu.halt(Dynarmic::HaltReason::UserDefined5);
             return true;
         }
