@@ -394,7 +394,7 @@ namespace {
         using namespace attribute;
         std::size_t size = 0;
         for (const auto bit :
-            { file_link_count, file_io_block_size, file_device_type }) {
+            { file_link_count, file_io_block_size, file_clump_size, file_device_type }) {
             if (mask & bit)
                 size += 4;
         }
@@ -736,15 +736,23 @@ bool MetadataProvider::valid_request(const AttributeRequest& request)
            (request.file & ~file_supported_mask) == 0;
 }
 
-std::vector<std::byte> MetadataProvider::pack_attributes(
-    const Metadata& metadata, const AttributeRequest& request,
-    std::string_view guest_path)
+bool MetadataProvider::valid_directory_request(const AttributeRequest& request)
 {
     using namespace attribute;
-    const auto fixed_size =
-        4U + common_fixed_size(request.common) +
-        (metadata.directory ? directory_fixed_size(request.directory)
-                            : file_fixed_size(request.file));
+    constexpr auto common = common_supported_mask &
+                            ~(common_returned_attributes | common_full_path);
+    return request.volume == 0 && request.fork == 0 &&
+           !(request.common & ~common) &&
+           !(request.directory & ~directory_supported_mask) &&
+           !(request.file & ~(file_supported_mask | file_clump_size));
+}
+
+static std::vector<std::byte> pack_object_attributes(const Metadata& metadata,
+    const AttributeRequest& request, std::string_view guest_path,
+    std::size_t type_size)
+{
+    using namespace attribute;
+    const auto fixed_size = 4U + common_fixed_size(request.common) + type_size;
     const auto name_size = (request.common & common_name) != 0
                                ? (metadata.name.size() + 1U + 3U) & ~3U
                                : 0U;
@@ -860,6 +868,7 @@ std::vector<std::byte> MetadataProvider::pack_attributes(
         file_wide(file_allocation_size,
             metadata.data_allocation_size + metadata.resource_allocation_size);
         file_word(file_io_block_size, hfs_block_size);
+        file_word(file_clump_size, allocation_block_size);
         file_word(file_device_type, 0);
         file_wide(file_data_length, metadata.data_length);
         file_wide(file_data_allocation_size, metadata.data_allocation_size);
@@ -876,6 +885,34 @@ std::vector<std::byte> MetadataProvider::pack_attributes(
         std::memcpy(result.data() + fixed_size + name_size, guest_path.data(),
             guest_path.size());
     return result;
+}
+
+std::vector<std::byte> MetadataProvider::pack_attributes(
+    const Metadata& metadata, const AttributeRequest& request,
+    std::string_view guest_path)
+{
+    return pack_object_attributes(metadata, request, guest_path,
+        metadata.directory ? directory_fixed_size(request.directory)
+                           : file_fixed_size(request.file));
+}
+
+std::size_t MetadataProvider::directory_entry_budget(const AttributeRequest& request)
+{
+    // HFS sizes its catalog batch using the fixed fields and an estimated
+    // 22-byte name, even when ATTR_CMN_NAME was not requested.
+    constexpr std::size_t average_name_size = 22;
+    return 4U + common_fixed_size(request.common) +
+           directory_fixed_size(request.directory) + file_fixed_size(request.file) +
+           average_name_size;
+}
+
+std::vector<std::byte> MetadataProvider::pack_directory_entry(
+    const Metadata& metadata, const AttributeRequest& request)
+{
+    // HFS readdirattr reserves a common variable-data offset for every entry.
+    // Only the applicable type's fields are written after the common fields.
+    return pack_object_attributes(metadata, request, {},
+        directory_fixed_size(request.directory) + file_fixed_size(request.file));
 }
 
 std::vector<std::byte> MetadataProvider::pack_volume_attributes(

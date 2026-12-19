@@ -915,9 +915,10 @@ private:
     [[nodiscard]] bool dispatch_bsd_process_spawn(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_directory_attributes(Cpu& cpu);
+    void dispatch_bsd_directory_attributes(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const std::vector<DirectoryEntry>* cached_directory_entries(
-        const std::filesystem::path& path, std::uint32_t& error);
+        const std::filesystem::path& path, std::uint32_t& error,
+        std::uint32_t* change_token = nullptr);
     [[nodiscard]] bool dispatch_bsd_filesystem_control(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_filesystem_ownership(
