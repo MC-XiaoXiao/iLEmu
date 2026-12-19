@@ -70,6 +70,9 @@ struct Carrier {
     int timer_id;
     int policy;
     uint32_t running;
+    // Each pthread installs its own seccomp filter. Keep the ARM EABI
+    // clock destination private even while several guests read the clock.
+    struct { int32_t seconds, nanoseconds; } monotonic_stamp;
     uintptr_t host_tls_read_only;
     uint32_t host_tls_user_rw;
     mcontext_t host_context;
@@ -91,7 +94,6 @@ static struct SignalStack leader_stack;
 static struct Carrier carriers[ILEMU_A32_MAX_THREAD_SLOTS];
 static volatile sig_atomic_t parallel_run;
 static IlemuKernelView kernel_view;
-static uint32_t stamp_busy;
 static uint32_t guard_busy;
 static uint32_t group_stopping;
 static uint32_t active_slots;
@@ -180,9 +182,6 @@ extern const unsigned char runner_canonical_syscall_return[];
 extern long runner_worker_syscall(long number, uintptr_t a, uintptr_t b, uintptr_t c);
 extern const unsigned char runner_worker_syscall_return[];
 static struct stat64 canonical_stat;
-// The ARM EABI clock_gettime syscall writes two 32-bit words. No guest
-// address or clock selector is passed to the host.
-static struct { int32_t seconds, nanoseconds; } monotonic_stamp;
 extern const unsigned char runner_sigreturn_return[];
 
 #define CALL(number, a, b, c) \
@@ -945,17 +944,11 @@ static bool sample_svc(mcontext_t *context)
     return accepted;
 }
 
-// Keep the filter's single, fixed clock destination. A concurrent
-// reader that cannot claim it immediately takes the ordinary trap.
-static bool read_monotonic(uint64_t *now)
+static bool read_monotonic(struct Carrier *carrier, uint64_t *now)
 {
-    if (parallel_run && __atomic_exchange_n(&stamp_busy, 1, __ATOMIC_ACQUIRE))
-        return false;
-    const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &monotonic_stamp, 0);
-    const int32_t seconds = monotonic_stamp.seconds;
-    const uint32_t ns = (uint32_t)monotonic_stamp.nanoseconds;
-    if (parallel_run)
-        __atomic_store_n(&stamp_busy, 0, __ATOMIC_RELEASE);
+    const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &carrier->monotonic_stamp, 0);
+    const int32_t seconds = carrier->monotonic_stamp.seconds;
+    const uint32_t ns = (uint32_t)carrier->monotonic_stamp.nanoseconds;
     if (status || seconds < 0 || ns >= 1000000000U)
         return false;
     *now = (uint64_t)seconds * 1000000000U + ns;
@@ -973,11 +966,11 @@ static void return_clock(mcontext_t *context, uint64_t value)
     }
 }
 
-static bool sample_clock(mcontext_t *context)
+static bool sample_clock(struct Carrier *carrier, mcontext_t *context)
 {
     const uint32_t number = context->arm_ip;
     uint64_t now;
-    if ((number != 0U - 3U && number != 116U) || !read_monotonic(&now))
+    if ((number != 0U - 3U && number != 116U) || !read_monotonic(carrier, &now))
         return false;
     const IlemuA32ClockOrigin *origin = &run_request.inline_data.results.origin;
     uint64_t host, value;
@@ -1009,7 +1002,9 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
 {
     IlemuA32RunResult *result = carrier->result;
     if (!(carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY) ||
-        result->unix_calls + result->fast_traps >= ILEMU_A32_MAX_SVC_COMPLETIONS ||
+        // The armed timer bounds this read-only view. The smaller sample
+        // mailbox limit applies only to calls that rendezvous with the owner.
+        result->unix_calls + result->fast_traps >= UINT8_MAX ||
         !darwin_svc(context))
         return false;
     const uint32_t number = context->arm_ip;
@@ -1019,7 +1014,7 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
         context->arm_r1 = 0;
     } else if (number == 0U - 3U || (number == 116U && kernel_view.register_timeofday)) {
         uint64_t now;
-        if (kernel_view.boot_host_ns == UINT64_MAX || !read_monotonic(&now) ||
+        if (kernel_view.boot_host_ns == UINT64_MAX || !read_monotonic(carrier, &now) ||
             now < kernel_view.boot_host_ns)
             return false;
         now -= kernel_view.boot_host_ns;
@@ -1042,7 +1037,7 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
     return true;
 }
 
-static bool serve_svc_batch(mcontext_t *context)
+static bool serve_svc_batch(struct Carrier *carrier, mcontext_t *context)
 {
     const uint32_t limit = svc_batch_opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
         ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
@@ -1053,7 +1048,7 @@ static bool serve_svc_batch(mcontext_t *context)
     const bool sampled = (local_clock || svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE) && context->arm_ip &&
         context->arm_ip == run_request.inline_data.results.sampled_number;
     if (sampled) {
-        if (!(local_clock ? sample_clock(context) : sample_svc(context)))
+        if (!(local_clock ? sample_clock(carrier, context) : sample_svc(context)))
             return false;
     } else if (svc_results_size((uint32_t)svc_batch_opcode)) {
         unsigned i = 0;
@@ -1132,7 +1127,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         }
         if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
             (enter_thread_kernel(carrier, &context->uc_mcontext) ||
-                (svc_batch_opcode && serve_svc_batch(&context->uc_mcontext)) ||
+                (svc_batch_opcode && serve_svc_batch(carrier, &context->uc_mcontext)) ||
                 (register_calls_enabled && record_register_call(&context->uc_mcontext))))
             return;
         guest_rw = read_tls_user_rw();
@@ -1331,7 +1326,7 @@ static int install_svc_filter(const struct Carrier *carrier)
 
         MATCH(__NR_clock_gettime, 0, 7),
         REQUIRE_WORD(args[0], CLOCK_MONOTONIC),
-        REQUIRE_WORD(args[1], (uintptr_t)&monotonic_stamp),
+        REQUIRE_WORD(args[1], (uintptr_t)&carrier->monotonic_stamp),
         ACCEPT,
 
         MATCH(__NR_tgkill, 0, 8),

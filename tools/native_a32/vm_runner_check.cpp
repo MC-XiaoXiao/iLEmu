@@ -230,6 +230,28 @@ int main(int argc, char** argv)
     session.sync_layout();
     assert(session.clear_ranges_.empty());
     session.remember_clear(base, page);
+    if (runner.kernel_entry_supported_ && runner.svc_clock_supported_) {
+        // svc #0x80; subs r2, #1; bne start; mvn ip, #30; svc #0x80
+        const unsigned queries[] { svc, 0xe2522001, 0x1afffffc, 0xe3e0c01e, svc };
+        std::memcpy(code.data(), queries, sizeof(queries));
+        runner.push(base, code);
+        IlemuKernelView view {};
+        view.pid = 42;
+        runner.set_thread_slot(5, false, &view);
+        state.registers[12] = 20;
+        state.registers[2] = 256;
+        const auto limit = runner.run(state, 100).result;
+        assert(limit.reason == ILEMU_A32_SVC && limit.state.regs[15] == base + 4);
+        assert(limit.state.regs[0] == view.pid && limit.state.regs[2] == 1);
+        assert(limit.unix_calls == 255 && limit.fast_traps == 0);
+        state.registers[12] = 0U - 3U;
+        state.registers[2] = 128;
+        const auto time = runner.run(state, 100).result;
+        assert(time.reason == ILEMU_A32_SVC && time.state.regs[12] == 0U - 31U);
+        assert(time.fast_traps == 128 && time.unix_calls == 0);
+        assert(time.state.regs[0] || time.state.regs[1]);
+        std::puts("PASS immutable identity and clock bursts, exact counter limit");
+    }
     assert(session.reset_for_exec() && session.clear_ranges_.empty());
     std::puts("PASS range MAP/PUSH, EEXIST eviction, FIND fallback, SMP new/reused slots, reset");
 }
