@@ -2,6 +2,7 @@
 #include "device_state/legacy_application_containers.hpp"
 
 #if defined(ILEMU_HAS_LIBPLIST)
+#include "foundation/application_path.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 
 #include <cerrno>
@@ -68,23 +69,6 @@ namespace {
         if (path.starts_with("/private/"))
             path.remove_prefix(private_prefix.size());
         return path;
-    }
-
-    bool is_container_uuid(std::string_view value)
-    {
-        if (value.size() != 36U)
-            return false;
-        for (std::size_t index = 0; index < value.size(); ++index) {
-            const auto character = value[index];
-            if (index == 8U || index == 13U || index == 18U || index == 23U) {
-                if (character != '-')
-                    return false;
-            } else if (std::string_view { "0123456789abcdefABCDEF" }.find(
-                           character) == std::string_view::npos) {
-                return false;
-            }
-        }
-        return true;
     }
 
     bool ensure_mobile_directory(int parent, const char* name)
