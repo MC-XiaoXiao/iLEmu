@@ -187,9 +187,17 @@ namespace {
             const Es3Functions& api;
             const GlesProgramDraw& draw;
             GLuint attribute_count;
+#if defined(__ANDROID__)
+            std::array<GLuint, gles_abi::programmable_texture_unit_count> imports { };
+#endif
 
             ~DrawBindings()
             {
+#if defined(__ANDROID__)
+                for (const auto texture : imports)
+                    if (texture)
+                        glDeleteTextures(1, &texture);
+#endif
                 if (api.BindSampler)
                     for (GLuint i = 0; i < draw.samplers.size(); ++i)
                         if (draw.samplers[i])
@@ -885,7 +893,7 @@ namespace {
                 upload_uniform(active->second, uniform);
             }
             if (!bind_uniform_buffers(program->second.object, draw) ||
-                !bind_textures(draw, state))
+                !bind_textures(draw, state, bindings))
                 return false;
             attributes_.clear();
             for (const auto& attribute : draw.attributes) {
@@ -1216,8 +1224,30 @@ namespace {
             }
         }
 
-        bool bind_textures(
-            const GlesProgramDraw& draw, const GlesRasterState& state)
+        void texture_parameters(GLenum target, const GlesResourceStore::Texture& texture)
+        {
+            sampling(target, 0, texture);
+            if (host_es_major_version_ >= 3) {
+                const auto last = texture.immutable_format
+                                      ? texture.immutable_levels - 1
+                                      : UINT32_MAX;
+                const auto base = std::min(last, texture.base_level);
+                const auto maximum =
+                    texture.immutable_format
+                        ? std::clamp(texture.max_level, base, last)
+                        : texture.max_level;
+                glTexParameteri(target, GL_TEXTURE_BASE_LEVEL,
+                    static_cast<GLint>(base));
+                glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
+                    static_cast<GLint>(maximum));
+                for (GLenum i = 0; i < 4; ++i)
+                    glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i,
+                        static_cast<GLint>(texture.swizzle[i]));
+            }
+        }
+
+        bool bind_textures(const GlesProgramDraw& draw, const GlesRasterState& state,
+            [[maybe_unused]] DrawBindings& bindings)
         {
             constexpr GLenum targets[] { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP,
                 GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY };
@@ -1252,6 +1282,29 @@ namespace {
                     glBindTexture(target, 0);
                     continue;
                 }
+#if defined(__ANDROID__)
+                if (unit < units && draw.sampled_images[unit]) {
+                    // Use draw-local names, independent of the revision cache.
+                    // The imported image owns its fence until the first bind.
+                    const auto& image = draw.sampled_images[unit];
+                    if (image->identity() != program_target_identity())
+                        return false;
+                    std::size_t first = 0;
+                    while (first < unit && draw.sampled_images[first] != image)
+                        ++first;
+                    auto& object = bindings.imports[first];
+                    if (object) {
+                        glBindTexture(GL_TEXTURE_2D, object);
+                    } else {
+                        glGenTextures(1, &object);
+                        glBindTexture(GL_TEXTURE_2D, object);
+                        EglAndroidProgramTarget imported {
+                            display_, display_owner_, image };
+                        texture_parameters(target, *texture);
+                    }
+                    continue;
+                }
+#endif
                 auto& host = textures_[texture->name];
                 host.last_used = use_sequence_;
                 if (std::ranges::any_of(host.revisions, [&](const auto& entry) {
@@ -1366,24 +1419,7 @@ namespace {
                                                 : part.pixels().size_bytes();
                     }
                 }
-                sampling(target, 0, *texture);
-                if (host_es_major_version_ >= 3) {
-                    const auto last = texture->immutable_format
-                                          ? texture->immutable_levels - 1
-                                          : UINT32_MAX;
-                    const auto base = std::min(last, texture->base_level);
-                    const auto maximum =
-                        texture->immutable_format
-                            ? std::clamp(texture->max_level, base, last)
-                            : texture->max_level;
-                    glTexParameteri(target, GL_TEXTURE_BASE_LEVEL,
-                        static_cast<GLint>(base));
-                    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
-                        static_cast<GLint>(maximum));
-                    for (GLenum i = 0; i < 4; ++i)
-                        glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i,
-                            static_cast<GLint>(texture->swizzle[i]));
-                }
+                texture_parameters(target, *texture);
             }
             return true;
         }

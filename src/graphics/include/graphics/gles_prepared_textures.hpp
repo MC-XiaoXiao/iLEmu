@@ -9,9 +9,10 @@
 
 namespace ilemu {
 class SurfaceTransportLease;
+struct GlesProgramDraw;
 
 // Frozen inputs owned by a single draw packet. Only capture() runs on the
-// worker; complete() consumes its published pixels at a serial core boundary.
+// worker; complete() consumes any published pixels at a serial core boundary.
 class GlesPreparedTextures {
 public:
     [[nodiscard]] static std::size_t payload_bytes(
@@ -21,7 +22,8 @@ public:
     GlesPreparedTextures(const GlesResourceStore& source,
         std::span<const std::uint32_t> names, const SurfaceStore& surfaces);
     [[nodiscard]] bool needs_capture() const { return !sources_.empty(); }
-    [[nodiscard]] bool capture(const std::shared_ptr<GlesRenderer>& renderer);
+    [[nodiscard]] bool capture(const std::shared_ptr<GlesRenderer>& renderer,
+        GlesProgramDraw* shared_draw = nullptr);
     void complete(GlesResourceStore& revisions);
     [[nodiscard]] const GlesResourceStore& resources() const
     {
@@ -35,6 +37,7 @@ private:
         std::shared_ptr<GlesTextureTarget> native_lifetime;
         std::shared_ptr<SurfaceTransportLease> transport;
         SurfaceCpuReadback readback;
+        bool sampled { };
     };
     GlesResourceStore textures_;
     std::vector<Source> sources_;
