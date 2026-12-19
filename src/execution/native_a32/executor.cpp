@@ -170,10 +170,10 @@ using GuestExit = std::variant<RunResult, LowAddressTrap, ArmInstructionTrap>;
 
 // A Linux time slice can end and resume without crossing the helper
 // boundary. The timer only bounds latency to a host event or cancellation.
-std::uint32_t watchdog_ms(Clock::time_point deadline)
+std::uint32_t watchdog_ms(Clock::time_point deadline, Clock::time_point now)
 {
     using namespace std::chrono;
-    const auto remaining = deadline - Clock::now();
+    const auto remaining = deadline - now;
     return static_cast<std::uint32_t>(std::clamp(ceil<milliseconds>(remaining),
         milliseconds { 1 }, NativeDispatch::max_watchdog).count());
 }
@@ -298,13 +298,14 @@ GuestExit run_guest(CpuThreadState& thread,
         // watchdog and explicit/cooperative stops in effect for each entry.
         const bool allow_overrun = allow_setup_overrun &&
             thread.registers[15] == entry && attempts < initial_instruction_attempts;
-        if (const auto reason = checkpoint(allow_overrun); reason != StopReason::None)
+        Clock::time_point checked_at;
+        if (const auto reason = checkpoint(allow_overrun, &checked_at); reason != StopReason::None)
             return stopped(reason, thread.registers[15]);
         if (attempts < initial_instruction_attempts)
             ++attempts;
 
         assist.clear_exclusive_state();
-        const auto timeout_ms = watchdog_ms(deadline);
+        const auto timeout_ms = watchdog_ms(deadline, checked_at);
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             auto* dispatch = NativeDispatchScope::current();
             if (attempts == 1 && dispatch && !svc_batch && !calls) {
@@ -573,7 +574,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             "native-a32 does not support single-step or control-flow stops");
     constexpr bool timed = !std::is_same_v<Timing, std::nullptr_t>;
     auto assist_deadline = Clock::time_point::max();
-    const auto checkpoint = [&](bool allow_setup_overrun = false) {
+    const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr) {
         const auto requested = stop_.consume();
         if (requested != StopReason::None)
             return requested;
@@ -581,6 +582,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             return StopReason::HostDeadline;
         const auto deadline = std::min(request.deadline, assist_deadline);
         const auto now = Clock::now();
+        if (checked_at)
+            *checked_at = now;
         // Give the first instruction a small, finite repair allowance. A
         // refresh uses the original deadline between every pair of chunks.
         return now >= deadline && (!allow_setup_overrun || now - deadline >= native_quantum)
@@ -622,6 +625,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
                 }
+                if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                    return stopped(reason, thread.registers[15]);
             }
             auto* active = dynamic_cast<RunnerSession*>(session.get());
             // Most resumptions use the identical spelling. Only parse path
@@ -629,8 +634,6 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             if (!active || (active->path.native() != runner_.native() &&
                                active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-                return stopped(reason, thread.registers[15]);
 
             const auto* dispatch = NativeDispatchScope::current();
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
@@ -699,8 +702,12 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         bool first_attempt = true;
         for (;;) {
             const bool allow_setup_overrun = std::exchange(first_attempt, false);
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-                return finish(stopped(reason, thread.registers[15]));
+            // Entry already checked the deadline. Only a software assist can
+            // return here for a subsequent native attempt.
+            if (!allow_setup_overrun) {
+                if (const auto reason = checkpoint(); reason != StopReason::None)
+                    return finish(stopped(reason, thread.registers[15]));
+            }
             const auto outcome = native_attempt(allow_setup_overrun);
             if (const auto* result = std::get_if<RunResult>(&outcome))
                 return finish(*result);

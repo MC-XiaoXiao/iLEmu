@@ -324,7 +324,9 @@ private:
         // take_frame acquires the payload. During the probe only the
         // sample handshake needs ordering, independent of the reply slot.
 #if defined(__aarch64__)
-        constexpr unsigned clock_stride = 256;
+        // The owner probes every iteration. Only the timeout needs a
+        // counter sample, which is costly on a short, synchronous RUN.
+        constexpr unsigned clock_stride = 1024;
 #else
         constexpr unsigned clock_stride = 32;
 #endif
