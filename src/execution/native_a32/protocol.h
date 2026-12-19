@@ -216,6 +216,7 @@ enum {
     ILEMU_A32_EXT_PORT_CALL = 32,
     ILEMU_A32_EXT_MEASURE_RUN = 64,
     ILEMU_A32_EXT_EPOCH_INLINE = 128,
+    ILEMU_A32_EXT_REPLY_WAIT = 256,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.

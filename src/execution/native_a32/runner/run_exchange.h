@@ -9,14 +9,14 @@
 /*
  * One outstanding batch, with independent request and reply slots.
  * The receiver offers a short window. Whoever closes it first chooses
- * the transport for the entire batch. An opted-in client can also wake
- * a parked request receiver. A late sender uses the stream.
+ * the transport for the entire batch. A negotiated sender can also wake
+ * a parked receiver. A late sender uses the stream.
  * A sender never reuses its bytes before the next request/reply handshake.
  */
 enum {
     ILEMU_A32_STREAM = 0,
     ILEMU_A32_LISTENING = 1,
-    ILEMU_A32_WAITING = 2, /* request slot only */
+    ILEMU_A32_WAITING = 2, /* Either slot with EXT_REPLY_WAIT, otherwise request only. */
     /* During a negotiated serial RUN only. The reply slot carries an
      * IlemuPortCall. The request slot returns a word or STREAM to decline.
      * Publishing this state transfers sole responsibility to the client. */
@@ -89,8 +89,19 @@ static inline bool publish_frame(IlemuA32FrameSlot *slot, uint32_t size)
         __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
+/* Return the offer that was consumed. Only a committed WAITING slot
+ * needs a futex wake. A withdrawn offer leaves the stream in charge. */
+static inline uint32_t commit_frame(IlemuA32FrameSlot *slot, uint32_t size)
+{
+    if (publish_frame(slot, size))
+        return ILEMU_A32_LISTENING;
+    uint32_t expected = ILEMU_A32_WAITING;
+    return __atomic_compare_exchange_n(&slot->state, &expected, size, false,
+        __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? ILEMU_A32_WAITING : ILEMU_A32_STREAM;
+}
+
 static inline uint32_t take_frame(IlemuA32FrameSlot *slot)
 {
     const uint32_t state = __atomic_exchange_n(&slot->state, ILEMU_A32_STREAM, __ATOMIC_ACQUIRE);
-    return state == ILEMU_A32_LISTENING ? (uint32_t)ILEMU_A32_STREAM : state;
+    return state <= ILEMU_A32_WAITING ? (uint32_t)ILEMU_A32_STREAM : state;
 }

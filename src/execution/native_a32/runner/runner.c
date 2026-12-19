@@ -655,7 +655,7 @@ static bool next_shared_run(struct Carrier *carrier)
         expose_frame(REQUEST_PAGE, ILEMU_A32_PAGE_SIZE);
     else
         expose_frame(REPLY_PAGE, inline_count * sizeof(IlemuA32InlineDirtyPage));
-    if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+    if (!reply_offered())
         return false;
     uint8_t *records = exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result);
     // Previously granted pages are already known to the parent. Only
@@ -1046,7 +1046,7 @@ static bool serve_port_call(mcontext_t *context)
     expose_frame(CONTROL_PAGE, 0);
     __builtin_memcpy_inline(exchange->reply_bytes, &call, sizeof(call));
     offer_frame(request);
-    if (!publish_frame(&exchange->reply, ILEMU_A32_PORT_REQUEST)) {
+    if (!commit_reply(ILEMU_A32_PORT_REQUEST)) {
         take_frame(request);
         seal_exchange();
         return false;
@@ -1342,10 +1342,16 @@ static int install_svc_filter(const struct Carrier *carrier)
     REQUIRE_WORD(args[4], ILEMU_A32_ALIAS_MAP_FD), \
     LOAD_WORD(args[5]), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ILEMU_A32_CANONICAL_SLOTS, 0, 1), TRAP, \
     ACCEPT
-    // The cross-process wait is limited to the request word, the parked
-    // state and a fixed timeout. Only the client can issue the matching wake.
-#define REQUEST_WAIT_FILTER(address, enabled) \
-    REQUIRE_WORD(args[0], address), \
+    // Cross-process futex operations are confined to the two slot words.
+    // Wait only on our request with a fixed timeout, wake only one owner
+    // on the reply. No private worker address is valid at this site.
+#define EXCHANGE_FILTER(request, reply, enabled) \
+    LOAD_WORD(args[0]), MATCH(reply, 0, 7), \
+    REQUIRE_WORD(args[1], FUTEX_WAKE), \
+    REQUIRE_WORD(args[2], 1), \
+    BPF_STMT(BPF_RET | BPF_K, (enabled) ? SECCOMP_RET_ALLOW : \
+        (SECCOMP_RET_TRAP | SECCOMP_GUEST_SVC)), \
+    REQUIRE_WORD(args[0], request), \
     REQUIRE_WORD(args[1], FUTEX_WAIT), \
     REQUIRE_WORD(args[2], ILEMU_A32_WAITING), \
     REQUIRE_WORD(args[3], (uintptr_t)&request_timeout), \
@@ -1368,7 +1374,7 @@ static int install_svc_filter(const struct Carrier *carrier)
     ACCEPT, TRAP
     enum {
         canonical_rules = sizeof((struct sock_filter[]){ CANONICAL_FILTER }) / sizeof(struct sock_filter),
-        request_wait_rules = sizeof((struct sock_filter[]){ REQUEST_WAIT_FILTER(0, false) }) / sizeof(struct sock_filter),
+        exchange_rules = sizeof((struct sock_filter[]){ EXCHANGE_FILTER(0, 0, false) }) / sizeof(struct sock_filter),
         worker_rules = sizeof((struct sock_filter[]){ WORKER_FILTER }) / sizeof(struct sock_filter),
     };
     const uintptr_t syscall_pc = (uintptr_t)runner_syscall_return;
@@ -1390,8 +1396,9 @@ static int install_svc_filter(const struct Carrier *carrier)
         LOAD_WORD(nr),
         ALLOW_CHANNEL(__NR_read, ILEMU_A32_SOCKET_FD),
         ALLOW_CHANNEL(__NR_writev, reply_fd),
-        MATCH(__NR_futex, 0, request_wait_rules),
-        REQUEST_WAIT_FILTER(exchange ? (uintptr_t)&exchange->request.state : 0, request_wait_enabled),
+        MATCH(__NR_futex, 0, exchange_rules),
+        EXCHANGE_FILTER(exchange ? (uintptr_t)&exchange->request.state : 0,
+                        exchange ? (uintptr_t)&exchange->reply.state : 0, request_wait_enabled),
         ALLOW_NUMBER(__NR_exit_group),
         ALLOW_NUMBER(__NR_munmap),
         ALLOW_NUMBER(__NR_mprotect),
@@ -1434,7 +1441,7 @@ static int install_svc_filter(const struct Carrier *carrier)
         ACCEPT, TRAP,
     };
 #undef WORKER_FILTER
-#undef REQUEST_WAIT_FILTER
+#undef EXCHANGE_FILTER
 #undef CANONICAL_FILTER
 #undef REQUIRE_WORD
     const struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
@@ -2754,7 +2761,7 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_MEASURE_RUN |
-            (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL : 0) |
+            (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL | ILEMU_A32_EXT_REPLY_WAIT : 0) |
             (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
                 ILEMU_A32_EXT_RUN_EPOCH | ILEMU_A32_EXT_EPOCH_INLINE : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));

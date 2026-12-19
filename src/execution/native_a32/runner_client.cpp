@@ -236,14 +236,10 @@ public:
     bool publish_request(std::uint32_t size) noexcept
     {
         auto* slot = request_slot();
-        if (publish_frame(slot, size))
-            return true;
-        std::uint32_t expected = ILEMU_A32_WAITING;
-        if (!__atomic_compare_exchange_n(&slot->state, &expected, size, false,
-                __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            return false;
-        syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-        return true;
+        const auto offer = commit_frame(slot, size);
+        if (offer == ILEMU_A32_WAITING)
+            syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        return offer != ILEMU_A32_STREAM;
     }
 
     bool try_send(std::span<const iovec> segments)
@@ -275,11 +271,12 @@ public:
         return true;
     }
 
+    void enable_reply_wait() noexcept { reply_wait_ = true; }
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
     void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
         Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample,
-        KernelEntry* ports)
+        KernelEntry* ports, bool group)
     {
         auto& reply = frames_->reply;
         // Poll for short handoffs only. Spinning through a compute-bound
@@ -287,8 +284,15 @@ public:
         // A later reply uses the stream with the same absolute deadline.
         std::uint32_t length;
         for (;;) {
-            if (frame_state(&reply) == ILEMU_A32_LISTENING)
-                wait_for_reply(reply, deadline, 140us, sample);
+            if (frame_state(&reply) == ILEMU_A32_LISTENING) {
+                // Parallel work already has running peers. Park its owner
+                // early, but keep the short serial IPC turn on CPU. Sample
+                // requests need an active responder until the offer ends.
+                const bool park = reply_wait_ && !sample;
+                wait_for_reply(reply, deadline, park && group ? 32us : 140us, sample);
+                if (park && frame_state(&reply) == ILEMU_A32_LISTENING)
+                    park_for_reply(reply, deadline);
+            }
             length = take_frame(&reply);
             if (length != ILEMU_A32_PORT_REQUEST)
                 break;
@@ -333,6 +337,22 @@ public:
     }
 
 private:
+    static void park_for_reply(IlemuA32FrameSlot& reply, Clock::time_point deadline)
+    {
+        const auto remaining = std::min<Clock::duration>(8ms, deadline - Clock::now());
+        if (remaining <= Clock::duration::zero())
+            return;
+        std::uint32_t expected = ILEMU_A32_LISTENING;
+        if (!__atomic_compare_exchange_n(&reply.state, &expected, ILEMU_A32_WAITING, false,
+                __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return;
+        // The kernel rechecks the word. Timeout or EINTR still uses the
+        // same take_frame arbitration against a late stream fallback.
+        const timespec timeout { 0, static_cast<long>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count()) };
+        syscall(SYS_futex, &reply.state, FUTEX_WAIT, ILEMU_A32_WAITING, &timeout, nullptr, 0);
+    }
+
     void wait_for_reply(const IlemuA32FrameSlot& reply,
         Clock::time_point deadline, Clock::duration window, const SvcBatch::Sample* sample)
     {
@@ -372,6 +392,7 @@ private:
     }
 
     IlemuA32RunExchange* frames_ = nullptr;
+    bool reply_wait_ = false;
 };
 
 RunnerClient::RunnerClient(const std::filesystem::path& path,
@@ -504,6 +525,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             protocol_error("does not provide the required AArch32 host capabilities");
         if (!(hello.capabilities & ILEMU_A32_CAP_RUN_EXCHANGE))
             exchange_.reset();
+        if (exchange_ && (greeting.extensions & ILEMU_A32_EXT_REPLY_WAIT))
+            exchange_->enable_reply_wait();
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
@@ -1551,6 +1574,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     KernelEntry* ports)
 {
     bool offered_reply = false;
+    bool group = false;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
     if (auto* scope = ExchangeScope::current(); use_exchange && scope) {
@@ -1569,7 +1593,8 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             std::memcpy(&header, pending.front().iov_base, sizeof(header));
             run = is_run_frame(header.opcode);
             push = header.opcode == ILEMU_A32_PUSH;
-            if (header.opcode == ILEMU_A32_RUN_SLOTS || header.opcode == ILEMU_A32_RUN_EPOCH) {
+            group = header.opcode == ILEMU_A32_RUN_SLOTS || header.opcode == ILEMU_A32_RUN_EPOCH;
+            if (group) {
                 // The reply can outgrow its slot before the request does.
                 // Keep the whole transaction on the stream in that case.
                 constexpr auto fixed = sizeof(IlemuA32Header) +
@@ -1583,7 +1608,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports);
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports, group);
             return true;
         }
 #if defined(__ANDROID__)
@@ -1627,7 +1652,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports);
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample, ports, group);
     return true;
 }
 

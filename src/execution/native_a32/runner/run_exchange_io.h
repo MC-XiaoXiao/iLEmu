@@ -110,9 +110,27 @@ static void offer_next_request(void)
     request_offer = OFFERED;
 }
 
+static bool reply_offered(void)
+{
+    const uint32_t state = frame_state(&exchange->reply);
+    return state == ILEMU_A32_LISTENING || state == ILEMU_A32_WAITING;
+}
+
+// The receiver can park without giving up the offer. Win publication
+// before waking it. A late wake cannot commit a second reply or change
+// the next frame's ownership. STREAM is a valid wakeup as well.
+static bool commit_reply(uint32_t size)
+{
+    IlemuA32FrameSlot *slot = &exchange->reply;
+    const uint32_t offer = commit_frame(slot, size);
+    if (offer == ILEMU_A32_WAITING)
+        CALL(__NR_futex, &slot->state, FUTEX_WAKE, 1);
+    return offer != ILEMU_A32_STREAM;
+}
+
 static bool publish_reply(uint32_t size)
 {
-    if (!publish_frame(&exchange->reply, size))
+    if (!commit_reply(size))
         return false;
     request_offer = SHARED_REPLY;
     return true;
@@ -162,7 +180,7 @@ static void receive_next_frame(void)
     wait_for_request(slot);
     request_offer = NO_OFFER;
     const uint32_t length = take_frame(slot);
-    if (!length || length == ILEMU_A32_WAITING)
+    if (!length)
         return;
     if (length < sizeof(IlemuA32Header) || length > sizeof(exchange->request_bytes))
         finish(1);
@@ -192,8 +210,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
                             header->opcode != ILEMU_A32_PUSH))
         return false;
 
-    IlemuA32FrameSlot *slot = &exchange->reply;
-    if (fits && frame_state(slot) == ILEMU_A32_LISTENING) {
+    if (fits && reply_offered()) {
         memcpy(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
         if (header->payload_size)
             memcpy(exchange->reply_bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
@@ -207,7 +224,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
     // No response bytes have been published. Send the complete batch
     // over the original stream, preserving any earlier receipts in order.
     streaming_reply = true;
-    publish_frame(slot, ILEMU_A32_STREAM);
+    commit_reply(ILEMU_A32_STREAM);
     if (reply_bytes) {
         struct iovec prefix = { .iov_base = exchange->reply_bytes, .iov_len = reply_bytes };
         write_stream(&prefix, 1);
