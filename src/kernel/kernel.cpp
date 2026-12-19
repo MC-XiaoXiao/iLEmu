@@ -1262,6 +1262,11 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     install_commpage();
     hid_event_system_hle_.reset(process_.pid);
     iokit_method_hle_.reset();
+    // The probe belongs to the replaced address space. In particular,
+    // xpcproxy may already have mapped the shared region before exec.
+    dyld_shared_cache_attempted_ = false;
+    dyld_shared_cache_path_.clear();
+    dyld_shared_cache_.reset();
     userland_hle_.reset_mappings();
     darwin_notify_state_hle_.reset();
     core_audio_hle_.reset();
