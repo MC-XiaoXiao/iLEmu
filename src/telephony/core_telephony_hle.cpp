@@ -986,6 +986,19 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 },
                 lookup);
         };
+        // iOS 8 messaging clients make both queries synchronously at startup.
+        // With no carrier data context or SMS transport, neither MMS nor
+        // phone-number registration is available. The latter returns an
+        // indirect CTError and writes a single Boolean byte through r2.
+        if (version == DarwinGeneration::Ios8) {
+            registry.register_objc_instance_method(std::string { core_telephony_image },
+                "CTMessageCenter", "isMmsConfigured", "-[CTMessageCenter isMmsConfigured]",
+                [](UserlandHleCall& call) { call.set_return(0); });
+            server_query("__CTServerConnectionIsPhoneNumberRegistrationSupported", 2U,
+                [](UserlandHleCall& call, const auto& args) {
+                    return call.memory().write8(args[2], 0);
+                });
+        }
         for (const auto symbol : {
                  "__CTServerConnectionNetworkSelectionMenuAvailable",
                  "__CTServerConnectionIsUserIdentityModuleRequired",
