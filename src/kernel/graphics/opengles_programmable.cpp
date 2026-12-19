@@ -102,7 +102,29 @@ namespace {
 bool OpenGlesHle::can_copy_opaque_texture(const ContextState& context,
     const GlesProgramState::Program& program) const
 {
-    if (!program.interface_profile.opaque_texture_copy || context.client_api != 2 ||
+    return program.interface_profile.opaque_texture_copy &&
+           has_simple_texture_inputs(context, program);
+}
+
+bool OpenGlesHle::can_composite_texture(const ContextState& context,
+    const GlesProgramState::Program& program) const
+{
+    if (program.interface_profile.fragment_operation !=
+            GlesFragmentOperation::ColorDodgeThenInverseLuminance ||
+        !has_simple_texture_inputs(context, program))
+        return false;
+    for (const auto* name : { "color_dodge", "color_lighten" }) {
+        const auto* tint = programs_.uniform(context.current_program, name);
+        if (!tint || tint->values.size() != 4U)
+            return false;
+    }
+    return true;
+}
+
+bool OpenGlesHle::has_simple_texture_inputs(const ContextState& context,
+    const GlesProgramState::Program& program) const
+{
+    if (context.client_api != 2 ||
         context.bound_samplers[0] || !program.uniform_blocks.empty() ||
         !program.feedback_varyings.empty() || program.attributes.size() != 2)
         return false;
@@ -186,6 +208,26 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         result.vertex_matrix = GlesMatrix { values };
     }
 
+    if (program->native_execution && program->interface_profile.fragment_operation ==
+            GlesFragmentOperation::ColorDodgeThenInverseLuminance) {
+        // The two tints belong to different stages of a single framebuffer
+        // fetch. Preserve both in the corresponding texture environment
+        // constants, without quantizing the intermediate color to RGBA8.
+        result.color_array.enabled = false;
+        result.sampled_textures[0] = result.sampled_textures[1] = true;
+        result.texture_environments[0].mode = gles_abi::replace;
+        const auto tint = [&](std::size_t unit, const char* name) {
+            const auto* value = programs_.uniform(context.current_program, name);
+            std::copy_n(value->values.begin(), 4U,
+                result.texture_environments[unit].color.begin());
+        };
+        tint(0, "color_dodge");
+        tint(1, "color_lighten");
+        result.fragment_operation = program->interface_profile.fragment_operation;
+        result.fragment_operation_texture_unit = 1;
+        result.framebuffer_fetch = true;
+        return result;
+    }
     if (program->native_execution && program->interface_profile.opaque_texture_copy) {
         // RGB REPLACE preserves the incoming alpha. The fragment explicitly
         // writes one, independent of both texture alpha and vertex color.

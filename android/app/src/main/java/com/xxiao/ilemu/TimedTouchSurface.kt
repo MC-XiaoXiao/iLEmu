@@ -8,11 +8,17 @@ import android.view.MotionEvent
 import android.view.View
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
+import kotlin.math.sqrt
 
-internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
+internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface(context) {
     private companion object {
         const val CANCELLED_PRESSURE = -1f
         const val STRIDE = 6
+        // iPhone 5 scans at 60 Hz (WWDC 2015, Advanced Touch Input on iOS).
+        const val SCAN_NS = 1_000_000_000L / 60
+        const val MILLIS_NS = 1_000_000L
+        const val PANEL_WIDTH = 640f
+        const val PANEL_HEIGHT = 1136f
     }
 
     // HostSensors owns the accelerometer. SDL's default listener also polls
@@ -30,6 +36,89 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
     private val times = LongArray(1024)
     private val samples = IntArray(times.size * STRIDE)
     private var count = 0
+
+    // After the initial pan samples, keep the newest point of a straight
+    // single-finger run. A timer delivers the endpoint even if motion stops
+    // without an Up. xs/ys always hold the most recent physical position.
+    private val sampleFinger = device == "iPhone5,1" || device == "iPhone5,2"
+    private var nextScanNs = 0L
+    private var initialMoves = 0
+    private var sentX = 0f
+    private var sentY = 0f
+    private var sentNs = 0L
+    private var heldNs = 0L
+    private var heldPressure = 0f
+    private var pathError = 0f
+    private val finishMove = Runnable {
+        drainMove()
+        flush()
+    }
+
+    private fun drainMove() {
+        if (heldNs == 0L) return
+        removeCallbacks(finishMove)
+        sendMove(heldNs, heldPressure)
+        nextScanNs = sentNs + SCAN_NS
+    }
+
+    private fun sendMove(timeNs: Long, pressure: Float) {
+        heldNs = 0L
+        pathError = 0f
+        sentX = xs[0]
+        sentY = ys[0]
+        sentNs = timeNs
+        submit(0, MotionEvent.ACTION_MOVE, timeNs, pressure)
+    }
+
+    // A fast straight path can still contain a sudden stop or acceleration.
+    // Keep the intermediate sample if linear interpolation at its original
+    // timestamp misses it by more than one pixel on the guest panel.
+    private fun extendMove(x: Float, y: Float, timeNs: Long): Boolean {
+        if (timeNs <= heldNs || timeNs - sentNs >= 2 * SCAN_NS) return false
+        val dx = (xs[0] - sentX) * PANEL_WIDTH
+        val dy = (ys[0] - sentY) * PANEL_HEIGHT
+        val stepX = (x - xs[0]) * PANEL_WIDTH
+        val stepY = (y - ys[0]) * PANEL_HEIGHT
+        val dot = dx * stepX + dy * stepY
+        val cross = dx * stepY - dy * stepX
+        if (dot <= 0f || cross * cross > dot * dot / 16f) return false
+        val fraction = (heldNs - sentNs).toFloat() / (timeNs - sentNs)
+        val errorX = dx - (dx + stepX) * fraction
+        val errorY = dy - (dy + stepY) * fraction
+        // Both segments start at sentNs, so their largest separation up
+        // to heldNs is at heldNs itself. Bound the total deviation of all
+        // earlier samples, even when several fit in one scan interval.
+        pathError += sqrt(errorX * errorX + errorY * errorY)
+        return pathError <= 1f
+    }
+
+    private fun singleMove(x: Float, y: Float, timeNs: Long, pressure: Float) {
+        if (heldNs != 0L && !extendMove(x, y, timeNs)) drainMove()
+        xs[0] = x
+        ys[0] = y
+        // Advance the scan clock, not a minimum gap between reports. Otherwise
+        // e.g. a 90 Hz host would be rounded down to 45 Hz. SDL timestamps and
+        // pre-API 34 event times have millisecond resolution.
+        if (initialMoves < 2 || timeNs <= sentNs || timeNs >= nextScanNs + SCAN_NS) {
+            if (initialMoves < 2) initialMoves++
+            nextScanNs = timeNs + SCAN_NS
+        } else if (timeNs + MILLIS_NS >= nextScanNs) {
+            nextScanNs += SCAN_NS
+        } else {
+            if (heldNs == 0L) postDelayed(finishMove, (SCAN_NS + MILLIS_NS - 1) / MILLIS_NS)
+            heldNs = timeNs
+            heldPressure = pressure
+            return
+        }
+        if (heldNs != 0L) removeCallbacks(finishMove)
+        sendMove(timeNs, pressure)
+    }
+
+    override fun onDetachedFromWindow() {
+        drainMove()
+        flush()
+        super.onDetachedFromWindow()
+    }
 
     private fun find(device: Int, finger: Int): Int {
         for (i in 0 until active)
@@ -59,14 +148,21 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
         val timeNs = if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos
             else event.eventTime * 1_000_000L
         count = 0
+        val sample = sampleFinger && action == MotionEvent.ACTION_MOVE &&
+            active == 1 && event.pointerCount == 1 && devices[0] == device &&
+            fingers[0] == event.getPointerId(0) && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+        if (!sample) {
+            drainMove()
+            initialMoves = 0
+        }
         when (action) {
             MotionEvent.ACTION_MOVE -> {
                 for (h in 0 until event.historySize) {
                     val ns = if (Build.VERSION.SDK_INT >= 34) event.getHistoricalEventTimeNanos(h)
                         else event.getHistoricalEventTime(h) * 1_000_000L
-                    movePointers(device, event, ns, history = h)
+                    movePointers(device, event, ns, history = h, sample = sample)
                 }
-                movePointers(device, event, timeNs)
+                movePointers(device, event, timeNs, sample = sample)
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (action == MotionEvent.ACTION_DOWN) cancel(device, timeNs)
@@ -122,7 +218,7 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
     }
 
     private fun movePointers(device: Int, event: MotionEvent, timeNs: Long,
-        history: Int = -1, except: Int = -1) {
+        history: Int = -1, except: Int = -1, sample: Boolean = false) {
         for (index in 0 until event.pointerCount) {
             if (index == except) continue
             val slot = find(device, event.getPointerId(index))
@@ -131,6 +227,10 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
             val y = if (history < 0) event.getY(index) else event.getHistoricalY(index, history)
             val pressure = if (history < 0) event.getPressure(index)
                 else event.getHistoricalPressure(index, history)
+            if (sample) {
+                singleMove(x / mWidth, y / mHeight, timeNs, pressure)
+                continue
+            }
             xs[slot] = x / mWidth
             ys[slot] = y / mHeight
             submit(slot, MotionEvent.ACTION_MOVE, timeNs, pressure)

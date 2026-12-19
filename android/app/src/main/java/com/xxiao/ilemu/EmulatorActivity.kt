@@ -66,7 +66,8 @@ class EmulatorActivity : SDLActivity() {
     private val chromeMutedColor = 0xffb8c0cf.toInt()
 
     override fun getLibraries(): Array<String> = arrayOf("SDL2", "ilemu")
-    override fun createSDLSurface(context: Context): SDLSurface = TimedTouchSurface(context)
+    override fun createSDLSurface(context: Context): SDLSurface =
+        TimedTouchSurface(context, intent.getStringExtra("device"))
 
     override fun getArguments(): Array<String> {
         val arguments = intent.getStringArrayExtra("arguments") ?: arrayOf("help")

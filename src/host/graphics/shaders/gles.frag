@@ -53,6 +53,7 @@ const int FRAGMENT_OVERLAY = 7;
 const int FRAGMENT_COLOR_BURN = 8;
 const int FRAGMENT_INVERSE_LUMINANCE_SOURCE_OVER = 9;
 const int FRAGMENT_ADDITIVE_SOURCE_OVER = 10;
+const int FRAGMENT_COLOR_DODGE_THEN_INVERSE_LUMINANCE = 11;
 
 struct TextureEnvironment {
     ivec4 mode_combine_enabled;
@@ -255,6 +256,18 @@ vec4 sample_unit_offset(int unit, vec2 offset) {
         environment.scales_rectangle.w != 0.0, environment.clamp_rectangle);
 }
 
+vec4 color_dodge(vec4 source, vec4 destination) {
+    vec4 result = destination * (1.0 - source.a) +
+                  source * (1.0 - destination.a);
+    result.rgb += mix(vec3(source.a),
+        destination.rgb * source.a * source.a /
+            max(source.a - source.rgb, vec3(0.005)),
+        step(vec3(0.005), source.a - source.rgb));
+    result.a += destination.a * source.a;
+    result.rgb = min(result.rgb, vec3(result.a));
+    return result;
+}
+
 vec4 apply_fragment_operation(int operation, vec4 source, vec4 destination) {
     if (operation == FRAGMENT_ADDITIVE_SOURCE_OVER) {
         vec4 result = destination * (1.0 - source.a) +
@@ -295,16 +308,12 @@ vec4 apply_fragment_operation(int operation, vec4 source, vec4 destination) {
         result.rgb = min(result.rgb, vec3(result.a));
         return result;
     }
-    if (operation == FRAGMENT_COLOR_DODGE) {
-        vec4 result = destination * (1.0 - source.a) +
-                      source * (1.0 - destination.a);
-        result.rgb += mix(vec3(source.a),
-            destination.rgb * source.a * source.a /
-                max(source.a - source.rgb, vec3(0.005)),
-            step(vec3(0.005), source.a - source.rgb));
-        result.a += destination.a * source.a;
-        result.rgb = min(result.rgb, vec3(result.a));
-        return result;
+    if (operation == FRAGMENT_COLOR_DODGE)
+        return color_dodge(source, destination);
+    if (operation == FRAGMENT_COLOR_DODGE_THEN_INVERSE_LUMINANCE) {
+        destination = color_dodge(source * fixed_state.units[0].color, destination);
+        source *= fixed_state.units[1].color;
+        operation = FRAGMENT_INVERSE_LUMINANCE_SOURCE_OVER;
     }
     if (operation == FRAGMENT_COLOR_BURN) {
         vec4 result = destination * (1.0 - source.a) +
@@ -391,6 +400,7 @@ void main() {
     int operation = simple_texture ? 0 : fixed_state.target_flags.y;
     int destination_unit = fixed_state.target_flags.z;
     bool destination_operation = operation == FRAGMENT_COLOR_DODGE ||
+                                 operation == FRAGMENT_COLOR_DODGE_THEN_INVERSE_LUMINANCE ||
                                  operation == FRAGMENT_PLUS_LIGHTER ||
                                  operation == FRAGMENT_LUMINANCE_SOURCE_OVER ||
                                  operation == FRAGMENT_SCREEN ||

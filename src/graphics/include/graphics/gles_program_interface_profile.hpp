@@ -30,6 +30,7 @@ enum class GlesFragmentOperation : std::uint32_t {
     ColorBurn,
     InverseLuminanceSourceOver,
     AdditiveSourceOver,
+    ColorDodgeThenInverseLuminance,
 };
 
 // Conventional compositor shaders expose either a single color varying or

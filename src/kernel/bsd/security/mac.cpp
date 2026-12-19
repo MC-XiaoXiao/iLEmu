@@ -15,6 +15,7 @@
 #include "extensions.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -50,6 +51,8 @@ namespace {
         const auto capacity = memory.read64(argument + 16U);
         if (!target || !buffer || !capacity || !*buffer || *buffer > UINT32_MAX)
             return darwin::error::bad_address;
+        if (!*target || *target > INT32_MAX)
+            return darwin::error::no_such_process;
         // A launch environment describes the calling image only. It cannot
         // establish another process's sandbox identity for a system service.
         if (*target != pid)
@@ -66,6 +69,8 @@ namespace {
             return bsd_support::not_implemented;
         if (*capacity <= path.size())
             return darwin::error::result_too_large;
+        if (*buffer + path.size() > UINT32_MAX)
+            return darwin::error::bad_address;
         const auto bytes = std::as_bytes(std::span { path.c_str(), path.size() + 1U });
         return memory.copy_in(static_cast<std::uint32_t>(*buffer), bytes)
             ? 0U : darwin::error::bad_address;

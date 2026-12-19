@@ -387,29 +387,46 @@ namespace {
         return result;
     }
 
-    std::uint32_t apply_fragment_operation(GlesFragmentOperation operation,
+    Color color_dodge(const Color& source, const Color& destination)
+    {
+        Color result { };
+        for (std::size_t component = 0; component < 3U; ++component) {
+            const auto denominator = source[3] - source[component];
+            const auto blend = denominator >= 0.005F
+                                   ? destination[component] * source[3] *
+                                         source[3] /
+                                         std::max(denominator, 0.005F)
+                                   : source[3];
+            result[component] =
+                destination[component] * (1.0F - source[3]) +
+                source[component] * (1.0F - destination[3]) + blend;
+        }
+        result[3] = destination[3] * (1.0F - source[3]) +
+                    source[3] * (1.0F - destination[3]) +
+                    destination[3] * source[3];
+        for (std::size_t component = 0; component < 3U; ++component)
+            result[component] = std::min(result[component], result[3]);
+        return result;
+    }
+
+    std::uint32_t apply_fragment_operation(const GlesRasterState& state,
         std::uint32_t source_pixel, std::uint32_t destination_pixel)
     {
-        const auto source = unpack_color(source_pixel);
-        const auto destination = unpack_color(destination_pixel);
+        auto operation = state.fragment_operation;
+        auto source = unpack_color(source_pixel);
+        auto destination = unpack_color(destination_pixel);
+        if (operation == GlesFragmentOperation::ColorDodgeThenInverseLuminance) {
+            Color tinted;
+            for (std::size_t i = 0; i < 4; ++i) {
+                tinted[i] = source[i] * state.texture_units[0].environment.color[i];
+                source[i] *= state.texture_units[1].environment.color[i];
+            }
+            destination = color_dodge(tinted, destination);
+            operation = GlesFragmentOperation::InverseLuminanceSourceOver;
+        }
         Color result { };
         if (operation == GlesFragmentOperation::ColorDodge) {
-            for (std::size_t component = 0; component < 3U; ++component) {
-                const auto denominator = source[3] - source[component];
-                const auto blend = denominator >= 0.005F
-                                       ? destination[component] * source[3] *
-                                             source[3] /
-                                             std::max(denominator, 0.005F)
-                                       : source[3];
-                result[component] =
-                    destination[component] * (1.0F - source[3]) +
-                    source[component] * (1.0F - destination[3]) + blend;
-            }
-            result[3] = destination[3] * (1.0F - source[3]) +
-                        source[3] * (1.0F - destination[3]) +
-                        destination[3] * source[3];
-            for (std::size_t component = 0; component < 3U; ++component)
-                result[component] = std::min(result[component], result[3]);
+            result = color_dodge(source, destination);
         } else if (operation == GlesFragmentOperation::ColorBurn) {
             result[3] = destination[3] * (1.0F - source[3]) +
                         source[3] * (1.0F - destination[3]) +
@@ -977,7 +994,7 @@ namespace {
                     }
                 }
                 if (operation_destination) {
-                    pixel = apply_fragment_operation(state.fragment_operation,
+                    pixel = apply_fragment_operation(state,
                         pixel, *operation_destination);
                 }
                 if (state.alpha_test.function != gles_abi::always &&

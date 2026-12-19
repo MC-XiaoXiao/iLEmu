@@ -1654,13 +1654,17 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     std::optional<GlesProgramDraw> program_draw;
     const bool opaque_copy = program && program->linked && program->native_execution &&
         instances == 1 && can_copy_opaque_texture(*context, *program);
-    if (program && program->linked && program->native_execution && !opaque_copy &&
+    const bool composite = program && program->linked && program->native_execution &&
+        instances == 1 && can_composite_texture(*context, *program);
+    const bool execute_glsl = program && program->linked && program->native_execution &&
+        !opaque_copy && !composite;
+    if (execute_glsl &&
         (!program_renderer_ ||
             !program_renderer_->contains(context->current_program))) {
         restore_program_for_draw(call, indexed);
         return;
     }
-    if (program && program->linked && program->native_execution && !opaque_copy) {
+    if (execute_glsl) {
         program_draw.emplace();
         program_draw->program = context->current_program;
         program_draw->instance_count = static_cast<std::uint32_t>(instances);
@@ -2059,10 +2063,11 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         if (!raster_unit.enabled)
             continue;
-        // A cache miss will validate physical page stamps in
-        // refresh_surface_texture after the writer check. Only a potential
-        // pixmap cache hit needs the (possibly full-image) scan here.
+        // Matching program bindings always require refresh below. Do it
+        // once after the writer check, without first scanning every shared
+        // page for a pixmap cache hit that the program cannot use.
         bool refresh = !pixmap_surface ||
+            (program_draw && program_draw->textures[unit_index] == raster_unit.texture) ||
             !pixmap_surface->refreshed_textures.contains(raster_unit.texture);
         if (const auto* texture = resources_.texture(raster_unit.texture)) {
             const auto level = texture->levels.find(0U);
@@ -2124,8 +2129,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        // Refresh every programmable binding. Raster units may select a
-        // rectangle instead, or skip a refresh on a pixmap cache hit.
+        // Refresh remaining program bindings, including units for which
+        // the raster path selected a different texture target.
         for (std::size_t unit = 0; unit < program_draw->textures.size(); ++unit) {
             const auto texture = program_draw->textures[unit];
             if (!texture || (unit < refreshed.size() && refreshed[unit] == texture))
