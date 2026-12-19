@@ -63,6 +63,7 @@ public:
     void set_event_injection_handler(EventInjectionHandler handler);
     void publish_state_change(
         const WifiSnapshot& before, const WifiSnapshot& after);
+    [[nodiscard]] bool has_pending_event(std::uint32_t process_id) const;
     [[nodiscard]] bool deliver_pending_event(
         Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate);
 

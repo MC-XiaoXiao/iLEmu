@@ -96,6 +96,15 @@ namespace mach_support {
     // capabilities.
     [[nodiscard]] std::optional<std::uint32_t> resolve_receive_object(
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name);
+    // With mach_mutex held, a set without a prepost has no queued member.
+    // A completed wait ticket belongs exclusively to its blocked receiver.
+    [[nodiscard]] inline bool receive_queue_empty_locked(
+        const KernelSharedState& state, std::uint32_t object)
+    {
+        const auto queue = state.mach_queues.find(object);
+        return (queue == state.mach_queues.end() || queue->second.empty()) &&
+            !state.mach_port_set_preposts.contains(object);
+    }
     [[nodiscard]] bool receive_name_is_in_set(
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name);
     [[nodiscard]] std::optional<std::uint32_t> resolve_message_object(

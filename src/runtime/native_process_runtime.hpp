@@ -329,6 +329,7 @@ public:
         runner_exits_ += request.native_dispatch->svc_exits;
         runner_runs_ += request.native_dispatch->runs;
         service_calls_ += entry.serviced + entry.port_calls;
+        empty_polls_ += entry.empty_polls;
         if (request.host_channel.value_or(0)) {
             worker_calls_ += entry.serviced + entry.port_calls;
             worker_handoffs_ += deferred && request.result.svc.has_value();
@@ -431,6 +432,7 @@ public:
             " runner-entries=" + std::to_string(runner_runs_) +
             " service-svc=" + std::to_string(service_calls_) +
             " inline-port-svc=" + std::to_string(port_calls_) +
+            " empty-poll-svc=" + std::to_string(empty_polls_) +
             " worker-service-svc=" + std::to_string(worker_calls_) +
             " worker-handoff-svc=" + std::to_string(worker_handoffs_) +
             " deferred-svc=" + std::to_string(deferred_calls_));
@@ -590,6 +592,7 @@ private:
     std::uint64_t shared_vm_batches_ { };
     std::uint64_t unix_calls_ {}, fast_traps_ {}, service_calls_ {}, deferred_calls_ {};
     std::uint64_t runner_runs_ {}, runner_exits_ {}, worker_calls_ {}, worker_handoffs_ {}, port_calls_ {};
+    std::uint64_t empty_polls_ {};
     std::size_t next_processor_ { };
     std::uint64_t parallel_host_batches_ { };
     std::uint64_t low_address_assisted_instructions_ { };

@@ -340,11 +340,16 @@ void Apple80211Hle::publish_state_change(
     }
 }
 
+bool Apple80211Hle::has_pending_event(std::uint32_t process_id) const
+{
+    return event_broker_->events_pending.load(std::memory_order_acquire) &&
+        process_handles_.contains(process_id);
+}
+
 bool Apple80211Hle::deliver_pending_event(
     Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate)
 {
-    if (!event_broker_->events_pending.load(std::memory_order_acquire) ||
-        !process_handles_.contains(process_id))
+    if (!has_pending_event(process_id))
         return false;
     PendingEvent event;
     {

@@ -18,6 +18,7 @@ struct KernelEntry {
     std::uint32_t charged {};
     std::uint32_t serviced {};
     std::uint32_t port_calls {};
+    std::uint32_t empty_polls {};
     std::uint32_t longest_run {};
 
     void retire(std::uint32_t bsd, std::uint32_t fast) noexcept

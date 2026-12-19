@@ -5497,6 +5497,39 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
     const auto number = cpu.registers()[12];
     const auto trap = 0U - number;
     switch (trap) {
+    case 31: case 32: { // mach_msg / mach_msg_overwrite, empty poll only
+        using namespace darwin::mach_message;
+        constexpr auto poll = option_receive | option_receive_timeout;
+        constexpr auto optional = option_receive_large | option_receive_voucher | 0xff00'0000U;
+        auto& r = cpu.registers();
+        if ((r[1] & ~optional) != poll || r[5] ||
+            !shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        const TaskEntryLock task_lock { mutex_ };
+        // A pending callback can replace the syscall, and a previously
+        // claimed message need no longer appear in its destination queue.
+        if (pending_mach_receives_.contains(cpu.processor_id()) ||
+            apple80211_hle_.has_pending_event(process_.pid) ||
+            (HidEventSystemHle::can_retry_receive(cpu) &&
+                hid_event_system_hle_.pending_event_ready(
+                    process_.pid, cpu.processor_id(), shared_state_->clock.now())))
+            return false;
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto object = mach_support::resolve_receive_object(*shared_state_, process_.pid, r[4]);
+            if (!object || !mach_support::receive_queue_empty_locked(*shared_state_, *object))
+                return false;
+        }
+        if (auto* entry = execution::KernelEntryScope::current()) {
+            charge_thread_entry(*entry);
+            ++entry->empty_polls;
+        }
+        task_syscalls_->record_mach();
+        process_.waiting_for_events = false;
+        r[0] = receive_timed_out;
+        cpu.clear_halt();
+        return true;
+    }
     case 20: case 22: case 23: // move/insert/extract port set member
     case 26: case 27: case 28: case 29: // reply port and self rights
         if (!shared_state_->mach_dispatch_table.has_handler(trap))

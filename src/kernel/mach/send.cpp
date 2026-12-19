@@ -89,8 +89,11 @@ void CompatibilityKernel::begin_mach_receive(
     const auto timeout_enabled =
         (registers[1] & darwin::mach_message::option_receive_timeout) != 0;
     const auto timeout_milliseconds = registers[5];
+    const bool poll = timeout_enabled && timeout_milliseconds == 0;
     std::optional<std::uint64_t> deadline;
-    if (timeout_enabled) {
+    if (poll) {
+        deadline = 0; // Already expired. Queued messages still take precedence.
+    } else if (timeout_enabled) {
         const auto interval =
             static_cast<std::uint64_t>(timeout_milliseconds) *
             darwin::mach::scheduler::nanoseconds_per_millisecond;
@@ -107,6 +110,13 @@ void CompatibilityKernel::begin_mach_receive(
             registers[0] = darwin::mach_message::receive_invalid_name;
             return;
         }
+        if (poll && !pending_mach_receives_.contains(cpu.processor_id()) &&
+            receive_queue_empty_locked(*shared_state_, *receive_object)) {
+            process_.waiting_for_events = false;
+            registers[0] = darwin::mach_message::receive_timed_out;
+            cpu.clear_halt();
+            return;
+        }
         PendingMachReceive receive { receive_address.value_or(message_address),
             registers[3], registers[4], registers[1], cpu.processor_id(),
             deadline, receive_object,
@@ -116,7 +126,7 @@ void CompatibilityKernel::begin_mach_receive(
         process_.waiting_for_events = true;
         // With no competing FIFO waiters, attempt the receive before
         // allocating a map node. Publish only a genuinely blocked receive.
-        if (!receive.receive_is_port_set && pending_mach_receives_.empty()) {
+        if (pending_mach_receives_.empty()) {
             if (const auto result = receive_mach_message_locked(receive, false, false)) {
                 registers[0] = result->status;
                 process_.waiting_for_events = false;
@@ -129,15 +139,10 @@ void CompatibilityKernel::begin_mach_receive(
             if (deliver_pending_mach_locked(cpu, false))
                 return;
         }
-        if (!timeout_enabled || timeout_milliseconds != 0)
-            shared_state_->mach_receive_waiters.wait(process_.pid,
-                pending_mach_receives_.at(cpu.processor_id()));
-    }
-    if (timeout_enabled && timeout_milliseconds == 0) {
-        pending_mach_receives_.erase(cpu.processor_id());
-        process_.waiting_for_events = false;
-        registers[0] = darwin::mach_message::receive_timed_out;
-        return;
+        // With an expired deadline receive_mach_message_locked always
+        // returns either the message or a terminal error under this lock.
+        shared_state_->mach_receive_waiters.wait(process_.pid,
+            pending_mach_receives_.at(cpu.processor_id()));
     }
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
