@@ -2144,12 +2144,14 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
             wait_worker(group_members[i]);
     }
     parallel_run = false;
+    bool terminal = epoch && (requests[0].reserved & ILEMU_A32_EPOCH_INLINE);
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
         if (!results[i].signal_number)
             finish(1);
         classify_stop(&results[i], (int)results[i].signal_number,
                       &carrier->stop_info, &carrier->stop_context);
+        terminal &= results[i].reason != ILEMU_A32_FAULT;
         carrier->request = NULL;
         carrier->result = NULL;
         carrier->window = NULL;
@@ -2160,7 +2162,15 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     memcpy(transfer, results, result_bytes);
     memcpy(transfer + result_bytes, windows, window_bytes);
     memcpy(transfer + result_bytes + window_bytes, run_output.dirty_pages, journal_bytes);
-    reply(header->opcode, 0, transfer, result_bytes + window_bytes + journal_bytes);
+    size_t size = result_bytes + window_bytes + journal_bytes;
+    // No peer can promote or write another page after join. Piggyback a
+    // complete small journal without changing the transport of large runs.
+    const size_t snapshots = (size_t)dirty_count * sizeof(IlemuA32InlineDirtyPage);
+    if (terminal && snapshots && size + snapshots + sizeof(*header) <= sizeof(exchange->reply_bytes)) {
+        capture_inline_pages(transfer + size, run_output.dirty_pages, (size_t)dirty_count);
+        size += snapshots;
+    }
+    reply(header->opcode, 0, transfer, size);
 }
 
 static bool valid_inline_request(uint32_t policy, uint32_t previous_page)
@@ -2746,7 +2756,7 @@ int main(void)
         ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_MEASURE_RUN |
             (request_wait_enabled ? ILEMU_A32_EXT_PORT_CALL : 0) |
             (threads_available ? ILEMU_A32_EXT_CONFIRM_THREAD_SLOT | ILEMU_A32_EXT_KERNEL_ENTRY |
-                ILEMU_A32_EXT_RUN_EPOCH : 0) };
+                ILEMU_A32_EXT_RUN_EPOCH | ILEMU_A32_EXT_EPOCH_INLINE : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);

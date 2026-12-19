@@ -201,6 +201,8 @@ private:
         const SvcBatch::Sample* sample = nullptr, KernelEntry* ports = nullptr);
     ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
+    void receive_inline_pages(RunOutcome&, std::span<const std::uint32_t> previous,
+        Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
     IlemuA32Header receive_header(std::uint32_t opcode, Clock::time_point deadline,
         Repair* repair = nullptr);
@@ -250,6 +252,7 @@ private:
     bool confirms_thread_slot_ = false;
     bool kernel_entry_supported_ = false;
     bool epoch_supported_ = false;
+    bool epoch_inline_supported_ = false;
     bool measure_run_supported_ = false;
     bool port_call_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;

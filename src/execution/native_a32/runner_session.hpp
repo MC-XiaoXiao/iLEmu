@@ -850,6 +850,11 @@ public:
                 first_error = std::move(error);
             dirty_pages_.clear();
         }
+        if (dirty_pages_.empty()) {
+            if (first_error)
+                std::rethrow_exception(first_error);
+            return;
+        }
 
         std::sort(dirty_pages_.begin(), dirty_pages_.end());
         const RunnerClient::PageCommit commit =

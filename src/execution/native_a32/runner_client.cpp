@@ -511,6 +511,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         confirms_thread_slot_ = (greeting.extensions & ILEMU_A32_EXT_CONFIRM_THREAD_SLOT) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         epoch_supported_ = thread_slots_supported_ && (greeting.extensions & ILEMU_A32_EXT_RUN_EPOCH);
+        epoch_inline_supported_ = epoch_supported_ && (greeting.extensions & ILEMU_A32_EXT_EPOCH_INLINE);
         port_call_supported_ = (greeting.extensions & ILEMU_A32_EXT_PORT_CALL) != 0;
         measure_run_supported_ = (greeting.extensions & ILEMU_A32_EXT_MEASURE_RUN) != 0;
         threads_supported_ = thread_slots_supported_ ||
@@ -1074,6 +1075,8 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         ++layout_generation_;
     const auto opcode = epoch_supported_ ? ILEMU_A32_RUN_EPOCH :
         thread_slots_supported_ ? ILEMU_A32_RUN_SLOTS : ILEMU_A32_RUN_THREADS;
+    if (epoch_inline_supported_)
+        requests.front().reserved |= ILEMU_A32_EPOCH_INLINE;
     thread_windows_.resize(epoch_supported_ ? threads.size() : 0);
     const auto deadline = send_command(opcode, std::as_bytes(requests), {});
     IlemuA32Header header;
@@ -1094,14 +1097,21 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     const auto fixed = results.size_bytes() + windows.size();
     if (header.payload_size < fixed)
         protocol_error("returned an incomplete thread group");
-    const auto dirty_bytes = header.payload_size - fixed;
-    if (dirty_bytes > sizeof(outcome.dirty_pages) || dirty_bytes % sizeof(std::uint32_t))
+    static_assert(sizeof(outcome.dirty_pages) < sizeof(InlinePage));
+    const auto tail = header.payload_size - fixed;
+    const auto snapshots = tail / sizeof(InlinePage);
+    const auto dirty_bytes = tail % sizeof(InlinePage);
+    if (dirty_bytes > sizeof(outcome.dirty_pages) || dirty_bytes % sizeof(std::uint32_t) ||
+        (snapshots && (!epoch_inline_supported_ || snapshots > ILEMU_A32_MAX_READ_AHEAD ||
+            snapshots != dirty_bytes / sizeof(std::uint32_t))))
         protocol_error("returned an invalid thread group journal");
     receive_bytes(std::as_writable_bytes(results), deadline);
     receive_bytes(windows, deadline);
     outcome.windows = thread_windows_;
     receive_bytes(writable_bytes_of(outcome.dirty_pages).first(dirty_bytes), deadline);
     outcome.dirty_count = dirty_bytes / sizeof(std::uint32_t);
+    if (snapshots)
+        receive_inline_pages(outcome, {}, deadline);
     active_slots_ |= occupied;
     outcome.result = results.front();
     return outcome;
@@ -1341,19 +1351,25 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         if (inline_count != previous_count + outcome.dirty_count)
             protocol_error("returned an invalid inline dirty page count");
 
-        auto pages = std::span(inline_pages_).first(inline_count);
-        receive_bytes(std::as_writable_bytes(pages), deadline);
-        for (std::size_t i = 0; i < inline_count; ++i) {
-            const auto expected = i < previous_count ? inline_request->previous_pages[i]
-                                                     : outcome.dirty_pages[i - previous_count];
-            if (pages[i].rearm_status > 4095 || pages[i].address != expected ||
-                (pages[i].address & (ILEMU_A32_PAGE_SIZE - 1U)) != 0)
-                protocol_error("returned invalid inline dirty page metadata");
-        }
-        outcome.inline_pages = pages;
+        receive_inline_pages(outcome,
+            std::span(inline_request->previous_pages).first(previous_count), deadline);
     }
     canonical_cleanup.armed = false;
     return outcome;
+}
+
+void RunnerClient::receive_inline_pages(RunOutcome& outcome,
+    std::span<const std::uint32_t> previous, Clock::time_point deadline)
+{
+    auto pages = std::span(inline_pages_).first(previous.size() + outcome.dirty_count);
+    receive_bytes(std::as_writable_bytes(pages), deadline);
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        const auto expected = i < previous.size() ? previous[i] : outcome.dirty_pages[i - previous.size()];
+        if (pages[i].rearm_status > 4095 || pages[i].address != expected ||
+            (pages[i].address & (ILEMU_A32_PAGE_SIZE - 1U)) != 0)
+            protocol_error("returned invalid inline dirty page metadata");
+    }
+    outcome.inline_pages = pages;
 }
 
 void RunnerClient::range_command(std::uint32_t opcode, const IlemuA32Range& range)

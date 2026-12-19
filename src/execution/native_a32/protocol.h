@@ -215,6 +215,7 @@ enum {
     ILEMU_A32_EXT_RUN_EPOCH = 16,
     ILEMU_A32_EXT_PORT_CALL = 32,
     ILEMU_A32_EXT_MEASURE_RUN = 64,
+    ILEMU_A32_EXT_EPOCH_INLINE = 128,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -254,9 +255,11 @@ typedef struct {
 #define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
 #define ILEMU_A32_PORT_CALL UINT32_C(0x40000000)
 #define ILEMU_A32_MEASURE_RUN UINT32_C(0x20000000)
+#define ILEMU_A32_EPOCH_INLINE UINT32_C(0x10000000)
 static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 {
-    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL | ILEMU_A32_MEASURE_RUN)) >> 1;
+    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_PORT_CALL |
+        ILEMU_A32_MEASURE_RUN | ILEMU_A32_EPOCH_INLINE)) >> 1;
 }
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
@@ -275,7 +278,10 @@ static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 /* RUN_EPOCH uses the RUN_SLOTS request. Each carrier can park at an IPC
  * boundary without cancelling the others. The reply contains all results,
  * then one window per result, then the single VM promotion journal. The
- * Linux monotonic intervals include preemption and signal handling. */
+ * Linux monotonic intervals include preemption and signal handling.
+ * EPOCH_INLINE on the first request permits a terminal reply to append
+ * one InlineDirtyPage per promotion, in journal order, after all carriers
+ * have parked. A reply with no records leaves the grants in place. */
 enum {
     ILEMU_A32_SLOT_CHECKPOINT = 0,
     ILEMU_A32_SLOT_PARKED = 1,

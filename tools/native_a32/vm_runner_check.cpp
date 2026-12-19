@@ -313,6 +313,17 @@ int main(int argc, char** argv)
             assert(window.stop == ILEMU_A32_SLOT_PARKED && result[i].reason == ILEMU_A32_SVC);
         }
         assert(result[1].state.regs[2] == 0 && result[1].state.regs[15] == base + 20);
+        if (runner.epoch_inline_supported_) {
+            assert(group->inline_pages.size() == 1 && group->inline_pages[0].address == data);
+            assert(group->inline_pages[0].bytes[0] == std::byte{0x78});
+            assert(!group->inline_pages[0].rearm_status);
+            // A second first-write fault must be journaled after the join.
+            peer.registers[1] = 0xabcdef01;
+            const auto next = runner.run_threads(states, background, slots, 100, result);
+            assert(next && next->dirty_count == 1 && next->inline_pages.size() == 1);
+            assert(next->inline_pages[0].bytes[0] == std::byte{1});
+            std::puts("PASS epoch inline writeback and rearm between independent writers");
+        }
         state.registers[15] = base + 20;
         peer.registers[15] = base + 24;
         const auto trap = runner.run_threads(states, background, slots, 100, result);
