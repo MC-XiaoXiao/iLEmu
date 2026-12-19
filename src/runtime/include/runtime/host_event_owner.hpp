@@ -163,9 +163,10 @@ class HostEventOwner {
                 explicit GuestWaiter(std::size_t& waiters) : count { waiters } { ++count; }
                 ~GuestWaiter() { --count; }
             };
-            // Short JIT deadlines do not close direct frame admission. The
-            // generation retains completions arriving before the CV is armed.
-            if (jit_control_input && timeout <= std::chrono::milliseconds { 20 } &&
+            // For a short panel or input deadline the owner is already pumping
+            // events. Keep direct frame admission open and avoid a round trip
+            // through SDL. The generation retains wakes before the CV is armed.
+            if (timeout <= std::chrono::milliseconds { 20 } &&
                 !display_wait_unflushed) {
                 GuestWaiter waiter { guest_waiters };
                 guest_changed.wait_until(lock, guest_wait_deadline, ready);
