@@ -116,7 +116,8 @@ namespace {
     {
         std::size_t result { };
         for (const auto byte : mask) {
-            result += std::popcount(std::to_integer<std::uint8_t>(byte));
+            result += static_cast<std::size_t>(
+                std::popcount(std::to_integer<std::uint8_t>(byte)));
         }
         return result;
     }
@@ -143,25 +144,6 @@ namespace {
         const auto start = output.size();
         output.insert(output.end(), address.begin(), address.end());
         output.resize(start + aligned_sockaddr_size(address.size()));
-    }
-
-    std::vector<std::byte> make_link_sockaddr(const Entry& entry)
-    {
-        constexpr std::size_t link_sockaddr_size = 20;
-        constexpr std::size_t link_name_offset = 8;
-        std::vector<std::byte> link(link_sockaddr_size);
-        link[0] = static_cast<std::byte>(link_sockaddr_size);
-        link[1] = static_cast<std::byte>(network::address_family_link);
-        write16(link, 2, entry.interface_index);
-        const auto name_size = std::min(
-            entry.interface_name.size(), link_sockaddr_size - link_name_offset);
-        link[5] = static_cast<std::byte>(name_size);
-        std::transform(entry.interface_name.begin(),
-            entry.interface_name.begin() +
-                static_cast<std::ptrdiff_t>(name_size),
-            link.begin() + static_cast<std::ptrdiff_t>(link_name_offset),
-            [](char value) { return static_cast<std::byte>(value); });
-        return link;
     }
 
 } // namespace
@@ -274,8 +256,10 @@ std::optional<Entry> make_entry(const Message& message)
         entry.gateway = *message.sockaddrs[1];
     if (message.sockaddrs[2])
         entry.netmask = *message.sockaddrs[2];
-    if (message.sockaddrs[4]) {
+    if (message.sockaddrs[4] && !message.sockaddrs[4]->empty()) {
         const auto& link = *message.sockaddrs[4];
+        if (link.size() < 8U)
+            return std::nullopt;
         const auto name_length =
             static_cast<std::size_t>(std::to_integer<std::uint8_t>(link[5]));
         if (name_length > link.size() - 8U)
@@ -388,13 +372,22 @@ std::vector<std::byte> make_response(std::span<const std::byte> request,
 
 std::vector<std::byte> make_entry_message(const Entry& entry,
     std::uint32_t sender_pid, std::uint32_t sequence, bool mark_done,
-    bool include_interface, std::uint8_t message_type)
+    const network::InterfaceSnapshot* interface, std::uint8_t message_type)
 {
     std::uint32_t addresses = address_destination | address_gateway;
     if (!entry.netmask.empty())
         addresses |= address_netmask;
-    if (include_interface && !entry.interface_name.empty()) {
+    std::span<const std::byte> address;
+    if (interface) {
         addresses |= address_interface;
+        if (entry.family == network::address_family_inet &&
+            interface->ipv4_address)
+            address = *interface->ipv4_address;
+        if (entry.family == network::address_family_inet6 &&
+            interface->ipv6_address)
+            address = *interface->ipv6_address;
+        if (!address.empty())
+            addresses |= address_interface_address;
     }
 
     std::vector<std::byte> result(message_header_size);
@@ -410,9 +403,10 @@ std::vector<std::byte> make_entry_message(const Entry& entry,
     append_sockaddr(result, entry.gateway);
     if (!entry.netmask.empty())
         append_sockaddr(result, entry.netmask);
-    if ((addresses & address_interface) != 0) {
-        append_sockaddr(result, make_link_sockaddr(entry));
-    }
+    if (interface)
+        network::append_link_sockaddr(result, *interface);
+    if (!address.empty())
+        append_sockaddr(result, address);
     write16(result, 0, static_cast<std::uint16_t>(result.size()));
     return result;
 }
@@ -447,7 +441,7 @@ std::vector<std::byte> make_table_dump(std::span<const Entry> entries,
     std::vector<std::byte> result;
     for (const auto& entry : ordered) {
         const auto message =
-            make_entry_message(entry, 0, 0, false, false, message_type);
+            make_entry_message(entry, 0, 0, false, nullptr, message_type);
         result.insert(result.end(), message.begin(), message.end());
     }
     return result;
@@ -482,12 +476,23 @@ ApplyResult Table::apply(std::uint8_t command, Entry entry)
     return ApplyResult::Applied;
 }
 
-std::optional<Entry> Table::lookup(const Entry& query) const
+std::optional<Entry> Table::lookup(
+    const Entry& query, const std::function<bool(const Entry&)>& eligible) const
 {
     std::lock_guard lock { mutex_ };
+    // rtm_index constrains a lookup only for RTF_IFSCOPE. An unscoped
+    // default route on en0 must not satisfy a query restricted to lo0.
+    const auto in_scope = [&](const Entry& candidate) {
+        if ((query.flags & flag_interface_scope) && query.interface_index &&
+            candidate.interface_index != query.interface_index)
+            return false;
+        return !eligible || eligible(candidate);
+    };
     if (!query.netmask.empty()) {
-        const auto existing = std::find_if(entries_.begin(), entries_.end(),
-            [&](const Entry& candidate) { return candidate.same_key(query); });
+        const auto existing = std::find_if(
+            entries_.begin(), entries_.end(), [&](const Entry& candidate) {
+                return in_scope(candidate) && candidate.same_key(query);
+            });
         return existing == entries_.end() ? std::nullopt
                                           : std::optional<Entry> { *existing };
     }
@@ -495,17 +500,15 @@ std::optional<Entry> Table::lookup(const Entry& query) const
     const auto query_address = address_data(query.destination, query.family);
     const Entry* best { };
     std::size_t best_bits { };
-    bool found { };
     for (const auto& candidate : entries_) {
-        if (candidate.family != query.family ||
+        if (candidate.family != query.family || !in_scope(candidate) ||
             !address_matches(candidate, query_address)) {
             continue;
         }
         const auto bits = mask_bit_count(effective_mask(candidate));
-        if (!found || bits > best_bits) {
+        if (!best || bits > best_bits) {
             best = &candidate;
             best_bits = bits;
-            found = true;
         }
     }
     return best ? std::optional<Entry> { *best } : std::nullopt;
@@ -513,24 +516,9 @@ std::optional<Entry> Table::lookup(const Entry& query) const
 
 std::optional<Entry> Table::lookup_bound_interface(const Entry& query) const
 {
-    std::lock_guard lock { mutex_ };
-    const auto query_address = address_data(query.destination, query.family);
-    const Entry* best { };
-    std::size_t best_bits { };
-    for (const auto& candidate : entries_) {
-        const auto bound =
-            !candidate.interface_name.empty() || candidate.interface_index != 0;
-        if (!bound || candidate.family != query.family ||
-            !address_matches(candidate, query_address)) {
-            continue;
-        }
-        const auto bits = mask_bit_count(effective_mask(candidate));
-        if (best == nullptr || bits > best_bits) {
-            best = &candidate;
-            best_bits = bits;
-        }
-    }
-    return best ? std::optional<Entry> { *best } : std::nullopt;
+    return lookup(query, [](const Entry& entry) {
+        return !entry.interface_name.empty() || entry.interface_index != 0;
+    });
 }
 
 InterfaceRouteUpdate Table::replace_interface_routes(

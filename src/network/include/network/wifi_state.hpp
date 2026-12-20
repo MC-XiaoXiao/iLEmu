@@ -70,17 +70,21 @@ public:
     explicit WifiState(std::vector<VirtualAccessPoint> access_points);
 
     [[nodiscard]] WifiSnapshot snapshot() const;
-    [[nodiscard]] std::vector<VirtualAccessPoint> scan();
+    [[nodiscard]] bool linked() const;
+    [[nodiscard]] std::optional<VirtualAccessPoint> scan_result(
+        std::size_t index) const;
     void set_preferred_networks(std::vector<std::string> ssids);
     [[nodiscard]] bool set_power(bool powered);
     [[nodiscard]] bool set_airplane_mode(bool enabled);
-    [[nodiscard]] bool associate(std::string_view ssid = { });
+    [[nodiscard]] bool associate(std::string_view ssid,
+        std::optional<virtual_network::MacAddress> bssid = std::nullopt);
     [[nodiscard]] bool disassociate();
 
 private:
     [[nodiscard]] static WifiIpv4Configuration default_ipv4_configuration();
     [[nodiscard]] bool auto_join_locked();
-    [[nodiscard]] bool associate_locked(std::string_view ssid, bool remember);
+    [[nodiscard]] bool associate_locked(std::string_view ssid, bool remember,
+        std::optional<virtual_network::MacAddress> bssid = std::nullopt);
 
     mutable std::mutex mutex_;
     std::vector<VirtualAccessPoint> access_points_;

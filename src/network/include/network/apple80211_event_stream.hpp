@@ -14,7 +14,22 @@
 #include <string_view>
 #include <vector>
 
+namespace ilemu {
+struct WifiSnapshot;
+}
+
 namespace ilemu::darwin::network::apple80211_driver {
+
+struct Event {
+    std::uint32_t code;
+    std::vector<std::byte> data;
+
+    // PF_SYSTEM prefixes the same device payload with an IFNAMSIZ name.
+    [[nodiscard]] std::vector<std::byte> kernel_data(
+        std::string_view name) const;
+};
+
+[[nodiscard]] Event link_event(const WifiSnapshot& radio);
 
 enum class EventStreamFormat : std::uint8_t {
     Undetected,
@@ -28,8 +43,11 @@ enum class EventStreamFormat : std::uint8_t {
 // selects its format on the first read and keeps it thereafter.
 class EventStream {
 public:
-    void enqueue(std::uint32_t event);
-    [[nodiscard]] std::uint64_t read_generation() const { return read_generation_; }
+    void enqueue(const Event& event);
+    [[nodiscard]] std::uint64_t read_generation() const
+    {
+        return read_generation_;
+    }
 
     [[nodiscard]] bool readable() const;
     [[nodiscard]] std::uint32_t pending_byte_count() const;
@@ -43,11 +61,10 @@ private:
     void prepare_record();
 
     EventStreamFormat format_ { EventStreamFormat::Undetected };
-    std::deque<std::uint32_t> events_;
-    std::uint64_t read_generation_ {};
+    std::deque<Event> events_;
+    std::uint64_t read_generation_ { };
     std::vector<std::byte> record_;
     std::size_t record_offset_ { };
-    std::size_t record_event_count_ { };
 };
 
 } // namespace ilemu::darwin::network::apple80211_driver
