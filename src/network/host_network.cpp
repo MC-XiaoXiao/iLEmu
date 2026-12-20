@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -281,6 +282,14 @@ namespace {
 
     std::optional<in_addr> host_ipv4_resolver()
     {
+#if defined(__ANDROID__)
+        // Android provides DNS through LinkProperties, refreshed for each boot.
+        const auto* server = std::getenv("ILEMU_ANDROID_DNS_IPV4");
+        in_addr address { };
+        if (server && ::inet_pton(AF_INET, server, &address) == 1)
+            return address;
+        return std::nullopt;
+#else
         static const auto resolver = []() -> std::optional<in_addr> {
             std::ifstream configuration { "/etc/resolv.conf" };
             if (!configuration)
@@ -296,6 +305,7 @@ namespace {
             return result;
         }();
         return resolver;
+#endif
     }
 
     std::optional<HostAddress> to_host_address(std::span<const std::byte> bytes,

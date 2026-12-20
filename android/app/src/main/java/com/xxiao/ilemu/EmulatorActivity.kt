@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -40,6 +41,7 @@ import com.xxiao.ilemu.ui.ScreenUi
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
 import java.io.File
+import java.net.Inet4Address
 
 /** SDL remains the display/input host; Android chrome only sends public control commands. */
 class EmulatorActivity : SDLActivity() {
@@ -75,6 +77,15 @@ class EmulatorActivity : SDLActivity() {
             nativeSetenv("ILEMU_NATIVE_A32_RUNNER", SessionExecutor.nativeRunner(this).path)
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
+        if (arguments.firstOrNull() == "boot") {
+            val network = arguments.indexOf("--network")
+            val resolver = if (network >= 0 && network + 1 < hostEnd && arguments[network + 1] == "host") {
+                val connectivity = getSystemService(ConnectivityManager::class.java)
+                connectivity?.activeNetwork?.let { connectivity.getLinkProperties(it) }
+                    ?.dnsServers?.firstOrNull { it is Inet4Address }?.hostAddress
+            } else null
+            nativeSetenv("ILEMU_ANDROID_DNS_IPV4", resolver.orEmpty())
+        }
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
         // SDLMain obtains the arguments immediately before entering nativeRunMain.
         NativeBridge.executionChanged(containerId, running = true)

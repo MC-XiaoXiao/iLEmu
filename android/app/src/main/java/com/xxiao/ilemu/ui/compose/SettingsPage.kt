@@ -77,6 +77,7 @@ internal fun SettingsPage(
     var haptics by remember { mutableStateOf(prefs.haptics) }
     var bindVolumeKeys by remember { mutableStateOf(prefs.bindVolumeKeys) }
     var useHostCamera by remember { mutableStateOf(prefs.useHostCamera) }
+    var networkAccess by remember { mutableStateOf(prefs.networkAccess) }
     var sessionExecutor by remember { mutableStateOf(prefs.sessionExecutor) }
     var logTailKiB by remember { mutableIntStateOf(prefs.logTailKiB) }
     var defaultCores by remember { mutableIntStateOf(prefs.defaultCores) }
@@ -198,6 +199,16 @@ internal fun SettingsPage(
                     onCheckedChange = {
                         useHostCamera = it
                         prefs.useHostCamera = it
+                    },
+                )
+            }
+            item(key = "network", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "网络访问",
+                    checked = networkAccess,
+                    onCheckedChange = {
+                        networkAccess = it
+                        prefs.networkAccess = it
                     },
                 )
             }

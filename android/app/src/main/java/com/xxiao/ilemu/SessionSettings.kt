@@ -67,17 +67,19 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
 
 internal data class SessionSettings(val container: Container) {
     fun bootArguments(context: Context): Array<String> {
+        val settings = AppSettings(context)
         val repository = ContainerRepository(context)
         val logo = ContainerLogo(repository.home(container)).active
         return arrayOf(
             "boot", "--rootfs", repository.rootfs(container).path,
             "--device", container.device,
             "--host-cache", repository.cache(container).path,
-            "--activation", "activated", "--network", "isolated",
+            "--activation", "activated",
+            "--network", if (settings.networkAccess) "host" else "isolated",
             "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
-            *AppSettings(context).sessionExecutor.commandOptions(container),
+            *settings.sessionExecutor.commandOptions(container),
             "--control-stdin",
-            *(if (AppSettings(context).simulateScreenBrightness)
+            *(if (settings.simulateScreenBrightness)
                 emptyArray() else arrayOf("--disable-simulated-brightness"))
         ) + (logo?.let { arrayOf("--boot-logo", it.path) } ?: emptyArray())
     }

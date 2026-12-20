@@ -20,6 +20,9 @@ internal class AppSettings private constructor(context: Context) {
     var useHostCamera: Boolean
         get() = preferences.getBoolean("useHostCamera", true)
         set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }
+    var networkAccess: Boolean
+        get() = preferences.getBoolean("networkAccess", true)
+        set(value) { preferences.edit().putBoolean("networkAccess", value).apply() }
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }
