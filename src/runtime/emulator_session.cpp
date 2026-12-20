@@ -573,9 +573,8 @@ void EmulatorSession::run()
             },
         .default_network_ssid = virtual_network::access_point_ssid,
     };
-    const auto network_preferences =
+    auto network_preferences =
         ensure_network_preferences(rootfs, airport_configuration);
-    auto preferred_wifi_networks = network_preferences.preferred_wifi_networks;
     output.line("[device-state] airport-service=" +
                 (network_preferences.service_identifier.empty()
                         ? std::string { "unavailable" }
@@ -1812,8 +1811,9 @@ void EmulatorSession::run()
         session_catalog, guest_architecture, host_resources };
     runtimes.push_back(std::move(initial));
     runtime_index.insert(*initial_runtime);
-    initial_runtime->kernel->set_preferred_wifi_networks(
-        preferred_wifi_networks);
+    initial_runtime->kernel->initialize_wifi(
+        std::move(network_preferences.preferred_wifi_networks),
+        network_preferences.wifi_powered);
     BootGdbTarget debug_target { runtimes };
     XnuScheduler scheduler { guest_ticks_per_second /
                                  xnu::scheduler::default_preemption_rate,
