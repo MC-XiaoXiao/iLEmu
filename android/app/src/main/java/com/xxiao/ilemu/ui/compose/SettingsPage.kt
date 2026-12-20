@@ -77,6 +77,7 @@ internal fun SettingsPage(
     var haptics by remember { mutableStateOf(prefs.haptics) }
     var bindVolumeKeys by remember { mutableStateOf(prefs.bindVolumeKeys) }
     var useHostCamera by remember { mutableStateOf(prefs.useHostCamera) }
+    var useHostMicrophone by remember { mutableStateOf(prefs.useHostMicrophone) }
     var networkAccess by remember { mutableStateOf(prefs.networkAccess) }
     var sessionExecutor by remember { mutableStateOf(prefs.sessionExecutor) }
     var logTailKiB by remember { mutableIntStateOf(prefs.logTailKiB) }
@@ -193,12 +194,23 @@ internal fun SettingsPage(
             }
             item(key = "camera", contentType = "switch") {
                 SwitchSettingsItem(
-                    title = "使用主机相机",
-                    summary = "开启后可使用设备摄像头和已授权的麦克风。关闭时显示彩条，录像静音。",
+                    title = "相机输入",
+                    summary = "关闭后显示彩条",
                     checked = useHostCamera,
                     onCheckedChange = {
                         useHostCamera = it
                         prefs.useHostCamera = it
+                    },
+                )
+            }
+            item(key = "microphone", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "麦克风输入",
+                    summary = "关闭后录音和录像静音",
+                    checked = useHostMicrophone,
+                    onCheckedChange = {
+                        useHostMicrophone = it
+                        prefs.useHostMicrophone = it
                     },
                 )
             }
