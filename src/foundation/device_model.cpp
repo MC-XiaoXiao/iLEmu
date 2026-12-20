@@ -49,6 +49,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = true,
             },
+            .audio = AudioHardwareProfile::BasebandMicrophone,
             .camera = {
                 .isp_generation = CameraIspGeneration::H1,
                 .iokit_service_class = "AppleH1CamIn",
@@ -340,6 +341,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
         },
         DeviceModel {
             .identity = {
@@ -376,6 +378,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
         },
         DeviceModel {
             .identity = {
@@ -417,6 +420,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
             .ambient_light_sensor = {},
         },
         DeviceModel {

@@ -117,7 +117,7 @@ std::string usage()
            "[--jit-artifact-memory-mib 1..4096] "
            "[--display-size WIDTHxHEIGHT] "
            "[--activation activated|unactivated|preserve] "
-           "[--disable-simulated-brightness] "
+           "[--disable-simulated-brightness] [--microphone] "
            "[--boot-logo PNG] [--frame-output FILE] [--touch-replay FILE] [--control-stdin] "
            "[--baseband-input FILE] [--baseband-output FILE] "
            "[--disable-scheduler-preemption] "
@@ -442,6 +442,8 @@ void profile(const std::vector<std::string>& args, Output& output)
          << device.screen.panel.height << '\n'
          << "ui: " << device.screen.user_interface.width << 'x'
          << device.screen.user_interface.height << '\n'
+         << "built_in_microphone: "
+         << (has_builtin_microphone(device.audio) ? "yes" : "no") << '\n'
          << "framebuffer_service: " << device.screen.framebuffer_service_class;
     output.line(text.str());
 }
@@ -1125,6 +1127,7 @@ void boot(const std::vector<std::string>& args,
     options.simulate_screen_brightness =
         !flag(args, "--disable-simulated-brightness");
     options.control_enabled = flag(args, "--control-stdin");
+    options.use_microphone = flag(args, "--microphone");
     options.disable_scheduler_preemption =
         flag(args, "--disable-scheduler-preemption");
     options.jit_observer_only = flag(args, "--jit-observer-only");
