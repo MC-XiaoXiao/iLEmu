@@ -2,510 +2,427 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-#include "kernel/darwin_abi.hpp"
+#include "foundation/darwin_errno.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
-#include "network/apple80211_layout.hpp"
 #include "network/darwin_network_abi.hpp"
-#include "support.hpp"
 
 #include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <limits>
+#include <span>
 
 namespace ilemu {
+namespace {
+    namespace driver = darwin::network::apple80211_driver;
+    namespace error = darwin::error;
+
+    // Both AirPortFamily operations use the same 32-bit ifreq envelope.
+    // Scalar responses are inline. Only selectors with an out-of-line
+    // record may interpret the final two words as a length and pointer.
+    struct Request {
+        std::uint32_t address;
+        std::uint32_t command;
+        std::uint32_t length;
+        std::uint32_t data;
+
+        [[nodiscard]] std::uint32_t check(const AddressSpace& memory,
+            std::uint32_t required, MemoryPermission access) const
+        {
+            if (!data)
+                return error::bad_address;
+            if (length < required)
+                return error::invalid_argument;
+            if (!memory.accessible(data, required, access))
+                return error::bad_address;
+            return 0;
+        }
+
+        // The caller owns the version word. The rest of these fixed-size
+        // records consists of little-endian, 32-bit values.
+        [[nodiscard]] std::uint32_t write_fields(AddressSpace& memory,
+            std::initializer_list<std::uint32_t> fields) const
+        {
+            const auto bytes =
+                static_cast<std::uint32_t>(fields.size() + 1) * 4;
+            if (const auto failure =
+                    check(memory, bytes, MemoryPermission::Write))
+                return failure;
+            auto offset = data;
+            for (const auto value : fields) {
+                offset += 4;
+                if (!memory.write32(offset, value))
+                    return error::bad_address;
+            }
+            return 0;
+        }
+    };
+
+    std::optional<Request> read_request(
+        AddressSpace& memory, std::uint32_t address)
+    {
+        if (!address || !memory.accessible(address, driver::request_size,
+                            MemoryPermission::Read))
+            return std::nullopt;
+        const auto command = memory.read32(address + driver::command_offset);
+        const auto length = memory.read32(address + driver::data_length_offset);
+        const auto data = memory.read32(address + driver::data_address_offset);
+        if (!command || !length || !data)
+            return std::nullopt;
+        return Request { address, *command, *length, *data };
+    }
+
+    std::uint32_t associate(
+        AddressSpace& memory, const Request& request, WifiState& radio)
+    {
+        if (const auto failure = request.check(memory,
+                driver::association_header_size, MemoryPermission::Read))
+            return failure;
+        const auto length = memory.read32(
+            request.data + driver::association_ssid_length_offset);
+        const auto authentication = memory.read16(
+            request.data + driver::association_authentication_offset);
+        const auto security =
+            memory.read16(request.data + driver::association_security_offset);
+        const auto bssid =
+            memory.read_bytes(request.data + driver::association_bssid_offset,
+                driver::current_bssid_size);
+        if (!length || !authentication || !security || !bssid)
+            return error::bad_address;
+        // The virtual AP advertises open-system authentication only.
+        if (!*length || *length > driver::current_ssid_size ||
+            *authentication != driver::auth_open ||
+            *security != driver::auth_none)
+            return error::invalid_argument;
+        const auto ssid = memory.read_bytes(
+            request.data + driver::association_ssid_offset, *length);
+        if (!ssid)
+            return error::bad_address;
+        std::optional<virtual_network::MacAddress> target;
+        if (!std::ranges::all_of(
+                *bssid, [](std::byte b) { return b == std::byte { 0 }; }))
+            std::ranges::copy(*bssid, target.emplace().begin());
+        const std::string_view name {
+            reinterpret_cast<const char*>(ssid->data()), ssid->size()
+        };
+        return radio.associate(name, target) ? 0 : error::invalid_argument;
+    }
+
+    std::uint32_t write_channels(AddressSpace& memory, const Request& request)
+    {
+        constexpr std::uint32_t count = 11;
+        constexpr auto size = driver::channel_list_header_size +
+                              count * driver::channel_record_size;
+        if (const auto failure =
+                request.check(memory, size, MemoryPermission::Write))
+            return failure;
+        // All channels supported by the virtual radio, independent of the
+        // channel currently used by the associated AP.
+        if (!memory.write32(request.data, 1) ||
+            !memory.write32(request.data + 4, count))
+            return error::bad_address;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const auto record = request.data +
+                                driver::channel_list_header_size +
+                                index * driver::channel_record_size;
+            if (!memory.write32(record, 1) ||
+                !memory.write32(record + 4, index + 1) ||
+                !memory.write32(record + 8, driver::channel_2ghz_flag))
+                return error::bad_address;
+        }
+        return 0;
+    }
+
+    std::uint32_t write_network(Apple80211LayoutResolver& layouts,
+        AddressSpace& memory, Cpu& cpu, Output& output, const Request& request,
+        const VirtualAccessPoint* ap)
+    {
+        if (request.length < 32 || request.length > 4096)
+            return error::invalid_argument;
+        if (const auto failure = request.check(memory, request.length,
+                MemoryPermission::Read | MemoryPermission::Write))
+            return failure;
+        const auto layout = layouts.network_record(
+            memory, cpu, output, request.data, request.length);
+        if (!layout)
+            return error::invalid_argument;
+        // Only the IE scratch pointer belongs to the caller. Reusing input
+        // flags can turn a scan result into a spurious current association.
+        const auto capacity =
+            memory.read16(request.data + layout->ie_length_offset);
+        const auto pointer =
+            memory.read32(request.data + layout->ie_pointer_offset);
+        if (!capacity || !pointer ||
+            (*capacity && (!*pointer || !memory.accessible(*pointer, *capacity,
+                                            MemoryPermission::Write))))
+            return error::bad_address;
+        const auto record =
+            driver::make_network_record(ap, *layout, 0, *pointer);
+        if (!record)
+            return error::invalid_argument;
+        return memory.copy_to_user(request.data, *record) ? 0
+                                                          : error::bad_address;
+    }
+} // namespace
 
 void CompatibilityKernel::dispatch_apple80211_ioctl(
     Cpu& cpu, std::uint32_t fd, std::string_view name)
 {
-    auto& registers = cpu.registers();
-    namespace wifi_driver = darwin::network::apple80211_driver;
-    constexpr auto wifi_operation_completion_delay =
-        10U * darwin::mach::scheduler::nanoseconds_per_millisecond;
-    const auto command =
-        memory_.read32(registers[2] + wifi_driver::command_offset);
-    const auto data_length =
-        memory_.read32(registers[2] + wifi_driver::data_length_offset);
-    const auto data_address =
-        memory_.read32(registers[2] + wifi_driver::data_address_offset);
-    if (!command || !data_length || !data_address) {
-        bsd_error(cpu, bsd_support::bad_address);
-        return;
-    }
-    bool service_available = false;
+    const auto& registers = cpu.registers();
+    const auto request = read_request(memory_, registers[2]);
+    if (!request)
+        return bsd_error(cpu, error::bad_address);
+    bool available;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        service_available = shared_state_->wifi_service_available;
+        std::lock_guard lock { shared_state_->mach_mutex };
+        available = shared_state_->wifi_service_available;
     }
-    if (name != "en0" || !service_available) {
-        output_.write(
-            "[wifi-driver] reject pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) + " interface=" + std::string { name } +
-            "\n");
-        bsd_error(cpu, 6); // ENXIO
-        return;
-    }
-    if (registers[1] == wifi_driver::set_request &&
-        *command == wifi_driver::command_disassociate) {
-        const auto before = wifi_state_->snapshot();
-        static_cast<void>(wifi_state_->disassociate());
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::set_request &&
-        *command == wifi_driver::command_associate) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::association_header_size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto length = memory_.read32(
-            *data_address + wifi_driver::association_ssid_length_offset);
-        const auto authentication = memory_.read16(*data_address + 6);
-        const auto security = memory_.read16(*data_address + 8);
-        const auto bssid = memory_.read_bytes(
-            *data_address + wifi_driver::association_bssid_offset, 6);
-        if (!length || !authentication || !security || !bssid) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        if (*length == 0 || *length > wifi_driver::current_ssid_size ||
-            *authentication != 1 || *security != 0) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto bytes = memory_.read_bytes(
-            *data_address + wifi_driver::association_ssid_offset, *length);
-        if (!bytes) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        const std::string ssid(
-            reinterpret_cast<const char*>(bytes->data()), bytes->size());
-        const auto before = wifi_state_->snapshot();
-        const bool any_bssid = std::all_of(bssid->begin(), bssid->end(),
-            [](std::byte value) { return value == std::byte { 0 }; });
-        const auto access_points = wifi_state_->scan();
-        const auto access_point = std::find_if(access_points.begin(),
-            access_points.end(), [&](const auto& candidate) {
-                return candidate.ssid == ssid &&
-                       (any_bssid || std::equal(bssid->begin(), bssid->end(),
-                                         candidate.bssid.begin()));
-            });
-        if (access_point == access_points.end() ||
-            !wifi_state_->associate(ssid)) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
+    if (!available || name != "en0")
+        return bsd_error(cpu, error::no_such_device_or_address);
+    const auto socket = socket_options_.find(fd);
+    if (socket == socket_options_.end())
+        return bsd_error(cpu, error::bad_file_descriptor);
+
+    const auto finish = [&](std::uint32_t failure) {
+        if (failure)
+            bsd_error(cpu, failure);
+        else
+            bsd_success(cpu, 0);
+    };
+    const auto complete_later = [&](std::uint32_t event) {
+        constexpr auto delay =
+            10U * darwin::mach::scheduler::nanoseconds_per_millisecond;
         const auto now = shared_state_->clock.now();
-        const auto deadline =
-            wifi_operation_completion_delay >
-                    std::numeric_limits<std::uint64_t>::max() - now
-                ? std::numeric_limits<std::uint64_t>::max()
-                : now + wifi_operation_completion_delay;
+        constexpr auto latest = std::numeric_limits<std::uint64_t>::max();
         scheduled_wifi_driver_events_.emplace(
-            deadline, wifi_driver::event_association_completed);
+            now > latest - delay ? latest : now + delay, event);
         note_timer_deadline_transition();
-        output_.write("[wifi-driver] associate ssid=" + ssid + "\n");
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::set_request &&
-        *command == wifi_driver::command_scan) {
-        apple80211_scan_delivered_.erase(fd);
-        static_cast<void>(wifi_state_->scan());
-        const auto now = shared_state_->clock.now();
-        const auto deadline =
-            wifi_operation_completion_delay >
-                    std::numeric_limits<std::uint64_t>::max() - now
-                ? std::numeric_limits<std::uint64_t>::max()
-                : now + wifi_operation_completion_delay;
-        scheduled_wifi_driver_events_.emplace(
-            deadline, wifi_driver::event_scan_completed);
-        note_timer_deadline_transition();
+    };
+    const auto unsupported = [&] {
         output_.write(
-            "[wifi-driver] scan-start pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) + "\n");
-        bsd_success(cpu, 0);
-        return;
+            "[wifi-driver] unsupported pid=" + std::to_string(process_.pid) +
+            " fd=" + std::to_string(fd) + " operation=" +
+            (registers[1] == driver::get_request ? "get" : "set") +
+            " command=" + std::to_string(request->command) +
+            " length=" + std::to_string(request->length) + "\n");
+        bsd_error(cpu, error::invalid_argument);
+    };
+    const auto data = request->data;
+    auto& radio = *wifi_state_;
+    const auto snapshot = radio.snapshot();
+    if (registers[1] == driver::set_request) {
+        switch (request->command) {
+        case driver::command_disassociate:
+            if (radio.disassociate())
+                apply_wifi_transition(snapshot, radio.snapshot());
+            break;
+        case driver::command_associate:
+            if (const auto failure = associate(memory_, *request, radio))
+                return bsd_error(cpu, failure);
+            apply_wifi_transition(snapshot, radio.snapshot());
+            complete_later(driver::event_association_completed);
+            break;
+        case driver::command_scan:
+            if (!snapshot.powered)
+                return bsd_error(cpu, error::io);
+            if (const auto failure = request->check(
+                    memory_, sizeof(std::uint32_t), MemoryPermission::Read))
+                return bsd_error(cpu, failure);
+            socket->second->reset_wifi_scan();
+            complete_later(driver::event_scan_completed);
+            break;
+        case driver::command_power: {
+            if (const auto failure = request->check(
+                    memory_, driver::power_state_size, MemoryPermission::Read))
+                return bsd_error(cpu, failure);
+            const auto count =
+                memory_.read32(data + driver::power_state_count_offset);
+            const auto power =
+                memory_.read32(data + driver::power_state_first_value_offset);
+            if (!count || !power)
+                return bsd_error(cpu, error::bad_address);
+            if (!*count ||
+                *count > (driver::power_state_size -
+                             driver::power_state_first_value_offset) /
+                             sizeof(std::uint32_t))
+                return bsd_error(cpu, error::invalid_argument);
+            if (*power > 3)
+                return bsd_error(cpu, error::invalid_argument);
+            if (radio.set_power(*power != 0))
+                apply_wifi_transition(snapshot, radio.snapshot());
+            break;
+        }
+        default:
+            return unsupported();
+        }
+        return bsd_success(cpu, 0);
     }
-    if (registers[1] == wifi_driver::set_request &&
-        *command == wifi_driver::command_power) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::power_state_size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto count = memory_.read32(
-            *data_address + wifi_driver::power_state_count_offset);
-        const auto power = memory_.read32(
-            *data_address + wifi_driver::power_state_first_value_offset);
-        if (!count || !power || *count == 0) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        const auto before = wifi_state_->snapshot();
-        static_cast<void>(wifi_state_->set_power(*power != 0));
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
-        bsd_success(cpu, 0);
-        return;
+
+    const auto& ap = snapshot.associated_access_point;
+    const auto write_scalar = [&](std::uint32_t value) {
+        finish(memory_.write32(
+                   request->address + driver::inline_scalar_value_offset, value)
+                   ? 0
+                   : error::bad_address);
+    };
+    switch (request->command) {
+    case driver::command_card_capabilities: {
+        // Older clients query just the capability bitmap. Newer clients
+        // also pass a versioned buffer. Advertise no optional offloads.
+        if (request->length > 4096 || request->length < 3)
+            return bsd_error(cpu, error::invalid_argument);
+        if (const auto failure = request->check(
+                memory_, request->length, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        const auto header = request->length > 4 ? 4U : 0U;
+        const std::vector<std::byte> capabilities(request->length - header);
+        return finish(memory_.copy_to_user(data + header, capabilities)
+                          ? 0
+                          : error::bad_address);
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_interface_probe) {
-        output_.write(
-            "[wifi-driver] probe pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) + " interface=en0\n");
-        bsd_success(cpu, 0);
-        return;
+    case driver::command_op_mode:
+        return write_scalar(driver::op_mode_station);
+    case driver::command_power_save:
+        return write_scalar(0); // The virtual station is always awake.
+    case driver::command_interrupt_mitigation:
+        return write_scalar(1); // APPLE80211_IOC_INT_MIT_OFF
+    case driver::command_tx_power:
+        return write_scalar(snapshot.powered ? 15U : 0U);
+    case driver::command_auth_type:
+        return finish(request->write_fields(
+            memory_, { driver::auth_open, driver::auth_none }));
+    case driver::command_protection_mode:
+        return finish(request->write_fields(memory_, { 0, 0 }));
+    case driver::command_phy_mode:
+        return finish(request->write_fields(
+            memory_, { driver::phy_mode_11b | driver::phy_mode_11g,
+                         ap ? driver::phy_mode_11g : 0U }));
+    case driver::command_power:
+        if (const auto failure = request->check(
+                memory_, driver::power_state_size, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        return finish(
+            memory_.write32(data + driver::power_state_count_offset, 1) &&
+                    memory_.write32(
+                        data + driver::power_state_first_value_offset,
+                        snapshot.powered ? 1U : 0U)
+                ? 0
+                : error::bad_address);
+    case driver::command_state:
+        return write_scalar(ap ? driver::state_run : driver::state_init);
+    case driver::command_supported_channels:
+        return finish(write_channels(memory_, *request));
+    case driver::command_driver_name: {
+        if (const auto failure =
+                request->check(memory_, 1, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        constexpr auto device = driver::event_device_name;
+        std::array<std::byte, device.size() + 1> buffer { };
+        const auto size = std::min<std::size_t>(request->length, buffer.size());
+        std::copy_n(std::as_bytes(std::span { device }).begin(), size - 1,
+            buffer.begin());
+        return finish(
+            memory_.copy_to_user(data, std::span { buffer }.first(size))
+                ? 0
+                : error::bad_address);
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_capability_probe &&
-        *data_length == 0U) {
-        output_.write("[wifi-driver] capability-probe pid=" +
-                      std::to_string(process_.pid) +
-                      " fd=" + std::to_string(fd) + "\\n");
-        bsd_success(cpu, 0);
-        return;
+    case driver::command_legacy_rssi_bounds:
+    case driver::command_rssi_bounds: {
+        // Both selectors return a version word followed by RSSI_MIN,
+        // RSSI_MAX and RSSI_THRESHOLD (signed 32-bit values).
+        constexpr auto minimum = driver::scan_signal_floor_dbm;
+        constexpr std::int32_t maximum = -40;
+        constexpr std::int32_t threshold = -82;
+        return finish(request->write_fields(
+            memory_, { static_cast<std::uint32_t>(minimum),
+                         static_cast<std::uint32_t>(maximum),
+                         static_cast<std::uint32_t>(threshold) }));
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_power) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::power_state_size ||
-            !memory_.write32(
-                *data_address + wifi_driver::power_state_count_offset, 1) ||
-            !memory_.write32(
-                *data_address + wifi_driver::power_state_first_value_offset,
-                wifi_state_->snapshot().powered ? 1U : 0U)) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
+    case driver::command_scan_result:
+        return finish(socket->second->next_wifi_result([&](std::size_t index) {
+            const auto result = radio.scan_result(index);
+            if (!result)
+                return error::io; // End of the native scan iterator.
+            return write_network(
+                apple80211_layouts_, memory_, cpu, output_, *request, &*result);
+        }));
+    case driver::command_current_network:
+    case driver::command_current_bss:
+        // The embedded selector reports absence as ENOTCONN. The older
+        // selector serializes an empty network when powered but unassociated.
+        if (!ap && request->command == driver::command_current_bss)
+            return bsd_error(cpu, error::not_connected);
+        return finish(write_network(apple80211_layouts_, memory_, cpu, output_,
+            *request, ap ? &*ap : nullptr));
+    // A successful response to any of these selectors implies a real link.
+    // An empty successful SSID would turn an arbitrary scan into a join.
+    case driver::command_association_result:
+        return ap ? write_scalar(driver::association_result_success)
+                  : bsd_error(cpu, error::not_connected);
+    case driver::command_rate:
+        return ap ? write_scalar(ap->link_rate_mbps)
+                  : bsd_error(cpu, error::not_connected);
+    case driver::command_current_ssid: {
+        if (!ap)
+            return bsd_error(cpu, error::not_connected);
+        if (const auto failure = request->check(
+                memory_, driver::current_ssid_size, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        const auto length = request->address + driver::data_length_offset;
+        if (!memory_.accessible(
+                length, sizeof(std::uint32_t), MemoryPermission::Write))
+            return bsd_error(cpu, error::bad_address);
+        const auto ssid = std::as_bytes(std::span { ap->ssid });
+        if (ssid.size() > driver::current_ssid_size)
+            return bsd_error(cpu, error::invalid_argument);
+        return finish(memory_.copy_to_user(data, ssid) &&
+                              memory_.write32(length,
+                                  static_cast<std::uint32_t>(ssid.size()))
+                          ? 0
+                          : error::bad_address);
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_state) {
-        if (!memory_.write32(
-                registers[2] + wifi_driver::inline_scalar_value_offset,
-                wifi_state_->snapshot().associated_access_point ? 1U : 0U)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
+    case driver::command_current_bssid:
+        if (!ap)
+            return bsd_error(cpu, error::not_connected);
+        if (const auto failure = request->check(
+                memory_, driver::current_bssid_size, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        return finish(
+            memory_.copy_to_user(data, ap->bssid) ? 0 : error::bad_address);
+    case driver::command_channel:
+        if (!ap)
+            return bsd_error(cpu, error::not_connected);
+        if (const auto failure = request->check(
+                memory_, driver::channel_state_size, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        return finish(
+            memory_.write32(
+                data + driver::channel_state_channel_offset, ap->channel) &&
+                    memory_.write32(data + driver::channel_state_flags_offset,
+                        driver::channel_2ghz_flag)
+                ? 0
+                : error::bad_address);
+    case driver::command_rssi:
+    case driver::command_noise: {
+        if (!ap)
+            return bsd_error(cpu, error::not_connected);
+        if (request->length < 16 || request->length > 4096)
+            return bsd_error(cpu, error::invalid_argument);
+        if (const auto failure = request->check(
+                memory_, request->length, MemoryPermission::Write))
+            return bsd_error(cpu, failure);
+        const auto signal = request->command == driver::command_rssi
+                                ? ap->rssi
+                                : driver::noise_dbm;
+        return finish(apple80211_layouts_.write_signal(
+                          memory_, cpu, output_, data, request->length, signal)
+                          ? 0
+                          : error::invalid_argument);
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_association_result) {
-        if (!wifi_state_->snapshot().associated_access_point) {
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        if (!memory_.write32(
-                registers[2] + wifi_driver::inline_scalar_value_offset,
-                wifi_driver::association_result_success)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
+    default:
+        return unsupported();
     }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_rate) {
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        if (!associated) {
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        if (!memory_.write32(
-                registers[2] + wifi_driver::inline_scalar_value_offset,
-                associated->link_rate_mbps)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_current_ssid) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::current_ssid_size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        if (!associated) {
-            // A successful command means that an association
-            // exists. Returning an empty successful payload makes
-            // legacy Apple80211 clients construct a non-null
-            // "current network" object from a scan result.
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        const auto copied = std::min<std::size_t>(
-            associated->ssid.size(), wifi_driver::current_ssid_size);
-        std::array<std::byte, wifi_driver::current_ssid_size> ssid { };
-        std::transform(associated->ssid.begin(),
-            associated->ssid.begin() + copied, ssid.begin(), [](char value) {
-                return static_cast<std::byte>(
-                    static_cast<unsigned char>(value));
-            });
-        if (!memory_.copy_in(
-                *data_address, std::span { ssid.data(), copied }) ||
-            !memory_.write32(registers[2] + wifi_driver::data_length_offset,
-                static_cast<std::uint32_t>(copied))) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_current_bssid) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::current_bssid_size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        if (!associated) {
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        if (!memory_.copy_in(
-                *data_address, std::span { associated->bssid.data(),
-                                   associated->bssid.size() })) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_supported_channels) {
-        constexpr std::uint32_t channel_count = 11;
-        constexpr std::uint32_t channel_2ghz_flag = 1U << 3U;
-        constexpr auto size = wifi_driver::channel_list_header_size +
-                              channel_count * wifi_driver::channel_record_size;
-        if (*data_address == 0 || *data_length < size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        // Advertise the virtual radio's complete 2.4 GHz channel range,
-        // independently of the channel currently occupied by its AP.
-        std::array<std::uint32_t, size / sizeof(std::uint32_t)> channels { };
-        channels[0] = 1;
-        channels[1] = channel_count;
-        for (std::uint32_t index = 0; index < channel_count; ++index) {
-            channels[2 + index * 3] = 1;
-            channels[3 + index * 3] = index + 1;
-            channels[4 + index * 3] = channel_2ghz_flag;
-        }
-        for (std::size_t index = 0; index < channels.size(); ++index) {
-            if (!memory_.write32(
-                    *data_address + static_cast<std::uint32_t>(
-                                        index * sizeof(std::uint32_t)),
-                    channels[index])) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_channel) {
-        if (*data_address == 0 ||
-            *data_length < wifi_driver::channel_state_size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        if (!associated) {
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        if (!memory_.write32(
-                *data_address + wifi_driver::channel_state_channel_offset,
-                associated->channel) ||
-            !memory_.write32(
-                *data_address + wifi_driver::channel_state_flags_offset, 0)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        (*command == wifi_driver::command_rssi ||
-            *command == wifi_driver::command_noise)) {
-        if (*data_address == 0) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        if (!associated) {
-            bsd_error(cpu, 57); // ENOTCONN
-            return;
-        }
-        const auto signal =
-            *command == wifi_driver::command_rssi ? associated->rssi : -90;
-        if (!apple80211_hle_.layout_resolver().write_signal(
-                memory_, cpu, output_, *data_address, *data_length, signal)) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_driver_name) {
-        if (*data_address == 0 || *data_length == 0) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        constexpr auto driver_name = wifi_driver::event_device_name;
-        std::vector<std::byte> name_buffer(
-            std::min<std::size_t>(*data_length, driver_name.size() + 1),
-            std::byte { 0 });
-        std::transform(driver_name.begin(),
-            driver_name.begin() +
-                std::min(driver_name.size(), name_buffer.size() - 1),
-            name_buffer.begin(), [](char value) {
-                return static_cast<std::byte>(
-                    static_cast<unsigned char>(value));
-            });
-        if (!memory_.copy_in(*data_address, name_buffer)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
-    if (registers[1] == wifi_driver::get_request &&
-        *command == wifi_driver::command_scan_result) {
-        if (apple80211_scan_delivered_.contains(fd)) {
-            output_.write(
-                "[wifi-driver] scan-end pid=" + std::to_string(process_.pid) +
-                " fd=" + std::to_string(fd) + "\n");
-            bsd_error(cpu,
-                5); // EIO terminates the firmware scan iterator.
-            return;
-        }
-        const auto access_points = wifi_state_->scan();
-        if (access_points.empty()) {
-            bsd_error(cpu, 5);
-            return;
-        }
-        const auto& access_point = access_points.front();
-        const auto discovered =
-            apple80211_hle_.layout_resolver().network_record(
-                memory_, cpu, output_, *data_address, *data_length);
-        if (!discovered) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto record_layout = *discovered;
-        if (*data_address == 0 || *data_length < record_layout.size ||
-            access_point.ssid.size() > 32) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto ie_scratch =
-            memory_.read32(*data_address + record_layout.ie_pointer_offset);
-        if (!ie_scratch) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        // Preserve only the firmware-owned IE scratch pointer.
-        // Copying the entire input record would leak uninitialized
-        // caller flags into the native parser and can make a
-        // discovered AP appear associated.
-        const auto result = wifi_driver::make_network_record(
-            &access_point, record_layout, 0, *ie_scratch);
-        if (!result || !memory_.copy_in(*data_address, *result)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        apple80211_scan_delivered_.insert(fd);
-        output_.write(
-            "[wifi-driver] scan-result pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) + " ssid=" + access_point.ssid + "\n");
-        bsd_success(cpu, 0);
-        return;
-    }
-    // Both public-family and embedded driver selectors carry
-    // the network record described by the selected wire contract.
-    constexpr std::uint32_t embedded_current_network = 103;
-    if (registers[1] == wifi_driver::get_request &&
-        (*command == wifi_driver::command_current_network ||
-            *command == embedded_current_network)) {
-        const auto discovered =
-            apple80211_hle_.layout_resolver().network_record(
-                memory_, cpu, output_, *data_address, *data_length);
-        if (!discovered) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto layout = *discovered;
-        if (*data_address == 0 || *data_length < layout.size) {
-            bsd_error(cpu, *data_address == 0 ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
-            return;
-        }
-        const auto ie_length =
-            memory_.read16(*data_address + layout.ie_length_offset);
-        const auto ie_pointer =
-            memory_.read32(*data_address + layout.ie_pointer_offset);
-        if (!ie_length || !ie_pointer ||
-            (*ie_length != 0 && *ie_pointer == 0)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        const auto associated = wifi_state_->snapshot().associated_access_point;
-        // The embedded current-BSS query reports absence as ENOTCONN.
-        // The older current-network snapshot selector returns an empty
-        // record: its clients still serialize that snapshot when unassociated.
-        if (!associated && *command == embedded_current_network) {
-            bsd_error(cpu, 57); // ENOTCONN: no current BSS.
-            return;
-        }
-        const auto record = wifi_driver::make_network_record(
-            associated ? &*associated : nullptr, layout, 0, *ie_pointer);
-        if (!record || !memory_.copy_in(*data_address, *record)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        output_.write(
-            "[wifi-driver] current-network pid=" +
-            std::to_string(process_.pid) + " fd=" + std::to_string(fd) +
-            " layout=" + std::to_string(layout.size) +
-            " associated=" + std::to_string(associated.has_value()) + "\n");
-        bsd_success(cpu, 0);
-        return;
-    }
-    output_.write(
-        "[wifi-driver] unsupported pid=" + std::to_string(process_.pid) +
-        " fd=" + std::to_string(fd) + " operation=" +
-        (registers[1] == wifi_driver::get_request ? "get" : "set") +
-        " command=" + std::to_string(*command) +
-        " length=" + std::to_string(*data_length) + "\n");
-    bsd_error(cpu, bsd_support::invalid_argument);
-    return;
 }
 
 } // namespace ilemu

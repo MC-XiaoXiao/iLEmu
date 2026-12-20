@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -848,6 +849,48 @@ namespace {
         return object;
     }
 
+    // IORegistryEntry::copyProperty(key, plane, options) visits the entry
+    // itself first. The IOService plane is represented by parent_object.
+    // In particular, a controller's BSD name lives on its interface child.
+    std::optional<KernelSharedState::IOKitRegistryProperty>
+    service_property_locked(const KernelSharedState& state,
+        std::uint32_t object, const std::string& key, std::uint32_t options)
+    {
+        constexpr std::uint32_t iterate_recursively = 1;
+        constexpr std::uint32_t iterate_parents = 2;
+        std::set<std::uint32_t> visited;
+        std::vector<std::uint32_t> pending;
+        auto current = object;
+        for (;;) {
+            const auto entry = state.iokit_services.find(current);
+            if (entry == state.iokit_services.end())
+                return std::nullopt;
+            const auto& service = entry->second;
+            if (const auto found = service.properties.find(key);
+                found != service.properties.end())
+                return found->second;
+            if (!(options & iterate_recursively) ||
+                !visited.insert(current).second)
+                return std::nullopt;
+            if (options & iterate_parents) {
+                if (!service.parent_object)
+                    return std::nullopt;
+                current = service.parent_object;
+            } else {
+                for (auto child = state.iokit_services.rbegin();
+                    child != state.iokit_services.rend(); ++child) {
+                    if (child->second.parent_object == current &&
+                        !visited.contains(child->first))
+                        pending.push_back(child->first);
+                }
+                if (pending.empty())
+                    return std::nullopt;
+                current = pending.back();
+                pending.pop_back();
+            }
+        }
+    }
+
     std::uint32_t resolve_task_name_locked(
         const KernelSharedState& shared_state, std::uint32_t task,
         std::uint32_t name)
@@ -997,7 +1040,10 @@ namespace {
         }
         if (shared_state.wifi_service_available &&
             contains_text(matching, io80211_controller_class)) {
-            services.push_back(ensure_wifi_service_locked(shared_state));
+            // Publish the entire stack before a matching callback can walk it.
+            static_cast<void>(
+                ensure_wifi_interface_service_locked(shared_state));
+            services.push_back(shared_state.wifi_service);
         }
         if (shared_state.wifi_service_available &&
             (contains_text(matching, io80211_interface_class) ||
@@ -1987,6 +2033,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             return mach_rcv_invalid_data;
 
         std::optional<std::vector<std::byte>> name_bytes;
+        std::uint32_t service_search_options = 0;
         if (message_id == static_cast<std::uint32_t>(
                               iokit_abi::Message::RegistryEntryGetProperty)) {
             const auto name_count =
@@ -2029,6 +2076,14 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     send_size) {
                 return mach_rcv_invalid_data;
             }
+            const auto plane = memory.read_c_string(
+                message_address + (*layout)[1].offset, element_counts[1]);
+            const auto options =
+                memory.read32(message_address + (*layout)[3].offset);
+            if (!plane || !options)
+                return mach_rcv_invalid_data;
+            if (*plane == "IOService")
+                service_search_options = *options;
             name_bytes = memory.read_bytes(
                 message_address + (*layout)[2].offset, element_counts[2]);
         }
@@ -2061,16 +2116,9 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 if (value != properties.end())
                     property = value->second;
             }
-            if (!property) {
-                const auto service =
-                    shared_state.iokit_services.find(remote_object);
-                if (service != shared_state.iokit_services.end()) {
-                    const auto value =
-                        service->second.properties.find(property_name);
-                    if (value != service->second.properties.end())
-                        property = value->second;
-                }
-            }
+            if (!property)
+                property = service_property_locked(shared_state, remote_object,
+                    property_name, service_search_options);
         }
         if (!property) {
             const std::array<std::uint32_t,

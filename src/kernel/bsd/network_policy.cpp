@@ -2,9 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Darwin 14 NECP application policy matching. The compatibility kernel does
-// not install NECP policies, so a valid query returns XNU's no-match result.
-// ABI: xnu-2782.1.97 bsd/net/necp.h and bsd/net/necp.c.
+// NECP policy matching and client actions share the guest interface and
+// route tables. See bsd/net/necp.{c,h} in XNU 2782, 3247 and 3789.
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_network.hpp"
@@ -22,12 +21,9 @@ std::vector<darwin::necp::Interface> policy_interfaces(KernelSharedState& state)
     std::lock_guard lock { state.network_mutex };
     std::vector<darwin::necp::Interface> result;
     for (const auto& [name, interface] : state.network_interfaces) {
-        const auto functional_type =
-            interface.family == darwin::network::interface_family_loopback ? 1U :
-            interface.media_type == darwin::network::media_type_ieee80211 ? 3U :
-            interface.type == darwin::network::interface_type_ethernet ? 2U : 0U;
-        result.push_back({ kernel_network::make_interface_snapshot(name, interface),
-            functional_type });
+        result.push_back(
+            { kernel_network::make_interface_snapshot(name, interface),
+                kernel_network::functional_type(interface) });
     }
     return result;
 }
@@ -230,9 +226,7 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             return;
         }
     }
-    // The older necp_match_policy contract has no installed application rules.
     constexpr std::uint32_t maximum_parameters = 1024U;
-    constexpr std::uint32_t aggregate_result_words = 10U;
     const auto parameters = registers[0];
     const auto parameter_size = registers[1];
     const auto result = registers[2];
@@ -241,17 +235,18 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
         bsd_error(cpu, darwin::error::invalid_argument);
         return;
     }
-    if (!memory_.read_bytes(parameters, parameter_size)) {
+    const auto bytes = memory_.read_bytes(parameters, parameter_size);
+    if (!bytes) {
         bsd_error(cpu, darwin::error::bad_address);
         return;
     }
-    for (std::uint32_t word = 0; word < aggregate_result_words; ++word) {
-        if (!memory_.write32(result + word * sizeof(std::uint32_t), 0U)) {
-            bsd_error(cpu, darwin::error::bad_address);
-            return;
-        }
-    }
-    bsd_success(cpu, 0U);
+    const auto aggregate =
+        darwin::necp::match_policy(shared_state_->darwin_version, *bytes,
+            policy_interfaces(*shared_state_), shared_state_->route_table);
+    if (!memory_.copy_to_user(result, aggregate))
+        bsd_error(cpu, darwin::error::bad_address);
+    else
+        bsd_success(cpu, 0U);
 }
 
 } // namespace ilemu

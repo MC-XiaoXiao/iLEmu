@@ -247,6 +247,7 @@ target_link_libraries(ilemu_kernel_bsd_filesystem_timestamps PRIVATE
 
 add_library(ilemu_kernel_bsd_control STATIC
     bsd/network/control/control.cpp
+    bsd/network/control/source.cpp
     bsd/network/control/statistics.cpp
     bsd/network/control/syscalls.cpp)
 add_library(iLEmu::kernel_bsd_control ALIAS
@@ -350,6 +351,7 @@ target_sources(ilemu_kernel PRIVATE
     bsd/vm/mapping.cpp
     bsd/bpf.cpp
     bsd/socket.cpp
+    bsd/network/interface.cpp
     bsd/network/process_sockets.cpp
     bsd/events.cpp
     bsd/select.cpp

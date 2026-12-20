@@ -65,6 +65,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -105,6 +106,7 @@
 #include "mach/receive_queue_generation.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "media/audio_output_gain.hpp"
+#include "network/apple80211_event_stream.hpp"
 #include "network/darwin_network_abi.hpp"
 #include "network/darwin_route_socket.hpp"
 #include "network/isolated_stream.hpp"
@@ -314,6 +316,7 @@ struct PendingSocketRead {
     std::optional<std::uint64_t> deadline;
     std::vector<GuestReadVector> vectors {};
     std::shared_ptr<FseventRead> fsevent_read {};
+    bool peek { };
 };
 
 struct PendingHostConnect {
@@ -673,6 +676,15 @@ struct KernelSharedState {
         std::array<std::byte, 16> ipv4_gateway { };
         std::array<std::byte, 28> ipv6_address { };
         std::array<std::byte, 28> ipv6_netmask { };
+        std::uint64_t extended_flags { };
+        // if_nsreq (xnu-3248): configd owns an opaque network identifier
+        // for each address family, distinct from the interface's MAC.
+        struct Signature {
+            std::array<std::byte, 20> data { };
+            std::uint8_t length { };
+        };
+        Signature ipv4_signature { };
+        Signature ipv6_signature { };
     };
     struct KernelEvent {
         std::uint32_t identifier { };
@@ -681,6 +693,18 @@ struct KernelSharedState {
         std::uint32_t event_subclass { };
         std::uint32_t event_code { };
         std::vector<std::byte> bytes;
+    };
+    // As in XNU's kev_post_msg, filter on delivery. Changing a filter
+    // must neither discard queued datagrams nor replay older broadcasts.
+    struct SystemEventSocket {
+        std::array<std::uint32_t, 3> filter { 0xffffffffU, 0, 0 };
+        std::deque<std::shared_ptr<const KernelEvent>> pending;
+        std::uint32_t pending_bytes { };
+        std::uint64_t read_generation { };
+
+        void enqueue(const std::shared_ptr<const KernelEvent>& event);
+        [[nodiscard]] std::span<const std::byte> next() const;
+        void consume();
     };
     struct RouteSocketMessage {
         std::uint32_t identifier { };
@@ -1370,7 +1394,11 @@ struct KernelSharedState {
                      virtual_network::interface_mac_address, 6 } },
     };
     std::uint32_t next_kernel_event_identifier { 1 };
-    std::deque<KernelEvent> kernel_events;
+    // One listener per open description, shared by dup/fork. Both the
+    // listener lists and the receive queues are protected by socket_mutex.
+    std::vector<std::weak_ptr<SystemEventSocket>> system_event_listeners;
+    std::vector<std::weak_ptr<darwin::network::apple80211_driver::EventStream>>
+        wifi_event_listeners;
     darwin::route::Table route_table;
     mutable std::mutex route_socket_mutex;
     std::uint32_t next_route_message_identifier { 1 };

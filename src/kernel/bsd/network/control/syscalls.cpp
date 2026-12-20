@@ -104,15 +104,13 @@ bool CompatibilityKernel::connect_kernel_control_socket(Cpu& cpu)
         bsd_error(cpu, darwin::error::no_entry);
         return true;
     }
+    std::lock_guard lock { endpoint->second->mutex };
     if (endpoint->second->peer) {
         bsd_error(cpu, bsd_support::already_connected);
         return true;
     }
     endpoint->second->peer =
         bsd::kernel_control::Address { *identifier, *unit };
-    if (*identifier == bsd::kernel_control::statistics_identifier)
-        endpoint->second->statistics =
-            std::make_unique<bsd::NetworkStatisticsControl>();
     output_.write(
         "[kernel-control] connect pid=" + std::to_string(process_.pid) +
         " fd=" + std::to_string(registers[0]) + " name=" +
@@ -127,6 +125,8 @@ bool CompatibilityKernel::ioctl_kernel_control_socket(Cpu& cpu)
     const auto endpoint = kernel_control_endpoints_.find(registers[0]);
     if (endpoint == kernel_control_endpoints_.end())
         return false;
+    if (registers[1] == darwin::socket::ioctl_pending_bytes)
+        return false; // Common descriptor path in events.cpp.
     if (registers[1] != darwin::kernel_control::ioctl_get_info) {
         std::ostringstream message;
         message << "[kernel-control] unsupported ioctl pid=" << process_.pid
@@ -179,6 +179,7 @@ bool CompatibilityKernel::name_kernel_control_socket(Cpu& cpu, bool peer)
         bsd_error(cpu, darwin::error::operation_not_supported);
         return true;
     }
+    std::lock_guard lock { endpoint->second->mutex };
     if (!endpoint->second->peer) {
         bsd_error(cpu, bsd_support::not_connected);
         return true;
@@ -219,20 +220,34 @@ bool CompatibilityKernel::write_kernel_control_socket(
     const auto endpoint = kernel_control_endpoints_.find(fd);
     if (endpoint == kernel_control_endpoints_.end())
         return false;
-    if (!endpoint->second->peer) {
-        bsd_error(cpu, bsd_support::not_connected);
-        return true;
-    }
-    endpoint->second->transmitted_bytes += bytes.size();
-    if (endpoint->second->statistics) {
-        std::lock_guard lock { endpoint->second->mutex };
-        const auto error = endpoint->second->statistics->send(
-            bytes, process_.effective_uid == 0);
+    auto& connection = *endpoint->second;
+    {
+        std::lock_guard lock { connection.mutex };
+        if (!connection.peer) {
+            bsd_error(cpu, bsd_support::not_connected);
+            return true;
+        }
+        const auto pending = connection.pending_bytes();
+        std::uint32_t error { };
+        switch (connection.peer->identifier) {
+        case bsd::kernel_control::statistics_identifier:
+            error =
+                connection.send_statistics(bytes, process_.effective_uid == 0);
+            break;
+        case bsd::kernel_control::source_identifier:
+            error = connection.select_source(bytes, *shared_state_);
+            break;
+        default:
+            // The offline modem accepts configuration without a reply.
+            break;
+        }
         if (error) {
             bsd_error(cpu, error);
             return true;
         }
-        shared_state_->note_io_event_transition();
+        connection.transmitted_bytes += bytes.size();
+        if (pending != connection.pending_bytes())
+            shared_state_->note_io_event_transition();
     }
     if (socket_payload_trace_count_ < 32U) {
         output_.write(
@@ -242,8 +257,6 @@ bool CompatibilityKernel::write_kernel_control_socket(
             " hex=" + bsd_support::format_payload_prefix(bytes) + "\n");
         ++socket_payload_trace_count_;
     }
-    // The simulated modem is offline: the IP interface control accepts
-    // outgoing configuration frames but deliberately fabricates no replies.
     bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
     return true;
 }

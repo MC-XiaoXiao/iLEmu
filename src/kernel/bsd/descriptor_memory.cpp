@@ -517,14 +517,21 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 }
             }
 
-            const auto include_interface =
-                (parsed.message->addresses &
-                    darwin::route::address_interface) != 0;
+            // XNU returns both RTAX_IFP and RTAX_IFA when either is
+            // requested. Use the selected route's interface, not the
+            // (usually empty) sockaddr_dl in the reachability query.
+            constexpr auto interface_fields =
+                darwin::route::address_interface |
+                darwin::route::address_interface_address;
+            const auto interface =
+                queried_entry && (parsed.message->addresses & interface_fields)
+                    ? network_interface_snapshot(queried_entry->interface_name)
+                    : std::nullopt;
             auto response =
                 queried_entry
                     ? darwin::route::make_entry_message(*queried_entry,
                           process_.pid, parsed.message->sequence, true,
-                          include_interface)
+                          interface ? &*interface : nullptr)
                     : darwin::route::make_response(*bytes, process_.pid,
                           route_error, entry->interface_index);
             if (parsed.message->type == darwin::route::message_get_silent &&
@@ -551,7 +558,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                         ? std::string { }
                         : " if=" + entry->interface_name) +
                 " error=" + std::to_string(route_error) + "\n");
-            if (route_error != 0) {
+            // rtsock.c queues silent lookup errors in rtm_errno. The
+            // write itself succeeded once the reply reached this socket.
+            if (route_error != 0 && !silent) {
                 bsd_error(cpu, route_error);
             } else {
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
@@ -828,13 +837,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 listener != unix_listener_states_.end()) {
                 unix_listener_states_[allocated] = listener->second;
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[allocated] = filter->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[allocated] = socket->second;
             }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[allocated] = cursor->second;
+            if (const auto stream = wifi_driver_event_streams_.find(source);
+                stream != wifi_driver_event_streams_.end()) {
+                wifi_driver_event_streams_[allocated] = stream->second;
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
@@ -1077,13 +1086,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 listener != unix_listener_states_.end()) {
                 unix_listener_states_[destination] = listener->second;
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[destination] = filter->second;
-            }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[destination] = cursor->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[destination] = socket->second;
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
