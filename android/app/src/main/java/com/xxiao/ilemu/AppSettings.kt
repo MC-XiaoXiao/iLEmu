@@ -14,6 +14,9 @@ internal class AppSettings private constructor(context: Context) {
     var keepAwake: Boolean
         get() = preferences.getBoolean("keepAwake", true)
         set(value) { preferences.edit().putBoolean("keepAwake", value).apply() }
+    var simulateScreenBrightness: Boolean
+        get() = preferences.getBoolean("simulateScreenBrightness", true)
+        set(value) { preferences.edit().putBoolean("simulateScreenBrightness", value).apply() }
     var useHostCamera: Boolean
         get() = preferences.getBoolean("useHostCamera", true)
         set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }

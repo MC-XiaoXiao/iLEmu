@@ -123,6 +123,8 @@ std::uint32_t BacklightControl::set_properties(KernelSharedState& state,
     }
     if (updates.size() != plist_dict_get_size(root.get()))
         return iokit_abi::unsupported;
+    if (!state.panel_backlight.accepts_changes())
+        return iokit_abi::success;
     for (const auto& [key, value] : updates) {
         if (key == "brightness") {
             service.properties.at("IODisplayParameters")

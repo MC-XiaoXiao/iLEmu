@@ -1608,6 +1608,10 @@ void EmulatorSession::run()
         darwin_configuration, std::move(display_state),
         native_a32 ? UserlandHleRegistry::RoutinePolicy::PreferFirmware
                    : UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
+    initial->kernel->set_simulated_screen_brightness_enabled(
+        options.simulate_screen_brightness);
+    output.line(std::string { "[display] simulated-brightness=" } +
+        (options.simulate_screen_brightness ? "enabled" : "disabled"));
     if (device.keybag.apple_key_store_available) {
         const auto canonical_rootfs = std::filesystem::canonical(rootfs);
         const auto device_state = canonical_rootfs.parent_path() /

@@ -117,6 +117,7 @@ std::string usage()
            "[--jit-artifact-memory-mib 1..4096] "
            "[--display-size WIDTHxHEIGHT] "
            "[--activation activated|unactivated|preserve] "
+           "[--disable-simulated-brightness] "
            "[--boot-logo PNG] [--frame-output FILE] [--touch-replay FILE] [--control-stdin] "
            "[--baseband-input FILE] [--baseband-output FILE] "
            "[--disable-scheduler-preemption] "
@@ -1121,6 +1122,8 @@ void boot(const std::vector<std::string>& args,
     if (display != "sdl" && display != "headless")
         throw std::runtime_error { "--display must be headless or sdl" };
     options.windowed = display == "sdl";
+    options.simulate_screen_brightness =
+        !flag(args, "--disable-simulated-brightness");
     options.control_enabled = flag(args, "--control-stdin");
     options.disable_scheduler_preemption =
         flag(args, "--disable-scheduler-preemption");

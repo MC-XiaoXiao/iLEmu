@@ -76,7 +76,9 @@ internal data class SessionSettings(val container: Container) {
             "--activation", "activated", "--network", "isolated",
             "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
             *AppSettings(context).sessionExecutor.commandOptions(container),
-            "--control-stdin"
+            "--control-stdin",
+            *(if (AppSettings(context).simulateScreenBrightness)
+                emptyArray() else arrayOf("--disable-simulated-brightness"))
         ) + (logo?.let { arrayOf("--boot-logo", it.path) } ?: emptyArray())
     }
 }

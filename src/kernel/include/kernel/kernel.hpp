@@ -205,6 +205,10 @@ public:
     {
         shared_state_->key_store = std::move(key_store);
     }
+    void set_simulated_screen_brightness_enabled(bool enabled)
+    {
+        shared_state_->panel_backlight.set_enabled(enabled);
+    }
     void dispatch(Cpu& cpu, std::uint32_t svc_immediate);
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked

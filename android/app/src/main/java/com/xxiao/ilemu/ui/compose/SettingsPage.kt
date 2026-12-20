@@ -73,6 +73,7 @@ internal fun SettingsPage(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(topBarState)
 
     var keepAwake by remember { mutableStateOf(prefs.keepAwake) }
+    var simulateScreenBrightness by remember { mutableStateOf(prefs.simulateScreenBrightness) }
     var haptics by remember { mutableStateOf(prefs.haptics) }
     var bindVolumeKeys by remember { mutableStateOf(prefs.bindVolumeKeys) }
     var useHostCamera by remember { mutableStateOf(prefs.useHostCamera) }
@@ -155,6 +156,16 @@ internal fun SettingsPage(
                     onCheckedChange = {
                         keepAwake = it
                         prefs.keepAwake = it
+                    },
+                )
+            }
+            item(key = "screenBrightness", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = "模拟屏幕亮度",
+                    checked = simulateScreenBrightness,
+                    onCheckedChange = {
+                        simulateScreenBrightness = it
+                        prefs.simulateScreenBrightness = it
                     },
                 )
             }
