@@ -15,14 +15,14 @@ namespace ilemu::runtime_detail {
 void JitCacheActivity::note_execution(Clock::time_point now) noexcept
 {
     if (last_full_retirement_) {
-        // A quick refault identifies a periodic task. Let it retain its rebuilt
-        // working set across its observed idle interval and the normal grace.
-        if (last_execution_ && now - *last_full_retirement_ < grace_) {
-            grace_ = std::min(maximum_grace,
-                std::max(grace_, now - *last_execution_ + initial_grace));
-        } else {
+        // Measure the complete idle interval. Comparing time since eviction
+        // with the current grace never learns a five-second timer when its
+        // slab is evicted after two seconds and rebuilt three seconds later.
+        const auto idle = idle_for(now);
+        if (idle < maximum_grace)
+            grace_ = std::min(maximum_grace, std::max(grace_, idle + initial_grace));
+        else
             grace_ = initial_grace;
-        }
         last_full_retirement_.reset();
     }
     last_execution_ = now;
