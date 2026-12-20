@@ -20,6 +20,7 @@ public:
     [[nodiscard]] std::unique_ptr<ControlChannel> create_control(
         const DeviceModel& device) override;
     [[nodiscard]] SessionAudio create_audio() override;
+    [[nodiscard]] std::shared_ptr<AudioInput> microphone() override;
     [[nodiscard]] HostMemorySnapshot memory_snapshot() const override;
     [[nodiscard]] HostMemoryBudgetSnapshot
     memory_budget_snapshot() const override;

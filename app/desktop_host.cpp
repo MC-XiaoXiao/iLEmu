@@ -61,6 +61,11 @@ SessionAudio DesktopHost::create_audio()
     return result;
 }
 
+std::shared_ptr<AudioInput> DesktopHost::microphone()
+{
+    return sdl_microphone();
+}
+
 HostMemorySnapshot DesktopHost::memory_snapshot() const
 {
     return host_memory_snapshot();

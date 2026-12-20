@@ -5,6 +5,7 @@
 // Deliver emulator PCM audio to the SDL audio device.
 
 #include "app/sdl_audio_sink.hpp"
+#include "media/audio_input.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,111 @@
 #endif
 
 namespace ilemu {
+
+#if defined(ILEMU_HAS_SDL2)
+namespace {
+    // Capture and playback can open in either order, on different threads.
+    // Each holds its own SDL subsystem reference for the device lifetime.
+    std::mutex audio_subsystem_mutex;
+
+    bool acquire_audio()
+    {
+        std::lock_guard lock { audio_subsystem_mutex };
+        return SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
+    }
+
+    void release_audio()
+    {
+        std::lock_guard lock { audio_subsystem_mutex };
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+
+    class SdlMicrophone final : public AudioInput::Stream {
+    public:
+        static std::unique_ptr<Stream> open(std::uint32_t rate)
+        {
+            if (!acquire_audio())
+                return {};
+            auto input = std::make_unique<SdlMicrophone>(rate);
+            SDL_AudioSpec requested { };
+            requested.freq = static_cast<int>(rate);
+            requested.format = AUDIO_S16SYS;
+            requested.channels = 1;
+            requested.samples = rate < 16000 ? 128 : 256;
+            requested.callback = &capture;
+            requested.userdata = input.get();
+            input->device_ =
+                SDL_OpenAudioDevice(nullptr, SDL_TRUE, &requested, nullptr, 0);
+            if (!input->device_)
+                return {};
+            SDL_PauseAudioDevice(input->device_, 0);
+            return input;
+        }
+
+        explicit SdlMicrophone(std::uint32_t rate)
+            : buffer_(rate / 8U)
+        {
+        }
+
+        ~SdlMicrophone() override
+        {
+            if (device_)
+                SDL_CloseAudioDevice(device_);
+            release_audio();
+        }
+
+        std::int32_t read(std::span<std::int16_t> samples) override
+        {
+            if (SDL_GetAudioDeviceStatus(device_) != SDL_AUDIO_PLAYING)
+                return -1;
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            if (!lock)
+                return 0;
+            const auto count = std::min(samples.size(), available_);
+            const auto start = (next_ + buffer_.size() - available_) % buffer_.size();
+            const auto first = std::min(count, buffer_.size() - start);
+            std::copy_n(buffer_.data() + start, first, samples.data());
+            std::copy_n(buffer_.data(), count - first, samples.data() + first);
+            available_ -= count;
+            return static_cast<std::int32_t>(count);
+        }
+
+    private:
+        // Bound the queue to 125 ms of converted mono samples. A backend
+        // may capture at a different rate from the guest's device clock.
+        static void capture(void* userdata, Uint8* data, int bytes)
+        {
+            auto& input = *static_cast<SdlMicrophone*>(userdata);
+            const auto size = input.buffer_.size();
+            const auto samples = static_cast<std::size_t>(bytes) / sizeof(std::int16_t);
+            const auto count = std::min(samples, size);
+            data += (samples - count) * sizeof(std::int16_t);
+            std::lock_guard lock { input.mutex_ };
+            const auto first = std::min(count, size - input.next_);
+            std::memcpy(input.buffer_.data() + input.next_, data,
+                first * sizeof(std::int16_t));
+            std::memcpy(input.buffer_.data(), data + first * sizeof(std::int16_t),
+                (count - first) * sizeof(std::int16_t));
+            input.next_ = (input.next_ + count) % size;
+            input.available_ = std::min(size, input.available_ + count);
+        }
+
+        SDL_AudioDeviceID device_ { };
+        std::mutex mutex_;
+        std::vector<std::int16_t> buffer_;
+        std::size_t next_ { }, available_ { };
+    };
+} // namespace
+#endif
+
+std::shared_ptr<AudioInput> sdl_microphone()
+{
+#if defined(ILEMU_HAS_SDL2)
+    return std::make_shared<AudioInput>(&SdlMicrophone::open);
+#else
+    return {};
+#endif
+}
 
 struct SdlAudioSink::Impl {
     mutable std::mutex control_mutex;
@@ -73,8 +179,8 @@ struct SdlAudioSink::Impl {
     {
         if (device != 0)
             return true;
-        if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0U) {
-            if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
+        if (!owns_audio_subsystem) {
+            if (!acquire_audio())
                 return false;
             owns_audio_subsystem = true;
         }
@@ -244,7 +350,7 @@ SdlAudioSink::~SdlAudioSink()
     if (device != 0)
         SDL_CloseAudioDevice(device);
     if (owns_audio_subsystem)
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        release_audio();
 #endif
 }
 
