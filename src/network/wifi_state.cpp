@@ -19,8 +19,7 @@ namespace {
     {
         return { {
             std::string { virtual_network::access_point_ssid },
-            { std::byte { 0x02 }, std::byte { 0x1a }, std::byte { 0x54 },
-                std::byte { 0x3a }, std::byte { 0x00 }, std::byte { 0x01 } },
+            virtual_network::gateway_mac_address,
             virtual_network::access_point_channel,
             -32,
             54,
@@ -54,12 +53,30 @@ WifiSnapshot WifiState::snapshot() const
     return result;
 }
 
-std::vector<VirtualAccessPoint> WifiState::scan()
+bool WifiState::linked() const
 {
     std::lock_guard lock { mutex_ };
-    if (link_state_ == WifiLinkState::PoweredOff)
-        return { };
-    return access_points_;
+    return link_state_ == WifiLinkState::Configured;
+}
+
+std::optional<VirtualAccessPoint> WifiState::scan_result(
+    std::size_t index) const
+{
+    std::lock_guard lock { mutex_ };
+    if (link_state_ == WifiLinkState::PoweredOff ||
+        index >= access_points_.size())
+        return std::nullopt;
+    return access_points_[index];
+}
+
+void WifiState::clear_access_points()
+{
+    std::lock_guard lock { mutex_ };
+    access_points_.clear();
+    associated_index_.reset();
+    ipv4_.reset();
+    if (link_state_ == WifiLinkState::Configured)
+        link_state_ = WifiLinkState::Idle;
 }
 
 void WifiState::set_preferred_networks(std::vector<std::string> ssids)
@@ -118,19 +135,23 @@ bool WifiState::set_airplane_mode(bool enabled)
     return changed;
 }
 
-bool WifiState::associate(std::string_view ssid)
+bool WifiState::associate(
+    std::string_view ssid, std::optional<virtual_network::MacAddress> bssid)
 {
     std::lock_guard lock { mutex_ };
-    return associate_locked(ssid, true);
+    return associate_locked(ssid, true, bssid);
 }
 
-bool WifiState::associate_locked(std::string_view ssid, bool remember)
+bool WifiState::associate_locked(std::string_view ssid, bool remember,
+    std::optional<virtual_network::MacAddress> bssid)
 {
-    if (link_state_ == WifiLinkState::PoweredOff)
+    if (link_state_ == WifiLinkState::PoweredOff || ssid.empty())
         return false;
     const auto found = std::find_if(access_points_.begin(),
         access_points_.end(), [&](const VirtualAccessPoint& access_point) {
-            return ssid.empty() || access_point.ssid == ssid;
+            return access_point.security == WifiSecurity::Open &&
+                   access_point.ssid == ssid &&
+                   (!bssid || access_point.bssid == *bssid);
         });
     if (found == access_points_.end())
         return false;

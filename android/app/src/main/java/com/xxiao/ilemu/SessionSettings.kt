@@ -75,7 +75,7 @@ internal data class SessionSettings(val container: Container) {
             "--device", container.device,
             "--host-cache", repository.cache(container).path,
             "--activation", "activated",
-            "--network", if (settings.networkAccess) "host" else "isolated",
+            "--network", if (settings.networkAccess) "host" else "disabled",
             "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
             *settings.sessionExecutor.commandOptions(container),
             "--control-stdin",

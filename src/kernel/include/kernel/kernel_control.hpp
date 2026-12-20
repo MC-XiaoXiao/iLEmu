@@ -6,12 +6,18 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <string_view>
-#include <memory>
+#include <deque>
 #include <mutex>
-#include "kernel/network_statistics_control.hpp"
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ilemu {
+struct KernelSharedState;
+}
 
 namespace ilemu::bsd::kernel_control {
 
@@ -20,6 +26,8 @@ inline constexpr std::string_view ip_interface_name { "com.apple.ipif" };
 inline constexpr std::uint32_t ip_interface_identifier = 1;
 inline constexpr std::string_view statistics_name { "com.apple.network.statistics" };
 inline constexpr std::uint32_t statistics_identifier = 2;
+inline constexpr std::string_view source_name { "com.apple.netsrc" };
+inline constexpr std::uint32_t source_identifier = 3;
 
 struct Address {
     std::uint32_t identifier { };
@@ -32,7 +40,24 @@ struct Endpoint {
     std::uint32_t socket_type { };
     std::optional<Address> peer;
     std::uint64_t transmitted_bytes { };
-    std::unique_ptr<NetworkStatisticsControl> statistics;
+    // The open description owns the datagrams. All providers obey the same
+    // receive limit and share the queue across dup, fork and descriptor
+    // passing.
+    std::uint64_t read_generation { };
+    [[nodiscard]] std::span<const std::byte> next() const;
+    void consume();
+    [[nodiscard]] std::uint32_t pending_bytes() const { return queued_bytes_; }
+    [[nodiscard]] std::uint32_t send_statistics(
+        std::span<const std::byte> request, bool privileged);
+    [[nodiscard]] std::uint32_t select_source(
+        std::span<const std::byte> request, const KernelSharedState& state);
+
+private:
+    static constexpr std::uint32_t receive_space = 8192; // CTL_RECVSIZE
+    [[nodiscard]] std::uint32_t enqueue(std::vector<std::byte> reply);
+    bool sysinfo_subscribed_ { };
+    std::deque<std::vector<std::byte>> replies_;
+    std::uint32_t queued_bytes_ { };
 };
 
 [[nodiscard]] std::optional<std::uint32_t> identifier_for_name(

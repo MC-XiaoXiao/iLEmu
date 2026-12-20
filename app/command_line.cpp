@@ -110,7 +110,8 @@ std::string usage()
            "[--time-dilation 1..16] "
            "[--jit-cache-budget-mib 256..4096] "
            "[--watch-address ADDR] [--gdb PORT | --gdb-socket PATH] "
-           "[--display headless|sdl] [--network isolated|loopback|host] "
+           "[--display headless|sdl] "
+           "[--network disabled|isolated|loopback|host] "
            "[--gles-backend auto|software|vulkan] [--gpu] "
            "[--host-cache DIR] [--catalog FILE] "
            "[--jit-artifact-disk-mib 0..4096] "
@@ -1117,7 +1118,7 @@ void boot(const std::vector<std::string>& args,
         parse_host_network_policy(option(args, "--network").value_or("host"));
     if (!network)
         throw std::runtime_error {
-            "--network must be isolated, loopback, or host"
+            "--network must be disabled, isolated, loopback, or host"
         };
     options.network = *network;
     const auto display = option(args, "--display").value_or("headless");

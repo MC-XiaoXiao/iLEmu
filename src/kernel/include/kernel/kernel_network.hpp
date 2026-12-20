@@ -7,10 +7,16 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "network/darwin_network_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+
+namespace ilemu {
+class AddressSpace;
+}
 
 namespace ilemu::kernel_network {
 
@@ -34,5 +40,16 @@ inline constexpr std::string_view isolated_ipv6_stream_descriptor {
 [[nodiscard]] darwin::network::InterfaceSnapshot make_interface_snapshot(
     std::string_view name,
     const KernelSharedState::NetworkInterface& interface);
+
+// Both SIOCGIFFUNCTIONALTYPE and NECP describe the same physical link.
+[[nodiscard]] std::uint32_t functional_type(
+    const KernelSharedState::NetworkInterface& interface);
+
+// Called with network_mutex held. Operations that change addresses, routes
+// or link state stay with the event dispatcher so it can publish changes
+// after dropping the lock.
+[[nodiscard]] std::optional<std::uint32_t> interface_ioctl(
+    AddressSpace& memory, KernelSharedState::NetworkInterface& interface,
+    std::uint32_t command, std::uint32_t request, bool ipv6, bool privileged);
 
 } // namespace ilemu::kernel_network

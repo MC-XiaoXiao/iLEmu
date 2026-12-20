@@ -12,9 +12,10 @@
 #include "network/host_network.hpp"
 
 #include "foundation/darwin_errno.hpp"
-#include "network/darwin_socket_abi.hpp"
 #include "network/darwin_network_abi.hpp"
+#include "network/darwin_socket_abi.hpp"
 #include "network/virtual_network.hpp"
+#include "network/wifi_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -71,7 +72,8 @@ namespace {
         if (::getifaddrs(&interfaces) != 0)
             return std::nullopt;
         const bool want_loopback =
-            policy == HostNetworkPolicy::Loopback || guest_loopback;
+            policy == HostNetworkPolicy::Loopback ||
+            policy == HostNetworkPolicy::Disabled || guest_loopback;
         std::optional<HostInterface> fallback;
         for (auto* current = interfaces; current != nullptr;
             current = current->ifa_next) {
@@ -126,8 +128,9 @@ namespace {
     std::uint32_t to_darwin_interface_index(
         HostNetworkPolicy policy, std::uint32_t host_index)
     {
-        return policy == HostNetworkPolicy::Loopback ||
-                       host_interface_is_loopback(host_index)
+        return (policy == HostNetworkPolicy::Loopback ||
+                   policy == HostNetworkPolicy::Disabled ||
+                   host_interface_is_loopback(host_index))
                    ? 1U
                    : 2U;
     }
@@ -280,6 +283,24 @@ namespace {
         return (ntohl(address.s_addr) & 0xff00'0000U) == 0x7f00'0000U;
     }
 
+    // A redirected DNS query still goes through the guest's en0, even
+    // when the host resolver itself listens on a loopback address.
+    bool uses_wifi(const sockaddr_storage& address, bool dns_redirected = false)
+    {
+        if (dns_redirected)
+            return true;
+        if (address.ss_family == AF_INET)
+            return !is_ipv4_loopback(
+                reinterpret_cast<const sockaddr_in&>(address).sin_addr);
+        if (address.ss_family == AF_INET6) {
+            const auto& ip =
+                reinterpret_cast<const sockaddr_in6&>(address).sin6_addr;
+            return !IN6_IS_ADDR_LOOPBACK(&ip) &&
+                   !(IN6_IS_ADDR_V4MAPPED(&ip) && ip.s6_addr[12] == 127);
+        }
+        return false;
+    }
+
     std::optional<in_addr> host_ipv4_resolver()
     {
 #if defined(__ANDROID__)
@@ -306,6 +327,17 @@ namespace {
         }();
         return resolver;
 #endif
+    }
+
+    bool is_resolver_reply(const sockaddr_storage& source)
+    {
+        if (source.ss_family != AF_INET)
+            return false;
+        const auto& address = reinterpret_cast<const sockaddr_in&>(source);
+        if (ntohs(address.sin_port) != virtual_network::dns_port)
+            return false;
+        const auto resolver = host_ipv4_resolver();
+        return resolver && address.sin_addr.s_addr == resolver->s_addr;
     }
 
     std::optional<HostAddress> to_host_address(std::span<const std::byte> bytes,
@@ -356,7 +388,8 @@ namespace {
                         *dns_redirected = true;
                 }
             }
-            if (policy == HostNetworkPolicy::Loopback) {
+            if (policy == HostNetworkPolicy::Loopback ||
+                policy == HostNetworkPolicy::Disabled) {
                 if (binding && address.sin_addr.s_addr == htonl(INADDR_ANY)) {
                     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 } else if (!is_ipv4_loopback(address.sin_addr) &&
@@ -385,7 +418,8 @@ namespace {
             std::memcpy(&address.sin6_scope_id, bytes.data() + 24,
                 sizeof(address.sin6_scope_id));
             const bool multicast = IN6_IS_ADDR_MULTICAST(&address.sin6_addr);
-            if (policy == HostNetworkPolicy::Loopback) {
+            if (policy == HostNetworkPolicy::Loopback ||
+                policy == HostNetworkPolicy::Disabled) {
                 if (binding && IN6_IS_ADDR_UNSPECIFIED(&address.sin6_addr)) {
                     address.sin6_addr = in6addr_loopback;
                 } else if (!IN6_IS_ADDR_LOOPBACK(&address.sin6_addr) &&
@@ -466,6 +500,8 @@ namespace {
 std::optional<HostNetworkPolicy> parse_host_network_policy(
     std::string_view value)
 {
+    if (value == "disabled")
+        return HostNetworkPolicy::Disabled;
     if (value == "isolated")
         return HostNetworkPolicy::Isolated;
     if (value == "loopback")
@@ -503,6 +539,8 @@ std::optional<std::array<std::byte, 4>> parse_host_ipv4_resolver(
 std::string_view host_network_policy_name(HostNetworkPolicy policy)
 {
     switch (policy) {
+    case HostNetworkPolicy::Disabled:
+        return "disabled";
     case HostNetworkPolicy::Isolated:
         return "isolated";
     case HostNetworkPolicy::Loopback:
@@ -510,14 +548,15 @@ std::string_view host_network_policy_name(HostNetworkPolicy policy)
     case HostNetworkPolicy::Host:
         return "host";
     }
-    return "isolated";
+    return "disabled";
 }
 
 HostSocketCreateResult HostSocket::create(HostNetworkPolicy policy,
     std::uint32_t darwin_family, std::uint32_t darwin_type,
-    std::uint32_t protocol)
+    std::uint32_t protocol, std::shared_ptr<const WifiState> wifi)
 {
-    if (policy == HostNetworkPolicy::Isolated) {
+    if (policy == HostNetworkPolicy::Isolated ||
+        policy == HostNetworkPolicy::Disabled) {
         return { { }, darwin_error_address_family_unsupported };
     }
     const auto family =
@@ -542,16 +581,17 @@ HostSocketCreateResult HostSocket::create(HostNetworkPolicy policy,
         ::close(descriptor);
         return { { }, translate_error(error) };
     }
-    return { std::shared_ptr<HostSocket> { new HostSocket {
-                 descriptor, policy, darwin_family, darwin_type } },
+    return { std::shared_ptr<HostSocket> { new HostSocket { descriptor, policy,
+                 darwin_family, darwin_type, std::move(wifi) } },
         0 };
 }
 
 HostSocket::HostSocket(int descriptor, HostNetworkPolicy policy,
     std::uint32_t darwin_family, std::uint32_t darwin_type,
-    StreamState stream_state)
+    std::shared_ptr<const WifiState> wifi, StreamState stream_state)
     : descriptor_ { descriptor }
     , policy_ { policy }
+    , wifi_ { std::move(wifi) }
     , darwin_family_ { darwin_family }
     , darwin_type_ { darwin_type }
     , stream_state_ { stream_state }
@@ -575,14 +615,14 @@ HostSocketResult HostSocket::connect(std::span<const std::byte> darwin_address)
         darwin_address, policy_, false, address_error, &dns_redirected);
     if (!address)
         return darwin_error_result(address_error);
-    presented_peer_address_ =
-        dns_redirected
-            ? std::optional<std::vector<std::byte>> { std::vector<std::byte> {
-                  darwin_address.begin(), darwin_address.end() } }
-            : std::nullopt;
+    const bool wireless = uses_wifi(address->storage, dns_redirected);
+    if (wifi_ && wireless && !wifi_->linked())
+        return darwin_error_result(darwin::error::network_unreachable);
     if (::connect(descriptor_,
             reinterpret_cast<const sockaddr*>(&address->storage),
             address->length) == 0) {
+        peer_uses_wifi_ = wireless;
+        connected_to_dns_proxy_ = dns_redirected;
         if (darwin_type_ == darwin_socket_stream) {
             stream_state_.store(
                 StreamState::Connected, std::memory_order_relaxed);
@@ -597,6 +637,10 @@ HostSocketResult HostSocket::connect(std::span<const std::byte> darwin_address)
         return { };
     }
     const auto result = error_result(errno);
+    if (result.status == HostSocketStatus::WouldBlock) {
+        peer_uses_wifi_ = wireless;
+        connected_to_dns_proxy_ = dns_redirected;
+    }
     if (darwin_type_ == darwin_socket_stream) {
         stream_state_.store(result.status == HostSocketStatus::WouldBlock
                                 ? StreamState::Connecting
@@ -611,8 +655,10 @@ HostSocketResult HostSocket::finish_connect()
     const ReadinessMutation mutation { event_resource_ };
     int socket_error = 0;
     socklen_t size = sizeof(socket_error);
-    if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error, &size) !=
-        0) {
+    if (wifi_ && peer_uses_wifi_ && !wifi_->linked()) {
+        socket_error = ENETUNREACH;
+    } else if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error,
+                   &size) != 0) {
         return error_result(errno);
     }
     const auto result =
@@ -706,7 +752,8 @@ HostSocketResult HostSocket::accept_locked()
     result.address = to_darwin_address(address, length);
     result.accepted_socket =
         std::shared_ptr<HostSocket> { new HostSocket { accepted, policy_,
-            darwin_family_, darwin_type_, StreamState::Connected } };
+            darwin_family_, darwin_type_, wifi_, StreamState::Connected } };
+    result.accepted_socket->peer_uses_wifi_ = uses_wifi(address);
     return result;
 }
 
@@ -722,6 +769,8 @@ HostSocketResult HostSocket::send(std::span<const std::byte> bytes,
         0;
 #endif
     if (darwin_destination.empty()) {
+        if (wifi_ && peer_uses_wifi_ && !wifi_->linked())
+            return darwin_error_result(darwin::error::network_unreachable);
         transferred =
             ::send(descriptor_, bytes.data(), bytes.size(), send_flags);
     } else {
@@ -731,12 +780,15 @@ HostSocketResult HostSocket::send(std::span<const std::byte> bytes,
             darwin_destination, policy_, false, address_error, &dns_redirected);
         if (!address)
             return darwin_error_result(address_error);
-        presented_peer_address_ =
-            dns_redirected
-                ? std::optional<
-                      std::vector<std::byte>> { std::vector<std::byte> {
-                      darwin_destination.begin(), darwin_destination.end() } }
-                : std::nullopt;
+        const bool wireless = darwin_type_ == darwin_socket_stream
+                                  ? peer_uses_wifi_.load()
+                                  : uses_wifi(address->storage, dns_redirected);
+        if (wifi_ && wireless && !wifi_->linked())
+            return darwin_error_result(darwin::error::network_unreachable);
+        // A datagram socket can have outstanding requests to multiple
+        // peers. sendto does not connect it or replace its peer identity.
+        if (dns_redirected && darwin_type_ == darwin_socket_datagram)
+            sent_to_dns_proxy_ = true;
         transferred = ::sendto(descriptor_, bytes.data(), bytes.size(),
             send_flags, reinterpret_cast<const sockaddr*>(&address->storage),
             address->length);
@@ -810,8 +862,11 @@ HostSocketResult HostSocket::receive_locked(std::size_t capacity, int flags)
     result.transferred = static_cast<std::size_t>(transferred);
     result.bytes.resize(result.transferred);
     result.address = to_darwin_address(address, message.msg_namelen);
-    if (presented_peer_address_)
-        result.address = *presented_peer_address_;
+    const bool dns_reply = (connected_to_dns_proxy_ || sent_to_dns_proxy_) &&
+                           is_resolver_reply(address);
+    if (dns_reply && result.address.size() >= 8)
+        std::ranges::copy(
+            virtual_network::dns_proxy_address, result.address.begin() + 4);
     for (auto* control = CMSG_FIRSTHDR(&message); control != nullptr;
         control = CMSG_NXTHDR(&message, control)) {
 #if defined(IP_PKTINFO)
@@ -879,16 +934,27 @@ HostSocketResult HostSocket::receive_locked(std::size_t capacity, int flags)
             }
         }
     }
-    if (presents_virtual_local_ipv4_address_ &&
-        result.destination_address.size() ==
-            virtual_network::client_address.size()) {
-        std::copy(virtual_network::client_address.begin(),
-            virtual_network::client_address.end(),
-            result.destination_address.begin());
+    // The host may deliver replies via its loopback device (e.g. a local
+    // resolver). Report the guest-facing link and unicast destination, but
+    // preserve multicast group and broadcast destinations for mDNS clients.
+    const bool wireless = dns_reply || (wifi_ && address.ss_family == AF_INET &&
+                                           uses_wifi(address));
+    if ((wireless || presents_virtual_local_ipv4_address_) &&
+        result.destination_address.size() == sizeof(in_addr)) {
+        in_addr destination { };
+        std::memcpy(&destination, result.destination_address.data(),
+            sizeof(destination));
+        if (!IN_MULTICAST(ntohl(destination.s_addr)) &&
+            destination.s_addr != htonl(INADDR_BROADCAST))
+            std::ranges::copy(virtual_network::client_address,
+                result.destination_address.begin());
     }
-    if (!result.interface_index && receive_interface_) {
+    if (wireless && (receive_interface_ || result.interface_index)) {
+        result.interface_index = 2U;
+    } else if (!result.interface_index && receive_interface_) {
         result.interface_index =
-            policy_ == HostNetworkPolicy::Loopback ? 1U : 2U;
+            (policy_ == HostNetworkPolicy::Loopback ||
+                policy_ == HostNetworkPolicy::Disabled) ? 1U : 2U;
     }
     return result;
 }
@@ -1123,7 +1189,8 @@ HostSocketResult HostSocket::local_address() const
         descriptor_, reinterpret_cast<sockaddr*>(&address), &length);
     auto output = socket_address_result(result, errno, address, length);
     if (output.status == HostSocketStatus::Success &&
-        presents_virtual_local_ipv4_address_ && output.address.size() >= 8) {
+        address.ss_family == AF_INET &&
+        (presents_virtual_local_ipv4_address_ || (wifi_ && peer_uses_wifi_))) {
         std::copy(virtual_network::client_address.begin(),
             virtual_network::client_address.end(), output.address.begin() + 4);
     }
@@ -1132,16 +1199,16 @@ HostSocketResult HostSocket::local_address() const
 
 HostSocketResult HostSocket::peer_address() const
 {
-    if (presented_peer_address_) {
-        HostSocketResult result;
-        result.address = *presented_peer_address_;
-        return result;
-    }
     sockaddr_storage address { };
     socklen_t length = sizeof(address);
     const auto result = ::getpeername(
         descriptor_, reinterpret_cast<sockaddr*>(&address), &length);
-    return socket_address_result(result, errno, address, length);
+    auto output = socket_address_result(result, errno, address, length);
+    if (output.status == HostSocketStatus::Success && connected_to_dns_proxy_ &&
+        is_resolver_reply(address))
+        std::ranges::copy(
+            virtual_network::dns_proxy_address, output.address.begin() + 4);
+    return output;
 }
 
 HostSocketResult HostSocket::pending_bytes() const
@@ -1160,15 +1227,18 @@ HostSocketResult HostSocket::socket_error()
     const ReadinessMutation mutation { event_resource_ };
     int socket_error = 0;
     socklen_t size = sizeof(socket_error);
-    if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error, &size) !=
-        0) {
+    const bool connecting = darwin_type_ == darwin_socket_stream &&
+                            stream_state_.load(std::memory_order_relaxed) ==
+                                StreamState::Connecting;
+    if (connecting && wifi_ && peer_uses_wifi_ && !wifi_->linked()) {
+        socket_error = ENETUNREACH;
+    } else if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error,
+                   &size) != 0) {
         return error_result(errno);
     }
     HostSocketResult result;
     result.darwin_error = translate_error(socket_error);
-    if (darwin_type_ == darwin_socket_stream &&
-        stream_state_.load(std::memory_order_relaxed) ==
-            StreamState::Connecting) {
+    if (connecting) {
         stream_state_.store(
             socket_error == 0 ? StreamState::Connected : StreamState::Initial,
             std::memory_order_relaxed);

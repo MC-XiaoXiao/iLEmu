@@ -6,6 +6,7 @@
 // virtual network.
 
 #include "device_state/network_preferences.hpp"
+#include "foundation/macho.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 
 #include <algorithm>
@@ -29,6 +30,29 @@
 namespace ilemu {
 namespace {
 
+    bool uses_home_preferences(const RootfsPathResolver& resolver)
+    {
+        // Early SystemConfiguration builds construct a home-relative
+        // preferences base. Later standalone frameworks and shared-cache
+        // builds use the system directory, even when a root home exists.
+        const auto framework = resolver.resolve(
+            "/System/Library/Frameworks/SystemConfiguration.framework/"
+            "SystemConfiguration");
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(framework, error))
+            return false;
+        try {
+            return MachOImage::parse(framework).find_symbol(
+                       "___SCPreferencesCreatePathBase") != nullptr;
+        } catch (const std::runtime_error&) {
+            // Cache-only installations may leave a placeholder where
+            // a standalone Mach-O would normally live.
+            return false;
+        }
+    }
+
+#if defined(ILEMU_HAS_LIBPLIST)
+
     constexpr std::string_view default_set_identifier {
         "A1F4F2E2-EE3B-4C6D-8B67-1E6A43530002"
     };
@@ -36,8 +60,6 @@ namespace {
         "A1F4F2E2-EE3B-4C6D-8B67-1E6A43530001"
     };
     constexpr std::string_view managed_service_key { "iLEmuManaged" };
-
-#if defined(ILEMU_HAS_LIBPLIST)
 
     class PlistOwner {
     public:
@@ -213,36 +235,30 @@ namespace {
         return value != 0;
     }
 
-    std::vector<std::string> preferred_wifi_networks(
-        const RootfsPathResolver& resolver)
+    bool preference_enabled(plist_t dictionary, const char* key)
     {
-        const auto path = resolver.resolve(
-            "/Library/Preferences/SystemConfiguration/com.apple.wifi.plist");
-        const auto bytes = read_file(path);
-        if (bytes.empty() ||
-            bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
-            return { };
+        // AirPort writes both CFBoolean and CFNumber flags, including
+        // integer zero when the radio is explicitly switched off.
+        const auto value = plist_dict_get_item(dictionary, key);
+        if (!value)
+            return true;
+        if (plist_get_node_type(value) == PLIST_UINT) {
+            std::uint64_t number { };
+            plist_get_uint_val(value, &number);
+            return number != 0;
         }
+        return bool_value(value);
+    }
 
-        plist_t parsed = nullptr;
-        plist_format_t format { };
-        if (plist_from_memory(bytes.data(),
-                static_cast<std::uint32_t>(bytes.size()), &parsed,
-                &format) != PLIST_ERR_SUCCESS ||
-            parsed == nullptr || plist_get_node_type(parsed) != PLIST_DICT) {
-            if (parsed != nullptr)
-                plist_free(parsed);
-            return { };
-        }
-        PlistOwner root { parsed };
-        const auto join_mode = plist_dict_get_item(root.get(), "JoinMode");
+    std::vector<std::string> preferred_wifi_networks(plist_t root)
+    {
+        const auto join_mode = plist_dict_get_item(root, "JoinMode");
         if (!string_equals(join_mode, "Automatic") &&
             !string_equals(join_mode, "Preferred")) {
             return { };
         }
 
-        const auto known =
-            plist_dict_get_item(root.get(), "List of known networks");
+        const auto known = plist_dict_get_item(root, "List of known networks");
         if (known == nullptr || plist_get_node_type(known) != PLIST_ARRAY) {
             return { };
         }
@@ -252,7 +268,10 @@ namespace {
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto network = plist_array_get_item(known, index);
             if (network == nullptr ||
-                plist_get_node_type(network) != PLIST_DICT) {
+                plist_get_node_type(network) != PLIST_DICT ||
+                !preference_enabled(network, "enabled") ||
+                !preference_enabled(network, "isValid") ||
+                !preference_enabled(network, "AutoJoin")) {
                 continue;
             }
             const auto ssid = plist_dict_get_item(network, "SSID_STR");
@@ -261,7 +280,7 @@ namespace {
             }
             std::uint64_t length { };
             const auto* value = plist_get_string_ptr(ssid, &length);
-            if (value == nullptr || length == 0)
+            if (value == nullptr || length == 0 || length > 32)
                 continue;
             std::string candidate { value, static_cast<std::size_t>(length) };
             if (std::find(result.begin(), result.end(), candidate) ==
@@ -445,64 +464,53 @@ namespace {
         std::filesystem::rename(temporary, path);
     }
 
-    bool ensure_wifi_preferences(
-        const RootfsPathResolver& resolver, std::string_view default_ssid)
+    PlistOwner read_preferences(
+        const std::filesystem::path& path, plist_format_t& format)
     {
-        const auto path = resolver.resolve(
-            "/Library/Preferences/SystemConfiguration/com.apple.wifi.plist");
         const auto bytes = read_file(path);
+        format = PLIST_FORMAT_XML;
+        if (bytes.empty())
+            return PlistOwner { plist_new_dict() };
         plist_t parsed = nullptr;
-        plist_format_t format = PLIST_FORMAT_XML;
-        if (!bytes.empty()) {
-            if (bytes.size() > std::numeric_limits<std::uint32_t>::max() ||
-                plist_from_memory(bytes.data(),
-                    static_cast<std::uint32_t>(bytes.size()), &parsed,
-                    &format) != PLIST_ERR_SUCCESS ||
-                parsed == nullptr ||
-                plist_get_node_type(parsed) != PLIST_DICT) {
-                if (parsed != nullptr)
-                    plist_free(parsed);
-                throw std::runtime_error {
-                    "could not parse Wi-Fi preferences: " + path.string()
-                };
-            }
-        } else {
-            parsed = plist_new_dict();
-            format = PLIST_FORMAT_XML;
+        if (bytes.size() > std::numeric_limits<std::uint32_t>::max() ||
+            plist_from_memory(bytes.data(),
+                static_cast<std::uint32_t>(bytes.size()), &parsed,
+                &format) != PLIST_ERR_SUCCESS ||
+            !parsed || plist_get_node_type(parsed) != PLIST_DICT) {
+            if (parsed)
+                plist_free(parsed);
+            throw std::runtime_error { "could not parse network preferences: " +
+                                       path.string() };
         }
-        PlistOwner root { parsed };
+        return PlistOwner { parsed };
+    }
 
+    bool ensure_wifi_preferences(plist_t root, std::string_view initial_ssid)
+    {
         // WiFiManager on legacy firmware treats a missing capability as an
         // uninitialized serialized-data response. Add only the default for a
         // missing key; an explicit guest value remains guest-owned.
         bool changed = false;
-        if (plist_dict_get_item(root.get(), "WAPIEnabled") == nullptr) {
-            plist_dict_set_item(root.get(), "WAPIEnabled", plist_new_bool(0));
+        if (plist_dict_get_item(root, "WAPIEnabled") == nullptr) {
+            plist_dict_set_item(root, "WAPIEnabled", plist_new_bool(0));
             changed = true;
         }
-        if (plist_dict_get_item(root.get(), "Custom network settings") ==
-            nullptr) {
+        if (plist_dict_get_item(root, "Custom network settings") == nullptr) {
             plist_dict_set_item(
-                root.get(), "Custom network settings", plist_new_dict());
+                root, "Custom network settings", plist_new_dict());
             changed = true;
         }
 
-        // Keep the migration marker outside firmware-owned preferences:
-        // forgetting the last network may remove the known-networks key.
-        const auto marker =
-            resolver.resolve("/var/db/ilemu/wifi-defaults.plist");
-        const bool initialize =
-            !default_ssid.empty() && !std::filesystem::exists(marker);
-        if (initialize) {
+        if (!initial_ssid.empty()) {
             const auto known =
-                ensure_array(root.get(), "List of known networks", changed);
+                ensure_array(root, "List of known networks", changed);
             bool found = false;
             for (std::uint32_t index = 0; index < plist_array_get_size(known);
                 ++index) {
                 const auto network = plist_array_get_item(known, index);
                 if (plist_get_node_type(network) == PLIST_DICT &&
                     string_equals(plist_dict_get_item(network, "SSID_STR"),
-                        default_ssid)) {
+                        initial_ssid)) {
                     found = true;
                     break;
                 }
@@ -510,8 +518,8 @@ namespace {
             if (!found) {
                 const auto network = plist_new_dict();
                 plist_dict_set_item(network, "SSID",
-                    plist_new_data(default_ssid.data(), default_ssid.size()));
-                ensure_string(network, "SSID_STR", default_ssid, changed);
+                    plist_new_data(initial_ssid.data(), initial_ssid.size()));
+                ensure_string(network, "SSID_STR", initial_ssid, changed);
                 ensure_bool(network, "enabled", true, changed);
                 ensure_bool(network, "isValid", true, changed);
                 ensure_uint(network, "AP_MODE", 2, changed);
@@ -520,24 +528,15 @@ namespace {
                 plist_array_append_item(known, network);
                 changed = true;
             }
-            if (plist_dict_get_item(root.get(), "JoinMode") == nullptr) {
+            if (plist_dict_get_item(root, "JoinMode") == nullptr) {
                 plist_dict_set_item(
-                    root.get(), "JoinMode", plist_new_string("Automatic"));
+                    root, "JoinMode", plist_new_string("Automatic"));
                 changed = true;
             }
-            if (plist_dict_get_item(root.get(), "AllowEnable") == nullptr) {
-                plist_dict_set_item(
-                    root.get(), "AllowEnable", plist_new_bool(1));
+            if (plist_dict_get_item(root, "AllowEnable") == nullptr) {
+                plist_dict_set_item(root, "AllowEnable", plist_new_bool(1));
                 changed = true;
             }
-        }
-        if (changed)
-            write_plist_atomically(path, root.get(), format);
-        if (initialize) {
-            PlistOwner state { plist_new_dict() };
-            bool marker_changed = false;
-            ensure_uint(state.get(), "Version", 1, marker_changed);
-            write_plist_atomically(marker, state.get(), PLIST_FORMAT_XML);
         }
         return changed;
     }
@@ -552,37 +551,42 @@ NetworkPreferencesResult ensure_network_preferences(
 {
     NetworkPreferencesResult result;
     const RootfsPathResolver resolver { rootfs };
-    result.path = resolver.resolve(
-        "/Library/Preferences/SystemConfiguration/preferences.plist");
+    const bool home_preferences = uses_home_preferences(resolver);
+    const std::string directory =
+        home_preferences ? "/var/root/Library/Preferences/SystemConfiguration/"
+                         : "/Library/Preferences/SystemConfiguration/";
+    result.path = resolver.resolve(directory + "preferences.plist");
 
 #if defined(ILEMU_HAS_LIBPLIST)
     result.supported = true;
-    bool wifi_capability_changed = false;
-    if (airport_configuration)
-        wifi_capability_changed = ensure_wifi_preferences(
-            resolver, airport_configuration->default_network_ssid);
-    result.preferred_wifi_networks = preferred_wifi_networks(resolver);
-    auto bytes = read_file(result.path);
-    plist_t parsed = nullptr;
-    plist_format_t format = PLIST_FORMAT_XML;
-    if (!bytes.empty()) {
-        if (bytes.size() > std::numeric_limits<std::uint32_t>::max() ||
-            plist_from_memory(bytes.data(),
-                static_cast<std::uint32_t>(bytes.size()), &parsed,
-                &format) != PLIST_ERR_SUCCESS ||
-            parsed == nullptr || plist_get_node_type(parsed) != PLIST_DICT) {
-            if (parsed != nullptr)
-                plist_free(parsed);
-            throw std::runtime_error { "could not parse network preferences: " +
-                                       result.path.string() };
+    const auto wifi_path = resolver.resolve(directory + "com.apple.wifi.plist");
+    plist_format_t format { };
+    auto wifi = read_preferences(wifi_path, format);
+    if (airport_configuration) {
+        // A system-wide marker from an earlier boot says nothing about the
+        // home-relative store actually read by a legacy configd.
+        const auto marker = resolver.resolve(
+            home_preferences ? "/var/db/ilemu/wifi-home-defaults.plist"
+                             : "/var/db/ilemu/wifi-defaults.plist");
+        const auto initial_ssid =
+            std::filesystem::exists(marker)
+                ? std::string_view { }
+                : airport_configuration->default_network_ssid;
+        result.changed = ensure_wifi_preferences(wifi.get(), initial_ssid);
+        if (result.changed)
+            write_plist_atomically(wifi_path, wifi.get(), format);
+        // Forgetting the last network may remove the entire list. Record
+        // the one-time migration separately, only after the plist is saved.
+        if (!initial_ssid.empty()) {
+            PlistOwner state { plist_new_dict() };
+            plist_dict_set_item(state.get(), "Version", plist_new_uint(1));
+            write_plist_atomically(marker, state.get(), PLIST_FORMAT_XML);
         }
-    } else {
-        parsed = plist_new_dict();
-        format = PLIST_FORMAT_XML;
     }
-    PlistOwner root { parsed };
-
-    bool changed = bytes.empty();
+    result.wifi_powered = preference_enabled(wifi.get(), "AllowEnable");
+    result.preferred_wifi_networks = preferred_wifi_networks(wifi.get());
+    auto root = read_preferences(result.path, format);
+    bool changed = false;
     const auto set_identifier = current_set_identifier(root.get());
     ensure_string(root.get(), "CurrentSet", "/Sets/" + set_identifier, changed);
     const auto sets = ensure_dictionary(root.get(), "Sets", changed);
@@ -672,15 +676,22 @@ NetworkPreferencesResult ensure_network_preferences(
             interfaces, owned_interface_name.c_str(), changed);
         const auto airport_preferences =
             ensure_dictionary(interface_preferences, "AirPort", changed);
-        ensure_uint(airport_preferences, "AllowEnable", 1, changed);
-        ensure_string(airport_preferences, "JoinMode", "Automatic", changed);
+        if (!plist_dict_get_item(airport_preferences, "AllowEnable"))
+            ensure_uint(airport_preferences, "AllowEnable", 1, changed);
+        if (!plist_dict_get_item(airport_preferences, "JoinMode"))
+            ensure_string(
+                airport_preferences, "JoinMode", "Automatic", changed);
     }
 
-    result.changed = changed || wifi_capability_changed;
+    result.changed |= changed;
     if (changed)
         write_plist_atomically(result.path, root.get(), format);
 #else
-    static_cast<void>(airport_configuration);
+    if (airport_configuration &&
+        !airport_configuration->default_network_ssid.empty()) {
+        result.preferred_wifi_networks.emplace_back(
+            airport_configuration->default_network_ssid);
+    }
 #endif
     return result;
 }

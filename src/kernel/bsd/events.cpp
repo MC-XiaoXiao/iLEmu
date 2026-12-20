@@ -940,127 +940,18 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, 6); // ENXIO
                 return;
             }
+            if (const auto result = kernel_network::interface_ioctl(memory_,
+                    interface->second, registers[1], registers[2],
+                    device->second == "inet6-dgram",
+                    process_.effective_uid == 0)) {
+                if (*result)
+                    bsd_error(cpu, *result);
+                else
+                    bsd_success(cpu, 0);
+                return;
+            }
             const auto ioctl_identity =
                 darwin::network::ioctl_identity(registers[1]);
-            if (ioctl_identity == darwin::network::ioctl_get_interface_media) {
-                const auto media_type = interface->second.media_type;
-                const auto has_media = media_type != 0;
-                const auto active =
-                    (interface->second.flags &
-                        (darwin::network::interface_flag_up |
-                            darwin::network::interface_flag_running)) ==
-                    (darwin::network::interface_flag_up |
-                        darwin::network::interface_flag_running);
-                const auto automatic_media =
-                    media_type | darwin::network::media_subtype_auto;
-                const auto active_media =
-                    media_type == darwin::network::media_type_ethernet
-                        ? media_type | darwin::network::media_subtype_100_tx |
-                              darwin::network::media_option_full_duplex
-                        : automatic_media;
-                const std::array<std::uint32_t, 2> available_media {
-                    automatic_media, active_media
-                };
-                const auto requested_count = memory_.read32(
-                    registers[2] +
-                    darwin::network::interface_media_count_offset);
-                const auto list_address = memory_.read32(
-                    registers[2] +
-                    darwin::network::interface_media_list_offset);
-                if (!requested_count || !list_address) {
-                    bsd_error(cpu, bsd_support::bad_address);
-                    return;
-                }
-                if (has_media && *list_address != 0) {
-                    const auto copied = std::min<std::size_t>(
-                        *requested_count, available_media.size());
-                    for (std::size_t index = 0; index < copied; ++index) {
-                        if (!memory_.write32(
-                                *list_address +
-                                    static_cast<std::uint32_t>(
-                                        index * sizeof(std::uint32_t)),
-                                available_media[index])) {
-                            bsd_error(cpu, bsd_support::bad_address);
-                            return;
-                        }
-                    }
-                }
-                const auto media_status =
-                    has_media
-                        ? darwin::network::media_status_valid |
-                              (active ? darwin::network::media_status_active
-                                      : 0U)
-                        : 0U;
-                if (!memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_media_current_offset,
-                        has_media ? active_media : 0U) ||
-                    !memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_media_mask_offset,
-                        0) ||
-                    !memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_media_status_offset,
-                        media_status) ||
-                    !memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_media_active_offset,
-                        has_media ? active_media : 0U) ||
-                    !memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_media_count_offset,
-                        has_media
-                            ? static_cast<std::uint32_t>(available_media.size())
-                            : 0U)) {
-                    bsd_error(cpu, bsd_support::bad_address);
-                    return;
-                }
-                bsd_success(cpu, 0);
-                return;
-            }
-            if (ioctl_identity == darwin::network::ioctl_set_interface_media) {
-                const auto media = memory_.read32(
-                    registers[2] +
-                    darwin::network::interface_request_value_offset);
-                if (!media) {
-                    bsd_error(cpu, bsd_support::bad_address);
-                    return;
-                }
-                if (interface->second.media_type == 0 ||
-                    (*media & darwin::network::media_type_mask) !=
-                        interface->second.media_type) {
-                    bsd_error(cpu, bsd_support::invalid_argument);
-                    return;
-                }
-                bsd_success(cpu, 0);
-                return;
-            }
-            if (ioctl_identity == darwin::network::ioctl_get_interface_mtu) {
-                if (!memory_.write32(
-                        registers[2] +
-                            darwin::network::interface_request_value_offset,
-                        interface->second.mtu)) {
-                    bsd_error(cpu, bsd_support::bad_address);
-                } else {
-                    bsd_success(cpu, 0);
-                }
-                return;
-            }
-            if (ioctl_identity == darwin::network::ioctl_set_interface_mtu) {
-                const auto mtu = memory_.read32(
-                    registers[2] +
-                    darwin::network::interface_request_value_offset);
-                if (!mtu) {
-                    bsd_error(cpu, bsd_support::bad_address);
-                } else if (*mtu < 68U || *mtu > 65'535U) {
-                    bsd_error(cpu, bsd_support::invalid_argument);
-                } else {
-                    interface->second.mtu = *mtu;
-                    bsd_success(cpu, 0);
-                }
-                return;
-            }
             if (ioctl_identity ==
                 darwin::network::ioctl_get_ipv6_address_flags) {
                 if (!memory_.write32(
@@ -1218,7 +1109,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             }
             }
         }
-        if (device->second != "system-event-socket") {
+        const auto event_socket = system_event_sockets_.find(fd);
+        if (event_socket == system_event_sockets_.end()) {
             bsd_error(cpu, 25);
             return;
         }
@@ -1233,29 +1125,16 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 }
                 filter[index] = *value;
             }
-            constexpr std::uint32_t wireless_event_class = 6;
-            constexpr std::uint32_t wireless_driver_subclass = 1;
-            constexpr std::uint32_t link_changed_event = 4;
-            const auto previous_filter = system_event_filters_.find(fd);
-            const bool changed = previous_filter == system_event_filters_.end() ||
-                previous_filter->second != filter;
-            system_event_filters_[fd] = filter;
-            if (changed && filter[0] == darwin::network::kernel_event_vendor_apple &&
-                filter[1] == wireless_event_class && filter[2] == wireless_driver_subclass) {
-                // The virtual radio may restore an association before the
-                // firmware's first monitor exists. Publish the current link and
-                // signal through its normal event path after registration; a
-                // retained boot packet predates the new socket's event cursor.
-                inject_wifi_driver_event(0, link_changed_event);
-                output_.write("[wifi-driver] initial-link pid=" +
-                    std::to_string(process_.pid) + " fd=" +
-                    std::to_string(fd) + "\n");
-            }
+            set_system_event_filter(*event_socket->second, filter);
             bsd_success(cpu, 0);
             return;
         }
         if (registers[1] == 0x400c6503U) { // SIOCGKEVFILT
-            const auto filter = system_event_filters_[fd];
+            std::array<std::uint32_t, 3> filter;
+            {
+                std::lock_guard socket_lock { shared_state_->socket_mutex };
+                filter = event_socket->second->filter;
+            }
             for (std::size_t index = 0; index < filter.size(); ++index) {
                 if (!memory_.write32(
                         registers[2] + static_cast<std::uint32_t>(index * 4U),

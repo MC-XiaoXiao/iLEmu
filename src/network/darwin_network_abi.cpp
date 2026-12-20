@@ -32,7 +32,7 @@ namespace {
         interface_data_offset + 16;
     constexpr std::size_t interface_address_message_header_size = 20;
     constexpr std::size_t sockaddr_data_offset = 8;
-    constexpr std::size_t minimum_sockaddr_dl_size = 20;
+    constexpr std::size_t minimum_sockaddr_dl_size = arm32_sockaddr_dl_size;
     constexpr std::uint32_t ethernet_baudrate = 10'000'000;
     constexpr std::size_t network_event_data_size =
         sizeof(std::uint32_t) * 2U + interface_name_size;
@@ -142,23 +142,8 @@ namespace {
     std::vector<std::byte> make_interface_record(
         const InterfaceSnapshot& interface)
     {
-        const auto name_length =
-            std::min(interface.name.size(), interface_name_size - 1U);
-        const auto link_length = std::min<std::size_t>(
-            interface.link_address_length, interface.link_address.size());
-        const auto sockaddr_length = std::max(minimum_sockaddr_dl_size,
-            sockaddr_data_offset + name_length + link_length);
-        const auto padded_sockaddr_length =
-            rounded_sockaddr_size(sockaddr_length);
-        const auto record_size =
-            interface_message_header_size + padded_sockaddr_length;
-        if (record_size > std::numeric_limits<std::uint16_t>::max()) {
-            throw std::length_error {
-                "Darwin interface record exceeds ifm_msglen"
-            };
-        }
-
-        std::vector<std::byte> record(record_size);
+        std::vector<std::byte> record(interface_message_header_size);
+        append_link_sockaddr(record, interface);
         put16(record, 0, static_cast<std::uint16_t>(record.size()));
         record[2] = static_cast<std::byte>(route_message_version);
         record[3] = static_cast<std::byte>(route_message_interface_info);
@@ -167,30 +152,15 @@ namespace {
         put16(record, 12, interface.index);
 
         record[interface_data_offset] = static_cast<std::byte>(interface.type);
-        record[interface_data_offset + 3] = static_cast<std::byte>(link_length);
+        // ifi_addrlen must match the appended sockaddr_dl's sdl_alen.
+        record[interface_data_offset + 3] =
+            record[interface_message_header_size + 6];
         record[interface_data_offset + 4] = static_cast<std::byte>(
             interface.type == interface_type_ethernet ? 14U : 0U);
         put32(record, interface_data_mtu_offset, interface.mtu);
         put32(record, interface_data_baudrate_offset,
             interface.type == interface_type_ethernet ? ethernet_baudrate : 0U);
 
-        const auto sockaddr_offset = interface_message_header_size;
-        record[sockaddr_offset] = static_cast<std::byte>(sockaddr_length);
-        record[sockaddr_offset + 1] =
-            static_cast<std::byte>(address_family_link);
-        put16(record, sockaddr_offset + 2, interface.index);
-        record[sockaddr_offset + 4] = static_cast<std::byte>(interface.type);
-        record[sockaddr_offset + 5] = static_cast<std::byte>(name_length);
-        record[sockaddr_offset + 6] = static_cast<std::byte>(link_length);
-        std::transform(interface.name.begin(),
-            interface.name.begin() + static_cast<std::ptrdiff_t>(name_length),
-            record.begin() + static_cast<std::ptrdiff_t>(
-                                 sockaddr_offset + sockaddr_data_offset),
-            [](char value) { return static_cast<std::byte>(value); });
-        std::copy_n(interface.link_address.begin(), link_length,
-            record.begin() +
-                static_cast<std::ptrdiff_t>(
-                    sockaddr_offset + sockaddr_data_offset + name_length));
         return record;
     }
 
@@ -245,6 +215,8 @@ std::optional<std::vector<std::byte>> apple80211_driver::make_network_record(
     // Validate the complete discovered schema before touching a byte. A
     // partial/ambiguous firmware contract must never become an unchecked
     // offset in this encoder.
+    constexpr auto rate_bytes = static_cast<std::uint32_t>(
+        supported_rates_mbps.size() * sizeof(std::uint32_t));
     const std::array ranges {
         std::pair { layout.ie_length_offset, 2U },
         std::pair { layout.ie_pointer_offset, 4U },
@@ -257,6 +229,12 @@ std::optional<std::vector<std::byte>> apple80211_driver::make_network_record(
         std::pair { layout.bssid_offset, 6U },
         std::pair { layout.ssid_length_offset, 1U },
         std::pair { layout.ssid_offset, 32U },
+        std::pair {
+            layout.snr_offset.value_or(0), layout.snr_offset ? 2U : 0U },
+        std::pair {
+            layout.rates ? layout.rates->count : 0U, layout.rates ? 1U : 0U },
+        std::pair { layout.rates ? layout.rates->first : 0U,
+            layout.rates ? rate_bytes : 0U },
     };
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         const auto [offset, size] = ranges[index];
@@ -276,14 +254,21 @@ std::optional<std::vector<std::byte>> apple80211_driver::make_network_record(
         return result;
 
     put32(result, layout.channel_offset, access_point->channel);
-    put32(result, layout.channel_flags_offset, 0);
-    put16(result, layout.noise_offset,
-        static_cast<std::uint16_t>(static_cast<std::int16_t>(-90)));
-    const auto signal_strength =
-        std::clamp(access_point->rssi - scan_signal_floor_dbm, 0,
-            scan_signal_ceiling_dbm - scan_signal_floor_dbm);
+    put32(result, layout.channel_flags_offset, channel_2ghz_flag);
+    if (layout.rates) {
+        result[layout.rates->count] =
+            static_cast<std::byte>(supported_rates_mbps.size());
+        for (std::size_t i = 0; i < supported_rates_mbps.size(); ++i)
+            put32(result, layout.rates->first + i * sizeof(std::uint32_t),
+                supported_rates_mbps[i]);
+    }
+    put16(result, layout.noise_offset, static_cast<std::uint16_t>(noise_dbm));
+    if (layout.snr_offset)
+        put16(result, *layout.snr_offset,
+            static_cast<std::uint16_t>(
+                std::clamp(access_point->rssi, noise_dbm, 0) - noise_dbm));
     put16(result, layout.rssi_offset,
-        static_cast<std::uint16_t>(signal_strength));
+        static_cast<std::uint16_t>(signal_strength(access_point->rssi)));
     put16(result, layout.beacon_interval_offset, 100);
     // IEEE 802.11 capability bit 0 is ESS. Privacy (bit 4) is set only for
     // networks whose association requires a key.
@@ -299,6 +284,35 @@ std::optional<std::vector<std::byte>> apple80211_driver::make_network_record(
             return static_cast<std::byte>(static_cast<unsigned char>(value));
         });
     return result;
+}
+
+void append_link_sockaddr(
+    std::vector<std::byte>& record, const InterfaceSnapshot& interface)
+{
+    const auto name_length =
+        std::min(interface.name.size(), interface_name_size - 1U);
+    const auto link_length = std::min<std::size_t>(
+        interface.link_address_length, interface.link_address.size());
+    const auto sockaddr_length = std::max(minimum_sockaddr_dl_size,
+        sockaddr_data_offset + name_length + link_length);
+    const auto padded_sockaddr_length = rounded_sockaddr_size(sockaddr_length);
+    const auto sockaddr_offset = record.size();
+    record.resize(sockaddr_offset + padded_sockaddr_length);
+    record[sockaddr_offset] = static_cast<std::byte>(sockaddr_length);
+    record[sockaddr_offset + 1] = static_cast<std::byte>(address_family_link);
+    put16(record, sockaddr_offset + 2, interface.index);
+    record[sockaddr_offset + 4] = static_cast<std::byte>(interface.type);
+    record[sockaddr_offset + 5] = static_cast<std::byte>(name_length);
+    record[sockaddr_offset + 6] = static_cast<std::byte>(link_length);
+    std::transform(interface.name.begin(),
+        interface.name.begin() + static_cast<std::ptrdiff_t>(name_length),
+        record.begin() +
+            static_cast<std::ptrdiff_t>(sockaddr_offset + sockaddr_data_offset),
+        [](char value) { return static_cast<std::byte>(value); });
+    std::copy_n(interface.link_address.begin(), link_length,
+        record.begin() +
+            static_cast<std::ptrdiff_t>(
+                sockaddr_offset + sockaddr_data_offset + name_length));
 }
 
 std::vector<std::byte> make_route_interface_list(

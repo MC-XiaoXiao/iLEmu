@@ -60,7 +60,6 @@
 #include "kernel/darwin_tty_abi.hpp"
 #include "kernel/hid_event_system_hle.hpp"
 #include "kernel/iokit_method_hle.hpp"
-#include "kernel/kernel_control.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
@@ -76,7 +75,7 @@
 #include "media/core_audio_hle.hpp"
 #include "media/core_media_hle.hpp"
 #include "network/apple80211_event_stream.hpp"
-#include "network/apple80211_hle.hpp"
+#include "network/apple80211_layout.hpp"
 #include "network/host_network.hpp"
 #include "network/system_configuration_hle.hpp"
 #include "network/virtual_udp.hpp"
@@ -557,10 +556,11 @@ public:
     [[nodiscard]] bool owns_display_scanout() const;
     [[nodiscard]] std::optional<std::uint32_t> display_scanout_producer() const;
     bool set_virtual_processor_count(std::size_t processor_count);
-    void set_preferred_wifi_networks(std::vector<std::string> ssids)
-    {
-        wifi_state_->set_preferred_networks(std::move(ssids));
-    }
+    void initialize_wifi(
+        std::vector<std::string> preferred_networks, bool powered);
+    // Keep the network stack and Wi-Fi driver available while hiding the
+    // simulator access point from guest scans.
+    void disable_wifi_network();
     // The runtime supplies its mandatory I/O executor. Embedded synchronous
     // callers retain their existing dispatch contract when none is installed.
     void set_file_mapping_preparer(std::shared_ptr<HostFileMappingPreparer> preparer)
@@ -569,7 +569,10 @@ public:
         shared_state_->file_mapping_preparer = std::move(preparer);
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
-    void set_host_network_policy(HostNetworkPolicy policy);
+    void set_host_network_policy(HostNetworkPolicy policy)
+    {
+        host_network_policy_ = policy;
+    }
     // Set before publishing the commpage or caching blocked waits.
     void set_native_thread_execution(bool enabled)
     {
@@ -1275,7 +1278,7 @@ private:
         std::uint64_t* read_generation = nullptr) const;
     bool receive_socket_bytes(Cpu& cpu, std::uint32_t fd, std::uint32_t address,
         std::uint32_t size, const GuestSocketAddressOutput& source = {},
-        std::span<const GuestReadVector> vectors = {});
+        std::span<const GuestReadVector> vectors = {}, bool peek = false);
     [[nodiscard]] std::optional<std::uint32_t> socket_type(
         std::uint32_t descriptor) const;
     bool copy_socket_address(std::uint32_t address,
@@ -1299,11 +1302,9 @@ private:
             std::nullopt);
     void post_data_link_event(
         std::string_view interface_name, std::uint32_t event_code);
-    [[nodiscard]] bool system_event_matches(
-        std::uint32_t fd, const KernelSharedState::KernelEvent& event) const;
-    [[nodiscard]] bool system_event_available(std::uint32_t fd) const;
-    [[nodiscard]] std::optional<KernelSharedState::KernelEvent>
-    consume_system_event(std::uint32_t fd);
+    using SystemEventSocket = KernelSharedState::SystemEventSocket;
+    void set_system_event_filter(
+        SystemEventSocket& socket, const std::array<std::uint32_t, 3>& filter);
     [[nodiscard]] bool route_message_available(std::uint32_t fd) const;
     [[nodiscard]] std::optional<KernelSharedState::RouteSocketMessage>
     consume_route_message(std::uint32_t fd);
@@ -1424,8 +1425,7 @@ private:
     void service_shared_devices(std::uint64_t deadline);
     void schedule_due_audio_io(std::uint64_t deadline);
     void service_due_wifi_driver_events_locked();
-    void inject_wifi_driver_event(
-        std::uint32_t descriptor, std::uint32_t event);
+    void inject_wifi_driver_event(std::uint32_t event);
     void reap_stopped_audio_threads();
 
     AddressSpace& memory_;
@@ -1451,7 +1451,6 @@ private:
     AudioToolboxHle audio_toolbox_hle_;
     CoreMediaHle core_media_hle_;
     CoreAudioHle core_audio_hle_;
-    Apple80211Hle apple80211_hle_;
     std::shared_ptr<SurfaceStore> surface_store_ {
         std::make_shared<SurfaceStore>()
     };
@@ -1525,6 +1524,7 @@ private:
     std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
         bpf_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
+    Apple80211LayoutResolver apple80211_layouts_;
     std::map<std::uint32_t,
         std::shared_ptr<darwin::network::apple80211_driver::EventStream>>
         wifi_driver_event_streams_;
@@ -1548,9 +1548,8 @@ private:
         unix_listener_states_;
     std::map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
     std::map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
-    std::map<std::uint32_t, std::array<std::uint32_t, 3>> system_event_filters_;
-    std::set<std::uint32_t> apple80211_scan_delivered_;
-    std::map<std::uint32_t, std::uint32_t> system_event_next_identifiers_;
+    std::map<std::uint32_t, std::shared_ptr<SystemEventSocket>>
+        system_event_sockets_;
     std::map<std::uint32_t,
         std::shared_ptr<KernelSharedState::RouteSocketState>>
         route_socket_states_;

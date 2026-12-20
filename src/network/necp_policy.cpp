@@ -2,6 +2,7 @@
 #include "network/necp_policy.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 
 namespace ilemu::darwin::necp {
@@ -46,9 +47,13 @@ std::string text(std::span<const std::byte> bytes)
         static_cast<std::size_t>(end - bytes.begin()) };
 }
 
-} // namespace
+struct Selection {
+    const Interface* interface { };
+    std::uint32_t flags { };
+    bool scoped { };
+};
 
-Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
+std::optional<Selection> select_route(std::span<const std::byte> parameters,
     std::span<const Interface> interfaces, const route::Table& routes)
 {
     std::string bound;
@@ -100,16 +105,20 @@ Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
                 interface.functional_type) == prohibited_types.end() &&
             (address.flags & network::interface_flag_up) != 0U;
     };
-    route::Table eligible_routes;
-    for (const auto& entry : routes.snapshot()) {
-        const auto interface = std::find_if(interfaces.begin(), interfaces.end(),
-            [&](const Interface& value) {
-                return (entry.interface_index == value.address.index ||
-                    entry.interface_name == value.address.name) && matches(value);
+    const auto interface_for = [&](const route::Entry& entry) {
+        return std::find_if(
+            interfaces.begin(), interfaces.end(), [&](const Interface& value) {
+                return entry.interface_index
+                           ? entry.interface_index == value.address.index
+                           : entry.interface_name == value.address.name;
             });
-        if (interface != interfaces.end() && (entry.flags & route::flag_up) != 0U)
-            static_cast<void>(eligible_routes.apply(route::message_add, entry));
-    }
+    };
+    const auto eligible = [&](const route::Entry& entry) {
+        if (!(entry.flags & route::flag_up))
+            return false;
+        const auto interface = interface_for(entry);
+        return interface != interfaces.end() && matches(*interface);
+    };
     const auto lookup = [&](std::uint8_t family) {
         route::Entry query;
         query.family = family;
@@ -121,7 +130,7 @@ Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
             query.destination[0] = static_cast<std::byte>(query.destination.size());
             query.destination[1] = static_cast<std::byte>(family);
         }
-        return eligible_routes.lookup(query);
+        return routes.lookup(query, eligible);
     };
     const auto family = destination.size() >= 2U
         ? std::to_integer<unsigned>(destination[1]) : 0U;
@@ -129,20 +138,45 @@ Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
         ? lookup(network::address_family_inet6) : lookup(network::address_family_inet);
     if (!selected && family == 0U)
         selected = lookup(network::address_family_inet6);
-    const auto interface = selected
-        ? std::find_if(interfaces.begin(), interfaces.end(), [&](const Interface& value) {
-              return selected->interface_index == value.address.index ||
-                  selected->interface_name == value.address.name;
-          })
-        : interfaces.end();
+    if (!selected)
+        return Selection { };
+    return Selection { &*interface_for(*selected), selected->flags,
+        !bound.empty() || !required_types.empty() };
+}
+
+} // namespace
+
+Bytes match_policy(DarwinVersion version, std::span<const std::byte> parameters,
+    std::span<const Interface> interfaces, const route::Table& routes)
+{
+    // XNU 2782 ends at service_data. XNU 3247 and 3789 append the route
+    // index, policy ID, eight agent UUIDs and their flags. No application
+    // rules are installed, but the route lookup still runs on a policy miss.
+    constexpr std::size_t route_index_offset = 40;
+    constexpr std::size_t aggregate_size =
+        route_index_offset + 8 + 8 * (16 + 4);
+    if (version < DarwinGeneration::Ios9)
+        return Bytes(route_index_offset);
+    Bytes result(aggregate_size);
+    const auto selected = select_route(parameters, interfaces, routes);
+    if (selected && selected->interface)
+        put_word(std::span { result }.subspan(route_index_offset, 4U),
+            selected->interface->address.index);
+    return result;
+}
+
+Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
+    std::span<const Interface> interfaces, const route::Table& routes)
+{
+    const auto selected = select_route(parameters, interfaces, routes);
+    if (!selected)
+        return { };
     Bytes result;
     tlv(result, 1U, id);
-    const bool scoped = interface != interfaces.end() &&
-        (!bound.empty() || !required_types.empty());
-    tlv_word(result, 2U, scoped ? 12U : 0U);
-    if (interface != interfaces.end()) {
-        const auto& address = interface->address;
-        if (scoped)
+    tlv_word(result, 2U, selected->scoped ? 12U : 0U);
+    if (selected->interface) {
+        const auto& address = selected->interface->address;
+        if (selected->scoped)
             tlv_word(result, 3U, address.index);
         tlv_word(result, 5U, address.index);
         const auto flags =

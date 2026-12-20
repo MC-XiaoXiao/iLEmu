@@ -442,10 +442,6 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             return kernel_iokit::audio::input_route(
                 *shared_state_, process_, channels, queued);
         } }
-    , apple80211_hle_ { userland_hle_, wifi_state_,
-        [this](const WifiSnapshot& before, const WifiSnapshot& after) {
-            apply_wifi_transition(before, after);
-        } }
     , presentation_tracker_ { parent ? parent->presentation_tracker_
                                      : std::make_shared<PresentationTracker>() }
     , scene_coordinator_ { parent ? parent->scene_coordinator_
@@ -520,10 +516,6 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 return DisplayOrientation::Portrait;
             });
     }
-    apple80211_hle_.set_event_injection_handler(
-        [this](std::uint32_t descriptor, std::uint32_t event) {
-            inject_wifi_driver_event(descriptor, event);
-        });
     core_audio_hle_.set_schedule_change_handler(
         [this] { note_local_device_timer_transition(); });
     shared_state_->note_local_device_timer_transition();
@@ -650,7 +642,6 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         userland_hle_, [this] { return wifi_state_; },
         [this](const WifiSnapshot& before, const WifiSnapshot& after) {
             apply_wifi_transition(before, after);
-            apple80211_hle_.publish_state_change(before, after);
         },
         device_model_.baseband.transport != BasebandTransport::Virtual,
         shared_state_->darwin_version);
@@ -1278,7 +1269,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     darwin_notify_state_hle_.reset();
     core_audio_hle_.reset();
     userland_hle_.record_loaded_image(process_image_);
-    apple80211_hle_.reset(process_.pid);
+    apple80211_layouts_.reset();
     core_surface_hle_.reset();
     opengles_hle_.reset();
     mbx2d_hle_.reset();
@@ -2141,7 +2132,7 @@ void CompatibilityKernel::service_due_wifi_driver_events_locked()
         event != scheduled_wifi_driver_events_.end();) {
         if (shared_state_->clock.now() < event->first)
             break;
-        inject_wifi_driver_event(0, event->second);
+        inject_wifi_driver_event(event->second);
         event = scheduled_wifi_driver_events_.erase(event);
         timer_topology_changed = true;
     }
@@ -4470,7 +4461,8 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
             return false;
         if (!receive_socket_bytes(cpu, pending->second.fd,
                 pending->second.address, pending->second.size,
-                pending->second.source, pending->second.vectors)) {
+                pending->second.source, pending->second.vectors,
+                pending->second.peek)) {
             return false;
         }
         pending_socket_reads_.erase(pending);
@@ -5210,7 +5202,6 @@ void CompatibilityKernel::inherit_process_state(
     configure_darwin_notify_state();
     core_audio_hle_.set_service(audio_service_);
     core_audio_hle_.set_output_gain(shared_state_->audio_output_gain);
-    apple80211_hle_.set_wifi_state(wifi_state_);
     core_surface_hle_.set_display(display_state_);
     core_surface_hle_.set_presentation_tracker(presentation_tracker_);
     hid_event_system_hle_.set_shared_state(shared_state_);
@@ -5228,8 +5219,6 @@ void CompatibilityKernel::inherit_process_state(
     mobile_framebuffer_hle_.set_display(display_state_);
     if (inherit_fork_state) {
         userland_hle_.inherit_mappings(parent.userland_hle_);
-        apple80211_hle_.inherit_state(
-            parent.apple80211_hle_, parent.process_.pid, child_pid);
         core_surface_hle_.inherit_state(parent.core_surface_hle_);
         opengles_hle_.inherit_state(
             parent.opengles_hle_, parent.process_.pid, child_pid,
@@ -5297,9 +5286,7 @@ void CompatibilityKernel::inherit_process_state(
     unix_listener_states_ = parent.unix_listener_states_;
     socket_options_ = parent.socket_options_;
     duplicated_descriptors_ = parent.duplicated_descriptors_;
-    system_event_filters_ = parent.system_event_filters_;
-    apple80211_scan_delivered_ = parent.apple80211_scan_delivered_;
-    system_event_next_identifiers_ = parent.system_event_next_identifiers_;
+    system_event_sockets_ = parent.system_event_sockets_;
     route_socket_states_ = parent.route_socket_states_;
     socket_pair_endpoints_ = parent.socket_pair_endpoints_;
     if (inherit_fork_state) {
@@ -5425,13 +5412,8 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     }
     static_cast<void>(hid_event_system_hle_.prepare_pending_event(
         memory_, cpu, process_.pid, svc_immediate));
-    if (apple80211_hle_.deliver_pending_event(
-            cpu, process_.pid, svc_immediate)) {
-        output_.write(
-            "[wifi-service] event-deliver pid=" + std::to_string(process_.pid) +
-            " cpu=" + std::to_string(cpu.processor_id()) + "\n");
-    } else if (userland_hle_.dispatch(cpu, process_.pid, svc_immediate,
-                   cpu.accepts_svc_offers() ? &calls : nullptr)) {
+    if (userland_hle_.dispatch(cpu, process_.pid, svc_immediate,
+            cpu.accepts_svc_offers() ? &calls : nullptr)) {
         reap_stopped_audio_threads();
         if (calls && can_batch_svc(cpu)) {
             cpu.offer_register_calls(*calls, [this, &cpu](std::uint32_t count) {
@@ -5446,8 +5428,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         // entry. Keep that fatal policy explicit and separate from unknown-ABI
         // tracing.
         cpu.halt(Dynarmic::HaltReason::UserDefined4);
-    } else if (cpu.registers()[12] ==
-               darwin::arm_fast_trap::syscall_number) {
+    } else if (cpu.registers()[12] == darwin::arm_fast_trap::syscall_number) {
         dispatch_arm_fast_trap(cpu);
     } else {
         const auto number = static_cast<std::int32_t>(cpu.registers()[12]);

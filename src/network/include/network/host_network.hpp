@@ -29,6 +29,7 @@
 namespace ilemu {
 
 enum class HostNetworkPolicy : std::uint8_t {
+    Disabled,
     Isolated,
     Loopback,
     Host,
@@ -48,6 +49,7 @@ enum class HostSocketStatus : std::uint8_t {
 };
 
 class HostSocket;
+class WifiState;
 
 struct HostSocketCreateResult {
     std::shared_ptr<HostSocket> socket;
@@ -75,7 +77,7 @@ class HostSocket {
 public:
     static HostSocketCreateResult create(HostNetworkPolicy policy,
         std::uint32_t darwin_family, std::uint32_t darwin_type,
-        std::uint32_t protocol);
+        std::uint32_t protocol, std::shared_ptr<const WifiState> wifi = { });
 
     ~HostSocket();
     HostSocket(const HostSocket&) = delete;
@@ -121,6 +123,7 @@ private:
 
     HostSocket(int descriptor, HostNetworkPolicy policy,
         std::uint32_t darwin_family, std::uint32_t darwin_type,
+        std::shared_ptr<const WifiState> wifi,
         StreamState stream_state = StreamState::Initial);
 
     [[nodiscard]] HostSocketResult receive_locked(std::size_t capacity, int flags);
@@ -135,10 +138,13 @@ private:
     std::mutex receive_mutex_;
     bool receive_metadata_consumed_ {};
     HostNetworkPolicy policy_ { HostNetworkPolicy::Isolated };
+    std::shared_ptr<const WifiState> wifi_;
+    std::atomic<bool> peer_uses_wifi_ { false };
     std::uint32_t darwin_family_ { };
     std::uint32_t darwin_type_ { };
     std::atomic<StreamState> stream_state_ { StreamState::Initial };
-    std::optional<std::vector<std::byte>> presented_peer_address_;
+    std::atomic<bool> connected_to_dns_proxy_ { false };
+    std::atomic<bool> sent_to_dns_proxy_ { false };
     bool presents_virtual_local_ipv4_address_ { };
     bool receive_destination_address_ { };
     bool receive_interface_ { };

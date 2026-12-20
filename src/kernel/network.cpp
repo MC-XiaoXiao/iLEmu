@@ -72,28 +72,38 @@ namespace {
             });
     }
 
-    void post_kernel_event(KernelSharedState& state, std::uint32_t event_class,
+    KernelSharedState::KernelEvent make_kernel_event_locked(
+        KernelSharedState& state, std::uint32_t event_class,
         std::uint32_t event_subclass, std::uint32_t event_code,
         std::span<const std::byte> event_data)
     {
-        std::lock_guard socket_lock { state.socket_mutex };
         const auto identifier = state.next_kernel_event_identifier++;
-        KernelSharedState::KernelEvent event {
+        return {
             identifier,
             darwin::network::kernel_event_vendor_apple,
             event_class,
             event_subclass,
             event_code,
             darwin::network::make_kernel_event(identifier,
-                darwin::network::kernel_event_vendor_apple,
-                event_class, event_subclass,
-                event_code, event_data),
+                darwin::network::kernel_event_vendor_apple, event_class,
+                event_subclass, event_code, event_data),
         };
-        state.kernel_events.push_back(std::move(event));
-        while (state.kernel_events.size() >
-               darwin::network::maximum_retained_kernel_events) {
-            state.kernel_events.pop_front();
-        }
+    }
+
+    void post_kernel_event_locked(KernelSharedState& state,
+        std::uint32_t event_class, std::uint32_t event_subclass,
+        std::uint32_t event_code, std::span<const std::byte> event_data)
+    {
+        const auto event =
+            std::make_shared<const KernelSharedState::KernelEvent>(
+                make_kernel_event_locked(state, event_class, event_subclass,
+                    event_code, event_data));
+        std::erase_if(state.system_event_listeners, [&](const auto& entry) {
+            const auto socket = entry.lock();
+            if (socket)
+                socket->enqueue(event);
+            return !socket;
+        });
         state.note_io_event_transition();
     }
 
@@ -130,36 +140,41 @@ namespace kernel_network {
     }
 } // namespace kernel_network
 
-void CompatibilityKernel::set_host_network_policy(HostNetworkPolicy policy)
+void CompatibilityKernel::initialize_wifi(
+    std::vector<std::string> preferred_networks, bool powered)
 {
-    host_network_policy_ = policy;
-    constexpr bool service_available = true;
-    bool availability_changed = false;
+    {
+        std::lock_guard network_lock { shared_state_->network_mutex };
+        shared_state_->network_interfaces.try_emplace(
+            "en0",
+            KernelSharedState::NetworkInterface {
+                darwin::network::interface_flag_broadcast |
+                    darwin::network::interface_flag_simplex |
+                    darwin::network::interface_flag_multicast,
+                2, darwin::network::interface_family_ethernet, 0,
+                darwin::network::default_ethernet_mtu,
+                darwin::network::interface_type_ethernet,
+                darwin::network::media_type_ieee80211,
+                virtual_network::interface_mac_address, 6 });
+    }
+    // Publish the shared radio once at boot. Each task has a host socket
+    // policy, but neither fork nor a policy change should power-cycle en0.
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        // The policy gates host socket reachability, not guest hardware.
-        // Isolated devices retain their virtual 802.11 controller and local
-        // network state while BSD internet sockets remain host-inaccessible.
-        availability_changed =
-            shared_state_->wifi_service_available != service_available;
-        shared_state_->wifi_service_available = service_available;
+        if (shared_state_->wifi_service_available)
+            return;
+        shared_state_->wifi_service_available = true;
     }
-    // Every forked process receives its own kernel facade and host socket
-    // policy, but the radio is one shared device. Reapplying an unchanged host
-    // capability must not undo a guest Wi-Fi or airplane-mode decision.
-    if (!availability_changed)
-        return;
-
+    wifi_state_->set_preferred_networks(std::move(preferred_networks));
     const auto before = wifi_state_->snapshot();
-    // Publishing a usable backend powers the radio. Association is restored
-    // only when the guest data partition already marks a visible network as
-    // preferred; a fresh device remains idle until its first native join.
-    const auto power_changed = wifi_state_->set_power(service_available);
-    if (power_changed) {
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
-    }
+    if (wifi_state_->set_power(powered))
+        apply_wifi_transition(before, wifi_state_->snapshot());
+}
+
+void CompatibilityKernel::disable_wifi_network()
+{
+    wifi_state_->clear_access_points();
+    initialize_wifi({}, false);
 }
 
 std::optional<darwin::network::InterfaceSnapshot>
@@ -215,13 +230,8 @@ bool CompatibilityKernel::receive_socket_message(
 
     GuestSocketReceiveTarget target {memory_, 0, 0, iovecs};
 
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min(packet.size(), receive_capacity);
@@ -231,10 +241,20 @@ bool CompatibilityKernel::receive_socket_message(
             bsd_error(cpu, efault);
         } else {
             if ((message.flags() & 0x2U) == 0) // MSG_PEEK
-                statistics.consume();
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
 
     if (const auto udp = virtual_udp_sockets_.find(fd);
@@ -539,8 +559,9 @@ bool CompatibilityKernel::receive_socket_message(
 }
 
 bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
-    std::uint32_t address, std::uint32_t size, const GuestSocketAddressOutput& source,
-    std::span<const GuestReadVector> vectors)
+    std::uint32_t address, std::uint32_t size,
+    const GuestSocketAddressOutput& source,
+    std::span<const GuestReadVector> vectors, bool peek)
 {
     if (socket_defunct(fd)) {
         bsd_error(cpu, bsd_support::not_connected);
@@ -553,13 +574,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     if (bpf_descriptors_.contains(fd)) {
         return receive_bpf_bytes(cpu, fd, address, size, vectors);
     }
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min<std::size_t>(packet.size(), size);
@@ -567,10 +583,21 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
             !source.copy_received(memory_, {})) {
             bsd_error(cpu, efault);
         } else {
-            statistics.consume();
+            if (!peek)
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
@@ -679,26 +706,6 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                 "[baseband] read pid=" + std::to_string(process_.pid) + " fd=" +
                 std::to_string(fd) + " bytes=" + std::to_string(bytes.size()) +
                 " hex=" + bsd_support::format_payload_prefix(bytes) + "\n");
-        }
-        return true;
-    }
-    if (const auto descriptor = virtual_descriptors_.find(fd);
-        descriptor != virtual_descriptors_.end() &&
-        descriptor->second == "system-event-socket") {
-        const auto event = consume_system_event(fd);
-        if (!event)
-            return false;
-        const auto copied_size =
-            std::min<std::size_t>(size, event->bytes.size());
-        if (!GuestReadBuffer {address, vectors}.copy(
-                memory_, std::span<const std::byte> { event->bytes }.first(
-                             copied_size))) {
-            bsd_error(cpu, darwin::error::bad_address);
-        } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(copied_size));
-            output_.write(
-                "[network] kern_event id=" + std::to_string(event->identifier) +
-                " code=" + std::to_string(event->event_code) + "\n");
         }
         return true;
     }
@@ -987,27 +994,19 @@ void CompatibilityKernel::apply_wifi_transition(
                 kernel_network::make_interface_snapshot(name, interface);
         }
 
-        if (after.powered) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_up);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_up |
-                        darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
-        }
-        if (after.associated_access_point) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_running |
-                darwin::network::interface_flag_output_active);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
+        // IFF_OACTIVE describes an in-progress transmission, not association.
+        constexpr auto link_flags =
+            darwin::network::interface_flag_up |
+            darwin::network::interface_flag_running |
+            darwin::network::interface_flag_output_active;
+        interface.flags &= static_cast<std::uint16_t>(~link_flags);
+        if (after.powered)
+            interface.flags |= darwin::network::interface_flag_up;
+        if (after.associated_access_point)
+            interface.flags |= darwin::network::interface_flag_running;
+        else {
+            interface.ipv4_signature = { };
+            interface.ipv6_signature = { };
         }
 
         interface.has_ipv4 = after.ipv4.has_value();
@@ -1056,71 +1055,39 @@ void CompatibilityKernel::apply_wifi_transition(
             darwin::network::kernel_event_inet_address_deleted,
             std::move(deleted_address_snapshot));
     }
+    namespace driver = darwin::network::apple80211_driver;
     const bool association_changed =
-        before.associated_access_point.has_value() != after.associated_access_point.has_value() ||
-        (before.associated_access_point && after.associated_access_point &&
-            before.associated_access_point->bssid != after.associated_access_point->bssid);
+        was_linked != is_linked ||
+        (was_linked && is_linked &&
+            before.associated_access_point->bssid !=
+                after.associated_access_point->bssid);
     if (before.powered != after.powered)
-        inject_wifi_driver_event(0, 1); // APPLE80211_M_POWER_CHANGED
+        inject_wifi_driver_event(driver::event_power_changed);
     if (association_changed) {
-        inject_wifi_driver_event(0, 2); // APPLE80211_M_SSID_CHANGED
-        inject_wifi_driver_event(0, 3); // APPLE80211_M_BSSID_CHANGED
+        inject_wifi_driver_event(driver::event_ssid_changed);
+        inject_wifi_driver_event(driver::event_bssid_changed);
     }
     if (before.powered != after.powered || association_changed)
-        inject_wifi_driver_event(0, 4); // APPLE80211_M_LINK_CHANGED
-
+        inject_wifi_driver_event(driver::event_link_changed);
 }
 
-void CompatibilityKernel::inject_wifi_driver_event(
-    std::uint32_t, std::uint32_t event)
+void CompatibilityKernel::inject_wifi_driver_event(std::uint32_t code)
 {
-    if (event == 0)
-        return;
-    namespace wifi_driver = darwin::network::apple80211_driver;
-    for (const auto& [descriptor, kind] : virtual_descriptors_) {
-        if (kind == wifi_driver::event_descriptor_kind) {
-            auto& stream = wifi_driver_event_streams_[descriptor];
-            if (!stream)
-                stream = std::make_shared<wifi_driver::EventStream>();
-            std::lock_guard lock { shared_state_->socket_mutex };
-            stream->enqueue(event);
-        }
-    }
-    // Native Apple80211 clients consume a kern_event_msg with a fixed
-    // IFNAMSIZ name payload through PF_SYSTEM/SYSPROTO_EVENT.
-    constexpr std::uint32_t ieee80211_event_class = 6;
-    constexpr std::uint32_t apple80211_event_subclass = 1;
-    constexpr std::uint32_t link_changed_event = 4;
-    constexpr std::size_t link_changed_data_size = 8 * sizeof(std::uint32_t);
-    std::vector<std::byte> payload(darwin::network::interface_name_size +
-        (event == link_changed_event ? link_changed_data_size : 0));
-    if (event == link_changed_event) {
-        const auto radio = wifi_state_->snapshot();
-        const auto signal = radio.associated_access_point
-            ? std::clamp(radio.associated_access_point->rssi -
-                    wifi_driver::scan_signal_floor_dbm,
-                  0, wifi_driver::scan_signal_ceiling_dbm -
-                         wifi_driver::scan_signal_floor_dbm)
-            : 0;
-        // Common link/signal prefix followed by the complete extended tail.
-        // Native readers validate the tail length even on a successful link;
-        // zeroed optional metadata also preserves legacy prefix consumers.
-        const std::array<std::uint32_t, 8> link_data {
-            radio.associated_access_point ? 0U : 1U,
-            static_cast<std::uint32_t>(signal), 0, 0, 0, 0, 0, 0
-        };
-        for (std::size_t index = 0; index < link_data.size(); ++index) {
-            for (std::size_t byte = 0; byte < 4; ++byte) {
-                payload[darwin::network::interface_name_size + index * 4 + byte] =
-                    static_cast<std::byte>((link_data[index] >> (byte * 8)) & 0xffU);
-            }
-        }
-    }
-    constexpr std::string_view name { "en0" };
-    std::transform(name.begin(), name.end(), payload.begin(),
-        [](char value) { return static_cast<std::byte>(value); });
-    post_kernel_event(*shared_state_, ieee80211_event_class,
-        apple80211_event_subclass, event, payload);
+    namespace driver = darwin::network::apple80211_driver;
+    const auto event = code == driver::event_link_changed
+                           ? driver::link_event(wifi_state_->snapshot())
+                           : driver::Event { code, { } };
+    std::lock_guard lock { shared_state_->socket_mutex };
+    // The ioctl issuer, the scan requester and the listeners need not
+    // belong to the same process. Each open stream receives one copy.
+    std::erase_if(shared_state_->wifi_event_listeners, [&](const auto& entry) {
+        const auto listener = entry.lock();
+        if (listener)
+            listener->enqueue(event);
+        return !listener;
+    });
+    post_kernel_event_locked(*shared_state_, driver::event_class,
+        driver::event_subclass, code, event.kernel_data("en0"));
 }
 
 void CompatibilityKernel::post_network_event(std::string_view interface_name,
@@ -1146,9 +1113,12 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
                       ? darwin::network::make_ipv6_network_event_data(snapshot)
                       : darwin::network::make_network_event_data(snapshot));
 
-    post_kernel_event(*shared_state_,
-        darwin::network::kernel_event_network_class, event_subclass,
-        event_code, event_data);
+    {
+        std::lock_guard socket_lock { shared_state_->socket_mutex };
+        post_kernel_event_locked(*shared_state_,
+            darwin::network::kernel_event_network_class, event_subclass,
+            event_code, event_data);
+    }
     refresh_network_policy_clients();
 }
 
@@ -1159,60 +1129,60 @@ void CompatibilityKernel::post_data_link_event(
         darwin::network::kernel_event_data_link_subclass, event_code);
 }
 
-bool CompatibilityKernel::system_event_matches(
-    std::uint32_t fd, const KernelSharedState::KernelEvent& event) const
+void CompatibilityKernel::set_system_event_filter(
+    SystemEventSocket& socket, const std::array<std::uint32_t, 3>& filter)
 {
-    const auto filter = system_event_filters_.find(fd);
-    if (filter == system_event_filters_.end())
-        return true;
-    const auto [vendor, event_class, subclass] = filter->second;
-    if (vendor == darwin::network::kernel_event_any)
-        return true;
-    if (vendor != event.vendor)
-        return false;
-    if (event_class == darwin::network::kernel_event_any)
-        return true;
-    if (event_class != event.event_class)
-        return false;
-    return subclass == darwin::network::kernel_event_any ||
-           subclass == event.event_subclass;
+    namespace driver = darwin::network::apple80211_driver;
+    std::lock_guard lock { shared_state_->socket_mutex };
+    if (socket.filter == filter)
+        return;
+    socket.filter = filter;
+    if (filter != std::array { darwin::network::kernel_event_vendor_apple,
+                      driver::event_class, driver::event_subclass })
+        return;
+
+    // The radio may already be linked when a new monitor attaches. A
+    // snapshot belongs to this socket only, never to existing subscribers.
+    const auto event = driver::link_event(wifi_state_->snapshot());
+    socket.enqueue(std::make_shared<const KernelSharedState::KernelEvent>(
+        make_kernel_event_locked(*shared_state_, driver::event_class,
+            driver::event_subclass, event.code, event.kernel_data("en0"))));
+    shared_state_->note_io_event_transition();
 }
 
-bool CompatibilityKernel::system_event_available(std::uint32_t fd) const
+void KernelSharedState::SystemEventSocket::enqueue(
+    const std::shared_ptr<const KernelEvent>& event)
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return false;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto& events = shared_state_->kernel_events;
-    if (events.empty())
-        return false;
-    // The retained queue is appended in identifier order. A cursor beyond its
-    // tail has nothing to read; retain the full scan across identifier wrap.
-    if (events.front().identifier <= events.back().identifier &&
-        events.back().identifier < cursor->second)
-        return false;
-    return std::any_of(events.begin(), events.end(), [&](const auto& event) {
-        return event.identifier >= cursor->second && system_event_matches(fd, event);
-    });
+    // XNU's wildcard at either outer level covers its children too.
+    constexpr auto any = darwin::network::kernel_event_any;
+    const auto [vendor, event_class, subclass] = filter;
+    if (vendor != any) {
+        if (vendor != event->vendor)
+            return;
+        if (event_class != any &&
+            (event_class != event->event_class ||
+                (subclass != any && subclass != event->event_subclass)))
+            return;
+    }
+    if (pending.size() >= darwin::network::maximum_retained_kernel_events)
+        return;
+    if (pending.empty())
+        ++read_generation;
+    pending_bytes += static_cast<std::uint32_t>(event->bytes.size());
+    pending.push_back(event);
 }
 
-std::optional<KernelSharedState::KernelEvent>
-CompatibilityKernel::consume_system_event(std::uint32_t fd)
+std::span<const std::byte> KernelSharedState::SystemEventSocket::next() const
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return std::nullopt;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto event = std::find_if(shared_state_->kernel_events.begin(),
-        shared_state_->kernel_events.end(), [&](const auto& candidate) {
-            return candidate.identifier >= cursor->second &&
-                   system_event_matches(fd, candidate);
-        });
-    if (event == shared_state_->kernel_events.end())
-        return std::nullopt;
-    cursor->second = event->identifier + 1U;
-    return *event;
+    if (pending.empty())
+        return { };
+    return pending.front()->bytes;
+}
+
+void KernelSharedState::SystemEventSocket::consume()
+{
+    pending_bytes -= static_cast<std::uint32_t>(pending.front()->bytes.size());
+    pending.pop_front();
 }
 
 bool CompatibilityKernel::route_message_available(std::uint32_t fd) const
@@ -1356,12 +1326,12 @@ void CompatibilityKernel::synchronize_interface_routes(
     }
     for (const auto& removed : update.removed) {
         post_route_message(darwin::route::make_entry_message(removed, 0, 0,
-                               false, false, darwin::route::message_delete),
+                               false, nullptr, darwin::route::message_delete),
             removed.family);
     }
     for (const auto& added : update.added) {
         post_route_message(darwin::route::make_entry_message(added, 0, 0, false,
-                               false, darwin::route::message_add),
+                               nullptr, darwin::route::message_add),
             added.family);
     }
     if (!update.removed.empty() || !update.added.empty()) {
@@ -1385,8 +1355,9 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
-        return control->second->statistics &&
-            control->second->statistics->pending_bytes() != 0;
+        if (read_generation)
+            *read_generation = control->second->read_generation;
+        return control->second->pending_bytes() != 0;
     }
     const auto descriptor = virtual_descriptors_.find(fd);
     if (descriptor != virtual_descriptors_.end() &&
@@ -1454,8 +1425,15 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
                    !endpoint->second.local_read_open() ||
                    !endpoint->second.peer_write_open());
     }
-    if (system_event_available(fd))
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (socket->second->pending.empty())
+            return false;
+        if (read_generation)
+            *read_generation = socket->second->read_generation;
         return true;
+    }
     if (route_message_available(fd))
         return true;
     const auto queue = kqueues_.find(fd);
@@ -1488,6 +1466,7 @@ bool CompatibilityKernel::descriptor_writable(std::uint32_t fd) const
     }
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
         return control->second->peer.has_value();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
@@ -1849,6 +1828,11 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     std::uint32_t fd, std::uint32_t& darwin_error) const
 {
     darwin_error = 0;
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return socket->second->pending_bytes;
+    }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == CompassDevice::descriptor_kind) {
@@ -1902,8 +1886,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
-        return control->second->statistics ?
-            control->second->statistics->pending_bytes() : 0U;
+        return control->second->pending_bytes();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&

@@ -73,9 +73,7 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     virtual_udp_sockets_.erase(descriptor);
     isolated_stream_sockets_.erase(descriptor);
     kernel_control_endpoints_.erase(descriptor);
-    system_event_filters_.erase(descriptor);
-    apple80211_scan_delivered_.erase(descriptor);
-    system_event_next_identifiers_.erase(descriptor);
+    system_event_sockets_.erase(descriptor);
     route_socket_states_.erase(descriptor);
     // This may destroy the final listening open description. Its queued
     // endpoints then close and clients observe the resulting stream state.

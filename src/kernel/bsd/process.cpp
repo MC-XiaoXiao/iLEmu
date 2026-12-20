@@ -173,9 +173,7 @@ void CompatibilityKernel::release_process_descriptors()
     }
     socket_options_.clear();
     duplicated_descriptors_.clear();
-    system_event_filters_.clear();
-    apple80211_scan_delivered_.clear();
-    system_event_next_identifiers_.clear();
+    system_event_sockets_.clear();
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
@@ -250,7 +248,7 @@ void CompatibilityKernel::exit_process(
     note_local_device_timer_transition();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
-    apple80211_hle_.reset(process_.pid);
+    apple80211_layouts_.reset();
     // Exit also closes shared endpoints and releases locks. Publish those
     // effects independently of the process knote, after tearing them down.
     const bool shared_descriptors = poll_gate_.attached() &&

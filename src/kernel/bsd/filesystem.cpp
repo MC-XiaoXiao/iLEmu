@@ -691,9 +691,17 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             virtual_descriptors_.emplace(
                 *fd, darwin::network::apple80211_driver::event_descriptor_kind);
-            wifi_driver_event_streams_.emplace(
-                *fd, std::make_shared<
-                         darwin::network::apple80211_driver::EventStream>());
+            namespace driver = darwin::network::apple80211_driver;
+            auto stream = std::make_shared<driver::EventStream>();
+            {
+                std::lock_guard socket_lock { shared_state_->socket_mutex };
+                auto& listeners = shared_state_->wifi_event_listeners;
+                std::erase_if(listeners,
+                    [](const auto& entry) { return entry.expired(); });
+                listeners.emplace_back(stream);
+                stream->enqueue(driver::link_event(wifi_state_->snapshot()));
+            }
+            wifi_driver_event_streams_.emplace(*fd, std::move(stream));
             file_status_flags_[*fd] = file_flags.status(flags, true);
             descriptor_flags_[*fd] = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
