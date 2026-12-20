@@ -117,8 +117,8 @@ public:
         std::uint32_t owner_process_id = 0,
         std::function<std::uint64_t()> content_revision_reader = { },
         std::shared_ptr<HostSurfacePresentationLease> presentation_lease = { });
-    // The framebuffer keeps its last scanout contents while the LCD is off.
-    // Presenters and snapshots expose a black panel until power is restored.
+    // Power and scanout are independent. A frame committed while dark can
+    // be revealed at wake, but the previous power cycle's frame cannot.
     void set_powered_on(bool powered_on);
     void set_backlight_level(std::uint8_t level, bool defer_refresh = false);
     void present(std::uint32_t owner_process_id = 0);
@@ -168,6 +168,7 @@ private:
     std::uint8_t backlight_level_ { 255 };
     std::atomic<std::uint8_t> submitted_backlight_level_ { 255 };
     DisplayOrientation content_orientation_ { DisplayOrientation::Portrait };
+    bool scanout_ready_ { true };
 };
 
 } // namespace ilemu

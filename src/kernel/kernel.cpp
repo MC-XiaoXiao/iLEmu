@@ -1185,18 +1185,19 @@ bool CompatibilityKernel::refresh_display_scanout()
     }
 
     const auto waking = !display_state_->powered_on();
-    // Once SpringBoard uses transactional MobileFramebuffer layers, SwapEnd is
-    // the sole frame boundary. Polling the legacy default surface here would
-    // expose partially rendered offscreen buffers between layer transactions.
-    if (mobile_framebuffer_hle_.has_active_layers()) {
+    // Layer bindings can be empty during sleep or belong to another process.
+    // Once SwapEnd owns the panel, polling the default surface can publish
+    // pre-lock pixels as a new frame. Match CoreSurface unlock and MBX swap.
+    if (mobile_framebuffer_hle_.has_active_layers() ||
+        presentation_tracker_->has_presented_frame()) {
         core_surface_hle_.discard_default_scanout();
         display_state_->set_powered_on(true);
         return false;
     }
 
-    // Stage the legacy backing while the panel is still dark, then reveal the
-    // retained scanout.  Reversing this order exposes the pre-wake App or a
-    // partially cleared SpringBoard buffer for one host frame.
+    // Stage any completed legacy scanout while the panel is still dark.
+    // If the backing has not changed, DisplayState stays black until the
+    // next guest presentation.
     if (waking) {
         const auto refreshed = refresh();
         if (!core_surface_hle_.default_scanout_pending())

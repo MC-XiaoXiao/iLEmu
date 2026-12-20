@@ -187,13 +187,14 @@ void apply_display_backlight(
 DisplayFrame DisplayState::presentation_frame_locked()
 {
     DisplayFrame frame;
-    if (powered_on_ && host_surface_) {
+    const bool visible = powered_on_ && scanout_ready_;
+    if (visible && host_surface_) {
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
             { }, host_surface_, surface_reader_,
             content_owner_process_id_ };
     } else {
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-            visible_pixels(pixels_, powered_on_), { }, { },
+            visible_pixels(pixels_, visible), { }, { },
             content_owner_process_id_ };
     }
     frame.orientation = content_orientation_;
@@ -211,7 +212,7 @@ void DisplayState::set_backlight_level(std::uint8_t level, bool defer_refresh)
     {
         std::lock_guard lock { mutex_ };
         backlight_level_ = level;
-        if (defer_refresh || !powered_on_ || !presenter_ ||
+        if (defer_refresh || !powered_on_ || !scanout_ready_ || !presenter_ ||
             level == submitted_backlight_level())
             return;
         // A scanout that already carried this level needs no second draw.
@@ -241,6 +242,12 @@ void DisplayState::set_powered_on(bool powered_on)
         if (powered_on_ == powered_on)
             return;
         powered_on_ = powered_on;
+        // A power request is not a framebuffer swap. Keep the panel black
+        // until a new scanout has been committed, in either event order.
+        if (!powered_on)
+            scanout_ready_ = false;
+        else if (!scanout_ready_)
+            return;
         ++content_revision_;
         ++sequence_;
         presenter = presenter_;
@@ -287,6 +294,10 @@ void DisplayState::present(std::uint32_t owner_process_id)
     {
         std::lock_guard lock { mutex_ };
         showing_boot_logo_ = false;
+        if (!scanout_ready_) {
+            scanout_ready_ = true;
+            ++content_revision_;
+        }
         ++sequence_;
         if (owner_process_id != 0) {
             content_owner_process_id_ = owner_process_id;
@@ -356,10 +367,11 @@ DisplayFrame DisplayState::capture_frame() const
     DisplayFrame frame;
     {
         std::lock_guard lock { mutex_ };
+        const bool visible = powered_on_ && scanout_ready_;
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-            powered_on_ && host_surface_ ? std::vector<std::uint32_t> { }
-                                         : visible_pixels(pixels_, powered_on_),
-            powered_on_ ? host_surface_ : nullptr, { },
+            visible && host_surface_ ? std::vector<std::uint32_t> { }
+                                     : visible_pixels(pixels_, visible),
+            visible ? host_surface_ : nullptr, { },
             content_owner_process_id_ };
         frame.orientation = content_orientation_;
         frame.backlight_level = backlight_level_;
@@ -380,23 +392,22 @@ DisplayFrame DisplayState::snapshot() const
     std::shared_ptr<HostSurfacePresentationLease> presentation_lease;
     std::vector<std::uint32_t> pixels;
     std::uint64_t sequence { };
-    bool powered_on { };
     std::uint32_t owner_process_id { };
     DisplayOrientation orientation { DisplayOrientation::Portrait };
     {
         std::lock_guard lock { mutex_ };
-        reader = surface_reader_;
-        surface = host_surface_;
-        presentation_lease = surface_presentation_lease_;
-        pixels = pixels_;
+        const bool visible = powered_on_ && scanout_ready_;
+        if (visible) {
+            reader = surface_reader_;
+            surface = host_surface_;
+            presentation_lease = surface_presentation_lease_;
+        }
+        pixels = visible_pixels(pixels_, visible);
         sequence = sequence_;
-        powered_on = powered_on_;
         owner_process_id = content_owner_process_id_;
         orientation = content_orientation_;
     }
-    if (!powered_on) {
-        pixels.assign(geometry_.pixel_count(), 0xff000000U);
-    } else if (surface && reader) {
+    if (surface && reader) {
         auto materialized = reader();
         if (materialized.size() == geometry_.pixel_count())
             pixels = std::move(materialized);
