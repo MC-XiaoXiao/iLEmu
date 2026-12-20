@@ -6,5 +6,4 @@
 
 namespace ilemu {
 std::shared_ptr<CameraInput> android_camera();
-void enable_camera_microphone(bool permitted);
 }

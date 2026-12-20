@@ -20,6 +20,26 @@ internal class AppSettings private constructor(context: Context) {
     var useHostCamera: Boolean
         get() = preferences.getBoolean("useHostCamera", true)
         set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }
+    var useHostMicrophone: Boolean
+        get() = preferences.getBoolean("useHostMicrophone", true)
+        set(value) {
+            val edit = preferences.edit().putBoolean("useHostMicrophone", value)
+            if (value) edit.remove("microphonePermissionRequested")
+            edit.apply()
+        }
+    var microphonePermissionRequested: Boolean
+        get() = preferences.getBoolean("microphonePermissionRequested", false)
+        set(value) { preferences.edit().putBoolean("microphonePermissionRequested", value).apply() }
+    init {
+        // Preserve the previous camera audio policy and any prior denial.
+        if (!preferences.contains("useHostMicrophone")) {
+            val legacy = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+            preferences.edit()
+                .putBoolean("useHostMicrophone", useHostCamera)
+                .putBoolean("microphonePermissionRequested", legacy.getBoolean("cameraAudioPermissionRequested", false))
+                .apply()
+        }
+    }
     var networkAccess: Boolean
         get() = preferences.getBoolean("networkAccess", true)
         set(value) { preferences.edit().putBoolean("networkAccess", value).apply() }

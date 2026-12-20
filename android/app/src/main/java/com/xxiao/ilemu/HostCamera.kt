@@ -50,7 +50,7 @@ internal class HostCamera(context: Context) {
     private var active: Stream? = null
     @Volatile private var running = false
 
-    private external fun attach(microphoneAllowed: Boolean)
+    private external fun attach()
     private external fun detach()
     private external fun available(facing: Int, orientation: Int, width: Int, height: Int,
                                    autofocus: Boolean, flash: Boolean)
@@ -109,7 +109,7 @@ internal class HostCamera(context: Context) {
             }
         }
         try {
-            attach(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            attach()
         } finally {
             attached.countDown()
         }

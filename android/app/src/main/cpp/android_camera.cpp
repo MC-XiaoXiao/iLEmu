@@ -76,7 +76,7 @@ std::span<const std::uint8_t> plane(JNIEnv* env, jobject buffer)
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
-    JNIEnv* env, jobject host, jboolean microphone_allowed)
+    JNIEnv* env, jobject host)
 {
     Receiver next;
     if (env->GetJavaVM(&next.vm) != JNI_OK)
@@ -119,7 +119,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_attach(
         invoke(&Receiver::still, f, w, h);
     };
     android_camera()->set_controller(std::move(controller));
-    enable_camera_microphone(microphone_allowed == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_detach(
@@ -132,7 +131,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_HostCamera_detach(
         env->DeleteGlobalRef(receiver.host);
         receiver = { };
     }
-    enable_camera_microphone(false);
     android_camera()->reset();
 }
 

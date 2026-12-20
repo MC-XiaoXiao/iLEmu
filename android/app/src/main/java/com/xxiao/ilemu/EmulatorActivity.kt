@@ -1,7 +1,9 @@
 package com.xxiao.ilemu
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
@@ -89,7 +91,15 @@ class EmulatorActivity : SDLActivity() {
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
         // SDLMain obtains the arguments immediately before entering nativeRunMain.
         NativeBridge.executionChanged(containerId, running = true)
-        return arguments.take(hostEnd).toTypedArray() + arrayOf("--output", log.path) + arguments.drop(hostEnd).toTypedArray()
+        val options = arguments.take(hostEnd).toMutableList()
+        if (arguments.firstOrNull() == "boot") {
+            // Apply the same policy to container launches and debug intents.
+            options.removeAll { it == "--microphone" }
+            if (AppSettings(this).useHostMicrophone &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                options.add("--microphone")
+        }
+        return options.toTypedArray() + arrayOf("--output", log.path) + arguments.drop(hostEnd).toTypedArray()
     }
 
     override fun attachBaseContext(newBase: Context) {

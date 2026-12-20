@@ -5,7 +5,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 
-internal data class DeviceOption(val identifier: String, val name: String, val board: String, val width: Int, val height: Int) {
+internal data class DeviceOption(
+    val identifier: String, val name: String, val board: String,
+    val width: Int, val height: Int, val microphone: Boolean,
+) {
     override fun toString() = "$name ($identifier)"
 }
 internal data class FirmwareIdentity(val version: String, val build: String, val devices: List<String>) {
@@ -20,7 +23,7 @@ internal object FirmwareMetadata {
         val list = JSONArray(deviceModels())
         List(list.length()) { list.getJSONObject(it).let { j ->
             DeviceOption(j.getString("identifier"), j.getString("name"), j.getString("board"),
-                j.getInt("width"), j.getInt("height"))
+                j.getInt("width"), j.getInt("height"), j.getBoolean("microphone"))
         } }
     }
     fun models(): List<DeviceOption> {

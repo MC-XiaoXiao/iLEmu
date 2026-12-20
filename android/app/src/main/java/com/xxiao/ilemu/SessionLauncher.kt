@@ -41,16 +41,20 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
             prefs.edit().putBoolean("locationPermissionRequested", true).apply()
             permission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)); return
         }
-        if (arguments.firstOrNull() == "boot" && AppSettings(activity).useHostCamera) {
+        if (arguments.firstOrNull() == "boot") {
+            val settings = AppSettings(activity)
+            val device = arguments.indexOf("--device").takeIf { it >= 0 }
+                ?.let { arguments.getOrNull(it + 1) }
+            val supportsMicrophone = device == null ||
+                FirmwareMetadata.models().any { it.identifier == device && it.microphone }
             val hasCamera = activity.checkSelfPermission(Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
-            val requestCamera = !hasCamera && !prefs.getBoolean("cameraPermissionRequested", false)
-            // Existing installations may already have camera access. Ask once
-            // for audio independently and keep silent capture on denial.
-            val requestAudio = (hasCamera || requestCamera) &&
+            val requestCamera = settings.useHostCamera && !hasCamera &&
+                !prefs.getBoolean("cameraPermissionRequested", false)
+            val requestAudio = settings.useHostMicrophone && supportsMicrophone &&
                 activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                     PackageManager.PERMISSION_GRANTED &&
-                !prefs.getBoolean("cameraAudioPermissionRequested", false)
+                !settings.microphonePermissionRequested
             if (requestCamera || requestAudio) {
                 pendingArguments = arguments
                 pendingId = id
@@ -62,7 +66,7 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
                 }
                 if (requestAudio) {
                     permissions.add(Manifest.permission.RECORD_AUDIO)
-                    edit.putBoolean("cameraAudioPermissionRequested", true)
+                    settings.microphonePermissionRequested = true
                 }
                 edit.apply()
                 permission.launch(permissions.toTypedArray())
