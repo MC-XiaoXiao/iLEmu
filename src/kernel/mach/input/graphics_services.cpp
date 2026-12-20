@@ -84,9 +84,15 @@ namespace {
         return KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
     }
 
-    HidEventQueue::KeyboardInput hid_button(const SystemButtonInput& input)
+    HidEventQueue::KeyboardInput hid_button(
+        const SystemButtonInput& input, bool native_queues)
     {
-        // USB HID Consumer page: Menu, Power, Volume Increment/Decrement.
+        // The session callback translates Telephony/Hold to the built-in
+        // Sleep/Wake button and Consumer/Power to a silent keyboard lock.
+        // Native event queues expect Consumer/Power for the physical button.
+        if (input.button == SystemButton::Lock && !native_queues)
+            return { 0x0bU, 0x23U, input.phase == SystemButtonPhase::Down };
+
         std::uint32_t usage = 0;
         switch (input.button) {
         case SystemButton::Home: usage = 0x40U; break;
@@ -1833,8 +1839,8 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     // Native event-system clients own hardware controls even when firmware
     // also publishes the legacy GraphicsServices port.
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
-        state.hid_event_queue.enqueue(
-            { hid_button(input), state.clock.now(), sequence }))
+        state.hid_event_queue.enqueue({ hid_button(input, native_controls),
+            state.clock.now(), sequence }))
         return EnqueueResult::Queued;
     if (service == state.bootstrap_service_objects.end()) {
         state.pending_graphics_system_events.push_back(

@@ -38,6 +38,12 @@ namespace {
     constexpr std::uint32_t input_scope = 0x696e7074U; // inpt
     constexpr std::uint32_t output_scope = 0x6f757470U; // outp
 
+    std::uint32_t input_plane_offset(std::uint32_t planes)
+    {
+        // The input AudioBufferList and its aligned PCM planes share a block.
+        return (4U + planes * 12U + 15U) & ~15U;
+    }
+
     bool trace_native_audio()
     {
         static const bool enabled = [] {
@@ -87,17 +93,11 @@ void CoreAudioHle::start_native_io(UserlandHleCall& call)
         return;
     }
     auto& state = found->second;
-    if (state.running) {
-        if (!state.starting && state.channel_count) {
-            state.starting = true;
-            query_native_io_format(
-                call, found->first, NativeFormatQuery::InputStream);
-        } else {
-            set_native_io_result(call, 0);
-        }
+    if (state.running && state.starting) {
+        set_native_io_result(call, 0);
         return;
     }
-    if (state.starting || state.in_flight) {
+    if (!state.running && (state.starting || state.in_flight)) {
         if (state.processor == call.cpu().processor_id()) {
             set_native_io_result(call, parameter_error);
             return;
@@ -111,13 +111,9 @@ void CoreAudioHle::start_native_io(UserlandHleCall& call)
             [this](UserlandHleCall& completed) { start_native_io(completed); });
         return;
     }
-    state.starting = true;
-    // Routes can change between starts. Re-query both scopes, keeping
-    // allocated buffers for reuse by this IOProc.
-    state.channel_count = 0;
-    state.input.channels = 0;
-    state.input.queued = false;
-    query_native_io_format(call, found->first, NativeFormatQuery::OutputStream);
+    // VirtualAudio can restart a live aggregate IOProc with different
+    // stream formats and a different period. Query a complete new layout.
+    query_native_io_format(call, found->first, { });
 }
 
 void CoreAudioHle::finish_native_io_start(UserlandHleCall& call,
@@ -125,7 +121,7 @@ void CoreAudioHle::finish_native_io_start(UserlandHleCall& call,
 {
     if (auto* state = find_io_proc(call.process_id(), true, io_proc_id)) {
         state->starting = false;
-        // An optional input refresh must preserve the HAL operation that
+        // An optional route refresh must preserve the HAL operation that
         // triggered it, even if the route disappeared during the query.
         if (state->running)
             result = 0;
@@ -135,7 +131,8 @@ void CoreAudioHle::finish_native_io_start(UserlandHleCall& call,
 }
 
 void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
-    std::uint32_t io_proc_id, NativeFormatQuery query, std::uint32_t stream)
+    std::uint32_t io_proc_id, IoProcLayout format, NativeFormatQuery query,
+    std::uint32_t stream)
 {
     const bool frame_count = query == NativeFormatQuery::FrameCount;
     const bool stream_list = query == NativeFormatQuery::OutputStream ||
@@ -143,6 +140,13 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
     const bool input = query == NativeFormatQuery::InputStream ||
                        query == NativeFormatQuery::InputFormat;
     auto& state = native_io_procs_.at(io_proc_id);
+    if (query == NativeFormatQuery::OutputStream) {
+        // Let an outstanding callback finish, but do not submit another
+        // old-format buffer while the HAL is negotiating the new route.
+        state.starting = true;
+        if (state.running)
+            note_schedule_change();
+    }
     if (state.format_query == 0)
         state.format_query = call.allocate_data(stream_format_size + 16U, 8U);
     const auto data = state.format_query;
@@ -173,7 +177,7 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
     registers[3] = 0U;
     if (!call.call_guest_function("_AudioObjectGetPropertyData",
             [this, io_proc_id, input, stream_list, frame_count, data, size,
-                saved](UserlandHleCall& completed) {
+                saved, format](UserlandHleCall& completed) mutable {
                 const auto result = completed.argument(0);
                 completed.cpu().registers() = saved;
                 const auto found = native_io_procs_.find(io_proc_id);
@@ -182,23 +186,21 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                         completed, io_proc_id, parameter_error);
                     return;
                 }
-                auto& format = found->second;
+                const auto& state = found->second;
                 auto& memory = completed.memory();
                 const auto next = [&](NativeFormatQuery step,
                                       std::uint32_t id = 0) {
-                    query_native_io_format(completed, io_proc_id, step, id);
+                    query_native_io_format(
+                        completed, io_proc_id, format, step, id);
                 };
                 // A missing scope is normal on a unidirectional device.
                 // Optional input must never prevent an existing output from
                 // starting. A device with neither stream cannot be clocked.
                 const auto unavailable = [&](std::uint32_t status) {
+                    if (!input && state.running && state.layout.channel_count)
+                        return finish_native_io_start(completed, io_proc_id, 0);
                     if (stream_list && !input)
                         return next(NativeFormatQuery::InputStream);
-                    if (format.running) {
-                        if (stream_list && !result)
-                            format.input.channels = 0;
-                        return finish_native_io_start(completed, io_proc_id, 0);
-                    }
                     if (input && format.channel_count)
                         return next(NativeFormatQuery::FrameCount);
                     finish_native_io_start(completed, io_proc_id, status);
@@ -222,7 +224,7 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                         return;
                     }
                     format.buffer_frame_size = frames;
-                    configure_native_io(completed, io_proc_id);
+                    configure_native_io(completed, io_proc_id, format);
                     return;
                 }
                 const auto rate =
@@ -255,7 +257,7 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                     const bool different_rates = format.channel_count &&
                                                  format.sample_rate != sample_rate;
                     if (different_rates) {
-                        if (format.running || !(flags & non_mixable))
+                        if (state.running || !(flags & non_mixable))
                             return unavailable(unsupported_format);
                         format.channel_count = 0;
                     }
@@ -264,8 +266,6 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                     format.input.channels = channels;
                     format.input.planes = planar ? channels : 1U;
                     format.input.frame_bytes = frame_bytes;
-                    if (format.running)
-                        return configure_native_io(completed, io_proc_id);
                     return next(NativeFormatQuery::FrameCount);
                 }
                 format.sample_rate = sample_rate;
@@ -280,24 +280,98 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
 }
 
 void CoreAudioHle::configure_native_io(
-    UserlandHleCall& call, std::uint32_t io_proc_id)
+    UserlandHleCall& call, std::uint32_t io_proc_id, IoProcLayout format)
 {
     auto& state = native_io_procs_.at(io_proc_id);
-    // One allocation contains the input AudioBufferList and its planes.
-    // Keep it separate from writable output on duplex devices.
-    auto& input = state.input;
+    const auto& previous =
+        state.pending_layout ? *state.pending_layout : state.layout;
+    // Keep the guest allocations across route changes, even when a scope
+    // temporarily disappears or the device switches to a smaller period.
+    auto& input = format.input;
+    input.address = previous.input.address;
+    input.capacity = previous.input.capacity;
     if (input.channels) {
-        const auto plane_bytes = state.buffer_frame_size * input.frame_bytes;
-        const auto offset = (4U + input.planes * 12U + 15U) & ~15U;
+        const auto offset = input_plane_offset(input.planes);
+        const auto plane_bytes = format.buffer_frame_size * input.frame_bytes;
         const auto size = offset + input.planes * plane_bytes;
-        if (!input.address || size > input.capacity) {
+        if (size > input.capacity) {
             input.address = call.allocate_data(size, 16U);
             input.capacity = size;
         }
-        input.mono.resize(state.buffer_frame_size);
-        input.buffers.assign(size, std::byte { });
+    }
+    format.output_samples = previous.output_samples;
+    format.output_capacity = previous.output_capacity;
+    const auto sample_bytes = format.buffer_frame_size * format.channel_count *
+                              format.sample_format.bytes_per_sample();
+    format.output_sample_bytes = sample_bytes;
+    if (sample_bytes && !state.output_buffers)
+        state.output_buffers = call.allocate_data(4U + 12U * max_channels, 4U);
+    if (sample_bytes > format.output_capacity) {
+        format.output_samples = call.allocate_data(sample_bytes, 16U);
+        format.output_capacity = sample_bytes;
+    }
+    if (state.callback_return == 0)
+        state.callback_return =
+            registry_.prepare_thread_callback_return(call.cpu()).value_or(0);
+    if (state.timestamp == 0)
+        state.timestamp = call.allocate_data(audio_timestamp_size, 8U);
+    if (state.callback_return == 0 || state.timestamp == 0 ||
+        (sample_bytes && (!state.output_buffers || !format.output_samples)) ||
+        (input.channels && !input.address) ||
+        (!state.running && !prepare_callback_thread(call, state))) {
+        finish_native_io_start(call, io_proc_id, parameter_error);
+        return;
+    }
+    const bool begin_output =
+        sample_bytes && (!state.running || !previous.output_sample_bytes);
+    state.pending_layout = format;
+    if (!state.in_flight)
+        apply_native_io_layout(state);
+    if (begin_output && service_)
+        service_->prepare_output();
+    if (begin_output && output_gain_)
+        output_gain_->begin_stream();
+    const bool refresh = state.running;
+    if (!refresh) {
+        state.input_queued = false;
+        state.running = true;
+        state.next_deadline = 0;
+        state.sample_time = 0;
+        state.callback_count = 0;
+        state.peak_since_report = 0;
+        state.missed_periods = 0;
+        state.max_lateness_since_report = 0;
+    }
+    call.output().line(std::string { "[coreaudio-device] native-io-proc " } +
+                       (refresh ? "refresh" : "start") +
+                       " pid=" + std::to_string(call.process_id()) +
+                       " device=" + std::to_string(state.device) +
+                       " id=" + std::to_string(state.io_proc_id) +
+                       " frames=" + std::to_string(format.buffer_frame_size) +
+                       " bytes=" + std::to_string(sample_bytes) +
+                       " rate=" + std::to_string(format.sample_rate) +
+                       " channels=" + std::to_string(format.channel_count) +
+                       " input-channels=" + std::to_string(input.channels));
+    finish_native_io_start(call, io_proc_id, 0);
+}
+
+// A callback must be decoded with the same format and plane strides it
+// received. Never replace its layout or scratch storage while it is in flight.
+void CoreAudioHle::apply_native_io_layout(IoProcRegistration& state)
+{
+    state.layout = *state.pending_layout;
+    state.pending_layout.reset();
+    const auto& layout = state.layout;
+    const auto& input = layout.input;
+    if (input.channels) {
+        const auto plane_bytes = layout.buffer_frame_size * input.frame_bytes;
+        const auto offset = input_plane_offset(input.planes);
+        state.input_mono.resize(layout.buffer_frame_size);
+        state.input_buffers.assign(
+            offset + input.planes * plane_bytes, std::byte { });
         const auto store = [&](std::uint32_t index, std::uint32_t value) {
-            std::memcpy(input.buffers.data() + index, &value, sizeof(value));
+            std::memcpy(
+                state.input_buffers.data() + index, &value, sizeof(value));
         };
         store(0, input.planes);
         for (std::uint32_t i = 0; i < input.planes; ++i) {
@@ -306,67 +380,9 @@ void CoreAudioHle::configure_native_io(
             store(12U + 12U * i, input.address + offset + i * plane_bytes);
         }
     }
-    if (state.running) {
-        // The route changed underneath a live IOProc. Publish its new input
-        // on the next buffer boundary without restarting its device clock.
-        if (!input.address)
-            input.channels = 0;
-        call.output().line("[coreaudio-device] native-io-proc refresh pid=" +
-                           std::to_string(call.process_id()) +
-                           " device=" + std::to_string(state.device) +
-                           " input-channels=" + std::to_string(input.channels));
-        return finish_native_io_start(call, io_proc_id, 0);
-    }
-    const auto sample_bytes = state.buffer_frame_size * state.channel_count *
-                              state.sample_format.bytes_per_sample();
-    if (state.callback_return == 0)
-        state.callback_return =
-            registry_.prepare_thread_callback_return(call.cpu()).value_or(0);
-    if (state.timestamp == 0)
-        state.timestamp = call.allocate_data(audio_timestamp_size, 8U);
-    if (sample_bytes) {
-        if (state.output_buffers == 0)
-            state.output_buffers =
-                call.allocate_data(4U + 12U * max_channels, 4U);
-        if (!state.output_samples ||
-            state.zero_output_samples.size() < sample_bytes)
-            state.output_samples = call.allocate_data(sample_bytes, 16U);
-        state.zero_output_samples.assign(sample_bytes, std::byte { });
-        state.captured_output_samples.resize(
-            sample_bytes * (state.output_planes > 1 ? 2U : 1U));
-    }
-    state.output_sample_bytes = sample_bytes;
-
-    if (state.callback_return == 0 || state.timestamp == 0 ||
-        (sample_bytes && (!state.output_buffers || !state.output_samples)) ||
-        (input.channels && !input.address) ||
-        !prepare_callback_thread(call, state)) {
-        finish_native_io_start(call, io_proc_id, parameter_error);
-        return;
-    }
-    if (sample_bytes && service_)
-        service_->prepare_output();
-    state.running = true;
-    if (sample_bytes && output_gain_)
-        output_gain_->begin_stream();
-    state.in_flight = false;
-    state.next_deadline = 0;
-    note_schedule_change();
-    state.sample_time = 0;
-    state.callback_count = 0;
-    state.peak_since_report = 0;
-    state.missed_periods = 0;
-    state.max_lateness_since_report = 0;
-    call.output().line("[coreaudio-device] native-io-proc start pid=" +
-                       std::to_string(call.process_id()) +
-                       " device=" + std::to_string(state.device) +
-                       " id=" + std::to_string(state.io_proc_id) +
-                       " frames=" + std::to_string(state.buffer_frame_size) +
-                       " bytes=" + std::to_string(state.output_sample_bytes) +
-                       " rate=" + std::to_string(state.sample_rate) +
-                       " channels=" + std::to_string(state.channel_count) +
-                       " input-channels=" + std::to_string(input.channels));
-    finish_native_io_start(call, io_proc_id, 0);
+    state.zero_output_samples.resize(layout.output_sample_bytes);
+    state.captured_output_samples.resize(
+        layout.output_sample_bytes * (layout.output_planes > 1 ? 2U : 1U));
 }
 
 } // namespace ilemu

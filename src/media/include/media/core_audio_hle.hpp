@@ -104,12 +104,31 @@ private:
     void remove_io_proc(UserlandHleCall& call);
     void start_io(UserlandHleCall& call);
     void start_native_io(UserlandHleCall& call);
+    struct IoProcLayout {
+        struct {
+            std::uint32_t channels { }, planes { }, frame_bytes { };
+            std::uint32_t address { }, capacity { };
+            PcmSampleFormat format;
+        } input;
+        std::uint32_t output_planes { 1 };
+        std::uint32_t output_samples { };
+        std::uint32_t output_capacity { };
+        std::uint32_t output_sample_bytes { };
+        std::uint32_t sample_rate { };
+        std::uint32_t channel_count { };
+        std::uint32_t buffer_frame_size { };
+        PcmSampleFormat sample_format;
+    };
     enum class NativeFormatQuery {
         OutputStream, OutputFormat, InputStream, InputFormat, FrameCount
     };
-    void query_native_io_format(UserlandHleCall& call,
-        std::uint32_t io_proc_id, NativeFormatQuery query, std::uint32_t stream = 0);
-    void configure_native_io(UserlandHleCall& call, std::uint32_t io_proc_id);
+    void query_native_io_format(UserlandHleCall& call, std::uint32_t io_proc_id,
+        IoProcLayout format,
+        NativeFormatQuery query = NativeFormatQuery::OutputStream,
+        std::uint32_t stream = 0);
+    void configure_native_io(
+        UserlandHleCall& call, std::uint32_t io_proc_id, IoProcLayout format);
+    static void apply_native_io_layout(IoProcRegistration& state);
     void finish_native_io_start(UserlandHleCall& call, std::uint32_t io_proc_id,
         std::uint32_t result);
     void stop_io(UserlandHleCall& call);
@@ -131,22 +150,12 @@ private:
         Output* output { };
         std::uint32_t callback_return { };
         std::uint32_t timestamp { };
-        struct {
-            std::uint32_t channels { }, planes { }, frame_bytes { };
-            std::uint32_t address { }, capacity { };
-            bool queued { };
-            PcmSampleFormat format;
-            std::vector<std::int16_t> mono;
-            std::vector<std::byte> buffers;
-        } input;
-        std::uint32_t output_planes { 1 };
+        IoProcLayout layout;
+        std::optional<IoProcLayout> pending_layout;
+        bool input_queued { };
+        std::vector<std::int16_t> input_mono;
+        std::vector<std::byte> input_buffers;
         std::uint32_t output_buffers { };
-        std::uint32_t output_samples { };
-        std::uint32_t output_sample_bytes { };
-        std::uint32_t sample_rate { 44100 };
-        std::uint32_t channel_count { 2 };
-        std::uint32_t buffer_frame_size { 1024 };
-        PcmSampleFormat sample_format;
         std::uint32_t format_query { };
         std::vector<std::byte> zero_output_samples;
         std::vector<std::byte> captured_output_samples;
