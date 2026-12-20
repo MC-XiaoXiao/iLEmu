@@ -44,6 +44,7 @@
 #include "kernel/kernel_bsd_interval_timer.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_iokit.hpp"
+#include "kernel/kernel_iokit_audio.hpp"
 #include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
@@ -68,6 +69,7 @@
 #include "mach/thread_act_mig_ids.hpp"
 #include "mach/vm_map_mig_ids.hpp"
 #include "mach/xnu_mig_adapter.hpp"
+#include "media/audio_input.hpp"
 
 #include <algorithm>
 #include <array>
@@ -435,6 +437,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 return std::nullopt;
             return CoreAudioHle::CallbackThreadLayout {
                 registration->pthread_size, registration->tsd_offset };
+        },
+        [this](std::uint32_t channels, bool queued) {
+            return kernel_iokit::audio::input_route(
+                *shared_state_, process_, channels, queued);
         } }
     , apple80211_hle_ { userland_hle_, wifi_state_,
         [this](const WifiSnapshot& before, const WifiSnapshot& after) {

@@ -21,6 +21,7 @@
 namespace ilemu {
 
 class AudioService;
+struct AudioInputRoute;
 class AudioOutputGain;
 class AddressSpace;
 class Output;
@@ -39,6 +40,8 @@ public:
     using CallbackThreadLayoutQuery =
         std::function<std::optional<CallbackThreadLayout>()>;
     using ScheduleChangeHandler = std::function<void()>;
+    using InputQuery =
+        std::function<AudioInputRoute(std::uint32_t channels, bool queued)>;
 
     struct ScheduledIoProc {
         std::uint32_t process_id { };
@@ -53,7 +56,8 @@ public:
     };
 
     CoreAudioHle(UserlandHleRegistry& registry,
-        std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query);
+        std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query,
+        InputQuery input);
 
     void set_service(std::shared_ptr<AudioService> service);
     void set_output_gain(std::shared_ptr<AudioOutputGain> output_gain);
@@ -130,6 +134,7 @@ private:
         struct {
             std::uint32_t channels { }, planes { }, frame_bytes { };
             std::uint32_t address { }, capacity { };
+            bool queued { };
             PcmSampleFormat format;
             std::vector<std::int16_t> mono;
             std::vector<std::byte> buffers;
@@ -165,6 +170,7 @@ private:
     UserlandHleRegistry& registry_;
     std::shared_ptr<AudioService> service_;
     CallbackThreadLayoutQuery callback_thread_layout_;
+    InputQuery input_route_;
     ScheduleChangeHandler schedule_change_handler_;
     std::shared_ptr<AudioOutputGain> output_gain_;
     std::uint32_t codec_device_ { };

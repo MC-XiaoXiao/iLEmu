@@ -4,6 +4,7 @@
 
 add_library(ilemu_media STATIC
     audio.cpp
+    audio_input.cpp
     audio_output_gain.cpp
     pcm_sample_format.cpp
     audio_toolbox_hle.cpp

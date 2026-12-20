@@ -18,11 +18,11 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
-#include <mutex>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "foundation/address_space.hpp"
@@ -34,15 +34,6 @@
 
 namespace ilemu {
 namespace {
-
-    std::mutex audio_input_mutex;
-    std::shared_ptr<AudioInput> host_audio_input;
-
-    std::shared_ptr<AudioInput> current_audio_input()
-    {
-        const std::lock_guard lock { audio_input_mutex };
-        return host_audio_input;
-    }
 
     constexpr std::string_view core_audio_image {
         "/CoreAudio.framework/CoreAudio"
@@ -328,20 +319,27 @@ namespace {
 
 } // namespace
 
-void set_host_audio_input(std::shared_ptr<AudioInput> input)
-{
-    const std::lock_guard lock { audio_input_mutex };
-    // Release the old stream after dropping the lock.
-    host_audio_input.swap(input);
-}
-
 CoreAudioHle::CoreAudioHle(UserlandHleRegistry& registry,
-    std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query)
+    std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query,
+    InputQuery input)
     : registry_ { registry }
     , service_ { std::move(service) }
     , callback_thread_layout_ { std::move(query) }
+    , input_route_ { std::move(input) }
 {
     register_openal_stream_compatibility(registry);
+    // The original duplex HAL has no input switch or source selection.
+    // Its AudioQueue consumer runs synchronously inside the IOProc. Observe
+    // demand for one period at a time and leave queue processing to firmware.
+    registry.register_function("/AudioToolbox.framework/AudioToolbox",
+        "__ZN16AudioQueueObject15EnqueuePCMInputERK14AudioTimeStampiRK15AudioBufferList",
+        [this](UserlandHleCall& call) {
+            for (auto& [id, io] : native_io_procs_) {
+                if (io.in_flight && io.processor == call.cpu().processor_id())
+                    io.input.queued = true;
+            }
+            call.resume_original_persistently();
+        });
     const auto register_function = [&](std::string symbol, auto handler) {
         registry.register_function(std::string { core_audio_image },
             std::move(symbol),
@@ -567,9 +565,18 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
     bool input_ready = true;
     if (has_input) {
         auto& input = registration.input;
-        const auto source = current_audio_input();
+        const auto route =
+            input_route_(input.channels, std::exchange(input.queued, false));
+        if (!route.active && !has_output) {
+            // VirtualAudio can remove a record-only route before stopping
+            // its IOProc. The old input list is no longer valid in the HAL.
+            registration.running = false;
+            retire_io_proc_thread(registration);
+            note_schedule_change();
+            return std::nullopt;
+        }
         const auto count =
-            source ? source->read(registration.sample_rate, input.mono) : 0U;
+            route.source ? route.source->read(registration.sample_rate, input.mono) : 0U;
         auto mono = std::span { input.mono };
         std::ranges::fill(mono.subspan(std::min(mono.size(), count)), 0);
         const auto pcm_size = mono.size() * input.frame_bytes * input.planes;

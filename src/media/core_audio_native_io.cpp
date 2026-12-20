@@ -27,6 +27,7 @@ namespace {
     constexpr std::uint32_t parameter_error = 0xffffffce;
     constexpr std::uint32_t unsupported_format = 0x666d743f; // 'fmt?'
     constexpr std::uint32_t stream_format_size = 40;
+    constexpr std::uint32_t non_mixable = 1U << 6U;
     constexpr std::uint32_t audio_timestamp_size = 64;
     constexpr std::uint32_t max_channels = 32;
     constexpr std::uint32_t maximum_buffer_frame_size = 16384;
@@ -115,6 +116,7 @@ void CoreAudioHle::start_native_io(UserlandHleCall& call)
     // allocated buffers for reuse by this IOProc.
     state.channel_count = 0;
     state.input.channels = 0;
+    state.input.queued = false;
     query_native_io_format(call, found->first, NativeFormatQuery::OutputStream);
 }
 
@@ -248,10 +250,15 @@ void CoreAudioHle::query_native_io_format(UserlandHleCall& call,
                 const auto sample_rate =
                     static_cast<std::uint32_t>(std::llround(rate));
                 if (input) {
-                    // Both directions share the device clock and frame count.
-                    if (format.channel_count &&
-                        format.sample_rate != sample_rate)
-                        return unavailable(unsupported_format);
+                    // A non-mixable stream can take over a duplex port while
+                    // the inactive scope still advertises its previous rate.
+                    const bool different_rates = format.channel_count &&
+                                                 format.sample_rate != sample_rate;
+                    if (different_rates) {
+                        if (format.running || !(flags & non_mixable))
+                            return unavailable(unsupported_format);
+                        format.channel_count = 0;
+                    }
                     format.sample_rate = sample_rate;
                     format.input.format = *sample_format;
                     format.input.channels = channels;

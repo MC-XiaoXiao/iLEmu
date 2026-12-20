@@ -611,6 +611,7 @@ struct KernelSharedState {
     HidEventQueue hid_event_queue;
     std::shared_ptr<SensorInput> sensors;
     std::shared_ptr<class CameraInput> camera_input;
+    std::shared_ptr<class AudioInput> audio_input;
     CameraHardwareProfile camera_profile { };
     CompassDevice compass;
     DarwinKernelIdentity darwin_kernel_identity;
@@ -1110,7 +1111,8 @@ struct KernelSharedState {
         };
         struct StreamState {
             std::vector<std::byte> current_format;
-            bool active { };
+            // Some HALs select a source without setting stream activity.
+            std::optional<bool> active;
         };
 
         std::uint32_t notification_port { };
@@ -1120,6 +1122,7 @@ struct KernelSharedState {
         std::map<std::uint32_t, StreamState> streams;
         std::map<std::uint32_t, std::uint32_t> control_values;
         std::vector<std::byte> nominal_sample_rate;
+        std::optional<bool> microphone_selected;
         bool running { };
     };
     struct IOKitCameraAcceleratorConnectionState {

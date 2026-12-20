@@ -1650,6 +1650,8 @@ void EmulatorSession::run()
                 " data=" + (baseband_input_path ? "replay-only" : "none"));
     initial->cpus->set_process_id(initial->kernel->process().pid);
     auto audio = host.create_audio();
+    if (options.use_microphone && has_builtin_microphone(device.audio))
+        initial->kernel->set_audio_input(host.microphone());
     auto camera = host.camera();
     if (!camera) camera = std::make_shared<CameraInput>();
     initial->kernel->set_camera_input(camera);
