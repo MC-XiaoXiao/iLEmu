@@ -451,7 +451,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 registers[0] == darwin::network::address_family_inet6) &&
             (registers[1] == darwin::socket::stream ||
                 registers[1] == darwin::socket::datagram)) {
-            if (host_network_policy_ == HostNetworkPolicy::Isolated &&
+            if ((host_network_policy_ == HostNetworkPolicy::Isolated ||
+                    host_network_policy_ == HostNetworkPolicy::Disabled) &&
                 registers[1] == darwin::socket::stream) {
                 const auto fd = allocate_file_descriptor();
                 if (!fd) {
@@ -470,7 +471,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_success(cpu, *fd);
                 return;
             }
-            if (host_network_policy_ != HostNetworkPolicy::Isolated) {
+            if (host_network_policy_ != HostNetworkPolicy::Isolated &&
+                host_network_policy_ != HostNetworkPolicy::Disabled) {
                 const auto created = HostSocket::create(host_network_policy_,
                     registers[0], registers[1], registers[2],
                     host_network_policy_ == HostNetworkPolicy::Host

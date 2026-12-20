@@ -554,6 +554,9 @@ public:
     bool set_virtual_processor_count(std::size_t processor_count);
     void initialize_wifi(
         std::vector<std::string> preferred_networks, bool powered);
+    // Keep the network stack and Wi-Fi driver available while hiding the
+    // simulator access point from guest scans.
+    void disable_wifi_network();
     // The runtime supplies its mandatory I/O executor. Embedded synchronous
     // callers retain their existing dispatch contract when none is installed.
     void set_file_mapping_preparer(std::shared_ptr<HostFileMappingPreparer> preparer)

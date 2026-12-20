@@ -143,6 +143,20 @@ namespace kernel_network {
 void CompatibilityKernel::initialize_wifi(
     std::vector<std::string> preferred_networks, bool powered)
 {
+    {
+        std::lock_guard network_lock { shared_state_->network_mutex };
+        shared_state_->network_interfaces.try_emplace(
+            "en0",
+            KernelSharedState::NetworkInterface {
+                darwin::network::interface_flag_broadcast |
+                    darwin::network::interface_flag_simplex |
+                    darwin::network::interface_flag_multicast,
+                2, darwin::network::interface_family_ethernet, 0,
+                darwin::network::default_ethernet_mtu,
+                darwin::network::interface_type_ethernet,
+                darwin::network::media_type_ieee80211,
+                virtual_network::interface_mac_address, 6 });
+    }
     // Publish the shared radio once at boot. Each task has a host socket
     // policy, but neither fork nor a policy change should power-cycle en0.
     {
@@ -155,6 +169,12 @@ void CompatibilityKernel::initialize_wifi(
     const auto before = wifi_state_->snapshot();
     if (wifi_state_->set_power(powered))
         apply_wifi_transition(before, wifi_state_->snapshot());
+}
+
+void CompatibilityKernel::disable_wifi_network()
+{
+    wifi_state_->clear_access_points();
+    initialize_wifi({}, false);
 }
 
 std::optional<darwin::network::InterfaceSnapshot>

@@ -69,6 +69,16 @@ std::optional<VirtualAccessPoint> WifiState::scan_result(
     return access_points_[index];
 }
 
+void WifiState::clear_access_points()
+{
+    std::lock_guard lock { mutex_ };
+    access_points_.clear();
+    associated_index_.reset();
+    ipv4_.reset();
+    if (link_state_ == WifiLinkState::Configured)
+        link_state_ = WifiLinkState::Idle;
+}
+
 void WifiState::set_preferred_networks(std::vector<std::string> ssids)
 {
     std::lock_guard lock { mutex_ };

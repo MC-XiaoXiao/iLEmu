@@ -73,6 +73,7 @@ public:
     [[nodiscard]] bool linked() const;
     [[nodiscard]] std::optional<VirtualAccessPoint> scan_result(
         std::size_t index) const;
+    void clear_access_points();
     void set_preferred_networks(std::vector<std::string> ssids);
     [[nodiscard]] bool set_power(bool powered);
     [[nodiscard]] bool set_airplane_mode(bool enabled);

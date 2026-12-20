@@ -29,6 +29,7 @@
 namespace ilemu {
 
 enum class HostNetworkPolicy : std::uint8_t {
+    Disabled,
     Isolated,
     Loopback,
     Host,

@@ -72,7 +72,8 @@ namespace {
         if (::getifaddrs(&interfaces) != 0)
             return std::nullopt;
         const bool want_loopback =
-            policy == HostNetworkPolicy::Loopback || guest_loopback;
+            policy == HostNetworkPolicy::Loopback ||
+            policy == HostNetworkPolicy::Disabled || guest_loopback;
         std::optional<HostInterface> fallback;
         for (auto* current = interfaces; current != nullptr;
             current = current->ifa_next) {
@@ -127,8 +128,9 @@ namespace {
     std::uint32_t to_darwin_interface_index(
         HostNetworkPolicy policy, std::uint32_t host_index)
     {
-        return policy == HostNetworkPolicy::Loopback ||
-                       host_interface_is_loopback(host_index)
+        return (policy == HostNetworkPolicy::Loopback ||
+                   policy == HostNetworkPolicy::Disabled ||
+                   host_interface_is_loopback(host_index))
                    ? 1U
                    : 2U;
     }
@@ -386,7 +388,8 @@ namespace {
                         *dns_redirected = true;
                 }
             }
-            if (policy == HostNetworkPolicy::Loopback) {
+            if (policy == HostNetworkPolicy::Loopback ||
+                policy == HostNetworkPolicy::Disabled) {
                 if (binding && address.sin_addr.s_addr == htonl(INADDR_ANY)) {
                     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 } else if (!is_ipv4_loopback(address.sin_addr) &&
@@ -415,7 +418,8 @@ namespace {
             std::memcpy(&address.sin6_scope_id, bytes.data() + 24,
                 sizeof(address.sin6_scope_id));
             const bool multicast = IN6_IS_ADDR_MULTICAST(&address.sin6_addr);
-            if (policy == HostNetworkPolicy::Loopback) {
+            if (policy == HostNetworkPolicy::Loopback ||
+                policy == HostNetworkPolicy::Disabled) {
                 if (binding && IN6_IS_ADDR_UNSPECIFIED(&address.sin6_addr)) {
                     address.sin6_addr = in6addr_loopback;
                 } else if (!IN6_IS_ADDR_LOOPBACK(&address.sin6_addr) &&
@@ -496,6 +500,8 @@ namespace {
 std::optional<HostNetworkPolicy> parse_host_network_policy(
     std::string_view value)
 {
+    if (value == "disabled")
+        return HostNetworkPolicy::Disabled;
     if (value == "isolated")
         return HostNetworkPolicy::Isolated;
     if (value == "loopback")
@@ -533,6 +539,8 @@ std::optional<std::array<std::byte, 4>> parse_host_ipv4_resolver(
 std::string_view host_network_policy_name(HostNetworkPolicy policy)
 {
     switch (policy) {
+    case HostNetworkPolicy::Disabled:
+        return "disabled";
     case HostNetworkPolicy::Isolated:
         return "isolated";
     case HostNetworkPolicy::Loopback:
@@ -540,14 +548,15 @@ std::string_view host_network_policy_name(HostNetworkPolicy policy)
     case HostNetworkPolicy::Host:
         return "host";
     }
-    return "isolated";
+    return "disabled";
 }
 
 HostSocketCreateResult HostSocket::create(HostNetworkPolicy policy,
     std::uint32_t darwin_family, std::uint32_t darwin_type,
     std::uint32_t protocol, std::shared_ptr<const WifiState> wifi)
 {
-    if (policy == HostNetworkPolicy::Isolated) {
+    if (policy == HostNetworkPolicy::Isolated ||
+        policy == HostNetworkPolicy::Disabled) {
         return { { }, darwin_error_address_family_unsupported };
     }
     const auto family =
@@ -944,7 +953,8 @@ HostSocketResult HostSocket::receive_locked(std::size_t capacity, int flags)
         result.interface_index = 2U;
     } else if (!result.interface_index && receive_interface_) {
         result.interface_index =
-            policy_ == HostNetworkPolicy::Loopback ? 1U : 2U;
+            (policy_ == HostNetworkPolicy::Loopback ||
+                policy_ == HostNetworkPolicy::Disabled) ? 1U : 2U;
     }
     return result;
 }

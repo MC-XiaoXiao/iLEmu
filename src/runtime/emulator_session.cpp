@@ -573,15 +573,22 @@ void EmulatorSession::run()
             },
         .default_network_ssid = virtual_network::access_point_ssid,
     };
-    auto network_preferences =
-        ensure_network_preferences(rootfs, airport_configuration);
-    output.line("[device-state] airport-service=" +
-                (network_preferences.service_identifier.empty()
-                        ? std::string { "unavailable" }
-                        : network_preferences.service_identifier) +
-                " path=" + network_preferences.path.string() +
-                " supported=" + std::to_string(network_preferences.supported) +
-                " changed=" + std::to_string(network_preferences.changed));
+    NetworkPreferencesResult network_preferences;
+    if (network_policy == HostNetworkPolicy::Disabled) {
+        output.line("[device-state] airport-service=hidden");
+    } else {
+        network_preferences =
+            ensure_network_preferences(rootfs, airport_configuration);
+        output.line("[device-state] airport-service=" +
+                    (network_preferences.service_identifier.empty()
+                            ? std::string { "unavailable" }
+                            : network_preferences.service_identifier) +
+                    " path=" + network_preferences.path.string() +
+                    " supported=" +
+                    std::to_string(network_preferences.supported) +
+                    " changed=" +
+                    std::to_string(network_preferences.changed));
+    }
     if (options.quiet_output)
         output.set_verbose(false);
     std::unique_ptr<DisplayPresenter> display_presenter;
@@ -1811,9 +1818,13 @@ void EmulatorSession::run()
         session_catalog, guest_architecture, host_resources };
     runtimes.push_back(std::move(initial));
     runtime_index.insert(*initial_runtime);
-    initial_runtime->kernel->initialize_wifi(
-        std::move(network_preferences.preferred_wifi_networks),
-        network_preferences.wifi_powered);
+    if (network_policy == HostNetworkPolicy::Disabled) {
+        initial_runtime->kernel->disable_wifi_network();
+    } else {
+        initial_runtime->kernel->initialize_wifi(
+            std::move(network_preferences.preferred_wifi_networks),
+            network_preferences.wifi_powered);
+    }
     BootGdbTarget debug_target { runtimes };
     XnuScheduler scheduler { guest_ticks_per_second /
                                  xnu::scheduler::default_preemption_rate,
