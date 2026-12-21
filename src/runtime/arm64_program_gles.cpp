@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -793,7 +794,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
 
 bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& texture)
 {
-    if (!texture.storage || !texture.storage->target)
+    if (!texture.storage || !texture.storage->has_color())
         return false;
     auto& image = *texture.storage;
     auto& resources = group.sampled_textures;
@@ -996,6 +997,7 @@ struct Arm64HostGles::LazySharedBatch {
     std::shared_ptr<const DisplayFrame> baseline;
     SurfacePublicationGate* gate;
     const bool inverted;
+    std::optional<std::uint64_t> cpu_generation;
     std::atomic<std::uint64_t> last_sequence {};
     std::atomic<bool> published {};
     std::atomic<bool> cleanup_failed {}, publication_failed {};
@@ -1003,7 +1005,13 @@ struct Arm64HostGles::LazySharedBatch {
 
 struct Arm64HostGles::LazySharedStream {
     std::mutex mutex;
-    std::shared_ptr<LazySharedBatch> active;
+    std::map<const GlesProgramWorker*, std::shared_ptr<LazySharedBatch>> active;
+
+    std::shared_ptr<LazySharedBatch> current(const GlesProgramWorker* worker) const
+    {
+        auto it = active.find(worker);
+        return it == active.end() ? nullptr : it->second;
+    }
 };
 
 Arm64HostGles::LazySharedStream& Arm64HostGles::lazy_shared_stream()
@@ -1012,6 +1020,24 @@ Arm64HostGles::LazySharedStream& Arm64HostGles::lazy_shared_stream()
     // and sharegroups. A backing's own gate still serializes its CPU aliases.
     static LazySharedStream stream;
     return stream;
+}
+
+bool Arm64HostGles::set_image_orientation(const std::shared_ptr<Storage>& image, bool inverted)
+{
+    if (image->inverted_vertical == inverted)
+        return true;
+    // Orientation belongs to a GL view. Only changing the actual producer
+    // conflicts with continuing a pending batch in its original row order.
+    auto& stream = lazy_shared_stream();
+    const std::lock_guard lock(stream.mutex);
+    for (const auto& [_, batch] : stream.active) {
+        if (batch && batch->storage == image && !batch->published.load(std::memory_order_acquire) &&
+            !publish_image(image))
+            return false;
+    }
+    image->inverted_vertical = inverted;
+    image->sampled_level_revision = 0;
+    return true;
 }
 
 bool Arm64HostGles::publish_image(const std::shared_ptr<Storage>& image)
@@ -1034,28 +1060,33 @@ bool Arm64HostGles::drain_lazy_shared()
 }
 
 bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
-    const Context* observing_context, bool failed_only)
+    const Context* observing_context, bool failed_only, const GlesProgramWorker* worker)
 {
     auto& stream = lazy_shared_stream();
     const std::lock_guard lock(stream.mutex);
-    if (!stream.active || (observing_context && stream.active->context != observing_context) ||
-        (failed_only && !stream.active->publication_failed.load(std::memory_order_acquire)))
-        return true;
-    if (stream.active->published.load(std::memory_order_acquire)) {
-        stream.active.reset();
-        return true;
+    bool ok = true;
+    for (auto it = stream.active.begin(); it != stream.active.end();) {
+        const auto current = it->second;
+        if (!current || current->published.load(std::memory_order_acquire)) {
+            it = stream.active.erase(it);
+            continue;
+        }
+        if ((worker && it->first != worker) ||
+            (observing_context && current->context != observing_context) ||
+            (failed_only && !current->publication_failed.load(std::memory_order_acquire))) {
+            ++it;
+            continue;
+        }
+        it = stream.active.erase(it);
+        if (current->gate->cpu_access())
+            continue;
+        std::fprintf(stderr, "Deferred IOSurface publication failed (surface %u%s)\n",
+            current->storage->iosurface->mapping.metadata.id,
+            current->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
+        if (!drawing_target || drawing_target == current->storage.get())
+            ok = false;
     }
-    const auto current = std::move(stream.active);
-    // This callback never reenters the GL runtime or acquires its mutex.
-    const auto access = current->gate->cpu_access();
-    if (access)
-        return true;
-    std::fprintf(stderr, "Deferred IOSurface publication failed (surface %u%s)\n",
-        current->storage->iosurface->mapping.metadata.id,
-        current->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
-    // Publication failure is attached to this backing. An unrelated draw
-    // must not consume the same error and lose its own command.
-    return drawing_target && drawing_target != current->storage.get();
+    return ok;
 }
 
 Arm64HostGles::~Arm64HostGles()
@@ -1089,6 +1120,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         !group.worker->contains(context.program))
         return set_error(context, invalid_operation);
 
+    bool samples_own_batch = false;
     GlesProgramDraw draw;
     draw.program = context.program;
     draw.dither_enabled = context.dither_enabled;
@@ -1142,11 +1174,13 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             static_cast<std::size_t>(unit) >= draw.textures.size())
             return set_error(context, invalid_operation);
         const auto index = static_cast<std::size_t>(unit);
-        if (draw.textures[index] || std::ranges::find(draw.resident_samples, index,
+        if (draw.textures[index] || std::ranges::find(draw.deferred_samples, index,
+                &GlesProgramDraw::DeferredSample::unit) != draw.deferred_samples.end() ||
+            std::ranges::find(draw.resident_samples, index,
                 &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end())
             continue;
         const auto& texture = context.texture_units[index][0];
-        if (!texture || !texture->storage || !texture->storage->target)
+        if (!texture || !texture->storage || !texture->storage->has_color())
             return set_error(context, invalid_operation);
         const auto& image = *texture->storage;
         const auto min_filter = texture->sampler.min_filter;
@@ -1156,6 +1190,42 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (mipmapped && !mipmap_complete(group.sampled_textures.texture(texture->name),
                 image.width, image.height, image.iosurface ? rgba : image.internal_format))
             continue;
+        if (image.iosurface && !mipmapped) {
+            const auto& shared = *image.iosurface;
+            auto* source_gate = SurfaceStore::shared_page_publication_gate(shared);
+            auto* destination_gate = target->iosurface
+                ? SurfaceStore::shared_page_publication_gate(*target->iosurface) : nullptr;
+            if (source_gate && source_gate != destination_gate &&
+                (!target->iosurface || destination_gate)) {
+                auto& stream = lazy_shared_stream();
+                const std::lock_guard lock(stream.mutex);
+                for (const auto& [worker, batch] : stream.active) {
+                    if (!batch || batch->gate != source_gate || batch->inverted != image.inverted_vertical ||
+                        batch->storage->width != image.width || batch->storage->height != image.height ||
+                        shared.mapping.metadata.width != image.width || shared.mapping.metadata.height != image.height ||
+                        !SurfaceStore::same_argb_backing(shared, *batch->storage->iosurface))
+                        continue;
+                    const auto key = batch->storage->key;
+                    const auto valid = [&] {
+                        return source_gate->pending_for({ key.owner, key.surface,
+                                   reinterpret_cast<std::uintptr_t>(batch->context) }) &&
+                            batch->cpu_generation && batch->cpu_generation ==
+                                SurfaceStore::shared_page_tracker(shared)->generation();
+                    };
+                    if (valid() && group.worker->sample_deferred(draw, index, texture->sampler,
+                            *worker, key, batch->last_sequence.load(), image.width, image.height,
+                            image.inverted_vertical)) {
+                        if (valid())
+                            samples_own_batch |= worker == group.worker.get();
+                        else
+                            draw.deferred_samples.pop_back();
+                    }
+                    break;
+                }
+                if (!draw.deferred_samples.empty() && draw.deferred_samples.back().unit == index)
+                    continue;
+            }
+        }
         if (!image.iosurface && (!mipmapped || (image.width == 1 && image.height == 1)) &&
             renderer_->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd &&
             group.worker->shares_target_with(*renderer_) && image.target->work_succeeded()) {
@@ -1310,7 +1380,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         : nullptr;
     using DeferredStatus = GlesDeferredDrawStatus;
     using Receipt = LazyDrawReceipt;
-    auto seed = gate && group.worker->supports_deferred_cpu_draws()
+    // A worker has one deferred slot. Keep its sampled source pending and
+    // publish the independent destination via the ordinary output path.
+    auto seed = gate && !samples_own_batch && group.worker->supports_deferred_cpu_draws()
         ? display.deferred_surface_seed(*target->iosurface)
         : nullptr;
     // The CPU baseline is needed only at the beginning of a batch. Acquiring a
@@ -1320,7 +1392,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         std::shared_ptr<LazySharedBatch> current;
         {
             const std::lock_guard lock(shared_draw.mutex);
-            current = shared_draw.active;
+            current = shared_draw.current(group.worker.get());
             if (current && (current->storage != target ||
                                current->worker_owner != group.worker ||
                                current->context != &context)) {
@@ -1334,7 +1406,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         }
     }
     if (!lazy_batch) {
-        if ((target->iosurface && !drain_lazy_shared(target.get())) ||
+        if ((target->iosurface && !samples_own_batch &&
+                !drain_lazy_shared(target.get(), nullptr, false, group.worker.get())) ||
             (!seed && !pin_ordinary_target(ordinary_access)))
             return set_error(context, invalid_operation);
         if (seed) {
@@ -1406,12 +1479,13 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     next->prior_sequence = lazy_batch ? lazy_previous : 0;
                     auto& stream = lazy_shared_stream();
                     const std::lock_guard lock(stream.mutex);
-                    if (stream.active == lazy_batch) {
+                    if (stream.current(group.worker.get()) == lazy_batch) {
                         using Gate = SurfacePublicationGate;
                         auto batch = lazy_batch;
                         if (!batch) {
                             batch = std::make_shared<LazySharedBatch>(target, group.worker,
                                 &context, lazy_baseline, gate);
+                            batch->cpu_generation = surface_generation;
                         }
                         const auto width = target->width;
                         const auto height = target->height;
@@ -1463,10 +1537,14 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                                 surface_generation == tracker->generation(); });
                         if (reservation &&
                             reservation.inherits_pending() == static_cast<bool>(lazy_batch)) {
+                            auto& slot = stream.active[group.worker.get()];
                             next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared);
                             if (!next->ticket)
                                 return false;
-                            stream.active = batch;
+                            // Never lease the previous attachment while a newer
+                            // accepted command is still waiting on the FIFO.
+                            batch->last_sequence.store(next->ticket->completion->sequence());
+                            slot = batch;
                             lazy_batch = std::move(batch);
                             reservation.accept(std::move(drain));
                             receipt = std::move(next);
@@ -1479,8 +1557,6 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     return false;
                 const auto status = receipt->settle();
                 if (status == DeferredStatus::Drawn) {
-                    lazy_batch->last_sequence.store(receipt->sequence(status),
-                        std::memory_order_relaxed);
                     return true;
                 }
                 if (status == DeferredStatus::Failed) {
@@ -1491,7 +1567,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 // Rejection occurs before GL mutation.
             }
             if (target->iosurface && !ordinary_access) {
-                if (!drain_lazy_shared(target.get()) || !pin_ordinary_target(ordinary_access)) {
+                if (!drain_lazy_shared(target.get(), nullptr, false, group.worker.get()) ||
+                    !pin_ordinary_target(ordinary_access)) {
                     set_error(context, invalid_operation);
                     return true;
                 }
@@ -1646,6 +1723,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         }
                     }
                 }
+            }
+            if (!target->ensure_publication_target()) {
+                set_error(context, out_of_memory);
+                return true;
             }
             auto retained_baseline = target->iosurface && crop && area.width && area.height && !current
                 ? GlesProgramWorker::take_retained_cpu_draw_baseline(*prepared) : nullptr;

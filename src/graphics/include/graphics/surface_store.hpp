@@ -193,6 +193,9 @@ public:
         SharedPageOwnership ownership = SharedPageOwnership::Borrowed);
     [[nodiscard]] std::optional<SharedPages> shared_pages(
         std::uint32_t id) const;
+    // Logical row and mapping bounds only. Never observes pending pixels.
+    [[nodiscard]] static bool valid_shared_argb(const SharedPages&);
+    [[nodiscard]] static bool same_argb_backing(const SharedPages&, const SharedPages&);
     [[nodiscard]] static GuestSurfaceWriteTracker* shared_page_tracker(
         const SharedPages& surface);
     [[nodiscard]] static SurfacePublicationGate* shared_page_publication_gate(const SharedPages& surface);

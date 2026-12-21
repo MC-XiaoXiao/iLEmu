@@ -436,8 +436,7 @@ bool SurfaceStore::pin_shared_argb_access(const SharedPages& surface, SurfaceCpu
     return true;
 }
 
-namespace {
-bool valid_shared_argb(const SurfaceStore::SharedPages& surface)
+bool SurfaceStore::valid_shared_argb(const SharedPages& surface)
 {
     const auto& metadata = surface.mapping.metadata;
     const auto row_bytes = std::uint64_t { metadata.width } * 4U;
@@ -447,9 +446,9 @@ bool valid_shared_argb(const SurfaceStore::SharedPages& surface)
             metadata.allocation_size &&
         surface.data_offset <= surface.mapping.mapping_size &&
         metadata.allocation_size <= surface.mapping.mapping_size - surface.data_offset &&
+        surface.mapping.mapping_size % guest_memory_page_size == 0 &&
         surface.pages.size() == surface.mapping.mapping_size / guest_memory_page_size;
 }
-} // namespace
 
 namespace {
     struct PublishedFrameCache {
@@ -474,6 +473,18 @@ namespace {
         return *cache;
     }
 } // namespace
+
+bool SurfaceStore::same_argb_backing(const SharedPages& a, const SharedPages& b)
+{
+    const auto& x = a.mapping.metadata;
+    const auto& y = b.mapping.metadata;
+    auto* gate = shared_page_publication_gate(a);
+    return gate && gate == shared_page_publication_gate(b) &&
+        valid_shared_argb(a) && valid_shared_argb(b) && x.width == y.width &&
+        x.height == y.height && x.pixel_format == y.pixel_format &&
+        x.bytes_per_row == y.bytes_per_row && a.data_offset == b.data_offset &&
+        (&a == &b || a.pages == b.pages);
+}
 
 void SurfaceStore::cache_published_argb_frame(const SharedPages& surface,
     std::uint64_t generation, std::shared_ptr<const DisplayFrame> frame)

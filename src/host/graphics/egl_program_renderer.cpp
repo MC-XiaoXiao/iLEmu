@@ -20,6 +20,7 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <GLES3/gl3.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -287,6 +288,47 @@ namespace {
         return display;
     }
 
+    // One root per executor. Direct callers retain independent namespaces.
+    struct ShareGroup {
+        std::shared_ptr<EglDisplayOwner> owner;
+        EGLContext root;
+        ShareGroup(std::shared_ptr<EglDisplayOwner> display, const EGLint* attributes)
+            : owner(std::move(display)), root(eglCreateContext(owner->display,
+                  owner->config, EGL_NO_CONTEXT, attributes)) {}
+        ~ShareGroup()
+        {
+            if (root != EGL_NO_CONTEXT)
+                eglDestroyContext(owner->display, root);
+        }
+    };
+
+    struct SamplingApi {
+        PFNGLFENCESYNCPROC fence {};
+        PFNGLWAITSYNCPROC wait {};
+        PFNGLDELETESYNCPROC release {};
+        PFNGLGENSAMPLERSPROC generate {};
+        PFNGLBINDSAMPLERPROC bind {};
+        PFNGLSAMPLERPARAMETERIPROC parameter {};
+        PFNGLDELETESAMPLERSPROC destroy {};
+
+        bool samplers() const { return generate && bind && parameter && destroy; }
+        bool cross_context() const { return samplers() && fence && wait && release; }
+
+        void load()
+        {
+            const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+            if (!version || !std::string_view(version).starts_with("OpenGL ES 3."))
+                return;
+            fence = reinterpret_cast<decltype(fence)>(eglGetProcAddress("glFenceSync"));
+            wait = reinterpret_cast<decltype(wait)>(eglGetProcAddress("glWaitSync"));
+            release = reinterpret_cast<decltype(release)>(eglGetProcAddress("glDeleteSync"));
+            generate = reinterpret_cast<decltype(generate)>(eglGetProcAddress("glGenSamplers"));
+            bind = reinterpret_cast<decltype(bind)>(eglGetProcAddress("glBindSampler"));
+            parameter = reinterpret_cast<decltype(parameter)>(eglGetProcAddress("glSamplerParameteri"));
+            destroy = reinterpret_cast<decltype(destroy)>(eglGetProcAddress("glDeleteSamplers"));
+        }
+    };
+
     class EglProgramRenderer final : public GlesProgramRenderer, public GlesDeferredCpuRenderer
 #if defined(__linux__) && !defined(__ANDROID__)
         , public GlesPrivateTargetReuse
@@ -313,7 +355,14 @@ namespace {
             HostRectangle area; // GL coordinates until readback finishes.
             bool poisoned { };
         };
+        struct Export final : GlesDeferredTexture {
+            EglProgramRenderer* owner {};
+            GLuint color {};
+            GLsync reader {};
+            bool orphan {};
+        };
         struct Target {
+            std::shared_ptr<Export> exported;
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
             std::uint64_t depth_generation {
@@ -387,8 +436,24 @@ namespace {
                 context_attributes.push_back(EGL_NONE);
                 const EGLint surface_attributes[] { EGL_WIDTH, 1, EGL_HEIGHT, 1,
                     EGL_NONE };
-                context_ = eglCreateContext(display_, display_owner_->config,
-                    EGL_NO_CONTEXT, context_attributes.data());
+                if (gles_on_program_executor()) {
+                    static thread_local std::weak_ptr<ShareGroup> current;
+                    group_ = current.lock();
+                    if (!group_) {
+                        group_ = std::make_shared<ShareGroup>(display_owner_, context_attributes.data());
+                        current = group_;
+                    }
+                    if (group_->root != EGL_NO_CONTEXT)
+                        context_ = eglCreateContext(display_, display_owner_->config,
+                            group_->root, context_attributes.data());
+                    if (context_ == EGL_NO_CONTEXT) {
+                        group_.reset();
+                        eglGetError();
+                    }
+                }
+                if (context_ == EGL_NO_CONTEXT)
+                    context_ = eglCreateContext(display_, display_owner_->config,
+                        EGL_NO_CONTEXT, context_attributes.data());
                 surface_ = eglCreatePbufferSurface(
                     display_, display_owner_->config, surface_attributes);
                 if (context_ == EGL_NO_CONTEXT || surface_ == EGL_NO_SURFACE)
@@ -400,6 +465,7 @@ namespace {
                     throw std::runtime_error {
                         "cannot bind host GLES context"
                     };
+                sampling_.load();
                 const auto* renderer = glGetString(GL_RENDERER);
                 name_ = renderer ? reinterpret_cast<const char*>(renderer)
                                  : "host GLES2";
@@ -467,6 +533,9 @@ namespace {
                     static_cast<void>(key);
                     destroy(target);
                 }
+                collect_exports();
+                if (sampling_.samplers())
+                    sampling_.destroy(static_cast<GLsizei>(samplers_.size()), samplers_.data());
                 glDeleteBuffers(1, &attribute_buffer_);
                 glDeleteBuffers(1, &index_buffer_);
                 eglMakeCurrent(
@@ -753,6 +822,37 @@ namespace {
             return result;
         }
 
+        std::shared_ptr<GlesDeferredTexture> lease_texture(
+            const GlesDeferredCpuRenderer& consumer, GlesRenderTargetKey key,
+            std::uint64_t sequence, std::uint32_t width, std::uint32_t height,
+            bool inverted, const GlesProgramDraw& draw) override
+        {
+            const auto* other = dynamic_cast<const EglProgramRenderer*>(&consumer);
+            if (!other || !dedicated_thread_ || !other->dedicated_thread_ ||
+                (other != this && (!group_ || group_ != other->group_ ||
+                    !sampling_.cross_context() || !other->sampling_.cross_context())))
+                return {};
+            const std::lock_guard lock(mutex_);
+            if (!deferred_cpu_ || deferred_cpu_->poisoned || failed_cpu_draw_ ||
+                deferred_cpu_->target != key || deferred_cpu_->sequence != sequence)
+                return {};
+            auto& target = targets_.at(key);
+            if (!target.color || target.shared_target || target.cpu_frame_sequence != sequence ||
+                target.width != width || target.height != height || target.inverted_vertical != inverted)
+                return {};
+            // Deferred admission requires either a full baseline upload or an
+            // exact predecessor. The dirty rectangle limits only CPU scatter.
+            if (!target.exported) {
+                target.exported = std::make_shared<Export>();
+                target.exported->owner = this;
+                target.exported->color = target.color;
+            }
+            if (!sampling_.samplers() && std::ranges::any_of(draw.deferred_samples,
+                    [&](const auto& sample) { return sample.texture == target.exported; }))
+                return {};
+            return target.exported;
+        }
+
         bool draw_impl(const DisplayFrame& frame, GlesRenderTargetKey key,
             const GlesProgramDraw& draw, std::uint32_t mode,
             const GlesRasterState& state,
@@ -768,6 +868,7 @@ namespace {
             Binding binding { *this };
             if (!binding)
                 return false;
+            collect_exports();
             const auto program = programs_.find(draw.program);
             if (program == programs_.end() || !draw.state ||
                 (!frame.pixels.empty() &&
@@ -825,6 +926,8 @@ namespace {
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
             auto& target = targets_[key];
+            if (target.exported && !prepare_write(target))
+                return false;
             const bool replaced =
                 target.width != frame.width || target.height != frame.height;
             bool reuse_input = false;
@@ -1050,7 +1153,13 @@ namespace {
             if (!draw.resident_samples.empty())
                 return false;
 #endif
+            SampleBindings bindings { *this, draw };
+            if (!bindings.bind())
+                return false;
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
+                if (std::ranges::find(draw.deferred_samples, unit,
+                        &GlesProgramDraw::DeferredSample::unit) != draw.deferred_samples.end())
+                    continue;
                 if (std::ranges::find(draw.resident_samples, unit,
                         &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end())
                     continue;
@@ -1152,6 +1261,7 @@ namespace {
                 offset = (offset + bytes.size() + 3U) & ~std::size_t { 3U };
             }
             enabled_vertex_arrays_ = enabled_arrays;
+            bindings.issued = true;
             if (program->second.fetch_sampler >= 0) {
                 glUniform1i(program->second.fetch_sampler, fetch_texture_unit_);
                 glUniform2f(program->second.fetch_inverse_size,
@@ -1173,7 +1283,7 @@ namespace {
                 glDrawElements(mode, static_cast<GLsizei>(draw.indices.size()),
                     GL_UNSIGNED_SHORT, nullptr);
             }
-            if (glGetError() != GL_NO_ERROR)
+            if (!bindings.finish() || glGetError() != GL_NO_ERROR)
                 return false;
             // Drivers without release control previously submitted every
             // call. Keep their GPU fed without detaching the worker context.
@@ -1376,6 +1486,152 @@ namespace {
         void use_dedicated_thread() override { dedicated_thread_ = true; }
 
     private:
+        // The executor alone touches GL names and fences. The renderer retains
+        // the last reference, even if a prepared packet is cancelled off-thread.
+        void wait_reader(Export& image)
+        {
+            if (image.reader) {
+                sampling_.wait(image.reader, 0, GL_TIMEOUT_IGNORED);
+                sampling_.release(std::exchange(image.reader, nullptr));
+            }
+        }
+
+        void collect_exports()
+        {
+            std::erase_if(retired_, [&](const auto& image) {
+                if (image.use_count() != 1)
+                    return false;
+                wait_reader(*image);
+                glDeleteTextures(1, &image->color);
+                return true;
+            });
+        }
+
+        bool prepare_write(Target& target)
+        {
+            wait_reader(*target.exported);
+            if (target.exported.use_count() == 1 && !target.exported->orphan) {
+                target.exported.reset();
+                return true;
+            }
+            // A prepared reader has not necessarily reached the FIFO yet.
+            // Preserve its exact incarnation, including untouched baseline rows.
+            GLuint fresh {};
+            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+            glGenTextures(1, &fresh);
+            glBindTexture(GL_TEXTURE_2D, fresh);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(texture_format_),
+                static_cast<GLsizei>(target.width), static_cast<GLsizei>(target.height), 0,
+                texture_format_, GL_UNSIGNED_BYTE, nullptr);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                static_cast<GLsizei>(target.width), static_cast<GLsizei>(target.height));
+            if (glGetError() != GL_NO_ERROR) {
+                glDeleteTextures(1, &fresh);
+                return false;
+            }
+            retired_.push_back(std::move(target.exported));
+            target.color = fresh;
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D, fresh, 0);
+            return glGetError() == GL_NO_ERROR;
+        }
+
+        struct SampleBindings {
+            EglProgramRenderer& renderer;
+            const GlesProgramDraw& draw;
+            std::size_t bound {};
+            bool issued {};
+
+            bool bind()
+            {
+                auto& api = renderer.sampling_;
+                for (const auto& sample : draw.deferred_samples) {
+                    auto* image = dynamic_cast<Export*>(sample.texture.get());
+                    if (!image || sample.unit >= draw.textures.size())
+                        return false;
+                    auto& source = *image->owner;
+                    if (&source != &renderer) {
+                        // Fence only on actual cross-context use. Release-none
+                        // contexts require an explicit flush AFTER the fence.
+                        if (!renderer.group_ || renderer.group_ != source.group_ ||
+                            !api.cross_context() || !Binding(source))
+                            return false;
+                        auto ready = api.fence(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        glFlush();
+                        if (!Binding(renderer)) {
+                            if (ready)
+                                api.release(ready);
+                            return false;
+                        }
+                        if (!ready)
+                            return false;
+                        api.wait(ready, 0, GL_TIMEOUT_IGNORED);
+                        api.release(ready);
+                    }
+                    const auto unit = static_cast<GLuint>(sample.unit);
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    glBindTexture(GL_TEXTURE_2D, image->color);
+                    auto& object = renderer.samplers_[unit];
+                    if (api.samplers()) {
+                        if (!object)
+                            api.generate(1, &object);
+                        api.bind(unit, object);
+                    }
+                    ++bound;
+                    const auto set = [&](GLenum name, GLenum value) {
+                        if (api.samplers())
+                            api.parameter(object, name, static_cast<GLint>(value));
+                        else
+                            glTexParameteri(GL_TEXTURE_2D, name, static_cast<GLint>(value));
+                    };
+                    set(GL_TEXTURE_MIN_FILTER, sample.sampler.min_filter);
+                    set(GL_TEXTURE_MAG_FILTER, sample.sampler.mag_filter);
+                    set(GL_TEXTURE_WRAP_S, sample.sampler.wrap_s);
+                    set(GL_TEXTURE_WRAP_T, sample.sampler.wrap_t);
+                }
+                return true;
+            }
+
+            bool finish()
+            {
+                auto& api = renderer.sampling_;
+                bool ok = true;
+                bool flush = false;
+                while (bound) {
+                    const auto& sample = draw.deferred_samples[--bound];
+                    auto& image = static_cast<Export&>(*sample.texture);
+                    const auto unit = static_cast<GLuint>(sample.unit);
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    if (api.samplers()) {
+                        api.bind(unit, 0);
+                    } else {
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                    }
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    if (issued && image.owner != &renderer) {
+                        // Chain readers only after issuing the draw. A failed
+                        // preparation must not lose the previous dependency.
+                        renderer.wait_reader(image);
+                        image.reader = api.fence(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        flush = true;
+                        if (!image.reader) {
+                            image.orphan = true;
+                            ok = false;
+                        }
+                    }
+                }
+                if (flush)
+                    glFlush();
+                return ok;
+            }
+            ~SampleBindings() { finish(); }
+        };
+
         void trim_caches(GlesRenderTargetKey drawing)
         {
             constexpr std::size_t maximum_targets = 8U;
@@ -1417,8 +1673,16 @@ namespace {
             else
                 glDisable(capability);
         }
-        static void destroy(Target& target)
+        void destroy(Target& target)
         {
+            if (target.exported) {
+                wait_reader(*target.exported);
+                if (target.exported.use_count() > 1) {
+                    retired_.push_back(std::move(target.exported));
+                    target.color = 0;
+                }
+                target.exported.reset();
+            }
             target.fetch.release();
             if (target.framebuffer)
                 glDeleteFramebuffers(1, &target.framebuffer);
@@ -1522,6 +1786,10 @@ namespace {
                 break;
             }
         }
+        std::shared_ptr<ShareGroup> group_;
+        SamplingApi sampling_;
+        std::array<GLuint, gles_abi::programmable_texture_unit_count> samplers_ {};
+        std::vector<std::shared_ptr<Export>> retired_;
         std::shared_ptr<EglDisplayOwner> display_owner_;
         EGLDisplay display_ { EGL_NO_DISPLAY };
         EGLContext context_ { EGL_NO_CONTEXT };

@@ -23,6 +23,7 @@ namespace {
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
     std::atomic_uint64_t completion_generation { 1 };
+    thread_local bool on_program_executor {};
     thread_local std::uint64_t executing_work_sequence { };
     std::mutex wake_mutex;
     std::condition_variable host_activity;
@@ -315,6 +316,7 @@ namespace {
             // Driver/display initialization can take several display periods.
             // Do it with the first host graphics work, before a Guest shader
             // call has to wait for it. Reuse the same factory and worker.
+            on_program_executor = true;
             startup_renderer_ = create_gles_program_renderer(nullptr);
             for (;;) {
                 Command command;
@@ -561,6 +563,7 @@ namespace {
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
+        add(sizeof(GlesProgramDraw::DeferredSample), draw.deferred_samples.size());
         add(sizeof(GlesProgramDraw::ResidentSample), draw.resident_samples.size());
         add(sizeof(std::uint16_t), draw.indices.size());
         for (const auto& attribute : draw.attributes) {
@@ -739,6 +742,11 @@ std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
         0, std::move(execute), 0, std::move(surface));
 }
 
+bool gles_on_program_executor() noexcept
+{
+    return on_program_executor;
+}
+
 std::uint64_t gles_executing_work_sequence()
 {
     return executing_work_sequence;
@@ -845,6 +853,24 @@ bool GlesProgramWorker::supports_deferred_cpu_draws() const noexcept
     // Initialization publishes the backend once before the serial core calls
     // complete_initialization. Different backend types keep their old path.
     return state_->initialized && state_->backend->deferred_cpu;
+}
+
+bool GlesProgramWorker::sample_deferred(GlesProgramDraw& draw, std::size_t unit,
+    GlesSamplerState sampler, const GlesProgramWorker& producer, GlesRenderTargetKey key,
+    std::uint64_t sequence, std::uint32_t width, std::uint32_t height, bool inverted) const
+{
+    if (unit >= draw.textures.size() || !sequence || !supports_deferred_cpu_draws() ||
+        !producer.supports_deferred_cpu_draws() || state_->executor != producer.state_->executor ||
+        (sampler.min_filter != gles_abi::nearest && sampler.min_filter != gles_abi::linear) ||
+        sampler.max_anisotropy != 1.0F)
+        return false;
+    const auto& backend = producer.state_->backend;
+    auto lease = backend->deferred_cpu->lease_texture(*state_->backend->deferred_cpu,
+        key, sequence, width, height, inverted, draw);
+    if (!lease)
+        return false;
+    draw.deferred_samples.push_back({ unit, sampler, backend, std::move(lease) });
+    return true;
 }
 
 bool GlesProgramWorker::shares_target_with(const GlesRenderer& renderer) const

@@ -103,6 +103,14 @@ public:
         return Draw(this, inherited);
     }
 
+    // A GPU sampler can retain an immutable attachment without consuming
+    // the CPU callback. The caller also validates its exact FIFO sequence.
+    [[nodiscard]] bool pending_for(Key key)
+    {
+        const std::lock_guard lock(mutex_);
+        return state_ == State::Pending && key_ == key;
+    }
+
     // A CPU observer must hold no physical page locks. It holds its access pin
     // through the actual bytes/seed/backing operation. One observer drains
     // the latest accepted publication while the others wait for the result.

@@ -33,6 +33,10 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
     const SurfacePublicationGate::Publication& authority, bool* cleanup_failed = nullptr,
     std::uint64_t* published_sequence = nullptr)
 {
+    // Multiple workers may be pending, but the FIFO reserves one emergency
+    // readback/discard slot. Release its result before admitting another.
+    static std::mutex drain_mutex;
+    const std::lock_guard lock(drain_mutex);
     if (published_sequence)
         *published_sequence = 0;
     wait_for_lazy_ticket(*receipt.ticket->completion);
@@ -66,6 +70,14 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
             wait_for_lazy_ticket(*ticket->completion);
     } catch (...) {
     }
+    // A completed FIFO closure can briefly retain the result after waking
+    // us. Return the emergency credit explicitly before unlocking the drain.
+    auto credit = ticket ? std::exchange(ticket->completion->release_credit, {})
+                         : std::function<void()> {};
+    struct Release {
+        std::function<void()>& credit;
+        ~Release() { if (credit) credit(); }
+    } release { credit };
     if (!ticket || !ticket->completion->succeeded()) {
         ticket.reset();
         return discard(sequence);

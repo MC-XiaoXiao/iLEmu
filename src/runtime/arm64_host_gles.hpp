@@ -126,6 +126,10 @@ private:
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
         bool sampled_iosurface_inverted { };
+        // IOSurface pages are authoritative. A HostSurface is optional until
+        // an ordinary CPU publication needs to retain a baseline.
+        [[nodiscard]] bool has_color() const { return target || iosurface.has_value(); }
+        [[nodiscard]] bool ensure_publication_target();
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
@@ -215,7 +219,8 @@ private:
         Context&, std::uint32_t target);
     [[nodiscard]] std::shared_ptr<Storage> make_storage(
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
-        std::span<const std::uint32_t> pixels = {}) const;
+        std::span<const std::uint32_t> pixels = {},
+        std::optional<SurfaceStore::SharedPages> shared = {}) const;
     [[nodiscard]] static std::optional<std::size_t> texture_binding(std::uint32_t target);
     static void set_texture_parameter(Context&, Texture&, std::uint32_t parameter,
         std::uint32_t value);
@@ -238,7 +243,9 @@ private:
     struct LazySharedStream;
     [[nodiscard]] static LazySharedStream& lazy_shared_stream();
     [[nodiscard]] static bool drain_lazy_shared(
-        const Storage* drawing_target, const Context* observing_context = nullptr, bool failed_only = false);
+        const Storage* drawing_target, const Context* observing_context = nullptr,
+        bool failed_only = false, const GlesProgramWorker* worker = nullptr);
+    static bool set_image_orientation(const std::shared_ptr<Storage>&, bool inverted);
     static bool publish_image(const std::shared_ptr<Storage>&);
     static bool publish_context(const Context&, bool failed_only = false);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);

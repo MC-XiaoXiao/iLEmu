@@ -27,7 +27,19 @@ class GlesResourceStore;
 
 // Guest memory and object names are decoded before crossing this boundary.
 // The host compiler executes GLSL; no host API is exposed to the guest kernel.
+struct GlesDeferredTexture {
+    virtual ~GlesDeferredTexture() = default;
+};
+
 struct GlesProgramDraw {
+    struct DeferredSample {
+        std::size_t unit;
+        GlesSamplerState sampler;
+        // Retain the executor-owned producer until after the texture lease.
+        std::shared_ptr<const void> producer;
+        std::shared_ptr<GlesDeferredTexture> texture;
+    };
+    std::vector<DeferredSample> deferred_samples;
     // Host-only references. The FIFO resolves the exact publication or
     // captures a synchronized GPU snapshot before issuing the draw.
     struct ResidentSample {
@@ -160,6 +172,10 @@ enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn };
 class GlesDeferredCpuRenderer {
 public:
     virtual ~GlesDeferredCpuRenderer() = default;
+    // Metadata only. Called off the FIFO, with no GL calls or CPU observation.
+    virtual std::shared_ptr<GlesDeferredTexture> lease_texture(
+        const GlesDeferredCpuRenderer&, GlesRenderTargetKey, std::uint64_t,
+        std::uint32_t, std::uint32_t, bool, const GlesProgramDraw&) { return {}; }
     [[nodiscard]] virtual GlesDeferredDrawStatus draw_deferred_cpu(
         const DisplayFrame& frame, GlesRenderTargetKey target,
         const GlesProgramDraw& draw, std::uint32_t mode,
@@ -245,6 +261,7 @@ template <typename Value> struct GlesValueResult {
     std::shared_ptr<HostSurface> surface,
     std::function<bool(DisplayFrame&)> execute);
 // Zero outside host work. This is an execution identity, not GPU completion.
+[[nodiscard]] bool gles_on_program_executor() noexcept;
 [[nodiscard]] std::uint64_t gles_executing_work_sequence();
 [[nodiscard]] bool gles_host_work_capacity(
     std::size_t result_bytes, std::size_t command_bytes = 0);
@@ -365,7 +382,11 @@ public:
     // have changed native pixels and must never be replayed through fallback.
     [[nodiscard]] std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
     enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw);
-    // One process-wide deferred batch owns the emergency drain credit.
+    [[nodiscard]] bool sample_deferred(GlesProgramDraw& draw, std::size_t unit,
+        GlesSamplerState sampler, const GlesProgramWorker& producer,
+        GlesRenderTargetKey key, std::uint64_t sequence, std::uint32_t width,
+        std::uint32_t height, bool inverted) const;
+    // Deferred drains serialize access to the emergency credit.
     // Results own pixels in completion->frame and their CPU rectangle in value.
     [[nodiscard]] std::shared_ptr<GlesValueResult<HostRectangle>>
     enqueue_deferred_cpu_readback(GlesRenderTargetKey target, std::uint64_t sequence,

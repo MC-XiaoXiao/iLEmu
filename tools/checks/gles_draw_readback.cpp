@@ -122,6 +122,18 @@ void check_shared_surface_rows()
             require(page->enable_shared_write_tracking(), "surface page was already tracked");
             page->bytes.fill(untouched);
         }
+        auto malformed = surface;
+        malformed.mapping.metadata.bytes_per_row = width * 4 - 1;
+        require(!SurfaceStore::valid_shared_argb(malformed), "accepted a short IOSurface pitch");
+        malformed = surface;
+        malformed.mapping.metadata.allocation_size = (height - 1) * pitch + width * 4 - 1;
+        require(!SurfaceStore::valid_shared_argb(malformed), "accepted a truncated IOSurface");
+        malformed = surface;
+        malformed.data_offset = 2 * page_size - 1;
+        require(!SurfaceStore::valid_shared_argb(malformed), "accepted invalid IOSurface offset");
+        malformed = surface;
+        malformed.pages.pop_back();
+        require(!SurfaceStore::valid_shared_argb(malformed), "accepted missing IOSurface pages");
         const auto& second_page = *surface.pages[1];
         const auto touched = second_page.reservation_identity(0);
         const auto untouched_reservation = second_page.reservation_identity(page_size - 1);
@@ -601,7 +613,13 @@ public:
     }
     bool draw(DisplayFrame&, GlesRenderTargetKey, std::span<const GlesRasterVertex>,
         std::uint32_t, const GlesRasterState&) override { return false; }
-    bool flush(GlesRenderTargetKey) override { return true; }
+    bool flush(GlesRenderTargetKey target) override
+    {
+        flushed = target;
+        return !fail_flush;
+    }
+    std::optional<GlesRenderTargetKey> flushed;
+    bool fail_flush {};
     bool finish(GlesRenderTargetKey) override { return true; }
     bool synchronize(DisplayFrame& frame, GlesRenderTargetKey,
         std::optional<HostRectangle>*, ReadbackStamp* stamp) override
@@ -1033,6 +1051,7 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
         await(issue->completion);
         return issue;
     };
+    std::shared_ptr<GlesProgramWorker::PreparedDraw> held;
     const auto publish = [&](const auto& frame, std::uint64_t predecessor, HostRectangle expected_roi) {
         const auto generation = tracker->generation();
         auto reservation = gate->try_begin_draw(gate_key,
@@ -1054,6 +1073,25 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
             cache.remember(binding, *published_generation, sequence);
             return true;
         });
+        if (!predecessor) {
+            auto sample = draw;
+            sample.program = 16;
+            sample.attributes.resize(1);
+            sample.attributes.front().location = 0;
+            GlesSamplerState sampler;
+            sampler.min_filter = sampler.mag_filter = gles_abi::nearest;
+            require(!worker->sample_deferred(sample, 0, sampler, *worker, key, sequence + 1,
+                        width, height, inverted) &&
+                    !worker->sample_deferred(sample, 0, sampler, *worker, key, sequence,
+                        width, height, !inverted) &&
+                    worker->sample_deferred(sample, 0, sampler, *worker, key, sequence,
+                        width, height, inverted), "lease accepted stale sequence or orientation");
+            auto output = raster;
+            output.scissor_enabled = false;
+            held = worker->prepare_cpu_draw(full_input, { allocate_gles_renderer_owner(), 1 },
+                sample, gles_abi::triangles, output, 0, surfaces);
+            require(bool(held), "prepare held IOSurface packet");
+        }
         require(alias.read32(alias_base).has_value(), "guest alias did not publish the resident draw");
         await(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
         return sequence;
@@ -1067,6 +1105,14 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
     const auto band_y = inverted ? 0U : height / 2;
     const HostRectangle band { 0, static_cast<std::int32_t>(band_y), width, height / 2 };
     const auto second = publish(resident, first, band);
+    // A prepared reader can enter the FIFO after a subsequent producer
+    // submission. Its lease must still name the original full-red image.
+    auto original = worker->enqueue_draw(held, GlesProgramWorker::DrawOutput::CpuFrame);
+    await(original);
+    require(original->frame.pixels == std::vector<std::uint32_t>(width * height, 0xffff0000U),
+        "producer rewrite changed an outstanding texture lease");
+    held.reset();
+    original.reset();
     const auto outside = inverted ? height - 1 : 0;
     const auto verify = [&](std::uint32_t band_color, bool mutated) {
         for (unsigned y = 0; y < height; ++y) {
@@ -1105,6 +1151,11 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
             enqueue(resident, third)->value == GlesDeferredDrawStatus::Rejected,
         "an evicted EGL attachment did not reject its unchanged backing hint");
     verify(0xff00ff00U, true);
+    auto retained = worker->enqueue_draw(held, GlesProgramWorker::DrawOutput::CpuFrame);
+    await(retained);
+    require(retained->frame.pixels == fresh_frame()->pixels,
+        "eviction invalidated a queued texture lease or flipped its untouched rows");
+    held.reset();
     color.value = { 0, 0, 1, 1 };
     const auto fallback = worker->prepare_cpu_draw(fresh_frame(), key, draw,
         gles_abi::triangles, raster, 0, surfaces);
@@ -1118,7 +1169,7 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
     verify(0xff0000ffU, true);
 }
 
-void check_private_egl(const std::shared_ptr<GlesProgramWorker>& worker);
+void check_sampling_egl(const std::shared_ptr<GlesProgramWorker>& worker, bool vulkan);
 
 void check_resident_egl(bool vulkan)
 {
@@ -1131,6 +1182,16 @@ void check_resident_egl(bool vulkan)
     worker->complete_initialization(std::move(init->value));
     init.reset();
     require(worker->supports_deferred_cpu_draws(), "resident fixture requires the EGL deferred renderer");
+    auto copy = worker->enqueue_link(16,
+        "attribute vec2 p; varying highp vec2 uv; void main(){"
+        "gl_Position=vec4(p,0.,1.);uv=p*.5+.5;}",
+        "varying highp vec2 uv; uniform sampler2D t;"
+        "void main(){gl_FragColor=texture2D(t,uv);}", {{"p", 0}});
+    require(bool(copy), "queue eviction sampler");
+    await(copy->completion);
+    require(copy->value.result.linked, "link eviction sampler");
+    worker->record_program(16, true);
+    copy.reset();
     auto link = worker->enqueue_link(17,
         "attribute highp vec4 p; attribute lowp vec4 c; varying lowp vec4 v;"
         "void main(){gl_Position=p;v=c;}",
@@ -1145,8 +1206,9 @@ void check_resident_egl(bool vulkan)
     worker->record_program(17, true);
     check_resident_egl_orientation(worker, program, false);
     check_resident_egl_orientation(worker, program, true);
+    check_sampling_egl(worker, false);
     if (vulkan)
-        check_private_egl(worker);
+        check_sampling_egl(worker, true);
     worker.reset();
     shutdown_gles_program_worker();
     std::cout << "EGL resident full/band, physical aliases, orientations and eviction passed\n";
@@ -1197,15 +1259,19 @@ struct Arm64HostGlesSamplingCheck {
         sample(3, 0xff405060, 0xff102030);
     }
 
-    static void check_private(const std::shared_ptr<GlesProgramWorker>& worker)
+    static void check_sampling(std::shared_ptr<GlesProgramWorker> worker, bool vulkan)
     {
         using namespace gles_abi;
         using Gl = Arm64HostGles::Gl;
-        configure_gles_backend(GlesBackend::Vulkan);
         Arm64HostGles gles;
-        gles.renderer_ = shared_gles_renderer();
-        require(gles.renderer_ && worker->shares_target_with(*gles.renderer_),
-            "private sampler requires matching Vulkan and EGL devices");
+        if (vulkan) {
+            configure_gles_backend(GlesBackend::Vulkan);
+            gles.renderer_ = shared_gles_renderer();
+            require(gles.renderer_ && worker->shares_target_with(*gles.renderer_),
+                "private sampler requires matching Vulkan and EGL devices");
+        } else {
+            gles.renderer_ = std::make_shared<FixedRenderer>(true);
+        }
         Arm64DisplayResources display { { 2, 2 } };
         require(display.allocate_default_surface(), "allocate lazy destination");
         auto& context = gles.contexts_[1];
@@ -1225,7 +1291,8 @@ struct Arm64HostGlesSamplingCheck {
                 "gl_Position=vec4(p,0.,1.);uv=p*.5+.5;}", fragment, {{"p", 0}});
             require(bool(job), "queue private shader");
             await(job->completion);
-            require(job->value.result.linked && group.programs.create_program(name) == name,
+            require(job->value.result.linked && (group.programs.program(name) ||
+                group.programs.create_program(name) == name),
                 "link private shader");
             auto& program = *group.programs.program(name);
             program.linked = true;
@@ -1233,6 +1300,8 @@ struct Arm64HostGlesSamplingCheck {
             program.active_uniforms = job->value.result.active_uniforms;
             worker->record_program(name, true);
         };
+        auto* destination = &display;
+        link(20, "void main(){gl_FragColor=vec4(0.,0.,1.,1.);}");
         link(18, "void main(){gl_FragColor=vec4(1.,0.,0.,1.);}");
         link(19, "varying highp vec2 uv; uniform sampler2D t;"
             "void main(){gl_FragColor=texture2D(t,uv).bgra;}");
@@ -1250,17 +1319,32 @@ struct Arm64HostGlesSamplingCheck {
             texture->storage->internal_format = rgba;
             return texture;
         };
+        const auto attach_surface = [&](Arm64DisplayResources& owner, std::uint32_t target,
+                                        std::uint32_t width = 2) {
+            const std::array<std::uint32_t, 9> words {
+                iokit_abi::mobile_framebuffer_default_surface_id, target, 0, width, 2, 0, 0, 0, 0
+            };
+            require(memory.write(base + 256, std::as_bytes(std::span { words })), "write GLI attachment");
+            return gles.set_integer(memory, context, eagl_gli::iosurface_attachment,
+                base + 256, 1, owner, nullptr);
+        };
+        const auto orient = [&](bool inverted) {
+            require(memory.write32(base + 256, texture_2d) && memory.write32(base + 260, !inverted) &&
+                    !gles.set_integer(memory, context, eagl_gli::iosurface_orientation,
+                        base + 256, 1, display, nullptr), "set GLI texture orientation");
+        };
         auto shared = make(10);
-        shared->storage->iosurface = display.surface_store().shared_pages(
-            iokit_abi::mobile_framebuffer_default_surface_id);
+        source = shared;
+        require(!attach_surface(display, texture_2d) && !shared->storage->target,
+            "attaching A allocated a private CPU frame");
         auto* tracker = SurfaceStore::shared_page_tracker(*shared->storage->iosurface);
         Arm64State cpu;
         gles.gateway_ = 0x40000;
-        const auto issue = [&](Gl op) {
+        const auto issue = [&](Gl op, std::uint32_t expected_error = no_error) {
             gles.operations_[0] = op;
             cpu.pc = gles.gateway_ + 4;
             cpu.x[0] = 1;
-            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display),
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination),
                 "dispatch GL command");
             const auto deadline = std::chrono::steady_clock::now() + 5s;
             while (gles.has_pending_host_call()) {
@@ -1268,7 +1352,7 @@ struct Arm64HostGlesSamplingCheck {
                 require(std::chrono::steady_clock::now() < deadline, "private draw stalled");
                 std::this_thread::yield();
             }
-            require(!context.error, "private GL command failed");
+            require(context.error == expected_error, "unexpected GL command error");
         };
         const auto draw = [&](unsigned program) {
             context.program = program;
@@ -1283,6 +1367,303 @@ struct Arm64HostGlesSamplingCheck {
             issue(Gl::Clear);
         };
         constexpr auto red = 0xffff0000U, blue = 0xff0000ffU;
+        if (!vulkan) {
+            // Independent stores deliberately reuse the same numeric ID.
+            Arm64DisplayResources second { { 2, 2 } }, third { { 2, 2 } };
+            require(second.allocate_default_surface() && third.allocate_default_surface(),
+                "allocate IOSurface consumers");
+            auto b = make(12), c = make(13);
+            source = b;
+            require(!attach_surface(second, texture_2d), "attach B");
+            source = c;
+            require(!attach_surface(third, texture_2d), "attach C");
+            const auto& a = *shared->storage->iosurface;
+            auto* gate = SurfaceStore::shared_page_publication_gate(a);
+            const auto key = shared->storage->key;
+            const auto pending = [&] {
+                return gate->pending_for({ key.owner, key.surface,
+                    reinterpret_cast<std::uintptr_t>(&context) });
+            };
+            const auto verify = [](const auto& texture, unsigned expected) {
+                auto pixels = SurfaceStore::read_shared_argb(*texture->storage->iosurface);
+                if (pixels && *pixels != std::vector<std::uint32_t>(4, expected)) {
+                    std::cerr << "texture " << texture->name << " expected " << std::hex << expected;
+                    for (auto pixel : *pixels)
+                        std::cerr << " " << pixel;
+                    std::cerr << std::dec << "\n";
+                }
+                require(pixels && *pixels == std::vector<std::uint32_t>(4, expected),
+                    "unexpected IOSurface pixels");
+            };
+            const auto producer = worker;
+            const auto render = [&](unsigned program) {
+                destination = &display;
+                group.worker = producer;
+                color = shared;
+                draw(program);
+                require(pending(), "producer failed to defer A");
+            };
+            const auto sample = [&](const auto& output, const auto& consumer, unsigned program = 19) {
+                destination = output == b ? &second : output == c ? &third : &display;
+                group.worker = consumer;
+                color = output;
+                source = shared;
+                draw(program);
+            };
+            group.textures.emplace(shared->name, shared);
+            group.textures.emplace(b->name, b);
+            auto rb = std::make_shared<Arm64HostGles::Renderbuffer>();
+            rb->storage = b->storage;
+            group.renderbuffers.emplace(7, rb);
+            // The producer occupies this worker's deferred slot. The first
+            // ordinary draw to C must create its publication cache on demand.
+            render(18);
+            require(!shared->storage->target && !c->storage->target,
+                "deferred draw or attachment allocated a CPU frame");
+            sample(c, producer);
+            verify(c, blue);
+            require(pending() && c->storage->target, "first ordinary draw lost its publication");
+            verify(shared, red);
+            for (const auto attach : { Gl::FramebufferTexture, Gl::FramebufferRenderbuffer }) {
+                const auto generation = tracker->generation();
+                render(18);
+                destination = &second;
+                cpu.x[1] = framebuffer;
+                cpu.x[2] = 1;
+                issue(Gl::BindFramebuffer);
+                cpu.x[2] = color_attachment0;
+                cpu.x[3] = attach == Gl::FramebufferTexture ? texture_2d : renderbuffer;
+                cpu.x[4] = attach == Gl::FramebufferTexture ? b->name : 7;
+                cpu.x[5] = 0;
+                issue(attach);
+                require(pending() && context.framebuffers.at(1).color_storage() == b->storage,
+                    "replacing the FBO attachment published A or failed to attach B");
+                context.color = 0xff00ff00;
+                cpu.x[1] = color_buffer_bit;
+                issue(Gl::Clear);
+                verify(b, 0xff00ff00);
+                require(pending(), "clearing B published A");
+                cpu.x[1] = texture_2d;
+                cpu.x[2] = shared->name;
+                issue(Gl::BindTexture);
+                cpu.x[2] = texture_min_filter;
+                cpu.x[3] = nearest;
+                issue(Gl::TexParameter);
+                require(pending(), "binding or configuring the sampler published A");
+                draw(19);
+                verify(b, blue);
+                require(pending() && tracker->generation() == generation, "same-worker sampler drained A");
+                verify(shared, red);
+                require(!pending(), "CPU observer did not drain A");
+                context.framebuffers.at(1).color.reset();
+            }
+
+            render(20);
+            const auto before_finish = tracker->generation();
+            issue(Gl::Finish);
+            require(!pending() && tracker->generation() != before_finish, "finish did not publish A");
+            verify(shared, blue);
+
+            std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+            worker = GlesProgramWorker::begin_create(init);
+            require(worker && init, "create second EGL worker");
+            await(init->completion);
+            worker->complete_initialization(std::move(init->value));
+            init.reset();
+            link(19, "varying highp vec2 uv; uniform sampler2D t;"
+                "void main(){gl_FragColor=texture2D(t,uv).bgra;}");
+            // Quantize the half-texel blend to avoid driver-specific rounding of 127.5.
+            link(21, "uniform sampler2D t; void main(){"
+                "gl_FragColor=step(vec4(.25),texture2D(t,vec2(1.,.5)));}");
+            auto view = make(14);
+            for (bool inverted : { false, true }) {
+                source = shared;
+                orient(inverted);
+                const auto generation = tracker->generation();
+                render(18);
+                context.scissor = true;
+                context.scissor_rectangle = { 0, 0, 2, 1 };
+                render(20);
+                context.scissor = false;
+                issue(Gl::Flush);
+
+                group.worker = worker;
+                source = view;
+                require(!attach_surface(display, texture_2d) && !view->storage->target &&
+                        view->storage != shared->storage && pending(),
+                    "attaching the consumer view published A or copied its pixels");
+                // Exercise an actual change even for the default orientation.
+                orient(!inverted);
+                orient(inverted);
+                require(pending() && tracker->generation() == generation,
+                    "consumer orientation drained the producer");
+                destination = &second;
+                color = b;
+                draw(19);
+                require(SurfaceStore::read_shared_argb(*b->storage->iosurface) ==
+                        std::vector<std::uint32_t> { blue, blue, red, red } &&
+                        pending() && tracker->generation() == generation && !view->storage->target,
+                    "attached cross-worker sample lost rows or observed CPU pixels");
+                source = shared;
+                orient(!inverted);
+                require(!pending() && SurfaceStore::read_shared_argb(a) ==
+                        (inverted ? std::vector<std::uint32_t> { blue, blue, red, red }
+                                  : std::vector<std::uint32_t> { red, red, blue, blue }),
+                    "producer orientation did not publish the original row order");
+            }
+
+            // Replacing the only texture reference to a pending producer must
+            // leave its previous storage alive through the gate callback.
+            source = color = view;
+            destination = &display;
+            group.worker = producer;
+            const auto old_key = view->storage->key;
+            draw(18);
+            require(!attach_surface(third, texture_2d) &&
+                    gate->pending_for({ old_key.owner, old_key.surface,
+                        reinterpret_cast<std::uintptr_t>(&context) }),
+                "rebinding a producer drained the old backing");
+            verify(shared, red);
+
+            constexpr auto green = 0xff00ff00U, white = 0xffffffffU, magenta = 0xffff00ffU;
+            const std::array initial { red, green, blue, white };
+            require(SurfaceStore::write_shared_argb(a, initial, { 0, 0, 2, 2 }),
+                "populate CPU-backed A");
+            context.renderbuffer = 7;
+            require(!attach_surface(display, renderbuffer) && !rb->storage->target,
+                "attach CPU-backed renderbuffer");
+            const auto original = rb->storage;
+            require(attach_surface(display, renderbuffer, 3) == 10008 && rb->storage == original,
+                "invalid GLI width did not return bad_value or replaced storage");
+            color.reset();
+            context.framebuffers.at(1).color = rb;
+            cpu.x[1] = cpu.x[2] = 0;
+            cpu.x[3] = cpu.x[4] = 2;
+            cpu.x[5] = rgba;
+            cpu.x[6] = unsigned_byte;
+            cpu.x[7] = base + 128;
+            issue(Gl::ReadPixels);
+            require(memory.read32(base + 128) == red && memory.read32(base + 132) == white &&
+                    memory.read32(base + 136) == blue && memory.read32(base + 140) == green,
+                "ReadPixels lost CPU-backed rows or RGBA byte order");
+            context.scissor = true;
+            context.scissor_rectangle = { 0, 0, 1, 1 };
+            context.color_mask = { true, false, false, false };
+            context.color = red;
+            cpu.x[1] = color_buffer_bit;
+            issue(Gl::Clear);
+            context.color_mask.fill(true);
+            context.scissor = false;
+            require(SurfaceStore::read_shared_argb(a) ==
+                    std::vector<std::uint32_t> { red, green, magenta, white },
+                "masked scissored clear lost CPU-backed channels");
+            context.framebuffers.at(1).color.reset();
+            source = view;
+            require(!attach_surface(display, texture_2d), "attach CPU-populated sampler");
+            color = b;
+            destination = &second;
+            draw(19);
+            require(SurfaceStore::read_shared_argb(*b->storage->iosurface) ==
+                    std::vector<std::uint32_t> { blue, green, magenta, white } &&
+                    !view->storage->target, "CPU sampler read a blank private frame");
+            destination = &display;
+            cpu.sp = base + 64;
+            require(memory.write32(cpu.sp, unsigned_byte) && memory.write64(cpu.sp + 8, base + 128) &&
+                    memory.write32(base + 128, green), "prepare attached texture subimage");
+            cpu.x[1] = texture_2d;
+            cpu.x[2] = cpu.x[3] = cpu.x[4] = 0;
+            cpu.x[5] = cpu.x[6] = 1;
+            cpu.x[7] = rgba;
+            issue(Gl::TexSubImage2D);
+            require(SurfaceStore::read_shared_argb(a) ==
+                    std::vector<std::uint32_t> { red, green, green, white } &&
+                    !view->storage->target, "subimage failed to preserve untouched IOSurface pixels");
+
+            const auto fixed = std::static_pointer_cast<FixedRenderer>(gles.renderer_);
+            const auto before_flush = tracker->generation();
+            render(18);
+            issue(Gl::Flush);
+            require(fixed->flushed == key && pending(), "flush skipped fixed target or published A");
+            sample(b, worker);
+            verify(b, blue);
+            require(pending() && tracker->generation() == before_flush,
+                "cross-worker sampling after flush published A");
+            verify(shared, red);
+            require(!pending(), "post-flush CPU read did not publish A");
+
+            render(20);
+            fixed->fail_flush = true;
+            issue(Gl::Flush, invalid_operation);
+            fixed->fail_flush = false;
+            issue(Gl::GetError);
+            require(cpu.x[0] == invalid_operation, "lost fixed renderer flush error");
+            issue(Gl::GetError);
+            require(cpu.x[0] == no_error && pending(), "flush error repeated or drained A");
+            cpu.x[1] = cpu.x[2] = 0;
+            cpu.x[3] = cpu.x[4] = 1;
+            cpu.x[5] = rgba;
+            cpu.x[6] = unsigned_byte;
+            cpu.x[7] = base + 128;
+            issue(Gl::ReadPixels);
+            require(!pending() && memory.read32(base + 128) == 0xffff0000U,
+                "ReadPixels did not publish blue in RGBA byte order");
+
+            render(18);
+            sample(b, worker);
+            require(pending(), "cross-worker sampler drained A");
+            render(20);
+            verify(b, blue);
+            sample(c, worker);
+            verify(c, red);
+            require(pending(), "second cross-worker sampler drained A");
+            verify(shared, blue);
+
+            constexpr auto alias = 0x30000U;
+            require(memory.map_page_backings(alias, a.pages,
+                MemoryPermission::Read | MemoryPermission::Write), "map sampled alias");
+            render(18);
+            issue(Gl::Flush);
+            require(pending() && memory.read32(alias) == red && !pending(),
+                "guest alias read did not publish the flushed draw");
+            for (const auto& consumer : { producer, worker }) {
+                render(18);
+                for (unsigned y = 0; y < 2; ++y)
+                    require(memory.write64(alias + y * a.mapping.metadata.bytes_per_row,
+                        0xff0000ffff0000ffULL), "write alias blue");
+                sample(b, consumer);
+                verify(b, red);
+                require(!pending(), "alias write left stale pending texture");
+            }
+            render(18);
+            sample(shared, producer);
+            verify(shared, blue);
+
+            render(18);
+            context.scissor = true;
+            context.scissor_rectangle = { 1, 0, 1, 2 };
+            render(20);
+            context.scissor = false;
+            shared->sampler.wrap_s = clamp_to_edge;
+            sample(b, worker, 21);
+            verify(b, blue);
+            shared->sampler.wrap_s = repeat;
+            shared->sampler.min_filter = shared->sampler.mag_filter = linear;
+            sample(c, worker, 21);
+            verify(c, 0xffff00ff);
+            require(pending(), "sampler changes drained A");
+            render(20);
+            require(memory.write32(base + 64, 1), "write framebuffer name");
+            cpu.x[1] = 1;
+            cpu.x[2] = base + 64;
+            issue(Gl::DeleteFramebuffers);
+            require(!context.framebuffer && !context.framebuffers.contains(1) && pending(),
+                "deleting the bound framebuffer published A or left it bound");
+            verify(shared, blue);
+            require(!pending(), "CPU read after FBO deletion did not drain A");
+            require(Arm64HostGles::drain_lazy_shared(), "drain sampled surfaces");
+            std::cout << "EGL direct IOSurface sampling, flush, finish, FBO changes, aliases, feedback and sampler isolation passed\n";
+            return;
+        }
         for (bool inverted : { false, true }) {
             color = shared;
             const auto generation = tracker->generation();
@@ -1584,10 +1965,11 @@ struct Arm64HostGlesSamplingCheck {
 } // namespace ilemu::runtime_detail
 
 namespace {
-void check_private_egl(const std::shared_ptr<GlesProgramWorker>& worker)
+void check_sampling_egl(const std::shared_ptr<GlesProgramWorker>& worker, bool vulkan)
 {
-    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_private(worker);
-    shutdown_gles_renderer();
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_sampling(worker, vulkan);
+    if (vulkan)
+        shutdown_gles_renderer();
 }
 }
 

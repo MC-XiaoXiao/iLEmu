@@ -33,7 +33,7 @@ namespace {
     constexpr auto read_write = MemoryPermission::Read | MemoryPermission::Write;
     constexpr auto read_execute = MemoryPermission::Read | MemoryPermission::Execute;
     constexpr auto host_svc = Arm64HostGles::gateway_svc;
-    constexpr std::uint32_t iosurface_attachment = 0x38e;
+    using eagl_gli::iosurface_attachment;
     constexpr std::uint32_t trap = 0xd4000001U | (host_svc << 5U);
     constexpr std::uint32_t bad_attribute = 10000;
     constexpr std::uint32_t bad_context = 10004;
@@ -144,6 +144,15 @@ namespace {
             static_cast<std::uint32_t>(right - left),
             static_cast<std::uint32_t>(top - bottom) };
     }
+}
+
+bool Arm64HostGles::Storage::ensure_publication_target()
+{
+    if (!target && iosurface) {
+        target = renderer->create_surface(key,
+            { width, height, width * 4U, iosurface->mapping.metadata.pixel_format });
+    }
+    return bool(target);
 }
 
 Arm64HostGles::Storage::~Storage()
@@ -464,9 +473,12 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 cpu.v[0] = { };
             } else {
                 try {
-                    const bool publication_barrier = operation == Gl::Flush || operation == Gl::Finish ||
+                    const bool publication_barrier = operation == Gl::Finish ||
                         (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv);
-                    if (publication_barrier && !publish_context(context->second)) {
+                    // Flush reports prior failures without consuming a healthy
+                    // CPU publication. Cross-context samplers fence the producer.
+                    if ((publication_barrier || operation == Gl::Flush) &&
+                        !publish_context(context->second, /*failed_only=*/operation == Gl::Flush)) {
                         set_error(context->second, gles_abi::invalid_operation);
                         cpu.x[0] = 0;
                         cpu.pc = cpu.x[30];
@@ -798,7 +810,7 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
 
 std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
     std::uint32_t width, std::uint32_t height, std::uint32_t format,
-    std::span<const std::uint32_t> pixels) const
+    std::span<const std::uint32_t> pixels, std::optional<SurfaceStore::SharedPages> shared) const
 {
     if (!width || !height || width > maximum_target_dimension ||
         height > maximum_target_dimension)
@@ -807,10 +819,13 @@ std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
         auto storage = std::make_shared<Storage>();
         storage->renderer = renderer_;
         storage->key = { allocate_gles_renderer_owner(), 1 };
-        storage->target = renderer_->create_surface(storage->key,
-            { width, height, width * 4U, format }, pixels);
-        if (!storage->target)
-            return nullptr;
+        storage->iosurface = std::move(shared);
+        if (!storage->iosurface) {
+            storage->target = renderer_->create_surface(storage->key,
+                { width, height, width * 4U, format }, pixels);
+            if (!storage->target)
+                return nullptr;
+        }
         storage->width = width;
         storage->height = height;
         storage->internal_format = rgba8;
@@ -895,13 +910,7 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
             return bad_address;
         // A zero invert flag puts the GL lower edge on the first surface row.
         const auto inverted_vertical = *invert == 0;
-        if ((*image)->inverted_vertical != inverted_vertical) {
-            if (!publish_image(*image))
-                return bad_renderer;
-            (*image)->inverted_vertical = inverted_vertical;
-            (*image)->sampled_level_revision = 0;
-        }
-        return 0;
+        return set_image_orientation(*image, inverted_vertical) ? 0 : bad_renderer;
     }
     if (parameter != iosurface_attachment)
         return bad_attribute;
@@ -918,17 +927,15 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         return bad_value;
     const auto& info = pages->mapping.metadata;
     if (words[3] != info.width || words[4] != info.height ||
-        !surface_is_32bit(info.pixel_format))
+        !SurfaceStore::valid_shared_argb(*pages) ||
+        std::ranges::any_of(pages->pages, [](const auto& page) { return !page; }))
         return bad_value;
-    if (!publish_image(*image))
-        return bad_renderer;
-    const auto pixels = SurfaceStore::read_shared_argb(*pages);
-    if (!pixels)
-        return bad_value;
-    auto storage = make_storage(info.width, info.height, info.pixel_format, *pixels);
+    // Rebinding replaces the view, not the backing. Any pending producer
+    // retains its old Storage and publication callback until observation.
+    const auto format = info.pixel_format;
+    auto storage = make_storage(words[3], words[4], format, {}, std::move(pages));
     if (!storage)
         return bad_renderer;
-    storage->iosurface = std::move(pages);
     *image = std::move(storage);
     return 0;
 }
@@ -1353,9 +1360,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (!name)
                 return set_error(context, invalid_operation);
             if (operation == Gl::DeleteFramebuffers) {
-                if (const auto it = context.framebuffers.find(*name); it != context.framebuffers.end() &&
-                    !publish_image(it->second.color_storage()))
-                    return set_error(context, invalid_operation);
+                // Pending draws retain their storage independently of FBO
+                // membership, including after detach or framebuffer deletion.
                 context.framebuffers.erase(*name);
                 if (context.framebuffer == *name)
                     context.framebuffer = 0;
@@ -1388,8 +1394,6 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         const auto fb = context.framebuffers.find(context.framebuffer);
         if (fb == context.framebuffers.end())
             return set_error(context, invalid_operation);
-        if (arg(2) == color_attachment0 && !publish_image(fb->second.color_storage()))
-            return set_error(context, invalid_operation);
         auto& attachment = arg(2) == depth_attachment ? fb->second.depth
             : arg(2) == stencil_attachment ? fb->second.stencil : fb->second.color;
         if (arg(4) == 0)
@@ -1419,8 +1423,6 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return set_error(context, invalid_operation);
             texture = found->second;
         }
-        if (!publish_image(fb->second.color_storage()))
-            return set_error(context, invalid_operation);
         fb->second.color.reset();
         fb->second.color_texture = std::move(texture);
         return;
@@ -1601,7 +1603,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     auto status = framebuffer_complete;
     if (!attachments || (!has_color && !attachments->depth && !attachments->stencil)) {
         status = missing_attachment;
-    } else if ((has_color && (!target || !target->target)) || non_color_texture ||
+    } else if ((has_color && (!target || !target->has_color())) || non_color_texture ||
                (attachments->depth && (!depth || !depth->depth)) ||
                (attachments->stencil && (!stencil || !stencil->stencil))) {
         status = framebuffer_incomplete_attachment;
@@ -1621,9 +1623,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     if (operation == Gl::Flush || operation == Gl::Finish) {
-        // Issuing threads resume only after the draw has published its
-        // pixels. Flush or finish the fixed renderer's attached target too.
-        if (target && target->target && !(operation == Gl::Flush ? renderer_->flush(target->key)
+        // Fixed-renderer submissions are independent of deferred EGL draws.
+        if (target && target->has_color() && !(operation == Gl::Flush ? renderer_->flush(target->key)
                                                : renderer_->finish(target->key)))
             set_error(context, invalid_operation);
         return;
@@ -1690,6 +1691,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (std::ranges::all_of(
                     context.color_mask, [](bool bit) { return bit; })) {
                 if (target->iosurface) {
+                    if (!target->ensure_publication_target())
+                        return set_error(context, out_of_memory);
                     const auto& shared = *target->iosurface;
                     SurfaceCpuAccessSet access;
                     if (!SurfaceStore::pin_shared_argb_access(shared, access))
@@ -1753,7 +1756,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     static_cast<std::int32_t>(area.height) };
                 clear_gles_frame(
                     frame, context.color, context.color_mask, box, true);
-                target->target->replace_cpu(frame.pixels);
+                if (!target->iosurface)
+                    target->target->replace_cpu(frame.pixels);
             }
             if (target->iosurface &&
                 !display.write_retained_surface_argb(
