@@ -201,7 +201,7 @@ public:
             base % page_size || !limit || limit % page_size)
             return {};
         const auto* file = memory_.find_file_mapping_locked(base);
-        if (!file || file->mode != PageMappingMode::CopyOnWrite || file->transform ||
+        if (!file || file->mode != PageMappingMode::CopyOnWrite ||
             file->needs_copy || !file->backing || file->backing->immutable_snapshot)
             return {};
         const auto& view = file->backing->immutable_file_view;
@@ -209,7 +209,19 @@ public:
             return {};
         const auto start = std::prev(memory_.file_mappings_.upper_bound(base))->first;
         const auto flags = memory_.page_permission_locked(base / page_size);
-        const unsigned permissions = flags & 7U;
+        unsigned permissions = flags & 7U;
+        FilePageTransform::Window transformed;
+        if (file->transform) {
+            // A COW data interval can advertise guest RW, but the runner
+            // must fault back to the normal write lease on its first store.
+            if (access != execution::NativeAccess::Read ||
+                (permissions != 1U && permissions != 3U))
+                return {};
+            transformed = file->transform->read_window(*view, file->file_offset + (base - start));
+            if (!transformed.bytes)
+                return {};
+            permissions = 1U;
+        }
         if (!(permissions & unsigned(access)) ||
             (permissions != 1U && permissions != 5U))
             return {};
@@ -226,10 +238,16 @@ public:
                 (memory_.native_release_store_ &&
                  native_page_base(memory_.native_release_store_->entry) == va))
                 return false;
+            if (transformed.bytes && (offset < transformed.offset ||
+                    offset - transformed.offset + page_size > transformed.size))
+                return false;
             const auto* page = memory_.find_page_locked(va);
             return !page || (!page->instructions && page->file_cached && page->backing &&
                 !has_writable_aliases(*page) && !page->write_generation &&
-                page->backing->bytes().data() == view->bytes().data() + offset);
+                (transformed.bytes
+                    ? std::memcmp(page->backing->bytes().data(),
+                          transformed.bytes.get() + (offset - transformed.offset), page_size) == 0
+                    : page->backing->bytes().data() == view->bytes().data() + offset));
         };
         if (!eligible(base))
             return {};
@@ -243,6 +261,12 @@ public:
         for (auto va = first; va < end; va += page_size)
             memory_.native_write_tracked_pages_.insert(va);
         const auto offset = file->file_offset + (first - start);
+        if (transformed.bytes) {
+            const auto relative = offset - transformed.offset;
+            return ImmutableExtent { { transformed.bytes, transformed.bytes.get() + relative },
+                transformed.descriptor, first, end - first, permissions,
+                static_cast<std::uint32_t>(relative / page_size) };
+        }
         return ImmutableExtent { { view, view->bytes().data() + offset },
             view->read_only_descriptor(), first, end - first, permissions,
             static_cast<std::uint32_t>(offset / page_size) };

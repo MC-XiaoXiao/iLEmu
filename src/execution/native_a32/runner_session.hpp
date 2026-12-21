@@ -528,6 +528,27 @@ public:
                 }
             }
         }
+        if (access == NativeAccess::Write) {
+            // Revoke only the faulting page. Both neighbours retain the
+            // original pin and protection, including across a COW detach.
+            if (auto* extent = extent_at(base)) {
+                const auto after = base + ILEMU_A32_PAGE_SIZE;
+                if (after < extent->end()) {
+                    auto tail = *extent;
+                    const auto skip = after - extent->base;
+                    tail.base = after;
+                    tail.size -= skip;
+                    tail.offset_pages += skip / ILEMU_A32_PAGE_SIZE;
+                    tail.bytes = { extent->bytes, extent->bytes.get() + skip };
+                    extents_.emplace(after, std::move(tail));
+                }
+                runner.unmap(base);
+                if (base == extent->base)
+                    extents_.erase(base);
+                else
+                    extent->size = base - extent->base;
+            }
+        }
         auto result = memory.snapshot_page(address, access);
         if (result.incompatibility)
             throw std::runtime_error(
@@ -956,9 +977,9 @@ public:
 
 private:
     static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;
-    // Short-lived pages often get written twice during initialization.
-    // Reserve the bounded direct mappings for repeatedly published pages.
-    static constexpr std::uint8_t required_writebacks = 4;
+    // A second publication justifies retiring the duplicate mirror image.
+    // The bounded promotion queue still limits work per refresh.
+    static constexpr std::uint8_t required_writebacks = 2;
 
     // Index file snapshots by their physical identity as well. Keep them
     // after writable aliases of the same backing, out of alias promotion.

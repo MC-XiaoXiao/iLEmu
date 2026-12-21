@@ -122,8 +122,23 @@ int main(int argc, char** argv)
         extent.offset_pages = 0;
         extent.size = 2 * page;
         assert(runner.map_immutable(extent));
-        runner.unmap(base, extent.size);
+        // First COW store replaces only its page, leaving the adjacent
+        // immutable mapping in place and the source bytes unchanged.
+        runner.unmap(base);
+        runner.map_and_push(base, ILEMU_A32_READ | ILEMU_A32_WRITE, code);
+        std::byte original {};
+        assert(pread(reader, &original, 1, 0) == 1 && original == bytes.front());
+        assert(runner.pull(base) == code);
+        try {
+            runner.protect(base + page, ILEMU_A32_READ | ILEMU_A32_WRITE);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EPERM);
+        }
+        runner.unmap(base);
+        runner.unmap(base + page);
         close(reader);
+        std::puts("PASS immutable COW replacement preserves neighbour and file");
         std::puts("PASS immutable RX execution, RO, FD checks, collision and write denial");
     }
     runner.map_and_push(base, ILEMU_A32_READ | ILEMU_A32_EXEC, code);

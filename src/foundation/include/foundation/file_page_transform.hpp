@@ -16,6 +16,16 @@ struct GuestPageBacking;
 class FilePageTransform {
 public:
     virtual ~FilePageTransform() = default;
+    // A read-only window of final bytes for this exact generation.
+    // The pin owns both the mapping and its read-only descriptor.
+    struct Window {
+        std::shared_ptr<const std::byte> bytes;
+        std::uint64_t offset = 0;
+        std::uint32_t size = 0;
+        int descriptor = -1;
+    };
+    virtual Window read_window(const ImmutableFileView&, std::uint64_t) const { return {}; }
+
     // Only exact loader metadata may seed a boot-wide shared region.
     virtual bool matches(std::span<const std::byte>) const { return false; }
     // Return only a fully materialized private page from this exact view

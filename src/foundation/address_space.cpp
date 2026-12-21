@@ -3924,6 +3924,21 @@ void AddressSpace::set_page_permissions_locked(
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
         auto& chunk = page_permissions_[chunk_index];
+        if (chunk_end == page_permission_chunk_size && permission_bits(permissions) < 8) {
+            // Large cache mappings repeat the same complete chunks in
+            // every process. The permanent owner forces COW on partial edits.
+            static const auto uniform = [] {
+                std::array<std::shared_ptr<PagePermissionChunk>, 8> chunks;
+                for (unsigned i = 0; i < chunks.size(); ++i) {
+                    chunks[i] = std::make_shared<PagePermissionChunk>();
+                    chunks[i]->fill(static_cast<std::uint8_t>(mapped_page_flag | i));
+                }
+                return chunks;
+            }();
+            chunk = uniform[permission_bits(permissions)];
+            page += chunk_end;
+            continue;
+        }
         if (!chunk) {
             chunk = std::make_shared<PagePermissionChunk>();
         } else if (chunk.use_count() != 1) {
@@ -3950,7 +3965,9 @@ void AddressSpace::clear_page_permissions_locked(
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
         auto& chunk = page_permissions_[chunk_index];
-        if (chunk) {
+        if (chunk_end == page_permission_chunk_size) {
+            chunk.reset();
+        } else if (chunk) {
             if (chunk.use_count() != 1)
                 chunk = std::make_shared<PagePermissionChunk>(*chunk);
             std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),

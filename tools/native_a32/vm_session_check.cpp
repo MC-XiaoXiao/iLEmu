@@ -7,6 +7,10 @@
 #include "foundation/native_canonical_storage.hpp"
 #include "foundation/prepared_file_pages.hpp"
 #include "runner_session.hpp"
+#include "foundation/file_page_transform.hpp"
+#include "../../src/kernel/bsd/vm/shared_region_slide_v2.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -80,7 +84,9 @@ void RunnerClient::unmap(unsigned address, unsigned bytes)
 }
 bool RunnerClient::try_map_and_push(unsigned, unsigned permissions, std::span<const std::byte> data)
 {
-    assert(!(permissions & ILEMU_A32_WRITE));
+    // First store after a shared COW read installs a single private RW/NX page.
+    assert(!(permissions & ILEMU_A32_WRITE) ||
+        (data.size() == page && permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE)));
     pushed = data.size();
     return true;
 }
@@ -219,6 +225,18 @@ int main()
     constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
     constexpr auto anywhere = AddressSpace::AnonymousMappingMode::Anywhere;
     const auto proceed = [] { return StopReason::None; };
+    {
+        AddressSpace x, y;
+        constexpr auto size = AddressSpace::page_permission_chunk_size * page;
+        x.set_page_permissions_locked(size, 2 * size, rw);
+        y.set_page_permissions_locked(size, 2 * size, rw);
+        assert(x.page_permissions_[1] == y.page_permissions_[1]);
+        x.clear_page_permissions_locked(size, size + page);
+        assert(x.page_permissions_[1] != y.page_permissions_[1]);
+        assert(!x.page_permission_locked(size / page) && y.page_permission_locked(size / page));
+        y.clear_page_permissions_locked(size, 2 * size);
+        assert(!y.page_permissions_[1] && x.page_permission_locked(size / page + 1));
+    }
     RunnerSession session("test");
     auto find = [&](unsigned address, unsigned size) {
         assert(session.find_anywhere_range(address, size, address + size) == address);
@@ -388,6 +406,20 @@ int main()
             assert(space.map_file(ro, 2 * page, MemoryPermission::Read, file, 0, {}, {}, {}, view));
             return session;
         };
+        constexpr auto slid = ro + 0x100000;
+        constexpr auto meta = slid + 0x100000;
+        assert(first.map_anonymous(meta, page, rw, anywhere));
+        assert(first.write32(meta, 2) && first.write32(meta + 4, page) &&
+            first.write32(meta + 8, 40) && first.write32(meta + 12, 2) &&
+            first.write32(meta + 16, 44) && first.write32(meta + 24, 0xc0000000) &&
+            first.write32(meta + 40, 0x40000000));
+        auto transform = prepare_shared_region_slide_v2(first, 2 * page, 0,
+            0x1000, meta, 44, view);
+        assert(transform);
+        for (auto* space : { &first, &second }) {
+            assert(space->map_file(slid, 2 * page, rw, file, 0, {}, {}, {}, view));
+            assert(space->transform_file_mapping(slid, transform));
+        }
         auto& a = setup(first);
         auto& b = setup(second);
         const std::byte patch { 77 };
@@ -413,6 +445,37 @@ int main()
             assert(b.arm_instruction_at(code + page) == 0x2a2a2a2aU);
             assert(!b.mirror_count() && !second.resident_page_count());
         }
+        {
+            auto lease = first_bridge.acquire_native_memory();
+            assert(!a.load(*lease, slid, NativeAccess::Read));
+            const auto* extent = a.extent_at(slid);
+            assert(extent && extent->size == 2 * page && extent->permissions == 1);
+            assert(extent->bytes.get()[1] == std::byte { 0x3a });
+            assert(extent->bytes.get()[page + 1] == std::byte { 0x2a });
+            assert((fcntl(extent->descriptor, F_GETFL) & O_ACCMODE) == O_RDONLY);
+            struct stat status {};
+            assert(!fstat(extent->descriptor, &status) && !status.st_nlink &&
+                !(status.st_mode & 0222));
+            assert(!a.permits(slid, NativeAccess::Write));
+            assert(!a.load(*lease, slid, NativeAccess::Write));
+            assert(!a.extent_at(slid) && a.permits(slid, NativeAccess::Write));
+            assert(a.pages_.at(slid).dirty);
+            assert(a.extent_at(slid + page) && a.extent_at(slid + page)->offset_pages == 1);
+            assert(a.extent_at(slid + page)->bytes.get()[1] == std::byte { 0x2a });
+            auto bytes = a.pages_.at(slid).bytes.copy();
+            bytes[1] = std::byte { 17 };
+            a.commit_page(*lease, slid, bytes);
+            a.dirty_pages_.clear();
+        }
+        assert(first.read8(slid + 1) == 17 && second.read8(slid + 1) == 0x3a);
+        {
+            auto lease = second_bridge.acquire_native_memory();
+            assert(!b.load(*lease, slid, NativeAccess::Read));
+            assert(b.extent_at(slid) && b.extent_at(slid)->bytes.get()[1] == std::byte { 0x3a });
+        }
+        assert(first.unmap(slid + page, page));
+        assert(second.unmap(slid, 2 * page));
+        std::cout << "PASS read-only slide v2 windows, first write and cross-VM isolation\n";
         assert(first.protect(ro, page, rw));
         assert(first.copy_in(code, { &patch, 1 }));
         {
