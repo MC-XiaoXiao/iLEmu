@@ -159,6 +159,10 @@ namespace {
                 .board_config = "N90AP",
                 .activation_hardware_model = "N90DEV",
                 .model_number = "MC603",
+                .product_id = DeviceIdentity::ProductId {
+                    0x1e, 0xdd, 0x21, 0x60, 0x59, 0x20, 0x2d, 0x7c, 0xf2, 0x6c,
+                    0x0e, 0x50, 0x98, 0x97, 0x7a, 0x6c, 0xf5, 0x44, 0x36, 0xd9
+                },
             },
             .processor = {
                 .soc = "Apple A4 (S5L8930)",
@@ -206,6 +210,10 @@ namespace {
                 .board_config = "N94AP",
                 .activation_hardware_model = "N94DEV",
                 .model_number = "MD235",
+                .product_id = DeviceIdentity::ProductId {
+                    0xc0, 0x79, 0xcf, 0x0f, 0x89, 0x3f, 0xe5, 0x1f, 0x5f, 0xe7,
+                    0xe1, 0x9c, 0xe5, 0xa2, 0x4f, 0x81, 0xcd, 0x85, 0x4a, 0xeb
+                },
             },
             .processor = {
                 .soc = "Apple A5 (S5L8940)",
@@ -258,6 +266,10 @@ namespace {
                 .board_config = "N41AP",
                 .activation_hardware_model = "N41DEV",
                 .model_number = "MD634",
+                .product_id = DeviceIdentity::ProductId {
+                    0x78, 0x6a, 0x8a, 0x7e, 0xdd, 0x3a, 0xf8, 0xec, 0x39, 0x3f,
+                    0x22, 0xeb, 0x40, 0x7b, 0x58, 0x6c, 0xf7, 0xeb, 0xb2, 0xfd
+                },
             },
             .processor = {
                 .soc = "Apple A6 (S5L8950)",
@@ -471,6 +483,10 @@ namespace {
                 .board_config = "K93AP",
                 .activation_hardware_model = "K93DEV",
                 .model_number = "MC770",
+                .product_id = DeviceIdentity::ProductId {
+                    0x83, 0x26, 0x39, 0x82, 0x0b, 0x5d, 0x5d, 0x92, 0xa6, 0x84,
+                    0xbd, 0xc1, 0x5a, 0x97, 0x25, 0xc3, 0xe2, 0x9c, 0xc1, 0x3c
+                },
             },
             .processor = {
                 .soc = "Apple A5 (S5L8940)",

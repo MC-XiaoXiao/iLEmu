@@ -1219,6 +1219,48 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             bsd_success(cpu, 0);
             return;
+        case darwin::fcntl_command::set_no_sigpipe:
+        case darwin::fcntl_command::get_no_sigpipe: {
+            if (shared_state_->darwin_version < DarwinGeneration::Ios5) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
+            // The flag follows the open description through dup and fileports.
+            // On a socket XNU aliases these commands to SO_NOSIGPIPE.
+            const auto duplicate = duplicated_descriptors_.find(fd);
+            const auto target = duplicate == duplicated_descriptors_.end()
+                                    ? fd
+                                    : duplicate->second;
+            const bool set =
+                registers[1] == darwin::fcntl_command::set_no_sigpipe;
+            const bool enabled = registers[2] != 0;
+            if (const auto socket = socket_options_.find(target);
+                socket != socket_options_.end()) {
+                constexpr auto level = darwin::socket::option_level;
+                constexpr auto option = darwin::socket::option_no_sigpipe;
+                if (set) {
+                    SocketOptions::Value value(sizeof(std::uint32_t));
+                    value.front() = enabled ? std::byte { 1 } : std::byte { 0 };
+                    socket->second->update(level, option, std::move(value),
+                        [](const auto&) { return 0U; });
+                }
+                bsd_success(
+                    cpu, !set && socket->second->enabled(level, option));
+            } else if (set) {
+                const auto defaults = virtual_descriptors_.contains(target)
+                                          ? darwin::open_flag::read_write
+                                          : darwin::open_flag::read_only;
+                auto flags =
+                    file_status_flags_.try_emplace(target, defaults).first;
+                flags->second.set_no_sigpipe(enabled);
+                bsd_success(cpu, 0);
+            } else {
+                const auto flags = file_status_flags_.find(target);
+                bsd_success(cpu, flags != file_status_flags_.end() &&
+                                     flags->second.no_sigpipe());
+            }
+            return;
+        }
         case darwin::fcntl_command::get_protection_class_ios4:
         case darwin::fcntl_command::get_protection_class:
         case darwin::fcntl_command::set_protection_class: {

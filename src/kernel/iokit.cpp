@@ -270,6 +270,20 @@ namespace {
         return properties;
     }
 
+    std::uint32_t publish_device_tree_entry_locked(KernelSharedState& state,
+        const std::string& path,
+        std::map<std::string, KernelSharedState::IOKitRegistryProperty>
+            properties)
+    {
+        const auto object = state.allocate_mach_object();
+        static_cast<void>(state.mach_port_objects.create(object));
+        state.mach_queues.try_emplace(object);
+        state.iokit_services.emplace(
+            object, KernelSharedState::IOKitService {
+                        "IORegistryEntry", { }, std::move(properties), path });
+        return object;
+    }
+
     std::string xml_escape(std::span<const std::byte> value)
     {
         std::string escaped;
@@ -1822,19 +1836,27 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     });
             if (service != shared_state.iokit_services.end()) {
                 entry_object = service->first;
+            } else if (path == "IODeviceTree:/product" &&
+                       shared_state.device_product_id) {
+                // MobileGestalt uses this binary ID to select the board's
+                // VirtualAudio routing database, including the input ports.
+                const auto data = std::as_bytes(
+                    std::span { *shared_state.device_product_id });
+                entry_object = publish_device_tree_entry_locked(shared_state,
+                    path,
+                    { { "product-id",
+                        { KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                            { data.begin(), data.end() } } } });
             } else if (path == "IODeviceTree:/arm-io/isp" &&
                        shared_state.camera_profile.back_present) {
                 // MobileGestalt reads four-byte device-tree cells. Host
                 // permissions affect frame delivery, not guest capabilities.
-                entry_object = shared_state.allocate_mach_object();
-                static_cast<void>(shared_state.mach_port_objects.create(entry_object));
-                shared_state.mach_queues.try_emplace(entry_object);
-                shared_state.iokit_services.emplace(entry_object,
-                    KernelSharedState::IOKitService { "IORegistryEntry", {},
-                        { { "camera-rear", uint32_data_property(1) },
-                            { "camera-front", uint32_data_property(
-                                  shared_state.camera_profile.front_present) } },
-                        path });
+                entry_object = publish_device_tree_entry_locked(shared_state,
+                    path,
+                    { { "camera-rear", uint32_data_property(1) },
+                        { "camera-front",
+                            uint32_data_property(
+                                shared_state.camera_profile.front_present) } });
             } else if (path == "IODeviceTree:/chosen") {
                 // MobileGestalt reads an eight-byte CFData here to derive
                 // UniqueDeviceID on newer boards. Keep the virtual chip
@@ -1846,12 +1868,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 properties.emplace("unique-chip-id", KernelSharedState::IOKitRegistryProperty {
                     KernelSharedState::IOKitRegistryProperty::Kind::Data,
                     { digest.begin(), digest.begin() + 8 } });
-                entry_object = shared_state.allocate_mach_object();
-                static_cast<void>(shared_state.mach_port_objects.create(entry_object));
-                shared_state.mach_queues.try_emplace(entry_object);
-                shared_state.iokit_services.emplace(entry_object,
-                    KernelSharedState::IOKitService { "IORegistryEntry", {},
-                        std::move(properties), path });
+                entry_object = publish_device_tree_entry_locked(
+                    shared_state, path, std::move(properties));
             } else {
                 entry_object = resolve_task_name_locked(shared_state, process.pid,
                     process.io_registry_options_port);
