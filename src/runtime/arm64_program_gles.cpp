@@ -49,20 +49,19 @@ namespace {
         return value;
     }
 
-    bool mipmap_complete(const GlesResourceStore::Texture& texture)
+    bool mipmap_complete(const GlesResourceStore::Texture* texture,
+        std::uint32_t width, std::uint32_t height, std::uint32_t format)
     {
-        const auto& base = texture.levels.at(0);
-        if (!std::has_single_bit(base.width) || !std::has_single_bit(base.height))
+        if (!std::has_single_bit(width) || !std::has_single_bit(height))
             return false;
-        auto width = base.width;
-        auto height = base.height;
         for (std::uint32_t level = 1; width > 1 || height > 1; ++level) {
             width = std::max(1U, width / 2U);
             height = std::max(1U, height / 2U);
-            const auto image = texture.levels.find(level);
-            if (image == texture.levels.end() || image->second.width != width ||
-                image->second.height != height ||
-                image->second.internal_format != base.internal_format)
+            if (!texture)
+                return false;
+            const auto image = texture->levels.find(level);
+            if (image == texture->levels.end() || image->second.width != width ||
+                image->second.height != height || image->second.internal_format != format)
                 return false;
         }
         return true;
@@ -322,7 +321,7 @@ std::optional<std::uint32_t> Arm64HostGles::bitmap_row_bytes(
 }
 
 void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
-    Context& context, Gl operation, std::uint32_t thread)
+    Context& context, Gl operation, std::uint32_t thread, Arm64DisplayResources& display)
 {
     using namespace gles_abi;
     auto& group = sharegroups_.at(context.sharegroup);
@@ -352,6 +351,76 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     auto* shader = objects.shader(name);
     auto* program = objects.program(name);
     switch (operation) {
+    case Gl::TexSubImage2D: {
+        if (u(1) != texture_2d)
+            return error(invalid_enum);
+        const auto& texture = context.bindings()[0];
+        const auto level = u(2);
+        if (level >= std::bit_width(maximum_texture_dimension) ||
+            i(3) < 0 || i(4) < 0 || i(5) < 0 || i(6) < 0 ||
+            cpu.sp > AddressSpace64::user_address_end - 16U)
+            return error(invalid_value);
+        if (!texture)
+            return error(invalid_operation);
+        const auto* mip = group.sampled_textures.texture(texture->name);
+        const auto& image = texture->storage;
+        if (level ? !mip || !mip->levels.contains(level) : !image)
+            return error(invalid_operation);
+        const auto width = level ? mip->levels.at(level).width : image->width;
+        const auto height = level ? mip->levels.at(level).height : image->height;
+        const auto format = level ? mip->levels.at(level).internal_format
+            : image->iosurface ? rgba : image->internal_format;
+        if (u(3) + u(5) > width || u(4) + u(6) > height)
+            return error(invalid_value);
+        if (!u(5) || !u(6))
+            return;
+        const auto type = memory.read32(cpu.sp);
+        const auto input = memory.read64(cpu.sp + 8U);
+        if (!type || !input || !*input)
+            return error(invalid_value);
+        std::vector<std::uint32_t> pixels;
+        const auto result = unpack_gles_texture_2d(memory, u(5), u(6), format, u(7),
+            *type, *input, context.unpack, context.unpack_layout_explicit, pixels);
+        if (result != no_error)
+            return error(result);
+        if (level) {
+            const auto previous = mip->levels.at(level).pixels();
+            std::vector<std::uint32_t> updated(previous.begin(), previous.end());
+            for (std::uint32_t row = 0; row < u(6); ++row)
+                std::copy_n(pixels.data() + row * u(5), u(5),
+                    updated.data() + (row + u(4)) * width + u(3));
+            const auto status = group.sampled_textures.define_texture_2d(texture->name,
+                level, format, width, height, std::move(updated));
+            if (status != no_error)
+                return error(status);
+            return;
+        }
+        HostRectangle area { i(3), i(4), u(5), u(6) };
+        if (!image->inverted_vertical) {
+            area.y = static_cast<std::int32_t>(height - u(4) - u(6));
+            for (std::uint32_t row = 0; row < area.height / 2; ++row) {
+                auto* first = pixels.data() + row * area.width;
+                std::swap_ranges(first, first + area.width,
+                    pixels.data() + (area.height - 1 - row) * area.width);
+            }
+        }
+        if (image->iosurface) {
+            if (!display.write_retained_surface_argb(*image->iosurface, pixels, area,
+                    {}, SurfaceStore::ArgbSource::Rectangle))
+                return error(invalid_operation);
+        } else if (width == area.width && height == area.height) {
+            image->target->replace_cpu(std::move(pixels));
+        } else {
+            // Preserve untouched texels when the CPU copy is behind the GPU.
+            if (image->target->generations().gpu_newer()) {
+                const Arm64Timer read { Arm64Phase::Readback, true };
+                if (!renderer_->map_cpu(*image->target, true))
+                    return error(invalid_operation);
+            }
+            image->target->replace_cpu_region(area, pixels);
+        }
+        return;
+    }
     case Gl::TexImage2D: {
         if (u(1) != texture_2d)
             return error(invalid_enum);
@@ -398,6 +467,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                 return error(status);
             return;
         }
+        if (!publish_image(texture->storage))
+            return error(invalid_operation);
         if (pixels.empty()) {
             texture->storage.reset();
             return;
@@ -803,18 +874,47 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
         SurfaceCpuAccessSet access;
         auto* gate = image.iosurface
             ? SurfaceStore::shared_page_publication_gate(*image.iosurface) : nullptr;
-        if (gate && !access.acquire(gate))
+        if (image.iosurface && !SurfaceStore::pin_shared_argb_access(*image.iosurface, access))
             return false;
         auto* tracker = gate ? SurfaceStore::shared_page_tracker(*image.iosurface) : nullptr;
         const auto generation = tracker && tracker->usable() ? tracker->generation() : std::nullopt;
-        const auto publication = tracker ? tracker->publication() : 0;
-        if (generation && level_has_shape() &&
-            image.sampled_iosurface_generation == generation &&
-            image.sampled_iosurface_publication == publication &&
+        const auto publication = image.iosurface
+            ? image.iosurface->mapping.metadata.provenance.publication_sequence : 0;
+        // Wrapped guest buffers can overlap multiple owners. share_pages()
+        // enables physical write counters for every alias, but installing a
+        // new owner tracker would hide writes from the original publication.
+        const auto page_version = [](const auto& page) -> std::optional<std::uint64_t> {
+            if (!page || page->file_backed() || !page->shared_write_tracking_enabled())
+                return std::nullopt;
+            const auto lock = page->lock_instruction_read();
+            if (auto* owner = page->surface_tracker(); owner && !owner->usable())
+                return std::nullopt;
+            return page->shared_write_generation();
+        };
+        const auto pages_current = [&](const auto& stamps) {
+            return image.iosurface && !stamps.empty() &&
+                std::ranges::equal(image.iosurface->pages, stamps,
+                    [&](const auto& page, auto stamp) { return page_version(page) == stamp; });
+        };
+        if (level_has_shape() && image.sampled_iosurface_publication == publication &&
             image.sampled_level_revision == level->second.revision &&
-            image.sampled_iosurface_inverted == image.inverted_vertical)
+            image.sampled_iosurface_inverted == image.inverted_vertical &&
+            (generation ? image.sampled_iosurface_generation == generation
+                        : !tracker && pages_current(image.sampled_page_generations)))
             return true;
 
+        std::vector<std::uint64_t> stamps;
+        if (image.iosurface && !tracker) {
+            stamps.reserve(image.iosurface->pages.size());
+            for (const auto& page : image.iosurface->pages) {
+                const auto version = page_version(page);
+                if (!version) {
+                    stamps.clear();
+                    break;
+                }
+                stamps.push_back(*version);
+            }
+        }
         const Arm64Timer read { Arm64Phase::Readback, true };
         DisplayFrame frame;
         if (image.iosurface) {
@@ -840,8 +940,9 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
             return false;
         // Never stamp a capture spanning an alias write. Private GPU
         // captures still need a current CPU mapping to prove their generation.
-        if (generation && tracker->usable() && tracker->generation() == generation &&
-            tracker->publication() == publication) {
+        if ((generation && tracker->usable() && tracker->generation() == generation &&
+                tracker->publication() == publication) || pages_current(stamps)) {
+            image.sampled_page_generations = std::move(stamps);
             image.sampled_iosurface_generation = generation;
             image.sampled_iosurface_publication = publication;
             image.sampled_level_revision = destination.levels.at(0).revision;
@@ -877,7 +978,7 @@ struct Arm64HostGles::LazySharedBatch {
     const bool inverted;
     std::atomic<std::uint64_t> last_sequence {};
     std::atomic<bool> published {};
-    std::atomic<bool> cleanup_failed {};
+    std::atomic<bool> cleanup_failed {}, publication_failed {};
 };
 
 struct Arm64HostGles::LazySharedStream {
@@ -893,19 +994,37 @@ Arm64HostGles::LazySharedStream& Arm64HostGles::lazy_shared_stream()
     return stream;
 }
 
+bool Arm64HostGles::publish_image(const std::shared_ptr<Storage>& image)
+{
+    if (!image || !image->iosurface)
+        return true;
+    // The physical gates also cover partial wrappers and other GL contexts.
+    SurfaceCpuAccessSet access;
+    return SurfaceStore::pin_shared_argb_access(*image->iosurface, access);
+}
+
+bool Arm64HostGles::publish_context(const Context& context, bool failed_only)
+{
+    return drain_lazy_shared(nullptr, &context, failed_only);
+}
+
 bool Arm64HostGles::drain_lazy_shared()
 {
     return drain_lazy_shared(nullptr);
 }
 
 bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
-    const Context* observing_context)
+    const Context* observing_context, bool failed_only)
 {
     auto& stream = lazy_shared_stream();
     const std::lock_guard lock(stream.mutex);
-    if (!stream.active)
+    if (!stream.active || (observing_context && stream.active->context != observing_context) ||
+        (failed_only && !stream.active->publication_failed.load(std::memory_order_acquire)))
         return true;
-    const Arm64Timer sync { Arm64Phase::Readback, true };
+    if (stream.active->published.load(std::memory_order_acquire)) {
+        stream.active.reset();
+        return true;
+    }
     const auto current = std::move(stream.active);
     // This callback never reenters the GL runtime or acquires its mutex.
     const auto access = current->gate->cpu_access();
@@ -916,15 +1035,15 @@ bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
         current->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
     // Publication failure is attached to this backing. An unrelated draw
     // must not consume the same error and lose its own command.
-    return (drawing_target && drawing_target != current->storage.get()) ||
-        (observing_context && observing_context != current->context);
+    return drawing_target && drawing_target != current->storage.get();
 }
 
 Arm64HostGles::~Arm64HostGles()
 {
-    static_cast<void>(drain_lazy_shared());
-    for (const auto& [_, context] : contexts_)
+    for (const auto& [_, context] : contexts_) {
+        static_cast<void>(publish_context(context));
         lazy_shared_resident::discard_context(&context);
+    }
 }
 
 void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
@@ -1003,19 +1122,34 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             static_cast<std::size_t>(unit) >= draw.textures.size())
             return set_error(context, invalid_operation);
         const auto index = static_cast<std::size_t>(unit);
-        if (draw.textures[index])
+        if (draw.textures[index] || std::ranges::find(draw.resident_samples, index,
+                &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end())
             continue;
         const auto& texture = context.texture_units[index][0];
-        // QuartzCore also samples the current color attachment. Refresh before
-        // submitting the draw so the sampler sees a snapshot in its own host texture.
-        if (!texture || !refresh_sampled_texture(group, *texture))
+        if (!texture || !texture->storage || !texture->storage->target)
             return set_error(context, invalid_operation);
+        const auto& image = *texture->storage;
         const auto min_filter = texture->sampler.min_filter;
-        if (min_filter == nearest || min_filter == linear ||
-            mipmap_complete(*group.sampled_textures.texture(texture->name)))
-            draw.textures[index] = texture->name;
-        // An incomplete mipmap samples as (0,0,0,1), like the renderer's
-        // default unbound texture. Do not bind an older native incarnation.
+        const bool mipmapped = min_filter != nearest && min_filter != linear;
+        // Validate against the live base image, never a previous incarnation.
+        // An unbound sampler produces opaque black for incomplete mip chains.
+        if (mipmapped && !mipmap_complete(group.sampled_textures.texture(texture->name),
+                image.width, image.height, image.iosurface ? rgba : image.internal_format))
+            continue;
+        if (!image.iosurface && (!mipmapped || (image.width == 1 && image.height == 1)) &&
+            renderer_->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd &&
+            group.worker->shares_target_with(*renderer_) && image.target->work_succeeded()) {
+            const auto versions = image.target->generations();
+            if (versions.gpu_newer()) {
+                draw.resident_samples.push_back({ index, renderer_, image.target,
+                    texture->sampler, image.inverted_vertical, versions.gpu });
+                continue;
+            }
+        }
+        // Complete mip chains still use the multi-level upload path.
+        if (!refresh_sampled_texture(group, *texture))
+            return set_error(context, invalid_operation);
+        draw.textures[index] = texture->name;
     }
     const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
@@ -1175,7 +1309,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         }
     }
     if (!lazy_batch) {
-        if (!drain_lazy_shared(target.get()) ||
+        if ((target->iosurface && !drain_lazy_shared(target.get())) ||
             (!seed && !pin_ordinary_target(ordinary_access)))
             return set_error(context, invalid_operation);
         if (seed) {
@@ -1267,6 +1401,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                                 std::uint64_t published_sequence = 0;
                                 const auto& shared = *active->storage->iosurface;
                                 try {
+                                    const Arm64Timer sync { Arm64Phase::Readback, true };
                                     ok = drain_lazy_shared_draw(*next, *active->worker_owner, key,
                                         shared, width, height, authority, &cleanup_failed,
                                         &published_sequence);
@@ -1293,6 +1428,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                                     }
                                 }
                                 active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
+                                active->publication_failed.store(!ok, std::memory_order_release);
                                 active->published.store(ok, std::memory_order_release);
                                 return ok;
                             };
@@ -1323,7 +1459,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     return true;
                 }
                 if (status == DeferredStatus::Failed) {
-                    static_cast<void>(drain_lazy_shared());
+                    static_cast<void>(publish_context(context));
                     set_error(context, invalid_operation);
                     return true;
                 }

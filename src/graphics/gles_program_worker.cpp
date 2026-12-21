@@ -561,6 +561,7 @@ namespace {
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
+        add(sizeof(GlesProgramDraw::ResidentSample), draw.resident_samples.size());
         add(sizeof(std::uint16_t), draw.indices.size());
         for (const auto& attribute : draw.attributes) {
             add(sizeof(attribute));

@@ -56,12 +56,13 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 18> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 19> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
         "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei", "_glUniform2fv",
-        "_glUniform3fv", "_glBlendColor", "_glUniformMatrix3fv", "_glUniform4f"
+        "_glUniform3fv", "_glBlendColor", "_glUniformMatrix3fv", "_glUniform4f",
+        "_glTexSubImage2D"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -99,7 +100,7 @@ private:
         DisableVertexAttribArray, DrawElements, BlendFunc,
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
         FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
-        PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, Count };
+        PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, TexSubImage2D, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -120,6 +121,7 @@ private:
         std::uint64_t resident_draw_sequence { };
         std::uint64_t sampled_cpu_generation { }, sampled_level_revision { };
         std::optional<std::uint64_t> sampled_iosurface_generation;
+        std::vector<std::uint64_t> sampled_page_generations;
         std::uint64_t sampled_iosurface_publication { };
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
@@ -136,6 +138,10 @@ private:
     struct Framebuffer {
         std::shared_ptr<Renderbuffer> color, depth, stencil;
         std::shared_ptr<Texture> color_texture;
+        [[nodiscard]] std::shared_ptr<Storage> color_storage() const
+        {
+            return color_texture ? color_texture->storage : color ? color->storage : nullptr;
+        }
     };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
@@ -217,7 +223,8 @@ private:
         Arm64DisplayResources&);
     [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);
     void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
-    void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread,
+        Arm64DisplayResources&);
     [[nodiscard]] std::optional<std::uint32_t> bitmap_row_bytes(
         const AddressSpace64&, const Arm64State&, std::uint64_t pixels, std::uint32_t level,
         std::uint32_t width, std::uint32_t height) const;
@@ -231,7 +238,9 @@ private:
     struct LazySharedStream;
     [[nodiscard]] static LazySharedStream& lazy_shared_stream();
     [[nodiscard]] static bool drain_lazy_shared(
-        const Storage* drawing_target, const Context* observing_context = nullptr);
+        const Storage* drawing_target, const Context* observing_context = nullptr, bool failed_only = false);
+    static bool publish_image(const std::shared_ptr<Storage>&);
+    static bool publish_context(const Context&, bool failed_only = false);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);

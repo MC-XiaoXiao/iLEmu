@@ -108,7 +108,7 @@ EglFdProgramTarget::~EglFdProgramTarget()
 std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
     const GlesRenderer& renderer, const HostSurface& surface)
 {
-    if (!reusable_ || !input_->publication_current(renderer, surface))
+    if (!current(renderer, surface))
         return {};
     pin_selected_ = true;
     return input_;

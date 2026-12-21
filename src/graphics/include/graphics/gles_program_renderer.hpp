@@ -7,6 +7,7 @@
 #include "graphics/gles_work_completion.hpp"
 
 #include "graphics/gles_program_state.hpp"
+#include "graphics/gles_sampler_state.hpp"
 #include "graphics/gles_renderer.hpp"
 
 #include <array>
@@ -27,6 +28,17 @@ class GlesResourceStore;
 // Guest memory and object names are decoded before crossing this boundary.
 // The host compiler executes GLSL; no host API is exposed to the guest kernel.
 struct GlesProgramDraw {
+    // Host-only references. The FIFO resolves the exact publication or
+    // captures a synchronized GPU snapshot before issuing the draw.
+    struct ResidentSample {
+        std::size_t unit;
+        std::shared_ptr<GlesRenderer> renderer;
+        std::shared_ptr<HostSurface> surface;
+        GlesSamplerState sampler;
+        bool inverted_vertical;
+        std::uint64_t generation;
+    };
+    std::vector<ResidentSample> resident_samples;
     struct Attribute {
         std::uint32_t location;
         std::uint32_t size { }, type { }, stride { };

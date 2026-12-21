@@ -761,7 +761,9 @@ namespace {
             GlesDeferredDrawStatus* deferred = nullptr)
         {
             std::lock_guard lock { mutex_ };
-            if (failed_cpu_draw_ || (deferred_cpu_ && !deferred))
+            // Independent private passes do not consume or replace the
+            // pending CPU batch. Only its own key requires deferred ordering.
+            if (failed_cpu_draw_ || (deferred_cpu_ && !deferred && deferred_cpu_->target == key))
                 return false;
             Binding binding { *this };
             if (!binding)
@@ -992,7 +994,66 @@ namespace {
                         ? std::span<const float> { uniform.values } : std::span<const float> {};
                 }
             }
+#if defined(__linux__) && !defined(__ANDROID__)
+            struct Snapshot {
+                GLuint color {};
+                std::unique_ptr<EglFdProgramTarget> imported;
+                ~Snapshot() { glDeleteTextures(1, &color); }
+            };
+            std::vector<Snapshot> snapshots(draw.resident_samples.size());
+            for (std::size_t i = 0; i < draw.resident_samples.size(); ++i) {
+                const auto& sample = draw.resident_samples[i];
+                if (sample.unit >= draw.textures.size() || !sample.renderer || !sample.surface ||
+                    sample.surface->pixel_generation() != sample.generation ||
+                    sample.renderer->program_target_identity() != program_target_identity() ||
+                    native_program_target_ != GlesProgramTarget::Api::ExternalMemoryFd)
+                    return false;
+                glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(sample.unit));
+                auto& snapshot = snapshots[i];
+                const auto source = targets_.find(sample.surface->key());
+                auto* fd = source != targets_.end() && source->first != key &&
+                        source->second.inverted_vertical == sample.inverted_vertical
+                    ? dynamic_cast<EglFdProgramTarget*>(source->second.shared_target.get()) : nullptr;
+                // publish() already queued the reacquire wait. Both the FD
+                // blit and the FBO store GL's bottom row at texture row zero.
+                if (fd && fd->current(*sample.renderer, *sample.surface)) {
+                    source->second.last_used = use_sequence_;
+                    glBindTexture(GL_TEXTURE_2D, source->second.color);
+                } else {
+                    glGenTextures(1, &snapshot.color);
+                    glBindTexture(GL_TEXTURE_2D, snapshot.color);
+                    if (sample.surface->key() == key) {
+                        // Feedback must see the pre-draw attachment, including
+                        // a newly imported Vulkan clear or CPU baseline.
+                        if (sample.inverted_vertical != target.inverted_vertical)
+                            return false;
+                        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0,
+                            static_cast<GLsizei>(frame.width), static_cast<GLsizei>(frame.height), 0);
+                    } else {
+                        // Eviction or a newer Vulkan write. Import a distinct
+                        // allocation with its own ready semaphore.
+                        auto capture = sample.renderer->capture_program_target(
+                            sample.surface, sample.inverted_vertical);
+                        if (!capture || capture->identity() != program_target_identity())
+                            return false;
+                        snapshot.imported = std::make_unique<EglFdProgramTarget>(
+                            snapshot.color, std::move(capture));
+                    }
+                }
+                const auto& sampler = sample.sampler;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
+            }
+#else
+            if (!draw.resident_samples.empty())
+                return false;
+#endif
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
+                if (std::ranges::find(draw.resident_samples, unit,
+                        &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end())
+                    continue;
                 glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
                 const auto* texture =
                     state.resources
@@ -1129,7 +1190,7 @@ namespace {
                 target.color_write_bounds = color_bounds(draw, mode, state,
                     *program->second.clip_position, frame, viewport_limit_, projection);
             }
-            trim_caches();
+            trim_caches(key);
             if (deferred) {
                 auto box = state.scissor_enabled ? state.scissor_box :
                     std::array<std::int32_t, 4> { 0, 0,
@@ -1211,7 +1272,7 @@ namespace {
             std::optional<HostRectangle>* region)
         {
             std::lock_guard lock { mutex_ };
-            if (deferred_cpu_ || failed_cpu_draw_)
+            if ((deferred_cpu_ && deferred_cpu_->target == key) || failed_cpu_draw_)
                 return false;
             Binding binding { *this };
             if (!binding)
@@ -1315,13 +1376,17 @@ namespace {
         void use_dedicated_thread() override { dedicated_thread_ = true; }
 
     private:
-        void trim_caches()
+        void trim_caches(GlesRenderTargetKey drawing)
         {
             constexpr std::size_t maximum_targets = 8U;
             constexpr std::size_t texture_budget = 64U * 1024U * 1024U;
             while (targets_.size() > maximum_targets) {
                 auto oldest = targets_.end();
                 for (auto entry = targets_.begin(); entry != targets_.end(); ++entry) {
+                    // A private pass can run between two draws to the pending
+                    // IOSurface. Neither attachment is evictable during that pass.
+                    if (entry->first == drawing || (deferred_cpu_ && deferred_cpu_->target == entry->first))
+                        continue;
 #if defined(__linux__) && !defined(__ANDROID__)
                     const auto* fd = dynamic_cast<const EglFdProgramTarget*>(entry->second.shared_target.get());
                     if (fd && fd->pinned())

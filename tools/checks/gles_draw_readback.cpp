@@ -1032,7 +1032,9 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
     verify(0xff0000ffU, true);
 }
 
-void check_resident_egl()
+void check_private_egl(const std::shared_ptr<GlesProgramWorker>& worker);
+
+void check_resident_egl(bool vulkan)
 {
     configure_gles_program_renderer_factory(nullptr);
     register_native_gles_renderer();
@@ -1057,6 +1059,8 @@ void check_resident_egl()
     worker->record_program(17, true);
     check_resident_egl_orientation(worker, program, false);
     check_resident_egl_orientation(worker, program, true);
+    if (vulkan)
+        check_private_egl(worker);
     worker.reset();
     shutdown_gles_program_worker();
     std::cout << "EGL resident full/band, physical aliases, orientations and eviction passed\n";
@@ -1067,6 +1071,207 @@ void check_resident_egl()
 namespace ilemu::runtime_detail {
 
 struct Arm64HostGlesSamplingCheck {
+    static void check_wrapped()
+    {
+        SurfaceStore store;
+        AddressSpace64 producer, consumer;
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        constexpr auto base = 0x20000U;
+        const std::vector pages { std::make_shared<GuestPageBacking>(),
+            std::make_shared<GuestPageBacking>() };
+        require(producer.map_page_backings(base, pages, rw) &&
+            consumer.map_page_backings(base * 2, pages, rw), "map wrapped sampler aliases");
+        const SurfaceStore::Backing backing { .id = store.allocate_identifier(),
+            .allocation_size = 8, .width = 1, .height = 2,
+            .bytes_per_row = 4, .pixel_format = surface_pixel_format_bgra };
+        auto lease = store.publish_shared_pages(backing, guest_memory_page_size - 4, pages);
+        Arm64HostGles gles;
+        gles.renderer_ = std::make_shared<FixedRenderer>(true);
+        Arm64HostGles::Texture texture { 1, gles_abi::texture_2d, {},
+            gles.make_storage(1, 2, surface_pixel_format_bgra) };
+        texture.storage->iosurface = store.shared_pages(backing.id);
+        require(lease && texture.storage->iosurface &&
+            !SurfaceStore::shared_page_tracker(*texture.storage->iosurface),
+            "wrapper unexpectedly became a physical owner");
+        Arm64HostGles::Sharegroup group;
+        Arm64PerfWindow window { "wrapped sampler" };
+        const auto sample = [&](unsigned reads, std::uint32_t first, std::uint32_t last) {
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                require(gles.refresh_sampled_texture(group, texture), "refresh wrapper");
+                const auto pixels = group.sampled_textures.texture(1)->levels.at(0).pixels();
+                require(pixels[0] == last && pixels[1] == first &&
+                    arm64_perf->samples[static_cast<unsigned>(Arm64Phase::Readback)].calls == reads,
+                    "wrapped cache missed or failed to observe an alias write");
+            }
+        };
+        sample(1, 0, 0);
+        require(producer.write32(base + guest_memory_page_size, 0xff102030), "write last page");
+        sample(2, 0, 0xff102030);
+        require(consumer.write32(base * 2 + guest_memory_page_size - 4, 0xff405060), "write first page");
+        sample(3, 0xff405060, 0xff102030);
+    }
+
+    static void check_private(const std::shared_ptr<GlesProgramWorker>& worker)
+    {
+        using namespace gles_abi;
+        using Gl = Arm64HostGles::Gl;
+        configure_gles_backend(GlesBackend::Vulkan);
+        Arm64HostGles gles;
+        gles.renderer_ = shared_gles_renderer();
+        require(gles.renderer_ && worker->shares_target_with(*gles.renderer_),
+            "private sampler requires matching Vulkan and EGL devices");
+        Arm64DisplayResources display { { 2, 2 } };
+        require(display.allocate_default_surface(), "allocate lazy destination");
+        auto& context = gles.contexts_[1];
+        auto& group = gles.sharegroups_[context.sharegroup];
+        group.worker = worker;
+        group.probed_programs = true;
+        group.limits.emplace();
+        AddressSpace64 memory;
+        constexpr auto base = 0x20000U;
+        require(memory.map_page_backings(base, std::vector { std::make_shared<GuestPageBacking>() },
+            MemoryPermission::Read | MemoryPermission::Write), "map GL inputs");
+        constexpr std::array<float, 8> quad { -1, -1, 1, -1, -1, 1, 1, 1 };
+        require(memory.write(base, std::as_bytes(std::span { quad })), "write quad");
+        const auto link = [&](unsigned name, const char* fragment) {
+            auto job = worker->enqueue_link(name,
+                "attribute vec2 p; varying highp vec2 uv; void main(){"
+                "gl_Position=vec4(p,0.,1.);uv=p*.5+.5;}", fragment, {{"p", 0}});
+            require(bool(job), "queue private shader");
+            await(job->completion);
+            require(job->value.result.linked && group.programs.create_program(name) == name,
+                "link private shader");
+            auto& program = *group.programs.program(name);
+            program.linked = true;
+            program.attributes = job->value.result.attributes;
+            program.active_uniforms = job->value.result.active_uniforms;
+            worker->record_program(name, true);
+        };
+        link(18, "void main(){gl_FragColor=vec4(1.,0.,0.,1.);}");
+        link(19, "varying highp vec2 uv; uniform sampler2D t;"
+            "void main(){gl_FragColor=texture2D(t,uv).bgra;}");
+        context.vertices[0] = { base, 2, 8, float_type, true, false };
+        context.viewport = { 0, 0, 2, 2 };
+        context.framebuffer = 1;
+        auto& color = context.framebuffers[1].color_texture;
+        auto& source = context.bindings()[0];
+        const auto make = [&](unsigned name) {
+            auto texture = std::make_shared<Arm64HostGles::Texture>();
+            texture->name = name;
+            texture->target = texture_2d;
+            texture->sampler.min_filter = texture->sampler.mag_filter = nearest;
+            texture->storage = gles.make_storage(2, 2, surface_pixel_format_rgba);
+            texture->storage->internal_format = rgba;
+            return texture;
+        };
+        auto shared = make(10);
+        shared->storage->iosurface = display.surface_store().shared_pages(
+            iokit_abi::mobile_framebuffer_default_surface_id);
+        auto* tracker = SurfaceStore::shared_page_tracker(*shared->storage->iosurface);
+        Arm64State cpu;
+        gles.gateway_ = 0x40000;
+        const auto issue = [&](Gl op) {
+            gles.operations_[0] = op;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[0] = 1;
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display),
+                "dispatch GL command");
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (gles.has_pending_host_call()) {
+                static_cast<void>(gles.complete_host_calls());
+                require(std::chrono::steady_clock::now() < deadline, "private draw stalled");
+                std::this_thread::yield();
+            }
+            require(!context.error, "private GL command failed");
+        };
+        const auto draw = [&](unsigned program) {
+            context.program = program;
+            cpu.x[1] = triangle_strip;
+            cpu.x[2] = 0;
+            cpu.x[3] = 4;
+            issue(Gl::DrawArrays);
+        };
+        const auto clear = [&] {
+            context.color = 0xff0000ff;
+            cpu.x[1] = color_buffer_bit;
+            issue(Gl::Clear);
+        };
+        constexpr auto red = 0xffff0000U, blue = 0xff0000ffU;
+        for (bool inverted : { false, true }) {
+            color = shared;
+            const auto generation = tracker->generation();
+            draw(18);
+            color = source = make(11);
+            clear();
+            cpu.sp = base + 64;
+            require(memory.write32(cpu.sp, unsigned_byte) && memory.write64(cpu.sp + 8, 0),
+                "set up texture input");
+            cpu.x[1] = texture_2d;
+            cpu.x[2] = cpu.x[6] = 0;
+            cpu.x[3] = cpu.x[7] = rgba;
+            cpu.x[4] = cpu.x[5] = 2;
+            issue(Gl::TexImage2D);
+            source->storage->inverted_vertical = inverted;
+            clear();
+            issue(Gl::GetError);
+            require(!cpu.x[0] && tracker->generation() == generation,
+                "unrelated clear, upload or error query drained a healthy batch");
+            context.scissor = true;
+            context.scissor_rectangle = { 0, 0, 2, 1 };
+            draw(18);
+            context.scissor = false;
+            color = make(12);
+            color->storage->inverted_vertical = true;
+            draw(19);
+            require(source->storage->target->generations().gpu_newer() &&
+                tracker->generation() == generation,
+                "private drawing published the shared target or read back its sampler");
+            const auto verify = [&](unsigned bottom, unsigned top) {
+                DisplayFrame output;
+                require(gles.renderer_->read_surface(*color->storage->target, output) &&
+                    output.pixels == std::vector<std::uint32_t>{bottom, bottom, top, top},
+                    "resident draw sampled incorrect rows or channels");
+            };
+            verify(blue, red);
+            color = source;
+            draw(19);
+            verify(inverted ? blue : red, inverted ? red : blue);
+            clear();
+            color = make(13);
+            draw(19);
+            verify(red, red);
+            source->sampler.min_filter = nearest_mipmap_linear;
+            draw(19);
+            verify(0xff000000, 0xff000000);
+            source->sampler.min_filter = nearest;
+            require(memory.write64(cpu.sp + 8, base + 128) &&
+                memory.write64(base + 128, 0xff0000ffff0000ffULL), "upload red row");
+            cpu.x[1] = texture_2d;
+            cpu.x[2] = cpu.x[3] = cpu.x[4] = 0;
+            cpu.x[5] = 2;
+            cpu.x[6] = 1;
+            cpu.x[7] = rgba;
+            issue(Gl::TexSubImage2D);
+            color->storage->inverted_vertical = true;
+            draw(19);
+            verify(blue, red);
+            color = shared;
+            clear();
+            require(tracker->generation() == *generation + 2,
+                "shared clear failed to publish the pending draw first");
+            draw(18);
+            cpu.x[1] = cpu.x[2] = 0;
+            cpu.x[3] = cpu.x[4] = 1;
+            cpu.x[5] = rgba;
+            cpu.x[6] = unsigned_byte;
+            cpu.x[7] = base + 128;
+            issue(Gl::ReadPixels);
+            require(tracker->generation() == *generation + 3 &&
+                memory.read32(base + 128) == 0xff0000ff, "read did not publish red pixels");
+        }
+        std::cout << "Private Vulkan/EGL sampling, feedback and scoped barriers passed\n";
+    }
+
     static void check_shared()
     {
         using Gl = Arm64HostGles::Gl;
@@ -1276,6 +1481,14 @@ struct Arm64HostGlesSamplingCheck {
 
 } // namespace ilemu::runtime_detail
 
+namespace {
+void check_private_egl(const std::shared_ptr<GlesProgramWorker>& worker)
+{
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_private(worker);
+    shutdown_gles_renderer();
+}
+}
+
 int main(int argc, char** argv)
 {
     check_perf_window();
@@ -1287,12 +1500,14 @@ int main(int argc, char** argv)
     check_deferred_arm32_import_order();
     check();
     ilemu::shutdown_gles_program_worker();
-    require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--egl"),
-        "usage: ilemu_gles_draw_readback_check [--egl]");
+    const bool vulkan = argc == 2 && std::string_view(argv[1]) == "--vulkan";
+    require(argc == 1 || vulkan || (argc == 2 && std::string_view(argv[1]) == "--egl"),
+        "usage: ilemu_gles_draw_readback_check [--egl|--vulkan]");
     check_resident_hint_cache();
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::run();
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_shared();
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_wrapped();
     if (argc == 2)
-        check_resident_egl();
+        check_resident_egl(vulkan);
     std::cout << "GLES ordered readback and subsequent program link passed\n";
 }

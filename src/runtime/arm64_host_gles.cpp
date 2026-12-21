@@ -395,6 +395,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             case Gl::DrawElements: phase = Arm64Phase::Draw; break;
             case Gl::ReadPixels:
             case Gl::ClientWaitSync: phase = Arm64Phase::Readback; break;
+            case Gl::TexSubImage2D:
             case Gl::TexImage2D: phase = Arm64Phase::Upload; break;
             case Gl::CompileShader:
             case Gl::LinkProgram: phase = Arm64Phase::Compile; break;
@@ -417,11 +418,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             (operation == Entry::SetInteger &&
                 static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment);
         try {
-            const bool publication_barrier = operation == Entry::Destroy ||
-                operation == Entry::ReleaseShared || operation == Entry::SetInteger ||
-                operation == Entry::GetInteger;
-            cpu.x[0] = ((gpu_denied && needs_gpu) ||
-                           (publication_barrier && !drain_lazy_shared())) ? bad_renderer
+            cpu.x[0] = (gpu_denied && needs_gpu) ? bad_renderer
                 : native(memory, cpu, operation, pid, display, kernel);
         } catch (const std::bad_alloc&) {
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
@@ -438,7 +435,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
                 operation == Gl::Finish || operation == Gl::ReadPixels ||
                 operation == Gl::DrawArrays || operation == Gl::DrawElements ||
-                operation == Gl::TexImage2D || operation == Gl::FenceSync ||
+                operation == Gl::TexImage2D || operation == Gl::TexSubImage2D ||
+                operation == Gl::FenceSync ||
                 operation == Gl::FinishObjectApple;
             if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
                 set_error(context->second, gles_abi::invalid_operation);
@@ -446,23 +444,11 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 cpu.v[0] = { };
             } else {
                 try {
-                    const bool publication_barrier = operation == Gl::Clear ||
-                        operation == Gl::Flush || operation == Gl::Finish || operation == Gl::GetError ||
-                        operation == Gl::ReadPixels || operation == Gl::TexImage2D ||
-                        operation == Gl::GetIntegerv || operation == Gl::GetString ||
-                        operation == Gl::FramebufferStatus || operation == Gl::RenderbufferParameter ||
-                        operation == Gl::GetShaderIv || operation == Gl::GetShaderInfoLog ||
-                        operation == Gl::GetProgramIv || operation == Gl::GetProgramInfoLog ||
-                        operation == Gl::GetAttribLocation || operation == Gl::GetUniformLocation ||
-                        operation == Gl::DeleteProgram || operation == Gl::DeleteFramebuffers ||
-                        operation == Gl::DeleteRenderbuffers || operation == Gl::DeleteTextures ||
-                        operation == Gl::FramebufferRenderbuffer || operation == Gl::FramebufferTexture ||
-                        operation == Gl::RenderbufferStorage ||
+                    const bool publication_barrier = operation == Gl::Flush || operation == Gl::Finish ||
                         (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv);
-                    if (publication_barrier && !drain_lazy_shared(nullptr, &context->second)) {
+                    if (publication_barrier && !publish_context(context->second)) {
                         set_error(context->second, gles_abi::invalid_operation);
-                        cpu.x[0] = operation == Gl::GetError
-                            ? std::exchange(context->second.error, 0) : 0;
+                        cpu.x[0] = 0;
                         cpu.pc = cpu.x[30];
                         return true;
                     }
@@ -773,6 +759,8 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
                 static_cast<std::uint32_t>(x[1]), x[2], pid, display, kernel);
         return bad_context;
     case Entry::Destroy:
+        if (const auto it = contexts_.find(x[0]); it != contexts_.end() && !publish_context(it->second))
+            return bad_renderer;
         if (const auto context = contexts_.extract(x[0]); !context.empty()) {
             lazy_shared_resident::discard_context(&context.mapped());
             const auto shared = context.mapped().sharegroup;
@@ -863,6 +851,8 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
             return bad_address;
         if (!kernel)
             return bad_value;
+        if (!publish_context(context))
+            return bad_renderer;
         // The host-call gate lets GLI resume only after earlier draw work
         // has completed and its IOSurface writeback is visible.
         std::lock_guard lock(kernel->mach_mutex);
@@ -886,6 +876,8 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         // A zero invert flag puts the GL lower edge on the first surface row.
         const auto inverted_vertical = *invert == 0;
         if ((*image)->inverted_vertical != inverted_vertical) {
+            if (!publish_image(*image))
+                return bad_renderer;
             (*image)->inverted_vertical = inverted_vertical;
             (*image)->sampled_level_revision = 0;
         }
@@ -908,6 +900,8 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
     if (words[3] != info.width || words[4] != info.height ||
         !surface_is_32bit(info.pixel_format))
         return bad_value;
+    if (!publish_image(*image))
+        return bad_renderer;
     const auto pixels = SurfaceStore::read_shared_argb(*pages);
     if (!pixels)
         return bad_value;
@@ -1184,7 +1178,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         operation != Gl::DrawArrays && operation != Gl::DrawElements &&
         operation != Gl::BlendFunc && operation != Gl::BlendColor &&
         operation != Gl::PixelStore)
-        return program_gl(memory, cpu, context, operation, thread);
+        return program_gl(memory, cpu, context, operation, thread, display);
     switch (operation) {
     case Gl::GenTextures:
     case Gl::DeleteTextures: {
@@ -1214,6 +1208,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             const auto name = memory.read32(entry);
             if (!name)
                 return set_error(context, invalid_value);
+            if (const auto it = group.textures.find(*name); it != group.textures.end() &&
+                it->second && !publish_image(it->second->storage))
+                return set_error(context, invalid_operation);
             const auto texture = group.textures.extract(*name);
             if (texture.empty() || !texture.mapped())
                 continue;
@@ -1336,11 +1333,16 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (!name)
                 return set_error(context, invalid_operation);
             if (operation == Gl::DeleteFramebuffers) {
+                if (const auto it = context.framebuffers.find(*name); it != context.framebuffers.end() &&
+                    !publish_image(it->second.color_storage()))
+                    return set_error(context, invalid_operation);
                 context.framebuffers.erase(*name);
                 if (context.framebuffer == *name)
                     context.framebuffer = 0;
             } else if (const auto found = group.renderbuffers.find(*name);
                        found != group.renderbuffers.end()) {
+                if (!publish_image(found->second->storage))
+                    return set_error(context, invalid_operation);
                 if (context.renderbuffer == *name)
                     context.renderbuffer = 0;
                 if (auto fb = context.framebuffers.find(context.framebuffer);
@@ -1365,6 +1367,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             return set_error(context, invalid_enum);
         const auto fb = context.framebuffers.find(context.framebuffer);
         if (fb == context.framebuffers.end())
+            return set_error(context, invalid_operation);
+        if (arg(2) == color_attachment0 && !publish_image(fb->second.color_storage()))
             return set_error(context, invalid_operation);
         auto& attachment = arg(2) == depth_attachment ? fb->second.depth
             : arg(2) == stencil_attachment ? fb->second.stencil : fb->second.color;
@@ -1395,6 +1399,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return set_error(context, invalid_operation);
             texture = found->second;
         }
+        if (!publish_image(fb->second.color_storage()))
+            return set_error(context, invalid_operation);
         fb->second.color.reset();
         fb->second.color_texture = std::move(texture);
         return;
@@ -1414,6 +1420,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             (format == stencil_index8 && !renderer_->supports_stencil8()) ||
             (format == depth24_stencil8 && !renderer_->supports_depth24_stencil8()))
             return set_error(context, invalid_enum);
+        if (!publish_image(rb->second->storage))
+            return set_error(context, invalid_operation);
         if (!arg(3) || !arg(4)) {
             rb->second->storage.reset();
         } else if (format != rgba8) {
@@ -1527,6 +1535,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             [](auto word) { return static_cast<std::uint8_t>(word) != 0; });
         return;
     case Gl::GetError:
+        if (!publish_context(context, true))
+            set_error(context, invalid_operation);
         cpu.x[0] = std::exchange(context.error, 0);
         return;
     case Gl::GetString: {
@@ -1560,8 +1570,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     const auto buffer = context.framebuffers.find(context.framebuffer);
     const auto* attachments = buffer == context.framebuffers.end() ? nullptr : &buffer->second;
     const bool has_color = attachments && (attachments->color || attachments->color_texture);
-    const auto target = !has_color ? nullptr
-        : attachments->color_texture ? attachments->color_texture->storage : attachments->color->storage;
+    const auto target = attachments ? attachments->color_storage() : nullptr;
     const auto depth = attachments && attachments->depth ? attachments->depth->storage : nullptr;
     const auto stencil = attachments && attachments->stencil ? attachments->stencil->storage : nullptr;
     const bool non_color_texture = target && attachments->color_texture &&

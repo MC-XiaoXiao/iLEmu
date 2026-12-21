@@ -16,6 +16,10 @@ public:
     bool immutable_storage() const override { return true; }
     [[nodiscard]] std::shared_ptr<GlesProgramTarget> reusable_input(
         const GlesRenderer&, const HostSurface&);
+    [[nodiscard]] bool current(const GlesRenderer& renderer, const HostSurface& surface) const
+    {
+        return reusable_ && input_->publication_current(renderer, surface);
+    }
     [[nodiscard]] bool matches(const GlesProgramTarget& input) const
     {
         return input_.get() == &input;
