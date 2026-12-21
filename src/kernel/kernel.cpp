@@ -532,6 +532,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             device_model_.identity.hardware_model();
         shared_state_->device_model_number =
             device_model_.identity.model_number;
+        shared_state_->device_product_id = device_model_.identity.product_id;
         shared_state_->device_ram_bytes = device_model_.memory.ram_bytes;
         shared_state_->graphics_services_capability_memory =
             make_graphics_services_capability_memory(rootfs_, device_model_);
