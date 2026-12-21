@@ -1751,6 +1751,10 @@ struct UserlandHleRegistry::PreparedSharedCache {
     std::vector<SharedCacheDataSymbol> symbols;
     std::vector<std::uint16_t> registration_ids;
 
+    using Slice = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t>;
+    mutable std::mutex installation_mutex;
+    mutable std::map<Slice, std::weak_ptr<const Installation>> installations;
+
     bool matches_configuration(const UserlandHleRegistry& registry) const
     {
         return policy == registry.routine_policy_ && functions == registry.guest_functions_ &&
@@ -1771,6 +1775,47 @@ struct UserlandHleRegistry::PreparedSharedCache {
         return true;
     }
 };
+
+std::shared_ptr<const UserlandHleRegistry::Installation>
+UserlandHleRegistry::prepare_installation(const DyldSharedCache& cache,
+    std::uint32_t file, std::uint32_t address, std::uint32_t size,
+    std::uint64_t offset, ArmArchitectureVersion architecture)
+{
+    if (!prepared_cache_ || !prepared_cache_->complete ||
+        shared_hle_plan_registration_generation_ != registration_generation_ ||
+        !prepared_cache_->current(cache, architecture) ||
+        !memory_.accessible(address, size, MemoryPermission::Execute))
+        return {};
+    const auto& prepared = *prepared_cache_;
+    std::lock_guard lock { prepared.installation_mutex };
+    const PreparedSharedCache::Slice key { file, address, size, offset };
+    auto& slot = prepared.installations[key];
+    auto result = slot.lock();
+    if (!result) {
+        auto plan = std::make_shared<Installation>();
+        const auto images = cache.installation_images(file, offset, size);
+        plan->paths.reserve(images->size());
+        for (const auto& image : *images) {
+            const auto& path = image.path;
+            if (prepared.plan->patches_for_image(file, image.index) ||
+                path.ends_with("/UIKit.framework/UIKit") ||
+                path.ends_with("/GraphicsServices.framework/GraphicsServices") ||
+                path.ends_with("/QuartzCore.framework/QuartzCore") ||
+                path.ends_with("/IOAccelerator.framework/IOAccelerator") ||
+                architecture == ArmArchitectureVersion::Armv6K)
+                plan->actions.push_back(plan->paths.size());
+            plan->paths.push_back(path);
+        }
+        result = std::move(plan);
+        std::erase_if(prepared.installations, [](const auto& item) { return item.second.expired(); });
+        prepared.installations[key] = result;
+    }
+    if (std::ranges::find(installations_, result) == installations_.end()) {
+        installations_.push_back(result);
+        image_loaded_cache_.clear();
+    }
+    return result;
+}
 
 void UserlandHleRegistry::prepare_shared_cache_plan(
     const DyldSharedCache& cache, ArmArchitectureVersion architecture)
@@ -3557,9 +3602,13 @@ bool UserlandHleRegistry::image_loaded(std::string_view image_suffix) const
     if (const auto cached = image_loaded_cache_.find(image_suffix);
         cached != image_loaded_cache_.end())
         return cached->second;
-    const bool loaded = std::any_of(loaded_images_.begin(), loaded_images_.end(),
+    const auto matches =
         [image_suffix](const std::string& image) {
             return path_has_suffix(image, image_suffix);
+        };
+    const bool loaded = std::ranges::any_of(loaded_images_, matches) ||
+        std::ranges::any_of(installations_, [&](const auto& plan) {
+            return std::ranges::any_of(plan->paths, matches);
         });
     image_loaded_cache_.emplace(image_suffix, loaded);
     return loaded;
@@ -3569,11 +3618,15 @@ bool UserlandHleRegistry::image_loaded_beneath(std::string_view directory) const
 {
     if (directory.empty())
         return false;
-    return std::any_of(loaded_images_.begin(), loaded_images_.end(),
+    const auto matches =
         [directory](const std::string& image) {
             const auto position = image.find(directory);
             return position != std::string::npos &&
                    (position == 0 || image[position - 1U] == '/');
+        };
+    return std::ranges::any_of(loaded_images_, matches) ||
+        std::ranges::any_of(installations_, [&](const auto& plan) {
+            return std::ranges::any_of(plan->paths, matches);
         });
 }
 
@@ -3594,6 +3647,7 @@ void UserlandHleRegistry::reset_mappings()
     arm_call_images_.clear();
     image_loaded_cache_.clear();
     loaded_images_.clear();
+    installations_.clear();
     parsed_image_cache_.clear();
     interned_strings_.clear();
     string_page_ = 0;
@@ -3640,6 +3694,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     arm_call_images_ = parent.arm_call_images_;
     image_loaded_cache_.clear();
     loaded_images_ = parent.loaded_images_;
+    installations_ = parent.installations_;
     // Standalone symbol classification also depends on guest dependencies.
     if (!metadata_only && guest_functions_ == parent.guest_functions_ &&
         guest_data_symbols_ == parent.guest_data_symbols_)

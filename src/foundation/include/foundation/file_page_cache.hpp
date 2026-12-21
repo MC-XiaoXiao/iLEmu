@@ -86,6 +86,7 @@ public:
         const GuestFileGeneration& generation,
         const ContentIdentity& content_identity, std::uint64_t byte_size);
 
+    [[nodiscard]] int read_only_descriptor() const noexcept { return file_descriptor_; }
     [[nodiscard]] std::uint64_t size() const noexcept { return byte_size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
     [[nodiscard]] std::span<const std::byte> range(

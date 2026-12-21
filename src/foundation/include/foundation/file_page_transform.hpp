@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace ilemu {
 class FilePageCache;
@@ -15,6 +16,8 @@ struct GuestPageBacking;
 class FilePageTransform {
 public:
     virtual ~FilePageTransform() = default;
+    // Only exact loader metadata may seed a boot-wide shared region.
+    virtual bool matches(std::span<const std::byte>) const { return false; }
     // Return only a fully materialized private page from this exact view
     // and recipe. A speculative lookup must not wait, read or transform.
     [[nodiscard]] virtual std::shared_ptr<GuestPageBacking> try_resident_page(

@@ -16,6 +16,8 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <algorithm>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -142,12 +144,33 @@ namespace {
     class SharedRegionSlideV2 final : public FilePageTransform {
     public:
         SharedRegionSlideV2(std::vector<std::byte> metadata, SlideInfo info,
-            std::uint64_t file_offset, std::uint32_t slide)
+            std::uint64_t file_offset, std::uint32_t slide,
+            std::shared_ptr<const ImmutableFileView> view)
             : metadata_ { std::move(metadata) }
             , info_ { info }
             , file_offset_ { file_offset }
             , slide_ { slide }
+            , view_ { std::move(view) }
+            , relocated_(view_ ? info.page_starts_count : 0)
         {
+        }
+
+        bool matches(std::span<const std::byte> metadata) const override
+        {
+            return std::ranges::equal(metadata_, metadata);
+        }
+
+        std::shared_ptr<GuestPageBacking> try_resident_page(
+            const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+            if (&view != view_.get() || offset < file_offset_ ||
+                offset % AddressSpace::page_size)
+                return {};
+            const auto page = (offset - file_offset_) / AddressSpace::page_size;
+            if (page >= relocated_.size())
+                return {};
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            return lock ? relocated_[page].lock() : nullptr;
         }
 
         std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
@@ -167,7 +190,12 @@ namespace {
             auto bytes = source->copy_bytes();
             if (decode_page(metadata_, bytes, entry, info_, slide_) != 0U)
                 return { };
-            return cache.intern_immutable_page(bytes);
+            auto result = cache.intern_immutable_page(bytes);
+            if (view_ && source->bytes().data() == view_->range(file_offset, bytes.size()).data()) {
+                std::lock_guard lock { mutex_ };
+                relocated_[page] = result;
+            }
+            return result;
         }
 
     private:
@@ -175,13 +203,17 @@ namespace {
         SlideInfo info_;
         std::uint64_t file_offset_;
         std::uint32_t slide_;
+        std::shared_ptr<const ImmutableFileView> view_;
+        mutable std::mutex mutex_;
+        mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
     };
 } // namespace
 
 std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     const AddressSpace& memory, std::uint32_t mapping_size,
     std::uint64_t file_offset, std::uint32_t slide,
-    std::uint32_t slide_info_address, std::uint32_t slide_info_size)
+    std::uint32_t slide_info_address, std::uint32_t slide_info_size,
+    std::shared_ptr<const ImmutableFileView> view)
 {
     if (mapping_size == 0U)
         return { };
@@ -193,6 +225,6 @@ std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     if (!metadata)
         return { };
     return std::make_shared<SharedRegionSlideV2>(
-        std::move(*metadata), *info, file_offset, slide);
+        std::move(*metadata), *info, file_offset, slide, std::move(view));
 }
 } // namespace ilemu

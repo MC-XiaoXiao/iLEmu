@@ -164,6 +164,8 @@ public:
         untracked_shared_pages_ = 0;
         tracked_generation_.reset();
         pages_.clear();
+        extents_.clear();
+        revoke_extents_ = false;
         canonical_pages_.clear();
         released_since_trim_ = 0;
         canonical_observer_stamp_.reset();
@@ -193,8 +195,30 @@ public:
         allocations_[next_allocation_++ % allocations_.size()] = { base, end };
     }
 
+    void record_changed_page(std::uint32_t base) noexcept override
+    {
+        if (auto* extent = extent_at(base)) {
+            extent->stale = revoke_extents_ = true;
+            return;
+        }
+        NativeMemorySession::record_changed_page(base);
+    }
+
+    void invalidate_mirrors() noexcept override
+    {
+        NativeMemorySession::invalidate_mirrors();
+        for (auto& [_, extent] : extents_)
+            extent.stale = revoke_extents_ = true;
+    }
+
     bool mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
     {
+        auto it = extents_.lower_bound(base);
+        if (it != extents_.begin())
+            --it;
+        for (; it != extents_.end() && it->first < end; ++it)
+            if (it->second.end() > base)
+                it->second.stale = revoke_extents_ = true;
         if (last_read_ >= base && last_read_ < end)
             last_read_ = 0;
         if (last_fetch_ >= base && last_fetch_ < end)
@@ -232,6 +256,19 @@ public:
         const auto before_chunk = [&] {
             return std::exchange(advanced, true) ? checkpoint() : StopReason::None;
         };
+        if (revoke_extents_) {
+            for (auto it = extents_.begin(); it != extents_.end();) {
+                if (!it->second.stale) {
+                    ++it;
+                    continue;
+                }
+                if (const auto reason = before_chunk(); reason != StopReason::None)
+                    return reason;
+                runner.unmap(it->first, it->second.size);
+                it = extents_.erase(it);
+            }
+            revoke_extents_ = false;
+        }
         if (!canonical_pages_.empty()) {
             const auto stamp = memory.canonical_observer_stamp();
             while (canonical_scan_ || (!canonical_pages_.empty() &&
@@ -336,7 +373,7 @@ public:
         const auto base = page_base(*address);
         if (probed_image_ == base)
             return;
-        if (!pages_.contains(base) && !has_canonical_page(base) && !requires_assist(base)) {
+        if (!pages_.contains(base) && !extent_at(base) && !has_canonical_page(base) && !requires_assist(base)) {
             bool mapping_probe = true;
             try {
                 const bool mapped = map(base, ILEMU_A32_READ | ILEMU_A32_EXEC);
@@ -393,20 +430,25 @@ public:
 
         const auto pc = thread.registers[15];
         const bool thumb = (thread.cpsr & 0x20U) != 0;
-        const auto code = pages_.find(page_base(pc));
-        if (pc < low_address_limit || (pc & (thumb ? 1U : 3U)) != 0 ||
-            code == pages_.end() || code->second.dirty ||
-            (code->second.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) !=
-                (ILEMU_A32_READ | ILEMU_A32_EXEC))
+        if (pc < low_address_limit || (pc & (thumb ? 1U : 3U)) != 0)
             return false;
+        auto bytes = extent_code(page_base(pc));
+        if (!bytes) {
+            const auto code = pages_.find(page_base(pc));
+            if (code == pages_.end() || code->second.dirty ||
+                (code->second.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) !=
+                    (ILEMU_A32_READ | ILEMU_A32_EXEC))
+                return false;
+            bytes = code->second.bytes.view();
+        }
         std::uint32_t opcode = 0;
         const auto offset = pc - page_base(pc);
         if (offset <= native_page_size - 4U) {
-            opcode = arm_word(code->second.bytes.view(), offset);
+            opcode = arm_word(*bytes, offset);
         } else {
             // Only a narrow Thumb load can be serviced at the last halfword.
-            opcode = std::to_integer<unsigned>(code->second.bytes.view()[offset]) |
-                     (std::to_integer<unsigned>(code->second.bytes.view()[offset + 1U]) << 8U);
+            opcode = std::to_integer<unsigned>((*bytes)[offset]) |
+                     (std::to_integer<unsigned>((*bytes)[offset + 1U]) << 8U);
             if (shadow_wide_load(static_cast<std::uint16_t>(opcode)))
                 return false;
         }
@@ -435,6 +477,8 @@ public:
         const auto page = pages_.find(page_base(address));
         if (page != pages_.end())
             return (page->second.permissions & unsigned(access)) != 0;
+        if (const auto* extent = extent_at(address))
+            return !extent->stale && (extent->permissions & unsigned(access)) != 0;
         return access != NativeAccess::Execute && has_canonical_page(page_base(address));
     }
 
@@ -443,6 +487,8 @@ public:
         if ((pc & 3U) != 0)
             return {};
         const auto base = page_base(pc);
+        if (auto bytes = extent_code(base))
+            return arm_word(*bytes, pc - base);
         const auto page = pages_.find(base);
         if (page == pages_.end() || (page->second.permissions & ILEMU_A32_EXEC) == 0)
             return {};
@@ -464,6 +510,22 @@ public:
                 std::erase(dirty_pages_, base);
                 if (auto error = publish_page(memory, base))
                     std::rethrow_exception(error);
+            }
+        }
+        if (existing == pages_.end() && runner.supports_immutable() &&
+            access != NativeAccess::Write && !has_canonical_page(base)) {
+            if (const auto* current = extent_at(base)) {
+                if (!current->stale && (current->permissions & unsigned(access)))
+                    return {};
+            } else if (auto offer = memory.immutable_extent(base, access, ILEMU_A32_MAX_RANGE)) {
+                // Reserve metadata before sending the FD. A collision anywhere
+                // in the window leaves the original demand path authoritative.
+                auto [it, inserted] = extents_.emplace(offer->base, Extent { *offer });
+                if (inserted) {
+                    if (runner.map_immutable(it->second))
+                        return {};
+                    extents_.erase(it);
+                }
             }
         }
         auto result = memory.snapshot_page(address, access);
@@ -710,9 +772,10 @@ public:
         const auto base = page_base(pc);
         const auto page = pages_.find(base);
         const auto offset = pc - base;
-        if (page == pages_.end() || page->second.dirty || offset > native_page_size - 4)
+        const auto bytes = extent_code(base);
+        if ((!bytes && (page == pages_.end() || page->second.dirty)) || offset > native_page_size - 4)
             return true;
-        const auto opcode = arm_word(page->second.bytes.view(), offset);
+        const auto opcode = arm_word(bytes ? *bytes : page->second.bytes.view(), offset);
         return thumb ? ilemu_a32_thumb_store_exclusive(static_cast<std::uint16_t>(opcode),
                            static_cast<std::uint16_t>(opcode >> 16U))
                      : ilemu_a32_arm_store_exclusive(opcode);
@@ -973,16 +1036,22 @@ private:
         using Signature = GuardedExclusiveWindow::Signature;
         Signature code;
         const auto base = page_base(pc);
-        const auto current = [&](std::uint32_t address) -> const MirrorPage* {
+        struct CodePage {
+            std::uint64_t storage;
+            MirrorImage::View bytes;
+        };
+        const auto current = [&](std::uint32_t address) -> std::optional<CodePage> {
+            if (auto bytes = extent_code(address))
+                return CodePage { reinterpret_cast<std::uintptr_t>(bytes->data()), *bytes };
             const auto page = pages_.find(address);
             if (page == pages_.end() || page->second.dirty ||
                 page->second.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
                 page->second.shared_storage || !page->second.storage ||
                 !memory.is_page_current(address, page->second))
-                return nullptr;
-            return &page->second;
+                return {};
+            return CodePage { page->second.storage, page->second.bytes.view() };
         };
-        const auto* center = current(base);
+        const auto center = current(base);
         if (!center || (pc & 1U))
             return {};
         code.begin = pc - std::min(pc, Signature::reach);
@@ -991,7 +1060,7 @@ private:
         std::size_t slot = 0;
         for (auto next = std::uint64_t { page_base(code.begin) }; next < code.end;
              next += native_page_size) {
-            const auto* page = next == base ? center : current(static_cast<std::uint32_t>(next));
+            const auto page = next == base ? center : current(static_cast<std::uint32_t>(next));
             if (!page) {
                 if (next < base)
                     code.begin = base;
@@ -1320,7 +1389,7 @@ private:
             if (address + native_page_size > UINT32_MAX)
                 break;
             const auto next = static_cast<std::uint32_t>(address);
-            if (pages_.contains(next) || has_canonical_page(next))
+            if (pages_.contains(next) || has_canonical_page(next) || extent_at(next))
                 break;
             auto page = memory.read_ahead_page(base, next, demand.permissions, sequential);
             if (!page || page->permissions != demand.permissions ||
@@ -1395,7 +1464,7 @@ private:
         std::size_t available = 1;
         while (available < count) {
             const auto next = static_cast<std::uint32_t>(base + available * native_page_size);
-            if (pages_.contains(next) || has_canonical_page(next))
+            if (pages_.contains(next) || has_canonical_page(next) || extent_at(next))
                 break;
             ++available;
         }
@@ -1759,6 +1828,30 @@ private:
     std::optional<std::uint64_t> tracked_generation_;
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
+    struct Extent : NativeMemoryLease::ImmutableExtent {
+        bool stale = false;
+        std::uint32_t end() const { return base + size; }
+    };
+    std::map<std::uint32_t, Extent> extents_;
+    bool revoke_extents_ = false;
+
+    std::optional<MirrorImage::View> extent_code(std::uint32_t base)
+    {
+        const auto* extent = extent_at(base);
+        if (!extent || extent->stale || !(extent->permissions & ILEMU_A32_EXEC))
+            return {};
+        return MirrorImage::View { extent->bytes.get() + (base - extent->base), native_page_size };
+    }
+
+    Extent* extent_at(std::uint32_t address)
+    {
+        auto it = extents_.upper_bound(address);
+        if (it == extents_.begin())
+            return nullptr;
+        auto& extent = std::prev(it)->second;
+        return address < extent.end() ? &extent : nullptr;
+    }
+
     // Disjoint from pages_: canonical pages never retain a 4 KiB snapshot.
     std::map<std::uint32_t, NativeMemoryLease::CanonicalPage> canonical_pages_;
     std::optional<CanonicalScan> canonical_scan_;

@@ -92,6 +92,11 @@ std::optional<unsigned> RunnerClient::find_anywhere_range(unsigned base, unsigne
 }
 bool RunnerClient::reset_image() { return true; }
 void RunnerClient::map(unsigned, unsigned) {}
+bool RunnerClient::map_immutable(const NativeMemoryLease::ImmutableExtent& extent)
+{
+    assert(extent.descriptor >= 0 && extent.size && !(extent.permissions & ILEMU_A32_WRITE));
+    return true;
+}
 void RunnerClient::map_data_alias(unsigned, int) { std::abort(); }
 void RunnerClient::map_canonical_page(unsigned, int, std::size_t, CanonicalTarget, unsigned count)
 {
@@ -99,6 +104,7 @@ void RunnerClient::map_canonical_page(unsigned, int, std::size_t, CanonicalTarge
     ++maps;
 }
 void RunnerClient::protect(unsigned, unsigned) {}
+NativePageBytes RunnerClient::pull(unsigned) { std::abort(); }
 void RunnerClient::push(unsigned, const NativePageBytes&) {}
 std::exception_ptr RunnerClient::pull_and_protect_pages(std::span<const PageRearm>, const PageCommit&)
 {
@@ -363,6 +369,82 @@ int main()
     constexpr unsigned file_size = 2 * page + 17;
     std::vector<std::byte> data(file_size, std::byte{42});
     assert(fd >= 0 && write(fd, data.data(), data.size()) == ssize_t(data.size()));
+    {
+        constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+        constexpr auto code = base + 0x800000;
+        constexpr auto ro = code + 0x100000;
+        auto generation = file_descriptor_generation(fd);
+        assert(generation);
+        auto view = ImmutableFileView::open(file, *generation, sha256(data), file_size);
+        assert(view);
+        AddressSpace first, second;
+        ExecutionMemory first_bridge(first, default_arm_cpu_model());
+        ExecutionMemory second_bridge(second, default_arm_cpu_model());
+        const auto setup = [&](AddressSpace& space) -> RunnerSession& {
+            space.native_memory_session_ = std::make_unique<RunnerSession>("immutable");
+            auto& session = static_cast<RunnerSession&>(*space.native_memory_session_);
+            session.runner.immutable_supported_ = true;
+            assert(space.map_file(code, file_size, rx, file, 0, {}, {}, {}, view));
+            assert(space.map_file(ro, 2 * page, MemoryPermission::Read, file, 0, {}, {}, {}, view));
+            return session;
+        };
+        auto& a = setup(first);
+        auto& b = setup(second);
+        const std::byte patch { 77 };
+        assert(first.copy_in(code + page, { &patch, 1 }));
+        {
+            auto lease = first_bridge.acquire_native_memory();
+            assert(a.refresh(*lease, proceed) == StopReason::None);
+            assert(!a.load(*lease, code, NativeAccess::Execute));
+            assert(!a.load(*lease, ro, NativeAccess::Read));
+            assert(!a.mirror_count() && a.extents_.size() == 2);
+            assert(a.permits(ro + page, NativeAccess::Read) && !a.permits(ro, NativeAccess::Execute));
+            assert(!a.permits(code + page, NativeAccess::Execute));
+            assert(!a.permits(code + 2 * page, NativeAccess::Read));
+            assert(!a.load(*lease, code + page, NativeAccess::Execute));
+            assert(a.mirror_count() == 1 && a.pages_.at(code + page).bytes.front() == patch);
+            assert(a.load(*lease, code, NativeAccess::Write));
+        }
+        {
+            auto lease = second_bridge.acquire_native_memory();
+            assert(b.refresh(*lease, proceed) == StopReason::None);
+            assert(!b.load(*lease, code, NativeAccess::Execute));
+            assert(b.permits(code + page, NativeAccess::Execute));
+            assert(b.arm_instruction_at(code + page) == 0x2a2a2a2aU);
+            assert(!b.mirror_count() && !second.resident_page_count());
+        }
+        assert(first.protect(ro, page, rw));
+        assert(first.copy_in(code, { &patch, 1 }));
+        {
+            auto lease = first_bridge.acquire_native_memory();
+            assert(a.refresh(*lease, proceed) == StopReason::None);
+            assert(a.extents_.empty());
+            assert(!a.load(*lease, ro, NativeAccess::Read));
+            assert(!a.permits(ro, NativeAccess::Write));
+            assert(!a.load(*lease, ro, NativeAccess::Write));
+            assert(a.permits(ro, NativeAccess::Write));
+            assert(a.permit_write(ro, WriteGuard::Writable));
+            auto update = a.pages_.at(ro).bytes.copy();
+            update.front() = std::byte { 99 };
+            a.commit_page(*lease, ro, update);
+            a.dirty_pages_.clear();
+            assert(!a.load(*lease, code, NativeAccess::Execute));
+            assert(a.pages_.at(code).bytes.front() == patch);
+        }
+        assert(first.read8(ro) == 99 && second.read8(ro) == 42);
+        assert(second.unmap(code, 3 * page));
+        assert(second.map_anonymous(code, page, rw, anywhere));
+        {
+            auto lease = second_bridge.acquire_native_memory();
+            assert(b.refresh(*lease, proceed) == StopReason::None);
+            assert(!b.permits(code, NativeAccess::Execute) && b.extents_.empty());
+            assert(!b.load(*lease, code, NativeAccess::Read));
+            assert(b.pages_.at(code).bytes.front() == std::byte {});
+            assert(!b.load(*lease, ro, NativeAccess::Read));
+            assert(b.reset_for_exec() && b.extents_.empty());
+        }
+        std::cout << "PASS immutable RX/RO extents, private patches, COW upgrade, remap, exec and isolation\n";
+    }
     auto cache = vm->file_page_cache();
     auto file_mapping = cache->open_mapping(file, 0, file_size).value();
     auto backing = cache->load_page(file_mapping, page, page);

@@ -1616,7 +1616,11 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
         const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
         const auto source = *source_file;
-        for (const auto& image : *images) {
+        const auto installation = userland_hle_.prepare_installation(*cache,
+            source_file_index, mapping_address, mapping_size, file_offset, architecture);
+        const auto count = installation ? installation->actions.size() : images->size();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& image = (*images)[installation ? installation->actions[i] : i];
             const auto profile_relevant =
                 image.path.ends_with(graphics_services_image) ||
                 image.path.ends_with(quartz_core_image) ||

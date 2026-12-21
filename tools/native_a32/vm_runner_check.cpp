@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <linux/memfd.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using ilemu::CpuThreadState;
@@ -92,6 +93,39 @@ int main(int argc, char** argv)
     NativePageBytes code {};
     const unsigned svc = 0xef000080;
     std::memcpy(code.data(), &svc, sizeof(svc));
+    if (runner.supports_immutable()) {
+        char path[] = "immutable-XXXXXX";
+        const int writer = mkstemp(path);
+        assert(writer >= 0 && write(writer, bytes.data(), page) == page &&
+            write(writer, code.data(), page) == page && !fchmod(writer, 0400));
+        const int reader = open(path, O_RDONLY | O_CLOEXEC);
+        assert(reader >= 0 && !unlink(path));
+        NativeMemoryLease::ImmutableExtent extent { {}, writer, base, page,
+            ILEMU_A32_READ | ILEMU_A32_EXEC, 1 };
+        assert(!runner.map_immutable(extent));
+        close(writer);
+        extent.descriptor = reader;
+        assert(runner.map_immutable(extent));
+        assert(!runner.map_immutable(extent));
+        CpuThreadState entry {};
+        entry.cpsr = 0x10;
+        entry.registers[15] = base;
+        assert(runner.run(entry, 100, {}).result.reason == ILEMU_A32_SVC);
+        try {
+            runner.protect(base, ILEMU_A32_READ | ILEMU_A32_WRITE);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EPERM);
+        }
+        runner.unmap(base);
+        extent.permissions = ILEMU_A32_READ;
+        extent.offset_pages = 0;
+        extent.size = 2 * page;
+        assert(runner.map_immutable(extent));
+        runner.unmap(base, extent.size);
+        close(reader);
+        std::puts("PASS immutable RX execution, RO, FD checks, collision and write denial");
+    }
     runner.map_and_push(base, ILEMU_A32_READ | ILEMU_A32_EXEC, code);
     CpuThreadState state {};
     state.cpsr = 0x10;

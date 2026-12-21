@@ -121,6 +121,8 @@ public:
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
 
     [[nodiscard]] bool supports_data_alias() const noexcept { return alias_channel_ >= 0; }
+    bool supports_immutable() const noexcept { return immutable_supported_ && supports_data_alias(); }
+    bool map_immutable(const NativeMemoryLease::ImmutableExtent& extent);
     void map_data_alias(std::uint32_t base, int alias_backing);
     [[nodiscard]] bool supports_canonical_pages() const noexcept
     {
@@ -229,6 +231,7 @@ private:
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
+    bool immutable_supported_ = false;
     bool map_data_supported_ = false;
     bool private_write_repair_supported_ = false;
     bool canonical_run_supported_ = false;

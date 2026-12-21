@@ -81,7 +81,7 @@ public:
     // Notify only while the address space owns the memory gate. Bound the
     // change list so notification after a guest write cannot fail allocation.
     virtual bool has_canonical_page(std::uint32_t) const noexcept { return false; }
-    void record_changed_page(std::uint32_t base) noexcept
+    virtual void record_changed_page(std::uint32_t base) noexcept
     {
         if (full_refresh_ || has_canonical_page(base) || (changed_count_ != 0 &&
                 changed_pages_[changed_count_ - 1] == base))
@@ -93,7 +93,7 @@ public:
         changed_pages_[changed_count_++] = base;
     }
 
-    void invalidate_mirrors() noexcept
+    virtual void invalidate_mirrors() noexcept
     {
         changed_count_ = 0;
         full_refresh_ = true;
@@ -173,6 +173,16 @@ public:
         std::uint32_t address, NativeAccess access) = 0;
     // Refresh a cached mapping without preparing a speculative access.
     // Empty tells the runner to discard the mapping.
+    // A pinned, untransformed private file interval. The descriptor is
+    // borrowed from bytes and remains valid until the last pin is dropped.
+    struct ImmutableExtent {
+        std::shared_ptr<const std::byte> bytes;
+        int descriptor;
+        std::uint32_t base, size, permissions, offset_pages;
+    };
+    virtual std::optional<ImmutableExtent> immutable_extent(
+        std::uint32_t, NativeAccess, std::uint32_t) { return {}; }
+
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
     // Offer a clean neighbor from resident storage. A lease may install a
     // read or RX translation, but must never page in a file or charge a guest fault.

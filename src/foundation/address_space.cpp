@@ -1673,6 +1673,7 @@ bool AddressSpace::transform_file_mapping(std::uint32_t address,
     if (resident != pages_->end() && resident->first < mapping->second.end)
         return false;
     immutable_change_locked(address, mapping->second.end, true);
+    note_native_range_change_locked(address, mapping->second.end);
     mapping->second.transform = std::move(transform);
     return true;
 }

@@ -623,7 +623,7 @@ namespace {
         {
         }
 
-        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const
+        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const override
         {
             return std::ranges::equal(metadata_, metadata);
         }
@@ -765,8 +765,8 @@ namespace {
     [[nodiscard]] std::shared_ptr<LegacySharedRegionPlan>
     make_legacy_region_plan(std::shared_ptr<const DyldSharedCache> generation,
         std::uint32_t slide, std::uint32_t data_address,
-        std::shared_ptr<const SharedRegionSlideV1> transform,
-        DarwinAddressBounds bounds)
+        std::shared_ptr<const FilePageTransform> transform,
+        DarwinAddressBounds bounds, bool include_signature = true)
     {
         if (generation->files().size() != 1)
             return { };
@@ -803,6 +803,9 @@ namespace {
                 return { };
             plan->mappings.push_back(mapping);
         }
+        // V2 dyld registers its signature separately with fcntl.
+        if (!include_signature)
+            return plan;
         if (!signature_size)
             signature_size = file.file_size - signature_offset;
         if (signature_size) {
@@ -1320,13 +1323,22 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         if (version && *version == 2U && slide_mapping != mappings->end()) {
             auto transform = prepare_shared_region_slide_v2(memory_,
                 slide_mapping->size, slide_mapping->file_offset, content_slide,
-                slide_info_address, slide_info_size);
+                slide_info_address, slide_info_size,
+                shared_cache && shared_cache->files().size() == 1
+                    ? shared_cache->immutable_file_view_at(0) : nullptr);
             slide_error =
                 transform && memory_.transform_file_mapping(
                                  slide_mapping->address + *address_slide,
-                                 std::move(transform))
+                                 transform)
                     ? 0U
                     : bsd_support::invalid_argument;
+            if (!slide_error && native_thread_execution_ && shared_cache &&
+                !*address_slide && page_aligned(content_slide)) {
+                auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
+                    slide_mapping->address, std::move(transform), bounds, false);
+                if (plan && validate_fixed_region(*plan, *mappings, content_slide))
+                    publish_region(std::move(plan));
+            }
         } else if (content_slide == 0U) {
             slide_error = 0U;
         } else if (slide_mapping != mappings->end()) {
@@ -1373,7 +1385,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         if (!source)
             continue;
-        if (shared_cache != nullptr) {
+        if (shared_cache != nullptr && !executable) {
             static_cast<void>(
                 userland_hle_.resolve_mapped_shared_cache_data_symbols(
                     source->path, mapping.address + *address_slide,

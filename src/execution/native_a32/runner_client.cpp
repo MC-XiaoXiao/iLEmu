@@ -475,6 +475,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             protocol_error("returned an invalid HELLO size");
         receive_bytes(writable_bytes_of(greeting).first(size), deadline);
         const auto& hello = greeting.hello;
+        immutable_supported_ = (greeting.extensions & ILEMU_A32_EXT_IMMUTABLE) != 0;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
         start_cancelled_ = nullptr;
@@ -666,6 +667,23 @@ void RunnerClient::send_alias_fd(std::uint32_t value, int backing_fd)
     } while (count < 0 && errno == EINTR);
     if (count != sizeof(value))
         system_error("send native-a32 alias backing", count < 0 ? errno : EIO);
+}
+
+bool RunnerClient::map_immutable(const NativeMemoryLease::ImmutableExtent& extent)
+{
+    const IlemuA32Immutable request { { extent.base, extent.size, extent.permissions },
+        next_alias_token(), extent.offset_pages };
+    send_alias_fd(request.token, extent.descriptor);
+    try {
+        command(ILEMU_A32_MAP_IMMUTABLE, bytes_of(request), {}, {});
+        return true;
+    } catch (const RunnerResponseError&) {
+        // Exact-address collisions and noexec filesystems use ordinary mirrors.
+        return false;
+    } catch (...) {
+        retire();
+        throw;
+    }
 }
 
 void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)

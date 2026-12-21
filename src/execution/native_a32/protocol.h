@@ -101,6 +101,7 @@ enum {
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
     ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
     ILEMU_A32_SET_KERNEL_VIEW = 36,
+    ILEMU_A32_MAP_IMMUTABLE = 37,
 };
 
 enum {
@@ -208,6 +209,7 @@ enum {
     ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
     /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
     ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+    ILEMU_A32_EXT_IMMUTABLE = 4,
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
     ILEMU_A32_EXT_CALL_INLINE = 512,
 };
@@ -293,6 +295,13 @@ typedef struct {
     uint32_t base;
     uint32_t token;
 } IlemuA32DataAlias;
+
+/* Same stopped-runner FD handoff. Page offsets are in mmap2 units. */
+typedef struct {
+    IlemuA32Range range;
+    uint32_t token;
+    uint32_t offset_pages;
+} IlemuA32Immutable;
 
 /* Fixed RW/NX pages from a sealed canonical arena. Transfer its FD and
  * matching nonzero token before the command. Only UNMAP or image retirement

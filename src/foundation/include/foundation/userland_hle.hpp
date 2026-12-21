@@ -331,6 +331,16 @@ public:
     void prepare_shared_cache_plan(const DyldSharedCache& cache,
         ArmArchitectureVersion architecture = ArmArchitectureVersion::Armv6K);
 
+    // Bind a validated mapping to the shared list of loaded paths and
+    // return only image indices requiring patch or ABI installation.
+    struct Installation {
+        std::vector<std::string> paths;
+        std::vector<std::size_t> actions;
+    };
+    std::shared_ptr<const Installation> prepare_installation(
+        const DyldSharedCache&, std::uint32_t file, std::uint32_t address,
+        std::uint32_t size, std::uint64_t offset, ArmArchitectureVersion);
+
     // Called after dyld has copied one file range into guest memory. Returns
     // the number of newly patched ARM entry points.
     [[nodiscard]] std::size_t install_mapped_image(Cpu& cpu,
@@ -719,6 +729,7 @@ private:
         }
     };
     std::set<std::string, std::less<>> loaded_images_;
+    std::vector<std::shared_ptr<const Installation>> installations_;
     mutable std::unordered_map<std::string, bool, ImageSuffixHash, std::equal_to<>>
         image_loaded_cache_;
     std::map<std::string, std::uint32_t, std::less<>> interned_strings_;
