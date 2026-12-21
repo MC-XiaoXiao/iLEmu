@@ -382,6 +382,7 @@ public:
     // have changed native pixels and must never be replayed through fallback.
     [[nodiscard]] std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
     enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw);
+    [[nodiscard]] bool sampled_by(const GlesProgramDraw& draw) const;
     [[nodiscard]] bool sample_deferred(GlesProgramDraw& draw, std::size_t unit,
         GlesSamplerState sampler, const GlesProgramWorker& producer,
         GlesRenderTargetKey key, std::uint64_t sequence, std::uint32_t width,

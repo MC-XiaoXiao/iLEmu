@@ -107,20 +107,24 @@ void check_alignment_callbacks()
     config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     config.only_detect_misalignment_via_page_table_on_page_boundary = true;
     Jit jit { config };
-    const auto check = [&](unsigned index, std::uint64_t offset, unsigned expected) {
+    const auto check = [&](Jit& engine, unsigned index, std::uint64_t offset, unsigned expected) {
         probe.calls = 0;
-        jit.SetPC(index * 4);
-        jit.SetRegister(1, page_size + offset);
-        static_cast<void>(jit.Step());
+        engine.SetPC(index * 4);
+        engine.SetRegister(1, page_size + offset);
+        static_cast<void>(engine.Step());
         require(probe.calls == expected, "unexpected unaligned PTE callback count");
     };
     for (unsigned i = 0; i < transfers.size(); ++i) {
         const auto width = 2U << (i / 2);
-        check(i, page_size - width - 1, 0);
-        check(i, page_size - width + 1, 1);
+        check(jit, i, page_size - width - 1, 0);
+        check(jit, i, page_size - width + 1, 1);
     }
-    for (unsigned i = 8; i < 11; ++i)
-        check(i, 3, 1);
+    config.detect_misaligned_access_via_page_table = 0;
+    Jit strict_only { config };
+    for (unsigned i = 8; i < 11; ++i) {
+        check(jit, i, 3, 1);
+        check(strict_only, i, 3, 1);
+    }
 }
 #endif
 
@@ -1066,6 +1070,52 @@ void check_fault_safe_state_flush()
         "fault-safe elimination preserves prior NZCV values");
 }
 
+void check_nzcv_raw_roundtrip()
+{
+    constexpr std::array code {
+        0xd51b4200U, // MSR NZCV, X0
+        0xd53b4201U, // MRS X1, NZCV
+        0x14000000U, // B .
+    };
+    AddressSpace64 space;
+    require(space.map(base, page_size, verified_executable) &&
+            space.copy_in(base, std::as_bytes(std::span { code })), "install NZCV round trip");
+    Cpu64 cpu { space };
+    cpu.state().pc = base;
+    cpu.state().x[0] = 0x12345678;
+    const auto result = cpu.run(code.size());
+    require(!result.fault && !result.exception && cpu.state().x[1] == 0x10000000,
+        "MRS must clear the low 28 bits after MSR NZCV");
+}
+
+void check_mixed_executable_write()
+{
+    AddressSpace64 writer;
+    require(writer.map(base, page_size, writable) &&
+            writer.inherit(base, page_size, VmInheritance::Share), "map shared data");
+    auto peer = writer.clone();
+    require(peer->protect(base, page_size, verified_executable), "execute shared data in peer only");
+    // Only the peer tracks shared execution. End the private block at the boundary.
+    constexpr auto pc = base - 8;
+    constexpr std::array initial { 0xd2800020U, 0x14000000U }; // MOV X0, #1; B .
+    require(writer.map(base - page_size, page_size, verified_executable) &&
+            writer.copy_in(pc, std::as_bytes(std::span { initial })), "install private code");
+    Cpu64 cpu { writer };
+    const auto execute = [&] {
+        cpu.state().pc = pc;
+        cpu.state().x[0] = 0;
+        const auto result = cpu.run(2);
+        require(!result.fault && !result.exception, "execute private block");
+        return cpu.state().x[0];
+    };
+    require(execute() == 1, "prime private translation");
+    const auto before = peer->executable_generation();
+    constexpr std::array replacement { 0xd2800040U, 0x14000000U, 0xd503201fU };
+    require(writer.copy_in(pc, std::as_bytes(std::span { replacement })), "write across code boundary");
+    require(peer->executable_generation() != before, "shared code update missed peer");
+    require(execute() == 2, "mixed write retained stale private translation");
+}
+
 void check_multi_range_executable_invalidation()
 {
     constexpr auto page1 = base - 4 * page_size;
@@ -1259,6 +1309,8 @@ int main(int argc, char** argv)
     check_fork_shared_pages();
     check_retained_write_invalidation();
     check_fault_safe_state_flush();
+    check_nzcv_raw_roundtrip();
+    check_mixed_executable_write();
     check_multi_range_executable_invalidation();
     check_shared_executable_isolation();
     check_code_page_cache_permission_revocation();

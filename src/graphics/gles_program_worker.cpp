@@ -855,6 +855,12 @@ bool GlesProgramWorker::supports_deferred_cpu_draws() const noexcept
     return state_->initialized && state_->backend->deferred_cpu;
 }
 
+bool GlesProgramWorker::sampled_by(const GlesProgramDraw& draw) const
+{
+    return std::ranges::any_of(draw.deferred_samples,
+        [&](const auto& sample) { return sample.producer == state_->backend; });
+}
+
 bool GlesProgramWorker::sample_deferred(GlesProgramDraw& draw, std::size_t unit,
     GlesSamplerState sampler, const GlesProgramWorker& producer, GlesRenderTargetKey key,
     std::uint64_t sequence, std::uint32_t width, std::uint32_t height, bool inverted) const

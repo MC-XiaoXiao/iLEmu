@@ -998,12 +998,16 @@ struct Arm64HostGles::LazySharedBatch {
     SurfacePublicationGate* gate;
     const bool inverted;
     std::optional<std::uint64_t> cpu_generation;
+    std::uint64_t last_used {}; // Protected by the stream mutex.
     std::atomic<std::uint64_t> last_sequence {};
     std::atomic<bool> published {};
     std::atomic<bool> cleanup_failed {}, publication_failed {};
 };
 
 struct Arm64HostGles::LazySharedStream {
+    // Each pending ticket retains one of the executor's 64 ordinary credits.
+    static constexpr std::size_t max_pending_batches = 16;
+    std::uint64_t sequence {};
     std::mutex mutex;
     std::map<const GlesProgramWorker*, std::shared_ptr<LazySharedBatch>> active;
 
@@ -1011,6 +1015,44 @@ struct Arm64HostGles::LazySharedStream {
     {
         auto it = active.find(worker);
         return it == active.end() ? nullptr : it->second;
+    }
+
+    // Keep the batch visible and alive while the gate waits on the render FIFO.
+    bool drain(std::unique_lock<std::mutex>& lock, std::shared_ptr<LazySharedBatch> batch)
+    {
+        lock.unlock();
+        const bool ok = bool(batch->gate->cpu_access());
+        lock.lock();
+        const auto* worker = batch->worker_owner.get();
+        if (current(worker) == batch)
+            active.erase(worker);
+        if (!ok)
+            std::fprintf(stderr, "Deferred IOSurface publication failed (surface %u%s)\n",
+                batch->storage->iosurface->mapping.metadata.id,
+                batch->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
+        return ok;
+    }
+
+    bool make_room(std::unique_lock<std::mutex>& lock, const GlesProgramWorker* worker,
+        const GlesProgramDraw& draw)
+    {
+        while (active.size() >= max_pending_batches) {
+            std::erase_if(active, [](const auto& item) {
+                return !item.second || item.second->published.load(std::memory_order_acquire);
+            });
+            if (active.size() < max_pending_batches)
+                break;
+            std::shared_ptr<LazySharedBatch> oldest;
+            for (const auto& [owner, batch] : active) {
+                if (owner != worker && (!oldest || batch->last_used < oldest->last_used) &&
+                    !owner->sampled_by(draw))
+                    oldest = batch;
+            }
+            if (!oldest)
+                return false; // Use ordinary output if all candidates are inputs.
+            drain(lock, std::move(oldest));
+        }
+        return true;
     }
 };
 
@@ -1029,11 +1071,15 @@ bool Arm64HostGles::set_image_orientation(const std::shared_ptr<Storage>& image,
     // Orientation belongs to a GL view. Only changing the actual producer
     // conflicts with continuing a pending batch in its original row order.
     auto& stream = lazy_shared_stream();
-    const std::lock_guard lock(stream.mutex);
-    for (const auto& [_, batch] : stream.active) {
-        if (batch && batch->storage == image && !batch->published.load(std::memory_order_acquire) &&
-            !publish_image(image))
+    std::unique_lock lock(stream.mutex);
+    while (std::ranges::any_of(stream.active, [&](const auto& item) {
+        const auto& batch = item.second;
+        return batch && batch->storage == image && !batch->published.load(std::memory_order_acquire);
+    })) {
+        lock.unlock();
+        if (!publish_image(image))
             return false;
+        lock.lock();
     }
     image->inverted_vertical = inverted;
     image->sampled_level_revision = 0;
@@ -1063,7 +1109,7 @@ bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
     const Context* observing_context, bool failed_only, const GlesProgramWorker* worker)
 {
     auto& stream = lazy_shared_stream();
-    const std::lock_guard lock(stream.mutex);
+    std::unique_lock lock(stream.mutex);
     bool ok = true;
     for (auto it = stream.active.begin(); it != stream.active.end();) {
         const auto current = it->second;
@@ -1077,14 +1123,10 @@ bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
             ++it;
             continue;
         }
-        it = stream.active.erase(it);
-        if (current->gate->cpu_access())
-            continue;
-        std::fprintf(stderr, "Deferred IOSurface publication failed (surface %u%s)\n",
-            current->storage->iosurface->mapping.metadata.id,
-            current->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
-        if (!drawing_target || drawing_target == current->storage.get())
+        if (!stream.drain(lock, current) && (!drawing_target || drawing_target == current->storage.get()))
             ok = false;
+        // Draining released the mutex, so no iterator survives the wait.
+        it = stream.active.begin();
     }
     return ok;
 }
@@ -1215,9 +1257,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     if (valid() && group.worker->sample_deferred(draw, index, texture->sampler,
                             *worker, key, batch->last_sequence.load(), image.width, image.height,
                             image.inverted_vertical)) {
-                        if (valid())
+                        if (valid()) {
+                            batch->last_used = ++stream.sequence;
                             samples_own_batch |= worker == group.worker.get();
-                        else
+                        } else
                             draw.deferred_samples.pop_back();
                     }
                     break;
@@ -1478,8 +1521,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     // but only an inherited draw belongs to the deferred ROI.
                     next->prior_sequence = lazy_batch ? lazy_previous : 0;
                     auto& stream = lazy_shared_stream();
-                    const std::lock_guard lock(stream.mutex);
-                    if (stream.current(group.worker.get()) == lazy_batch) {
+                    std::unique_lock lock(stream.mutex);
+                    if ((lazy_batch || stream.make_room(lock, group.worker.get(), draw)) &&
+                        stream.current(group.worker.get()) == lazy_batch) {
                         using Gate = SurfacePublicationGate;
                         auto batch = lazy_batch;
                         if (!batch) {
@@ -1539,11 +1583,15 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                             reservation.inherits_pending() == static_cast<bool>(lazy_batch)) {
                             auto& slot = stream.active[group.worker.get()];
                             next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared);
-                            if (!next->ticket)
+                            if (!next->ticket) {
+                                if (!slot)
+                                    stream.active.erase(group.worker.get());
                                 return false;
+                            }
                             // Never lease the previous attachment while a newer
                             // accepted command is still waiting on the FIFO.
                             batch->last_sequence.store(next->ticket->completion->sequence());
+                            batch->last_used = ++stream.sequence;
                             slot = batch;
                             lazy_batch = std::move(batch);
                             reservation.accept(std::move(drain));

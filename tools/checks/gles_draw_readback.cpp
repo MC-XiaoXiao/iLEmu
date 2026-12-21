@@ -1465,6 +1465,46 @@ struct Arm64HostGlesSamplingCheck {
             verify(shared, blue);
 
             std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+            // Fill the stream with A and 15 independent destinations. Worker 17
+            // samples A, so both that draw and the next must evict older outputs.
+            render(18);
+            std::vector<std::unique_ptr<Arm64DisplayResources>> stores;
+            std::vector<decltype(shared)> outputs;
+            const auto output_pending = [&](std::size_t index) {
+                const auto& storage = *outputs[index]->storage;
+                return SurfaceStore::shared_page_publication_gate(*storage.iosurface)->pending_for(
+                    { storage.key.owner, storage.key.surface, reinterpret_cast<std::uintptr_t>(&context) });
+            };
+            for (unsigned i = 0; i < 17; ++i) {
+                worker = GlesProgramWorker::begin_create(init);
+                require(worker && init, "create LRU worker");
+                await(init->completion);
+                worker->complete_initialization(std::move(init->value));
+                init.reset();
+                if (i == 15)
+                    link(19, "varying highp vec2 uv; uniform sampler2D t;"
+                        "void main(){gl_FragColor=texture2D(t,uv).bgra;}");
+                else
+                    link(18, "void main(){gl_FragColor=vec4(1.,0.,0.,1.);}");
+                stores.push_back(std::make_unique<Arm64DisplayResources>(DisplayGeometry { 2, 2 }));
+                destination = stores.back().get();
+                require(destination->allocate_default_surface(), "allocate LRU surface");
+                group.worker = worker;
+                source = make(100 + i);
+                require(!attach_surface(*destination, texture_2d), "attach LRU surface");
+                outputs.push_back(source);
+                color = source;
+                source = shared;
+                draw(i == 15 ? 19 : 18);
+                require(pending() && output_pending(i), "LRU lost source or newest draw");
+                for (unsigned j = 0; j <= i; ++j)
+                    require(output_pending(j) == (i - j < 15), "unexpected pending LRU order");
+            }
+            require(Arm64HostGles::drain_lazy_shared(), "drain capped stream");
+            verify(shared, red);
+            for (unsigned i = 0; i < outputs.size(); ++i)
+                verify(outputs[i], i == 15 ? blue : red);
+
             worker = GlesProgramWorker::begin_create(init);
             require(worker && init, "create second EGL worker");
             await(init->completion);

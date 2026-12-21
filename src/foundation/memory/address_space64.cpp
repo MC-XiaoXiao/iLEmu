@@ -1675,7 +1675,7 @@ void AddressSpace64::finish_write_locked(
 {
     if (shared_code_written)
         shared_executable_generation_.fetch_add(1, std::memory_order_release);
-    else if (mappings_->map.overlaps(start, end, MemoryPermission::Execute)) {
+    if (mappings_->map.overlaps(start, end, MemoryPermission::Execute)) {
         // A code write also revokes verification for the entire backing page.
         const auto page_end = round_up(end, page_size);
         if (page_end)
