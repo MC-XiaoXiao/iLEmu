@@ -11,6 +11,8 @@ namespace ilemu {
 class OpenFileStatusFlags {
     struct State {
         explicit State(std::uint32_t initial) : value(initial) {}
+        // FG_NOSIGPIPE belongs to the open file description, outside F_GETFL.
+        std::atomic<bool> no_sigpipe { false };
         std::atomic<std::uint32_t> value;
     };
 public:
@@ -24,6 +26,15 @@ public:
         ensure();
         state_->value.store(value, std::memory_order_relaxed);
         return *this;
+    }
+    [[nodiscard]] bool no_sigpipe() const
+    {
+        return state_ && state_->no_sigpipe.load(std::memory_order_relaxed);
+    }
+    void set_no_sigpipe(bool enabled)
+    {
+        ensure();
+        state_->no_sigpipe.store(enabled, std::memory_order_relaxed);
     }
     void replace(std::uint32_t mask, std::uint32_t value)
     {

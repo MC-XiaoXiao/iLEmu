@@ -128,6 +128,8 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_protection_class = 63;
     inline constexpr std::uint32_t set_protection_class = 64;
     inline constexpr std::uint32_t duplicate_descriptor_close_on_exec = 67;
+    inline constexpr std::uint32_t set_no_sigpipe = 73;
+    inline constexpr std::uint32_t get_no_sigpipe = 74;
 } // namespace fcntl_command
 
 namespace ptrace_request {
