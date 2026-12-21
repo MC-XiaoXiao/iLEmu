@@ -1696,7 +1696,8 @@ private:
     std::map<std::size_t, PendingUlockWait> pending_ulock_waits_;
     struct UlockState {
         std::uint32_t opcode;
-        std::size_t waiters { };
+        // FIFO order breaks ties after effective and scheduled priority.
+        std::vector<std::size_t> waiters;
         std::optional<std::size_t> owner;
         XnuUserPromotionToken promotion;
     };
@@ -1706,7 +1707,6 @@ private:
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
-    std::uint64_t next_ulock_wait_sequence_ { 1 };
     std::map<std::size_t, PendingSignalSuspend> pending_signal_suspends_;
     std::map<std::size_t, PendingSignalWait> pending_signal_waits_;
     struct PendingIoPollCache {

@@ -492,6 +492,8 @@ namespace {
         case PerfLatencyKind::RuntimeDeviceService:
         case PerfLatencyKind::KernelEventPoll:
         case PerfLatencyKind::KernelEventDelivery:
+        case PerfLatencyKind::KernelTaskLockWait:
+        case PerfLatencyKind::KernelTaskLockHeld:
         case PerfLatencyKind::RuntimePacing:
         case PerfLatencyKind::RuntimeLifecycle:
         case PerfLatencyKind::RuntimeDispatch:
@@ -3338,6 +3340,10 @@ std::string_view perf_latency_kind_name(PerfLatencyKind kind)
         return "kernel-event-poll";
     case PerfLatencyKind::KernelEventDelivery:
         return "kernel-event-delivery";
+    case PerfLatencyKind::KernelTaskLockWait:
+        return "kernel-task-lock-wait";
+    case PerfLatencyKind::KernelTaskLockHeld:
+        return "kernel-task-lock-held";
     case PerfLatencyKind::RuntimePacing:
         return "runtime-pacing";
     case PerfLatencyKind::RuntimeLifecycle:
@@ -3782,6 +3788,8 @@ std::string format_display_performance_summary(
         PerfLatencyKind::RuntimeDeviceService,
         PerfLatencyKind::KernelEventPoll,
         PerfLatencyKind::KernelEventDelivery,
+        PerfLatencyKind::KernelTaskLockWait,
+        PerfLatencyKind::KernelTaskLockHeld,
         PerfLatencyKind::RuntimePacing,
         PerfLatencyKind::RuntimeLifecycle,
         PerfLatencyKind::RuntimeDispatch,

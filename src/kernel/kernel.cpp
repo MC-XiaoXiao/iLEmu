@@ -293,6 +293,40 @@ namespace {
     };
     thread_local EventPollDiagnostics::Batch EventPollDiagnostics::batch_;
 
+    // Sample only diagnostic windows. Publish after unlock so histogram
+    // contention does not become part of the measured critical section.
+    class TaskEntryLock {
+        using Clock = std::chrono::steady_clock;
+        std::unique_lock<std::mutex> lock_;
+        bool timed_;
+        Clock::time_point start_, entered_;
+
+    public:
+        explicit TaskEntryLock(std::mutex& mutex)
+            : lock_ { mutex, std::defer_lock }
+            , timed_ { performance_counters().cpu_source_diagnostics_enabled() }
+        {
+            if (timed_)
+                start_ = Clock::now();
+            lock_.lock();
+            if (timed_)
+                entered_ = Clock::now();
+        }
+        ~TaskEntryLock()
+        {
+            if (!timed_)
+                return;
+            const auto end = Clock::now();
+            lock_.unlock();
+            using std::chrono::duration_cast;
+            using std::chrono::nanoseconds;
+            performance_counters().record_latency(PerfLatencyKind::KernelTaskLockWait,
+                static_cast<std::uint64_t>(duration_cast<nanoseconds>(entered_ - start_).count()));
+            performance_counters().record_latency(PerfLatencyKind::KernelTaskLockHeld,
+                static_cast<std::uint64_t>(duration_cast<nanoseconds>(end - entered_).count()));
+        }
+    };
+
     class SvcDispatchDiagnostics {
     public:
         SvcDispatchDiagnostics(
@@ -5402,7 +5436,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     // readiness has a narrower producer generation so drawing and unrelated
     // syscalls cannot force every blocked descriptor tree to be rescanned.
     note_timer_deadline_transition(!poll_gate_.attached());
-    std::lock_guard dispatch_lock { mutex_ };
+    TaskEntryLock dispatch_lock { mutex_ };
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);

@@ -427,7 +427,6 @@ struct PendingUlockWait {
     std::uint32_t address { };
     std::uint32_t opcode { };
     std::uint32_t flags { };
-    std::uint64_t sequence { };
     std::optional<std::uint64_t> deadline;
     bool awakened { };
 };

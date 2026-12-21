@@ -167,6 +167,8 @@ enum class PerfLatencyKind : std::uint8_t {
     RuntimeDeviceService,
     KernelEventPoll,
     KernelEventDelivery,
+    KernelTaskLockWait,
+    KernelTaskLockHeld,
     RuntimePacing,
     RuntimeLifecycle,
     RuntimeDispatch,
