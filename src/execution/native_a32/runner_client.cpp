@@ -487,6 +487,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
+        call_inline_supported_ = (greeting.extensions & ILEMU_A32_EXT_CALL_INLINE) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
@@ -1107,6 +1108,9 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         throw std::length_error("native-a32 inline pending pages exceed capacity");
     const bool single_inline = !repeat && !journal && !batch_inline && inline_page_supported_ && inline_request &&
         inline_request->all_eligible && previous_count <= 1;
+    const bool call_inline = (journal || repeat) && call_inline_supported_ && inline_request;
+    if (call_inline)
+        request.reserved |= ILEMU_A32_INLINE_PROMOTIONS;
     std::uint32_t opcode = ILEMU_A32_RUN_GUARDED;
     auto body = bytes_of(request);
     IlemuA32InlineRunRequest single_request;
@@ -1226,13 +1230,21 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
+    if (header.payload_size < result_size)
+        protocol_error("missing guarded run result");
+    // The largest address + call trailer is shorter than one inline record.
+    // Decode the pages independently of the opcode-specific trailer.
+    const auto limit = batch_inline ? inline_batch_limit_ : single_inline ? 1U :
+        call_inline ? ILEMU_A32_MAX_READ_AHEAD : 0U;
+    const auto tail_size = header.payload_size - result_size;
+    const auto inline_count = limit ? tail_size / sizeof(InlinePage) : 0;
+    if (inline_count > limit)
+        protocol_error("too many inline dirty pages");
+    const auto bytes = tail_size - inline_count * sizeof(InlinePage);
     if (journal) {
         using Call = RegisterCallBatch::Call;
         static_assert(sizeof(Call) == 5 * sizeof(std::uint32_t));
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
-        if (header.payload_size < result_size)
-            protocol_error("missing register call result");
-        const std::size_t bytes = header.payload_size - result_size;
         if (bytes < 4 || bytes > sizeof(tail) || bytes % 4)
             protocol_error("invalid register call length");
         receive_bytes(writable_bytes_of(outcome.result), deadline);
@@ -1254,29 +1266,23 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                 protocol_error("unknown register call");
         }
         batch->completed = n;
-        canonical_cleanup.armed = false;
-        return outcome;
-    }
-    const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
-    if (header.payload_size < result_size + count_bytes)
-        protocol_error("returned an invalid guarded run reply size");
-    const auto tail_size = header.payload_size - result_size - count_bytes;
-    const std::size_t inline_count = (single_inline || batch_inline) ? tail_size / sizeof(InlinePage) : 0;
-    const auto address_bytes = tail_size - inline_count * sizeof(InlinePage);
-    if (inline_count > (batch_inline ? inline_batch_limit_ : 1U) ||
-        address_bytes > sizeof(outcome.dirty_pages) || address_bytes % sizeof(std::uint32_t) != 0)
-        protocol_error("returned an invalid guarded run reply size");
-
-    receive_bytes(writable_bytes_of(outcome).first(result_size + address_bytes), deadline);
-    outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
-    if (repeat) {
-        std::uint32_t count;
-        receive_bytes(writable_bytes_of(count), deadline);
-        const auto limit = opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
-            ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
-        if (count > limit)
-            protocol_error("returned an invalid SVC completion count");
-        svc_batch->completed = count;
+    } else {
+        const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
+        if (bytes < count_bytes || bytes - count_bytes > sizeof(outcome.dirty_pages) ||
+            bytes % sizeof(std::uint32_t))
+            protocol_error("returned an invalid guarded run reply size");
+        const auto address_bytes = bytes - count_bytes;
+        receive_bytes(writable_bytes_of(outcome).first(result_size + address_bytes), deadline);
+        outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
+        if (repeat) {
+            std::uint32_t count;
+            receive_bytes(writable_bytes_of(count), deadline);
+            const auto max_calls = opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
+                ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
+            if (count > max_calls)
+                protocol_error("returned an invalid SVC completion count");
+            svc_batch->completed = count;
+        }
     }
     if (inline_count) {
         if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)

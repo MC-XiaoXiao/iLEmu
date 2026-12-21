@@ -206,6 +206,7 @@ enum {
     ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
     /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
     ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+    ILEMU_A32_EXT_CALL_INLINE = 512,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -239,6 +240,12 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t reserved;
 } IlemuA32RunRequest;
+
+#define ILEMU_A32_INLINE_PROMOTIONS UINT32_C(0x10000000)
+static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
+{
+    return (flags & ~ILEMU_A32_INLINE_PROMOTIONS) >> 1;
+}
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
  * same address space. The reserved word is 0 (normal) or 1 (background).
@@ -386,6 +393,11 @@ typedef struct {
  * except RUN_SVC_COPYOUT_EXTENDED, which uses the same wire format as
  * RUN_SVC_COPYOUT but allows MAX_COPYOUT_COMPLETIONS.
  *
+ * With EXT_CALL_INLINE, RUN_REGISTER_CALLS and RUN_SVC_* may set
+ * INLINE_PROMOTIONS. The reply can then append up to MAX_READ_AHEAD
+ * InlineDirtyPages after the count on a terminal stop. All promotions
+ * must be present, in order. No previously granted pages are requested.
+ *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the
  * promoted addresses. Its size exceeds the largest address-only trailer.
@@ -430,7 +442,8 @@ ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequestV2, previous_pages) =
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequestV2) == 472, "wire inline batch v2 request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineDirtyPage) == ILEMU_A32_PAGE_SIZE + 8,
                         "wire inline dirty page size");
-ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
+ILEMU_A32_STATIC_ASSERT((ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1) *
+                        sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
                         "inline tail cannot overlap address-only tail size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) + ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) +
                         ILEMU_A32_MAX_INLINE_PAGES_V2 * sizeof(IlemuA32InlineDirtyPage) <= ILEMU_A32_MAX_RANGE,

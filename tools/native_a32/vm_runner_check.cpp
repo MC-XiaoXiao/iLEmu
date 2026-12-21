@@ -187,6 +187,38 @@ int main(int argc, char** argv)
     assert(written.dirty_count == 1 && written.dirty_pages[0] == data + page);
     assert(runner.pull(data + page)[0] == std::byte{0xab});
     runner.unmap(data + page);
+    if (runner.call_inline_supported_) {
+        // str r1, [r0]; svc; mov ip, #0; svc. First complete a fixed
+        // syscall, then return via lr from an authorized register bridge.
+        const unsigned sequence[] { store[0], svc, 0xe3a0c000, svc };
+        std::memcpy(code.data(), sequence, sizeof(sequence));
+        runner.push(base, code);
+        runner.map(data + page, ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD);
+        auto caller = state;
+        caller.registers[12] = 20;
+        caller.registers[14] = base + 8;
+        SvcBatch::Results fixed {};
+        fixed.fixed[0] = { 20, 42 };
+        SvcBatch batch { fixed };
+        const RunnerClient::InlineRequest publish {};
+        const auto first = runner.run(caller, 100, publish, nullptr, &batch);
+        assert(first.result.exception_pc == base + 12 && first.result.state.regs[0] == 42);
+        assert(batch.completed == 1 && first.dirty_count == 1 && first.inline_pages.size() == 1);
+        assert(first.inline_pages[0].bytes[0] == std::byte{0xab});
+        RegisterCallBatch calls;
+        calls.entries[2] = { base + 4, svc };
+        calls.required_r0 = data + page;
+        caller.registers[1] = 0x56;
+        const auto second = runner.run(caller, 100, publish, nullptr, nullptr, &calls);
+        assert(second.result.exception_pc == base + 12 && calls.completed == 1);
+        assert(calls.calls[0].index == 2 && calls.calls[0].arguments[1] == 0x56);
+        assert(second.dirty_count == 1 && second.inline_pages.size() == 1);
+        assert(second.inline_pages[0].bytes[0] == std::byte{0x56});
+        runner.unmap(data + page);
+        std::memcpy(code.data(), store, sizeof(store));
+        runner.push(base, code);
+        std::puts("PASS SVC and register records with inline writes and rearm");
+    }
     if (runner.supports_canonical_run()) {
         assert(is_run_frame(ILEMU_A32_RUN_AFTER_CANONICAL));
         assert(runner.run(state, 100, {}, &range).result.reason == ILEMU_A32_SVC);

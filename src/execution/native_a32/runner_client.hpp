@@ -243,6 +243,7 @@ private:
     std::uint64_t layout_generation_ = 0;
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
+    bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
     std::optional<bool> requested_background_;
