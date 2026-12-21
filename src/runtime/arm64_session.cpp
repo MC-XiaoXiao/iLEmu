@@ -102,6 +102,10 @@ namespace {
     constexpr std::uint64_t run_quantum = 16'384;
     constexpr unsigned maximum_slice_local_calls = 32;
     constexpr auto slice_local_window = std::chrono::microseconds { 200 };
+    constexpr auto control_interval = std::chrono::microseconds { 900 };
+    constexpr auto busy_input_interval = std::chrono::microseconds { 3'000 };
+    constexpr auto host_poll_interval = std::chrono::milliseconds { 1 };
+    constexpr auto fallback_poll_interval = std::chrono::milliseconds { 4 };
     constexpr auto counter_frequency = arm64_counter_frequency;
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
@@ -372,6 +376,7 @@ namespace {
         Arm64WaitIndex waits_;
         std::chrono::steady_clock::time_point next_wait_refresh_ {};
         std::chrono::steady_clock::time_point next_input_ {};
+        std::chrono::steady_clock::time_point next_control_ {};
         std::chrono::steady_clock::time_point next_device_ {};
         std::uint64_t observed_gles_completion_ { };
         // Retain a task until its ticket completes, even if its thread exits.
@@ -634,7 +639,7 @@ namespace {
                     });
                 update_vm_pressure_locked(scheduler_now);
                 if (realtime_pacer_) {
-                    next_device_ = now + std::chrono::milliseconds { 1 };
+                    next_device_ = now + fallback_poll_interval;
                     const auto consider = [&](std::optional<std::uint64_t> deadline) {
                         if (deadline)
                             next_device_ = std::min(next_device_,
@@ -650,8 +655,6 @@ namespace {
             }
             kernel_network::deliver_due_arm64_wifi_scan(*shared_, device_now);
         }
-        if (realtime_pacer_ && periodic)
-            *next_wait_poll_ = now + std::chrono::milliseconds { 1 };
         // Recovery must include direct-only and unindexed waits. A sweep of
         // sources alone cannot repair a missing registration.
         bool scan_all = !realtime_pacer_ || now >= next_wait_refresh_;
@@ -663,9 +666,8 @@ namespace {
         const bool sources_only = ready_tasks_.empty() && !preferred && !due;
         // Sample before visiting any task. A wake can publish a message for
         // an earlier PID, which must remain visible to the following batch.
-        const bool mach_changed =
-            shared_->mach_queue_generation_snapshot() != waits_.observed.mach;
-        if (realtime_pacer_ && (scan_all || periodic || !coalesce || mach_changed)) {
+        if (realtime_pacer_ && (scan_all || periodic || !coalesce ||
+                shared_->mach_queue_generation_snapshot() != waits_.observed.mach)) {
             const std::lock_guard lock { shared_->mach_mutex };
             const Arm64WaitIndex::Snapshot snapshot {
                 shared_->guest_io_event_generation_snapshot(),
@@ -679,27 +681,39 @@ namespace {
             } else {
                 waits_.collect(snapshot, shared_->mach_queue_generation, periodic, ready_tasks_);
             }
+        } else if (!waits_.registered.empty()) {
+            // New guest waits need a first probe even between snapshots.
+            // Draining the session-owned list requires no IPC lock.
+            waits_.collect_registered(ready_tasks_);
         }
         if (scan_all) {
             next_wait_refresh_ = now + std::chrono::milliseconds { 64 };
             for (auto& [pid, process] : processes_)
                 wake_process(pid, *process, timestamp, false);
-            return;
+        } else if (due || preferred || !ready_tasks_.empty()) {
+            if (due) {
+                for (auto pid : waits_.deadlines.keys_due(timestamp))
+                    ready_tasks_.push_back(pid);
+            }
+            if (preferred)
+                ready_tasks_.push_back(preferred->process);
+            if (ready_tasks_.size() > 1) {
+                std::ranges::sort(ready_tasks_);
+                const auto duplicate = std::ranges::unique(ready_tasks_);
+                ready_tasks_.erase(duplicate.begin(), duplicate.end());
+            }
+            for (const auto task : ready_tasks_) {
+                if (const auto process = processes_.find(task); process != processes_.end())
+                    wake_process(task, *process->second, timestamp, sources_only);
+            }
         }
-        if (due) {
-            for (auto pid : waits_.deadlines.keys_due(timestamp))
-                ready_tasks_.push_back(pid);
-        }
-        if (preferred)
-            ready_tasks_.push_back(preferred->process);
-        if (ready_tasks_.size() > 1) {
-            std::ranges::sort(ready_tasks_);
-            const auto duplicate = std::ranges::unique(ready_tasks_);
-            ready_tasks_.erase(duplicate.begin(), duplicate.end());
-        }
-        for (const auto task : ready_tasks_) {
-            if (const auto process = processes_.find(task); process != processes_.end())
-                wake_process(task, *process->second, timestamp, sources_only);
+        // A slice or a probe can install the first host wait while a slower
+        // poll is armed. Shorten that deadline without sliding it forward.
+        if (next_wait_poll_) {
+            if (periodic)
+                *next_wait_poll_ = now + fallback_poll_interval;
+            if (waits_.host_count || !gles_waiting_tasks_.empty())
+                *next_wait_poll_ = std::min(*next_wait_poll_, now + host_poll_interval);
         }
     }
 
@@ -747,7 +761,7 @@ namespace {
         }
         if (realtime_pacer_)
             waits_.update(pid, process.kernel->wait_sources(),
-                process.kernel->next_thread_deadline());
+                process.kernel->next_thread_deadline(), Arm64WaitIndex::Update::AfterProbe);
     }
 
     void Arm64Session::clear_cpu_limits(std::uint32_t pid)
@@ -1015,16 +1029,26 @@ namespace {
 
     std::vector<LiveControlCommand> Arm64Session::poll_input()
     {
+        bool control_only = false;
         if (realtime_pacer_) {
             const auto now = std::chrono::steady_clock::now();
-            if (now < next_input_ && scheduler_.runnable_count() &&
+            const bool busy = scheduler_.runnable_count() != 0;
+            control_only = busy && now < next_input_ &&
                 touch_scheduler_.next_deadline().value_or(next_input_) > now &&
-                button_scheduler_.next_deadline().value_or(next_input_) > now)
+                button_scheduler_.next_deadline().value_or(next_input_) > now;
+            // stdin is a polled descriptor. Keep its original cadence even
+            // when the SDL event pump can sleep through this iteration.
+            if (control_only && now < next_control_)
                 return {};
-            next_input_ = now + std::chrono::microseconds { 900 };
+            next_control_ = control_ && !control_->closed()
+                ? now + control_interval : std::chrono::steady_clock::time_point::max();
+            if (!control_only)
+                next_input_ = now + (busy ? busy_input_interval : control_interval);
         }
         const Arm64Timer poll { Arm64Phase::Poll };
         const Arm64PollSample sample { &Arm64PerfStats::input_poll };
+        if (control_only)
+            return control_->poll();
         if (display_presenter_ && !display_presenter_->poll_events()) {
             control_quit_ = true;
             return {};
@@ -1492,7 +1516,7 @@ namespace {
         const bool allow_local = realtime_pacer_ && !progress.preferred;
         auto local_deadline = std::chrono::steady_clock::time_point {};
         if (allow_local) {
-            local_deadline = std::min({ *next_wait_poll_, next_input_, next_device_,
+            local_deadline = std::min({ *next_wait_poll_, next_input_, next_control_, next_device_,
                 std::chrono::steady_clock::now() + slice_local_window });
             if (const auto touch = touch_scheduler_.next_deadline())
                 local_deadline = std::min(local_deadline, *touch);

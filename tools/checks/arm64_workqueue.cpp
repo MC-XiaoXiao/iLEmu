@@ -49,14 +49,43 @@ static void check_wait_index()
     queues.note_enqueue(123);
     collect();
     assert(ready == std::vector<std::uint32_t> { 4 });
-    // A second publication during wake processing belongs to the next batch.
+    constexpr auto probed = runtime_detail::Arm64WaitIndex::Update::AfterProbe;
+    auto expanded = watcher;
+    expanded.host = true;
+    Arm64WaitSources::Generation::add_dependency(expanded.ports, 124);
+    waits.update(4, expanded, 100, probed);
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 } && waits.host_count == 1);
+
+    // Removing dependencies after a probe changes the deadline but needs
+    // no second probe, even when the discarded port subsequently fires.
+    waits.update(4, watcher, 75, probed);
+    collect();
+    assert(ready.empty() && !waits.host_count && waits.deadlines.next_deadline() == 75);
+    queues.note_enqueue(124);
+    collect();
+    assert(ready.empty());
+
+    // A guest registration needs a first probe without a generation change.
+    waits.update(4, expanded, {});
+    ready.clear();
+    waits.collect_registered(ready);
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    // A publication during the probe survives even if its result shrinks.
     queues.note_enqueue(123);
-    waits.update(4, watcher, {});
+    waits.update(4, watcher, {}, probed);
+    assert(waits.registered.empty());
     collect();
     assert(ready == std::vector<std::uint32_t> { 4 });
     collect();
     assert(ready.empty());
-    waits.update(4, { .guest_io = true }, {});
+    // Replacing one port with another is not a subset, even at equal size.
+    Arm64WaitSources replacement;
+    Arm64WaitSources::Generation::add_dependency(replacement.ports, 124);
+    waits.update(4, replacement, {}, probed);
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    waits.update(4, { .guest_io = true }, {}, probed);
     collect();
     assert(ready == std::vector<std::uint32_t> { 4 });
     ready.clear();
