@@ -69,8 +69,34 @@ static void check_reservation(Output& output, CompatibilityKernel& kernel)
     assert(scheduler.info(id)->remaining_quantum == quantum - 1);
 }
 
+static void check_native_ui_fairness()
+{
+    XnuScheduler scheduler;
+    const XnuThreadId oldest { 1, 0 }, receiver { 2, 0 }, callback { 3, 0 };
+    for (auto id : { oldest, receiver, callback })
+        assert(scheduler.register_thread(id));
+    GuestDispatchPolicy policy;
+    GuestDispatchObservation hint {};
+    hint.realtime_notification_pending = true;
+    for (const bool active : { false, true, false }) {
+        hint.boost_ui = active;
+        // Changing display owners must not restart the FIFO allowance.
+        for (int i = 0; i < (active ? 7 : 3); ++i) {
+            hint.realtime_receiver_thread = i % 2 ? callback : receiver;
+            assert(policy.choose_native_thread(scheduler, hint) == hint.realtime_receiver_thread);
+        }
+        assert(policy.choose_native_thread(scheduler, hint) == oldest);
+    }
+    hint.boost_ui = true;
+    for (int i = 0; i < 4; ++i)
+        assert(policy.choose_native_thread(scheduler, hint) == receiver);
+    hint.boost_ui = false;
+    assert(policy.choose_native_thread(scheduler, hint) == oldest);
+}
+
 int main()
 {
+    check_native_ui_fairness();
     using Gate = EventPollGate;
     using Policy = UserlandHleRegistry::RoutinePolicy;
     std::ostringstream log;

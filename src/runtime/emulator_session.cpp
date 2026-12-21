@@ -4774,8 +4774,14 @@ void EmulatorSession::run()
             .interactive_animation = interaction_generation && recently_submitted_frame &&
                 dispatch_now - last_input_dispatch < std::chrono::milliseconds { 1500 },
         };
-        const bool boost_ui = !native_a32 && scheduler.runnable_count() > 1U &&
-            initial_runtime->kernel->display_powered_on() && activity.prioritize_display();
+        // Native execution has no compiler throttle. Bound its UI preference
+        // to real input and the ensuing animation, never passive boot frames.
+        const bool native_interaction = native_a32 && interaction_generation &&
+            (recent_input || (dispatch_now - last_input_dispatch < std::chrono::milliseconds { 1500 } &&
+                dispatch_now - last_frame_dispatch < std::chrono::milliseconds { 250 }));
+        const bool boost_ui = (native_a32 ? native_interaction : activity.prioritize_display()) &&
+            scheduler.runnable_count() > 1U &&
+            initial_runtime->kernel->display_powered_on();
         set_interaction_throttle(!native_a32 && activity.throttle());
         const bool interactive_window = !native_a32 && activity.bounded_interaction();
         // Observe runnable peers before choose_next removes this batch from
@@ -5193,8 +5199,17 @@ void EmulatorSession::run()
                 (protect_frame || has_foreground_runnable) &&
                 !lane_role(*selected_runtime).critical() &&
                 scheduled_value.thread != direct_dependency_thread;
+            // A FIFO grant must make progress, but an unrelated daemon
+            // need not occupy a quarter of the refresh before we recheck
+            // HID and Mach receivers. Preserve full slices for providers.
+            const bool short_native_turn = native_a32 && boost_ui &&
+                scheduled_value.thread != ipc_dependency_thread &&
+                scheduled_value.thread.process != transition_process &&
+                !lane_role(*selected_runtime).relevant_peer();
             const auto budget = native_a32
-                ? GuestExecutionPolicy::Budget { .duration = NativeProcessRuntime::checkpoint_interval }
+                ? GuestExecutionPolicy::Budget { .duration = short_native_turn
+                        ? std::chrono::microseconds { 750 }
+                        : NativeProcessRuntime::checkpoint_interval }
                 : !lane_policy.host_mapped ? GuestExecutionPolicy::Budget { }
                 : guest_execution_policy.plan_budget(scheduler, GuestExecutionBudgetRequest {
                     .thread = scheduled_value.thread,
@@ -5394,7 +5409,7 @@ void EmulatorSession::run()
                 const auto host_limit = serial_scanout
                     ? std::chrono::nanoseconds {
                           iokit_abi::display_vsync::period_absolute_time / 2 }
-                    : std::chrono::nanoseconds { NativeProcessRuntime::checkpoint_interval };
+                    : prepared.execution.host_slice_budget;
                 prepared.execution.host_deadline = now + host_limit;
                 if (host_control_deadline && *host_control_deadline > now)
                     prepared.execution.host_deadline = std::min(

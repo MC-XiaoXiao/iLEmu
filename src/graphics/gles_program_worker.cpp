@@ -381,7 +381,15 @@ namespace {
             };
             if (changed())
                 return;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds { 120 };
+            // On Android the render worker shares fast cores with the
+            // native guest helpers. Bridge adjacent draws, then park so
+            // the producer can finish preparing the next batch.
+#if defined(__ANDROID__)
+            constexpr auto window = std::chrono::microseconds { 40 };
+#else
+            constexpr auto window = std::chrono::microseconds { 120 };
+#endif
+            const auto deadline = std::chrono::steady_clock::now() + window;
 #if defined(__aarch64__)
             constexpr unsigned stride = 512;
 #else
