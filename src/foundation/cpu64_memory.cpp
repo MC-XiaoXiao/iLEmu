@@ -19,27 +19,43 @@ Cpu64Memory::Cpu64Memory(AddressSpace64& memory)
 
 void Cpu64Memory::begin_slice()
 {
-    if (!tables_)
-        return;
     const auto& mapping = memory_.mappings_;
-    // Weak ownership distinguishes an exec replacement even if either map
-    // has never discarded a page. Keeping the map alive would pin old memory.
     const bool same_mapping = !read_mapping_.owner_before(mapping) &&
         !mapping.owner_before(read_mapping_);
-    const auto generation = mapping->read_page_table_generation;
-    if (same_mapping && read_page_table_generation_ == generation)
-        return;
-    auto& tables = *tables_;
-    for (const auto index : tables.retained_reads)
-        tables.reads.set_entry(index, nullptr);
-    tables.retained_reads.clear();
+    const auto read_generation = mapping->read_page_table_generation;
+    const auto write_generation = mapping->write_page_table_generation;
+    const auto shared_epoch = GuestPageBacking::shared_write_tracking_epoch();
+    const auto exec_generation = memory_.executable_generation_locked();
+    const bool invalidate_both = !same_mapping || shared_write_tracking_epoch_ != shared_epoch;
+    if (invalidate_both || read_page_table_generation_ != read_generation) {
+        if (tables_) {
+            auto& tables = *tables_;
+            for (const auto index : tables.retained_reads)
+                tables.reads.set_entry(index, nullptr);
+            tables.retained_reads.clear();
+        }
+        code_pages_.fill({});
+    }
+    if (invalidate_both || write_page_table_generation_ != write_generation) {
+        if (tables_) {
+            auto& tables = *tables_;
+            for (const auto index : tables.retained_writes)
+                tables.writes.set_entry(index, nullptr);
+            tables.retained_writes.clear();
+        }
+    }
+    if (code_generation_ != exec_generation) {
+        code_pages_.fill({});
+        code_generation_ = exec_generation;
+    }
     read_mapping_ = mapping;
-    read_page_table_generation_ = generation;
+    read_page_table_generation_ = read_generation;
+    write_page_table_generation_ = write_generation;
+    shared_write_tracking_epoch_ = shared_epoch;
 }
 
 void Cpu64Memory::clear()
 {
-    code_page_.reset();
     cached_read_pages_.reset();
     if (!tables_)
         return;
@@ -61,7 +77,8 @@ void Cpu64Memory::publish_page(std::size_t index,
     auto& writes = tables.writes;
     const bool readable = has_permission(permissions, MemoryPermission::Read);
     // The checked store already detached COW and revoked verified bytes.
-    const bool writable = written && !page.file_cached &&
+    const bool writable = written && has_permission(permissions, MemoryPermission::Write) &&
+        !purgable && !page.file_cached &&
         page.backing.use_count() == 1 &&
         !has_permission(permissions, MemoryPermission::Execute);
     if (!readable && !writable)
@@ -82,6 +99,7 @@ void Cpu64Memory::publish_page(std::size_t index,
     }
 
     const auto publish = [index, entry](auto& table, auto& published) {
+        // Updating a non-null entry preserves its original retirement list.
         if (!table.entries()[index]) {
             try {
                 published.push_back(index);
@@ -92,7 +110,7 @@ void Cpu64Memory::publish_page(std::size_t index,
         table.set_entry(index, entry);
     };
     if (readable) {
-        constexpr std::size_t retained_limit = 4096;
+        constexpr std::size_t retained_limit = 32768;
         // Callers only pass untracked local pages. Immutable file backings
         // and private pages must detach before a different mapping can write.
         const bool retain = !purgable &&
@@ -100,8 +118,11 @@ void Cpu64Memory::publish_page(std::size_t index,
             (page.file_cached || page.backing.use_count() == 1);
         publish(reads, retain ? tables.retained_reads : tables.transient_reads);
     }
-    if (writable)
-        publish(writes, tables.transient_writes);
+    if (writable) {
+        constexpr std::size_t retained_limit = 16384;
+        const bool retain = tables.retained_writes.size() < retained_limit;
+        publish(writes, retain ? tables.retained_writes : tables.transient_writes);
+    }
 }
 
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
@@ -138,11 +159,12 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
 
     const auto base = address & ~(page_size - 1);
     const auto offset = static_cast<std::uint32_t>(address - base);
-    const bool same_page = code_page_ && code_page_->base == base;
+    auto& code = code_pages_[(base / page_size) & (code_pages_.size() - 1)];
+    const bool same_page = code.backing && code.base == base;
     // A fork sibling can change the verified range of a COW backing.
-    if (same_page && code_page_->backing &&
-        code_page_->backing->verified_code(offset, sizeof(word))) {
-        std::memcpy(&word, code_page_->backing->bytes.data() + offset,
+    if (same_page &&
+        code.backing->verified_code(offset, sizeof(word))) {
+        std::memcpy(&word, code.backing->bytes.data() + offset,
             sizeof(word));
         return word;
     }
@@ -154,7 +176,6 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
     if (same_page)
         return word;
 
-    code_page_ = CodePage { base, nullptr };
     const auto& pages_map = memory_.mappings_->pages;
     const auto entry = memory_.mappings_->local_page_lower_bound(base);
     if (entry == pages_map.end() || entry->first != base)
@@ -162,12 +183,13 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
     const auto& page = entry->second;
     if (page.may_have_external_writers() ||
         page.backing->shared_write_tracking_enabled() ||
+        (!page.file_cached && page.backing.use_count() != 1) ||
         !page.backing->verified_code(offset, sizeof(word)))
         return word;
     const auto region = memory_.mappings_->map.region_at_or_after(base);
     if (region && region->address <= base && region->end - base >= page_size &&
-        region->permissions == rx)
-        code_page_->backing = page.backing.get();
+        !region->purgable && region->permissions == rx)
+        code = { base, page.backing.get() };
     return word;
 }
 

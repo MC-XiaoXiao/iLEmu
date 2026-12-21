@@ -188,7 +188,12 @@ private:
         std::uint64_t image_generation;
     };
     [[nodiscard]] std::uint64_t executable_generation_locked() const noexcept;
-    [[nodiscard]] std::optional<ExecutableRange> executable_range_since_locked(
+    static constexpr std::size_t change_capacity = 64;
+    struct ExecutableRanges {
+        std::array<ExecutableRange, change_capacity> ranges;
+        std::size_t count {};
+    };
+    [[nodiscard]] std::optional<ExecutableRanges> executable_ranges_since_locked(
         std::uint64_t previous, std::uint64_t current) const noexcept;
     [[nodiscard]] bool compare_exchange_locked(std::uint64_t address,
         std::span<const std::byte> expected, std::span<const std::byte> desired);
@@ -233,12 +238,14 @@ private:
             std::uint64_t base { std::numeric_limits<std::uint64_t>::max() };
             PageMap::iterator iterator {};
         };
-        mutable std::array<RecentPage, 256> recent_pages {};
-        bool cpu_slice_active {};
+        mutable std::array<RecentPage, 1024> recent_pages {};
+        [[nodiscard]] RecentPage& recent_page(std::uint64_t base) const;
 
         // Accessed under the map lease shared by all vfork facades. Advance
         // this when a readable page loses its permission or its backing.
         std::uint64_t read_page_table_generation {};
+        // Advance whenever a private writable page can cease to be directly writable.
+        std::uint64_t write_page_table_generation {};
         [[nodiscard]] PageMap::iterator local_page_lower_bound(std::uint64_t base) const;
         void erase_local_pages(std::uint64_t start, std::uint64_t end);
         void clear_local_pages();
@@ -248,7 +255,10 @@ private:
         std::shared_ptr<std::mutex> fork_mutex;
         // vfork facades share the whole map and serialize metadata/bytes here.
         std::unique_ptr<std::mutex> vfork_mutex;
-        std::optional<ExecutableChange> last_executable_change;
+        bool has_shared_executable_pages {};
+        std::array<ExecutableChange, change_capacity> executable_changes {};
+        std::size_t change_head {};
+        std::size_t change_count {};
         std::atomic<std::uint64_t> executable_generation { 1 };
     };
     struct MappingLock {
@@ -301,9 +311,11 @@ private:
         std::span<const std::byte> data, MemoryPermission access);
     [[nodiscard]] bool copy_out_locked(std::uint64_t address,
         std::span<std::byte> data, MemoryPermission access) const;
+    void track_shared_execution() const noexcept;
+    [[nodiscard]] bool overlaps_shared_file(std::uint64_t start, std::uint64_t end) const;
     void invalidate_executable(
-        std::optional<ExecutableRange> range = std::nullopt) noexcept;
-    [[nodiscard]] static std::uint64_t next_executable_generation() noexcept;
+        std::optional<ExecutableRange> range = std::nullopt) const noexcept;
+    [[nodiscard]] static std::uint64_t next_executable_generation(std::uint64_t floor = 0) noexcept;
 
     mutable std::mutex mutex_;
     std::shared_ptr<MappingState> mappings_ {

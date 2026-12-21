@@ -31,12 +31,10 @@ public:
             , lock_(owner.memory_.lock_mappings())
         {
             owner_.begin_slice();
-            owner_.memory_.mappings_->cpu_slice_active = true;
         }
         ~Slice()
         {
             owner_.clear();
-            owner_.memory_.mappings_->cpu_slice_active = false;
         }
 
     private:
@@ -70,10 +68,17 @@ public:
     {
         return memory_.executable_generation_locked();
     }
-    [[nodiscard]] auto executable_range_since(
+    void sync_code_pages(std::uint64_t generation)
+    {
+        if (code_generation_ != generation) {
+            code_pages_.fill({});
+            code_generation_ = generation;
+        }
+    }
+    [[nodiscard]] auto executable_ranges_since(
         std::uint64_t previous, std::uint64_t current) const
     {
-        return memory_.executable_range_since_locked(previous, current);
+        return memory_.executable_ranges_since_locked(previous, current);
     }
 
 private:
@@ -91,6 +96,7 @@ private:
         std::vector<std::size_t> transient_reads;
         std::vector<std::size_t> retained_reads;
         std::vector<std::size_t> transient_writes;
+        std::vector<std::size_t> retained_writes;
     };
     struct CodePage {
         std::uint64_t base;
@@ -111,8 +117,11 @@ private:
     AddressSpace64& memory_;
     std::weak_ptr<AddressSpace64::MappingState> read_mapping_;
     std::uint64_t read_page_table_generation_ {};
+    std::uint64_t write_page_table_generation_ {};
+    std::uint64_t shared_write_tracking_epoch_ {};
     std::optional<PageTables> tables_;
-    std::optional<CodePage> code_page_;
+    std::uint64_t code_generation_ {};
+    std::array<CodePage, 64> code_pages_ {};
     std::array<ReadPage, read_cache_size> read_pages_ { };
     std::bitset<read_cache_size> cached_read_pages_;
 };

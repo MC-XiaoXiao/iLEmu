@@ -359,12 +359,18 @@ private:
         if (generation == executable_generation_)
             return;
 
-        if (const auto range = cpu_memory_.executable_range_since(
-                executable_generation_, generation);
-            range && range->end - range->start <=
-                std::numeric_limits<std::size_t>::max()) {
-            invalidate_cache_range(range->start,
-                static_cast<std::size_t>(range->end - range->start));
+        cpu_memory_.sync_code_pages(generation);
+        if (const auto changes = cpu_memory_.executable_ranges_since(
+                executable_generation_, generation)) {
+            for (std::size_t i = 0; i < changes->count; ++i) {
+                const auto& range = changes->ranges[i];
+                if (range.end - range.start > std::numeric_limits<std::size_t>::max()) {
+                    clear_cache();
+                    break;
+                }
+                invalidate_cache_range(range.start,
+                    static_cast<std::size_t>(range.end - range.start));
+            }
         } else {
             clear_cache();
         }

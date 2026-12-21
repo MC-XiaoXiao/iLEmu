@@ -3,6 +3,7 @@
 #include "foundation/code_signature.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/arm64_perf_events.hpp"
 #include "foundation/vm_purgable.hpp"
 
 #include <array>
@@ -211,8 +212,8 @@ void check_exclusive_writes()
     require(sibling->read64(base) == 15, "exclusive COW preserves the sibling page");
     if (memory.write_table()) {
         const auto index = base / page_size;
-        require(!memory.write_table()[index],
-            "ending a slice must retire write page entries");
+        require(memory.write_table()[index],
+            "ending a slice retains private write page entries");
     }
     require(space.protect(base, page_size, read_only),
         "revoke permission on the formerly published exclusive page");
@@ -558,6 +559,155 @@ void check_retained_pte_shared_map_concurrency()
             "fork shared page continues to use synchronized access");
 }
 
+
+void check_retained_write_invalidation()
+{
+    AddressSpace64 space;
+    require(space.map(base, 2 * page_size, writable), "map retained-write pages");
+    require(space.write64(base, 0x11), "materialize retained-write page");
+    Cpu64Memory memory { space };
+    const auto index = base / page_size;
+    {
+        const Cpu64Memory::Slice slice { memory };
+        write_word(memory, base, 0x22);
+    }
+    if (memory.write_table())
+        require(memory.write_table()[index], "private write PTE survives slice clear");
+    auto child = space.clone();
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(memory.write_table() && !memory.write_table()[index],
+            "fork invalidates retained write PTE");
+        write_word(memory, base, 0x33);
+    }
+    require(child->read64(base) == 0x22, "fork COW preserves child bytes");
+    require(space.protect(base, page_size, read_only), "protect retained-write page read-only");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        std::uint64_t value = 0x44;
+        require(!memory.write(base, std::as_bytes(std::span { &value, 1 })),
+            "read-only protection rejects retained write");
+        if (memory.write_table())
+            require(!memory.write_table()[index], "read-only protection clears write PTE");
+    }
+    require(space.protect(base, page_size, writable), "restore retained-write page");
+    require(space.unmap(base, page_size), "unmap retained-write page");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        std::uint64_t value = 0x55;
+        require(!memory.write(base, std::as_bytes(std::span { &value, 1 })),
+            "unmap rejects retained write");
+    }
+}
+
+void check_fault_safe_state_flush()
+{
+    constexpr auto code_address = base - 2 * page_size;
+    constexpr std::array<std::uint32_t, 6> code {
+        0xd2822220, // MOV X0, #0x1111
+        0x910007ff, // ADD SP, SP, #1
+        0xf100001f, // CMP X0, #0
+        0xf9400041, // LDR X1, [X2] (fault)
+        0xd2844440, // MOV X0, #0x2222
+        0xf100041f, // CMP X0, #1
+    };
+    AddressSpace64 space;
+    require(space.map(code_address, page_size, verified_executable), "map fault-state code");
+    require(space.copy_in(code_address, std::as_bytes(std::span { code })),
+        "write fault-state code");
+    Cpu64 cpu { space };
+    cpu.state().pc = code_address;
+    cpu.state().sp = 0;
+    cpu.state().x[2] = base + 8 * page_size;
+    const auto result = cpu.run(code.size());
+    require(result.fault && result.fault->address == cpu.state().x[2],
+        "fault-state load must fault at the unmapped address");
+    require(cpu.state().x[0] == 0x1111 && cpu.state().sp == 1,
+        "fault-safe elimination preserves prior register and SP values");
+    require(cpu.state().pstate == 0x20000000,
+        "fault-safe elimination preserves prior NZCV values");
+}
+
+void check_multi_range_executable_invalidation()
+{
+    constexpr auto page1 = base - 4 * page_size;
+    constexpr auto page2 = base - 3 * page_size;
+    constexpr std::uint32_t mov0 = 0xd2800000;
+    constexpr std::uint32_t ret = 0xd65f03c0;
+    AddressSpace64 space;
+    require(space.map(page1, page_size, verified_executable), "map code page one");
+    const std::array initial_code { mov0 | (1U << 5), ret };
+    require(space.copy_in(page1, std::as_bytes(std::span { initial_code })),
+        "write code page one");
+    Cpu64 cpu { space };
+    cpu.state().pc = page1;
+    require(space.read32(page1).value_or(0) == (mov0 | (1U << 5)), "read initial code");
+    Arm64PerfEvents events;
+    arm64_perf_events = &events;
+    require(space.protect(page1, page_size, writable), "make code writable");
+    const std::array modified_code { mov0 | (2U << 5), ret };
+    require(space.copy_in(page1, std::as_bytes(std::span { modified_code })),
+        "rewrite code page one");
+    require(space.protect(page1, page_size, verified_executable), "restore code execute");
+    require(space.map(page2, page_size, verified_executable), "map code page two");
+    require(space.unmap(page2, page_size), "unmap code page two");
+    cpu.state().pc = page1;
+    const auto result = cpu.run(1);
+    arm64_perf_events = nullptr;
+    require(space.read32(page1).value_or(0) == (mov0 | (2U << 5)), "execute modified code");
+    require(events.cache_clears == 0, "range invalidation avoids full cache clear");
+}
+
+void check_shared_executable_isolation()
+{
+    AddressSpace64 a, unrelated;
+    require(a.map(base, page_size, verified_executable), "map shared code");
+    const std::array ret_code { std::uint32_t { 0xd65f03c0 } };
+    require(a.copy_in(base, std::as_bytes(std::span { ret_code })),
+        "initialize shared code");
+    require(a.inherit(base, page_size, VmInheritance::Share), "share code inheritance");
+    auto b = a.clone();
+    const auto b_before = b->executable_generation();
+    const auto c_before = unrelated.executable_generation();
+    const std::array nop_code { std::uint32_t { 0xd503201f } };
+    require(a.copy_in(base, std::as_bytes(std::span { nop_code })),
+        "write shared executable code");
+    require(b->executable_generation() != b_before, "shared peer sees executable update");
+    require(unrelated.executable_generation() == c_before, "unrelated space is isolated");
+}
+
+void check_code_page_cache_permission_revocation()
+{
+    constexpr auto page1 = base - 6 * page_size;
+    constexpr auto page2 = base - 5 * page_size;
+    AddressSpace64 space;
+    require(space.map(page1, 2 * page_size, verified_executable), "map cached code pages");
+    const std::array code { std::uint32_t { 0xd503201f }, std::uint32_t { 0xd65f03c0 } };
+    require(space.copy_in(page1, std::as_bytes(std::span { code })) &&
+            space.copy_in(page2, std::as_bytes(std::span { code })), "write cached code pages");
+    Cpu64Memory memory { space };
+    { const Cpu64Memory::Slice slice { memory };
+      require(bool(memory.read_code(page1)) && bool(memory.read_code(page2)), "populate code cache"); }
+    require(space.protect(page1, page_size, read_only), "strip execute permission");
+    { const Cpu64Memory::Slice slice { memory };
+      require(!memory.read_code(page1), "revoked code page is rejected");
+      require(bool(memory.read_code(page2)), "unmodified code page remains executable"); }
+}
+
+void check_recent_pages_outside_slice()
+{
+    AddressSpace64 space;
+    require(space.map(base, 2 * page_size, writable), "map recent pages");
+    require(space.write64(base, 11) && space.read64(base) == 11, "initial direct access");
+    require(space.unmap(base, page_size), "unmap recent page");
+    require(space.map(base, page_size, writable) && space.write64(base, 22) &&
+            space.read64(base) == 22, "remap recent page");
+    require(space.protect(base, page_size, read_only) && space.read64(base) == 22,
+        "protect recent page");
+    space.clear();
+    require(!space.read64(base).has_value(), "clear invalidates recent page cache");
+}
+
 void run_benchmark()
 {
     constexpr std::size_t resident_pages = 8192;
@@ -639,6 +789,12 @@ int main(int argc, char** argv)
     check_file_backed_pages();
     check_external_aliases();
     check_fork_shared_pages();
+    check_retained_write_invalidation();
+    check_fault_safe_state_flush();
+    check_multi_range_executable_invalidation();
+    check_shared_executable_isolation();
+    check_code_page_cache_permission_revocation();
+    check_recent_pages_outside_slice();
     std::cout << "ARM64 memory callback checks passed\n";
     if (argc > 1 && std::string_view { argv[1] } == "--benchmark")
         run_benchmark();
