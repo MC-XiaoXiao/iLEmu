@@ -3,6 +3,7 @@
 #include "cpu64_memory.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/arm64_perf_events.hpp"
 #include "foundation/virtual_clock.hpp"
 
 #include <algorithm>
@@ -210,14 +211,19 @@ public:
         return result_;
     }
 
-    void clear_cache() { jit_.ClearCache(); }
+    void clear_cache()
+    {
+        if (arm64_perf_events)
+            ++arm64_perf_events->cache_clears;
+        jit_.ClearCache();
+    }
 
     void invalidate_cache_range(std::uint64_t address, std::size_t length)
     {
         if (length == 0)
             return;
         if (length - 1 > std::numeric_limits<std::uint64_t>::max() - address) {
-            jit_.ClearCache();
+            clear_cache();
             return;
         }
         jit_.InvalidateCacheRange(address, length);
@@ -360,7 +366,7 @@ private:
             invalidate_cache_range(range->start,
                 static_cast<std::size_t>(range->end - range->start));
         } else {
-            jit_.ClearCache();
+            clear_cache();
         }
         executable_generation_ = generation;
     }
@@ -547,7 +553,7 @@ private:
             invalidate_cache_range(start, instruction_cache_line_size);
             return;
         }
-        jit_.ClearCache();
+        clear_cache();
     }
 
     void AddTicks(std::uint64_t ticks) override

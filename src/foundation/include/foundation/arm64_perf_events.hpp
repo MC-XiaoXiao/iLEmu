@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+
+#include <cstdint>
+
+namespace ilemu {
+
+// The ARM64 session runs all guest CPUs and kernel dispatch on one host
+// thread. Count events at their source without polling each guest process.
+struct Arm64PerfEvents {
+    std::uint64_t cache_clears {};
+    std::uint64_t vsync_sent {};
+};
+
+inline thread_local Arm64PerfEvents* arm64_perf_events {};
+
+} // namespace ilemu

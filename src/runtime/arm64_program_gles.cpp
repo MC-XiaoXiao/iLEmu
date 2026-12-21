@@ -186,6 +186,8 @@ void Arm64HostGles::wait_for_program(std::uint32_t thread, Context& context,
         }
         return true;
     } };
+    if (arm64_perf)
+        host_call_->phase = arm64_perf->phase;
 }
 
 bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
@@ -737,6 +739,7 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
         return level_has_shape() && std::ranges::equal(level->second.pixels(), pixels);
     };
     const auto define = [&](std::vector<std::uint32_t> pixels) {
+        const Arm64Timer upload { Arm64Phase::Upload, true };
         return resources.define_texture_2d(texture.name, 0, internal_format,
             image.width, image.height, std::move(pixels)) == no_error;
     };
@@ -795,6 +798,7 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
                 return true;
             }
         }
+        const Arm64Timer read { Arm64Phase::Readback, true };
         DisplayFrame frame;
         if (image.iosurface) {
             auto data = SurfaceStore::read_shared_argb(*image.iosurface);
@@ -877,6 +881,7 @@ bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
     const std::lock_guard lock(stream.mutex);
     if (!stream.active)
         return true;
+    const Arm64Timer sync { Arm64Phase::Readback, true };
     const auto current = std::move(stream.active);
     // This callback never reenters the GL runtime or acquires its mutex.
     const auto access = current->gate->cpu_access();
@@ -902,6 +907,7 @@ bool Arm64HostGles::synchronize_shared_shadow(Storage& storage)
 {
     if (!storage.lazy_shadow_dirty)
         return true;
+    const Arm64Timer sync { Arm64Phase::Readback, true };
     auto* gate = SurfaceStore::shared_page_publication_gate(*storage.iosurface);
     if (!gate)
         return false;
@@ -1107,6 +1113,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         baseline_surface_generations.push_back(page->shared_write_generation());
                     }
                 }
+                const Arm64Timer read { Arm64Phase::Readback, true };
                 auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
                 if (!pixels)
                     return false;
@@ -1114,8 +1121,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 if ((baseline_tracker || baseline_surface_generations == resident_generations) && retained_pixels_current())
                     baseline_previous_sequence = target->resident_draw_sequence;
             }
-        } else if (!native_target && !renderer->read_surface(*target->target, baseline_frame)) {
-            return false;
+        } else if (!native_target) {
+            const Arm64Timer read { Arm64Phase::Readback, true };
+            if (!renderer->read_surface(*target->target, baseline_frame))
+                return false;
         }
         return true;
     };
@@ -1373,10 +1382,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 capture.reset();
             }
             if (!prepared) {
-                if (!target->iosurface && frame.pixels.empty() &&
-                    !renderer->read_surface(*target->target, frame)) {
-                    set_error(context, invalid_operation);
-                    return true;
+                if (!target->iosurface && frame.pixels.empty()) {
+                    const Arm64Timer read { Arm64Phase::Readback, true };
+                    if (!renderer->read_surface(*target->target, frame)) {
+                        set_error(context, invalid_operation);
+                        return true;
+                    }
                 }
                 prepared = retained_frame
                     ? group.worker->prepare_cpu_draw(retained_frame, target->key, draw,
@@ -1405,6 +1416,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 return true;
             }
             const HostRectangle full { 0, 0, target->width, target->height };
+            const Arm64Timer readback { Arm64Phase::Readback, true };
             const auto crop = GlesProgramWorker::cpu_draw_readback_region(*prepared);
             const auto area = crop.value_or(full);
             const auto pixel_count = std::size_t { target->width } * target->height;
@@ -1470,8 +1482,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 auto pixels = current ? std::move(*current)
                                       : GlesProgramWorker::take_cpu_draw_baseline(*prepared);
                 for (std::uint32_t row = 0; row < area.height && area.width != 0; ++row) {
-                    std::copy_n(result.pixels.begin() + std::size_t { row } * area.width,
-                        area.width, pixels.begin() + surface_offset(row));
+                    std::copy_n(result.pixels.data() + std::size_t { row } * area.width,
+                        area.width, pixels.data() + surface_offset(row));
                 }
                 result.pixels = std::move(pixels);
             }

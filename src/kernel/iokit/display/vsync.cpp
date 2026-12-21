@@ -10,6 +10,7 @@
 #include "../../mach/support.hpp"
 #include "arm64_swap_wait.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/arm64_perf_events.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
@@ -700,6 +701,8 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
                 static_cast<std::uint32_t>(registration.async_reference
                         [iokit_abi::display_vsync::async_refcon_index]),
                 registration.sequence);
+            if (arm64_perf_events)
+                ++arm64_perf_events->vsync_sent;
             performance_counters().record_display_vsync_queued();
         } else {
             // Preserve the queue position and message sequence while replacing

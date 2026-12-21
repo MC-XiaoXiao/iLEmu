@@ -35,6 +35,42 @@ void require(bool value, std::string_view failure)
     }
 }
 
+void check_perf_window()
+{
+    using namespace runtime_detail;
+    {
+        Arm64PerfWindow window { "test" };
+        arm64_perf_events->vsync_sent = 3;
+        arm64_perf_events->cache_clears = 2;
+        auto now = arm64_perf->since;
+        window.frame(now += 1s);
+        for (const auto dt : { 17500us, 34000us, 50000us, 100000us, 250000us, 251000us }) {
+            arm64_perf->enter(Arm64Phase::Cpu, now);
+            arm64_perf->enter(Arm64Phase::Draw, now + 1ms);
+            ++arm64_perf->samples[static_cast<unsigned>(Arm64Phase::Draw)].calls;
+            window.frame(now += dt);
+        }
+        const auto report = window.finish(now + 1s);
+        require(report.find("frames=7 wall_ms=2702.500") != std::string::npos &&
+                report.find("active_ms=451.500 active_fps=11.074") != std::string::npos &&
+                report.find("intervals=all count=6 p50_ms=50.000") != std::string::npos &&
+                report.find("intervals=active count=5 p50_ms=50.000 p90_ms=250.000") != std::string::npos,
+            "frame statistics included a window edge or excluded the 250 ms boundary");
+        require(report.find("le17_5ms=1 gt17_5_le34ms=1 gt34ms=4 gt50ms=3 gt100ms=2") != std::string::npos &&
+                report.find("vsync_sent=3") != std::string::npos &&
+                report.find("jit_cache_clears_or_faults=2") != std::string::npos &&
+                report.find("cpu_exec_us=6000.000 window_ms=6.000 active_ms=5.000") != std::string::npos &&
+                report.find("frame=7 dt_ms=251.000 cpu_ms=1.000 svc_ms=0.000 gles_ms=250.000") != std::string::npos &&
+                report.find("frame=2 ") == std::string::npos,
+            "frame budget, per-frame attribution or slowest-five selection changed");
+    }
+    require(!arm64_perf && !arm64_perf_events, "perf scope left a dangling stats pointer");
+    Arm64PerfWindow empty { "empty" };
+    const auto report = empty.finish(arm64_perf->since);
+    require(report.find("frames=0 wall_ms=0.000 fps=0.000 active_ms=0.000 active_fps=0.000") != std::string::npos,
+        "empty perf window reported a spurious frame rate");
+}
+
 void check_framebuffer_background()
 {
     constexpr DisplayGeometry geometry { 2, 2 };
@@ -1103,8 +1139,20 @@ struct Arm64HostGlesSamplingCheck {
         renderer->native_pixels = flipped;
         static_cast<void>(surface.mark_gpu_write());
         renderer->after_capture = [&] { surface.replace_cpu(pixels); };
-        refresh(*texture, flipped);
-        refresh(*texture, pixels);
+        {
+            Arm64PerfWindow window { "sampler" };
+            display.display().set_headless_observer([&] { window.frame(); });
+            display.display().present();
+            refresh(*texture, flipped);
+            refresh(*texture, pixels);
+            display.display().present();
+            display.display().set_headless_observer({});
+            const auto report = window.finish();
+            require(report.find("frames=2 ") != std::string::npos &&
+                    report.find("readback_sync_calls=1") != std::string::npos &&
+                    report.find("tex_upload_calls=2") != std::string::npos,
+                "headless frames or sampler readback and upload accounting changed");
+        }
         require(renderer->readbacks == 1,
             "a newer CPU write adopted the earlier GPU capture's sampled stamp");
 
@@ -1125,6 +1173,7 @@ struct Arm64HostGlesSamplingCheck {
 
 int main(int argc, char** argv)
 {
+    check_perf_window();
     check_framebuffer_background();
     check_shared_surface_rows();
     check_owned_surface_generation();

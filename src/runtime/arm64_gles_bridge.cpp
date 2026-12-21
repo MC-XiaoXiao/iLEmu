@@ -168,6 +168,7 @@ bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
         return host_->dispatch(memory, state, svc, pid, thread, display, gpu_denied, kernel);
     if (gateway_ == 0 || svc != graphics_svc)
         return false;
+    const Arm64Timer dispatch_timer { Arm64Phase::OtherGl, true };
     const auto pc = state.pc - instruction_size;
     if (pc == gateway_) {
         if (!calls_.contains(thread))

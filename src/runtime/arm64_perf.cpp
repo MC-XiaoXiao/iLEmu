@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "arm64_perf.hpp"
+
+#include <algorithm>
+#include <iomanip>
+#include <numeric>
+#include <sstream>
+#include <utility>
+
+namespace ilemu::runtime_detail {
+namespace {
+    using Phase = Arm64Phase;
+    using Duration = Arm64PerfStats::Clock::duration;
+    using namespace std::chrono_literals;
+    constexpr auto active_limit = 250ms;
+
+    double ms(Duration value)
+    {
+        return std::chrono::duration<double, std::milli>(value).count();
+    }
+
+    Duration gles(const Arm64PerfStats& stats)
+    {
+        Duration sum {};
+        for (auto i = static_cast<unsigned>(Phase::Draw); i < stats.count; ++i)
+            sum += stats.samples[i].time;
+        return sum;
+    }
+}
+
+Arm64PerfWindow::Arm64PerfWindow(std::string label)
+    : label_(std::move(label))
+{
+    intervals_.reserve(4096);
+    current_.since = start_ = Clock::now();
+    arm64_perf = &current_;
+    arm64_perf_events = &current_.events;
+}
+
+void Arm64PerfWindow::accumulate(bool active)
+{
+    const auto add = [&](Arm64PerfStats& sum) {
+        for (unsigned i = 0; i < sum.count; ++i) {
+            sum.samples[i].time += current_.samples[i].time;
+            sum.samples[i].calls += current_.samples[i].calls;
+        }
+        sum.events.vsync_sent += current_.events.vsync_sent;
+        sum.events.cache_clears += current_.events.cache_clears;
+        sum.slices += current_.slices;
+        sum.local_gl += current_.local_gl;
+        sum.graphics_waits += current_.graphics_waits;
+        sum.file_waits += current_.file_waits;
+        sum.faults += current_.faults;
+    };
+    add(total_);
+    if (active)
+        add(active_);
+}
+
+void Arm64PerfWindow::frame(Clock::time_point now)
+{
+    current_.enter(current_.phase, now);
+    ++frames_;
+    const auto dt = frames_ > 1 ? now - last_ : Duration {};
+    if (frames_ > 1) {
+        intervals_.push_back(dt);
+        Frame candidate { frames_, dt, current_ };
+        for (auto& saved : slow_) {
+            if (!saved.number || candidate.dt > saved.dt)
+                std::swap(saved, candidate);
+        }
+    }
+    accumulate(frames_ > 1 && dt <= active_limit);
+    last_ = now;
+    const auto phase = current_.phase;
+    current_ = {};
+    current_.phase = phase;
+    current_.since = now;
+}
+
+std::string Arm64PerfWindow::finish(Clock::time_point now)
+{
+    current_.enter(Phase::Unattributed, now);
+    accumulate(false);
+    std::ranges::sort(intervals_);
+    const auto count = [&](Duration limit) {
+        return static_cast<std::size_t>(
+            std::upper_bound(intervals_.begin(), intervals_.end(), limit) - intervals_.begin());
+    };
+    const auto n = intervals_.size();
+    const auto active = count(active_limit);
+    const auto active_ms = ms(std::accumulate(intervals_.begin(),
+        std::upper_bound(intervals_.begin(), intervals_.end(), active_limit), Duration {}));
+    const auto wall = ms(now - start_);
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(3)
+        << "[control] perf-end label=" << label_ << " frames=" << frames_
+        << " wall_ms=" << wall << " fps=" << (wall > 0 ? 1000.0 * static_cast<double>(frames_) / wall : 0)
+        << " active_ms=" << active_ms
+        << " active_fps=" << (active_ms > 0 ? 1000.0 * static_cast<double>(active) / active_ms : 0);
+    const auto percentiles = [&](const char* scope, std::size_t size) {
+        out << "\n[perf] intervals=" << scope << " count=" << size;
+        for (auto p : { 50U, 90U, 95U, 99U, 100U }) {
+            if (p == 100)
+                out << " max_ms=";
+            else
+                out << " p" << p << "_ms=";
+            out << (size ? ms(intervals_[(size * p + 99) / 100 - 1]) : 0);
+        }
+    };
+    percentiles("all", n);
+    percentiles("active", active);
+    out << "\n[perf] budget le17_5ms=" << count(17500us)
+        << " gt17_5_le34ms=" << count(34ms) - count(17500us)
+        << " gt34ms=" << n - count(34ms) << " gt50ms=" << n - count(50ms)
+        << " gt100ms=" << n - count(100ms);
+    out << "\n[perf] slices=" << total_.slices << " slice_local_gl_calls=" << total_.local_gl
+        << " vsync_sent=" << total_.events.vsync_sent << " graphics_waits=" << total_.graphics_waits
+        << " file_sync_waits=" << total_.file_waits << " cpu_faults=" << total_.faults
+        << " jit_cache_clears_or_faults=" << total_.events.cache_clears + total_.faults;
+    constexpr std::array names { "unattributed", "cpu_exec", "svc_kernel", "poll",
+        "present", "idle_wait", "draw", "readback_sync", "tex_upload",
+        "shader_compile", "flush_swap", "other_gles" };
+    static_assert(names.size() == Arm64PerfStats::count);
+    const auto timing = [&](const char* name, Duration total, Duration busy) {
+        out << "\n[perf] " << name << "_us=" << ms(total) * 1000
+            << " window_ms=" << ms(total) << " active_ms=" << ms(busy)
+            << " active_pct=" << (active_ms > 0 ? ms(busy) * 100 / active_ms : 0);
+    };
+    for (unsigned i = 0; i < names.size(); ++i) {
+        if (i == static_cast<unsigned>(Phase::Draw))
+            timing("gles_total", gles(total_), gles(active_));
+        timing(names[i], total_.samples[i].time, active_.samples[i].time);
+        if (i >= static_cast<unsigned>(Phase::Draw))
+            out << ' ' << names[i] << "_calls=" << total_.samples[i].calls;
+    }
+    for (const auto& frame : slow_) {
+        if (!frame.number)
+            break;
+        const auto& stats = frame.stats;
+        const auto sample = [&](Phase phase) { return stats.samples[static_cast<unsigned>(phase)]; };
+        const auto time = [&](Phase phase) { return ms(sample(phase).time); };
+        out << "\n[perf] frame=" << frame.number << " dt_ms=" << ms(frame.dt)
+            << " cpu_ms=" << time(Phase::Cpu) << " svc_ms=" << time(Phase::Svc)
+            << " gles_ms=" << ms(gles(stats)) << " draw_ms=" << time(Phase::Draw)
+            << " readback_ms=" << time(Phase::Readback) << " upload_ms=" << time(Phase::Upload)
+            << " compile_ms=" << time(Phase::Compile) << " flush_ms=" << time(Phase::Flush)
+            << " poll_ms=" << time(Phase::Poll) << " present_ms=" << time(Phase::Present)
+            << " idle_ms=" << time(Phase::Idle) << " slices=" << stats.slices
+            << " draws=" << sample(Phase::Draw).calls
+            << " readbacks=" << sample(Phase::Readback).calls;
+    }
+    return std::move(out).str();
+}
+
+} // namespace ilemu::runtime_detail

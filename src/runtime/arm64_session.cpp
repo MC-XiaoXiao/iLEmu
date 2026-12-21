@@ -7,6 +7,7 @@
 #include "arm64_execution_round.hpp"
 #include "arm64_gles_bridge.hpp"
 #include "arm64_host_gles.hpp"
+#include "arm64_perf.hpp"
 #include "arm64_slice_continuation.hpp"
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
@@ -322,7 +323,7 @@ namespace {
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
         void press(SystemButton button);
-        void poll_input();
+        std::vector<LiveControlCommand> poll_input();
         void control_command(const LiveControlCommand& command);
         bool wait_for_host_input(
             std::optional<std::uint64_t> guest_deadline = std::nullopt);
@@ -338,6 +339,8 @@ namespace {
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
         bool use_host_gles_ { };
+        const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
+        std::optional<Arm64PerfWindow> perf_;
         std::optional<DisplayFrame> pending_frame_;
         DisplayPresenter* display_presenter_;
         std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
@@ -567,6 +570,7 @@ namespace {
     void Arm64Session::wake_threads(bool coalesce,
         std::optional<XnuThreadId> preferred)
     {
+        const Arm64Timer poll { Arm64Phase::Poll };
         const auto scheduler_now = scheduler_ticks();
         if (realtime_pacer_)
             synchronize_realtime_scheduler(scheduler_now);
@@ -850,6 +854,8 @@ namespace {
     {
         if (!pending_frame_)
             return;
+        const Arm64Timer present { Arm64Phase::Present };
+        const bool refresh = pending_frame_->panel_refresh;
         if (options_.frame_output) {
             if (!frame_file_presenter_)
                 frame_file_presenter_ = std::make_unique<FrameFilePresenter>(
@@ -859,6 +865,8 @@ namespace {
         if (display_presenter_)
             display_presenter_->present(std::move(*pending_frame_));
         pending_frame_.reset();
+        if (perf_ && !refresh)
+            perf_->frame();
     }
 
     void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
@@ -935,21 +943,45 @@ namespace {
                 output_.marker("[control] snapshot=" + command.path.string());
             }
             break;
-        case LiveControlCommandKind::Status:
-            output_.marker(
-                "[control] arm64 processes=" +
-                std::to_string(processes_.size()) + " frames=" +
-                std::to_string(
-                    shared_->arm64_display->display().presented_frames()));
+        case LiveControlCommandKind::Status: {
+            const auto frames = shared_->arm64_display->display().presented_frames();
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started_;
+            std::ostringstream status;
+            status << "[control] arm64 processes=" << processes_.size() << " frames=" << frames
+                   << " presented_frames=" << frames << " elapsed_s=" << std::fixed
+                   << std::setprecision(3) << elapsed.count() << " perf_active=" << perf_.has_value();
+            output_.marker(status.str());
+            break;
+        }
+        case LiveControlCommandKind::PerfBegin:
+            if (perf_) {
+                output_.marker("[control] error: perf window already active");
+            } else {
+                perf_.emplace(command.message);
+                if (!options_.windowed && !options_.frame_output)
+                    shared_->arm64_display->display().set_headless_observer([this] { perf_->frame(); });
+                output_.marker("[control] perf-begin label=" + command.message);
+            }
+            break;
+        case LiveControlCommandKind::PerfEnd:
+            if (!perf_) {
+                output_.marker("[control] error: no active perf window");
+            } else {
+                if (!options_.windowed && !options_.frame_output)
+                    shared_->arm64_display->display().set_headless_observer({});
+                const auto report = perf_->finish();
+                perf_.reset();
+                output_.marker(report);
+            }
             break;
         case LiveControlCommandKind::Sensor:
             sensor_control(*shared_->sensors, command.message, output_);
             break;
         case LiveControlCommandKind::Help:
             output_.marker(
-                "[control] touch, tap, swipe, button, home, lock, "
+                "[control] touch, tap, drag/swipe x1 y1 x2 y2 [duration-ms] [steps], button, home, lock, "
                 "volume-up, volume-down, unlock, sensor ambient LUX, "
-                "snapshot, status, quit");
+                "snapshot, status, perf-begin [label], perf-end, quit");
             break;
         case LiveControlCommandKind::Quit:
             control_quit_ = true;
@@ -963,8 +995,13 @@ namespace {
         }
     }
 
-    void Arm64Session::poll_input()
+    std::vector<LiveControlCommand> Arm64Session::poll_input()
     {
+        const Arm64Timer poll { Arm64Phase::Poll };
+        if (display_presenter_ && !display_presenter_->poll_events()) {
+            control_quit_ = true;
+            return {};
+        }
         if (display_presenter_) {
             for (const auto& touch : display_presenter_->take_touch_events())
                 deliver_input(touch);
@@ -975,13 +1012,7 @@ namespace {
             deliver_input(touch);
         for (const auto& button : button_scheduler_.poll())
             deliver_input(button);
-        if (control_) {
-            for (const auto& command : control_->poll()) {
-                control_command(command);
-                if (control_quit_)
-                    break;
-            }
-        }
+        return control_ ? control_->poll() : std::vector<LiveControlCommand> {};
     }
 
     bool Arm64Session::wait_for_host_input(
@@ -1026,43 +1057,50 @@ namespace {
             duration = std::min(duration,
                 realtime_pacer_->delay_until(device_deadline));
         }
-        if (control_open || display_presenter_) {
-            // Active slices observe the completion generation directly. Arm
-            // the frontend wake only while its host wait can block the core.
-            if (control_open) {
-                set_gles_completion_wake([control = control_.get()] {
-                    control->wake_event_wait();
-                });
-            } else {
-                set_gles_completion_wake([display = display_presenter_] {
-                    display->wake_event_wait();
-                });
-            }
-            // Registration shares the publisher's mutex. A completion before
-            // registration changes the generation, and a later one wakes the
-            // selected frontend through its event queue or pipe.
-            if (gles_completion_generation() == graphics_epoch &&
-                (!file_wait || file_sync_->generation() == file_epoch)) {
-                if (control_open)
-                    control_->wait_for(duration);
-                else if (!display_presenter_->wait_for_event(duration))
-                    control_quit_ = true;
-            }
-            set_gles_completion_wake({ });
-        } else if (file_wait) {
-            if (graphics_wait) {
-                set_gles_completion_wake([files = &*file_sync_] {
-                    files->notify_host_activity();
-                });
-            }
-            if (!graphics_wait || gles_completion_generation() == graphics_epoch)
-                file_sync_->wait(file_epoch, duration);
-            if (graphics_wait)
+        if (arm64_perf) {
+            arm64_perf->graphics_waits += graphics_wait;
+            arm64_perf->file_waits += file_wait;
+        }
+        {
+            const Arm64Timer idle { Arm64Phase::Idle };
+            if (control_open || display_presenter_) {
+                // Active slices observe the completion generation directly. Arm
+                // the frontend wake only while its host wait can block the core.
+                if (control_open) {
+                    set_gles_completion_wake([control = control_.get()] {
+                        control->wake_event_wait();
+                    });
+                } else {
+                    set_gles_completion_wake([display = display_presenter_] {
+                        display->wake_event_wait();
+                    });
+                }
+                // Registration shares the publisher's mutex. A completion before
+                // registration changes the generation, and a later one wakes the
+                // selected frontend through its event queue or pipe.
+                if (gles_completion_generation() == graphics_epoch &&
+                    (!file_wait || file_sync_->generation() == file_epoch)) {
+                    if (control_open)
+                        control_->wait_for(duration);
+                    else if (!display_presenter_->wait_for_event(duration))
+                        control_quit_ = true;
+                }
                 set_gles_completion_wake({ });
-        } else if (graphics_wait) {
-            wait_gles_host_activity(graphics_epoch, duration);
-        } else {
-            std::this_thread::sleep_for(duration);
+            } else if (file_wait) {
+                if (graphics_wait) {
+                    set_gles_completion_wake([files = &*file_sync_] {
+                        files->notify_host_activity();
+                    });
+                }
+                if (!graphics_wait || gles_completion_generation() == graphics_epoch)
+                    file_sync_->wait(file_epoch, duration);
+                if (graphics_wait)
+                    set_gles_completion_wake({ });
+            } else if (graphics_wait) {
+                wait_gles_host_activity(graphics_epoch, duration);
+            } else {
+                std::this_thread::sleep_for(duration);
+            }
         }
         if (!realtime_pacer_) {
             const auto elapsed =
@@ -1426,6 +1464,7 @@ namespace {
             // must leave this slice before it can install another one.
             if (local_calls == 0 && process.public_api)
                 process.public_api->prepare_thread(slot);
+            const Arm64Timer cpu_timer { Arm64Phase::Cpu };
             return kernel.exited() ? Cpu64RunResult {} : cpu.run_at(remaining, lane_origin);
         };
         const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
@@ -1438,12 +1477,19 @@ namespace {
                     std::chrono::steady_clock::now() >= local_deadline ||
                     scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)
                     return false;
+                const Arm64Timer local { Arm64Phase::OtherGl };
                 if (!process.gles.dispatch_slice_local(*process.memory, state,
                         svc, slot, *shared_->arm64_display))
                     return false;
                 ++local_calls;
                 return true;
             });
+        if (arm64_perf) {
+            ++arm64_perf->slices;
+            arm64_perf->local_gl += local_calls;
+            arm64_perf->samples[static_cast<unsigned>(Arm64Phase::OtherGl)].calls += local_calls;
+            arm64_perf->faults += result.fault.has_value();
+        }
         progress.ticks += consumed;
         execution_clock_ = cpu.execution_clock_ticks();
         if (!realtime_pacer_)
@@ -1474,40 +1520,42 @@ namespace {
         std::optional<Arm64ForkKind> fork_request;
         std::optional<Arm64ProcessRequest> request;
         std::optional<Arm64ThreadSchedule> schedule_request;
-        if (result.svc && !kernel.exited() &&
-            !(process.public_api && process.public_api->dispatch(*result.svc, slot)) &&
-            !process.gles.dispatch(*process.memory, state, *result.svc, pid,
-                slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
-            // Stock dyld invokes these calls through BSD __syscall.
-            const auto number = static_cast<std::int32_t>(state.x[16]);
-            const auto bsd_selector = number == 0
-                ? static_cast<std::int32_t>(state.x[0]) : number;
-            process.last_svc = SupervisorCall {
-                .number = number,
-                .immediate = *result.svc,
-                .pc = state.pc - 4U,
-                .thread = slot,
-            };
-            kernel.dispatch(cpu, *result.svc,
-                file_sync_ ? &*file_sync_ : nullptr);
-            if ((bsd_selector == shared_region_map_and_slide ||
-                    bsd_selector == shared_region_check) &&
-                (state.pstate & carry_flag) == 0) {
-                if (const auto slide = kernel.shared_cache_slide()) {
-                    install_public_api(process, *slide);
-                    install_gles(process, *slide);
+        if (result.svc && !kernel.exited()) {
+            const Arm64Timer svc { Arm64Phase::Svc };
+            if (!(process.public_api && process.public_api->dispatch(*result.svc, slot)) &&
+                !process.gles.dispatch(*process.memory, state, *result.svc, pid,
+                    slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
+                // Stock dyld invokes these calls through BSD __syscall.
+                const auto number = static_cast<std::int32_t>(state.x[16]);
+                const auto bsd_selector = number == 0
+                    ? static_cast<std::int32_t>(state.x[0]) : number;
+                process.last_svc = SupervisorCall {
+                    .number = number,
+                    .immediate = *result.svc,
+                    .pc = state.pc - 4U,
+                    .thread = slot,
+                };
+                kernel.dispatch(cpu, *result.svc,
+                    file_sync_ ? &*file_sync_ : nullptr);
+                if ((bsd_selector == shared_region_map_and_slide ||
+                        bsd_selector == shared_region_check) &&
+                    (state.pstate & carry_flag) == 0) {
+                    if (const auto slide = kernel.shared_cache_slide()) {
+                        install_public_api(process, *slide);
+                        install_gles(process, *slide);
+                    }
                 }
+                progress.shutdown = kernel.take_shutdown_request();
+                present_frame();
+                if (const auto started = kernel.take_started_thread())
+                    process.threads.add(*started);
+                thread_exited = kernel.take_thread_termination();
+                thread_blocked = kernel.take_thread_block();
+                fork_request = kernel.take_fork_request();
+                thread_blocked |= fork_request == Arm64ForkKind::Vfork;
+                request = kernel.take_process_request();
+                schedule_request = kernel.take_scheduler_request();
             }
-            progress.shutdown = kernel.take_shutdown_request();
-            present_frame();
-            if (const auto started = kernel.take_started_thread())
-                process.threads.add(*started);
-            thread_exited = kernel.take_thread_termination();
-            thread_blocked = kernel.take_thread_block();
-            fork_request = kernel.take_fork_request();
-            thread_blocked |= fork_request == Arm64ForkKind::Vfork;
-            request = kernel.take_process_request();
-            schedule_request = kernel.take_scheduler_request();
         }
         const auto terminate = thread_exited || kernel.exited();
         if (schedule_request && !terminate && !thread_blocked) {
@@ -1537,6 +1585,7 @@ namespace {
             // Keep the same task order as a full scan when several calls finish.
             const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
             const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
+            const Arm64Timer poll { Arm64Phase::Poll };
             if (poll_host_graphics(pid, process)) {
                 if (!tracked)
                     gles_waiting_tasks_.insert(pending, pid);
@@ -1626,9 +1675,13 @@ namespace {
                    !root.kernel->exited();
         };
         while (should_run()) {
-            if (display_presenter_ && !display_presenter_->poll_events())
-                break;
-            poll_input();
+            // A command can start or destroy the window. Keep all timing
+            // scopes outside the control handler's lifetime.
+            for (const auto& command : poll_input()) {
+                control_command(command);
+                if (control_quit_)
+                    break;
+            }
             if (control_quit_)
                 break;
             const auto remaining = options_.ticks

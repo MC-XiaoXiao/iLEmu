@@ -9,6 +9,7 @@ add_library(ilemu_runtime STATIC
     arm64_sync_gles.cpp
     arm64_process_image.cpp
     arm64_session.cpp
+    arm64_perf.cpp
     arm64_thread_contexts.cpp
     boot_options.cpp
     emulator_session.cpp

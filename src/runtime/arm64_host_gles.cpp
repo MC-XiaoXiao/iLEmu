@@ -377,6 +377,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 {
     if (svc != host_svc)
         return false;
+    const Arm64Timer dispatch_timer { Arm64Phase::OtherGl };
     const auto pc = cpu.pc - 4U;
     const auto entry = std::ranges::find(entries_, pc);
     const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
@@ -385,6 +386,29 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
         host_waiters_.insert(thread);
         cpu.pc = pc;
         return true;
+    }
+    if (arm64_perf && (entry != entries_.end() || in_table)) {
+        auto phase = Arm64Phase::OtherGl;
+        if (entry == entries_.end()) {
+            switch (operations_[(pc - gateway_) / 4U]) {
+            case Gl::DrawArrays:
+            case Gl::DrawElements: phase = Arm64Phase::Draw; break;
+            case Gl::ReadPixels:
+            case Gl::ClientWaitSync: phase = Arm64Phase::Readback; break;
+            case Gl::TexImage2D: phase = Arm64Phase::Upload; break;
+            case Gl::CompileShader:
+            case Gl::LinkProgram: phase = Arm64Phase::Compile; break;
+            case Gl::Flush:
+            case Gl::Finish:
+            case Gl::FinishObjectApple: phase = Arm64Phase::Flush; break;
+            default: break;
+            }
+        } else if (static_cast<Entry>(entry - entries_.begin()) == Entry::SetInteger &&
+            static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment) {
+            phase = Arm64Phase::Upload;
+        }
+        arm64_perf->phase = phase;
+        ++arm64_perf->samples[static_cast<unsigned>(phase)].calls;
     }
     if (entry != entries_.end()) {
         const auto operation = static_cast<Entry>(entry - entries_.begin());
@@ -493,7 +517,10 @@ bool Arm64HostGles::waiting_for_host(std::uint32_t thread) const
 
 std::vector<std::uint32_t> Arm64HostGles::complete_host_calls()
 {
-    if (!host_call_ || !host_call_->complete())
+    if (!host_call_)
+        return { };
+    const Arm64Timer continuation { host_call_->phase };
+    if (!host_call_->complete())
         return { };
     std::vector<std::uint32_t> ready;
     if (host_call_->thread)
@@ -1590,6 +1617,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         const bool tiled = target && target->iosurface &&
                            display.uses_tiled_gpu_view(*target->iosurface);
         const auto refresh_tiled_target = [&] {
+            const Arm64Timer upload { Arm64Phase::Upload, true };
             const auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
             if (!pixels)
                 return false;
@@ -1597,6 +1625,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             return true;
         };
         const auto read_color_frame = [&] {
+            const Arm64Timer read { Arm64Phase::Readback, operation != Gl::ReadPixels };
             if (!target->iosurface)
                 return renderer_->read_surface(*target->target, frame);
             if (tiled) {
@@ -1656,9 +1685,11 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     !encoder->fill(target->target, area, context.color) ||
                     !encoder->finish())
                     return set_error(context, invalid_operation);
-                if (target->iosurface &&
-                    !renderer_->read_surface(*target->target, frame))
-                    return set_error(context, invalid_operation);
+                if (target->iosurface) {
+                    const Arm64Timer read { Arm64Phase::Readback, true };
+                    if (!renderer_->read_surface(*target->target, frame))
+                        return set_error(context, invalid_operation);
+                }
             } else {
                 if (!read_color_frame())
                     return set_error(context, invalid_operation);

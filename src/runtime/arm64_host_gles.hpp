@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "arm64_perf.hpp"
 #include "graphics/gles_pixel_unpack.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_resources.hpp"
@@ -189,6 +190,7 @@ private:
     struct PendingHostCall {
         std::optional<std::uint32_t> thread;
         std::function<bool()> complete;
+        Arm64Phase phase { Arm64Phase::OtherGl };
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);

@@ -100,6 +100,9 @@ public:
         std::chrono::nanoseconds nominal_period = { });
 
     void set_presenter(Presenter presenter);
+    // Headless frame notifications avoid materializing pixels. Runs under the
+    // display lock and must not reenter DisplayState.
+    void set_headless_observer(std::function<void()> observer);
     void set_orientation_resolver(OrientationResolver resolver);
     void clear(std::uint32_t argb);
     void replace_pixels(
@@ -145,6 +148,7 @@ private:
     std::uint64_t surface_content_generation_ { };
     std::uint32_t content_owner_process_id_ { };
     Presenter presenter_;
+    std::function<void()> headless_observer_;
     OrientationResolver orientation_resolver_;
     std::uint64_t sequence_ { };
     std::uint64_t content_revision_ { };

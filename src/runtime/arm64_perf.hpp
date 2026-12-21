@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+
+#include "foundation/arm64_perf_events.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ilemu::runtime_detail {
+
+// Exclusive session-thread wall time. Worker execution can overlap guest work,
+// so charge only dispatch, continuation processing and actual blocked time.
+enum class Arm64Phase : unsigned {
+    Unattributed, Cpu, Svc, Poll, Present, Idle,
+    Draw, Readback, Upload, Compile, Flush, OtherGl, Count
+};
+
+struct Arm64PerfStats {
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto count = static_cast<unsigned>(Arm64Phase::Count);
+    struct Sample {
+        Clock::duration time {};
+        std::uint64_t calls {};
+    };
+    std::array<Sample, count> samples {};
+    Arm64PerfEvents events {};
+    std::uint64_t slices {}, local_gl {}, graphics_waits {}, file_waits {}, faults {};
+    Arm64Phase phase {};
+    Clock::time_point since {};
+
+    void enter(Arm64Phase next, Clock::time_point now)
+    {
+        samples[static_cast<unsigned>(phase)].time += now - since;
+        since = now;
+        phase = next;
+    }
+};
+
+// Never capture this pointer in a worker ticket. A continuation may outlive
+// the window that queued it, and is charged to the window in which it runs.
+inline thread_local Arm64PerfStats* arm64_perf {};
+
+class Arm64Timer {
+public:
+    explicit Arm64Timer(Arm64Phase phase, bool call = false)
+        : stats_(arm64_perf)
+    {
+        if (stats_) {
+            previous_ = stats_->phase;
+            stats_->enter(phase, Arm64PerfStats::Clock::now());
+            if (call)
+                ++stats_->samples[static_cast<unsigned>(phase)].calls;
+        }
+    }
+    ~Arm64Timer()
+    {
+        if (stats_)
+            stats_->enter(previous_, Arm64PerfStats::Clock::now());
+    }
+    Arm64Timer(const Arm64Timer&) = delete;
+    Arm64Timer& operator=(const Arm64Timer&) = delete;
+
+private:
+    Arm64PerfStats* stats_;
+    Arm64Phase previous_;
+};
+
+class Arm64PerfWindow {
+    using Clock = Arm64PerfStats::Clock;
+    struct Frame {
+        std::uint64_t number {};
+        Clock::duration dt {};
+        Arm64PerfStats stats {};
+    };
+
+public:
+    explicit Arm64PerfWindow(std::string label);
+    ~Arm64PerfWindow()
+    {
+        arm64_perf_events = nullptr;
+        arm64_perf = nullptr;
+    }
+    Arm64PerfWindow(const Arm64PerfWindow&) = delete;
+    Arm64PerfWindow& operator=(const Arm64PerfWindow&) = delete;
+    void frame(Clock::time_point now = Clock::now());
+    std::string finish(Clock::time_point now = Clock::now());
+
+private:
+    void accumulate(bool active);
+    std::string label_;
+    std::uint64_t frames_ {};
+    Clock::time_point start_, last_;
+    Arm64PerfStats current_, total_, active_;
+    std::vector<Clock::duration> intervals_;
+    std::array<Frame, 5> slow_ {};
+};
+
+} // namespace ilemu::runtime_detail

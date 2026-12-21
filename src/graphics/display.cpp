@@ -59,6 +59,12 @@ void DisplayState::set_presenter(Presenter presenter)
     presenter_ = std::move(presenter);
 }
 
+void DisplayState::set_headless_observer(std::function<void()> observer)
+{
+    std::lock_guard lock { mutex_ };
+    headless_observer_ = std::move(observer);
+}
+
 void DisplayState::set_orientation_resolver(OrientationResolver resolver)
 {
     std::lock_guard lock { mutex_ };
@@ -208,6 +214,8 @@ void DisplayState::set_powered_on(bool powered_on)
         powered_on_ = powered_on;
         ++content_revision_;
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         presenter = presenter_;
         if (!presenter)
             return;
@@ -264,6 +272,8 @@ void DisplayState::present(std::uint32_t owner_process_id)
     {
         std::lock_guard lock { mutex_ };
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         if (owner_process_id != 0) {
             content_owner_process_id_ = owner_process_id;
             if (orientation_resolver_)
@@ -322,6 +332,8 @@ bool DisplayState::clear_if_owner(std::uint32_t owner_process_id)
         content_orientation_ = DisplayOrientation::Portrait;
         ++content_revision_;
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         presenter = presenter_;
         if (!presenter)
             return true;
