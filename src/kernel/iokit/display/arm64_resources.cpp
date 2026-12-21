@@ -7,6 +7,7 @@
 #include "kernel/arm64_display_resources.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "graphics/host_graphics.hpp"
 #include "graphics/surface_transport_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include <algorithm>
@@ -379,7 +380,8 @@ bool Arm64DisplayResources::write_retained_surface_argb(
 bool Arm64DisplayResources::write_retained_surface_argb(
     const SurfaceStore::SharedPages& pages,
     std::span<const std::uint32_t> pixels, const HostRectangle& area,
-    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source)
+    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+    std::optional<std::uint64_t>* published_generation)
 {
     const auto state_it = surface_states_.find(pages.mapping.metadata.id);
     if (!pages.lease || state_it == surface_states_.end())
@@ -388,10 +390,19 @@ bool Arm64DisplayResources::write_retained_surface_argb(
     SurfaceCpuAccessSet access;
     if (!SurfaceStore::pin_shared_argb_access(pages, access))
         return false;
+    const auto& surface = pages.mapping.metadata;
+    const HostRectangle full { 0, 0, surface.width, surface.height };
+    auto* tracker = published_generation && area == full
+        ? SurfaceStore::shared_page_tracker(pages) : nullptr;
+    const auto before = tracker ? tracker->generation() : std::nullopt;
+    if (published_generation)
+        published_generation->reset();
     if (!state || !SurfaceStore::write_shared_argb(
             pages, pixels, area, expected_generations, source))
         return false;
     ++state->seed;
+    if (before && tracker->generation() == *before + 1)
+        *published_generation = *before + 1;
     return true;
 }
 

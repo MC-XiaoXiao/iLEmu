@@ -48,17 +48,28 @@ public:
 
         [[nodiscard]] std::span<const std::uint32_t> pixels() const
         {
+            if (immutable_)
+                return *immutable_;
             return argb_ ? std::span<const std::uint32_t> { *argb_ }
                          : std::span<const std::uint32_t> { };
         }
         void set_pixels(std::vector<std::uint32_t> pixels)
         {
+            immutable_.reset();
             argb_ = pixels.empty() ? nullptr
                 : std::make_shared<std::vector<std::uint32_t>>(std::move(pixels));
         }
+        void set_shared_pixels(std::shared_ptr<const std::vector<std::uint32_t>> pixels)
+        {
+            argb_.reset();
+            immutable_ = std::move(pixels);
+        }
         void assign_pixels(std::span<const std::uint32_t> pixels)
         {
-            if (argb_ && argb_.use_count() == 1)
+            if (immutable_) {
+                argb_ = std::make_shared<std::vector<std::uint32_t>>(pixels.begin(), pixels.end());
+                immutable_.reset();
+            } else if (argb_ && argb_.use_count() == 1)
                 argb_->assign(pixels.begin(), pixels.end());
             else
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(
@@ -66,7 +77,10 @@ public:
         }
         [[nodiscard]] std::vector<std::uint32_t>& writable_pixels()
         {
-            if (!argb_)
+            if (immutable_) {
+                argb_ = std::make_shared<std::vector<std::uint32_t>>(*immutable_);
+                immutable_.reset();
+            } else if (!argb_)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>();
             else if (argb_.use_count() != 1)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(*argb_);
@@ -91,6 +105,7 @@ public:
         // Queued draws retain immutable pixels. Only a later guest mutation
         // separates shared storage; snapshots never copy the image payload.
         std::shared_ptr<std::vector<std::uint32_t>> argb_;
+        std::shared_ptr<const std::vector<std::uint32_t>> immutable_;
     };
     struct Texture {
         std::uint32_t name { };
@@ -132,6 +147,9 @@ public:
     [[nodiscard]] std::uint32_t define_texture_2d(std::uint32_t name,
         std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
         std::uint32_t height, std::vector<std::uint32_t> pixels);
+    [[nodiscard]] std::uint32_t define_texture_2d(std::uint32_t name,
+        std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
+        std::uint32_t height, std::shared_ptr<const std::vector<std::uint32_t>> pixels);
     [[nodiscard]] std::uint32_t allocate_texture_2d(std::uint32_t name,
         std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
         std::uint32_t height);

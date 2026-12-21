@@ -1703,9 +1703,10 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     auto baseline = area != full && generation &&
                             generation == target->resident_surface_generation
                         ? target->resident_cpu_frame.lock() : nullptr;
+                    std::optional<std::uint64_t> published_generation;
                     const auto publish = [&] {
                         return display.write_retained_surface_argb(shared, pixels,
-                            area, {}, SurfaceStore::ArgbSource::Rectangle);
+                            area, {}, SurfaceStore::ArgbSource::Rectangle, &published_generation);
                     };
                     if (baseline) {
                         auto retained = target->target->replace_cpu_retained_region(
@@ -1725,6 +1726,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                         target->resident_cpu_frame =
                             target->target->replace_cpu_retained(std::move(pixels));
                     }
+                    if (published_generation)
+                        SurfaceStore::cache_published_argb_frame(shared, *published_generation,
+                            target->resident_cpu_frame.lock());
                     // Count only our publication. Any racing write invalidates
                     // this baseline, and EGL must upload the new clear.
                     if (generation)

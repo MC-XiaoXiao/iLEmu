@@ -28,6 +28,7 @@ class GlesRendererOwner;
 struct SurfaceCpuReadback;
 class SurfaceTransportLease;
 struct HostRectangle;
+struct DisplayFrame;
 
 constexpr std::uint32_t surface_fourcc(char a, char b, char c, char d)
 {
@@ -213,6 +214,13 @@ public:
     [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         std::span<std::uint64_t> expected_generations, ArgbSource source);
+    static void cache_published_argb_frame(const SharedPages& surface,
+        std::uint64_t generation, std::shared_ptr<const DisplayFrame> frame);
+    [[nodiscard]] static std::shared_ptr<const DisplayFrame> find_published_argb_frame(
+        const SharedPages& surface, std::uint64_t generation);
+    [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
+        std::vector<std::uint32_t>&& pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority);
     [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         const SurfacePublicationGate::Publication& authority);

@@ -75,14 +75,14 @@ namespace ilemu::runtime_detail::lazy_shared_resident {
         }
 
         std::mutex mutex_;
-        std::array<Entry, 2> entries_ {};
+        std::array<Entry, 16> entries_ {};
         std::size_t next_ {};
     };
 
     inline Hints& hints()
     {
         // Runtime teardown can publish the last accepted batch during static
-        // shutdown. Retain only weak references and two fixed metadata slots.
+        // shutdown. Retain only weak references and sixteen fixed metadata slots.
         static auto* instance = new Hints();
         return *instance;
     }

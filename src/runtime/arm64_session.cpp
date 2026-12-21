@@ -19,6 +19,7 @@
 #include "foundation/darwin_errno.hpp"
 #include "foundation/dyld_shared_cache.hpp"
 #include "foundation/file_page_cache.hpp"
+#include "foundation/memory_routine_hle64.hpp"
 #include "foundation/output.hpp"
 #include "foundation/process_loader.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
@@ -336,6 +337,7 @@ namespace {
         std::shared_ptr<KernelSharedState> shared_;
         std::shared_ptr<const LockdownPublicModel> public_model_;
         std::optional<LockdownPublicFunctions64> public_functions_;
+        MemoryRoutineFunctions64 memory_functions_ {};
         bool public_functions_probed_ { };
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
@@ -526,41 +528,43 @@ namespace {
     void Arm64Session::install_public_api(
         Arm64Process& process, std::uint32_t slide)
     {
-        // Preserve does not resolve exports, allocate a registry or install
-        // fetch gates. Every public query continues through the firmware.
-        if (!public_model_ || process.public_api)
+        if (process.public_api)
             return;
         if (!public_functions_probed_) {
             public_functions_probed_ = true;
             const auto cache = DyldSharedCache::parse(
                 options_.rootfs /
                 "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
-            if (cache)
-                public_functions_ = resolve_lockdown_public_functions64(*cache);
+            if (cache) {
+                memory_functions_ = resolve_memory_routines64(*cache);
+                // Preserve mode leaves all Lockdown queries in firmware.
+                if (public_model_)
+                    public_functions_ = resolve_lockdown_public_functions64(*cache);
+            }
         }
-        if (!public_functions_)
-            return;
         auto registry = std::make_unique<UserlandHleRegistry64>(
             *process.memory, process.cpu, process.kernel->pid());
-        register_lockdown_hle64(*registry, public_model_, *public_functions_,
-            slide,
-            [this](const UserlandHleCall64& call, PublicStateReadSource source,
-                std::string_view property) {
-                const auto current = processes_.find(call.process_id());
-                if (current == processes_.end() ||
-                    !current->second->public_read_sources
-                        .emplace(source, property)
-                        .second)
-                    return;
-                output_.line(
-                    "[device-state] public-read-source=" +
-                    std::string {
-                        source == PublicStateReadSource::ConfiguredModel
-                            ? "simulated"
-                            : "stock-path" } +
-                    " abi=arm64 pid=" + std::to_string(call.process_id()) +
-                    " property=" + std::string { property });
-            });
+        register_memory_routines64(*registry, *process.memory, memory_functions_, slide);
+        if (public_functions_)
+            register_lockdown_hle64(*registry, public_model_, *public_functions_,
+                slide,
+                [this](const UserlandHleCall64& call, PublicStateReadSource source,
+                    std::string_view property) {
+                    const auto current = processes_.find(call.process_id());
+                    if (current == processes_.end() ||
+                        !current->second->public_read_sources
+                            .emplace(source, property)
+                            .second)
+                        return;
+                    output_.line(
+                        "[device-state] public-read-source=" +
+                        std::string {
+                            source == PublicStateReadSource::ConfiguredModel
+                                ? "simulated"
+                                : "stock-path" } +
+                        " abi=arm64 pid=" + std::to_string(call.process_id()) +
+                        " property=" + std::string { property });
+                });
         if (registry->size() != 0)
             process.public_api = std::move(registry);
     }
@@ -1528,6 +1532,11 @@ namespace {
                     const Arm64Timer timer { Arm64Phase::Svc };
                     process.last_svc = SupervisorCall { number, svc, state.pc - 4U, slot };
                     kernel.dispatch(cpu, svc);
+                    ++local_calls;
+                    return true;
+                }
+                if (svc == UserlandHleRegistry64::call_svc && process.public_api &&
+                    process.public_api->try_dispatch_leaf(svc)) {
                     ++local_calls;
                     return true;
                 }

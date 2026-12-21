@@ -138,6 +138,12 @@ public:
     [[nodiscard]] bool verified_code(std::uint64_t address, std::size_t size) const;
     [[nodiscard]] bool mark_verified_code(std::uint64_t address, std::uint64_t size);
 
+    // Bulk operations preflight all user permissions and surface gates before writing.
+    [[nodiscard]] bool bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size);
+    [[nodiscard]] bool bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size);
+    [[nodiscard]] bool bulk_memset_pattern16_user(std::uint64_t dst, std::uint64_t lo,
+        std::uint64_t hi, std::size_t size);
+
     // The loader can populate mapped pages regardless of their permissions.
     [[nodiscard]] bool copy_in(
         std::uint64_t address, std::span<const std::byte> data);
@@ -299,6 +305,12 @@ private:
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
+    template <typename Write>
+    void mutate_page_locked(std::uint64_t address, std::size_t count, PageMap& pages,
+        Page* page, bool faulted, bool lock_backings, Write write);
+    template <typename Fill>
+    bool bulk_write_user(std::uint64_t dst, std::size_t size,
+        std::optional<std::uint64_t> src, Fill fill);
     [[nodiscard]] bool write_page_locked(std::uint64_t address, std::span<const std::byte> data,
         PageMap& pages, Page* page, bool faulted, bool lock_backings);
     void finish_write_locked(std::uint64_t start, std::uint64_t end,

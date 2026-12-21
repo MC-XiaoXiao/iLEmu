@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory_resource>
@@ -1437,9 +1438,9 @@ bool AddressSpace64::read_locked(
     return true;
 }
 
-bool AddressSpace64::write_page_locked(std::uint64_t address,
-    std::span<const std::byte> data, PageMap& pages, Page* page,
-    bool faulted, bool lock_backings)
+template <typename Write>
+void AddressSpace64::mutate_page_locked(std::uint64_t address, std::size_t count,
+    PageMap& pages, Page* page, bool faulted, bool lock_backings, Write write)
 {
     if (!page) {
         page = allocate_page_locked(page_base(address), pages);
@@ -1448,22 +1449,143 @@ bool AddressSpace64::write_page_locked(std::uint64_t address,
         detach_page(*page, faulted);
     }
     auto& backing = *page->backing;
-    auto* gate = page->shared_writable && lock_backings ? backing.surface_publication_gate() : nullptr;
-    const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
-    if (surface_access && !*surface_access)
-        return false;
     const auto lock = backing.lock_instruction_write(
         page->shared_writable && lock_backings);
     const GuestSurfaceWriteTracker::Write surface_write {
         page->shared_writable && lock_backings ? backing.surface_tracker() : nullptr };
     const auto offset = static_cast<std::uint32_t>(address & page_mask);
     backing.invalidate_verified_code();
-    std::copy_n(data.data(), data.size(), backing.bytes.data() + offset);
+    write(backing.bytes.data() + offset);
     if (page->shared_writable) {
-        backing.invalidate_reservation_identity(offset, data.size());
+        backing.invalidate_reservation_identity(offset, count);
         backing.mark_shared_write();
     }
+}
+
+bool AddressSpace64::write_page_locked(std::uint64_t address,
+    std::span<const std::byte> data, PageMap& pages, Page* page,
+    bool faulted, bool lock_backings)
+{
+    auto* gate = page && page->shared_writable && lock_backings
+        ? page->backing->surface_publication_gate() : nullptr;
+    const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
+    if (surface_access && !*surface_access)
+        return false;
+    mutate_page_locked(address, data.size(), pages, page, faulted, lock_backings,
+        [&](auto* out) { std::memcpy(out, data.data(), data.size()); });
     return true;
+}
+
+template <typename Fill>
+bool AddressSpace64::bulk_write_user(std::uint64_t dst, std::size_t size,
+    std::optional<std::uint64_t> src, Fill fill)
+{
+    const auto lock = lock_mappings();
+    const auto shared_lock = lock_shared_pages();
+    const auto valid = [&](std::uint64_t address, MemoryPermission permission) {
+        return address <= user_address_end && size <= user_address_end - address &&
+            accessible_locked(address, size, permission);
+    };
+    if (!valid(dst, MemoryPermission::Write) ||
+        mappings_->map.overlaps(dst, dst + size, MemoryPermission::Execute) ||
+        (src && !valid(*src, MemoryPermission::Read)))
+        return false;
+
+    // Keep every gate pinned until the last write. A failed drain on a later
+    // page must leave the entire destination available for guest retry.
+    SurfaceCpuAccessSet pins;
+    const auto pin = [&](std::uint64_t start, bool reading) {
+        for (auto base = page_base(start); base < start + size; base += page_size) {
+            auto* page = find_or_fault_page_locked(base);
+            if (page && (!reading || page->shared_writable) &&
+                !pins.acquire(page->backing->surface_publication_gate()))
+                return false;
+        }
+        return true;
+    };
+    if (!pin(dst, false) || (src && !pin(*src, true)))
+        return false;
+    if (src == dst || size == 0)
+        return true;
+    const std::byte* snapshot = nullptr;
+    if (src && dst < *src + size && *src < dst + size) {
+        thread_local std::vector<std::byte> scratch;
+        scratch.resize(size);
+        if (!read_locked(*src, scratch))
+            return false;
+        snapshot = scratch.data();
+    }
+
+    bool shared_code_written = false;
+    std::array<std::byte, page_size> staging;
+    for (std::size_t done = 0; done < size;) {
+        const auto address = dst + done;
+        auto count = page_chunk(address, size - done);
+        const std::byte* input = nullptr;
+        if (snapshot) {
+            input = snapshot + done;
+        } else if (src) {
+            const auto from = *src + done;
+            count = std::min(count, page_chunk(from, count));
+            const auto* source = find_or_fault_page_locked(page_base(from));
+            if (source) {
+                input = source->backing->bytes.data() + (from & page_mask);
+                // Never nest locks on two external (possibly aliased) pages.
+                if (source->may_have_external_writers()) {
+                    const auto read = source->backing->lock_instruction_read();
+                    std::memcpy(staging.data(), input, count);
+                    input = staging.data();
+                }
+            }
+        }
+        const auto base = page_base(address);
+        auto* shared = shared_pages_locked(base);
+        auto& pages = shared ? shared->resident : mappings_->pages;
+        bool faulted = false;
+        auto* page = find_or_fault_page_locked(base, pages, &faulted);
+        mutate_page_locked(address, count, pages, page, faulted, true, [&](auto* out) {
+            if (input)
+                std::memcpy(out, input, count);
+            else
+                fill(out, done, count);
+        });
+        shared_code_written |= shared && shared->executable;
+        done += count;
+    }
+    finish_write_locked(dst, dst + size, shared_code_written);
+    return true;
+}
+
+bool AddressSpace64::bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size)
+{
+    // Missing anonymous source pages read as zero.
+    return bulk_write_user(dst, size, src,
+        [](auto* out, auto, auto count) { std::memset(out, 0, count); });
+}
+
+bool AddressSpace64::bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size)
+{
+    return bulk_write_user(dst, size, std::nullopt,
+        [value](auto* out, auto, auto count) { std::memset(out, value, count); });
+}
+
+bool AddressSpace64::bulk_memset_pattern16_user(std::uint64_t dst,
+    std::uint64_t lo, std::uint64_t hi, std::size_t size)
+{
+    std::array<std::byte, 256 + 16> tile;
+    for (unsigned i = 0; i < 16; ++i)
+        tile[i] = std::byte((i < 8 ? lo : hi) >> (8 * (i % 8)));
+    for (unsigned i = 16; i < tile.size(); i += 16)
+        std::memcpy(tile.data() + i, tile.data(), 16);
+    return bulk_write_user(dst, size, std::nullopt, [&](auto* out, auto done, auto count) {
+        const auto* pattern = tile.data() + (done & 15);
+        while (count) {
+            const auto chunk = std::min<std::size_t>(count, 256);
+            std::memcpy(out, pattern, chunk);
+            out += chunk;
+            count -= chunk;
+        }
+    });
 }
 
 void AddressSpace64::finish_write_locked(

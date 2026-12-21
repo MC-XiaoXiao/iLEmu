@@ -915,29 +915,49 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
                 stamps.push_back(*version);
             }
         }
-        const Arm64Timer read { Arm64Phase::Readback, true };
-        DisplayFrame frame;
-        if (image.iosurface) {
-            auto data = SurfaceStore::read_shared_argb(*image.iosurface);
-            if (!data)
+        const auto cached = generation
+            ? SurfaceStore::find_published_argb_frame(*image.iosurface, *generation) : nullptr;
+        if (cached && (cached->width != image.width || cached->height != image.height))
+            return false;
+        if (cached && image.inverted_vertical) {
+            if (resources.define_texture_2d(texture.name, 0, internal_format, image.width,
+                    image.height, std::shared_ptr<const std::vector<std::uint32_t>> {
+                        cached, &cached->pixels }) != no_error)
                 return false;
-            frame.pixels = std::move(*data);
-        } else if (!renderer_->read_surface(*image.target, frame)) {
-            return false;
-        }
-        if (frame.pixels.size() != pixel_count)
-            return false;
-        if (!image.inverted_vertical) {
-            const auto pixels = std::span { frame.pixels };
-            for (std::uint32_t row = 0; row < image.height / 2U; ++row) {
-                auto first = pixels.subspan(std::size_t { row } * image.width, image.width);
-                auto opposite = pixels.subspan(
-                    std::size_t { image.height - row - 1U } * image.width, image.width);
-                std::ranges::swap_ranges(first, opposite);
+        } else if (cached) {
+            std::vector<std::uint32_t> flipped;
+            flipped.reserve(pixel_count);
+            reversed_rows(cached->pixels, [&](std::uint32_t, auto source) {
+                flipped.insert(flipped.end(), source.begin(), source.end());
+                return true;
+            });
+            if (!define(std::move(flipped)))
+                return false;
+        } else {
+            const Arm64Timer read { Arm64Phase::Readback, true };
+            DisplayFrame frame;
+            if (image.iosurface) {
+                auto data = SurfaceStore::read_shared_argb(*image.iosurface);
+                if (!data)
+                    return false;
+                frame.pixels = std::move(*data);
+            } else if (!renderer_->read_surface(*image.target, frame)) {
+                return false;
             }
+            if (frame.pixels.size() != pixel_count)
+                return false;
+            if (!image.inverted_vertical) {
+                const auto pixels = std::span { frame.pixels };
+                for (std::uint32_t row = 0; row < image.height / 2U; ++row) {
+                    auto first = pixels.subspan(std::size_t { row } * image.width, image.width);
+                    auto opposite = pixels.subspan(
+                        std::size_t { image.height - row - 1U } * image.width, image.width);
+                    std::ranges::swap_ranges(first, opposite);
+                }
+            }
+            if (!matches(frame.pixels) && !define(std::move(frame.pixels)))
+                return false;
         }
-        if (!matches(frame.pixels) && !define(std::move(frame.pixels)))
-            return false;
         // Never stamp a capture spanning an alias write. Private GPU
         // captures still need a current CPU mapping to prove their generation.
         if ((generation && tracker->usable() && tracker->generation() == generation &&
@@ -1252,11 +1272,16 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         baseline_surface_generations.push_back(page->shared_write_generation());
                     }
                 }
-                const Arm64Timer read { Arm64Phase::Readback, true };
-                auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
-                if (!pixels)
-                    return false;
-                baseline_frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
+                if (baseline_surface_generation)
+                    baseline_retained_frame = SurfaceStore::find_published_argb_frame(
+                        *target->iosurface, *baseline_surface_generation);
+                if (!baseline_retained_frame) {
+                    const Arm64Timer read { Arm64Phase::Readback, true };
+                    auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
+                    if (!pixels)
+                        return false;
+                    baseline_frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
+                }
                 if ((baseline_tracker || baseline_surface_generations == resident_generations) && retained_pixels_current())
                     baseline_previous_sequence = target->resident_draw_sequence;
             }
@@ -1636,11 +1661,13 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             // An empty draw still completes the existing publication and seed
             // update. Other cropped draws touch only their proven rectangle.
             const auto write_area = area.width && area.height ? area : full;
+            std::optional<std::uint64_t> published_generation;
             if (retained_baseline) {
                 const auto published = target->target->replace_cpu_retained_region(
                     area, result.pixels, std::move(retained_baseline), [&] {
                         return display.write_retained_surface_argb(*target->iosurface,
-                            result.pixels, area, surface_generations, SurfaceStore::ArgbSource::Rectangle);
+                            result.pixels, area, surface_generations, SurfaceStore::ArgbSource::Rectangle,
+                            &published_generation);
                     });
                 if (!published) {
                     set_error(context, invalid_operation);
@@ -1654,7 +1681,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         surface_generations.clear();
                     }
                     if (!display.write_retained_surface_argb(*target->iosurface,
-                            result.pixels, write_area, surface_generations)) {
+                            result.pixels, write_area, surface_generations, SurfaceStore::ArgbSource::FullSurface,
+                            &published_generation)) {
                         set_error(context, invalid_operation);
                         return true;
                     }
@@ -1662,7 +1690,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 // A failed publication must never pair an older image with the
                 // generations and draw sequence of the newly written target.
                 target->resident_cpu_frame.reset();
-                if (!surface_generation && surface_generations.empty()) {
+                if (!published_generation && !surface_generation && surface_generations.empty()) {
                     target->target->replace_cpu(std::move(result.pixels));
                 } else {
                     target->resident_cpu_frame =
@@ -1670,6 +1698,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 }
             }
             if (target->iosurface) {
+                if (published_generation)
+                    SurfaceStore::cache_published_argb_frame(*target->iosurface,
+                        *published_generation, target->resident_cpu_frame.lock());
                 // Advance by this draw's one owned publication only. An
                 // interleaved alias write must invalidate the retained copy.
                 if (surface_generation)

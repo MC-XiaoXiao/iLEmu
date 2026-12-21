@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "cpu64_memory.hpp"
+#include "foundation/dyld_shared_cache.hpp"
+#include "foundation/memory_routine_hle64.hpp"
+#include "foundation/userland_hle64.hpp"
+#include <cstring>
+#include <fstream>
 #include "foundation/code_signature.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/cpu64.hpp"
@@ -35,6 +40,230 @@ void require(bool condition, std::string_view explanation)
         std::cerr << explanation << '\n';
         std::exit(EXIT_FAILURE);
     }
+}
+
+void check_bulk_memory()
+{
+    AddressSpace64 memory;
+    constexpr auto size = 3 * page_size;
+    require(memory.map(base, size, writable), "map bulk test");
+    std::array<std::byte, size> initial, expected, actual;
+    for (std::size_t i = 0; i < size; ++i)
+        initial[i] = std::byte(i * 37U + i / 97U);
+    for (const auto count : { 63U, 64U, 127U, 128U, 4099U }) {
+        for (const auto delta : { -17, 0, 17 }) {
+            constexpr std::size_t dst = page_size - 9;
+            const auto src = static_cast<std::size_t>(static_cast<int>(dst) + delta);
+            expected = initial;
+            std::memmove(expected.data() + dst, expected.data() + src, count);
+            require(memory.write(base, initial) &&
+                    memory.bulk_memmove_user(base + dst, base + src, count) &&
+                    memory.copy_out(base, actual) && actual == expected,
+                "bulk move differs at unaligned page boundary");
+        }
+    }
+    require(memory.write(base, initial), "seed COW");
+    const auto original = memory.clone();
+    require(memory.bulk_memset_pattern16_user(base + 11, 0x0706050403020100,
+                0x0f0e0d0c0b0a0908, size - 22) && memory.copy_out(base, actual),
+        "cross-page pattern16");
+    expected = initial;
+    for (std::size_t i = 11; i < size - 11; ++i)
+        expected[i] = std::byte((i - 11) % 16);
+    require(actual == expected && original->copy_out(base, actual) && actual == initial,
+        "pattern phase or COW isolation");
+    require(memory.write(base, initial) &&
+            memory.bulk_memmove_user(base + 1, base + 2 * page_size, page_size) &&
+            memory.copy_out(base, actual), "non-overlap bulk copy");
+    expected = initial;
+    std::memcpy(expected.data() + 1, initial.data() + 2 * page_size, page_size);
+    require(actual == expected && memory.bulk_memset_user(base, 0xaa, size),
+        "non-overlap copy changed bytes outside its range");
+    for (const auto permissions : { read_only, writable | MemoryPermission::Execute }) {
+        require(memory.protect(base + page_size, page_size, permissions) &&
+                !memory.bulk_memset_user(base + page_size - 32, 0, 64) &&
+                memory.read64(base + page_size - 32) == 0xaaaaaaaaaaaaaaaaULL,
+            "bulk protection decline modified prefix");
+    }
+    require(!memory.bulk_memmove_user(base, base + size - 32, 64) &&
+            !memory.bulk_memset_user(base + size - 32, 0, 64) &&
+            !memory.bulk_memset_user(UINT64_MAX - 31, 0, 64) &&
+            !memory.bulk_memmove_user(base, UINT64_MAX - 31, 64),
+        "unmapped or wrapping range accepted");
+
+    AddressSpace64 alias;
+    const auto pages = memory.share_pages(base, 2 * page_size);
+    require(pages && alias.map_page_backings(base, *pages, writable), "map tracked alias");
+    const auto tracker = std::make_shared<GuestSurfaceWriteTracker>(37);
+    require(pages->back()->bind_surface_tracker(tracker) &&
+            alias.bulk_memset_user(base + page_size, 0x7a, 128) &&
+            tracker->generation() == 1 && memory.read32(base + page_size) == 0x7a7a7a7a,
+        "shared bulk write invisible to physical tracker");
+    auto draw = tracker->publication_gate().try_begin_draw({ 1, 2, 3 }, [] { return true; });
+    require(bool(draw), "reserve failed bulk gate");
+    draw.accept([](const auto&) { return false; });
+    require(!alias.bulk_memset_user(base + page_size - 32, 0, 64) &&
+            !alias.bulk_memmove_user(base, base + page_size - 32, 64) &&
+            alias.read64(base + page_size - 32) == 0xaaaaaaaaaaaaaaaaULL &&
+            alias.read64(base) == 0xaaaaaaaaaaaaaaaaULL,
+        "failed destination/source gate changed a prefix");
+}
+
+void check_leaf_registry()
+{
+    AddressSpace64 memory;
+    constexpr std::array code { 0xd2800540U, 0xd4000021U }; // mov x0,#42; svc #1
+    require(memory.map(base, page_size, verified_executable) &&
+            memory.copy_in(base, std::as_bytes(std::span { code })), "map leaf code");
+    Cpu64 cpu { memory };
+    auto child = memory.clone();
+    Cpu64 forked { *child };
+    constexpr auto svc = UserlandHleRegistry64::call_svc;
+    {
+        UserlandHleRegistry64 parent { memory, cpu }, inherited { *child, forked };
+        require(parent.register_leaf(base, [](auto&, auto&, auto& state) {
+            if (!state.x[1])
+                return UserlandHleRegistry64::LeafResult::Declined;
+            state.x[0] = 99;
+            return UserlandHleRegistry64::LeafResult::Completed;
+        }), "register leaf");
+        inherited.inherit_mappings(parent);
+        forked.state().pc = base;
+        require(forked.run(8).svc == svc && !inherited.try_dispatch_leaf(svc) &&
+                inherited.dispatch(svc, 5) && forked.state().pc == base,
+            "inherited leaf decline");
+        inherited.prepare_thread(5);
+        require(forked.run(8).svc == 1 && forked.state().x[0] == 42, "leaf bypass");
+        forked.state().pc = base;
+        forked.state().x[1] = 1;
+        require(forked.run(8).svc == svc && inherited.try_dispatch_leaf(svc) &&
+                forked.state().x[0] == 99, "leaf bypass was not one-shot");
+    }
+    for (auto* core : { &cpu, &forked }) {
+        core->state().pc = base;
+        require(core->run(8).svc == 1 && core->state().x[0] == 42,
+            "destroyed leaf retained fetch override");
+    }
+}
+
+// Keep proprietary instructions outside the test binary. Supply the N51
+// 11A470a cache to execute its real prologues, short paths and return tails.
+void check_platform_routines(const char* path)
+{
+    const auto cache = DyldSharedCache::parse(path);
+    require(bool(cache), "parse N51 cache");
+    const auto functions = resolve_memory_routines64(*cache);
+    AddressSpace64 memory;
+    std::ifstream file(path, std::ios::binary);
+    for (const auto entry : functions) {
+        require(entry != 0, "resolve platform symbol");
+        const auto start = entry & ~(page_size - 1);
+        std::array<std::byte, 2 * page_size> bytes;
+        file.seekg(static_cast<std::streamoff>(start - cache->main_cache().mappings.front().address));
+        file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+        require(file && memory.map(start, bytes.size(), verified_executable,
+                    AddressSpace64::MappingMode::Replace) && memory.copy_in(start, bytes),
+            "load N51 code pages");
+    }
+    constexpr auto stack = base + 5 * page_size;
+    constexpr auto ret = stack + page_size;
+    constexpr std::uint32_t trap = 0xd4000021;
+    require(memory.map(base, stack - base, writable) &&
+            memory.map(ret, page_size, verified_executable) &&
+            memory.copy_in(ret, std::as_bytes(std::span { &trap, 1 })), "firmware call buffers");
+    Cpu64 cpu { memory };
+    UserlandHleRegistry64 registry { memory, cpu };
+    register_memory_routines64(registry, memory, functions, 0);
+    require(registry.size() == 5, "verify all N51 large-path gates");
+    std::array<std::byte, 3 * page_size> data, actual;
+    auto& state = cpu.state();
+    constexpr std::size_t dst = page_size - 9;
+    for (unsigned op = 0; op < 4; ++op) {
+        for (const auto size : { 0U, 1U, 63U, 64U, 127U, 128U, 4099U }) {
+            for (const auto src : { dst - 17, dst, dst + 3 }) {
+                if (op && src != dst + 3)
+                    continue;
+                for (std::size_t i = 0; i < data.size(); ++i)
+                    data[i] = std::byte(i * 19U + 3U);
+                require(memory.write(base, data), "initialize differential data");
+                state = {};
+                state.pc = functions[op];
+                state.sp = stack;
+                state.x[29] = 0x123456789abcdef0ULL;
+                state.x[30] = ret;
+                state.x[0] = base + dst;
+                state.x[1] = op == 1 ? size : op == 2 ? 0x1234ab : base + src;
+                state.x[2] = size;
+                if (op == 0)
+                    std::memmove(data.data() + dst, data.data() + src, size);
+                else if (op == 3) {
+                    const auto pattern = data;
+                    for (unsigned i = 0; i < size; ++i)
+                        data[dst + i] = pattern[src + i % 16];
+                } else
+                    std::memset(data.data() + dst, op == 1 ? 0 : 0xab, size);
+                const auto run = cpu.run(10000);
+                if (size >= (op == 1 ? 128U : 64U) && (op || src != dst)) {
+                    require(run.svc == registry.call_svc && registry.try_dispatch_leaf(*run.svc) &&
+                            state.pc == ret, "large firmware path failed to dispatch");
+                } else {
+                    require(run.svc == 1 && state.pc == ret + 4, "short/equal path trapped");
+                }
+                // The short pattern loop post-increments x0 in firmware.
+                const auto returned = base + dst + (op == 3 && size < 64 ? size : 0);
+                require(state.x[0] == returned && state.sp == stack && state.x[30] == ret &&
+                        state.x[29] == 0x123456789abcdef0ULL &&
+                        memory.copy_out(base, actual) && actual == data,
+                    "firmware memory differential or ABI mismatch");
+            }
+        }
+    }
+    state.pc = functions[2];
+    state.x[0] = base;
+    state.x[1] = 0;
+    state.x[2] = 128;
+    require(cpu.run(100).svc == registry.call_svc, "enter memset guard");
+    const auto saved = state;
+    for (auto address : { stack - 16, ret, ret + page_size }) {
+        state.x[0] = address;
+        require(!registry.try_dispatch_leaf(registry.call_svc), "unsafe destination accepted");
+    }
+    // Outer dispatch must replay the original store and report its guest fault.
+    for (const auto address : { ret, ret + page_size }) {
+        state = saved;
+        state.x[0] = address;
+        require(registry.dispatch(registry.call_svc, 1), "decline faulting store");
+        registry.prepare_thread(1);
+        const auto fault = cpu.run(64).fault;
+        require(fault && fault->address == address && fault->access == MemoryPermission::Write,
+            "leaf bypass suppressed original guest fault");
+    }
+    state = saved;
+    state.sp = ret + page_size;
+    require(!registry.try_dispatch_leaf(registry.call_svc), "unreadable frame accepted");
+    state.sp = UINT64_MAX - 7;
+    require(!registry.try_dispatch_leaf(registry.call_svc), "wrapping frame accepted");
+    state = saved;
+    constexpr std::uint64_t large = base + 16 * page_size;
+    constexpr auto ceiling = 4 * 1024 * 1024;
+    require(memory.map(large, ceiling + page_size, writable), "map size boundary test");
+    state.x[0] = large;
+    state.x[2] = ceiling + 1;
+    require(!registry.try_dispatch_leaf(registry.call_svc), "oversized leaf accepted");
+    state.x[2] = ceiling;
+    state.x[1] = 0x5a;
+    require(registry.try_dispatch_leaf(registry.call_svc) &&
+            memory.read32(large + ceiling - 4) == 0x5a5a5a5a &&
+            memory.read32(large + ceiling) == 0, "4 MiB boundary");
+    state = saved;
+    const auto patch = functions[2] + 0x40;
+    const auto original = *memory.read32(patch);
+    require(memory.copy_in(patch, std::as_bytes(std::span { &trap, 1 })) &&
+            !registry.try_dispatch_leaf(registry.call_svc) &&
+            memory.copy_out(base, actual) && actual == data &&
+            memory.copy_in(patch, std::as_bytes(std::span { &original, 1 })) &&
+            registry.dispatch(registry.call_svc, 1) && state.pc == ret,
+        "changed identity accepted or restored code failed revalidation");
 }
 
 void check_vm_map_summary_cache()
@@ -814,6 +1043,12 @@ void run_benchmark()
 
 int main(int argc, char** argv)
 {
+    check_bulk_memory();
+    check_leaf_registry();
+    if (const auto* cache = std::getenv("ILEMU_N51_DYLD_CACHE")) {
+        check_platform_routines(cache);
+        std::cout << "N51 platform memory routine differentials passed\n";
+    }
     check_vm_map_summary_cache();
     check_retained_pte_invalidation();
     check_retained_pte_native_read();

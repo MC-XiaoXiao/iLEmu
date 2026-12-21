@@ -73,7 +73,7 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
     const auto& area = ticket->value;
     if (area.width == 0 && area.height == 0 && ticket->completion->frame.pixels.empty())
         return true;
-    if (!SurfaceStore::publish_deferred_shared_argb(shared, ticket->completion->frame.pixels,
+    if (!SurfaceStore::publish_deferred_shared_argb(shared, std::move(ticket->completion->frame.pixels),
             area, authority))
         return false;
     if (published_sequence)

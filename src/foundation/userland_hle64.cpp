@@ -10,8 +10,7 @@
 
 namespace ilemu {
 namespace {
-    constexpr std::uint32_t call_svc = 0xfa;
-    constexpr std::uint32_t call_instruction = 0xd4000001U | (call_svc << 5U);
+    constexpr std::uint32_t call_instruction = 0xd4000001U | (UserlandHleRegistry64::call_svc << 5U);
     constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
     constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
 }
@@ -77,12 +76,15 @@ UserlandHleRegistry64::~UserlandHleRegistry64()
 {
     for (const auto& [entry, handler] : handlers_)
         cpu_.remove_instruction_fetch_override(entry);
+    for (const auto& leaf : leaves_)
+        cpu_.remove_instruction_fetch_override(leaf.entry);
     cpu_.set_instruction_fetch_bypass(std::nullopt);
 }
 bool UserlandHleRegistry64::register_function(
     std::uint64_t entry, Handler handler)
 {
     if (!handler || handlers_.contains(entry) ||
+        std::ranges::find(leaves_, entry, &LeafEntry::entry) != leaves_.end() ||
         memory_.read32(entry, MemoryPermission::Execute) == call_instruction)
         return false;
     if (!cpu_.set_instruction_fetch_override(entry, call_instruction))
@@ -95,6 +97,29 @@ bool UserlandHleRegistry64::register_function(
     }
     return true;
 }
+bool UserlandHleRegistry64::register_leaf(std::uint64_t entry, LeafHandler handler)
+{
+    if (!handler || handlers_.contains(entry) ||
+        std::ranges::find(leaves_, entry, &LeafEntry::entry) != leaves_.end() ||
+        memory_.read32(entry, MemoryPermission::Execute) == call_instruction)
+        return false;
+    leaves_.push_back({ entry, std::move(handler) });
+    if (cpu_.set_instruction_fetch_override(entry, call_instruction))
+        return true;
+    leaves_.pop_back();
+    return false;
+}
+
+bool UserlandHleRegistry64::try_dispatch_leaf(std::uint32_t svc)
+{
+    auto& state = cpu_.state();
+    if (svc != call_svc || state.pc < 4)
+        return false;
+    const auto leaf = std::ranges::find(leaves_, state.pc - 4, &LeafEntry::entry);
+    return leaf != leaves_.end() &&
+        leaf->handler(memory_, cpu_, state) == LeafResult::Completed;
+}
+
 void UserlandHleRegistry64::prepare_thread(std::uint32_t thread)
 {
     const auto entry = original_instructions_.find(thread);
@@ -115,6 +140,8 @@ void UserlandHleRegistry64::inherit_mappings(
 {
     for (const auto& [entry, handler] : parent.handlers_)
         static_cast<void>(register_function(entry, handler));
+    for (const auto& leaf : parent.leaves_)
+        static_cast<void>(register_leaf(leaf.entry, leaf.handler));
     strings_ = parent.strings_;
     string_page_ = parent.string_page_;
     string_offset_ = parent.string_offset_;
@@ -131,6 +158,14 @@ bool UserlandHleRegistry64::dispatch(std::uint32_t svc, std::uint32_t thread)
     if (svc != call_svc || cpu_.state().pc < 4)
         return false;
     const auto entry = cpu_.state().pc - 4;
+    const auto leaf = std::ranges::find(leaves_, entry, &LeafEntry::entry);
+    if (leaf != leaves_.end()) {
+        if (leaf->handler(memory_, cpu_, cpu_.state()) == LeafResult::Declined) {
+            cpu_.state().pc = entry;
+            original_instructions_[thread] = entry;
+        }
+        return true;
+    }
     const auto pending = pending_.find(thread);
     if (return_gate_ != 0 && entry == return_gate_ &&
         pending != pending_.end() && !pending->second.empty()) {

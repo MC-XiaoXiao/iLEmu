@@ -49,6 +49,12 @@ private:
 
 class UserlandHleRegistry64 {
 public:
+    static constexpr std::uint32_t call_svc = 0xfa;
+    enum class LeafResult { Declined, Completed };
+    // Declining leaves must leave guest state and memory untouched.
+    using LeafHandler = std::function<LeafResult(AddressSpace64&, Cpu64&, Arm64State&)>;
+    [[nodiscard]] bool register_leaf(std::uint64_t entry, LeafHandler handler);
+    [[nodiscard]] bool try_dispatch_leaf(std::uint32_t svc);
     using Handler = UserlandHleCall64::Continuation;
     UserlandHleRegistry64(
         AddressSpace64& memory, Cpu64& cpu, std::uint32_t process_id = 0);
@@ -62,7 +68,7 @@ public:
     void forget_thread(std::uint32_t thread);
     void inherit_mappings(const UserlandHleRegistry64& parent,
         std::uint32_t parent_thread = 0, std::uint32_t child_thread = 0);
-    [[nodiscard]] std::size_t size() const { return handlers_.size(); }
+    [[nodiscard]] std::size_t size() const { return handlers_.size() + leaves_.size(); }
 
 private:
     friend class UserlandHleCall64;
@@ -78,6 +84,11 @@ private:
     AddressSpace64& memory_;
     Cpu64& cpu_;
     std::uint32_t process_id_;
+    struct LeafEntry {
+        std::uint64_t entry;
+        LeafHandler handler;
+    };
+    std::vector<LeafEntry> leaves_;
     std::map<std::uint64_t, Handler> handlers_;
     std::map<std::uint32_t, std::uint64_t> original_instructions_;
     std::map<std::uint32_t, std::vector<Pending>> pending_;

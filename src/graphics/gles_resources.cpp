@@ -946,6 +946,25 @@ std::uint32_t GlesResourceStore::define_texture_2d(std::uint32_t name,
     return no_error;
 }
 
+std::uint32_t GlesResourceStore::define_texture_2d(std::uint32_t name,
+    std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
+    std::uint32_t height, std::shared_ptr<const std::vector<std::uint32_t>> pixels)
+{
+    using namespace gles_abi;
+    const auto texture = textures_.find(name);
+    if (texture == textures_.end())
+        return invalid_operation;
+    const auto texels = std::uint64_t { width } * height;
+    if (width > maximum_texture_dimension || height > maximum_texture_dimension ||
+        texels > maximum_resource_bytes / sizeof(std::uint32_t) ||
+        !pixels || pixels->size() != texels)
+        return invalid_value;
+    TextureLevel image { width, height, internal_format, {}, std::nullopt, allocate_texture_revision() };
+    image.set_shared_pixels(std::move(pixels));
+    texture->second.levels.insert_or_assign(level, std::move(image));
+    return no_error;
+}
+
 std::uint32_t GlesResourceStore::allocate_texture_2d(std::uint32_t name,
     std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
     std::uint32_t height)

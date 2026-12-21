@@ -167,6 +167,65 @@ void check_shared_surface_rows()
         "logical page transition failed when the next row shares its backing");
 }
 
+void check_published_frame_cache()
+{
+    SurfaceStore store;
+    std::vector<SurfaceStore::SharedPages> retained;
+    std::weak_ptr<const DisplayFrame> oldest;
+    constexpr unsigned side = 1024;
+    constexpr unsigned bytes = side * side * 4;
+    for (unsigned i = 0; i < 9; ++i) {
+        SurfaceStore::Backing backing {
+            .id = store.allocate_identifier(), .allocation_size = bytes,
+            .width = side, .height = side, .bytes_per_row = side * 4,
+            .pixel_format = surface_pixel_format_bgra
+        };
+        std::vector<std::shared_ptr<GuestPageBacking>> pages(bytes / guest_memory_page_size);
+        for (auto& page : pages)
+            page = std::make_shared<GuestPageBacking>();
+        const auto lease = store.publish_shared_pages(backing, 0, std::move(pages),
+            SurfaceStore::SharedPageOwnership::NewlyAllocated);
+        require(bool(lease), "publish cache fixture");
+        auto& shared = retained.emplace_back(*store.shared_pages(backing.id));
+        auto* gate = SurfaceStore::shared_page_publication_gate(shared);
+        auto draw = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
+        require(bool(draw), "reserve frame cache fixture");
+        bool released = false;
+        auto ticket = std::make_shared<GlesWorkResult>();
+        ticket->release_credit = [&] { released = true; };
+        ticket->frame.pixels.assign(side * side, 0xff000000U + i);
+        const auto* data = ticket->frame.pixels.data();
+        draw.accept([&, ticket = std::move(ticket)](const auto& authority) {
+            return SurfaceStore::publish_deferred_shared_argb(shared,
+                std::move(ticket->frame.pixels), { 0, 0, side, side }, authority);
+        });
+        const auto access = gate->cpu_access();
+        const auto frame = SurfaceStore::find_published_argb_frame(shared, 1);
+        require(access && released && frame && frame->pixels.data() == data &&
+                SurfaceStore::read_shared_argb(shared) == frame->pixels,
+            "deferred publication copied pixels, retained result credit or cached incorrect data");
+        if (!i)
+            oldest = frame;
+        require(oldest.expired() == (i == 8), "32 MiB FIFO budget mismatch");
+    }
+    auto& shared = retained.back();
+    auto mismatch = shared;
+    mismatch.mapping.metadata.pixel_format = surface_pixel_format_rgba;
+    require(!SurfaceStore::find_published_argb_frame(mismatch, 1), "cache ignored format");
+    mismatch = shared;
+    ++mismatch.mapping.metadata.provenance.publication_sequence;
+    require(!SurfaceStore::find_published_argb_frame(mismatch, 1) &&
+            !SurfaceStore::find_published_argb_frame(retained.front(), 1),
+        "cache ignored publication or eviction");
+    AddressSpace64 memory;
+    require(memory.map_page_backings(0x20000, shared.pages,
+                MemoryPermission::Read | MemoryPermission::Write) &&
+            memory.write32(0x20000, 0x12345678) &&
+            !SurfaceStore::find_published_argb_frame(shared, 1) &&
+            !SurfaceStore::find_published_argb_frame(shared, 2),
+        "CPU alias write left a stale frame available");
+}
+
 void check_owned_surface_generation()
 {
     constexpr auto bytes = guest_memory_page_size;
@@ -877,8 +936,15 @@ void check_resident_hint_cache()
     flipped.inverted = true;
     require(!cache.sequence(flipped, 5), "resident hint crossed attachment orientation");
     cache.remember(third, 5, 14);
+    std::vector<Binding> extra;
+    for (int i = 0; i < 13; ++i) {
+        extra.push_back(binding(5 + i));
+        cache.remember(extra.back(), 5, 15);
+    }
+    require(cache.sequence(first, 5) == 12, "resident cache evicted before sixteen bindings");
+    cache.remember(binding(18), 5, 16);
     require(!cache.sequence(first, 5) && cache.sequence(second, 5) == 13,
-        "resident cache failed to bound retention to two bindings");
+        "resident cache failed to bound retention to sixteen bindings");
     cache.discard_context(&context);
     require(!cache.sequence(second, 5) && !cache.sequence(third, 5),
         "destroyed context retained resident hints");
@@ -1367,6 +1433,15 @@ struct Arm64HostGlesSamplingCheck {
         context.color = 0x1122aabb;
         clear();
         sample(reads() + 1);
+        context.scissor = false;
+        clear();
+        const auto cached = SurfaceStore::find_published_argb_frame(shared, *tracker->generation());
+        require(cached && cached == image.resident_cpu_frame.lock(), "full clear missed frame cache");
+        sample(reads());
+        auto& sampled = group.sampled_textures.texture(texture->name)->levels.at(0);
+        require(sampled.pixels().data() == cached->pixels.data(), "cached sampler copied pixels");
+        sampled.writable_pixels()[0] = 0;
+        require(cached->pixels == reference.pixels, "texture mutation changed immutable pixels");
         auto failed = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
         require(bool(failed), "reserve failed sampler input");
         failed.accept([](const auto&) { return false; });
@@ -1494,6 +1569,7 @@ int main(int argc, char** argv)
     check_perf_window();
     check_framebuffer_background();
     check_shared_surface_rows();
+    check_published_frame_cache();
     check_owned_surface_generation();
     check_deferred_draw_seed();
     check_deferred_surface_publication();
