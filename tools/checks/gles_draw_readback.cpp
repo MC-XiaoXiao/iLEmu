@@ -2,6 +2,7 @@
 #include "../../src/runtime/arm64_host_gles.hpp"
 #include "../../src/runtime/lazy_shared_drain.hpp"
 #include "../../src/runtime/lazy_shared_resident.hpp"
+#include "foundation/cpu64.hpp"
 #include "foundation/file_page_cache.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/address_space64.hpp"
@@ -13,8 +14,10 @@
 #include "graphics/surface_store.hpp"
 #include "host/native_gles.hpp"
 #include "kernel/arm64_display_resources.hpp"
+#include "kernel/iokit_abi.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -1064,6 +1067,108 @@ void check_resident_egl()
 namespace ilemu::runtime_detail {
 
 struct Arm64HostGlesSamplingCheck {
+    static void check_shared()
+    {
+        using Gl = Arm64HostGles::Gl;
+        Arm64DisplayResources display { { 2, 2 } };
+        require(display.allocate_default_surface(), "allocate shared clear target");
+        const auto renderer = std::make_shared<FixedRenderer>(true);
+        Arm64HostGles gles;
+        gles.renderer_ = renderer;
+        Arm64HostGles::Context context;
+        auto& group = gles.sharegroups_[context.sharegroup];
+        auto& texture = context.framebuffers[1].color_texture;
+        context.framebuffer = 1;
+        texture = std::make_shared<Arm64HostGles::Texture>();
+        texture->name = 9;
+        texture->target = gles_abi::texture_2d;
+        texture->storage = gles.make_storage(2, 2, surface_pixel_format_bgra);
+        require(bool(texture->storage), "create shared storage");
+        auto& image = *texture->storage;
+        image.iosurface = display.surface_store().shared_pages(
+            iokit_abi::mobile_framebuffer_default_surface_id);
+        require(image.iosurface.has_value(), "retain shared clear target");
+        const auto& shared = *image.iosurface;
+        auto* gate = SurfaceStore::shared_page_publication_gate(shared);
+        auto* tracker = SurfaceStore::shared_page_tracker(shared);
+        AddressSpace64 memory;
+        constexpr auto base = 0x20000U;
+        require(gate && tracker && memory.map_page_backings(base, shared.pages,
+                    MemoryPermission::Read | MemoryPermission::Write),
+            "map shared clear target");
+        Arm64State cpu;
+        cpu.v[0][0] = std::bit_cast<std::uint32_t>(0.5F);
+        cpu.v[1][0] = std::bit_cast<std::uint32_t>(0.25F);
+        cpu.v[2][0] = std::bit_cast<std::uint32_t>(1.0F);
+        cpu.v[3][0] = std::bit_cast<std::uint32_t>(0.75F);
+        gles.gl(memory, cpu, context, Gl::ClearColor, 1, display);
+        require(context.color == 0xbf8040ffU, "incorrect rounded clear channels");
+        DisplayFrame reference { 2, 2, 0, std::vector<std::uint32_t>(4) };
+        Arm64PerfWindow window { "shared sampler" };
+        const auto reads = [] {
+            return arm64_perf->samples[static_cast<unsigned>(Arm64Phase::Readback)].calls;
+        };
+        const auto clear = [&] {
+            cpu.x[1] = gles_abi::color_buffer_bit;
+            gles.gl(memory, cpu, context, Gl::Clear, 1, display);
+            clear_gles_frame(reference, context.color, context.color_mask,
+                context.scissor ? std::optional(context.scissor_rectangle) : std::nullopt,
+                image.inverted_vertical);
+            const auto retained = image.resident_cpu_frame.lock();
+            require(!context.error && !renderer->readbacks &&
+                    SurfaceStore::read_shared_argb(shared) == reference.pixels &&
+                    retained && retained->pixels == reference.pixels &&
+                    image.resident_surface_generation == tracker->generation() &&
+                    !image.resident_draw_sequence,
+                "shared clear lost guest pixels or the retained baseline");
+        };
+        image.resident_draw_sequence = 42;
+        clear();
+        context.scissor = true;
+        context.scissor_rectangle = { 0, 0, 1, 1 };
+        context.color = 0x12345678;
+        clear();
+        require(!reads(), "full or retained scissored clear read back its target");
+
+        const auto sample = [&](std::uint64_t expected_reads) {
+            auto expected = reference.pixels;
+            if (!image.inverted_vertical)
+                std::swap_ranges(expected.begin(), expected.begin() + 2, expected.begin() + 2);
+            for (unsigned i = 0; i < 3; ++i) {
+                require(gles.refresh_sampled_texture(group, *texture) &&
+                        std::ranges::equal(group.sampled_textures.texture(texture->name)
+                            ->levels.at(0).pixels(), expected) && reads() == expected_reads,
+                    "shared sampler used stale pixels or repeated a readback");
+            }
+        };
+        sample(1);
+        reference.pixels[1] = 0xff335599;
+        require(memory.write32(base + 4, reference.pixels[1]), "write through shared alias");
+        sample(2);
+        auto pending = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
+        require(bool(pending), "reserve pending sampler input");
+        reference.pixels[3] = 0x11223344;
+        pending.accept([&](const auto& authority) {
+            return SurfaceStore::publish_deferred_shared_argb(shared,
+                std::span { reference.pixels }.subspan(3), { 1, 1, 1, 1 }, authority);
+        });
+        sample(3);
+        image.inverted_vertical = true;
+        sample(4);
+        require(group.sampled_textures.define_texture_2d(texture->name, 0, gles_abi::rgba,
+                    2, 2, std::vector<std::uint32_t>(4)) == gles_abi::no_error,
+            "replace shared sampler level");
+        sample(5);
+        context.color = 0x1122aabb;
+        clear();
+        sample(reads() + 1);
+        auto failed = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
+        require(bool(failed), "reserve failed sampler input");
+        failed.accept([](const auto&) { return false; });
+        require(!gles.refresh_sampled_texture(group, *texture),
+            "shared sampler reused a snapshot past failed publication");
+    }
+
     static void run()
     {
         using namespace gles_abi;
@@ -1186,6 +1291,7 @@ int main(int argc, char** argv)
         "usage: ilemu_gles_draw_readback_check [--egl]");
     check_resident_hint_cache();
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::run();
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_shared();
     if (argc == 2)
         check_resident_egl();
     std::cout << "GLES ordered readback and subsequent program link passed\n";

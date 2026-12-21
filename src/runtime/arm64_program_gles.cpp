@@ -798,6 +798,23 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
                 return true;
             }
         }
+        // A deferred draw has no CPU generation until published. Drain it
+        // before checking the stamp and exclude new reservations through capture.
+        SurfaceCpuAccessSet access;
+        auto* gate = image.iosurface
+            ? SurfaceStore::shared_page_publication_gate(*image.iosurface) : nullptr;
+        if (gate && !access.acquire(gate))
+            return false;
+        auto* tracker = gate ? SurfaceStore::shared_page_tracker(*image.iosurface) : nullptr;
+        const auto generation = tracker && tracker->usable() ? tracker->generation() : std::nullopt;
+        const auto publication = tracker ? tracker->publication() : 0;
+        if (generation && level_has_shape() &&
+            image.sampled_iosurface_generation == generation &&
+            image.sampled_iosurface_publication == publication &&
+            image.sampled_level_revision == level->second.revision &&
+            image.sampled_iosurface_inverted == image.inverted_vertical)
+            return true;
+
         const Arm64Timer read { Arm64Phase::Readback, true };
         DisplayFrame frame;
         if (image.iosurface) {
@@ -819,19 +836,26 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
                 std::ranges::swap_ranges(first, opposite);
             }
         }
-        // This capture can race a newly queued writer. A later current CPU
-        // mapping stamps its own generation along with its authoritative texels.
-        return matches(frame.pixels) || define(std::move(frame.pixels));
+        if (!matches(frame.pixels) && !define(std::move(frame.pixels)))
+            return false;
+        // Never stamp a capture spanning an alias write. Private GPU
+        // captures still need a current CPU mapping to prove their generation.
+        if (generation && tracker->usable() && tracker->generation() == generation &&
+            tracker->publication() == publication) {
+            image.sampled_iosurface_generation = generation;
+            image.sampled_iosurface_publication = publication;
+            image.sampled_level_revision = destination.levels.at(0).revision;
+            image.sampled_iosurface_inverted = image.inverted_vertical;
+        }
+        return true;
     };
 
     if (!refresh_level())
         return false;
-    destination.parameters = {
-        { texture_min_filter, texture.sampler.min_filter },
-        { texture_mag_filter, texture.sampler.mag_filter },
-        { texture_wrap_s, texture.sampler.wrap_s },
-        { texture_wrap_t, texture.sampler.wrap_t },
-    };
+    destination.parameters[texture_min_filter] = texture.sampler.min_filter;
+    destination.parameters[texture_mag_filter] = texture.sampler.mag_filter;
+    destination.parameters[texture_wrap_s] = texture.sampler.wrap_s;
+    destination.parameters[texture_wrap_t] = texture.sampler.wrap_t;
     return true;
 }
 
@@ -901,25 +925,6 @@ Arm64HostGles::~Arm64HostGles()
     static_cast<void>(drain_lazy_shared());
     for (const auto& [_, context] : contexts_)
         lazy_shared_resident::discard_context(&context);
-}
-
-bool Arm64HostGles::synchronize_shared_shadow(Storage& storage)
-{
-    if (!storage.lazy_shadow_dirty)
-        return true;
-    const Arm64Timer sync { Arm64Phase::Readback, true };
-    auto* gate = SurfaceStore::shared_page_publication_gate(*storage.iosurface);
-    if (!gate)
-        return false;
-    const auto cpu = gate->cpu_access();
-    if (!cpu)
-        return false;
-    auto pixels = SurfaceStore::read_shared_argb(*storage.iosurface);
-    if (!pixels)
-        return false;
-    storage.target->replace_cpu(std::move(*pixels));
-    storage.lazy_shadow_dirty = false;
-    return true;
 }
 
 void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
@@ -1304,7 +1309,6 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                             lazy_batch = std::move(batch);
                             reservation.accept(std::move(drain));
                             receipt = std::move(next);
-                            target->lazy_shadow_dirty = true;
                         }
                     }
                 }
@@ -1323,13 +1327,19 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     set_error(context, invalid_operation);
                     return true;
                 }
-                // Rejection is before GL mutation. Publish the preceding
-                // batch, then take a fresh CPU snapshot for the ordinary draw.
+                // Rejection occurs before GL mutation.
             }
             if (target->iosurface && !ordinary_access) {
-                if (!drain_lazy_shared(target.get()) || !pin_ordinary_target(ordinary_access) ||
-                    !capture_baseline(frame, retained_frame, tracker, surface_generation,
-                        surface_generations, previous_sequence)) {
+                if (!drain_lazy_shared(target.get()) || !pin_ordinary_target(ordinary_access)) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                // A rejected first draw may still have its exact CPU input.
+                // Inherited batches and version-only hints have no retained frame.
+                const bool current_input = retained_frame && tracker && surface_generation &&
+                    tracker->generation() == surface_generation;
+                if (!current_input && !capture_baseline(frame, retained_frame, tracker,
+                        surface_generation, surface_generations, previous_sequence)) {
                     set_error(context, invalid_operation);
                     return true;
                 }

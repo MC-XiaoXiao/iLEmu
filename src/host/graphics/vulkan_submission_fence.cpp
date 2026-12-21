@@ -35,20 +35,26 @@ void VulkanSubmissionFence::prepare_for_submit(
         fence = std::make_shared<VulkanSubmissionFence>(device);
     } else if (vkResetFences(device, 1, &fence->fence_) != VK_SUCCESS) {
         throw std::runtime_error { "vkResetFences failed" };
+    } else {
+        fence->waited_.store(false, std::memory_order_relaxed);
     }
 }
 
 VkResult VulkanSubmissionFence::status() const
 {
-    return vkGetFenceStatus(device_, fence_);
+    return waited_.load(std::memory_order_acquire) ? VK_SUCCESS : vkGetFenceStatus(device_, fence_);
 }
 
 VkResult VulkanSubmissionFence::wait(std::uint64_t timeout) const
 {
+    if (waited_.load(std::memory_order_acquire))
+        return VK_SUCCESS;
     const auto measure = performance_counters().enabled();
     const auto start = measure ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point { };
     const auto result = vkWaitForFences(device_, 1, &fence_, VK_TRUE, timeout);
+    if (result == VK_SUCCESS)
+        waited_.store(true, std::memory_order_release);
     if (measure) {
         const auto elapsed = std::chrono::steady_clock::now() - start;
         performance_counters().record_fence_wait(static_cast<std::uint64_t>(

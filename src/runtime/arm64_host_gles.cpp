@@ -1611,27 +1611,12 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             operation == Gl::DrawElements);
     }
     try {
-        if (target && !synchronize_shared_shadow(*target))
-            return set_error(context, invalid_operation);
         DisplayFrame frame;
-        const bool tiled = target && target->iosurface &&
-                           display.uses_tiled_gpu_view(*target->iosurface);
-        const auto refresh_tiled_target = [&] {
-            const Arm64Timer upload { Arm64Phase::Upload, true };
-            const auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
-            if (!pixels)
-                return false;
-            target->target->replace_cpu(*pixels);
-            return true;
-        };
         const auto read_color_frame = [&] {
             const Arm64Timer read { Arm64Phase::Readback, operation != Gl::ReadPixels };
             if (!target->iosurface)
                 return renderer_->read_surface(*target->target, frame);
-            if (tiled) {
-                return refresh_tiled_target() &&
-                       renderer_->read_surface(*target->target, frame);
-            }
+            // Both tiled and linear IOSurfaces expose canonical guest rows.
             auto shared = SurfaceStore::read_shared_argb(*target->iosurface);
             if (!shared)
                 return false;
@@ -1675,21 +1660,56 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return;
             if (std::ranges::all_of(
                     context.color_mask, [](bool bit) { return bit; })) {
-                // The guest rows are the shared CPU view. Before preserving
-                // any pixels in a tiled render target, stage the latest rows
-                // so writes through other client mappings are visible too.
-                if (tiled && area != full && !refresh_tiled_target())
-                    return set_error(context, invalid_operation);
+                if (target->iosurface) {
+                    const auto& shared = *target->iosurface;
+                    SurfaceCpuAccessSet access;
+                    if (!SurfaceStore::pin_shared_argb_access(shared, access))
+                        return set_error(context, invalid_operation);
+                    auto* tracker = SurfaceStore::shared_page_tracker(shared);
+                    auto generation = tracker ? tracker->generation() : std::nullopt;
+                    // ClearColor already packed the rounded channels as ARGB.
+                    // The store handles guest channel order, pitch and offset.
+                    std::vector<std::uint32_t> pixels(
+                        std::size_t { area.width } * area.height, context.color);
+                    auto baseline = area != full && generation &&
+                            generation == target->resident_surface_generation
+                        ? target->resident_cpu_frame.lock() : nullptr;
+                    const auto publish = [&] {
+                        return display.write_retained_surface_argb(shared, pixels,
+                            area, {}, SurfaceStore::ArgbSource::Rectangle);
+                    };
+                    if (baseline) {
+                        auto retained = target->target->replace_cpu_retained_region(
+                            area, pixels, std::move(baseline), publish);
+                        if (!retained)
+                            return set_error(context, invalid_operation);
+                        target->resident_cpu_frame = retained;
+                    } else {
+                        if (!publish())
+                            return set_error(context, invalid_operation);
+                        if (area != full) {
+                            // An alias may have changed the untouched rows.
+                            if (!read_color_frame())
+                                return set_error(context, invalid_operation);
+                            pixels = std::move(frame.pixels);
+                        }
+                        target->resident_cpu_frame =
+                            target->target->replace_cpu_retained(std::move(pixels));
+                    }
+                    // Count only our publication. Any racing write invalidates
+                    // this baseline, and EGL must upload the new clear.
+                    if (generation)
+                        ++*generation;
+                    target->resident_surface_generation = generation;
+                    target->resident_page_generations.clear();
+                    target->resident_draw_sequence = 0;
+                    return;
+                }
                 auto encoder = renderer_->create_command_encoder();
                 if (!encoder ||
                     !encoder->fill(target->target, area, context.color) ||
                     !encoder->finish())
                     return set_error(context, invalid_operation);
-                if (target->iosurface) {
-                    const Arm64Timer read { Arm64Phase::Readback, true };
-                    if (!renderer_->read_surface(*target->target, frame))
-                        return set_error(context, invalid_operation);
-                }
             } else {
                 if (!read_color_frame())
                     return set_error(context, invalid_operation);

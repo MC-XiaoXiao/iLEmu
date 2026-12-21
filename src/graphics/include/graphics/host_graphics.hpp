@@ -158,6 +158,12 @@ public:
     // A queued reader ignores writers admitted after its own FIFO position.
     // Outside that FIFO, zero means all currently accepted writers matter.
     [[nodiscard]] bool work_succeeded(std::uint64_t through = 0) const;
+    struct Generations {
+        std::uint64_t cpu, gpu;
+        [[nodiscard]] bool gpu_newer() const { return gpu > cpu; }
+    };
+    // Compare both representations under one surface lock.
+    [[nodiscard]] Generations generations() const;
     [[nodiscard]] std::uint64_t cpu_generation() const;
     [[nodiscard]] std::uint64_t gpu_generation() const;
     [[nodiscard]] std::uint64_t pixel_generation() const;

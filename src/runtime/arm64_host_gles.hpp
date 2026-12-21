@@ -119,9 +119,11 @@ private:
         std::vector<std::uint64_t> resident_page_generations;
         std::uint64_t resident_draw_sequence { };
         std::uint64_t sampled_cpu_generation { }, sampled_level_revision { };
+        std::optional<std::uint64_t> sampled_iosurface_generation;
+        std::uint64_t sampled_iosurface_publication { };
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
-        bool lazy_shadow_dirty { };
+        bool sampled_iosurface_inverted { };
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
@@ -230,7 +232,6 @@ private:
     [[nodiscard]] static LazySharedStream& lazy_shared_stream();
     [[nodiscard]] static bool drain_lazy_shared(
         const Storage* drawing_target, const Context* observing_context = nullptr);
-    [[nodiscard]] static bool synchronize_shared_shadow(Storage&);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);

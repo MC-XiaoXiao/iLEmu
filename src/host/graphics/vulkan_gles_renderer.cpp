@@ -3955,8 +3955,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     VulkanGlesRenderer::capture_surface_preparation(HostSurface& surface)
     {
         SurfacePreparation preparation;
-        preparation.cpu_generation = surface.cpu_generation();
-        preparation.gpu_generation = surface.gpu_generation();
+        const auto versions = surface.generations();
+        preparation.cpu_generation = versions.cpu;
+        preparation.gpu_generation = versions.gpu;
         const auto descriptor = surface.descriptor();
 
         bool needs_cpu_frame = true;
@@ -4227,10 +4228,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const bool full_overwrite = whole &&
             (!reader || reader->ready()) &&
             destination.work_succeeded(gles_executing_work_sequence());
-        auto destination_preparation = full_overwrite
-            ? SurfacePreparation { destination.cpu_generation(), destination.gpu_generation(),
-                { }, { } }
-            : capture_surface_preparation(destination);
+        SurfacePreparation destination_preparation;
+        if (full_overwrite) {
+            const auto versions = destination.generations();
+            destination_preparation.cpu_generation = versions.cpu;
+            destination_preparation.gpu_generation = versions.gpu;
+        } else {
+            destination_preparation = capture_surface_preparation(destination);
+        }
 
         VkClearValue value { };
         value.color.float32[0] = static_cast<float>((argb >> 16U) & 0xffU) / 255.0F;
@@ -4407,8 +4412,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                       : gles_abi::one_minus_source_alpha;
         state.blend_constant = { global, global, global, global };
 
-        const auto cpu_generation = destination.cpu_generation();
-        const auto gpu_generation = destination.gpu_generation();
+        const auto [cpu_generation, gpu_generation] = destination.generations();
         DisplayFrame cpu_frame;
         {
             auto mapping =
@@ -5502,8 +5506,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return writer->ready() ? PresentResult::Failed : PresentResult::Skipped;
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
-        const auto cpu_generation = surface->cpu_generation();
-        const auto gpu_generation = surface->gpu_generation();
+        const auto [cpu_generation, gpu_generation] = surface->generations();
         DisplayFrame cpu_frame;
         if (cpu_generation >= gpu_generation) {
             auto mapping =
@@ -5658,7 +5661,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // may publish the surface cache after that input was prepared;
             // it does not change which image this draw must sample.
             if (level->second.pixels().empty() ||
-                surface.gpu_generation() > surface.cpu_generation())
+                surface.generations().gpu_newer())
                 gpu_newer_host_surfaces[index] = level->second.host_surface;
         }
         std::lock_guard lock { mutex_ };

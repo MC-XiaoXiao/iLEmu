@@ -668,6 +668,12 @@ bool HostSurface::work_succeeded(std::uint64_t through) const
            writer_->succeeded();
 }
 
+HostSurface::Generations HostSurface::generations() const
+{
+    std::lock_guard lock { mutex_ };
+    return { cpu_generation_, gpu_generation_ };
+}
+
 std::uint64_t HostSurface::cpu_generation() const
 {
     std::lock_guard lock { mutex_ };

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vulkan/vulkan.h>
@@ -28,6 +29,8 @@ public:
 private:
     VkDevice device_ { };
     VkFence fence_ { };
+    // A successful host wait covers subsequent waits on this submission.
+    mutable std::atomic<bool> waited_ { false };
 };
 
 } // namespace ilemu
