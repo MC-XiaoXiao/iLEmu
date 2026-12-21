@@ -902,8 +902,10 @@ namespace mach_support {
             // semaphore_destroy on task teardown wakes every blocked thread
             // with KERN_TERMINATED, just as XNU's task-owned semaphore port
             // destruction.
-            for (const auto waiter : semaphore->second.waiters)
+            for (const auto waiter : semaphore->second.waiters) {
                 state.semaphore_terminations.insert(waiter);
+                state.note_task_wait_locked(waiter.first);
+            }
             semaphore->second.waiters.clear();
             terminate_receive_object_locked(state, object);
         }

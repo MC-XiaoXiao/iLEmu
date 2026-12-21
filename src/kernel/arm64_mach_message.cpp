@@ -175,12 +175,14 @@ namespace {
     {
         // Header copyin is atomic. A name used twice with MOVE_SEND requires
         // two urefs, whereas two different rights on one name are independent.
-        std::map<std::pair<std::uint32_t, ipc::Right>, std::uint32_t> moves;
+        // Only destination and reply rights appear in a header.
+        const Transfer* first_move = nullptr;
         for (const auto& transfer : transfers) {
             if (!is_moved(transfer.disposition))
                 continue;
-            const auto count =
-                ++moves[{ transfer.sender_name, transfer.right }];
+            const auto count = first_move && first_move->sender_name == transfer.sender_name &&
+                first_move->right == transfer.right ? 2U : 1U;
+            first_move = &transfer;
             const auto entry =
                 state.mach_namespaces.lookup(pid, transfer.sender_name);
             if (!entry || entry->user_references[static_cast<std::size_t>(
@@ -736,6 +738,8 @@ namespace {
             return result;
         }
         result.descriptors.reserve(descriptors->size());
+        result.bytes.reserve(bytes.size() + descriptors->size() *
+            (wide_descriptor_size - descriptor_size));
         result.bytes.insert(result.bytes.end(), bytes.begin(),
             bytes.begin() + complex_descriptor_base);
         for (const auto& descriptor : *descriptors) {
@@ -1022,7 +1026,8 @@ namespace {
         std::uint32_t timeout,
         KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
         std::uint64_t* message_size = nullptr,
-        std::vector<bsd::sandbox::AuditToken>* senders = nullptr)
+        std::vector<bsd::sandbox::AuditToken>* senders = nullptr,
+        std::uint32_t* wait_object = nullptr)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
         const auto pid = process.pid;
@@ -1065,13 +1070,15 @@ namespace {
         };
         auto destination = handed_off ? ticket->destination : *object;
         if (!handed_off) {
+            bool found_member = false;
             if (const auto set = state.mach_port_set_preposts.find(*object);
                 set != state.mach_port_set_preposts.end()) {
                 const auto member = std::ranges::find_if(set->second, queued);
-                if (member != set->second.end())
+                found_member = member != set->second.end();
+                if (found_member)
                     destination = *member;
             }
-            if (!queued(destination)) {
+            if (!found_member && !queued(destination)) {
                 // A waiter ahead of us can retire without a new enqueue.
                 // Only a genuinely empty queue is stable until its next change.
                 if (ticket && !saw_message)
@@ -1079,6 +1086,8 @@ namespace {
                         state.mach_receive_generation_snapshot(*object);
                 if ((options & option_receive_timeout) != 0U && timeout == 0U)
                     return receive_timed_out;
+                if (wait_object)
+                    *wait_object = *object;
                 return std::nullopt;
             }
         }
@@ -1256,15 +1265,12 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
     const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
     const auto name = static_cast<std::uint32_t>(args[4]);
     const auto capacity = static_cast<std::uint32_t>(args[3]);
+    std::uint32_t object { };
     if (const auto result = receive_message(*shared_state_, memory_,
             *process_, name, address, capacity, options, timeout,
-            nullptr, nullptr, senders))
+            nullptr, nullptr, senders, &object))
         return *result;
 
-    const auto object =
-        resolve_receive_object(*shared_state_, process_->pid, name);
-    if (!object)
-        return receive_invalid_name;
     const auto ticket =
         shared_state_->allocate_mach_wait_queue_sequence_locked();
     std::optional<std::uint64_t> deadline;
@@ -1286,7 +1292,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
             .deadline = shared_deadline,
             .receive_object = object,
             .receive_is_port_set =
-                shared_state_->mach_port_sets.contains(*object),
+                shared_state_->mach_port_sets.contains(object),
             .wait_queue_sequence = ticket,
         },
         true);

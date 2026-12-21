@@ -46,6 +46,10 @@ void Arm64PerfWindow::accumulate(bool active)
         }
         sum.events.vsync_sent += current_.events.vsync_sent;
         sum.events.cache_clears += current_.events.cache_clears;
+        sum.input_poll.calls += current_.input_poll.calls;
+        sum.input_poll.time += current_.input_poll.time;
+        sum.waiter_collection.calls += current_.waiter_collection.calls;
+        sum.waiter_collection.time += current_.waiter_collection.time;
         sum.slices += current_.slices;
         sum.local_gl += current_.local_gl;
         sum.graphics_waits += current_.graphics_waits;
@@ -115,6 +119,10 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " gt34ms=" << n - count(34ms) << " gt50ms=" << n - count(50ms)
         << " gt100ms=" << n - count(100ms);
     out << "\n[perf] slices=" << total_.slices << " slice_local_gl_calls=" << total_.local_gl
+        << " active_input_calls=" << active_.input_poll.calls
+        << " active_input_us=" << std::chrono::duration_cast<std::chrono::microseconds>(active_.input_poll.time).count()
+        << " active_collect_calls=" << active_.waiter_collection.calls
+        << " active_collect_us=" << std::chrono::duration_cast<std::chrono::microseconds>(active_.waiter_collection.time).count()
         << " vsync_sent=" << total_.events.vsync_sent << " graphics_waits=" << total_.graphics_waits
         << " file_sync_waits=" << total_.file_waits << " cpu_faults=" << total_.faults
         << " jit_cache_clears_or_faults=" << total_.events.cache_clears + total_.faults;

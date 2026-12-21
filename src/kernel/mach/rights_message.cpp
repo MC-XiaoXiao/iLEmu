@@ -131,6 +131,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                     const auto object = *semaphore_object;
                     for (const auto& waiter : semaphore->second.waiters) {
                         shared_state_->semaphore_terminations.insert(waiter);
+                        shared_state_->note_task_wait_locked(waiter.first);
                     }
                     output_.write(
                         "[semaphore] destroy pid=" +

@@ -3,6 +3,7 @@
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/arm64_wait_sources.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kernel_control_abi.hpp"
 #include "kernel/kernel_network.hpp"
@@ -152,10 +153,15 @@ void check_wait_deadlines(Fixture& f)
     const auto millisecond = f.cpu.counter_frequency() / 1'000;
     f.add(parent, { child, filter_read, event_add });
     f.wait(parent, 0);
+    require(f.kernel.wait_sources().host, "nested event source indexed while parked");
     f.kernel.select_thread(1);
     require(!f.kernel.next_thread_deadline(), "empty child has no deadline");
 
+    std::uint32_t target {};
+    f.shared->task_wait_handler = [&](std::uint32_t pid) { target = pid; };
     f.add(child, { 1, filter_timer, event_add | event_one_shot, 0, 20 });
+    f.shared->task_wait_handler = {};
+    require(target == f.kernel.pid(), "child timer change targets parked parent");
     f.add(child, { 2, filter_timer, event_add | event_one_shot, 0, 10 });
     f.expect_empty(child);
     require(f.kernel.next_thread_deadline() == 10 * millisecond,
@@ -174,6 +180,7 @@ void check_wait_deadlines(Fixture& f)
     f.ticks = 20 * millisecond;
     const auto ready = f.kernel.collect_ready_threads(f.ticks);
     require(ready.size() == 1 && ready.front().slot == 0, "due child wakes parent");
+    require(!f.kernel.wait_sources(), "unindex last ready event waiter");
     require(f.kevent(child, {}, 1) == 1 && f.event().ident == 1, "consume final timer");
 }
 
@@ -443,6 +450,12 @@ void check_mach(Fixture& f)
             "watch a member through its set");
     }
     f.add(fd, { set, filter_mach_port, event_add | event_clear }, true);
+    require(f.kevent(fd, {}, 1, false, true) == 0 && f.kernel.take_thread_block(),
+        "park on an empty port set");
+    const auto sources = f.kernel.wait_sources();
+    const auto before = f.shared->mach_queue_generation_snapshot();
+    require(sources.ports.any() && !sources.changed(true, true, true,
+        f.shared->mach_queue_generation, before), "skip unchanged Mach-only waiter");
     f.expect_empty(fd, true);
     {
         const std::lock_guard lock { f.shared->mach_mutex };
@@ -454,7 +467,9 @@ void check_mach(Fixture& f)
         require(f.shared->insert_mach_port_set_member_locked(f.object(set), f.object(other)),
             "add populated member");
     }
-    require(f.kevent(fd, {}, 2, true, true) == 1 && f.event(0, true).data == other,
+    require(sources.changed(false, false, false, f.shared->mach_queue_generation, before),
+        "port-set membership targets the cached waiter");
+    require(f.kernel.collect_ready_threads(f.ticks, true).size() == 1 && f.event(0, true).data == other,
         "membership invalidates an empty set watch");
     f.expect_empty(fd, true);
     {

@@ -5,6 +5,7 @@
 #include "arm64_session.hpp"
 
 #include "arm64_execution_round.hpp"
+#include "arm64_wait_index.hpp"
 #include "arm64_gles_bridge.hpp"
 #include "arm64_host_gles.hpp"
 #include "arm64_perf.hpp"
@@ -98,8 +99,8 @@ namespace {
     }
 
     constexpr std::uint64_t run_quantum = 16'384;
-    constexpr unsigned maximum_slice_local_gl_calls = 12;
-    constexpr auto slice_local_gl_window = std::chrono::microseconds { 200 };
+    constexpr unsigned maximum_slice_local_calls = 12;
+    constexpr auto slice_local_window = std::chrono::microseconds { 200 };
     constexpr auto counter_frequency = arm64_counter_frequency;
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
@@ -253,7 +254,7 @@ namespace {
         std::optional<Arm64ShutdownRequest> shutdown { };
     };
 
-    struct PendingMachReceiveWakes {
+    struct PendingTaskWakes {
         // The flag avoids locking for a slice that did not complete a receive.
         // Access to the target list still requires the Mach mutex.
         std::atomic_bool pending { false };
@@ -306,11 +307,11 @@ namespace {
         void advance_device_time(std::uint64_t execution_deadline);
         void synchronize_realtime_scheduler(std::uint64_t now);
         bool service_next_idle_deadline();
-        [[nodiscard]] bool has_pending_mach_receive_wakes() const;
+        [[nodiscard]] bool has_pending_task_wakes() const;
         void wake_threads(bool coalesce = false,
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
-            std::uint64_t timestamp, bool check_graphics);
+            std::uint64_t timestamp, bool sources_only);
         void wake_file_sync();
         bool poll_host_graphics(std::uint32_t pid, Arm64Process& process);
         void clear_cpu_limits(std::uint32_t pid);
@@ -355,7 +356,7 @@ namespace {
             device_.processor.topology.logical_cpu_count, execution_frequency_,
             arm64_minimum_user_base_priority };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
-        std::optional<Arm64FileSync> file_sync_;
+        Arm64FileSync file_sync_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
         std::uint32_t next_pid_ { initial_pid + 1U };
@@ -366,11 +367,15 @@ namespace {
             execution_frequency_, true) };
         std::uint64_t host_idle_fraction_ { };
         std::optional<std::chrono::steady_clock::time_point> next_wait_poll_;
+        Arm64WaitIndex waits_;
+        std::chrono::steady_clock::time_point next_wait_refresh_ {};
+        std::chrono::steady_clock::time_point next_input_ {};
+        std::chrono::steady_clock::time_point next_device_ {};
         std::uint64_t observed_gles_completion_ { };
         // Retain a task until its ticket completes, even if its thread exits.
         std::vector<std::uint32_t> gles_waiting_tasks_;
-        std::shared_ptr<PendingMachReceiveWakes> pending_mach_receive_wakes_;
-        std::vector<std::uint32_t> ready_mach_receive_tasks_;
+        std::shared_ptr<PendingTaskWakes> pending_task_wakes_;
+        std::vector<std::uint32_t> ready_tasks_;
         std::optional<RealtimePacer> realtime_pacer_;
     };
 
@@ -408,17 +413,16 @@ namespace {
         }
         if (!options.ticks && (options.windowed || options.control_enabled)) {
             realtime_pacer_.emplace(shared_->clock.now(), options.time_dilation);
-            file_sync_.emplace();
             shared_->clock.set_counter_source([pacer = *realtime_pacer_] {
                 return pacer.allowed_device_monotonic_time();
             });
             next_wait_poll_.emplace();
-            pending_mach_receive_wakes_ = std::make_shared<PendingMachReceiveWakes>();
+            pending_task_wakes_ = std::make_shared<PendingTaskWakes>();
             const std::lock_guard lock { shared_->mach_mutex };
-            shared_->mach_receive_waiters.set_completion_handler(
-                [targets = pending_mach_receive_wakes_](std::uint32_t task) {
-                    targets->note(task);
-                });
+            shared_->task_wait_handler = [targets = pending_task_wakes_](std::uint32_t task) {
+                targets->note(task);
+            };
+            shared_->mach_receive_waiters.set_completion_handler(shared_->task_wait_handler);
         }
         const auto host_wall_time =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -561,17 +565,20 @@ namespace {
             process.public_api = std::move(registry);
     }
 
-    bool Arm64Session::has_pending_mach_receive_wakes() const
+    bool Arm64Session::has_pending_task_wakes() const
     {
-        return pending_mach_receive_wakes_ &&
-            pending_mach_receive_wakes_->pending.load(std::memory_order_acquire);
+        return pending_task_wakes_ &&
+            pending_task_wakes_->pending.load(std::memory_order_acquire);
     }
 
     void Arm64Session::wake_threads(bool coalesce,
         std::optional<XnuThreadId> preferred)
     {
         const Arm64Timer poll { Arm64Phase::Poll };
-        const auto scheduler_now = scheduler_ticks();
+        const auto device_now = shared_->clock.now();
+        const auto scheduler_now = realtime_pacer_
+            ? VirtualClock::scale_ticks(device_now, nanoseconds_per_second, execution_frequency_)
+            : execution_clock_;
         if (realtime_pacer_)
             synchronize_realtime_scheduler(scheduler_now);
         for (auto& [thread, ledger] : cpu_limits_) {
@@ -584,49 +591,27 @@ namespace {
                 ledger.held = false;
             }
         }
-        if (file_sync_ && file_sync_->pending())
+        if (file_sync_.pending())
             wake_file_sync();
-        // Interactive execution can enter the kernel several times within a
-        // single host polling interval. Handed-off threads and completed
-        // Mach receivers can become runnable between full scans.
-        bool poll_all = true;
-        std::chrono::steady_clock::time_point poll_started;
-        if (next_wait_poll_) {
-            poll_started = std::chrono::steady_clock::now();
-            // Running reservations are absent from the runnable queue.
-            // A round with no available slice forces a separate idle poll.
-            poll_all = !coalesce || poll_started >= *next_wait_poll_;
-        }
-        ready_mach_receive_tasks_.clear();
-        if (has_pending_mach_receive_wakes()) {
-            const std::lock_guard lock { shared_->mach_mutex };
-            if (pending_mach_receive_wakes_->take(ready_mach_receive_tasks_))
-                poll_all = true;
-        }
+        const auto now = std::chrono::steady_clock::now();
+        const bool periodic = !next_wait_poll_ || now >= *next_wait_poll_;
+        const auto timestamp = realtime_pacer_
+            ? VirtualClock::scale_ticks(device_now, nanoseconds_per_second, counter_frequency)
+            : counter_ticks();
+        const auto earliest = waits_.deadlines.next_deadline();
+        const bool due = earliest && timestamp >= *earliest;
         if (!gles_waiting_tasks_.empty()) {
-            // Sample before polling so a completion arriving during the scan
-            // is visible on the next slice. A full scan already visits GLES.
             const auto epoch = gles_completion_generation();
-            if (epoch != observed_gles_completion_) {
+            if (periodic || epoch != observed_gles_completion_) {
                 observed_gles_completion_ = epoch;
-                if (!poll_all) {
-                    std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
-                        const auto process = processes_.find(pid);
-                        return process == processes_.end() ||
-                            !poll_host_graphics(pid, *process->second);
-                    });
-                }
+                std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
+                    const auto process = processes_.find(pid);
+                    return process == processes_.end() ||
+                        !poll_host_graphics(pid, *process->second);
+                });
             }
         }
-        if (!poll_all && !preferred && ready_mach_receive_tasks_.empty())
-            return;
-
-        const auto device_now = shared_->clock.now();
-        const auto timestamp = realtime_pacer_
-            ? VirtualClock::scale_ticks(
-                  device_now, nanoseconds_per_second, counter_frequency)
-            : counter_ticks();
-        if (poll_all || preferred) {
+        if (!realtime_pacer_ || now >= next_device_ || !coalesce) {
             {
                 std::lock_guard lock { shared_->mach_mutex };
                 mach_timer::deliver_due_locked(
@@ -644,49 +629,73 @@ namespace {
                                    : process->second->memory.get();
                     });
                 update_vm_pressure_locked(scheduler_now);
+                if (realtime_pacer_) {
+                    next_device_ = now + std::chrono::milliseconds { 1 };
+                    const auto consider = [&](std::optional<std::uint64_t> deadline) {
+                        if (deadline)
+                            next_device_ = std::min(next_device_,
+                                realtime_pacer_->host_deadline_for(*deadline));
+                    };
+                    consider(shared_->mach_timer_deadlines.next_deadline());
+                    consider(next_clock_alarm_deadline_locked(*shared_));
+                    if (!shared_->iokit_display_vsync_deadlines.empty())
+                        consider(shared_->iokit_display_vsync_deadlines.begin()->first);
+                    consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(*shared_));
+                    consider(shared_->ambient_light_input.next_deadline());
+                }
             }
             kernel_network::deliver_due_arm64_wifi_scan(*shared_, device_now);
         }
-        if (poll_all) {
-            // Interactive slices register every parked GLES continuation.
-            // Visit the indexed tickets in PID order before the matching
-            // kernel waits, without touching each task's renderer state.
-            const bool check_graphics = !realtime_pacer_;
-            auto graphics = gles_waiting_tasks_.begin();
-            for (auto& [pid, process] : processes_) {
-                while (graphics != gles_waiting_tasks_.end() && *graphics < pid)
-                    graphics = gles_waiting_tasks_.erase(graphics);
-                if (graphics != gles_waiting_tasks_.end() && *graphics == pid) {
-                    if (poll_host_graphics(pid, *process))
-                        ++graphics;
-                    else
-                        graphics = gles_waiting_tasks_.erase(graphics);
-                }
-                wake_process(pid, *process, timestamp, check_graphics);
+        if (realtime_pacer_ && periodic)
+            *next_wait_poll_ = now + std::chrono::milliseconds { 1 };
+        // Recovery must include direct-only and unindexed waits. A sweep of
+        // sources alone cannot repair a missing registration.
+        bool scan_all = !realtime_pacer_ || now >= next_wait_refresh_;
+        ready_tasks_.clear();
+        if (has_pending_task_wakes()) {
+            const std::lock_guard lock { shared_->mach_mutex };
+            scan_all |= pending_task_wakes_->take(ready_tasks_);
+        }
+        const bool sources_only = ready_tasks_.empty() && !preferred && !due;
+        // Sample before visiting any task. A wake can publish a message for
+        // an earlier PID, which must remain visible to the following batch.
+        const bool mach_changed =
+            shared_->mach_queue_generation_snapshot() != waits_.observed.mach;
+        if (realtime_pacer_ && (scan_all || periodic || !coalesce || mach_changed)) {
+            const std::lock_guard lock { shared_->mach_mutex };
+            const Arm64WaitIndex::Snapshot snapshot {
+                shared_->guest_io_event_generation_snapshot(),
+                shared_->mach_queue_generation_snapshot(),
+                shared_->kevent_notifications ? shared_->kevent_notifications->generation() : 0,
+                shared_->guest_file_generation_registry->mutation_generation()
+            };
+            if (scan_all) {
+                waits_.observed = snapshot;
+                waits_.registered.clear();
+            } else {
+                waits_.collect(snapshot, shared_->mach_queue_generation, periodic, ready_tasks_);
             }
-            gles_waiting_tasks_.erase(graphics, gles_waiting_tasks_.end());
-            if (next_wait_poll_) {
-                // When many tasks have waiters, a fixed period can spend most
-                // of the main thread scanning them. Budget roughly one eighth
-                // of busy time for full scans, with a 1 ms polling ceiling.
-                // Idle, input, and targeted Mach wakeups still bypass this gate.
-                using namespace std::chrono;
-                const auto cost = duration_cast<microseconds>(steady_clock::now() - poll_started);
-                *next_wait_poll_ = poll_started +
-                    std::clamp(cost * 8, microseconds { 250 }, microseconds { 1000 });
-            }
+        }
+        if (scan_all) {
+            next_wait_refresh_ = now + std::chrono::milliseconds { 64 };
+            for (auto& [pid, process] : processes_)
+                wake_process(pid, *process, timestamp, false);
             return;
         }
-
-        const auto wake_target = [&](std::uint32_t task) {
-            if (const auto process = processes_.find(task); process != processes_.end())
-                wake_process(process->first, *process->second, timestamp, true);
-        };
+        if (due) {
+            for (auto pid : waits_.deadlines.keys_due(timestamp))
+                ready_tasks_.push_back(pid);
+        }
         if (preferred)
-            wake_target(preferred->process);
-        for (const auto task : ready_mach_receive_tasks_) {
-            if (!preferred || task != preferred->process)
-                wake_target(task);
+            ready_tasks_.push_back(preferred->process);
+        if (ready_tasks_.size() > 1) {
+            std::ranges::sort(ready_tasks_);
+            const auto duplicate = std::ranges::unique(ready_tasks_);
+            ready_tasks_.erase(duplicate.begin(), duplicate.end());
+        }
+        for (const auto task : ready_tasks_) {
+            if (const auto process = processes_.find(task); process != processes_.end())
+                wake_process(task, *process->second, timestamp, sources_only);
         }
     }
 
@@ -699,7 +708,7 @@ namespace {
 
     void Arm64Session::wake_file_sync()
     {
-        while (const auto wake = file_sync_->take_completion()) {
+        while (const auto wake = file_sync_.take_completion()) {
             const XnuThreadId thread { wake->pid, wake->slot };
             const auto scheduled = scheduler_.info(thread);
             if (!scheduled || scheduled->state != XnuThreadState::Waiting)
@@ -712,12 +721,13 @@ namespace {
     }
 
     void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
-        std::uint64_t timestamp, bool check_graphics)
+        std::uint64_t timestamp, bool sources_only)
     {
-        if (check_graphics && process.gles.has_pending_host_call() &&
+        const Arm64PollSample sample { &Arm64PerfStats::waiter_collection };
+        if (!realtime_pacer_ && process.gles.has_pending_host_call() &&
             !poll_host_graphics(pid, process))
             std::erase(gles_waiting_tasks_, pid);
-        for (const auto& wake : process.kernel->collect_ready_threads(timestamp)) {
+        for (const auto& wake : process.kernel->collect_ready_threads(timestamp, sources_only)) {
             const XnuThreadId thread { pid, wake.slot };
             if (!scheduler_.contains(thread))
                 continue;
@@ -731,6 +741,9 @@ namespace {
             else
                 process.threads.add(*start);
         }
+        if (realtime_pacer_)
+            waits_.update(pid, process.kernel->wait_sources(),
+                process.kernel->next_thread_deadline());
     }
 
     void Arm64Session::clear_cpu_limits(std::uint32_t pid)
@@ -846,14 +859,15 @@ namespace {
         };
         if (options_.network != HostNetworkPolicy::Isolated)
             HostSocketEvents::instance().set_wake(wake_frontend);
-        if (file_sync_ && (display_presenter_ || control_))
-            file_sync_->set_wake(wake_frontend);
+        if (display_presenter_ || control_)
+            file_sync_.set_wake(wake_frontend);
     }
 
     void Arm64Session::present_frame()
     {
         if (!pending_frame_)
             return;
+        next_input_ = {};
         const Arm64Timer present { Arm64Phase::Present };
         const bool refresh = pending_frame_->panel_refresh;
         if (options_.frame_output) {
@@ -997,7 +1011,16 @@ namespace {
 
     std::vector<LiveControlCommand> Arm64Session::poll_input()
     {
+        if (realtime_pacer_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_input_ && scheduler_.runnable_count() &&
+                touch_scheduler_.next_deadline().value_or(next_input_) > now &&
+                button_scheduler_.next_deadline().value_or(next_input_) > now)
+                return {};
+            next_input_ = now + std::chrono::microseconds { 900 };
+        }
         const Arm64Timer poll { Arm64Phase::Poll };
+        const Arm64PollSample sample { &Arm64PerfStats::input_poll };
         if (display_presenter_ && !display_presenter_->poll_events()) {
             control_quit_ = true;
             return {};
@@ -1026,23 +1049,27 @@ namespace {
         const bool control_open = control_ && !control_->closed();
         const auto graphics_epoch = gles_completion_generation();
         const bool graphics_wait = scheduler_.host_await_count() != 0;
-        const auto file_epoch = file_sync_ ? file_sync_->generation() : 0;
-        if (graphics_wait || (file_sync_ && file_sync_->pending())) {
+        const auto file_epoch = file_sync_.generation();
+        if (graphics_wait || file_sync_.pending()) {
             wake_threads();
-            if (scheduler_.runnable_count() || has_pending_mach_receive_wakes())
+            if (scheduler_.runnable_count() || has_pending_task_wakes())
                 return true;
         }
-        const bool host_socket_wait = std::ranges::any_of(processes_,
-            [](const auto& entry) {
-                return entry.second->kernel->has_pending_host_socket_io();
-            });
-        const bool file_wait = file_sync_ && file_sync_->pending();
+        const bool file_wait = file_sync_.pending();
         if (!guest_deadline && !control_open && !display_presenter_ &&
             touch_scheduler_.empty() && button_scheduler_.empty() &&
-            !host_socket_wait && !graphics_wait && !file_wait)
+            !graphics_wait && !file_wait &&
+            !std::ranges::any_of(processes_, [](const auto& entry) {
+                return entry.second->kernel->has_pending_host_socket_io();
+            }))
             return false;
         const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
+        if (realtime_pacer_) {
+            deadline = std::min(deadline, next_wait_refresh_);
+            if (waits_.host_count)
+                deadline = std::min(deadline, *next_wait_poll_);
+        }
         if (const auto touch = touch_scheduler_.next_deadline())
             deadline = std::min(deadline, *touch);
         if (const auto button = button_scheduler_.next_deadline())
@@ -1079,7 +1106,7 @@ namespace {
                 // registration changes the generation, and a later one wakes the
                 // selected frontend through its event queue or pipe.
                 if (gles_completion_generation() == graphics_epoch &&
-                    (!file_wait || file_sync_->generation() == file_epoch)) {
+                    (!file_wait || file_sync_.generation() == file_epoch)) {
                     if (control_open)
                         control_->wait_for(duration);
                     else if (!display_presenter_->wait_for_event(duration))
@@ -1088,12 +1115,12 @@ namespace {
                 set_gles_completion_wake({ });
             } else if (file_wait) {
                 if (graphics_wait) {
-                    set_gles_completion_wake([files = &*file_sync_] {
+                    set_gles_completion_wake([files = &file_sync_] {
                         files->notify_host_activity();
                     });
                 }
                 if (!graphics_wait || gles_completion_generation() == graphics_epoch)
-                    file_sync_->wait(file_epoch, duration);
+                    file_sync_.wait(file_epoch, duration);
                 if (graphics_wait)
                     set_gles_completion_wake({ });
             } else if (graphics_wait) {
@@ -1158,7 +1185,7 @@ namespace {
         wake_threads();
         // Finishing a blocked send can select a receive for a process the
         // sweep already visited. Service it on the next loop before sleeping.
-        if (scheduler_.runnable_count() != 0 || has_pending_mach_receive_wakes())
+        if (scheduler_.runnable_count() != 0 || has_pending_task_wakes())
             return true;
 
         std::optional<std::uint64_t> earliest_counter;
@@ -1184,9 +1211,14 @@ namespace {
         if (const auto scan = kernel_network::next_arm64_wifi_scan_deadline(*shared_))
             consider_counter(VirtualClock::scale_ticks(
                 *scan, nanoseconds_per_second, counter_frequency, true));
-        for (const auto& [pid, process] : processes_) {
-            if (const auto deadline = process->kernel->next_thread_deadline())
+        if (realtime_pacer_) {
+            if (const auto deadline = waits_.deadlines.next_deadline())
                 consider_counter(*deadline);
+        } else {
+            for (const auto& [pid, process] : processes_) {
+                if (const auto deadline = process->kernel->next_thread_deadline())
+                    consider_counter(*deadline);
+            }
         }
         std::optional<std::uint64_t> earliest;
         if (earliest_counter)
@@ -1323,8 +1355,8 @@ namespace {
     void Arm64Session::retire_exited_process(
         std::uint32_t pid, Arm64Process& process)
     {
-        if (file_sync_)
-            file_sync_->abandon(pid);
+        file_sync_.abandon(pid);
+        waits_.update(pid, {}, std::nullopt);
         std::erase(gles_waiting_tasks_, pid);
         auto& kernel = *process.kernel;
         process.gles.flush_shared_publications();
@@ -1388,8 +1420,8 @@ namespace {
         const auto error = parent.kernel->prepare_exec(request);
         if (error != 0)
             return error;
-        if (file_sync_)
-            file_sync_->abandon(caller.process);
+        file_sync_.abandon(caller.process);
+        waits_.update(caller.process, {}, std::nullopt);
         parent.public_api.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
@@ -1453,11 +1485,21 @@ namespace {
             options_.ticks ? std::min(slice_limit, *options_.ticks - progress.ticks)
                            : slice_limit;
         // Deterministic execution keeps every original scheduling boundary.
-        const bool continue_gles = realtime_pacer_ && next_wait_poll_ && !progress.preferred;
-        const auto local_deadline = continue_gles
-            ? std::min(*next_wait_poll_, std::chrono::steady_clock::now() + slice_local_gl_window)
-            : std::chrono::steady_clock::time_point {};
+        const bool allow_local = realtime_pacer_ && !progress.preferred;
+        auto local_deadline = std::chrono::steady_clock::time_point {};
+        if (allow_local) {
+            local_deadline = std::min({ *next_wait_poll_, next_input_, next_device_,
+                std::chrono::steady_clock::now() + slice_local_window });
+            if (const auto touch = touch_scheduler_.next_deadline())
+                local_deadline = std::min(local_deadline, *touch);
+            if (const auto button = button_scheduler_.next_deadline())
+                local_deadline = std::min(local_deadline, *button);
+            if (const auto deadline = waits_.deadlines.next_deadline())
+                local_deadline = std::min(local_deadline,
+                    realtime_pacer_->host_deadline_for(counter_nanoseconds(*deadline)));
+        }
         unsigned local_calls = 0;
+        unsigned local_gl = 0;
         const auto run = [&](std::uint64_t remaining, std::uint64_t lane_origin) {
             kernel.prepare_signal_delivery(cpu);
             // Cpu64 consumes the one-shot fetch bypass on entry. Public HLE
@@ -1469,25 +1511,40 @@ namespace {
         };
         const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
             [&](std::uint32_t svc) {
-                if (!continue_gles || svc != Arm64HostGles::gateway_svc ||
-                    local_calls >= maximum_slice_local_gl_calls ||
-                    has_pending_mach_receive_wakes() || host_.stop_requested() ||
+                if (!allow_local || local_calls >= maximum_slice_local_calls ||
+                    has_pending_task_wakes() || host_.stop_requested() ||
                     (!gles_waiting_tasks_.empty() &&
                         gles_completion_generation() != observed_gles_completion_) ||
                     std::chrono::steady_clock::now() >= local_deadline ||
                     scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)
+                    return false;
+                if (svc == 0x80U) {
+                    // Direct register/time queries only. workq_kernreturn
+                    // (368) can park or restart a thread and must exit.
+                    const auto number = static_cast<std::int32_t>(state.x[16]);
+                    if (number != -3 && number != 20 && number != 24 && number != 25 &&
+                        number != 116 && number != 180 && number != 372)
+                        return false;
+                    const Arm64Timer timer { Arm64Phase::Svc };
+                    process.last_svc = SupervisorCall { number, svc, state.pc - 4U, slot };
+                    kernel.dispatch(cpu, svc);
+                    ++local_calls;
+                    return true;
+                }
+                if (svc != Arm64HostGles::gateway_svc)
                     return false;
                 const Arm64Timer local { Arm64Phase::OtherGl };
                 if (!process.gles.dispatch_slice_local(*process.memory, state,
                         svc, slot, *shared_->arm64_display))
                     return false;
                 ++local_calls;
+                ++local_gl;
                 return true;
             });
         if (arm64_perf) {
             ++arm64_perf->slices;
-            arm64_perf->local_gl += local_calls;
-            arm64_perf->samples[static_cast<unsigned>(Arm64Phase::OtherGl)].calls += local_calls;
+            arm64_perf->local_gl += local_gl;
+            arm64_perf->samples[static_cast<unsigned>(Arm64Phase::OtherGl)].calls += local_gl;
             arm64_perf->faults += result.fault.has_value();
         }
         progress.ticks += consumed;
@@ -1536,7 +1593,7 @@ namespace {
                     .thread = slot,
                 };
                 kernel.dispatch(cpu, *result.svc,
-                    file_sync_ ? &*file_sync_ : nullptr);
+                    &file_sync_);
                 if ((bsd_selector == shared_region_map_and_slide ||
                         bsd_selector == shared_region_check) &&
                     (state.pstate & carry_flag) == 0) {
@@ -1545,6 +1602,8 @@ namespace {
                         install_gles(process, *slide);
                     }
                 }
+                if (realtime_pacer_ && (number == -31 || number == -32 || number == -93))
+                    next_device_ = {};
                 progress.shutdown = kernel.take_shutdown_request();
                 present_frame();
                 if (const auto started = kernel.take_started_thread())
@@ -1555,6 +1614,12 @@ namespace {
                 thread_blocked |= fork_request == Arm64ForkKind::Vfork;
                 request = kernel.take_process_request();
                 schedule_request = kernel.take_scheduler_request();
+                // Blocking calls install a new wait. Nonblocking Mach traps
+                // publish completions through the target list or IPC journal.
+                // BSD calls can also change another thread's descriptors.
+                if (realtime_pacer_ && !kernel.exited() &&
+                    (thread_blocked || thread_exited || number >= 0))
+                    waits_.update(pid, kernel.wait_sources(), kernel.next_thread_deadline());
             }
         }
         const auto terminate = thread_exited || kernel.exited();
@@ -1596,8 +1661,8 @@ namespace {
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
         if (thread_exited) {
-            if (file_sync_ && file_sync_->pending())
-                file_sync_->abandon_thread(pid, slot);
+            if (file_sync_.pending())
+                file_sync_.abandon_thread(pid, slot);
             cpu_limits_.erase(slice.thread);
             process.gles.forget_thread(slot);
             if (process.public_api)
@@ -1620,6 +1685,10 @@ namespace {
                 auto& task = *recipient->second;
                 task.kernel->post_process_signal(
                     signal->number, pid, signal->target_thread);
+                if (realtime_pacer_ && !task.kernel->exited()) {
+                    const std::lock_guard lock { shared_->mach_mutex };
+                    pending_task_wakes_->note(target);
+                }
                 if (target != pid && task.kernel->exited())
                     retire_exited_process(target, task);
             }
@@ -1650,17 +1719,15 @@ namespace {
     {
         struct CompletionWake {
             bool host_sockets;
-            Arm64FileSync* file_sync;
+            Arm64FileSync& file_sync;
             ~CompletionWake()
             {
-                if (file_sync)
-                    file_sync->set_wake({ });
+                file_sync.set_wake({ });
                 if (host_sockets)
                     HostSocketEvents::instance().set_wake({ });
                 set_gles_completion_wake({ });
             }
-        } completion_wake { options_.network != HostNetworkPolicy::Isolated,
-            file_sync_ ? &*file_sync_ : nullptr };
+        } completion_wake { options_.network != HostNetworkPolicy::Isolated, file_sync_ };
         register_host_io_wake();
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };

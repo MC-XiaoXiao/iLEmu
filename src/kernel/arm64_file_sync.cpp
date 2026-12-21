@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "kernel/arm64_file_sync.hpp"
+#include "foundation/darwin_errno.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -64,10 +65,13 @@ bool Arm64FileSync::submit(std::uint32_t pid, std::uint32_t slot,
         operation->slot = slot;
         operation->description = std::move(description);
         operation->completion = std::make_shared<std::atomic_uint32_t>(unfinished);
-        operation->host_call = [publication = publication_,
+        const auto writeback = capture_arm64_shared_writeback(
+            operation->description->host_descriptor());
+        operation->host_call = [publication = publication_, writeback,
                                    result = operation->completion,
                                    fd = operation->description->host_descriptor(), synchronize] {
-            const auto error = synchronize(fd);
+            const auto error = writeback && !writeback->finish(false)->succeeded()
+                ? darwin::error::io : synchronize(fd);
             publication->publish(*result, error);
         };
         // A blocked caller can retain one metadata-only admission.
@@ -97,9 +101,9 @@ void Arm64FileSync::start_front()
     } catch (const std::bad_alloc&) {
     } catch (const std::system_error&) {
     }
-    // No worker ticket was issued. Preserve durability and native errno.
-    front->error = 0;
-    front->host_call();
+    // Never turn worker exhaustion into a blocking call on the dispatcher.
+    publication_->publish(*front->completion,
+        front->error ? front->error : darwin::error::no_memory);
 }
 
 std::optional<Arm64FileSync::Completion> Arm64FileSync::take_completion()
@@ -123,12 +127,12 @@ std::optional<Arm64FileSync::Completion> Arm64FileSync::take_completion()
             queue_.retire_front();
             start_front();
         } else {
-            // Storage for FIFO promotion is unavailable. With the active
-            // FIFO empty, the oldest admission can safely execute inline.
+            // Promotion failed even with an empty FIFO.
             front = queue_.admission();
             queue_.retire_admission();
             if (!front->cancelled)
-                front->host_call();
+                publication_->publish(*static_cast<Operation&>(*front).completion,
+                    darwin::error::no_memory);
         }
         const auto& operation = static_cast<const Operation&>(*front);
         if (!operation.abandoned)

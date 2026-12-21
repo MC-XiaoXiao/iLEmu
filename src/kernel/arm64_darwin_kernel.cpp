@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/arm64_verified_code_cache.hpp"
 #include "bsd/filesystem/fsevents.hpp"
 #include "arm64_network_socket.hpp"
 #include "arm64_signal_context.hpp"
@@ -627,11 +628,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd, bool release_loc
         return { };
     }
     if (kqueues_.erase(fd) != 0U) {
+        if (release_locks && !kevent_waits_.empty()) {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            shared_state_->note_task_wait_locked(pid());
+        }
         shared_state_->note_io_event_transition();
         return { };
     }
-    if (console_fds_.erase(fd) != 0U)
+    if (console_fds_.erase(fd) != 0U) {
+        shared_state_->note_io_event_transition();
         return { };
+    }
     if (const auto file = files_.find(fd); file != files_.end()) {
         if (release_locks)
             release_record_locks(file->second.description->permanent_file_id());
@@ -923,7 +930,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         return file_protection(operation, args);
     if (operation == fcntl_command::preallocate)
         return preallocate_file(args);
-    if (operation == 51U) // F_FULLFSYNC
+    if (operation == 51U || operation == 85U) // F_FULLFSYNC / F_BARRIERFSYNC
         return sync_file(fd, file_sync);
     if (operation == fcntl_command::set_record_lock ||
         operation == fcntl_command::set_record_lock_wait)
@@ -1080,11 +1087,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
                         GuestVerifiedCodeFile { std::move(view), *start,
                             *start + verified->covered_bytes });
                     retained = record;
-                    auto& records = shared_state_->verified_code_files;
-                    constexpr std::size_t maximum_records = 64;
-                    if (records.size() >= maximum_records)
-                        records.erase(records.begin());
-                    records.emplace(*key, std::move(record));
+                    retain_verified_code(*shared_state_, *key, std::move(record));
                 }
             }
         }
@@ -2154,6 +2157,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return wait4(args);
     case 42: // pipe returns both descriptors in x0/x1
         return pipe();
+    case 187: // fdatasync
+        return sync_file(word(args[0]), file_sync, true);
+    case 408: // fsync_nocancel
     case 95: // fsync
         return sync_file(word(args[0]), file_sync);
     case 9: // link

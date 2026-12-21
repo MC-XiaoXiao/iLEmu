@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/arm64_wait_sources.hpp"
 
 #include "arm64_network_socket.hpp"
 #include "bsd/filesystem/fsevents.hpp"
@@ -53,6 +54,8 @@ struct Arm64DarwinKernel::Kqueue {
         bool has_cacheable_notes {};
         bool tracks_mach {};
         bool tracks_notifications {};
+        bool tracks_vnode {};
+        std::uint64_t file_generation {};
         bool tracks_guest_io {};
         std::uint32_t pid {};
         std::uint64_t mach_generation {};
@@ -67,6 +70,8 @@ struct Arm64DarwinKernel::Kqueue {
         {
             if (!valid || pid != task ||
                 (timer_deadline && now_ns >= *timer_deadline) ||
+                (tracks_vnode && file_generation !=
+                    shared.guest_file_generation_registry->mutation_generation()) ||
                 (tracks_guest_io && guest_io_generation !=
                     shared.guest_io_event_generation_snapshot()) ||
                 (tracks_notifications && (!shared.kevent_notifications ||
@@ -86,6 +91,8 @@ struct Arm64DarwinKernel::Kqueue {
             valid = false;
             tracks_mach = false;
             tracks_notifications = false;
+            tracks_vnode = false;
+            file_generation = shared.guest_file_generation_registry->mutation_generation();
             tracks_guest_io = false;
             pid = task;
             mach_generation = shared.mach_queue_generation_snapshot();
@@ -260,8 +267,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         return ReturnValue::failure(error::invalid_argument);
     kqueue.wire_format = format;
     auto& notes = kqueue.registrations;
-    if (!changes.empty())
+    if (!changes.empty()) {
         kqueue.negative.valid = false;
+        // A trigger or timer change can also affect a parent queue or select.
+        if (!kevent_waits_.empty() || !select_waits_.empty())
+            shared_state_->note_task_wait_locked(pid());
+    }
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
         const auto ident = static_cast<std::uint32_t>(event.ident);
@@ -424,9 +435,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             default:
                 return error::invalid_argument;
             }
-            if (update.filter != filter_read && update.filter != filter_write &&
-                update.filter != filter_vnode)
-                kqueue.negative.has_cacheable_notes = true;
+            // A read-only queue can consist entirely of guest sockets.
+            // The scan records genuinely dynamic descriptors separately.
+            kqueue.negative.has_cacheable_notes = true;
             kqueue.may_have_timers |= update.timer.has_value();
             kqueue.may_watch_queues |= static_cast<bool>(update.watched_queue);
             if (note == notes.end()) {
@@ -745,6 +756,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                         remember_dynamic();
                     }
                     break;
+                case filter_vnode:
+                    negative.tracks_vnode = true;
+                    break;
                 case filter_process:
                 case filter_signal:
                 case filter_filesystem:
@@ -999,6 +1013,52 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::collect_select(
         }
     }
     return ReturnValue { .first = count };
+}
+
+Arm64WaitSources Arm64DarwinKernel::wait_sources() const
+{
+    Arm64WaitSources sources;
+    sources.host = pthread_runtime_.has_pending_workitems() ||
+        !socket_connect_waits_.empty() ||
+        std::ranges::any_of(socket_read_waits_,
+            [](const auto& entry) { return entry.second.socket->host != nullptr; });
+    sources.guest_io = !fsevent_read_waits_.empty() || !socket_read_waits_.empty() ||
+        !socket_message_waits_.empty() || !socket_accept_waits_.empty() ||
+        !file_lock_waits_.empty() || !record_lock_waits_.empty() ||
+        !child_waits_.empty() || !signal_suspends_.empty();
+    sources.mach_send = !mach_send_waits_.empty();
+    const auto watch = [&](const auto& queue) {
+        if (!queue || !queue->negative.valid || queue->negative.pid != pid()) {
+            sources.host = true;
+            return;
+        }
+        const auto& scan = queue->negative;
+        sources.host |= !scan.dynamic_notes.empty();
+        sources.guest_io |= scan.tracks_guest_io;
+        sources.notifications |= scan.tracks_notifications;
+        sources.vnode |= scan.tracks_vnode;
+        sources.ports |= scan.mach_dependencies;
+    };
+    for (const auto& [slot, wait] : kevent_waits_)
+        watch(wait.queue.lock());
+    for (const auto& [slot, wait] : select_waits_) {
+        for (std::size_t word = 0; word < (wait.descriptors + 31U) / 32U; ++word) {
+            auto bits = wait.requested[0][word] | wait.requested[1][word] |
+                wait.requested[2][word];
+            while (bits) {
+                const auto fd = static_cast<int>(word * 32U) + std::countr_zero(bits);
+                bits &= bits - 1U;
+                sources.guest_io = true;
+                if (const auto queue = kqueues_.find(fd); queue != kqueues_.end())
+                    watch(queue->second);
+                else if (const auto socket = sockets_.find(fd); socket != sockets_.end())
+                    sources.host |= !socket_readiness_uses_guest_io(*socket->second.socket);
+                else if (const auto file = files_.find(fd); file != files_.end())
+                    sources.host |= !file->second.description->fsevent_watch();
+            }
+        }
+    }
+    return sources;
 }
 
 void Arm64DarwinKernel::collect_ready_kevents_locked(

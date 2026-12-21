@@ -108,6 +108,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
     if (!pthread_runtime_.request_dispatch_threads(
             count, priority, (encoded & overcommit) != 0, priority))
         return ReturnValue::failure(no_memory);
+    // Dispatch can request work without parking its caller. Start eligible
+    // workers at the slice boundary, before the session considers sleeping.
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    shared_state_->note_task_wait_locked(pid());
     return { };
 }
 

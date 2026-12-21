@@ -28,6 +28,7 @@ struct Arm64PerfStats {
     std::array<Sample, count> samples {};
     Arm64PerfEvents events {};
     std::uint64_t slices {}, local_gl {}, graphics_waits {}, file_waits {}, faults {};
+    Sample input_poll {}, waiter_collection {};
     Arm64Phase phase {};
     Clock::time_point since {};
 
@@ -42,6 +43,38 @@ struct Arm64PerfStats {
 // Never capture this pointer in a worker ticket. A continuation may outlive
 // the window that queued it, and is charged to the window in which it runs.
 inline thread_local Arm64PerfStats* arm64_perf {};
+
+// Input delivery can synchronously collect waiters. Do not count that
+// interval in both subcategories of the poll phase.
+class Arm64PollSample {
+public:
+    explicit Arm64PollSample(Arm64PerfStats::Sample Arm64PerfStats::*field)
+        : sample_(arm64_perf ? &(arm64_perf->*field) : nullptr)
+    {
+        if (sample_) {
+            start_ = Arm64PerfStats::Clock::now();
+            if (field == &Arm64PerfStats::input_poll) {
+                nested_ = &arm64_perf->waiter_collection;
+                before_ = nested_->time;
+            }
+        }
+    }
+    ~Arm64PollSample()
+    {
+        if (sample_) {
+            ++sample_->calls;
+            sample_->time += Arm64PerfStats::Clock::now() - start_;
+            if (nested_)
+                sample_->time -= nested_->time - before_;
+        }
+    }
+
+private:
+    Arm64PerfStats::Sample* sample_;
+    const Arm64PerfStats::Sample* nested_ {};
+    Arm64PerfStats::Clock::duration before_ {};
+    Arm64PerfStats::Clock::time_point start_;
+};
 
 class Arm64Timer {
 public:

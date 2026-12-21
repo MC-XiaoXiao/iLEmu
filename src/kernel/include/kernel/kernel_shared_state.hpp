@@ -1597,6 +1597,12 @@ struct KernelSharedState {
     std::map<std::uint32_t, AddressSpace64*> arm64_task_address_spaces;
     std::map<std::uint32_t, std::uint32_t> task_resume_port_pids;
     std::function<void(std::uint32_t, bool)> task_runnable_handler;
+    std::function<void(std::uint32_t)> task_wait_handler;
+    void note_task_wait_locked(std::uint32_t task)
+    {
+        if (task_wait_handler)
+            task_wait_handler(task);
+    }
     // XNU exposes itk_nself as a distinct, read-only task-name capability.
     // Keeping it separate prevents task_name_for_pid from accidentally
     // granting task-control MIG operations through an identity-only port.
@@ -1752,6 +1758,7 @@ struct KernelSharedState {
     // newly visible without enqueueing another message.
     void note_mach_queue_topology_change_locked(std::uint32_t object = 0U)
     {
+        mach_receive_waiters.topology_changed(object);
         // A known object's rights or membership change only invalidates
         // receivers of that object. Membership helpers also notify each set.
         // Keep the global generation for changes without a resolved object.

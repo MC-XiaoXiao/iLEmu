@@ -398,6 +398,10 @@ bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
                      queue_size, client.notification_port, bytes) ||
                  queued;
     }
+    // A nonempty IODataQueue coalesces Mach notifications. Its owner can
+    // still need a readiness check even without a new port generation.
+    if (queued)
+        state.note_task_wait_locked(pid);
     return queued;
 }
 

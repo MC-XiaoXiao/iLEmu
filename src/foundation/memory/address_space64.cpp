@@ -285,6 +285,11 @@ AddressSpace64::FileSyncResult AddressSpace64::synchronize_file_mappings(
         ? FileSyncResult::Success : FileSyncResult::IoError;
 }
 
+std::shared_ptr<SharedFileWriteback> capture_arm64_shared_writeback(int descriptor)
+{
+    return file_cache()->capture_shared_vnode(descriptor);
+}
+
 bool AddressSpace64::flush_shared_file_descriptor(int descriptor)
 {
     return file_cache()->flush_shared_vnode(descriptor);

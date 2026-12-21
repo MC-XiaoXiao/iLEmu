@@ -218,6 +218,8 @@ std::uint32_t Arm64DarwinKernel::mach_semaphore_trap(
     } else if (trap == 34U) {
         shared_state_->semaphore_wakeups.insert(
             semaphore.waiters.begin(), semaphore.waiters.end());
+        for (const auto& waiter : semaphore.waiters)
+            shared_state_->note_task_wait_locked(waiter.first);
         semaphore.waiters.clear();
         semaphore.count = 0;
     } else {
@@ -238,6 +240,7 @@ std::uint32_t Arm64DarwinKernel::mach_semaphore_trap(
         if (waiter == semaphore.waiters.end())
             return kern_not_waiting;
         shared_state_->semaphore_wakeups.insert(*waiter);
+        shared_state_->note_task_wait_locked(waiter->first);
         semaphore.waiters.erase(waiter);
     }
     shared_state_->note_io_event_transition();
@@ -375,7 +378,7 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 }
 
 std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
-    std::uint64_t now)
+    std::uint64_t now, bool sources_only)
 {
     const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::vector<Arm64ThreadWake> ready;
@@ -389,6 +392,29 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
                 policy.darwin_backgrounded() || !policy.importance()->boosted());
         }
     }
+    // An indexed I/O probe has neither a direct completion nor a due
+    // deadline. A granted Mach send can transition straight into receive.
+    if (!sources_only)
+        collect_direct_waits_locked(now, ready);
+    if (!sources_only || !mach_send_waits_.empty())
+        collect_ready_mach_messages_locked(now, ready);
+    collect_ready_kevents_locked(now, ready);
+    collect_ready_fsevents(ready);
+    collect_ready_socket_reads(ready);
+    collect_ready_socket_connects(ready);
+    collect_ready_socket_messages(ready);
+    collect_ready_socket_accepts(ready);
+    collect_ready_file_locks(ready);
+    collect_ready_child_waits_locked(ready);
+    if (!sources_only)
+        collect_ready_psynch_waits(now, ready);
+    collect_ready_signal_suspends(ready);
+    return ready;
+}
+
+void Arm64DarwinKernel::collect_direct_waits_locked(
+    std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
+{
     expire_workqueue_idle_locked(now);
     for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {
         const auto& [slot, wait] = *entry;
@@ -429,18 +455,6 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         }
         entry = semaphore_waits_.erase(entry);
     }
-    collect_ready_mach_messages_locked(now, ready);
-    collect_ready_kevents_locked(now, ready);
-    collect_ready_fsevents(ready);
-    collect_ready_socket_reads(ready);
-    collect_ready_socket_connects(ready);
-    collect_ready_socket_messages(ready);
-    collect_ready_socket_accepts(ready);
-    collect_ready_file_locks(ready);
-    collect_ready_child_waits_locked(ready);
-    collect_ready_psynch_waits(now, ready);
-    collect_ready_signal_suspends(ready);
-    return ready;
 }
 
 void Arm64DarwinKernel::clear_semaphore_waits()

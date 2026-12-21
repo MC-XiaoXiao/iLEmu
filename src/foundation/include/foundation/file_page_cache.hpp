@@ -697,6 +697,7 @@ public:
     [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
+    [[nodiscard]] std::shared_ptr<SharedFileWriteback> capture_shared_vnode(int descriptor);
     [[nodiscard]] bool flush_shared_vnode(int file_descriptor,
         std::uint64_t begin = 0, std::uint64_t end = UINT64_MAX, bool synchronous = false);
     void reflect_shared_vnode_truncate(int file_descriptor, std::uint64_t size);

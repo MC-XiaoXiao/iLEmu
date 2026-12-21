@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // Exercise LP64 workqueue requests and thread-context reuse without firmware.
 #include "arm64_thread_contexts.hpp"
+#include "arm64_wait_index.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
@@ -15,8 +16,57 @@
 
 using namespace ilemu;
 
+static void check_wait_index()
+{
+    runtime_detail::Arm64WaitIndex waits;
+    waits.update(1, { .host = true }, 50);
+    waits.update(2, {}, 25);
+    waits.update(3, {}, {});
+    assert(waits.sources.size() == 1 && waits.sources.contains(1));
+    assert(waits.deadlines.keys_due(24).empty());
+    assert(waits.deadlines.keys_due(25) == std::vector<std::uint32_t> { 2 });
+    waits.update(2, {}, 90);
+    assert(waits.deadlines.next_deadline() == 50);
+    waits.update(1, {}, {});
+    assert(!waits.host_count && waits.sources.empty() && waits.deadlines.next_deadline() == 90);
+
+    Arm64WaitSources::Generation queues;
+    std::vector<std::uint32_t> ready;
+    auto collect = [&] {
+        ready.clear();
+        waits.collect({ 1, queues.snapshot(), 1, 1 }, queues, false, ready);
+    };
+    collect();
+    assert(ready.empty());
+    Arm64WaitSources watcher;
+    Arm64WaitSources::Generation::add_dependency(watcher.ports, 123);
+    waits.update(4, watcher, {});
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    queues.note_enqueue(124);
+    collect();
+    assert(ready.empty());
+    queues.note_enqueue(123);
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    // A second publication during wake processing belongs to the next batch.
+    queues.note_enqueue(123);
+    waits.update(4, watcher, {});
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    collect();
+    assert(ready.empty());
+    waits.update(4, { .guest_io = true }, {});
+    collect();
+    assert(ready == std::vector<std::uint32_t> { 4 });
+    ready.clear();
+    waits.collect({ 2, queues.snapshot(), 1, 1 }, queues, false, ready);
+    assert(ready == std::vector<std::uint32_t> { 4 });
+}
+
 int main()
 {
+    check_wait_index();
     namespace sched = xnu::scheduler;
     constexpr std::uint32_t set_priority = 96;
     constexpr std::uint32_t create_pthread = 360;
@@ -71,7 +121,11 @@ int main()
     set_nice(-8);
 
     const auto request = [&](std::uint32_t priority) {
+        std::optional<std::uint32_t> target;
+        shared->task_wait_handler = [&](auto task) { target = task; };
         assert(call(workqueue_return, { request_dispatch_threads, 0, 1, priority }) == 0);
+        shared->task_wait_handler = {};
+        assert(target == pid && !kernel.take_thread_block());
         const auto start = kernel.take_workqueue_start(scheduler);
         assert(start && start->state.pc == trampoline);
         assert((start->state.x[4] & 0xffffU) == priority);

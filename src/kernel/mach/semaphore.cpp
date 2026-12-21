@@ -62,6 +62,7 @@ mach_support::signal_one_semaphore_locked(KernelSharedState& state,
     if (!semaphore.waiters.empty()) {
         const auto waiter = semaphore.waiters.front();
         state.semaphore_wakeups.insert(waiter);
+        state.note_task_wait_locked(waiter.first);
         semaphore.waiters.pop_front();
         return waiter;
     }

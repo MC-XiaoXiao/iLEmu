@@ -4,6 +4,7 @@
 #include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/arm64_wait_sources.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_process_policy_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -238,7 +239,20 @@ void check_error_paths(Fixture& f)
 
     require(f.receiver.receive(port.name, 0) == 0 && f.receiver.kernel->take_thread_block(),
         "block a direct receive");
+    std::vector<std::uint32_t> targets;
+    auto& waiters = f.shared->mach_receive_waiters;
+    waiters.set_completion_handler([&](auto pid) { targets.push_back(pid); });
+    waiters.topology_changed(port.object + 1);
+    require(targets.empty() && !f.receiver.kernel->wait_sources(),
+        "unrelated port does not trigger or poll a direct receiver");
+    waiters.topology_changed(port.object);
+    require(targets == std::vector { f.receiver.kernel->pid() }, "targeted port change");
+    targets.clear();
     require(f.sender.send(port.send_name) == 0 && task.boosted(), "direct handoff holds assertion");
+    require(targets == std::vector { f.receiver.kernel->pid() }, "targeted Mach completion");
+    waiters.set_completion_handler({});
+    require(f.receiver.kernel->collect_ready_threads(f.receiver.cpu.counter_ticks(), true).empty(),
+        "an unrelated I/O probe leaves a direct handoff for its targeted wake");
     const auto ready = f.receiver.kernel->collect_ready_threads(f.receiver.cpu.counter_ticks());
     require(ready.size() == 1 && ready[0].x0 == 0 && f.receiver.message_raised(),
         "direct handoff exports its legacy token at actual receive");

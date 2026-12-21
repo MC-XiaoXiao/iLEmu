@@ -5,6 +5,7 @@
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_file_sync.hpp"
+#include "kernel/arm64_verified_code_cache.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
@@ -235,6 +236,17 @@ extern "C" int __wrap_fsync(int fd)
 int main()
 {
     Fixture f;
+    // Simulate signature churn with the largest image first in vnode order.
+    const KernelSharedState::VerifiedCodeKey cache { { .inode = 1, .file_size = 1U << 28 }, {} };
+    retain_verified_code(*f.shared, cache, {});
+    for (unsigned i = 2; i < 130; ++i)
+        retain_verified_code(*f.shared, { { .inode = i, .file_size = 4096 }, {} }, {});
+    require(f.shared->verified_code_files.size() == 64 &&
+        f.shared->verified_code_files.contains(cache), "F_ADDFILESIGS retains large shared image");
+    auto changed = cache;
+    ++changed.first.changed_nanoseconds;
+    require(!f.shared->verified_code_files.contains(changed), "changed vnode requires revalidation");
+    f.shared->verified_code_files.clear();
     unsigned operation = 1;
     const auto op95 = std::array<std::uint32_t, 3> { 95, 92, 406 };
     std::atomic_uint wake_events { };
@@ -303,6 +315,9 @@ int main()
 
     require(f.call(0, 92, { fd, 51, 0 }).blocked, "F_FULLFSYNC parks through fcntl");
     native.wait_entry(operation);
+    require(native.last_thread != std::this_thread::get_id() && !f.sync.take_completion(),
+        "F_FULLFSYNC is still pending on worker");
+    f.marker(1);
     operation = f.release_and_wait(operation, EIO);
     require(f.pop_completion().error == darwin::error::io, "native EIO translated");
     f.expect_registers(0, darwin::error::io);
@@ -313,6 +328,18 @@ int main()
     f.expect_registers(0, darwin::error::interrupted);
     require(wake_events.load(std::memory_order_relaxed) + 1 == operation,
         "frontend gets one wake per real result");
+
+    require(f.call(0, 92, { fd, 85 }).blocked, "F_BARRIERFSYNC parks issuer");
+    native.wait_entry(operation);
+    f.marker(1);
+    operation = f.release_and_wait(operation);
+    require(f.pop_completion().slot == 0, "barrier wakes issuer");
+    f.expect_registers(0, 0);
+    const auto epoch = f.sync.generation();
+    require(f.call(0, 187, { fd }).blocked, "fdatasync parks issuer");
+    f.sync.wait(epoch, 3s);
+    require(f.pop_completion().slot == 0, "fdatasync wakes issuer");
+    f.expect_registers(0, 0);
 
     // The synchronous control calls the same native ABI on the caller.
     native.release(operation);

@@ -62,6 +62,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
     const auto notify = [&](const auto& outcome) {
         if (!outcome.woken_threads.empty()) {
             const std::scoped_lock lock { shared_state_->mach_mutex };
+            for (const auto& thread : outcome.woken_threads)
+                shared_state_->note_task_wait_locked(thread.process_id);
             shared_state_->note_io_event_transition();
         }
         return ReturnValue { outcome.result };

@@ -2597,6 +2597,20 @@ std::vector<std::shared_ptr<GuestPageBacking>> FilePageCache::shared_vnode_pages
     return result;
 }
 
+std::shared_ptr<SharedFileWriteback> FilePageCache::capture_shared_vnode(int descriptor)
+{
+    std::shared_ptr<SharedFileWriteback> writeback;
+    for (const auto& page : shared_vnode_pages(descriptor, 0)) {
+        if (page->shared_write_generation() == 0)
+            continue;
+        if (!writeback)
+            writeback = std::make_shared<SharedFileWriteback>();
+        const auto lock = page->lock_instruction_read();
+        writeback->append(page);
+    }
+    return writeback;
+}
+
 bool FilePageCache::flush_shared_vnode(int descriptor,
     std::uint64_t begin, std::uint64_t end, bool synchronous)
 {

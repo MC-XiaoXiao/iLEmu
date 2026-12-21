@@ -41,6 +41,7 @@ class Output;
 class XnuScheduler;
 struct KernelSharedState;
 struct Arm64SocketDescription;
+struct Arm64WaitSources;
 struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
@@ -121,9 +122,12 @@ public:
     [[nodiscard]] bool gpu_denied() const noexcept;
     [[nodiscard]] std::optional<Arm64ThreadSchedule>
     take_scheduler_request() noexcept;
+    // Mach receives publish a targeted completion and clock waits have
+    // indexed deadlines. Other sources still require periodic readiness tests.
+    [[nodiscard]] Arm64WaitSources wait_sources() const;
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
-        std::uint64_t now);
+        std::uint64_t now, bool sources_only = false);
     [[nodiscard]] bool has_pending_host_socket_io() const;
     void inherit_signals_for_image(const Arm64DarwinKernel& caller,
         bool replace, const Arm64SpawnAttributes& attributes);
@@ -428,12 +432,14 @@ private:
         const SelectWait& wait, std::uint64_t now);
     [[nodiscard]] std::optional<bool> select_ready(int fd,
         SelectInterest interest, std::uint64_t now, std::uint32_t frequency);
+    void collect_direct_waits_locked(std::uint64_t now,
+        std::vector<Arm64ThreadWake>& ready);
     void collect_ready_kevents_locked(std::uint64_t now,
         std::vector<Arm64ThreadWake>& ready);
     [[nodiscard]] std::optional<std::uint64_t> next_kevent_deadline() const;
     void forget_kevent_descriptor(int fd);
     ReturnValue mutate_file(std::uint32_t number, const Arguments& args);
-    ReturnValue sync_file(int fd, Arm64FileSync* file_sync);
+    ReturnValue sync_file(int fd, Arm64FileSync* file_sync, bool data_only = false);
     // The caller holds the shared filesystem mutex.
     [[nodiscard]] bool writable_guest_path(
         const std::filesystem::path& host) const;

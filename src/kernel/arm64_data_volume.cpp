@@ -1893,7 +1893,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
-    int fd, Arm64FileSync* file_sync)
+    int fd, Arm64FileSync* file_sync, bool data_only)
 {
     const auto file = files_.find(fd);
     if (file == files_.end())
@@ -1904,17 +1904,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
     if (description->hfs_device_offset)
         return { };
     const auto host_fd = description->host_descriptor();
-    if (!memory_.flush_shared_file_descriptor(host_fd))
-        return ReturnValue::failure(error::io);
-
-    const auto synchronize = [](int descriptor) {
-        return ::fsync(descriptor) == 0 ? 0U : file_error();
-    };
-    if (host_fd >= 0 && file_sync &&
-        file_sync->submit(pid(), current_thread_slot_, description, synchronize)) {
+    if (host_fd < 0)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const Arm64FileSync::Synchronize synchronize = data_only
+        ? +[](int descriptor) {
+              return ::fdatasync(descriptor) == 0 ? 0U : file_error();
+          }
+        : +[](int descriptor) {
+              return ::fsync(descriptor) == 0 ? 0U : file_error();
+          };
+    if (file_sync) {
+        if (!file_sync->submit(pid(), current_thread_slot_, description, synchronize))
+            return ReturnValue::failure(error::no_memory);
         thread_blocked_ = true;
         return { };
     }
+    if (!memory_.flush_shared_file_descriptor(host_fd))
+        return ReturnValue::failure(error::io);
     const auto result = synchronize(host_fd);
     return result ? ReturnValue::failure(result) : ReturnValue { };
 }

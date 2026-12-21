@@ -53,6 +53,23 @@ public:
     {
         completion_handler_ = std::move(handler);
     }
+    // Rights destruction and port-set membership changes can invalidate
+    // a receive without posting a message. Recheck only affected tickets.
+    void topology_changed(std::uint32_t object)
+    {
+        if (!completion_handler_)
+            return;
+        const auto notify = [&](const auto& entries) {
+            for (const auto& [sequence, ticket] : entries)
+                completion_handler_(ticket->task);
+        };
+        if (!object) {
+            for (const auto& [name, entries] : waiting_)
+                notify(entries);
+        } else if (const auto it = waiting_.find(object); it != waiting_.end()) {
+            notify(it->second);
+        }
+    }
     void complete(Ticket& ticket, State state)
     {
         detach(ticket);
