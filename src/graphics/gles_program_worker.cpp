@@ -1456,6 +1456,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                 // A programmable draw can replace any fragment. Only the
                 // last successful full camera quad can authorize a refresh.
                 backend->camera.reset();
+                FrameWorkTimer timer { frame_work.draw_ns };
                 if (packet->shared_target) {
                     const auto ok = backend->renderer->draw_shared_target(
                         packet->frame, packet->target, packet->draw,

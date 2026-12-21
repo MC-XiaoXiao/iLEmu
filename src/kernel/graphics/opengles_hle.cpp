@@ -943,26 +943,6 @@ struct OpenGlesHle::VertexInputs {
         } catch (const std::bad_alloc&) {
             return false;
         }
-        if (performance_counters().display_window_active()) {
-            // Compare bytes already validated and copied for the live draw.
-            // Never infer immutability from guest addresses alone.
-            struct Prior {
-                const AddressSpace* memory {};
-                std::uint64_t address {};
-                std::size_t size {};
-                std::array<std::byte, 512> bytes {};
-            };
-            static thread_local Prior prior;
-            if (prior.memory == &memory && prior.address == address && prior.size == bytes.size()) {
-                ++frame_work.repeated;
-                if (!std::equal(bytes.begin(), bytes.end(), prior.bytes.begin()))
-                    ++frame_work.mutated;
-            }
-            prior.memory = &memory;
-            prior.address = address;
-            prior.size = bytes.size();
-            std::copy(bytes.begin(), bytes.end(), prior.bytes.begin());
-        }
         position.bytes = bytes;
         if (program.color_array.enabled)
             color.bytes = bytes.subspan(program.color_array.pointer - base.pointer);

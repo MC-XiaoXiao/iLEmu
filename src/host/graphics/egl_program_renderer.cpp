@@ -925,8 +925,23 @@ namespace {
             glBufferData(GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
                 GL_STREAM_DRAW);
-            for (GLuint index = 0; index < attribute_count_; ++index)
-                glDisableVertexAttribArray(index);
+            // This private context owns the default VAO. Keep its enable
+            // bits across draws, including partial draws that return early.
+            std::uint32_t arrays = 0;
+            for (const auto& attribute : draw.attributes) {
+                if (attribute.location >= attribute_count_)
+                    return false;
+                if (attribute.size && (!attribute.divisor || es3_.VertexAttribDivisor))
+                    arrays |= 1U << attribute.location;
+            }
+            for (auto changed = arrays ^ enabled_arrays_; changed; changed &= changed - 1) {
+                const auto index = static_cast<GLuint>(std::countr_zero(changed));
+                if (arrays & (1U << index))
+                    glEnableVertexAttribArray(index);
+                else
+                    glDisableVertexAttribArray(index);
+            }
+            enabled_arrays_ = arrays;
             const bool wide = !draw.indices_u32.empty();
             if (wide && !uint_indices_)
                 return false;
@@ -993,7 +1008,6 @@ namespace {
                             (offset + bytes.size() + 3U) & ~std::size_t { 3U };
                         continue;
                     }
-                    glEnableVertexAttribArray(location);
                     auto start = offset;
                     if (attribute.divisor) {
                         if (!instanced)
@@ -1768,6 +1782,8 @@ namespace {
         std::array<GLuint, gles_abi::uniform_bindings> uniform_buffers_ { };
         GLenum texture_format_ { GL_RGBA };
         Es3Functions es3_;
+        static_assert(gles_abi::maximum_vertex_attributes <= 32);
+        std::uint32_t enabled_arrays_ {};
         GLuint attribute_count_ { };
         int host_es_major_version_ { 2 };
         bool anisotropy_ { };

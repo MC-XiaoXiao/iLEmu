@@ -31,10 +31,11 @@ struct NativePeer {
 // Count native Darwin trap exits separately from local runner fast paths.
 // The display window owner consumes these only after all lanes have joined.
 struct NativeTrapCounts {
+    std::atomic_bool active {};
     std::array<std::atomic_uint32_t, 640> bins {};
     void record(std::uint32_t immediate, std::uint32_t ip)
     {
-        if (immediate == 0x80U && (ip < 512U || ip >= 0xffffff80U))
+        if (immediate == 0x80U && active.load(std::memory_order_relaxed) && (ip < 512U || ip >= 0xffffff80U))
             bins[ip < 512U ? ip : ip + 640U].fetch_add(1, std::memory_order_relaxed);
     }
     std::string consume()

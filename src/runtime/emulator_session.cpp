@@ -3974,6 +3974,8 @@ void EmulatorSession::run()
                                 native_process_runtime.begin_display_window();
                             frame_work.consume();
                             execution::native_traps.consume();
+                            frame_work_active.store(native_a32, std::memory_order_relaxed);
+                            execution::native_traps.active.store(native_a32, std::memory_order_relaxed);
                             // A formal no-content performance window must not
                             // fall back to the headless presenter's per-frame
                             // PNG writes. The first frame was already captured
@@ -4070,6 +4072,8 @@ void EmulatorSession::run()
                             frame_file_presenter->set_enabled(true);
                         report_tiered_statistics();
                         display_clock_window.reset();
+                        frame_work_active.store(false, std::memory_order_relaxed);
+                        execution::native_traps.active.store(false, std::memory_order_relaxed);
                         display_performance_window.reset();
                     }
                     break;

@@ -3113,7 +3113,7 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
     unsigned used = 0;
     for (const auto& call : std::span { register_calls_.calls }.first(count))
         used |= 1U << call.index;
-    for (unsigned i = 1; (used >> i) != 0; ++i) {
+    for (unsigned i = 1; i < register_calls_.capacity && (used >> i) != 0; ++i) {
         if (!(used & (1U << i)))
             continue;
         auto& batch = register_calls_;

@@ -142,6 +142,16 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     batch.calls[0].arguments[19] = 99;
     registry.replay_register_calls(cpu, 1, 1);
     assert(seen.back() == 77 && cpu.registers() == registers);
+    // Exercise the last guarded slot and promote its matrix ABI with it.
+    static_assert(batch.capacity == 32);
+    std::swap(batch.entries[0], batch.entries[30]);
+    std::swap(batch.stack_words[0], batch.stack_words[30]);
+    batch.calls[0].index = 30;
+    batch.calls.fill(batch.calls[0]);
+    const auto before = seen.size();
+    registry.replay_register_calls(cpu, 1, batch.capacity);
+    assert(seen.size() == before + 32 && batch.stack_words[0] == 8);
+    assert(batch.entries[0].address == pc && cpu.registers() == registers);
     registry.reset_mappings();
     assert(registry.register_calls_image_.empty());
     assert(!registry.register_calls(registry.registrations_.back(), 0, context));

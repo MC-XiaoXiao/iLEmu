@@ -2003,9 +2003,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 capabilities.maxImageExtent.height);
         }
 #if defined(__ANDROID__)
-        // Leave replaceable work in SDL instead of asking BufferQueue for
-        // an extra FIFO slot. WSI may still allocate more than requested.
-        auto image_count = std::max(capabilities.minImageCount, 2U);
+        // Keep one image available while FIFO presents the previous pair.
+        auto image_count = std::max(capabilities.minImageCount, 3U);
 #else
         auto image_count = capabilities.minImageCount + 1U;
 #endif

@@ -36,10 +36,12 @@
 #define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
-#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
+#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(32)
 #define ILEMU_A32_RECORD_WORDS 21U
-#define ILEMU_A32_MAX_WIDE_CALLS 6U
-#define ILEMU_A32_WIDE_RECORDS UINT32_C(0x80000000)
+static inline unsigned ilemu_a32_payload_words(unsigned code)
+{
+    return code == 8 ? 16 : code >= 4 ? code - 3 : code;
+}
 #define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)
 #define ILEMU_A32_REGISTER_REQUIRE_R0 UINT32_C(1)
 #define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
@@ -228,6 +230,7 @@ enum {
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
     ILEMU_A32_EXT_TIMEOFDAY_COPYOUT = 16,
     ILEMU_A32_EXT_CALL_INLINE = 512,
+    ILEMU_A32_EXT_COMPACT_CALLS = 1024,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -406,9 +409,9 @@ typedef struct {
  * second word (its address must be zero). Old helpers cannot match tagged
  * addresses. A matching register-only call returns through lr. Append each
  * completed slot index and r0..r3 to the RUN_GUARDED dirty page list,
- * then a uint32_t number of calls. If a stack offer matched, bit 31
- * of the count is set and every record includes 16 more words
- * (stack arguments or one uniform payload, zero padded). Empty entries are zero. All entries
+ * followed by exactly the payload words specified by its capture code.
+ * The final word holds record words in bits 31..16 and count in 15..0.
+ * EXT_COMPACT_CALLS replaces the legacy 16-entry capability. Empty entries are zero. All entries
  * expire at the next stop, including faults and timeouts.
  *
  * RUN_SVC_COPYOUT appends a single uint32_t to IlemuA32RunRequest.

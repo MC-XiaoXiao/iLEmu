@@ -10,6 +10,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 using ilemu::CpuThreadState;
 using namespace ilemu::execution;
@@ -511,6 +512,19 @@ int main(int argc, char** argv)
         const auto full = run();
         assert(full.reason == ILEMU_A32_JOURNAL_FULL && full.state.regs[15] == base);
         assert(calls.completed == calls.capacity);
+        static_assert(RegisterCallBatch::capacity == 32);
+        caller.registers[13] = data;
+        calls.entries[30] = std::exchange(calls.entries[3], {});
+        calls.stack_words[30] = 3;
+        assert(run().reason == ILEMU_A32_JOURNAL_FULL && calls.completed == 32);
+        for (const auto& call : calls.calls)
+            assert(call.index == 30 && call.arguments[6] == stack[2]);
+        calls.stack_words[30] = 8;
+        assert(run().reason == ILEMU_A32_JOURNAL_FULL && calls.completed == 32);
+        for (const auto& call : calls.calls)
+            assert(call.index == 30 && call.arguments[4] == data);
+        calls.stack_words[30] = 0;
+        std::puts("PASS 32 compact stack records and oversized matrix journal");
         // A journal preceding an infinite branch must accompany the timeout.
         sequence[1] = 0xeafffffe;
         std::memcpy(code.data(), sequence, sizeof(sequence));

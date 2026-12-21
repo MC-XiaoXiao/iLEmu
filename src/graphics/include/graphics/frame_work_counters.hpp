@@ -6,42 +6,56 @@
 #include <string>
 
 namespace ilemu {
+inline std::atomic_bool frame_work_active {};
+
+struct FrameWorkCount {
+    std::atomic_uint64_t value {};
+    void operator+=(std::uint64_t n)
+    {
+        if (frame_work_active.load(std::memory_order_relaxed))
+            value.fetch_add(n, std::memory_order_relaxed);
+    }
+    void operator++() { *this += 1; }
+};
+
 // Timings are inclusive. A worker command may itself capture or publish.
 struct FrameWorkTimer {
-    std::atomic_uint64_t& elapsed;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    FrameWorkCount& elapsed;
+    std::chrono::steady_clock::time_point start = frame_work_active.load(std::memory_order_relaxed)
+        ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
     ~FrameWorkTimer()
     {
+        if (start == std::chrono::steady_clock::time_point {})
+            return;
         const auto duration = std::chrono::steady_clock::now() - start;
-        elapsed.fetch_add(static_cast<std::uint64_t>(
+        elapsed.value.fetch_add(static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()),
             std::memory_order_relaxed);
     }
 };
 
 struct FrameWorkCounters {
-    std::atomic_uint64_t touch_samples {}, touch_delay_us {}, sample_pool_hits {};
-    std::atomic_uint64_t worker_ns {}, capture_ns {}, publish_ns {};
-    std::atomic_uint64_t clear_imports {}, deferred {}, repeated {}, mutated {};
-    std::atomic_uint64_t commands {}, captures {}, publishes {}, reused {}, sampled_hits {};
-    std::atomic_uint64_t elements {}, client_indices {}, client_attributes {}, uniforms {};
-    std::atomic_uint64_t enabled {}, disabled {}, missed_periods {}, client_turns {}, panel_turns {};
+    FrameWorkCount touch_samples {}, touch_delay_us {}, sample_pool_hits {};
+    FrameWorkCount worker_ns {}, draw_ns {}, capture_ns {}, publish_ns {};
+    FrameWorkCount clear_imports {}, deferred {};
+    FrameWorkCount commands {}, captures {}, publishes {}, reused {}, sampled_hits {};
+    FrameWorkCount elements {}, client_indices {}, client_attributes {}, uniforms {};
+    FrameWorkCount enabled {}, disabled {}, missed_periods {}, client_turns {}, panel_turns {};
     std::string consume()
     {
         std::string result;
         const auto field = [&](const char* name, auto& value) {
-            result += name + std::to_string(value.exchange(0, std::memory_order_relaxed));
+            result += name + std::to_string(value.value.exchange(0, std::memory_order_relaxed));
         };
         field(" touch-samples=", touch_samples);
         field(" touch-delay-us=", touch_delay_us);
         field(" sample-pool-hits=", sample_pool_hits);
         field(" worker-ns=", worker_ns);
+        field(" renderer-draw-ns=", draw_ns);
         field(" capture-ns=", capture_ns);
         field(" publish-ns=", publish_ns);
         field(" clear-imports=", clear_imports);
         field(" deferred-inputs=", deferred);
-        field(" repeated-vertices=", repeated);
-        field(" mutated-vertices=", mutated);
         field(" worker-commands=", commands);
         field(" captures=", captures);
         field(" publishes=", publishes);

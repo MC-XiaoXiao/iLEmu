@@ -132,7 +132,7 @@ static struct {
         } results;
     } inline_data;
 } run_request;
-_Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
+_Static_assert(sizeof(run_request) == sizeof(IlemuA32RunRequest) + sizeof(run_request.inline_data.entries), "register request layout");
 struct RunOutput {
     IlemuA32RunResult result;
     // Optional call records and count follow the promoted addresses.
@@ -146,7 +146,7 @@ static volatile sig_atomic_t short_previous_count;
 static volatile sig_atomic_t svc_count;
 static volatile sig_atomic_t register_calls_enabled;
 static volatile sig_atomic_t register_count;
-static volatile sig_atomic_t wide_records;
+static volatile sig_atomic_t record_words;
 static uint32_t register_calls[ILEMU_A32_MAX_REGISTER_CALLS][ILEMU_A32_RECORD_WORDS];
 static volatile sig_atomic_t svc_batch_opcode;
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
@@ -591,7 +591,8 @@ static void begin_run(uint32_t opcode)
     svc_count = 0;
     svc_batch_opcode = is_svc_batch(opcode) ? (sig_atomic_t)opcode : 0;
     register_count = 0;
-    wide_records = 0;
+    if (opcode == ILEMU_A32_RUN_REGISTER_CALLS)
+        record_words = 0;
     register_calls_enabled = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
 }
 
@@ -603,16 +604,16 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
     if (opcode == ILEMU_A32_RUN_REGISTER_CALLS) {
         count = (uint32_t)register_count;
         for (uint32_t i = 0; i < count; ++i) {
-            if (wide_records) {
-                __builtin_memcpy_inline(tail + bytes, register_calls[i], sizeof(register_calls[i]));
-                bytes += sizeof(register_calls[i]);
-            } else {
-                __builtin_memcpy_inline(tail + bytes, register_calls[i], 5 * sizeof(uint32_t));
-                bytes += 5 * sizeof(uint32_t);
+            const uint32_t *record = register_calls[i];
+            const unsigned code = ilemu_a32_stack_words(run_request.inline_data.entries[2 * record[0] + 1]);
+            __builtin_memcpy_inline(tail + bytes, record, 20);
+            bytes += 20;
+            for (unsigned j = 0; j < ilemu_a32_payload_words(code); ++j) {
+                __builtin_memcpy_inline(tail + bytes, record + 5 + j, 4);
+                bytes += 4;
             }
         }
-        if (wide_records)
-            count |= ILEMU_A32_WIDE_RECORDS;
+        count |= (bytes / 4) << 16;
     } else if (is_svc_batch(opcode)) {
         count = (uint32_t)svc_count;
     } else {
@@ -640,6 +641,13 @@ static bool next_shared_run(struct Carrier *carrier)
     const uint32_t inline_count = batch_limit && terminal_guest_stop()
         ? count + (uint32_t)short_previous_count : 0;
     if (inline_count > ILEMU_A32_MAX_READ_AHEAD || inline_count > batch_limit)
+        return false;
+    // Leave large journals to the command loop, which can grow the
+    // protected reply mapping or stream the entire result.
+    if (opcode == ILEMU_A32_RUN_REGISTER_CALLS &&
+        sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
+            (count + (unsigned)record_words + 1U) * 4U > ILEMU_A32_PAGE_SIZE / 2U -
+                sizeof(IlemuA32FrameSlot) - ILEMU_A32_MAX_READ_AHEAD * 8U)
         return false;
     // A missing code or read page usually comes back with the next RUN.
     // Open the request side with the slot words while the guest is stopped.
@@ -959,11 +967,7 @@ static bool record_register_call(mcontext_t *context)
                 pc, instruction, context->arm_r0))
             continue;
         const unsigned words = ilemu_a32_stack_words(run_request.inline_data.entries[2 * k + 1]);
-        if ((words || wide_records) && n >= ILEMU_A32_MAX_WIDE_CALLS)
-            return false;
         uint32_t *stack = &register_calls[n][5];
-        for (unsigned i = 0; i < 16; ++i)
-            stack[i] = 0;
         if (words >= 4) {
             const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
             const bool matrix = words == 8;
@@ -978,8 +982,7 @@ static bool record_register_call(mcontext_t *context)
         } else if (words && !snapshot_words(stack, context->arm_sp, words)) {
             return false;
         }
-        if (words)
-            wide_records = 1;
+        record_words += 5 + ilemu_a32_payload_words(words);
         register_calls[n][0] = k;
         __builtin_memcpy_inline(&register_calls[n][1], &context->arm_r0, 16);
         context->arm_pc = lr & ~1U;
@@ -2848,7 +2851,7 @@ int main(void)
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
             ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED |
-            ILEMU_A32_CAP_RUN_SVC_RESULTS | ILEMU_A32_CAP_RUN_REGISTER_CALLS |
+            ILEMU_A32_CAP_RUN_SVC_RESULTS |
             ILEMU_A32_CAP_TRACKED_WRITE_GUARD |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
@@ -2865,7 +2868,7 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
+        ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
             (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
