@@ -59,31 +59,28 @@ namespace {
         {
             const auto dst = state.x[0], size = state.x[2], sp = state.sp;
             if (size < (routine->op == Op::Zero ? 128U : 64U) || size > 4 * 1024 * 1024 ||
-                sp > AddressSpace64::user_address_end - 16 ||
-                dst > AddressSpace64::user_address_end - size ||
-                (dst < sp + 16 && sp < dst + size) || !verify(memory))
+                !verify(memory))
                 return Result::Declined;
-            std::array<std::byte, 16> frame;
-            if (!memory.copy_out(sp, frame))
-                return Result::Declined;
+            AddressSpace64::BulkFrame frame { sp, {} };
             const auto saved = [&](unsigned offset) {
                 std::uint64_t word = 0;
                 for (unsigned i = 0; i < 8; ++i)
-                    word |= std::to_integer<std::uint64_t>(frame[offset + i]) << (8 * i);
+                    word |= std::to_integer<std::uint64_t>(frame.bytes[offset + i]) << (8 * i);
                 return word;
             };
             bool done = false;
             switch (routine->op) {
             case Op::Move:
-                done = memory.bulk_memmove_user(dst, backward ? state.x[1] - size : state.x[1], size);
+                done = memory.bulk_memmove_user(dst,
+                    backward ? state.x[1] - size : state.x[1], size, &frame);
                 break;
             case Op::Zero:
             case Op::Set:
                 done = memory.bulk_memset_user(dst, routine->op == Op::Zero ? 0 :
-                    static_cast<std::uint8_t>(state.x[1]), size);
+                    static_cast<std::uint8_t>(state.x[1]), size, &frame);
                 break;
             case Op::Pattern:
-                done = memory.bulk_memset_pattern16_user(dst, state.x[4], state.x[5], size);
+                done = memory.bulk_memset_pattern16_user(dst, state.x[4], state.x[5], size, &frame);
                 break;
             }
             if (!done)

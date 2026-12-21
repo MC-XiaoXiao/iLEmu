@@ -10,6 +10,7 @@
 #include "kernel/arm64_process_request.hpp"
 #include "kernel/arm64_shared_region.hpp"
 #include "kernel/arm64_signals.hpp"
+#include "kernel/arm64_wait_sources.hpp"
 #include "kernel/credential_groups.hpp"
 #include "kernel/darwin_file_guard.hpp"
 #include "kernel/arm64_threads.hpp"
@@ -41,7 +42,6 @@ class Output;
 class XnuScheduler;
 struct KernelSharedState;
 struct Arm64SocketDescription;
-struct Arm64WaitSources;
 struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
@@ -199,6 +199,17 @@ private:
         std::optional<OpenFile> opening;
         bool truncate { };
     };
+    // Wait maps and summaries share the task's serialized kernel context.
+    mutable std::optional<Arm64WaitSources> cached_sources_;
+    mutable std::optional<std::uint64_t> cached_deadline_;
+    [[nodiscard]] std::optional<std::uint64_t> compute_wait_deadline() const;
+    mutable bool deadline_dirty_ = true;
+    void invalidate_wait_summary()
+    {
+        cached_sources_.reset();
+        deadline_dirty_ = true;
+    }
+
     std::map<std::uint32_t, FileLockWait> file_lock_waits_;
     ReturnValue flock(int fd, std::uint32_t operation);
     ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);

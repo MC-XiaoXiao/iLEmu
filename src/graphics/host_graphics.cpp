@@ -819,14 +819,14 @@ void HostSurface::replace_cpu(std::vector<std::uint32_t>&& pixels)
 
 namespace {
     bool valid_cpu_region(const HostSurfaceDescriptor& descriptor,
-        HostRectangle rectangle, std::span<const std::uint32_t> pixels)
+        HostRectangle rectangle, std::span<const std::uint32_t> pixels, bool solid = false)
     {
         return rectangle.x >= 0 && rectangle.y >= 0 && rectangle.width != 0 &&
             rectangle.height != 0 && rectangle.width <= descriptor.width &&
             rectangle.height <= descriptor.height &&
             static_cast<std::uint32_t>(rectangle.x) <= descriptor.width - rectangle.width &&
             static_cast<std::uint32_t>(rectangle.y) <= descriptor.height - rectangle.height &&
-            pixels.size() == std::size_t { rectangle.width } * rectangle.height;
+            (solid || pixels.size() == std::size_t { rectangle.width } * rectangle.height);
     }
 
     void copy_cpu_region(DisplayFrame& frame, std::uint32_t width,
@@ -869,10 +869,10 @@ std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained(
 std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained_region(
     HostRectangle rectangle, std::span<const std::uint32_t> pixels,
     std::shared_ptr<const DisplayFrame> baseline,
-    const std::function<bool()>& publish_guest)
+    const std::function<bool()>& publish_guest, std::optional<std::uint32_t> solid)
 {
     std::lock_guard lock { mutex_ };
-    if (!valid_cpu_region(descriptor_, rectangle, pixels) || !baseline ||
+    if (!valid_cpu_region(descriptor_, rectangle, pixels, solid.has_value()) || !baseline ||
         baseline->width != descriptor_.width || baseline->height != descriptor_.height ||
         baseline->pixels.size() != std::size_t { descriptor_.width } * descriptor_.height) {
         return {};
@@ -922,7 +922,15 @@ std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained_region(
         throw;
     }
 
-    copy_cpu_region(next->frame, descriptor_.width, rectangle, pixels);
+    if (solid) {
+        for (std::uint32_t y = 0; y < rectangle.height; ++y) {
+            const auto row = static_cast<std::uint32_t>(rectangle.y) + y;
+            std::fill_n(next->frame.pixels.data() + std::size_t { row } * descriptor_.width +
+                    rectangle.x, rectangle.width, *solid);
+        }
+    } else {
+        copy_cpu_region(next->frame, descriptor_.width, rectangle, pixels);
+    }
     publication->attach(std::move(next));
     std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
     retained_cpu_frame_ = std::move(publication);

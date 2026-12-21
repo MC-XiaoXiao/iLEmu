@@ -1527,7 +1527,7 @@ namespace {
                     // (368) can park or restart a thread and must exit.
                     const auto number = static_cast<std::int32_t>(state.x[16]);
                     if (number != -3 && number != 20 && number != 24 && number != 25 &&
-                        number != 116 && number != 180 && number != 372)
+                        number != 43 && number != 47 && number != 116 && number != 180 && number != 372)
                         return false;
                     const Arm64Timer timer { Arm64Phase::Svc };
                     process.last_svc = SupervisorCall { number, svc, state.pc - 4U, slot };

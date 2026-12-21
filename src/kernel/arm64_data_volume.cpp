@@ -1178,6 +1178,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                 *description, *lock_kind)) {
             if ((guest_flags & flags::non_block) != 0 || target_fd >= 0)
                 return ReturnValue::failure(error::would_block);
+            cached_sources_.reset();
             file_lock_waits_.emplace(current_thread_slot_,
                 FileLockWait { std::move(description), *lock_kind,
                     std::move(opened), truncate_after_lock });
@@ -1251,6 +1252,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::flock(
         locks->release(*description);
         shared_state_->note_io_event_transition();
     }
+    cached_sources_.reset();
     file_lock_waits_.emplace(current_thread_slot_,
         FileLockWait { description, *kind, std::nullopt });
     thread_blocked_ = true;
@@ -1336,6 +1338,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     }
     if (operation != darwin::fcntl_command::set_record_lock_wait)
         return ReturnValue::failure(error::would_block);
+    cached_sources_.reset();
     record_lock_waits_.emplace(current_thread_slot_, RecordLockWait { description, range });
     thread_blocked_ = true;
     return { };
@@ -1370,6 +1373,7 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         }
         ready.push_back({ slot, result.error ? result.error : result.first,
             result.error != 0 });
+        cached_sources_.reset();
         entry = file_lock_waits_.erase(entry);
     }
     const auto owner = bsd::RecordLockOwner::process(pid());
@@ -1382,6 +1386,7 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         }
         shared_state_->note_io_event_transition();
         ready.push_back({ slot, 0, false });
+        cached_sources_.reset();
         entry = record_lock_waits_.erase(entry);
     }
 }

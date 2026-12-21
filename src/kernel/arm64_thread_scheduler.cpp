@@ -105,6 +105,7 @@ std::uint32_t Arm64DarwinKernel::mach_scheduler_trap(
         const auto deadline =
             now +
             std::min(duration, std::numeric_limits<std::uint64_t>::max() - now);
+        deadline_dirty_ = true;
         const auto [entry, inserted] = clock_waits_.emplace(
             current_thread_slot_, ClockWait { deadline, 0, frequency });
         if (!inserted)

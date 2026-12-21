@@ -1698,26 +1698,27 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     auto generation = tracker ? tracker->generation() : std::nullopt;
                     // ClearColor already packed the rounded channels as ARGB.
                     // The store handles guest channel order, pitch and offset.
-                    std::vector<std::uint32_t> pixels(
-                        std::size_t { area.width } * area.height, context.color);
                     auto baseline = area != full && generation &&
                             generation == target->resident_surface_generation
                         ? target->resident_cpu_frame.lock() : nullptr;
                     std::optional<std::uint64_t> published_generation;
                     const auto publish = [&] {
-                        return display.write_retained_surface_argb(shared, pixels,
-                            area, {}, SurfaceStore::ArgbSource::Rectangle, &published_generation);
+                        return display.fill_retained_surface_argb(shared, context.color,
+                            area, &published_generation);
                     };
                     if (baseline) {
                         auto retained = target->target->replace_cpu_retained_region(
-                            area, pixels, std::move(baseline), publish);
+                            area, {}, std::move(baseline), publish, context.color);
                         if (!retained)
                             return set_error(context, invalid_operation);
                         target->resident_cpu_frame = retained;
                     } else {
                         if (!publish())
                             return set_error(context, invalid_operation);
-                        if (area != full) {
+                        std::vector<std::uint32_t> pixels;
+                        if (area == full) {
+                            pixels.assign(std::size_t { area.width } * area.height, context.color);
+                        } else {
                             // An alias may have changed the untouched rows.
                             if (!read_color_frame())
                                 return set_error(context, invalid_operation);

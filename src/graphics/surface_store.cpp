@@ -11,6 +11,7 @@
 
 #include <algorithm>
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -645,9 +646,18 @@ bool SurfaceStore::publish_deferred_shared_argb(const SharedPages& surface,
         write_shared_argb_impl(surface, pixels, area, {}, ArgbSource::Rectangle);
 }
 
+bool SurfaceStore::fill_shared_argb(const SharedPages& surface,
+    std::uint32_t argb, const HostRectangle& area)
+{
+    SurfaceCpuAccessSet access;
+    return pin_shared_argb_access(surface, access) &&
+        write_shared_argb_impl(surface, {}, area, {}, ArgbSource::Rectangle, argb);
+}
+
 bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
     std::span<const std::uint32_t> pixels, const HostRectangle& area,
-    std::span<std::uint64_t> expected_generations, ArgbSource source_layout)
+    std::span<std::uint64_t> expected_generations, ArgbSource source_layout,
+    std::optional<std::uint32_t> solid)
 {
     const auto& metadata = surface.mapping.metadata;
     const auto compact = source_layout == ArgbSource::Rectangle;
@@ -655,7 +665,7 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
     const auto source_height = compact ? area.height : metadata.height;
     if ((!expected_generations.empty() && expected_generations.size() != surface.pages.size()) ||
         !valid_shared_argb(surface) ||
-        pixels.size() != std::size_t { source_width } * source_height ||
+        (!solid && pixels.size() != std::size_t { source_width } * source_height) ||
         area.x < 0 || area.y < 0 || area.width == 0 || area.height == 0 ||
         std::uint64_t { static_cast<std::uint32_t>(area.x) } + area.width >
             metadata.width ||
@@ -669,10 +679,16 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
     const auto top = static_cast<std::uint32_t>(area.y);
     const bool native_bgra = std::endian::native == std::endian::little &&
         metadata.pixel_format == surface_pixel_format_bgra;
-    const auto rows_per_copy = native_bgra && left == 0 && area.width == metadata.width &&
+    const auto rows_per_copy = (solid || native_bgra) && left == 0 && area.width == metadata.width &&
         std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
         ? area.height : 1U;
-    std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { area.width } * 4U);
+    // Repeat twice so a page boundary can split a pixel at any byte.
+    std::array<std::byte, 8> pattern;
+    if (solid) {
+        encode_32bit_pixel(metadata.pixel_format, *solid, pattern.data());
+        std::memcpy(pattern.data() + 4, pattern.data(), 4);
+    }
+    std::vector<std::byte> buffer(solid || native_bgra ? 0 : std::size_t { area.width } * 4U);
     auto* tracker = shared_page_tracker(surface);
     if (tracker && !tracker->usable())
         tracker = nullptr;
@@ -682,9 +698,10 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
     for (auto y = top; y < top + area.height; y += rows_per_copy) {
         const auto start = compact ? std::size_t { y - top } * area.width
                                    : std::size_t { y } * metadata.width + left;
-        const auto source_rows = pixels.subspan(start, std::size_t { rows_per_copy } * area.width);
+        const auto row_pixels = std::size_t { rows_per_copy } * area.width;
+        const auto source_rows = solid ? pixels : pixels.subspan(start, row_pixels);
         auto source = std::as_bytes(source_rows);
-        if (!native_bgra) {
+        if (!solid && !native_bgra) {
             for (std::uint32_t x = 0; x < area.width; ++x) {
                 encode_32bit_pixel(metadata.pixel_format, source_rows[x],
                     buffer.data() + std::size_t { x } * 4U);
@@ -694,7 +711,7 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
         auto offset = std::uint64_t { surface.data_offset } +
                       std::uint64_t { y } * metadata.bytes_per_row +
                       std::uint64_t { left } * 4U;
-        while (!source.empty()) {
+        for (std::size_t done = 0; done < row_pixels * 4;) {
             const auto page_index = offset / guest_memory_page_size;
             const auto& page = surface.pages[page_index];
             if (page_index != locked_page) {
@@ -706,16 +723,25 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
                 locked_page = page_index;
             }
             const auto in_page = static_cast<std::uint32_t>(offset % guest_memory_page_size);
-            const auto bytes = std::min<std::size_t>(source.size(), guest_memory_page_size - in_page);
+            const auto bytes = std::min<std::size_t>(row_pixels * 4 - done, guest_memory_page_size - in_page);
             const GuestSurfaceWriteTracker::Write alias_write {
                 tracker ? nullptr : page->surface_tracker() };
-            std::copy_n(source.begin(), bytes, page->bytes.begin() + in_page);
+            auto* out = page->bytes.data() + in_page;
+            if (solid) {
+                const auto* pixel = pattern.data() + (done & 3);
+                std::size_t i = 0;
+                for (; i + 4 <= bytes; i += 4)
+                    std::memcpy(out + i, pixel, 4);
+                std::memcpy(out + i, pixel, bytes - i);
+            } else {
+                std::memcpy(out, source.data() + done, bytes);
+            }
             page->invalidate_verified_code();
             page->invalidate_reservation_identity(in_page, bytes);
             page->mark_shared_write();
             if (!expected_generations.empty())
                 ++expected_generations[page_index];
-            source = source.subspan(bytes);
+            done += bytes;
             offset += bytes;
         }
     }

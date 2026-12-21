@@ -152,6 +152,26 @@ void check_shared_surface_rows()
         require(surface.pages[0]->shared_write_generation() == expected_generations[0] &&
                 second_page.shared_write_generation() == expected_generations[1] + 1,
             "writeback lost or adopted another writer's generation");
+        const auto before = second_page.shared_write_generation();
+        require(SurfaceStore::fill_shared_argb(surface, 0x10203040, { 0, 0, width, height }) &&
+                second_page.shared_write_generation() > before &&
+                SurfaceStore::read_shared_argb(surface) ==
+                    std::vector<std::uint32_t>(width * height, 0x10203040),
+            "full packed fill across split pixels");
+        std::ranges::fill(expected, 0x10203040);
+        for (unsigned row = 0; row < height; ++row) {
+            std::fill_n(expected.begin() + row * width + rectangle.x, rectangle.width, 0x12345678);
+        }
+        require(SurfaceStore::fill_shared_argb(surface, 0x12345678, rectangle) &&
+                !SurfaceStore::fill_shared_argb(surface, 0, { 1, 0, width, height }) &&
+                SurfaceStore::read_shared_argb(surface) == expected,
+            "partial packed fill or bounds check");
+        for (unsigned row = 0; row < height; ++row) {
+            const auto padding = surface.data_offset + row * pitch + width * 4;
+            for (auto offset = padding; offset < padding + pitch - width * 4; ++offset)
+                require(surface.pages[offset / page_size]->bytes[offset % page_size] == untouched,
+                    "solid fill overwrote row padding");
+        }
     }
 
     auto page = std::make_shared<GuestPageBacking>();
@@ -1442,6 +1462,13 @@ struct Arm64HostGlesSamplingCheck {
         require(sampled.pixels().data() == cached->pixels.data(), "cached sampler copied pixels");
         sampled.writable_pixels()[0] = 0;
         require(cached->pixels == reference.pixels, "texture mutation changed immutable pixels");
+        const auto prior = cached->pixels;
+        context.scissor = true;
+        context.color = 0x22446688;
+        clear();
+        const auto patched = image.resident_cpu_frame.lock();
+        require(patched && patched->pixels == reference.pixels && cached->pixels == prior &&
+                patched != cached, "partial fill mutated a published frame");
         auto failed = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
         require(bool(failed), "reserve failed sampler input");
         failed.accept([](const auto&) { return false; });

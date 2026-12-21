@@ -1229,6 +1229,7 @@ std::uint32_t Arm64DarwinKernel::mach_message(
                       cpu.counter_frequency()) }
                 : std::nullopt;
             try {
+                invalidate_wait_summary();
                 const auto inserted = mach_send_waits_.try_emplace(
                     current_thread_slot_, std::make_shared<MachSendWait>(
                         MachSendWait { pending, args, trap, cpu.counter_frequency(),
@@ -1279,6 +1280,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
         deadline = tick_deadline(now, timeout, frequency);
         shared_deadline = send_receive_deadline(*shared_state_, timeout);
     }
+    deadline_dirty_ = true;
     const auto [entry, inserted] = mach_receive_waits_.try_emplace(
         slot, MachReceiveWait { address, ticket, deadline });
     if (!inserted)
@@ -1356,6 +1358,7 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
         }
         if (result)
             ready.push_back({ slot, *result, std::nullopt });
+        invalidate_wait_summary();
         entry = mach_send_waits_.erase(entry);
     }
 
@@ -1384,6 +1387,7 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
         else
             waiters.retire(wait.ticket);
         ready.push_back({ slot, *result, std::nullopt });
+        deadline_dirty_ = true;
         entry = mach_receive_waits_.erase(entry);
     }
 }
@@ -1394,10 +1398,12 @@ void Arm64DarwinKernel::clear_mach_waits()
     sandbox_audit_senders_.clear();
     if (!mach_send_waits_.empty()) {
         shared_state_->cancel_mach_sends_locked(process_->pid);
+        invalidate_wait_summary();
         mach_send_waits_.clear();
     }
     for (const auto& [slot, wait] : mach_receive_waits_)
         shared_state_->cancel_mach_receives_locked(process_->pid, slot);
+    deadline_dirty_ = true;
     mach_receive_waits_.clear();
 }
 

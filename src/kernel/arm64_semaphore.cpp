@@ -130,6 +130,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
     if (number == posix_semaphore_try_wait)
         return ReturnValue::failure(error::would_block);
 
+    deadline_dirty_ = true;
     const auto [wait, inserted] = semaphore_waits_.emplace(current_thread_slot_,
         SemaphoreWait { 0, std::nullopt, true, false, semaphore });
     if (!inserted)
@@ -137,6 +138,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
     try {
         semaphore->waiters.emplace_back(process_->pid, current_thread_slot_);
     } catch (const std::bad_alloc&) {
+        deadline_dirty_ = true;
         semaphore_waits_.erase(wait);
         return ReturnValue::failure(error::no_memory);
     }
@@ -273,6 +275,7 @@ std::uint32_t Arm64DarwinKernel::wait_semaphore_locked(std::uint32_t wait_name,
                                                     std::uint64_t>::max() -
                                                     now) }
                     : std::nullopt;
+        deadline_dirty_ = true;
         const auto inserted = semaphore_waits_.emplace(current_thread_slot_,
             SemaphoreWait { *wait, deadline, bsd_result, truncated });
         if (!inserted.second)
@@ -334,6 +337,7 @@ std::uint32_t Arm64DarwinKernel::mach_clock_wait(
         return mach::success;
     }
 
+    deadline_dirty_ = true;
     const auto [unused, inserted] = clock_waits_.emplace(current_thread_slot_,
         ClockWait { deadline, wakeup_address, frequency });
     if (!inserted)
@@ -354,6 +358,22 @@ void Arm64DarwinKernel::copyout_clock_wakeup(
 
 std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 {
+    if (deadline_dirty_) {
+        cached_deadline_ = compute_wait_deadline();
+        deadline_dirty_ = false;
+    }
+    auto deadline = cached_deadline_;
+    // The sorted idle queue and exit state are already constant-time queries.
+    if (!exited() && !workqueue_idle_threads_.empty()) {
+        const auto idle = workqueue_idle_threads_.front().deadline;
+        if (!deadline || idle < *deadline)
+            deadline = idle;
+    }
+    return deadline;
+}
+
+std::optional<std::uint64_t> Arm64DarwinKernel::compute_wait_deadline() const
+{
     auto deadline = next_mach_deadline();
     for (const auto& [slot, wait] : semaphore_waits_) {
         if (wait.deadline && (!deadline || *wait.deadline < *deadline))
@@ -369,11 +389,6 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
     if (const auto wait = next_psynch_deadline();
         wait && (!deadline || *wait < *deadline))
         deadline = wait;
-    if (!exited() && !workqueue_idle_threads_.empty()) {
-        const auto workqueue_deadline = workqueue_idle_threads_.front().deadline;
-        if (!deadline || workqueue_deadline < *deadline)
-            deadline = workqueue_deadline;
-    }
     return deadline;
 }
 
@@ -425,6 +440,7 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         if (wait.wakeup_address != 0U)
             copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
         ready.push_back({ slot, mach::success, std::nullopt });
+        deadline_dirty_ = true;
         entry = clock_waits_.erase(entry);
     }
     for (auto entry = semaphore_waits_.begin();
@@ -453,6 +469,7 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         } else {
             ready.push_back({ slot, result, std::nullopt });
         }
+        deadline_dirty_ = true;
         entry = semaphore_waits_.erase(entry);
     }
 }
@@ -467,6 +484,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
         shared_state_->semaphore_wakeups.erase(key);
         shared_state_->semaphore_terminations.erase(key);
     }
+    invalidate_wait_summary();
     semaphore_waits_.clear();
     clock_waits_.clear();
     workqueue_idle_threads_.clear();

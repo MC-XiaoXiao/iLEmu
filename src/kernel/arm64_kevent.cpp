@@ -268,6 +268,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     kqueue.wire_format = format;
     auto& notes = kqueue.registrations;
     if (!changes.empty()) {
+        invalidate_wait_summary();
         kqueue.negative.valid = false;
         // A trigger or timer change can also affect a parent queue or select.
         if (!kevent_waits_.empty() || !select_waits_.empty())
@@ -507,6 +508,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             current_thread_slot_);
     if (result.error != 0 || result.first != 0 || deadline == now)
         return result;
+    invalidate_wait_summary();
     kevent_waits_.emplace(current_thread_slot_,
         KeventWait { queue->second, args[3], capacity, frequency, deadline });
     thread_blocked_ = true;
@@ -556,8 +558,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     bool reuse = negative.has_cacheable_notes && negative.current(
         *shared_state_, task, negative.timer_deadline ? timer_now() : 0);
     bool observe = negative.has_cacheable_notes && !reuse;
-    if (observe)
+    if (observe) {
+        invalidate_wait_summary();
         negative.begin(*shared_state_, task);
+    }
     auto cursor = negative.dynamic_notes.cbegin();
     const auto next_dynamic = [&] {
         return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
@@ -743,8 +747,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         if (!ready) {
             // A formerly ready EV_CLEAR socket can now join the empty cache.
-            if (reuse && tracks_guest_io)
+            if (reuse && tracks_guest_io) {
+                invalidate_wait_summary();
                 negative.valid = false;
+            }
             if (observe) {
                 switch (note->filter) {
                 case filter_mach_port:
@@ -809,6 +815,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
 
         // Delivery may change readiness (including another Mach object)
         // and erase/disable registrations. Resume the ordinary suffix walk.
+        invalidate_wait_summary();
         negative.valid = false;
         reuse = false;
         observe = false;
@@ -932,6 +939,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::select(
     const std::lock_guard lock { shared_state_->mach_mutex };
     if (const auto result = collect_select(wait, now))
         return *result;
+    invalidate_wait_summary();
     select_waits_.emplace(current_thread_slot_, std::move(wait));
     thread_blocked_ = true;
     return { };
@@ -1017,8 +1025,15 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::collect_select(
 
 Arm64WaitSources Arm64DarwinKernel::wait_sources() const
 {
+    // Work requests can change independently of the wait maps.
+    const auto with_workitems = [&](Arm64WaitSources sources) {
+        sources.host |= pthread_runtime_.has_pending_workitems();
+        return sources;
+    };
+    if (cached_sources_)
+        return with_workitems(*cached_sources_);
     Arm64WaitSources sources;
-    sources.host = pthread_runtime_.has_pending_workitems() ||
+    sources.host =
         !socket_connect_waits_.empty() ||
         std::ranges::any_of(socket_read_waits_,
             [](const auto& entry) { return entry.second.socket->host != nullptr; });
@@ -1058,7 +1073,8 @@ Arm64WaitSources Arm64DarwinKernel::wait_sources() const
             }
         }
     }
-    return sources;
+    cached_sources_ = sources;
+    return with_workitems(sources);
 }
 
 void Arm64DarwinKernel::collect_ready_kevents_locked(
@@ -1078,6 +1094,7 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
         }
         ready.push_back({ slot, result.error != 0 ? result.error : result.first,
             result.error != 0 });
+        invalidate_wait_summary();
         entry = kevent_waits_.erase(entry);
     }
     for (auto entry = select_waits_.begin(); entry != select_waits_.end();) {
@@ -1089,6 +1106,7 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
         ready.push_back({ entry->first,
             result->error != 0 ? result->error : result->first,
             result->error != 0 });
+        invalidate_wait_summary();
         entry = select_waits_.erase(entry);
     }
 }
@@ -1147,6 +1165,7 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
 
 void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
 {
+    invalidate_wait_summary();
     for (auto& [number, queue] : kqueues_) {
         if (std::erase_if(queue->registrations, [&](const auto& note) {
                 return note.ident == static_cast<std::uint64_t>(fd) &&

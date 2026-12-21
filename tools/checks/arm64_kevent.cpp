@@ -148,6 +148,8 @@ struct Fixture {
 
 void check_wait_deadlines(Fixture& f)
 {
+    require(!f.kernel.wait_sources() && !f.kernel.next_thread_deadline(),
+        "prime empty waiter summaries");
     const auto parent = f.queue();
     const auto child = f.queue();
     const auto millisecond = f.cpu.counter_frequency() / 1'000;
@@ -180,8 +182,45 @@ void check_wait_deadlines(Fixture& f)
     f.ticks = 20 * millisecond;
     const auto ready = f.kernel.collect_ready_threads(f.ticks);
     require(ready.size() == 1 && ready.front().slot == 0, "due child wakes parent");
-    require(!f.kernel.wait_sources(), "unindex last ready event waiter");
+    require(!f.kernel.wait_sources() && !f.kernel.next_thread_deadline(),
+        "unindex last ready event waiter");
     require(f.kevent(child, {}, 1) == 1 && f.event().ident == 1, "consume final timer");
+
+    const auto closed = f.queue();
+    f.add(closed, { 3, filter_timer, event_add | event_one_shot, 0, 15 });
+    f.wait(closed, 0);
+    f.kernel.select_thread(1);
+    for (unsigned i = 0; i < 3; ++i)
+        require(!f.kernel.wait_sources().host &&
+                f.kernel.next_thread_deadline() == f.ticks + 15 * millisecond,
+            "cached timer wait changed without a mutation");
+    f.call(6, std::array { closed });
+    require(f.kernel.wait_sources().host && !f.kernel.next_thread_deadline(),
+        "closed queue retained its timer dependency");
+    const auto canceled = f.kernel.collect_ready_threads(f.ticks);
+    require(canceled.size() == 1 && canceled.front().slot == 0 &&
+            !f.kernel.wait_sources() && !f.kernel.next_thread_deadline(),
+        "closed descriptor did not retire its waiter");
+
+    const auto watched = f.queue();
+    require(watched < 32 && f.memory.write32(pipe_bytes, 1U << watched), "select mask");
+    f.kernel.select_thread(0);
+    require(f.call(93, std::array<std::uint64_t, 5> { watched + 1, pipe_bytes }) == 0 &&
+            f.kernel.take_thread_block() && f.kernel.wait_sources().host,
+        "park select on a dynamic queue");
+    f.kernel.select_thread(1);
+    f.call(6, std::array { watched });
+    require(!f.kernel.wait_sources().host && !f.kernel.next_thread_deadline(),
+        "select kept closed descriptor dependencies");
+    require(f.queue() == watched && f.kernel.wait_sources().host,
+        "select ignored a reused descriptor");
+    f.add(watched, { 4, filter_timer, event_add | event_one_shot, 0, 5 });
+    require(f.kernel.next_thread_deadline() == f.ticks + 5 * millisecond,
+        "select ignored a replacement timer");
+    f.call(6, std::array { watched });
+    require(f.kernel.collect_ready_threads(f.ticks).size() == 1 &&
+            !f.kernel.wait_sources() && !f.kernel.next_thread_deadline(),
+        "select cancellation retained a stale summary");
 }
 
 void check_mixed(Fixture& f)

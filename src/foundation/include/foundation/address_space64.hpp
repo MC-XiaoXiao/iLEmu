@@ -139,10 +139,17 @@ public:
     [[nodiscard]] bool mark_verified_code(std::uint64_t address, std::uint64_t size);
 
     // Bulk operations preflight all user permissions and surface gates before writing.
-    [[nodiscard]] bool bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size);
-    [[nodiscard]] bool bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size);
+    struct BulkFrame {
+        std::uint64_t sp;
+        std::array<std::byte, 16> bytes;
+    };
+    [[nodiscard]] bool bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size,
+        BulkFrame* frame = nullptr);
+    [[nodiscard]] bool bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size,
+        BulkFrame* frame = nullptr);
     [[nodiscard]] bool bulk_memset_pattern16_user(std::uint64_t dst, std::uint64_t lo,
-        std::uint64_t hi, std::size_t size);
+        std::uint64_t hi, std::size_t size,
+        BulkFrame* frame = nullptr);
 
     // The loader can populate mapped pages regardless of their permissions.
     [[nodiscard]] bool copy_in(
@@ -182,6 +189,7 @@ public:
 
 private:
     friend class Cpu64Memory;
+    friend struct AddressSpace64CacheCheck;
 
     struct ExecutableRange {
         std::uint64_t start;
@@ -214,7 +222,19 @@ private:
         }
     };
     using PageMap = std::map<std::uint64_t, Page>;
+    struct RecentPage {
+        std::uint64_t base { std::numeric_limits<std::uint64_t>::max() };
+        PageMap::iterator iterator {};
+    };
     struct SharedPages {
+        // Fork-family lock protects these nodes. Unmapping drops an interval,
+        // never a resident node. Both arrays and nodes die with this backing.
+        std::array<RecentPage, 128> recent_pages {};
+        RecentPage& recent_page(std::uint64_t base)
+        {
+            return recent_pages[(base / page_size) % recent_pages.size()];
+        }
+        PageMap::iterator lower_bound(std::uint64_t base);
         PageMap resident;
         bool executable { };
     };
@@ -240,10 +260,6 @@ private:
 
         // Cache exact resident tree nodes. The mapping lock owns both the
         // iterator lifetime and the cache, including across vfork facades.
-        struct RecentPage {
-            std::uint64_t base { std::numeric_limits<std::uint64_t>::max() };
-            PageMap::iterator iterator {};
-        };
         mutable std::array<RecentPage, 4096> recent_pages {};
         [[nodiscard]] RecentPage& recent_page(std::uint64_t base) const;
 
@@ -257,6 +273,11 @@ private:
         void clear_local_pages();
 
         std::map<std::uint64_t, SharedMapping> shared_mappings;
+        struct SharedInterval {
+            std::uint64_t start, end;
+            SharedPages* pages;
+        };
+        mutable SharedInterval recent_shared {};
         // A fork family locks shared backing bytes after locking its local map.
         std::shared_ptr<std::mutex> fork_mutex;
         // vfork facades share the whole map and serialize metadata/bytes here.
@@ -310,7 +331,7 @@ private:
         Page* page, bool faulted, bool lock_backings, Write write);
     template <typename Fill>
     bool bulk_write_user(std::uint64_t dst, std::size_t size,
-        std::optional<std::uint64_t> src, Fill fill);
+        std::optional<std::uint64_t> src, BulkFrame* frame, Fill fill);
     [[nodiscard]] bool write_page_locked(std::uint64_t address, std::span<const std::byte> data,
         PageMap& pages, Page* page, bool faulted, bool lock_backings);
     void finish_write_locked(std::uint64_t start, std::uint64_t end,

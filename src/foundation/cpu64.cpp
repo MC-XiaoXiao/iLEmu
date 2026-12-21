@@ -293,6 +293,8 @@ private:
         // Unaligned ordered accesses can fault in host instructions even
         // within one guest page. Keep them on the checked callback path.
         config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+        config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        config.fast_compilation = true;
         // The fallback executes one instruction at a time. Keep Dynarmic
         // from merging and charging adjacent instructions before they run.
         config.optimizations &= ~Dynarmic::OptimizationFlag::MiscIROpt;

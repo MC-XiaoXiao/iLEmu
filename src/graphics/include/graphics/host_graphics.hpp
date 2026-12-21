@@ -196,7 +196,8 @@ public:
     [[nodiscard]] std::shared_ptr<const DisplayFrame> replace_cpu_retained_region(
         HostRectangle rectangle, std::span<const std::uint32_t> pixels,
         std::shared_ptr<const DisplayFrame> baseline,
-        const std::function<bool()>& publish_guest);
+        const std::function<bool()>& publish_guest,
+        std::optional<std::uint32_t> solid = std::nullopt);
     void replace_cpu_region(
         HostRectangle rectangle, std::span<const std::uint32_t> pixels);
     [[nodiscard]] std::optional<HostRectangle> cpu_damage() const;

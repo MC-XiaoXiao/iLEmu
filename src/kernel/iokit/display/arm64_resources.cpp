@@ -383,6 +383,24 @@ bool Arm64DisplayResources::write_retained_surface_argb(
     std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
     std::optional<std::uint64_t>* published_generation)
 {
+    return publish_surface_argb(pages, pixels, area, expected_generations, source,
+        published_generation, std::nullopt);
+}
+
+bool Arm64DisplayResources::fill_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+    std::uint32_t argb, const HostRectangle& area,
+    std::optional<std::uint64_t>* published_generation)
+{
+    return publish_surface_argb(pages, {}, area, {}, SurfaceStore::ArgbSource::Rectangle,
+        published_generation, argb);
+}
+
+bool Arm64DisplayResources::publish_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+    std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid)
+{
     const auto state_it = surface_states_.find(pages.mapping.metadata.id);
     if (!pages.lease || state_it == surface_states_.end())
         return false;
@@ -397,8 +415,9 @@ bool Arm64DisplayResources::write_retained_surface_argb(
     const auto before = tracker ? tracker->generation() : std::nullopt;
     if (published_generation)
         published_generation->reset();
-    if (!state || !SurfaceStore::write_shared_argb(
-            pages, pixels, area, expected_generations, source))
+    if (!state || !(solid ? SurfaceStore::fill_shared_argb(pages, *solid, area)
+                          : SurfaceStore::write_shared_argb(
+                                pages, pixels, area, expected_generations, source)))
         return false;
     ++state->seed;
     if (before && tracker->generation() == *before + 1)

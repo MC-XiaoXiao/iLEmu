@@ -513,6 +513,7 @@ void AddressSpace64::unmap_file_locked(std::uint64_t start, std::uint64_t end)
 
 void AddressSpace64::unmap_shared_locked(std::uint64_t start, std::uint64_t end)
 {
+    mappings_->recent_shared = {};
     auto iter = mappings_->shared_mappings.lower_bound(start);
     if (iter != mappings_->shared_mappings.begin()) {
         auto& previous = std::prev(iter)->second;
@@ -701,6 +702,7 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
             mappings_->erase_local_pages(start, mapping.end);
             child->mappings_->erase_local_pages(start, mapping.end);
         }
+        mappings_->recent_shared = {};
         mappings_->shared_mappings.swap(parent_shared);
     }
     // Pruning noninherited ranges built no resident history for the child.
@@ -892,6 +894,7 @@ void AddressSpace64::clear()
     mappings_->map.clear();
     mappings_->files.clear();
     mappings_->clear_local_pages();
+    mappings_->recent_shared = {};
     mappings_->shared_mappings.clear();
     mappings_->fork_mutex.reset();
     if (mappings_->has_shared_executable_pages) {
@@ -1198,11 +1201,28 @@ AddressSpace64::SharedPages* AddressSpace64::shared_pages_locked(
 {
     if (mappings_->shared_mappings.empty())
         return nullptr;
+    auto& hit = mappings_->recent_shared;
+    if (base >= hit.start && base < hit.end)
+        return hit.pages;
     const auto after = mappings_->shared_mappings.upper_bound(base);
     if (after == mappings_->shared_mappings.begin())
         return nullptr;
     const auto mapping = std::prev(after);
-    return base < mapping->second.end ? mapping->second.backing.get() : nullptr;
+    if (base >= mapping->second.end)
+        return nullptr;
+    hit = { mapping->first, mapping->second.end, mapping->second.backing.get() };
+    return hit.pages;
+}
+
+AddressSpace64::PageMap::iterator AddressSpace64::SharedPages::lower_bound(std::uint64_t base)
+{
+    auto& hit = recent_page(base);
+    if (hit.base == base)
+        return hit.iterator;
+    const auto found = resident.lower_bound(base);
+    if (found != resident.end() && found->first == base)
+        hit = { base, found };
+    return found;
 }
 
 std::unique_lock<std::mutex> AddressSpace64::lock_shared_pages() const
@@ -1211,7 +1231,7 @@ std::unique_lock<std::mutex> AddressSpace64::lock_shared_pages() const
                                  : std::unique_lock<std::mutex> { };
 }
 
-AddressSpace64::MappingState::RecentPage& AddressSpace64::MappingState::recent_page(
+AddressSpace64::RecentPage& AddressSpace64::MappingState::recent_page(
     std::uint64_t base) const
 {
     const auto page = base / page_size;
@@ -1238,7 +1258,16 @@ void AddressSpace64::MappingState::erase_local_pages(
     if (first != last) {
         ++read_page_table_generation;
         ++write_page_table_generation;
-        recent_pages.fill({});
+        unsigned erased = 0;
+        for (auto it = first; it != last; ++it) {
+            if (++erased > 64) {
+                recent_pages.fill({});
+                break;
+            }
+            auto& slot = recent_page(it->first);
+            if (slot.base == it->first)
+                slot = {};
+        }
         pages.erase(first, last);
     }
 }
@@ -1264,7 +1293,7 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 {
     const auto resident = &pages == &mappings_->pages
                               ? mappings_->local_page_lower_bound(base)
-                              : pages.lower_bound(base);
+                              : shared_pages_locked(base)->lower_bound(base);
     if (resident != pages.end() && resident->first == base)
         return &resident->second;
     const auto after = mappings_->files.upper_bound(base);
@@ -1311,6 +1340,8 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
         Page { std::move(backing), !shared, shared });
     if (&pages == &mappings_->pages)
         mappings_->recent_page(base) = { base, entry };
+    else
+        shared_pages_locked(base)->recent_page(base) = { base, entry };
     if (auto* events = TaskVmEvents::current()) {
         events->fault();
         if (page_in)
@@ -1356,6 +1387,8 @@ AddressSpace64::Page* AddressSpace64::allocate_page_locked(
         pages.try_emplace(base, Page { std::move(backing), false, purgable });
     if (&pages == &mappings_->pages)
         mappings_->recent_page(base) = { base, entry };
+    else
+        shared_pages_locked(base)->recent_page(base) = { base, entry };
     if (inserted)
         record_vm_fault();
     return &entry->second;
@@ -1418,11 +1451,11 @@ bool AddressSpace64::read_locked(
         const auto base = page_base(address);
         const Page* page;
         if constexpr (ResidentOnly) {
-            const auto* shared = shared_pages_locked(base);
+            auto* shared = shared_pages_locked(base);
             const auto& pages = shared ? shared->resident : mappings_->pages;
             const auto entry = &pages == &mappings_->pages
                 ? mappings_->local_page_lower_bound(base)
-                : pages.find(base);
+                : shared->lower_bound(base);
             if (entry == pages.end() || entry->first != base)
                 return false;
             page = &entry->second;
@@ -1478,10 +1511,23 @@ bool AddressSpace64::write_page_locked(std::uint64_t address,
 
 template <typename Fill>
 bool AddressSpace64::bulk_write_user(std::uint64_t dst, std::size_t size,
-    std::optional<std::uint64_t> src, Fill fill)
+    std::optional<std::uint64_t> src, BulkFrame* frame, Fill fill)
 {
     const auto lock = lock_mappings();
     const auto shared_lock = lock_shared_pages();
+    if (frame) {
+        const auto sp = frame->sp;
+        if (sp > user_address_end - frame->bytes.size() || dst > user_address_end ||
+            size > user_address_end - dst ||
+            (dst < sp + frame->bytes.size() && sp < dst + size))
+            return false;
+        if (!accessible_locked(sp, frame->bytes.size(), MemoryPermission::Read)) {
+            record_vm_fault();
+            return false;
+        }
+        if (!read_locked(sp, frame->bytes))
+            return false;
+    }
     const auto valid = [&](std::uint64_t address, MemoryPermission permission) {
         return address <= user_address_end && size <= user_address_end - address &&
             accessible_locked(address, size, permission);
@@ -1494,90 +1540,126 @@ bool AddressSpace64::bulk_write_user(std::uint64_t dst, std::size_t size,
     // Keep every gate pinned until the last write. A failed drain on a later
     // page must leave the entire destination available for guest retry.
     SurfaceCpuAccessSet pins;
-    const auto pin = [&](std::uint64_t start, bool reading) {
-        for (auto base = page_base(start); base < start + size; base += page_size) {
-            auto* page = find_or_fault_page_locked(base);
-            if (page && (!reading || page->shared_writable) &&
-                !pins.acquire(page->backing->surface_publication_gate()))
-                return false;
-        }
-        return true;
+    struct Resolved {
+        Page* page;
+        PageMap* pages;
+        bool executable;
     };
-    if (!pin(dst, false) || (src && !pin(*src, true)))
-        return false;
-    if (src == dst || size == 0)
-        return true;
-    const std::byte* snapshot = nullptr;
-    if (src && dst < *src + size && *src < dst + size) {
-        thread_local std::vector<std::byte> scratch;
-        scratch.resize(size);
-        if (!read_locked(*src, scratch))
-            return false;
-        snapshot = scratch.data();
-    }
-
-    bool shared_code_written = false;
-    std::array<std::byte, page_size> staging;
-    for (std::size_t done = 0; done < size;) {
-        const auto address = dst + done;
-        auto count = page_chunk(address, size - done);
-        const std::byte* input = nullptr;
-        if (snapshot) {
-            input = snapshot + done;
-        } else if (src) {
-            const auto from = *src + done;
-            count = std::min(count, page_chunk(from, count));
-            const auto* source = find_or_fault_page_locked(page_base(from));
-            if (source) {
-                input = source->backing->bytes.data() + (from & page_mask);
-                // Never nest locks on two external (possibly aliased) pages.
-                if (source->may_have_external_writers()) {
-                    const auto read = source->backing->lock_instruction_read();
-                    std::memcpy(staging.data(), input, count);
-                    input = staging.data();
-                }
-            }
-        }
-        const auto base = page_base(address);
+    const auto resolve = [&](std::uint64_t base, bool reading, Resolved& result) {
         auto* shared = shared_pages_locked(base);
         auto& pages = shared ? shared->resident : mappings_->pages;
-        bool faulted = false;
-        auto* page = find_or_fault_page_locked(base, pages, &faulted);
-        mutate_page_locked(address, count, pages, page, faulted, true, [&](auto* out) {
-            if (input)
-                std::memcpy(out, input, count);
-            else
-                fill(out, done, count);
-        });
-        shared_code_written |= shared && shared->executable;
-        done += count;
+        auto* page = find_or_fault_page_locked(base, pages);
+        result = { page, &pages, shared && shared->executable };
+        return !page || (reading && !page->shared_writable) ||
+            pins.acquire(page->backing->surface_publication_gate());
+    };
+    if (!size)
+        return true;
+    const bool overlap = src && dst < *src + size && *src < dst + size;
+    bool shared_code_written = false;
+    std::array<std::byte, page_size> staging;
+    const auto write_chunk = [&](Resolved& target, const Page* source,
+                                 const std::byte* input, std::size_t done, std::size_t count) {
+        const auto source_bytes = [&] {
+            return source->backing->bytes.data() + ((*src + done) & page_mask);
+        };
+        // Never nest locks on two external (possibly aliased) pages.
+        if (source && source->may_have_external_writers()) {
+            const auto read = source->backing->lock_instruction_read();
+            std::memcpy(staging.data(), source_bytes(), count);
+            input = staging.data();
+        }
+        // A source boundary can split a single destination page into two writes.
+        if (!target.page)
+            target.page = allocate_page_locked(page_base(dst + done), *target.pages);
+        mutate_page_locked(dst + done, count, *target.pages, target.page, false, true,
+            [&](auto* out) {
+                // A same-page copy may have just detached the source backing.
+                if (input || source)
+                    std::memcpy(out, input ? input : source_bytes(), count);
+                else
+                    fill(out, done, count);
+            });
+        shared_code_written |= target.executable;
+    };
+    if (!overlap && page_chunk(dst, size) == size && (!src || page_chunk(*src, size) == size)) {
+        Resolved target, source {};
+        if (!resolve(page_base(dst), false, target) ||
+            (src && !resolve(page_base(*src), true, source)))
+            return false;
+        write_chunk(target, source.page, nullptr, 0, size);
+    } else {
+        const auto pages_for = [size](std::uint64_t start) {
+            return (page_base(start + size - 1) - page_base(start)) / page_size + 1;
+        };
+        const auto targets = pages_for(dst);
+        const auto total = targets + (src ? pages_for(*src) : 0);
+        std::array<Resolved, 16> local;
+        std::vector<Resolved> overflow;
+        if (total > local.size())
+            overflow.resize(total);
+        auto* entries = overflow.empty() ? local.data() : overflow.data();
+        for (std::size_t i = 0; i < targets; ++i)
+            if (!resolve(page_base(dst) + i * page_size, false, entries[i]))
+                return false;
+        auto* sources = entries + targets;
+        for (std::size_t i = 0; i < total - targets; ++i)
+            if (!resolve(page_base(*src) + i * page_size, true, sources[i]))
+                return false;
+        if (src == dst)
+            return true;
+        thread_local std::vector<std::byte> scratch;
+        if (overlap) {
+            scratch.resize(size);
+            for (std::size_t done = 0, i = 0; done < size; ++i) {
+                const auto count = page_chunk(*src + done, size - done);
+                if (!read_page_locked(sources[i].page, (*src + done) & page_mask,
+                        std::span { scratch }.subspan(done, count)))
+                    return false;
+                done += count;
+            }
+        }
+        for (std::size_t done = 0; done < size;) {
+            auto count = page_chunk(dst + done, size - done);
+            const Page* source = nullptr;
+            if (src && !overlap) {
+                count = page_chunk(*src + done, count);
+                source = sources[((*src & page_mask) + done) / page_size].page;
+            }
+            auto& target = entries[((dst & page_mask) + done) / page_size];
+            write_chunk(target, source, overlap ? scratch.data() + done : nullptr, done, count);
+            done += count;
+        }
     }
     finish_write_locked(dst, dst + size, shared_code_written);
     return true;
 }
 
-bool AddressSpace64::bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size)
+bool AddressSpace64::bulk_memmove_user(std::uint64_t dst, std::uint64_t src, std::size_t size,
+    BulkFrame* frame)
 {
     // Missing anonymous source pages read as zero.
-    return bulk_write_user(dst, size, src,
+    return bulk_write_user(dst, size, src, frame,
         [](auto* out, auto, auto count) { std::memset(out, 0, count); });
 }
 
-bool AddressSpace64::bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size)
+bool AddressSpace64::bulk_memset_user(std::uint64_t dst, std::uint8_t value, std::size_t size,
+    BulkFrame* frame)
 {
-    return bulk_write_user(dst, size, std::nullopt,
+    return bulk_write_user(dst, size, std::nullopt, frame,
         [value](auto* out, auto, auto count) { std::memset(out, value, count); });
 }
 
 bool AddressSpace64::bulk_memset_pattern16_user(std::uint64_t dst,
-    std::uint64_t lo, std::uint64_t hi, std::size_t size)
+    std::uint64_t lo, std::uint64_t hi, std::size_t size,
+    BulkFrame* frame)
 {
     std::array<std::byte, 256 + 16> tile;
     for (unsigned i = 0; i < 16; ++i)
         tile[i] = std::byte((i < 8 ? lo : hi) >> (8 * (i % 8)));
     for (unsigned i = 16; i < tile.size(); i += 16)
         std::memcpy(tile.data() + i, tile.data(), 16);
-    return bulk_write_user(dst, size, std::nullopt, [&](auto* out, auto done, auto count) {
+    return bulk_write_user(dst, size, std::nullopt, frame, [&](auto* out, auto done, auto count) {
         const auto* pattern = tile.data() + (done & 15);
         while (count) {
             const auto chunk = std::min<std::size_t>(count, 256);

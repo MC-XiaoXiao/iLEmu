@@ -555,6 +555,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(
     if ((flags & socket_abi::message_dont_wait) != 0 ||
         (socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
+    cached_sources_.reset();
     socket_read_waits_.emplace(current_thread_slot_, wait);
     thread_blocked_ = true;
     return { };
@@ -573,6 +574,7 @@ void Arm64DarwinKernel::collect_ready_socket_reads(
         }
         ready.push_back({ slot, result->error != 0 ? result->error : result->first,
             result->error != 0 });
+        cached_sources_.reset();
         entry = socket_read_waits_.erase(entry);
     }
 }
@@ -601,6 +603,7 @@ void Arm64DarwinKernel::collect_ready_socket_connects(
             result = connected.darwin_error;
         }
         ready.push_back({ slot, result, result != 0 });
+        cached_sources_.reset();
         entry = socket_connect_waits_.erase(entry);
     }
 }
@@ -959,6 +962,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::accept_local_socket(
         return *result;
     if ((socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
+    cached_sources_.reset();
     socket_accept_waits_.emplace(current_thread_slot_, std::move(wait));
     thread_blocked_ = true;
     return { };
@@ -1040,6 +1044,7 @@ void Arm64DarwinKernel::collect_ready_socket_accepts(
         }
         ready.push_back({ slot, result->error ? result->error : result->first,
             result->error != 0 });
+        cached_sources_.reset();
         entry = socket_accept_waits_.erase(entry);
     }
 }
@@ -1335,6 +1340,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
                 if (socket.type == stream && connected.status == HostSocketStatus::WouldBlock &&
                     connected.darwin_error == error::operation_in_progress &&
                     (socket.status & darwin::open_flag::non_block) == 0) {
+                    cached_sources_.reset();
                     socket_connect_waits_.emplace(current_thread_slot_,
                         SocketConnectWait { fd, found->second.socket });
                     thread_blocked_ = true;

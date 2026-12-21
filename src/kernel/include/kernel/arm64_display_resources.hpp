@@ -65,6 +65,9 @@ public:
         std::span<const std::uint32_t> pixels);
     [[nodiscard]] std::shared_ptr<std::atomic<std::uint32_t>> deferred_surface_seed(
         const SurfaceStore::SharedPages&) const;
+    [[nodiscard]] bool fill_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+        std::uint32_t argb, const HostRectangle& area,
+        std::optional<std::uint64_t>* published_generation = nullptr);
     [[nodiscard]] bool write_retained_surface_argb(
         const SurfaceStore::SharedPages& pages,
         std::span<const std::uint32_t> pixels, const HostRectangle& area);
@@ -101,6 +104,10 @@ public:
     void retire_process(std::uint32_t pid);
 
 private:
+    bool publish_surface_argb(const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+        std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid);
     enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
     struct SurfaceState {
         explicit SurfaceState(bool visible,

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "cpu64_memory.hpp"
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/exclusive_monitor.h>
 #include "foundation/dyld_shared_cache.hpp"
 #include "foundation/memory_routine_hle64.hpp"
 #include "foundation/userland_hle64.hpp"
@@ -25,6 +27,20 @@
 #include <string_view>
 #include <thread>
 
+namespace ilemu {
+struct AddressSpace64CacheCheck {
+    static bool cached(const AddressSpace64& space, std::uint64_t base)
+    {
+        const auto lock = space.lock_mappings();
+        const auto shared_lock = space.lock_shared_pages();
+        const auto& hit = space.mappings_->recent_shared;
+        if (base >= hit.start && base < hit.end)
+            return hit.pages->recent_page(base).base == base;
+        return space.mappings_->recent_page(base).base == base;
+    }
+};
+} // namespace ilemu
+
 namespace {
 using namespace ilemu;
 
@@ -40,6 +56,165 @@ void require(bool condition, std::string_view explanation)
         std::cerr << explanation << '\n';
         std::exit(EXIT_FAILURE);
     }
+}
+
+// LDRH/STRH, LDR/STR W, X and Q, all with [X1] addressing.
+constexpr std::array<std::uint32_t, 8> transfers {
+    0x79400020, 0x79000020, 0xb9400020, 0xb9000020,
+    0xf9400020, 0xf9000020, 0x3dc00020, 0x3d800020
+};
+
+#if defined(__x86_64__) || defined(_M_X64)
+void check_alignment_callbacks()
+{
+    using namespace Dynarmic::A64;
+    struct Probe final : UserCallbacks {
+        unsigned calls {};
+        std::optional<std::uint32_t> MemoryReadCode(VAddr pc) override
+        {
+            constexpr std::array<std::uint32_t, 3> strict {
+                0xc8dffc20, 0xc89ffc20, 0xc85f7c20 // LDAR, STLR, LDXR
+            };
+            const auto index = pc / 4;
+            return index < transfers.size() ? transfers[index] : strict.at(index - transfers.size());
+        }
+        std::uint8_t MemoryRead8(VAddr) override { ++calls; return 0; }
+        std::uint16_t MemoryRead16(VAddr) override { ++calls; return 0; }
+        std::uint32_t MemoryRead32(VAddr) override { ++calls; return 0; }
+        std::uint64_t MemoryRead64(VAddr) override { ++calls; return 0; }
+        Vector MemoryRead128(VAddr) override { ++calls; return {}; }
+        void MemoryWrite8(VAddr, std::uint8_t) override { ++calls; }
+        void MemoryWrite16(VAddr, std::uint16_t) override { ++calls; }
+        void MemoryWrite32(VAddr, std::uint32_t) override { ++calls; }
+        void MemoryWrite64(VAddr, std::uint64_t) override { ++calls; }
+        void MemoryWrite128(VAddr, Vector) override { ++calls; }
+        void InterpreterFallback(VAddr, std::size_t) override { std::abort(); }
+        void CallSVC(std::uint32_t) override { std::abort(); }
+        void ExceptionRaised(VAddr, Exception) override { std::abort(); }
+        void AddTicks(std::uint64_t) override {}
+        std::uint64_t GetTicksRemaining() override { return 1; }
+        std::uint64_t GetCNTPCT() override { return 0; }
+    } probe;
+    Dynarmic::ExclusiveMonitor monitor { 1 };
+    std::array<std::byte, 2 * page_size> data {};
+    std::vector<void*> table(1U << 20);
+    table[1] = data.data();
+    UserConfig config;
+    config.callbacks = &probe;
+    config.global_monitor = &monitor;
+    config.page_table_address_space_bits = 32;
+    config.page_table = config.read_page_table = table.data();
+    config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+    config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    Jit jit { config };
+    const auto check = [&](unsigned index, std::uint64_t offset, unsigned expected) {
+        probe.calls = 0;
+        jit.SetPC(index * 4);
+        jit.SetRegister(1, page_size + offset);
+        static_cast<void>(jit.Step());
+        require(probe.calls == expected, "unexpected unaligned PTE callback count");
+    };
+    for (unsigned i = 0; i < transfers.size(); ++i) {
+        const auto width = 2U << (i / 2);
+        check(i, page_size - width - 1, 0);
+        check(i, page_size - width + 1, 1);
+    }
+    for (unsigned i = 8; i < 11; ++i)
+        check(i, 3, 1);
+}
+#endif
+
+void check_unaligned_transfers()
+{
+    constexpr auto code = base - page_size;
+    constexpr auto second = base + page_size;
+    constexpr std::array<std::uint64_t, 2> payload { 0x8877665544332211, 0xffeeddccbbaa0099 };
+    const auto bytes = std::as_bytes(std::span { payload });
+    AddressSpace64 space;
+    require(space.map(code, page_size, verified_executable) &&
+            space.map(base, page_size, writable), "map unaligned transfer fixture");
+    Cpu64 cpu { space };
+    for (unsigned i = 0; i < transfers.size(); ++i) {
+        const bool store = i % 2;
+        const auto width = 2U << (i / 2);
+        const std::array block { 0xd2800023U, transfers[i], 0xd2800043U, 0x14000000U };
+        const auto pc = code + i * sizeof(block);
+        require(space.copy_in(pc, std::as_bytes(std::span { block })), "install unaligned block");
+        const auto run = [&](std::uint64_t address, bool fault) {
+            auto& state = cpu.state();
+            state.pc = pc;
+            state.x[1] = address;
+            state.x[0] = store ? payload[0] : UINT64_MAX;
+            state.v[0] = store ? payload : std::array<std::uint64_t, 2> { 1, 2 };
+            const auto before = state;
+            const auto result = cpu.run(4);
+            require(!result.exception && state.x[1] == address, "unaligned transfer exception");
+            if (fault) {
+                require(result.fault && result.fault->address == address &&
+                        result.fault->size == width && result.fault->access ==
+                            (store ? MemoryPermission::Write : read_only) &&
+                        state.pc == pc + 4 && state.x[3] == 1 && state.x[0] == before.x[0] &&
+                        state.v[0] == before.v[0], "imprecise unaligned fault");
+                return;
+            }
+            require(!result.fault && state.x[3] == 2, "valid unaligned transfer faulted");
+            std::array<std::byte, 16> actual {};
+            require(space.copy_out(address, std::span { actual }.first(width)) &&
+                    std::equal(actual.begin(), actual.begin() + width, bytes.begin()),
+                "unaligned transfer bytes");
+            std::uint64_t scalar = 0;
+            std::memcpy(&scalar, bytes.data(), std::min<unsigned>(width, 8));
+            require(store || (width == 16 ? state.v[0] == payload : state.x[0] == scalar),
+                "unaligned load register");
+        };
+        const auto inside = base + 3;
+        const auto cross = second - 1;
+        require(space.write(inside, bytes) && space.write8(cross, 0x5a), "seed first page");
+        for (unsigned repeat = 0; repeat < 2; ++repeat) {
+            if (store)
+                require(space.bulk_memset_user(inside, 0, width), "reset in-page store");
+            run(inside, false);
+        }
+        run(cross, true);
+        require(space.read8(cross) == 0x5a, "missing page changed prefix");
+        require(space.map(second, page_size, writable) && space.write(cross, bytes) &&
+                space.protect(second, page_size, read_only), "prepare protected suffix");
+        if (store)
+            require(space.write8(cross, 0x5a), "seed protected prefix");
+        run(cross, store);
+        require(!store || space.read8(cross) == 0x5a, "protected suffix changed prefix");
+        require(space.protect(second, page_size, writable), "restore suffix");
+        run(cross, false);
+        if (store)
+            require(space.bulk_memset_user(cross, 0x5a, width), "seed COW transfer");
+        const auto sibling = space.clone();
+        run(cross, false);
+        require(!store || (sibling->read8(cross) == 0x5a && sibling->read8(second) == 0x5a),
+            "cross-page write escaped COW");
+        require(space.unmap(second, page_size), "remove transfer suffix");
+    }
+}
+
+void check_bulk_frame()
+{
+    AddressSpace64 space;
+    constexpr auto sp = base + page_size - 8;
+    constexpr auto dst = base + 2 * page_size + 9;
+    constexpr auto src = base + 13 * page_size - 3;
+    constexpr auto size = 9 * page_size;
+    AddressSpace64::BulkFrame frame { sp, {} };
+    std::array<std::byte, 16> saved {};
+    saved.fill(std::byte { 0x73 });
+    require(space.map(base, 23 * page_size, writable) && space.write(sp, saved) &&
+            space.bulk_memset_user(src, 0x31, size, &frame) && frame.bytes == saved &&
+            space.bulk_memmove_user(dst, src, size, &frame) && frame.bytes == saved &&
+            space.read64(dst) == 0x3131313131313131 && space.read8(dst + size - 1) == 0x31,
+        "split frame or overflow bulk preflight");
+    require(space.bulk_memset_user(dst, 7, 128, &frame) && frame.bytes == saved &&
+            !space.bulk_memset_user(sp - 63, 0, 64, &frame) &&
+            space.protect(base + page_size, page_size, MemoryPermission::None) &&
+            !space.bulk_memset_user(dst, 0, 128, &frame) && space.read8(dst) == 7,
+        "overlapping or unreadable frame changed destination");
 }
 
 void check_bulk_memory()
@@ -502,6 +677,11 @@ void check_file_backed_pages()
     require(reader.map_file(base, page_size, read_only, "arm64-memory-callbacks", 0,
                 AddressSpace64::MappingMode::Exclusive, fileno(file.get())),
         "map a second view of the file");
+    AddressSpace64 bulk;
+    require(bulk.map_file(base, page_size, writable, "arm64-memory-callbacks", 0,
+                AddressSpace64::MappingMode::Exclusive, fileno(file.get())) &&
+            bulk.bulk_memmove_user(base + 64, base, 64) && bulk.read64(base + 64) == 42 &&
+            reader.read64(base + 64) == 0, "same-page bulk file detachment");
     Cpu64Memory memory { space };
     const Cpu64Memory::Slice slice { memory };
     require(read_word(memory, base) == 42 && read_word(memory, base) == 42,
@@ -553,6 +733,15 @@ void check_fork_shared_pages()
             "fork-family resident page must stay on synchronized callbacks");
     const bool updated = sibling->write64(base, 82);
     require(updated && read_word(memory, base) == 82, "read updated fork-family page");
+    std::uint64_t value {};
+    require(sibling->copy_resident(base, std::as_writable_bytes(std::span { &value, 1 })) &&
+            value == 82 && AddressSpace64CacheCheck::cached(*sibling, base) &&
+            sibling->unmap(base, page_size) && !AddressSpace64CacheCheck::cached(*sibling, base) &&
+            sibling->map(base, page_size, writable) && sibling->write64(base, 83) &&
+            read_word(memory, base) == 82, "shared interval survived private remap");
+    const auto copy = sibling->clone();
+    require(copy->write64(base, 84) && sibling->read64(base) == 83 &&
+            read_word(memory, base) == 82, "shared cache confused remap and COW");
 }
 
 void check_retained_pte_invalidation()
@@ -948,7 +1137,10 @@ void check_recent_pages_outside_slice()
     AddressSpace64 space;
     require(space.map(base, 2 * page_size, writable), "map recent pages");
     require(space.write64(base, 11) && space.read64(base) == 11, "initial direct access");
-    require(space.unmap(base, page_size), "unmap recent page");
+    require(space.write64(base + page_size, 33) && space.unmap(base, page_size) &&
+            !AddressSpace64CacheCheck::cached(space, base) &&
+            AddressSpace64CacheCheck::cached(space, base + page_size) &&
+            space.read64(base + page_size) == 33, "small unmap flushed unrelated resident page");
     require(space.map(base, page_size, writable) && space.write64(base, 22) &&
             space.read64(base) == 22, "remap recent page");
     require(space.protect(base, page_size, read_only) && space.read64(base) == 22,
@@ -1043,6 +1235,11 @@ void run_benchmark()
 
 int main(int argc, char** argv)
 {
+#if defined(__x86_64__) || defined(_M_X64)
+    check_alignment_callbacks();
+#endif
+    check_unaligned_transfers();
+    check_bulk_frame();
     check_bulk_memory();
     check_leaf_registry();
     if (const auto* cache = std::getenv("ILEMU_N51_DYLD_CACHE")) {

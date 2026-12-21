@@ -103,6 +103,7 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     files.swap(kernel.files_);
     console.swap(kernel.console_fds_);
     sockets.swap(kernel.sockets_);
+    kernel.invalidate_wait_summary();
     kqueues.swap(kernel.kqueues_);
     guards.swap(kernel.descriptor_guards_);
     extra_descriptor_flags.swap(kernel.extra_descriptor_flags_);
@@ -346,11 +347,13 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     retire_closed_descriptors(prepared_exec_files_->console);
     retire_closed_descriptors(prepared_exec_files_->kqueues);
     prepared_exec_files_.reset();
+    invalidate_wait_summary();
     kevent_waits_.clear();
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();
     clear_psynch_waits();
+    cached_sources_.reset();
     child_waits_.clear();
     pthread_runtime_.prepare_exec();
     assumed_thread_ids_.clear();
@@ -359,6 +362,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     std::erase_if(thread_names_,
         [&](const auto& entry) { return entry.first != current_thread_slot_; });
     thread_terminated_ = false;
+    cached_sources_.reset();
     signal_suspends_.clear();
     signal_sources_.clear();
     inherit_signals_for_image(*this, true, request.attributes);
@@ -580,6 +584,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::wait4(const Arguments& args)
     const std::lock_guard lock { shared_state_->mach_mutex };
     if (const auto result = try_wait4_locked(wait))
         return *result;
+    cached_sources_.reset();
     child_waits_.insert_or_assign(current_thread_slot_, wait);
     thread_blocked_ = true;
     return { };
@@ -645,6 +650,7 @@ void Arm64DarwinKernel::collect_ready_child_waits_locked(
         const auto error = result->error;
         ready.push_back(
             { waiter->first, error ? error : result->first, error != 0 });
+        cached_sources_.reset();
         waiter = child_waits_.erase(waiter);
     }
 }
@@ -656,6 +662,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     clear_semaphore_waits();
     clear_mach_waits();
     clear_psynch_waits();
+    cached_sources_.reset();
     child_waits_.clear();
     const std::lock_guard lock { shared_state_->mach_mutex };
     auto& record = shared_state_->processes.at(process_->pid);

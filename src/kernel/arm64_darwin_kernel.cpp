@@ -611,8 +611,15 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
         process_->resource_limits[darwin::resource::open_files].current);
     for (int fd = std::max(0, minimum);
         static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
-        if (!valid_descriptor(fd))
+        if (!valid_descriptor(fd)) {
+            // A parked select can still name a closed descriptor. Its summary
+            // may have been queried between close and reuse of this number.
+            if (!select_waits_.empty()) {
+                cached_sources_.reset();
+                deadline_dirty_ = true;
+            }
             return fd;
+        }
     }
     return -1;
 }

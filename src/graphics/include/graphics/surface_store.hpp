@@ -202,6 +202,8 @@ public:
         SurfaceCpuAccessSet& access);
     [[nodiscard]] static std::optional<std::vector<std::uint32_t>>
     read_shared_argb(const SharedPages& surface);
+    [[nodiscard]] static bool fill_shared_argb(const SharedPages& surface,
+        std::uint32_t argb, const HostRectangle& area);
     // Pixels describe the entire source frame in host row order.
     [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area);
@@ -288,7 +290,8 @@ public:
 private:
     [[nodiscard]] static bool write_shared_argb_impl(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
-        std::span<std::uint64_t> expected_generations, ArgbSource source);
+        std::span<std::uint64_t> expected_generations, ArgbSource source,
+        std::optional<std::uint32_t> solid = std::nullopt);
     friend class SurfaceTransportLease;
     struct SyncState {
         std::mutex mutex;
