@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "vulkan_android_program_target.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "program_target_fence.hpp"
+#include <poll.h>
 #include "vulkan_program_transfer.hpp"
 #include <algorithm>
 #include <cstring>
@@ -38,10 +40,22 @@ namespace {
         {
             return allocation_->buffer();
         }
+        std::optional<std::uint32_t> initial_color() const override
+        {
+            return allocation_->initial_color;
+        }
         int take_ready_fd() override { return std::exchange(fd_, -1); }
+        std::shared_ptr<void> retained_import() const override
+        {
+            return allocation_->retained_import();
+        }
         void retain_import(std::shared_ptr<void> image) override
         {
             allocation_->retain_import(std::move(image));
+        }
+        void sampled_until(std::shared_ptr<ProgramTargetFence> fence) override
+        {
+            allocation_->sampled_fence = std::move(fence);
         }
         bool publish(int fd) override { return publish_(fd); }
 
@@ -50,6 +64,14 @@ namespace {
         int fd_;
         std::function<bool(int)> publish_;
     };
+}
+
+bool VulkanProgramTargetAllocation::sample_retired() const
+{
+    if (!sampled_fence || sampled_fence->get() < 0)
+        return false;
+    pollfd fd { sampled_fence->get(), POLLIN, 0 };
+    return poll(&fd, 1, 0) == 1 && fd.revents == POLLIN;
 }
 
 bool configure_android_program_target(VkPhysicalDevice physical,

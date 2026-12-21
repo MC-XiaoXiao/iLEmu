@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
+#include "graphics/program_target_cache.hpp"
 #include "../src/foundation/frontend_patches.hpp"
 #include "execution/native_memory.hpp"
 #include "foundation/output.hpp"
 #include "foundation/macho.hpp"
 #include "kernel/kernel.hpp"
+
+#ifdef GLES_TEST_VULKAN
+#include "../src/host/graphics/vulkan_gles_renderer.hpp"
+#include "graphics/display.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -13,6 +19,133 @@
 #include <sstream>
 
 using namespace ilemu;
+
+#ifdef GLES_TEST_VULKAN
+static void check_vulkan_queue()
+{
+    std::shared_ptr<GlesRenderer> renderer = create_vulkan_gles_renderer(
+        {}, nullptr, GlesDeviceSelection::PreferHardware);
+    if (!renderer)
+        return; // Headless build hosts may lack an ICD.
+    const HostSurfaceDescriptor descriptor { 48, 45, 192, 0x42475241 };
+    const HostRectangle full { 0, 0, 48, 45 };
+    auto source = renderer->create_surface({ 1, 1 }, descriptor);
+    auto target = renderer->create_surface({ 1, 2 }, descriptor);
+    auto commands = renderer->create_command_encoder();
+    GlesRenderer::FenceProbe first;
+    // Wrap the command ring twice. Keep an observer of the first batch
+    // while overwriting the source after each cross-target transfer.
+    for (unsigned i = 0; i < 14; ++i) {
+        assert(commands->fill(source, full, 0xff123400U + i));
+        assert(commands->submit(PerfSubmitReason::GlesSync));
+        if (!i)
+            assert(renderer->insert_fence(source->key(), first) && first);
+        assert(commands->copy(source, target, full, full));
+        assert(commands->submit(PerfSubmitReason::Compositor));
+    }
+    assert(commands->fill(source, full, 0xff000000));
+    assert(first(true) && first(false));
+    DisplayFrame pixels;
+    assert(renderer->read_surface(*target, pixels));
+    assert(pixels.pixels.size() == 48 * 45);
+    assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff12340d; }));
+    assert(renderer->read_surface(*source, pixels));
+    assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff000000; }));
+    std::cout << "PASS Vulkan slot reuse, retained fence and ordered readback\n";
+}
+#endif
+
+static void check_program_target_retirement()
+{
+    ProgramTargetPool<int> pool;
+    auto target = std::make_shared<int>(42);
+    auto slot = target;
+    pool.retain(target, 8, 9);
+    assert(!pool.take(8, 9));
+    target.reset();
+    assert(!pool.take(8, 9));
+    slot.reset();
+    assert(!pool.take(9, 8));
+    const auto recycled = pool.take(8, 9);
+    assert(recycled && *recycled == 42 && !pool.take(8, 9));
+    ProgramTargetPool<int> samples;
+    samples.retain(recycled, 8, 9);
+    auto pending = std::make_shared<int>(19);
+    samples.retain(pending, 8, 9);
+    bool signaled = false;
+    const auto retired = [&](int value) { return value == 19 && signaled; };
+    assert(!samples.take(8, 9, retired));
+    pending.reset();
+    assert(!samples.take(8, 9, retired));
+    signaled = true;
+    assert(!pool.take(8, 9));
+    assert(*samples.take(8, 9, retired) == 19);
+    class Sample final : public GlesProgramTarget {
+    public:
+        explicit Sample(std::shared_ptr<HostSurface> surface)
+            : GlesProgramTarget({}, std::move(surface)) {}
+        Api api() const override { return Api::AndroidHardwareBuffer; }
+    };
+    const auto make_surface = [] {
+        return std::make_shared<HostSurface>(HostSurfaceKey { 1, 2 },
+            HostSurfaceDescriptor { 8, 9, 32, 0x42475241 });
+    };
+    auto source = make_surface();
+    ProgramSample sample { std::make_shared<Sample>(source), 1, 2 };
+    assert(sample.current(source.get(), 1, 2));
+    assert(!sample.current(make_surface().get(), 1, 2));
+    assert(!sample.current(source.get(), 1, 3));
+    assert(!sample.current(source.get(), 3, 2));
+}
+
+static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
+{
+    using Registry = UserlandHleRegistry;
+    Registry registry(memory, output);
+    std::vector<unsigned> seen;
+    constexpr unsigned context = 0x1234;
+    for (const auto& [symbol, abi] : { std::pair { "_glViewport", Registry::StateAbi::Words4 },
+             std::pair { "_glVertexAttribPointer", Registry::StateAbi::Words6 } }) {
+        registry.register_state_function("/test", symbol, [&](UserlandHleCall& call) {
+            assert(call.prefix_argument(0) == context);
+            seen.push_back(call.argument(0));
+            seen.push_back(call.argument(call.symbol() == "_glViewport" ? 3 : 5));
+        }, abi);
+        const auto& entry = registry.registrations_.back();
+        const unsigned pc = 0x20000 + 4U * entry.id;
+        registry.installed_calls_[pc] = { entry.id, symbol, false, {}, 1 };
+        assert(registry.register_calls(entry, pc, context));
+    }
+    auto& batch = registry.register_calls_;
+    assert(batch.stack_words[0] == 3 && batch.stack_words[1] == 1);
+    batch.calls[0] = { 1, { context, 11, 2, 3, 44 } };
+    batch.calls[1] = { 0, { context, 55, 2, 3, 4, 5, 66 } };
+    const auto registers = cpu.registers();
+    registry.replay_register_calls(cpu, 1, 2);
+    assert((seen == std::vector<unsigned> { 11, 44, 55, 66 }));
+    assert(batch.stack_words[0] == 1 && batch.stack_words[1] == 3);
+    batch.calls[0] = { 1, { context, 77, 2, 3, 4, 5, 88 } };
+    registry.replay_register_calls(cpu, 1, 1);
+    assert(seen[4] == 77 && seen[5] == 88);
+    assert(cpu.registers() == registers);
+    registry.register_state_function("/test", "_glUniformMatrix4fv", [&](UserlandHleCall& call) {
+        assert(call.argument(0) == 3 && call.argument(1) == 1 && call.argument(2) == 0);
+        assert(call.uniform_payload().size() == 16 && call.uniform_payload()[15] == 99);
+        seen.push_back(call.uniform_payload()[0]);
+    }, Registry::StateAbi::Matrix4);
+    const auto& matrix = registry.registrations_.back();
+    const unsigned pc = 0x20000 + 4U * matrix.id;
+    registry.installed_calls_[pc] = { matrix.id, matrix.symbol, false, {}, 1 };
+    assert(registry.register_calls(matrix, pc, context));
+    assert(batch.stack_words[0] == 8);
+    batch.calls[0] = { 0, { context, 3, 1, 0, 77 } };
+    batch.calls[0].arguments[19] = 99;
+    registry.replay_register_calls(cpu, 1, 1);
+    assert(seen.back() == 77 && cpu.registers() == registers);
+    registry.reset_mappings();
+    assert(registry.register_calls_image_.empty());
+    assert(!registry.register_calls(registry.registrations_.back(), 0, context));
+}
 
 static void check_worker_credits()
 {
@@ -412,6 +545,11 @@ int main(int argc, char** argv)
     Dynarmic::ExclusiveMonitor monitor { 1 };
     Cpu cpu(0, *memory, monitor);
     check_symbol_sharing(*memory, output, cpu);
+    check_program_target_retirement();
+    check_bridge_replay(*memory, output, cpu);
+#ifdef GLES_TEST_VULKAN
+    check_vulkan_queue();
+#endif
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr,

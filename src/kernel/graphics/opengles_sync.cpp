@@ -24,6 +24,9 @@ namespace {
         return symbol.starts_with("_glUniform") ||
                symbol == "_glBindTexture" || symbol == "_glActiveTexture" ||
                symbol == "_glVertexAttribPointer" || symbol == "_glScissor" ||
+               symbol == "_glViewport" || symbol == "_glColorMask" ||
+               symbol == "_glBindFramebuffer" || symbol == "_glBindFramebufferOES" ||
+               symbol == "_glBindRenderbuffer" || symbol == "_glBindRenderbufferOES" ||
                symbol == "_glEnableVertexAttribArray" || symbol == "_glDisableVertexAttribArray" ||
                symbol == "_glEnable" || symbol == "_glDisable" ||
                symbol == "_glBlendFunc" || symbol == "_glBlendFuncSeparate";

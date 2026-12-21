@@ -744,6 +744,8 @@ public:
         std::optional<std::size_t> preceding_receiver;
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
+        using Pulse = KernelSharedState::IOKitDisplayVSync::Pulse;
+        Pulse pending_pulse {};
         // NotifyFunc has begun but SwapEnd has not retired its sequence.
         struct Inflight {
             std::size_t processor;
@@ -751,10 +753,12 @@ public:
             std::uint32_t connection, thread_object;
             std::uint64_t image_epoch;
             std::chrono::steady_clock::time_point started;
+            Pulse pulse {};
             bool operator==(const Inflight&) const = default;
         };
         boost::container::small_vector<Inflight, 1> inflight;
         bool callback_pending { };
+        std::optional<std::chrono::steady_clock::time_point> queued_at;
     };
     // Read the related host scheduling hints under one ownership boundary.
     // Reuse only until Guest execution or event delivery can change them.

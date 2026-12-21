@@ -3015,7 +3015,9 @@ void UserlandHleRegistry::invoke(UserlandHleCall& call,
     if (measure_hle) {
         const auto elapsed = std::chrono::steady_clock::now() - hle_start;
         performance_counters().record_hle(
-            hle_performance_bucket(registration.image_suffix, symbol),
+            performance_counters().display_window_active() && symbol.starts_with("_gl") &&
+                    !call.saved_arguments_
+                ? symbol : hle_performance_bucket(registration.image_suffix, symbol),
             static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
                     .count()));
@@ -3033,14 +3035,15 @@ execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
         batch.required_r0.has_value() != required_r0.has_value()) {
         register_calls_image_ = registration.image_suffix;
         batch.entries = {};
+        batch.stack_words = {};
     }
     batch.required_r0 = required_r0;
     auto entries = std::span { batch.entries }.first(
         batch.entries.size() - (required_r0 ? 1U : 0U));
     // Learn exact ARM entries from ordinary calls. The bounded wire table
     // should reflect the hot setters, not the order of the installed exports.
-    const auto allowed = required_r0 ? registration.state_abi == StateAbi::ContextFirst
-                                     : registration.state_abi != StateAbi::None;
+    const auto abi = registration.state_abi;
+    const bool allowed = abi != StateAbi::None && (!required_r0 || abi != StateAbi::Direct);
     if (entry && allowed && !registration.prefix &&
         registration.kind == RoutineKind::Bridge && registration.patch == EntryPatch::Memory &&
         std::none_of(entries.begin(), entries.end(),
@@ -3054,6 +3057,13 @@ execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
             if (exact && installed.id == registration.id && installed.symbol == registration.symbol &&
                 !installed.thumb && !installed.original_entry && !installed.argument_guard_patch) {
                 std::move_backward(entries.begin(), entries.end() - 1, entries.end());
+                auto stack = std::span { batch.stack_words }.first(entries.size());
+                std::move_backward(stack.begin(), stack.end() - 1, stack.end());
+                const unsigned arity = abi == StateAbi::Words6 ? 6U :
+                    abi == StateAbi::Words5 ? 5U : abi == StateAbi::Words4 ? 4U : 0U;
+                stack.front() = static_cast<unsigned char>(arity ? arity - 4U + required_r0.has_value() : 0U);
+                if (abi >= StateAbi::Vector1)
+                    stack.front() = 4U + static_cast<unsigned>(abi) - static_cast<unsigned>(StateAbi::Vector1);
                 entries.front() = { entry,
                     arm_svc_opcode | userland_hle_svc_namespace | registration.id };
             }
@@ -3075,7 +3085,7 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
         const auto* target = find_registration(
             static_cast<std::uint16_t>(entry.instruction & userland_hle_call_mask));
         if (!entry.address || !target || target->state_abi == StateAbi::None ||
-            (prefix && (target->state_abi != StateAbi::ContextFirst ||
+            (prefix && (target->state_abi == StateAbi::Direct ||
                            logged.arguments[0] != *prefix)) ||
             target->image_suffix != register_calls_image_)
             throw std::logic_error { "invalid register-only HLE" };
@@ -3086,12 +3096,29 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
             call.prefix_argument_count_ = 1;
             call.prefix_arguments_[0] = logged.arguments[0];
         }
+        const auto capture = register_calls_.stack_words[logged.index];
+        if (capture >= 4)
+            call.uniform_payload_ = { logged.arguments + 4, capture == 8 ? 16U : capture - 3U };
         std::copy_n(logged.arguments + call.prefix_argument_count_,
-            4U - call.prefix_argument_count_, call.saved_arguments_.emplace().begin());
+            4U + (capture < 4 ? capture : 0U) - call.prefix_argument_count_,
+            call.saved_arguments_.emplace().begin());
         invoke(call, *target);
         if (call.pending_ready_ || call.tail_call_address_ || call.resume_original_ ||
             call.resume_original_persistently_)
             throw std::logic_error { "register-only HLE changed control flow" };
+    }
+    // Hits in the runner bypass learning at the ordinary trap. Keep them
+    // ahead of cold setters, but only after all recorded indices have been
+    // consumed. Move the ABI code with its exact ARM entry.
+    unsigned used = 0;
+    for (const auto& call : std::span { register_calls_.calls }.first(count))
+        used |= 1U << call.index;
+    for (unsigned i = 1; (used >> i) != 0; ++i) {
+        if (!(used & (1U << i)))
+            continue;
+        auto& batch = register_calls_;
+        std::rotate(batch.entries.begin(), batch.entries.begin() + i, batch.entries.begin() + i + 1);
+        std::rotate(batch.stack_words.begin(), batch.stack_words.begin() + i, batch.stack_words.begin() + i + 1);
     }
 }
 

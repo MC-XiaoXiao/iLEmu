@@ -40,6 +40,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     add_executable(gles_frontend_test gles_frontend_test.cpp)
     target_compile_options(gles_frontend_test PRIVATE -UNDEBUG -fno-access-control)
     target_link_libraries(gles_frontend_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    if(TARGET ilemu_vulkan_shaders)
+        target_compile_definitions(gles_frontend_test PRIVATE GLES_TEST_VULKAN)
+        target_link_libraries(gles_frontend_test PRIVATE iLEmu::host_graphics)
+    endif()
     # Exercise the real ARM producer when a cross assembler is available.
     find_program(GLES_TEST_CLANG clang)
     find_program(GLES_TEST_OBJCOPY llvm-objcopy)

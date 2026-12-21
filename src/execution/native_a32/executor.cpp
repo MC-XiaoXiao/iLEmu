@@ -228,6 +228,7 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         peer.exception_pc = result.exception_pc;
         if (result.reason == ILEMU_A32_SVC) {
             ++dispatch.svc_exits;
+            native_traps.record(result.svc_immediate, peer.state.registers[12]);
             peer.stop = NativePeer::Stop::Svc;
             peer.svc = result.svc_immediate;
         } else if (result.reason == ILEMU_A32_TIMEOUT) {
@@ -313,6 +314,7 @@ GuestExit run_guest(CpuThreadState& thread,
 
         assist.clear_exclusive_state();
         const auto timeout_ms = watchdog_ms(deadline, checked_at);
+        const auto* journal = calls;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             auto* dispatch = NativeDispatchScope::current();
             if (attempts == 1 && dispatch && !svc_batch && !calls) {
@@ -322,8 +324,11 @@ GuestExit run_guest(CpuThreadState& thread,
             return session.run(thread, timeout_ms, repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr));
         });
-        if (auto* dispatch = NativeDispatchScope::current())
+        if (auto* dispatch = NativeDispatchScope::current()) {
             ++dispatch->runs;
+            if (journal)
+                dispatch->register_calls += journal->completed;
+        }
         session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
         if (auto* kernel_entry = KernelEntryScope::current())
@@ -333,8 +338,10 @@ GuestExit run_guest(CpuThreadState& thread,
             measure(timing, &NativeTurnTiming::publish,
                 [&] { session.publish_inline_pages(memory, outcome.inline_pages); });
         if (result.reason == ILEMU_A32_SVC) {
-            if (auto* dispatch = NativeDispatchScope::current())
+            if (auto* dispatch = NativeDispatchScope::current()) {
                 ++dispatch->svc_exits;
+                native_traps.record(result.svc_immediate, thread.registers[12]);
+            }
             auto boundary = stopped(StopReason::Svc, result.exception_pc);
             boundary.svc = result.svc_immediate;
             return boundary;
@@ -346,8 +353,15 @@ GuestExit run_guest(CpuThreadState& thread,
             return stopped(reason == StopReason::None
                     ? StopReason::HostDeadline : reason, thread.registers[15]);
         }
+        if (result.reason == ILEMU_A32_JOURNAL_FULL && journal &&
+            journal->completed == journal->capacity)
+            return stopped(StopReason::None, thread.registers[15]);
         if (result.reason != ILEMU_A32_FAULT)
             throw std::runtime_error("native-a32 runner returned an invalid run result");
+        // Publish the ordered journal before resolving or retrying a fault.
+        // The interrupted PC is still live. The next run has no offer.
+        if (journal && journal->completed && result.signal_number != SIGTRAP)
+            return stopped(StopReason::None, thread.registers[15]);
         if (result.signal_number == SIGTRAP)
             return stopped(StopReason::Breakpoint, result.exception_pc);
         // Older ARM64 Linux SWP emulation reports an operand fault as a

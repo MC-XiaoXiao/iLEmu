@@ -5,6 +5,7 @@
 // Adapt guest GLES contexts, drawing commands and resources to the
 // renderer boundary.
 
+#include "graphics/frame_work_counters.hpp"
 #include "kernel/opengles_hle.hpp"
 
 #include "../mach/support.hpp"
@@ -942,6 +943,26 @@ struct OpenGlesHle::VertexInputs {
         } catch (const std::bad_alloc&) {
             return false;
         }
+        if (performance_counters().display_window_active()) {
+            // Compare bytes already validated and copied for the live draw.
+            // Never infer immutability from guest addresses alone.
+            struct Prior {
+                const AddressSpace* memory {};
+                std::uint64_t address {};
+                std::size_t size {};
+                std::array<std::byte, 512> bytes {};
+            };
+            static thread_local Prior prior;
+            if (prior.memory == &memory && prior.address == address && prior.size == bytes.size()) {
+                ++frame_work.repeated;
+                if (!std::equal(bytes.begin(), bytes.end(), prior.bytes.begin()))
+                    ++frame_work.mutated;
+            }
+            prior.memory = &memory;
+            prior.address = address;
+            prior.size = bytes.size();
+            std::copy(bytes.begin(), bytes.end(), prior.bytes.begin());
+        }
         position.bytes = bytes;
         if (program.color_array.enabled)
             color.bytes = bytes.subspan(program.color_array.pointer - base.pointer);
@@ -1750,6 +1771,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto index_pointer = indexed ? call.argument(ranged ? 5U : 3U) : 0;
     const auto element_buffer_name =
         context->vertex_arrays().bound_element_array_buffer;
+    if (indexed) {
+        ++frame_work.elements;
+        if (!element_buffer_name)
+            ++frame_work.client_indices;
+        if (std::ranges::any_of(context->vertex_arrays().generic_arrays,
+                [](const auto& item) { return item.second.enabled && !item.second.buffer; }))
+            ++frame_work.client_attributes;
+    }
     const auto* element_buffer = indexed && element_buffer_name != 0
                                      ? resources_.buffer(element_buffer_name)
                                      : nullptr;
@@ -4367,8 +4396,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         registry.register_state_function(std::string { opengles_image },
             std::move(symbol), std::move(handler));
     };
-    // GLI reserves r0 for the context. Only synchronous setters whose
-    // entire argument list fits in r1-r3 can use the prefixed journal.
+    // GLI reserves r0 for the context. Four-word setters need one
+    // captured stack word when reached through that dispatch table.
+    const auto state4 = [&registry](std::string symbol, UserlandHleRegistry::Handler handler) {
+        registry.register_state_function(std::string { opengles_image },
+            std::move(symbol), std::move(handler), UserlandHleRegistry::StateAbi::Words4);
+    };
     const auto context_state = [&registry](std::string symbol,
                                    UserlandHleRegistry::Handler handler) {
         registry.register_state_function(std::string { opengles_image },
@@ -4484,7 +4517,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glFrustumx", setter(&OpenGlesHle::projection));
     state("_glPushMatrix", setter(&OpenGlesHle::set_push_matrix));
     state("_glPopMatrix", setter(&OpenGlesHle::set_pop_matrix));
-    state("_glClearColor", setter(&OpenGlesHle::set_clear_color));
+    state4("_glClearColor", setter(&OpenGlesHle::set_clear_color));
     add("_glClearColorx", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
@@ -4638,9 +4671,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 });
         }
     });
-    add("_glViewport", setter(&OpenGlesHle::set_viewport));
-    add("_glScissor", setter(&OpenGlesHle::set_scissor));
-    add("_glColorMask", setter(&OpenGlesHle::set_color_mask));
+    state4("_glViewport", setter(&OpenGlesHle::set_viewport));
+    state4("_glScissor", setter(&OpenGlesHle::set_scissor));
+    state4("_glColorMask", setter(&OpenGlesHle::set_color_mask));
     context_state("_glDepthMask", setter(&OpenGlesHle::set_depth_mask));
     add("_glClearDepthx", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
@@ -5050,8 +5083,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
         }
     });
-    state("_glBlendFuncSeparate", setter(&OpenGlesHle::set_blend_func));
-    state("_glBlendFuncSeparateOES", setter(&OpenGlesHle::set_blend_func));
+    state4("_glBlendFuncSeparate", setter(&OpenGlesHle::set_blend_func));
+    state4("_glBlendFuncSeparateOES", setter(&OpenGlesHle::set_blend_func));
     context_state("_glBlendFunc", setter(&OpenGlesHle::set_blend_func));
     context_state("_glBlendEquation", setter(&OpenGlesHle::set_blend_equation));
     context_state("_glBlendEquationOES", setter(&OpenGlesHle::set_blend_equation));

@@ -5,6 +5,7 @@
 // Own a boot session and coordinate guest scheduling, lifecycle, time
 // and shutdown.
 
+#include "graphics/frame_work_counters.hpp"
 #include "foundation/host_file_pager.hpp"
 #include "runtime/emulator_session.hpp"
 #include "crypto/key_store.hpp"
@@ -3604,7 +3605,14 @@ void EmulatorSession::run()
         set_interaction_throttle(true);
         jit_work_signal->notify_work();
     };
+    auto touch_deadline = std::chrono::steady_clock::time_point {};
     const auto enqueue_sampled_touch = [&](const TouchInput& input) {
+        const auto now = std::chrono::steady_clock::now();
+        touch_deadline = input.host_sample_time.value_or(now) + std::chrono::milliseconds { 6 };
+        if (input.host_sample_time && now > *input.host_sample_time)
+            frame_work.touch_delay_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                now - *input.host_sample_time).count();
+        ++frame_work.touch_samples;
         const auto timestamp = realtime_pacer && input.host_sample_time
             ? std::optional { realtime_pacer->device_time_at(
                   *input.host_sample_time) }
@@ -3775,7 +3783,7 @@ void EmulatorSession::run()
                     break;
                 case LiveControlCommandKind::Touch:
                     note_interactive_host_activity();
-                    initial_runtime->kernel->enqueue_touch_input(command.touch);
+                    enqueue_sampled_touch(command.touch);
                     output.marker("[control] touch queued");
                     mark_transition_input_complete("touch");
                     break;
@@ -3962,6 +3970,10 @@ void EmulatorSession::run()
                                 scheduler.set_dispatch_diagnostics(true);
                             }
                             display_performance_window = command.message;
+                            if (native_a32)
+                                native_process_runtime.begin_display_window();
+                            frame_work.consume();
+                            execution::native_traps.consume();
                             // A formal no-content performance window must not
                             // fall back to the headless presenter's per-frame
                             // PNG writes. The first frame was already captured
@@ -4006,8 +4018,12 @@ void EmulatorSession::run()
                         const auto snapshot =
                             performance_counters().end_display_window();
                         if (snapshot) {
-                            output.line(format_display_performance_summary(
-                                *snapshot, *display_performance_window));
+                            auto summary = format_display_performance_summary(
+                                *snapshot, *display_performance_window);
+                            if (native_a32)
+                                summary += native_process_runtime.display_window_summary() + frame_work.consume() +
+                                    execution::native_traps.consume();
+                            output.line(summary);
                         } else {
                             output.marker(
                                 "[control] error: perf window could not end");
@@ -4794,15 +4810,25 @@ void EmulatorSession::run()
                 runnable(input_receiver_process) ||
                 (display_scanout_owner && runnable(display_scanout_owner->kernel->process().pid)) ||
                 std::any_of(visible_processes.begin(), visible_processes.end(), runnable));
+        // Direct CoreSurface scanout and IOMFB layer composition have
+        // different owners. The latter publishes the submitting PID with the
+        // display content. Never use that fallback to refresh a raw mapping.
+        auto* panel_owner = display_scanout_owner;
+        if (!panel_owner && native_a32 && boost_ui) {
+            const auto pid = initial_runtime->kernel->display_content_owner_process_id();
+            auto* owner = pid ? runtime_index.find(pid) : nullptr;
+            if (owner && !owner->kernel->process().exited)
+                panel_owner = owner;
+        }
         // A remote client can receive its own VSync without producing panel
         // pixels. Give the real scanout owner's pending receiver or callback
         // the existing bounded frame dependency turns while it services the
         // panel. Retain the active client's hint when the panel has no work.
-        if ((native_a32 || boost_ui) && display_scanout_owner &&
-            display_scanout_owner->kernel->process().pid != active_process &&
-            !display_scanout_owner->kernel->process().exited &&
+        if ((native_a32 || boost_ui) && panel_owner &&
+            panel_owner->kernel->process().pid != active_process &&
+            !panel_owner->kernel->process().exited &&
             initial_runtime->kernel->display_powered_on()) {
-            prefer_display_dependency(*display_scanout_owner, true);
+            prefer_display_dependency(*panel_owner, true);
         }
         if (!frame_dependency_thread && active_process) {
             if (auto* runtime = runtime_index.find(*active_process))
@@ -4815,8 +4841,8 @@ void EmulatorSession::run()
                 if (pid && std::find(active_ui.begin(), active_ui.end(), *pid) == active_ui.end())
                     active_ui.push_back(*pid);
             };
-            if (display_scanout_owner)
-                include(display_scanout_owner->kernel->process().pid);
+            if (panel_owner)
+                include(panel_owner->kernel->process().pid);
             include(active_process);
             if (recent_input)
                 include(input_receiver_process);
@@ -4843,28 +4869,28 @@ void EmulatorSession::run()
                     std::span<const std::uint32_t> { providers });
             }
         }
-        if (boost_ui && !ipc_dependency_thread && display_scanout_owner &&
+        if (boost_ui && !ipc_dependency_thread && panel_owner &&
             scheduler.process_runnable_count(
-                display_scanout_owner->kernel->process().pid) == 0U) {
-            display_scanout_owner->kernel->queued_mach_dependency_providers(providers);
+                panel_owner->kernel->process().pid) == 0U) {
+            panel_owner->kernel->queued_mach_dependency_providers(providers);
             ipc_dependency_thread = scheduler.oldest_runnable_thread(
                 std::span<const std::uint32_t> { providers });
         }
         const auto direct_dependency_thread = ipc_dependency_thread;
         if (!ipc_dependency_thread && !ipc_boosted_pids.empty() &&
             ((foreground.process && !runnable(foreground.process)) ||
-                (boost_ui && display_scanout_owner &&
-                    !runnable(display_scanout_owner->kernel->process().pid)))) {
+                (boost_ui && panel_owner &&
+                    !runnable(panel_owner->kernel->process().pid)))) {
             ipc_dependency_thread = scheduler.oldest_runnable_thread(
                 std::span<const std::uint32_t> { ipc_boosted_pids });
         }
         const auto host_continuation = native_a32 || !lane_policy.host_mapped
             ? std::nullopt : guest_execution_policy.host_continuation(scheduler, dispatch_now);
         auto dispatch_active_process = active_process;
-        if (native_a32 && !dispatch_active_process && display_scanout_owner &&
-            !display_scanout_owner->kernel->process().exited &&
+        if (native_a32 && !dispatch_active_process && panel_owner &&
+            !panel_owner->kernel->process().exited &&
             initial_runtime->kernel->display_powered_on()) {
-            dispatch_active_process = display_scanout_owner->kernel->process().pid;
+            dispatch_active_process = panel_owner->kernel->process().pid;
         }
         // Pair only architectural UI owners and direct, queued dependencies.
         // A generic importance donation or transient spawn boost is insufficient.
@@ -4873,7 +4899,7 @@ void EmulatorSession::run()
             const auto pid = task.pid;
             return JitLaneRole {
                 .role = task.execution_policy->role(),
-                .scanout = &runtime == display_scanout_owner,
+                .scanout = &runtime == panel_owner,
                 .foreground = active_process == pid ||
                     (bounded_transition_throttle && foreground.process == pid),
                 .input = owns_input(pid) ||
@@ -4886,6 +4912,88 @@ void EmulatorSession::run()
         const bool protect_frame = interactive_window &&
             (display_callback_work_active || recently_submitted_frame || activity.urgent_input);
         std::optional<XnuThreadId> frame_preference;
+        std::optional<std::chrono::steady_clock::time_point> client_deadline;
+        if (boost_ui && native_a32 && panel_owner) {
+            // Follow only a runnable receiver/callback on this edge. The
+            // original enqueue time bounds the preference across reschedules,
+            // coalescing and switches of foreground owner.
+            const auto scanout = panel_owner->kernel->process().pid;
+            const auto panel = display_urgent_process == scanout
+                ? display_dispatch_snapshot
+                : panel_owner->kernel->display_vsync_scheduling_snapshot();
+            const auto prefer = [&](std::uint32_t pid, std::optional<std::size_t> processor) {
+                if (!processor || frame_preference)
+                    return;
+                const XnuThreadId thread { pid, static_cast<std::uint32_t>(*processor) };
+                const auto info = scheduler.info(thread);
+                if (thread != native_event_yielded_thread && info &&
+                    info->state == XnuThreadState::Runnable)
+                    frame_preference = thread;
+            };
+            // Drain the physical HID handoff before granting another render
+            // turn. Do not renew this budget on guest callbacks or IPC.
+            const bool tracking = frame_now < touch_deadline;
+            if (tracking) {
+                for (auto thread : { input_preferred_thread, queued_input_thread })
+                    if (thread)
+                        prefer(thread->process, thread->thread);
+                if (frame_preference)
+                    client_deadline = touch_deadline;
+            }
+            const auto client = [&](std::uint32_t pid) {
+                if (pid == scanout || frame_preference || !scheduler.process_runnable_count(pid))
+                    return;
+                auto* runtime = runtime_index.find(pid);
+                if (!runtime || runtime->kernel->process().exited)
+                    return;
+                const auto tick = display_urgent_process == pid
+                    ? display_dispatch_snapshot
+                    : runtime->kernel->display_vsync_scheduling_snapshot();
+                if (const auto end = NativeProcessRuntime::shared_pulse_deadline(
+                        panel, tick.pending_pulse, frame_now)) {
+                    prefer(pid, tick.preceding_receiver);
+                    prefer(pid, tick.dependency);
+                    if (tick.callback_pending)
+                        prefer(pid, tick.callback);
+                    if (frame_preference)
+                        client_deadline = end;
+                }
+                for (const auto& frame : tick.inflight) {
+                    if (frame_preference)
+                        break;
+                    if (const auto end = NativeProcessRuntime::shared_pulse_deadline(
+                            panel, frame.pulse, frame_now)) {
+                        prefer(pid, frame.processor);
+                        if (frame_preference)
+                            client_deadline = end;
+                    }
+                }
+                // Tracking can submit without a VSync callback. Follow the
+                // runnable UI task after HID copyout, preserving its own QoS.
+                if (tracking && !frame_preference) {
+                    if (auto thread = scheduler.highest_priority_runnable_thread(
+                            pid, native_event_yielded_thread)) {
+                        prefer(pid, thread->thread);
+                        if (frame_preference)
+                            client_deadline = touch_deadline;
+                    }
+                }
+            };
+            if (active_process)
+                client(*active_process);
+            for (const auto pid : foreground_processes)
+                if (pid != active_process)
+                    client(pid);
+            for (const auto& frame : panel.inflight)
+                if (frame_now - frame.started < std::chrono::milliseconds { 12 })
+                    prefer(scanout, frame.processor);
+        }
+        if (frame_preference) {
+            if (frame_preference->process == panel_owner->kernel->process().pid)
+                ++frame_work.panel_turns;
+            else
+                ++frame_work.client_turns;
+        }
         if (protect_frame) {
             const auto critical = [&](XnuThreadId thread) {
                 const auto* runtime = runtime_index.find(thread.process);
@@ -4951,7 +5059,7 @@ void EmulatorSession::run()
             const auto& task = runtime.kernel->process();
             const auto pid = task.pid;
             const auto& policy = *task.execution_policy;
-            return &runtime == initial_runtime || &runtime == display_scanout_owner ||
+            return &runtime == initial_runtime || &runtime == panel_owner ||
                 input_receiver_process == pid || active_process == pid ||
                 foreground.process == pid || policy.role() == DarwinProcessRole::FocalUi ||
                 runtime.image_activation_pending || policy.visible().value_or(false) ||
@@ -5399,8 +5507,8 @@ void EmulatorSession::run()
                 // Retain the scanout owner across short GPU waits for at most
                 // half a refresh. On SMP, only extend a singleton turn when
                 // no input or frame dependency is ready to run.
-                const bool serial_scanout = !parallel_guest_batch &&
-                    prepared.runtime == display_scanout_owner && !gdb_server &&
+                const bool serial_scanout = native_interaction && !parallel_guest_batch &&
+                    prepared.runtime == panel_owner && !gdb_server &&
                     (native_up || !NativeProcessRuntime::has_runnable_peer(
                         scheduler, dispatch_observation)) &&
                     panel > now &&
@@ -5411,7 +5519,10 @@ void EmulatorSession::run()
                           iokit_abi::display_vsync::period_absolute_time / 2 }
                     : prepared.execution.host_slice_budget;
                 prepared.execution.host_deadline = now + host_limit;
-                if (host_control_deadline && *host_control_deadline > now)
+                if (client_deadline && prepared.scheduled.thread == frame_preference)
+                    prepared.execution.host_deadline = std::min(
+                        prepared.execution.host_deadline, *client_deadline);
+                if (host_control_deadline)
                     prepared.execution.host_deadline = std::min(
                         prepared.execution.host_deadline, *host_control_deadline);
                 // Hardware execution uses a wall-clock checkpoint. Give the

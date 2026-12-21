@@ -4,6 +4,7 @@
 //
 // Render guest GLES state and shared surfaces through Vulkan.
 
+#include "graphics/frame_work_counters.hpp"
 #include "vulkan_gles_renderer.hpp"
 #include "vulkan_fetch_batch.hpp"
 #include "panel_presenter.hpp"
@@ -14,6 +15,7 @@
 #include "vulkan_submission_fence.hpp"
 #if defined(__ANDROID__)
 #include "vulkan_android_program_target.hpp"
+#include "graphics/program_target_cache.hpp"
 #include <unistd.h>
 #elif defined(__linux__)
 #include "vulkan_fd_program_target.hpp"
@@ -481,7 +483,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical) override;
+            bool inverted_vertical, bool allow_clear) override;
         bool publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation,
             int ready_fd, bool inverted_vertical);
@@ -498,7 +500,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical) override;
+            bool inverted_vertical, bool allow_clear) override;
         std::shared_ptr<VulkanFdSemaphore> publish_program_target(
             HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
@@ -692,6 +694,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             };
             std::uint64_t incarnation { };
             std::uint64_t revision { 1 };
+            std::optional<std::uint32_t> solid_color;
             std::uint64_t cpu_generation { };
             PerfSurfaceKind kind { PerfSurfaceKind::GlesRenderTarget };
             bool valid { };
@@ -728,6 +731,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 target->render_target_snapshot_layout =
                     render_target_snapshot_layout;
                 target->revision = revision;
+                // A discarded write cannot prove any particular color.
+                target->solid_color.reset();
                 target->cpu_generation = cpu_generation;
                 target->kind = kind;
                 target->valid = valid;
@@ -750,6 +755,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             if (target.revision == std::numeric_limits<std::uint64_t>::max())
                 throw std::overflow_error("Vulkan target revision exhausted");
             ++target.revision;
+            target.solid_color.reset();
         }
 
         static void record_damage(Target& target, HostRectangle rectangle)
@@ -962,6 +968,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VulkanPresentTiming presentation_timing_;
         VkInstance instance_ { };
         bool native_program_target_ { };
+#if defined(__ANDROID__)
+        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_, sample_pool_;
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
         GlesProgramTarget::DeviceIdentity program_device_ { };
 #endif
@@ -2388,6 +2397,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             if (command_pool_ != VK_NULL_HANDLE) {
                 vkDestroyCommandPool(device_, command_pool_, nullptr);
             }
+#if defined(__ANDROID__)
+            program_pool_ = {};
+            sample_pool_ = {};
+#endif
             vkDestroyDevice(device_, nullptr);
         }
         if (instance_ != VK_NULL_HANDLE) {
@@ -2677,6 +2690,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (auto pooled = take_pooled_target(width, height)) {
             pooled->incarnation = incarnation;
             pooled->revision = 1;
+            pooled->solid_color.reset();
             pooled->cpu_generation = 0;
             pooled->kind = PerfSurfaceKind::GlesRenderTarget;
             pooled->valid = false;
@@ -3055,8 +3069,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     {
         if (!slot.in_flight)
             return;
-        const auto wait_result = slot.fence->wait(fence_timeout_nanoseconds);
-        require_success(wait_result, "vkWaitForFences");
+        // Recycling only requires completion. A CPU download still waits
+        // on its retained submission independently for host visibility.
+        const auto status = slot.fence->status();
+        if (status == VK_NOT_READY)
+            require_success(slot.fence->wait(fence_timeout_nanoseconds), "vkWaitForFences");
+        else
+            require_success(status, "vkGetFenceStatus");
         slot.in_flight = false;
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
@@ -3068,10 +3087,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     {
         if (!slot.in_flight)
             return true;
-        const auto wait_result = slot.fence->wait(0);
-        if (wait_result == VK_TIMEOUT || wait_result == VK_NOT_READY)
+        const auto wait_result = slot.fence->status();
+        if (wait_result == VK_NOT_READY)
             return false;
-        require_success(wait_result, "vkWaitForFences");
+        require_success(wait_result, "vkGetFenceStatus");
         slot.in_flight = false;
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
@@ -4605,11 +4624,28 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #if defined(__ANDROID__)
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
-        std::shared_ptr<HostSurface> surface, bool inverted_vertical)
+        std::shared_ptr<HostSurface> surface, bool inverted_vertical,
+        bool allow_clear)
     {
         const auto descriptor = surface->descriptor();
-        auto allocation = std::make_shared<VulkanProgramTargetAllocation>(
-            physical_device_, device_, descriptor.width, descriptor.height);
+        FrameWorkTimer timer { frame_work.capture_ns };
+        ++frame_work.captures;
+        auto allocation = [&] {
+            std::lock_guard lock { mutex_ };
+            if (!allow_clear)
+                return sample_pool_.take(descriptor.width, descriptor.height,
+                    [](const auto& item) { return item.sample_retired(); });
+            return program_pool_.take(descriptor.width, descriptor.height);
+        }();
+        if (allocation) {
+            allocation->sampled_fence.reset();
+            if (allow_clear)
+                ++frame_work.reused;
+            else
+                ++frame_work.sample_pool_hits;
+        } else
+            allocation = std::make_shared<VulkanProgramTargetAllocation>(
+                physical_device_, device_, descriptor.width, descriptor.height);
         std::function<bool(int)> publish =
             [this, surface, allocation, inverted_vertical](int ready_fd) {
                 return publish_program_target(
@@ -4624,6 +4660,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw std::runtime_error {
                 "shader input has no current native image"
             };
+        // An exact full RGBA copy-fill is reproducible in the destination
+        // FBO. Read-only sampled textures still need the actual pixels.
+        allocation->initial_color = allow_clear ? target.solid_color : std::nullopt;
+        if (allocation->initial_color) {
+            ++frame_work.clear_imports;
+            return make_android_program_target(shared_from_this(), std::move(surface),
+                std::move(allocation), -1, std::move(publish));
+        }
         begin_commands();
         snapshot_guest_target(target);
         auto& slot = command_slot();
@@ -4660,6 +4704,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
         require_success(
             get_fd(device_, &info, &fd), "export shader input fence");
+        if (!allow_clear)
+            sample_pool_.retain(allocation, descriptor.width, descriptor.height);
         return make_android_program_target(shared_from_this(),
             std::move(surface), std::move(allocation), fd, std::move(publish));
     }
@@ -4668,6 +4714,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
         bool inverted_vertical)
     {
+        FrameWorkTimer timer { frame_work.publish_ns };
         try {
             std::lock_guard lock { mutex_ };
             const auto descriptor = surface.descriptor();
@@ -4708,6 +4755,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             submit_commands(
                 false, PerfSubmitReason::GlesSync, slot.program_target_written);
             target.valid = true;
+            ++frame_work.publishes;
+            program_pool_.retain(allocation, descriptor.width, descriptor.height);
             // Publication replaces the entire image. A later partial CPU
             // upload must preserve its GPU pixels outside that new damage.
             target.cpu_generation = surface.cpu_generation();
@@ -4725,7 +4774,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #elif defined(__linux__)
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
-        std::shared_ptr<HostSurface> surface, bool inverted_vertical)
+        std::shared_ptr<HostSurface> surface, bool inverted_vertical,
+        bool /* allow_clear */)
     {
         const auto descriptor = surface->descriptor();
         auto allocation = std::make_shared<VulkanFdProgramAllocation>(
@@ -4884,6 +4934,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 if (isolate_feedback_)
                     track_color_write(clear.rect);
                 record_damage(target, rectangle);
+                if (!rectangle.x && !rectangle.y && rectangle.width == descriptor.width &&
+                    rectangle.height == descriptor.height)
+                    target.solid_color = argb;
             }
             destination.mark_gpu_synchronized(
                 destination_preparation.cpu_generation);

@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "graphics/frame_work_counters.hpp"
 #include "gles_camera_scanout.hpp"
+#include "graphics/program_target_cache.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -94,6 +96,8 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> renderer;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
+        ProgramSample sample;
+        bool failed_capture {};
     };
 
     struct CommandScheduling {
@@ -527,7 +531,11 @@ namespace {
             bool retiring;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
-            command.work.run();
+            ++frame_work.commands;
+            {
+                FrameWorkTimer timer { frame_work.worker_ns };
+                command.work.run();
+            }
             executing_work_sequence = 0;
             command.work = { };
             command.scheduling.domain.reset();
@@ -1046,6 +1054,8 @@ class GlesProgramWorker::PreparedDraw {
     std::shared_ptr<DrawPacket> packet;
     std::shared_ptr<GlesWorkResult> input_readback;
     bool inputs_ready { };
+    std::shared_ptr<GlesRenderer> deferred_renderer;
+    std::shared_ptr<HostSurface> deferred_surface;
     bool read_target { };
     std::size_t bytes { }, issuer { };
     std::uint64_t epoch { };
@@ -1283,7 +1293,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                     GlesProgramTarget::Api::AndroidHardwareBuffer &&
                 renderer->program_target_identity() ==
                     backend->renderer->program_target_identity();
-            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr))
+            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr, &backend->sample))
                 return false;
             for (const auto& output : packet->draw.color_outputs) {
                 if (!renderer->read_surface(*output.surface, *output.frame) ||
@@ -1304,7 +1314,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                         backend->renderer->program_target_identity()) {
                     packet->shared_target =
                         renderer->capture_program_target(surface,
-                            packet->raster.render_target_inverted_vertical);
+                            packet->raster.render_target_inverted_vertical, true);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -1338,6 +1348,23 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
             output.surface->record_read(result->completion());
     draw->input_readback = result;
     return result;
+}
+
+bool GlesProgramWorker::defer_shared_inputs(const std::shared_ptr<PreparedDraw>& draw,
+    const std::shared_ptr<GlesRenderer>& renderer, const std::shared_ptr<HostSurface>& surface)
+{
+    // Only combine capture and draw when neither needs CPU publication.
+    // The core still reserves one packet, and later writers see its ticket.
+    if (!surface || !renderer || !draw->read_target || draw->input_readback ||
+        draw->packet->target != surface->key() || !draw->packet->draw.color_outputs.empty() ||
+        state_->target.api != GlesProgramTarget::Api::AndroidHardwareBuffer ||
+        !shares_target_with(*renderer) || !draw->packet->textures.gpu_inputs_only(draw->packet->draw))
+        return false;
+    ++frame_work.deferred;
+    draw->deferred_renderer = renderer;
+    draw->deferred_surface = surface;
+    draw->inputs_ready = true;
+    return true;
 }
 
 bool GlesProgramWorker::inputs_ready(
@@ -1407,7 +1434,25 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
     try {
         auto result = state_->executor->submit_host(
             0,
-            [backend = state_->backend, packet = draw->packet](DisplayFrame&) {
+            [backend = state_->backend, packet = draw->packet,
+                renderer = draw->deferred_renderer, surface = draw->deferred_surface,
+                first = draw->read_target](DisplayFrame&) {
+                if (first)
+                    backend->failed_capture = false;
+                if (renderer) {
+                    // An exception or failed import must never publish a
+                    // previous FBO under the new target's identity.
+                    backend->failed_capture = true;
+                    if (!packet->textures.capture(renderer, &packet->draw, &backend->sample))
+                        return false;
+                    packet->frame.pixels.clear();
+                    packet->shared_target = renderer->capture_program_target(
+                        surface, packet->raster.render_target_inverted_vertical, true);
+                    if (!packet->shared_target)
+                        return false;
+                } else if (backend->failed_capture) {
+                    return false;
+                }
                 // A programmable draw can replace any fragment. Only the
                 // last successful full camera quad can authorize a refresh.
                 backend->camera.reset();
@@ -1415,6 +1460,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                     const auto ok = backend->renderer->draw_shared_target(
                         packet->frame, packet->target, packet->draw,
                         packet->mode, packet->raster, packet->shared_target);
+                    backend->failed_capture = !ok;
                     if (ok && packet->camera) {
                         backend->camera = packet->camera;
                         backend->camera_target = packet->target;
@@ -1431,6 +1477,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         }
         state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
             result };
+        if (draw->deferred_surface) {
+            draw->deferred_surface->record_read(result->completion());
+            draw->packet->textures.record_reads(result->completion());
+        }
         draw->accepted = result;
         return result;
     } catch (...) {
@@ -1494,7 +1544,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
             auto camera = std::move(backend->camera);
-            if (!backend->renderer->readback(frame, target))
+            if (backend->failed_capture || !backend->renderer->readback(frame, target))
                 return false;
             if (frame.host_surface) {
                 if (frame.host_surface != surface)

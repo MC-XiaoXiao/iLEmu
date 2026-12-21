@@ -489,6 +489,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
+        timeofday_copyout_supported_ =
+            (greeting.extensions & ILEMU_A32_EXT_TIMEOFDAY_COPYOUT) != 0;
         call_inline_supported_ = (greeting.extensions & ILEMU_A32_EXT_CALL_INLINE) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
@@ -992,6 +994,9 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
     set_leader_background(slot == 0 && background);
     if (view && thread_slots_supported_ && kernel_entry_supported_) {
         auto snapshot = *view;
+        // Older runners interpret any nonzero mode as the register ABI.
+        if (!timeofday_copyout_supported_ && snapshot.register_timeofday == ILEMU_TIMEOFDAY_COPYOUT)
+            snapshot.register_timeofday = ILEMU_TIMEOFDAY_HOST;
         if (!svc_clock_supported_)
             snapshot.boot_host_ns = UINT64_MAX;
         if (!kernel_view_ || std::memcmp(&*kernel_view_, &snapshot, sizeof(snapshot))) {
@@ -1150,8 +1155,14 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(RegisterCallBatch::capacity == ILEMU_A32_MAX_REGISTER_CALLS);
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
+        for (unsigned i = 0; i < batch->entries.size(); ++i) {
+            if (batch->stack_words[i] > 8)
+                throw std::invalid_argument("invalid register bridge capture code");
+            command_body.previous_pages[2 * i + 1] ^= std::uint32_t(batch->stack_words[i]) << 28;
+        }
         if (batch->required_r0)
             ilemu_a32_require_r0(command_body.previous_pages, *batch->required_r0);
+        command_body.previous_pages[0] |= ILEMU_A32_STOP_WHEN_FULL;
         body = bytes_of(command_body);
     } else if (results) {
         constexpr auto size = sizeof(results->fixed);
@@ -1274,28 +1285,36 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const auto bytes = tail_size - inline_count * sizeof(InlinePage);
     if (journal) {
         using Call = RegisterCallBatch::Call;
-        static_assert(sizeof(Call) == 5 * sizeof(std::uint32_t));
-        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
+        static_assert(sizeof(Call) == ILEMU_A32_RECORD_WORDS * sizeof(std::uint32_t));
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
         if (bytes < 4 || bytes > sizeof(tail) || bytes % 4)
             protocol_error("invalid register call length");
         receive_bytes(writable_bytes_of(outcome.result), deadline);
         receive_bytes(writable_bytes_of(tail).first(bytes), deadline);
-        const auto n = tail[bytes / 4 - 1];
-        if (n > batch->calls.size() || n * sizeof(Call) + 4 > bytes)
+        const auto count = tail[bytes / 4 - 1];
+        const auto n = count & ~ILEMU_A32_WIDE_RECORDS;
+        const bool wide = (count & ILEMU_A32_WIDE_RECORDS) != 0;
+        const auto stride = wide ? ILEMU_A32_RECORD_WORDS : 5U;
+        if ((wide && n > ILEMU_A32_MAX_WIDE_CALLS) || n > batch->calls.size() || n * stride * 4 + 4 > bytes)
             protocol_error("invalid register call count");
-        const auto dirty_bytes = bytes - n * sizeof(Call) - 4;
+        const auto dirty_bytes = bytes - n * stride * 4 - 4;
         if (dirty_bytes > sizeof(outcome.dirty_pages))
             protocol_error("invalid register call promotions");
         std::memcpy(outcome.dirty_pages.data(), tail.data(), dirty_bytes);
         outcome.dirty_count = dirty_bytes / 4;
-        std::memcpy(batch->calls.data(), tail.data() + outcome.dirty_count, n * sizeof(Call));
         for (unsigned i = 0; i < n; ++i) {
+            const auto* record = tail.data() + outcome.dirty_count + i * stride;
+            batch->calls[i] = { record[0], {} };
+            std::copy_n(record + 1, stride - 1, batch->calls[i].arguments);
             const auto index = batch->calls[i].index;
             if (index >= batch->entries.size() || !batch->entries[index].address ||
+                (!wide && batch->stack_words[index]) ||
                 (batch->required_r0 && (index + 1 == batch->entries.size() ||
                     batch->calls[i].arguments[0] != *batch->required_r0)))
                 protocol_error("unknown register call");
         }
+        if (outcome.result.reason == ILEMU_A32_JOURNAL_FULL && n != batch->calls.size())
+            protocol_error("short full register journal");
         batch->completed = n;
     } else {
         const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;

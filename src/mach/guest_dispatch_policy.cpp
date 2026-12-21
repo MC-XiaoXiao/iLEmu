@@ -187,7 +187,12 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     // During a bounded input lease allow two ordinary bursts to drain
     // the receiver and its renderer. Both priority and FIFO debt survive
     // changes of owner, and the normal bound resumes as the lease ends.
-    const auto burst_limit = observation.boost_ui
+    // Native frame hints are bounded by the original edge/callback time.
+    // Preserve accumulated FIFO debt when the lease ends or the owner blocks.
+    const bool frame = observation.boost_ui && observation.frame_preference_thread &&
+        observation.frame_preference_thread != yielded && !observation.debugger_thread &&
+        !observation.explicit_handoff_thread && runnable(scheduler, *observation.frame_preference_thread);
+    const auto burst_limit = frame ? 24U : observation.boost_ui
         ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
     const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
     auto oldest = priority_head && scheduler.runnable_count() == 1U
@@ -210,6 +215,10 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         }
     }
 
+    if (frame && !fifo_turn && native_bypasses_ < burst_limit) {
+        ++native_bypasses_;
+        return grant(observation.frame_preference_thread);
+    }
     auto decision = decide_hint(scheduler, observation);
     // Reserve the last preferred turn for a ready guest launch destination
     // when display callbacks have kept the application off the fast path.

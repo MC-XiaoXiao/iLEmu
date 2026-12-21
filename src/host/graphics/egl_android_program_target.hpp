@@ -6,6 +6,7 @@
 #include "android_program_target.hpp"
 #include "egl_program_target.hpp"
 #include <EGL/egl.h>
+#include <span>
 #include <EGL/eglext.h>
 
 namespace ilemu {
@@ -21,7 +22,9 @@ public:
     ~EglAndroidProgramTarget() override;
     EglAndroidProgramTarget(const EglAndroidProgramTarget&) = delete;
     EglAndroidProgramTarget& operator=(const EglAndroidProgramTarget&) = delete;
-    [[nodiscard]] bool publish(DisplayFrame& frame) override;
+    [[nodiscard]] bool publish(DisplayFrame& frame) override { return publish(frame, {}); }
+    [[nodiscard]] bool publish(DisplayFrame& frame,
+        std::span<const std::shared_ptr<AndroidProgramTarget>> samples);
 
 private:
     EGLDisplay display_;

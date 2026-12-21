@@ -93,9 +93,10 @@ struct SvcBatch {
 struct RegisterCallBatch {
     static constexpr unsigned capacity = 16;
     struct Entry { std::uint32_t address, instruction; };
-    struct Call { std::uint32_t index, arguments[4]; };
+    struct Call { std::uint32_t index, arguments[20]; };
     std::array<Entry, capacity> entries {};
     std::array<Call, capacity> calls {};
+    std::array<unsigned char, capacity> stack_words {};
     // A prefixed bridge must stop before a different explicit context.
     std::optional<std::uint32_t> required_r0;
     unsigned completed = 0;

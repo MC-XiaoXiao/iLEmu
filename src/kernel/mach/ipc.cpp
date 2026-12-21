@@ -199,10 +199,17 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
             snapshot.inflight.push_back({ *registration.last_callback_processor,
                 registration.callback_sequence, registration.registration_generation,
                 connection_object, registration.callback_thread_object,
-                registration.callback_image_epoch, registration.callback_started });
+                registration.callback_image_epoch, registration.callback_started,
+                registration.callback_pulse });
         }
         const auto awaiting_callback =
             registration.callback_sequence < registration.sequence;
+        const auto pulse = callback_pending ? registration.receiver_pulse
+                                            : registration.notification_pulse;
+        if (awaiting_callback && (!snapshot.queued_at || pulse.queued < *snapshot.queued_at)) {
+            snapshot.queued_at = pulse.queued;
+            snapshot.pending_pulse = pulse;
+        }
         // Each receiver lookup walks the compound Mach wait queue. Resolve it
         // once for all hints that inspect this registration, retaining their
         // independent first-match and fallback ordering.

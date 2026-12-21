@@ -4953,7 +4953,7 @@ void CompatibilityKernel::set_panel_cadence(
         // registrations share that edge. Only subsequent intervals change.
         const bool active = !state.iokit_display_vsync_deadlines.empty();
         if (active && period != state.display_period_ns)
-            kernel_iokit::display::deliver_due_vsync_locked(state, now);
+            kernel_iokit::display::deliver_due_vsync_locked(state, now, display_content_owner_process_id());
         // An unchanged period can still drift against the physical display.
         // Expiring the sample stops phase correction without moving a pulse.
         state.panel_phase = anchor ? std::optional { anchor % period } : std::nullopt;
@@ -5009,7 +5009,9 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
             shared_state_->note_kernel_event_transition();
         deliver_due_clock_alarms_locked(*shared_state_, deadline);
         kernel_iokit::display::deliver_due_vsync_locked(
-            *shared_state_, deadline);
+            *shared_state_, deadline, shared_state_->iokit_display_vsync_deadlines.empty() ||
+                shared_state_->iokit_display_vsync_deadlines.begin()->first > deadline
+                ? 0U : display_content_owner_process_id());
     }
     service_time_dependent_devices(deadline);
 }
@@ -5081,7 +5083,9 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
         // primary runtime: a registered VSYNC deadline must materialize its
         // notification in the owning runtime's Mach queue.
         kernel_iokit::display::deliver_due_vsync_locked(
-            *shared_state_, deadline);
+            *shared_state_, deadline, shared_state_->iokit_display_vsync_deadlines.empty() ||
+                shared_state_->iokit_display_vsync_deadlines.begin()->first > deadline
+                ? 0U : display_content_owner_process_id());
     }
     kernel_iokit::camera::service_due_captures(
         *shared_state_, process_.pid, memory_, *surface_store_, deadline);
@@ -5464,12 +5468,11 @@ void CompatibilityKernel::prepare_thread_entry(const Cpu& cpu,
     if (now < 0 || origin->host_ns > static_cast<std::uint64_t>(now))
         return;
     view.boot_host_ns = origin->host_ns - origin->value_ns;
-    if (shared_state_->darwin_version < DarwinGeneration::Ios10) {
-        const auto wall = shared_state_->clock.wall_time_origin();
-        if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
-            view.register_timeofday = 1;
-            view.wall_offset_ns = wall->value_ns - origin->value_ns;
-        }
+    const auto wall = shared_state_->clock.wall_time_origin();
+    if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
+        view.register_timeofday = shared_state_->darwin_version < DarwinGeneration::Ios10
+            ? ILEMU_TIMEOFDAY_REGISTERS : ILEMU_TIMEOFDAY_COPYOUT;
+        view.wall_offset_ns = wall->value_ns - origin->value_ns;
     }
 }
 

@@ -228,7 +228,8 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
         return;
     }
     const DisplayGeometry dimensions { frame.width, frame.height };
-    if (!program_renderer_->inputs_ready(prepared)) {
+    if (!program_renderer_->inputs_ready(prepared) &&
+        !program_renderer_->defer_shared_inputs(prepared, renderer_, binding.host_surface)) {
         prepare_program_inputs(call, binding, dimensions, std::move(prepared));
         return;
     }

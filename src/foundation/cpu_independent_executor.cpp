@@ -261,6 +261,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        const bool replayed = offer.calls && offer.calls->completed;
         offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
             std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
         if (offer.complete) {
@@ -379,7 +380,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.host_yielded || has(StopReason::TickBudget) ||
             result.ticks_consumed >= ticks)
             break;
-        if (!run.svc)
+        if (!run.svc && !replayed)
             throw std::logic_error(
                 "independent executor returned without a boundary");
     }

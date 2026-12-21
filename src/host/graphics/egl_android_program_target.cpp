@@ -103,6 +103,10 @@ public:
     {
         proc<PFNEGLDESTROYIMAGEKHRPROC>("eglDestroyImageKHR")(display_, image_);
     }
+    bool matches(EGLDisplay display, const std::shared_ptr<void>& owner) const
+    {
+        return display_ == display && display_owner_ == owner;
+    }
     [[nodiscard]] EGLImageKHR get() const { return image_; }
 
 private:
@@ -118,8 +122,10 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     , input_ { std::move(input) }
 {
     auto& native = static_cast<AndroidProgramTarget&>(*input_);
-    image_ = std::make_shared<Image>(
-        display_, std::move(display_owner), native.buffer());
+    image_ = std::static_pointer_cast<Image>(native.retained_import());
+    if (!image_ || !image_->matches(display_, display_owner))
+        image_ = std::make_shared<Image>(
+            display_, std::move(display_owner), native.buffer());
     ProgramTargetFence fence { native.take_ready_fd() };
     if (fence.get() >= 0 && !queue_wait(display_, fence))
         throw std::runtime_error { "queue shader input GPU wait" };
@@ -132,11 +138,23 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
 
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 
-bool EglAndroidProgramTarget::publish(DisplayFrame& frame)
+bool EglAndroidProgramTarget::publish(DisplayFrame& frame,
+    std::span<const std::shared_ptr<AndroidProgramTarget>> samples)
 {
     ProgramTargetFence fence { export_fence(display_) };
     if (fence.get() < 0)
         return false;
+    // This fence follows every earlier sample in the same EGL context.
+    // Leave those allocations ineligible if duplication fails.
+    if (!samples.empty()) {
+        ProgramTargetFence copy { dup(fence.get()) };
+        if (copy.get() >= 0) {
+            auto completion = std::make_shared<ProgramTargetFence>(copy.get());
+            static_cast<void>(copy.take());
+            for (const auto& sample : samples)
+                sample->sampled_until(completion);
+        }
+    }
     auto& target = static_cast<AndroidProgramTarget&>(*input_);
     if (!target.publish(fence.take()))
         return false;

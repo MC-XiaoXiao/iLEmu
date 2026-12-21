@@ -664,6 +664,10 @@ namespace {
                                   target.height != frame.height ||
                                   target.stencil != draw.stencil_attachment;
             const bool captured = static_cast<bool>(input);
+#if defined(__ANDROID__)
+            const auto initial_color = input
+                ? static_cast<AndroidProgramTarget&>(*input).initial_color() : std::nullopt;
+#endif
             if (replaced) {
                 destroy(target);
                 target = { };
@@ -748,6 +752,17 @@ namespace {
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) !=
                 GL_FRAMEBUFFER_COMPLETE)
                 return false;
+#if defined(__ANDROID__)
+            if (initial_color) {
+                const auto component = [&](unsigned shift) {
+                    return static_cast<float>((*initial_color >> shift) & 255U) / 255.0F;
+                };
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(component(16), component(8), component(0), component(24));
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+#endif
             if (replaced || captured) {
                 GLint read_format { }, read_type { };
                 glGetIntegerv(
@@ -1059,8 +1074,16 @@ namespace {
             const auto& target = found->second;
             frame.width = target.width;
             frame.height = target.height;
-            if (target.shared_target)
+            if (target.shared_target) {
+#if defined(__ANDROID__)
+                auto& native = static_cast<EglAndroidProgramTarget&>(*target.shared_target);
+                const auto success = native.publish(frame, pending_samples_);
+                pending_samples_.clear();
+                return success;
+#else
                 return target.shared_target->publish(frame);
+#endif
+            }
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
             const bool success = read_pixels(
                 frame, target.inverted_vertical, target.native_argb_readback);
@@ -1298,6 +1321,12 @@ namespace {
                     } else {
                         glGenTextures(1, &object);
                         glBindTexture(GL_TEXTURE_2D, object);
+                        auto sample = std::static_pointer_cast<AndroidProgramTarget>(image);
+                        sample->sampled_until({});
+                        // Overflow or failed publication only forfeits recycling.
+                        if (pending_samples_.size() < 8 &&
+                            std::ranges::find(pending_samples_, sample) == pending_samples_.end())
+                            pending_samples_.push_back(sample);
                         EglAndroidProgramTarget imported {
                             display_, display_owner_, image };
                         texture_parameters(target, *texture);
@@ -1726,6 +1755,9 @@ namespace {
                 break;
             }
         }
+#if defined(__ANDROID__)
+        std::vector<std::shared_ptr<AndroidProgramTarget>> pending_samples_;
+#endif
         std::shared_ptr<EglDisplayOwner> display_owner_;
         EGLDisplay display_ { EGL_NO_DISPLAY };
         EGLContext context_ { EGL_NO_CONTEXT };

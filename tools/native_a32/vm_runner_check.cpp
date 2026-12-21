@@ -296,6 +296,55 @@ int main(int argc, char** argv)
     unsigned value = 0;
     assert(pread(fd, &value, sizeof(value), 3 * page) == sizeof(value));
     assert(value == state.registers[1]);
+    if (runner.register_calls_supported_) {
+        // Snapshot a vector in a sealed canonical arena, then stop on the
+        // next ordinary SVC. A subsequent guest write cannot change the copy.
+        const unsigned pair[] { 0xef123401, svc };
+        std::memcpy(code.data(), pair, sizeof(pair));
+        runner.push(base, code);
+        auto caller = state;
+        caller.registers[1] = 1;
+        caller.registers[2] = data + page;
+        caller.registers[14] = base + 4;
+        RegisterCallBatch calls;
+        calls.entries[0] = { base, pair[0] };
+        calls.stack_words[0] = 7;
+        const auto end = runner.run(caller, 100, {}, nullptr, nullptr, &calls);
+        assert(end.result.exception_pc == base + 4 && calls.completed == 1);
+        assert(pwrite(fd, &svc, sizeof(svc), 3 * page) == sizeof(svc));
+        assert(calls.calls[0].arguments[4] == value);
+        std::puts("PASS canonical uniform snapshot before ordinary SVC");
+    }
+    if (runner.timeofday_copyout_supported_ && runner.svc_clock_supported_) {
+        const unsigned queries[] { svc, 0xe3e0c01e, svc };
+        std::memcpy(code.data(), queries, sizeof(queries));
+        runner.push(base, code);
+        IlemuKernelView view {};
+        view.register_timeofday = ILEMU_TIMEOFDAY_COPYOUT;
+        view.wall_offset_ns = 1000000000000ULL;
+        runner.set_thread_slot(0, false, &view);
+        auto caller = state;
+        caller.registers[12] = 116;
+        caller.registers[0] = data;
+        caller.registers[1] = data + 8;
+        caller.registers[2] = data + 16;
+        const auto end = runner.run(caller, 100).result;
+        assert(end.unix_calls == 1 && end.state.regs[0] == 0 && end.state.regs[1] == 0);
+        unsigned words[6];
+        assert(pread(fd, words, sizeof(words), 2 * page) == sizeof(words));
+        const auto stamp = words[4] | (uint64_t(words[5]) << 32);
+        assert(stamp && words[0] == stamp / 1000000000 + 1000);
+        assert(words[1] == stamp % 1000000000 / 1000 && !words[2] && !words[3]);
+        for (auto invalid : { base, data + 1, data + page - 4, data + 2 * page }) {
+            caller.registers[2] = invalid;
+            assert(pwrite(fd, &svc, 4, 2 * page) == 4);
+            const auto fallback = runner.run(caller, 100).result;
+            assert(!fallback.unix_calls && fallback.exception_pc == base);
+            assert(pread(fd, words, 4, 2 * page) == 4 && words[0] == svc);
+        }
+        runner.set_thread_slot(0, false);
+        std::puts("PASS iOS 10 clock copyout, read-only, split, misaligned and absent fallback");
+    }
     runner.unmap(data, 2 * page);
     close(fd);
     const unsigned loop = 0xeafffffe;
@@ -382,4 +431,105 @@ int main(int argc, char** argv)
     }
     assert(session.reset_for_exec() && session.clear_ranges_.empty());
     std::puts("PASS range MAP/PUSH, EEXIST eviction, FIND fallback, SMP new/reused slots, reset");
+    if (runner.register_calls_supported_) {
+        // Two different bridges, separated by a softfp argument change.
+        // add lr,pc,#0 returns past the second SVC to the draw boundary.
+        constexpr unsigned first = 0xef123401, second = 0xef123402, draw = 0xef123403;
+        unsigned sequence[] { first, 0xe3a01007, 0xe28fe000, second, draw };
+        std::memcpy(code.data(), sequence, sizeof(sequence));
+        runner.map_and_push(base, ILEMU_A32_READ | ILEMU_A32_EXEC, code);
+        const unsigned stack[] { 1, 44, 0xdeadbeec };
+        NativePageBytes args {};
+        std::memcpy(args.data(), stack, sizeof(stack));
+        runner.map_and_push(data, ILEMU_A32_READ | ILEMU_A32_WRITE, args);
+        CpuThreadState caller {};
+        caller.cpsr = 0x60000010;
+        caller.registers[0] = 19;
+        caller.registers[1] = 0x3f800000;
+        caller.registers[2] = 0x40000000;
+        caller.registers[3] = 0x40400000;
+        caller.registers[13] = data;
+        caller.registers[14] = base + 4;
+        caller.registers[15] = base;
+        caller.extension_registers[0] = 0x11223344;
+        RegisterCallBatch calls;
+        calls.required_r0 = 19;
+        calls.entries[3] = { base, first };
+        calls.entries[1] = { base + 12, second };
+        calls.stack_words[1] = 3;
+        const auto run = [&] {
+            return runner.run(caller, 100, {}, nullptr, nullptr, &calls).result;
+        };
+        for (const auto stop : { draw, svc }) {
+            sequence[4] = stop;
+            std::memcpy(code.data(), sequence, sizeof(sequence));
+            runner.push(base, code);
+            const auto end = run();
+            assert(end.reason == ILEMU_A32_SVC && end.exception_pc == base + 16);
+            assert(end.state.cpsr == caller.cpsr && end.state.regs[14] == base + 16);
+            assert(end.state.d[0] == 0x11223344);
+            assert(calls.completed == 2 && calls.calls[0].index == 3 && calls.calls[1].index == 1);
+            assert(std::equal(caller.registers.begin(), caller.registers.begin() + 4,
+                calls.calls[0].arguments));
+            assert(calls.calls[1].arguments[1] == 7);
+            assert(std::equal(std::begin(stack), std::end(stack), calls.calls[1].arguments + 4));
+        }
+        // Reordering a hot setter must carry its stack ABI into the next RUN.
+        std::swap(calls.entries[1], calls.entries[3]);
+        std::swap(calls.stack_words[1], calls.stack_words[3]);
+        assert(run().exception_pc == base + 16 && calls.completed == 2);
+        assert(calls.calls[0].index == 1 && calls.calls[1].index == 3);
+        assert(std::equal(std::begin(stack), std::end(stack), calls.calls[1].arguments + 4));
+        std::swap(calls.entries[1], calls.entries[3]);
+        std::swap(calls.stack_words[1], calls.stack_words[3]);
+        calls.stack_words[3] = 7;
+        caller.registers[2] = 1;
+        caller.registers[3] = data;
+        assert(run().exception_pc == base + 16 && calls.completed == 2);
+        assert(calls.calls[0].arguments[6] == stack[2]);
+        caller.registers[2] = 2;
+        assert(run().exception_pc == base && !calls.completed);
+        caller.registers[2] = 1;
+        caller.registers[3] = data + page - 4;
+        assert(run().exception_pc == base && !calls.completed);
+        caller.registers[3] = data + page;
+        assert(run().exception_pc == base && !calls.completed);
+        calls.stack_words[3] = 8;
+        caller.registers[3] = 0;
+        std::memcpy(args.data(), &data, 4);
+        runner.push(data, args);
+        assert(run().exception_pc == base + 16 && calls.completed == 2);
+        assert(calls.calls[0].arguments[4] == data && calls.calls[0].arguments[6] == stack[2]);
+        calls.stack_words[3] = 0;
+        caller.registers[13] = data + page - 4;
+        assert(run().exception_pc == base + 12 && calls.completed == 1);
+        caller.registers[13] = data + page;
+        assert(run().exception_pc == base + 12 && calls.completed == 1);
+        caller.registers[14] = data + page;
+        assert(run().reason == ILEMU_A32_FAULT && calls.completed == 1);
+        caller.registers[14] = base;
+        const auto full = run();
+        assert(full.reason == ILEMU_A32_JOURNAL_FULL && full.state.regs[15] == base);
+        assert(calls.completed == calls.capacity);
+        // A journal preceding an infinite branch must accompany the timeout.
+        sequence[1] = 0xeafffffe;
+        std::memcpy(code.data(), sequence, sizeof(sequence));
+        runner.push(base, code);
+        caller.registers[14] = base + 4;
+        assert(run().reason == ILEMU_A32_TIMEOUT && calls.completed == 1);
+        // Interworking through an odd LR must resume in Thumb state.
+        sequence[1] = 0x0000df80;
+        std::memcpy(code.data(), sequence, sizeof(sequence));
+        runner.push(base, code);
+        caller.registers[14] = base + 5;
+        const auto thumb = run();
+        assert(thumb.exception_pc == base + 4 && (thumb.state.cpsr & 0x20) && calls.completed == 1);
+        caller.registers[0] = 20;
+        assert(run().exception_pc == base && calls.completed == 0);
+        caller.registers[0] = 19;
+        assert(session.reset_for_exec());
+        runner.map_and_push(base, ILEMU_A32_READ | ILEMU_A32_EXEC, code);
+        assert(runner.run(caller, 100).result.exception_pc == base);
+        std::puts("PASS ordered ARM bridges, stack fallback, draw/syscall/fault/full stops and exec");
+    }
 }

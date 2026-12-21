@@ -55,6 +55,7 @@ class UserlandHleCall {
 public:
     using Continuation = std::function<void(UserlandHleCall&)>;
 
+    [[nodiscard]] std::span<const std::uint32_t> uniform_payload() const { return uniform_payload_; }
     [[nodiscard]] std::uint32_t argument(std::size_t index) const;
     // Native dispatch-table ABIs may prepend context words to a public ABI.
     // Aliases retain those words separately while reusing the same handler.
@@ -235,6 +236,7 @@ private:
     HostCompletionTicket pending_ticket_;
     bool reparking_ { };
     bool pending_host_continuation_ { };
+    std::span<const std::uint32_t> uniform_payload_ {};
     std::optional<std::array<std::uint32_t, 16>> saved_arguments_;
     enum class ReturnBoundary { LinkRegister, SavedProgramCounter };
     ReturnBoundary return_boundary_ { ReturnBoundary::LinkRegister };
@@ -267,11 +269,11 @@ public:
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
         RoutineKind kind = RoutineKind::Bridge);
-    // Synchronous void bridge. Only r0..r3 are inputs. No access to
-    // guest memory, registers, callbacks, scheduling or other threads.
-    // ContextFirst also permits one leading context word. The remaining
-    // inputs must fit r1..r3 and touch only CPU context state.
-    enum class StateAbi { None, Direct, ContextFirst };
+    // Synchronous void bridge. Handlers consume only captured words,
+    // without guest memory access, callbacks or scheduling. ContextFirst
+    // allows up to three arguments plus an optional r0 context. Larger
+    // signatures declare their exact arity excluding the context.
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4 };
     void register_state_function(std::string image_suffix, std::string symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.

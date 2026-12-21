@@ -314,6 +314,8 @@ public:
         const std::shared_ptr<PreparedDraw>& draw,
         std::shared_ptr<GlesRenderer> renderer,
         std::shared_ptr<HostSurface> surface);
+    [[nodiscard]] bool defer_shared_inputs(const std::shared_ptr<PreparedDraw>& draw,
+        const std::shared_ptr<GlesRenderer>& renderer, const std::shared_ptr<HostSurface>& surface);
     [[nodiscard]] bool inputs_ready(
         const std::shared_ptr<PreparedDraw>& draw) const;
     // Core-only, idempotent result consumption. Revisions come from the live

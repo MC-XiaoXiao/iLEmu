@@ -248,6 +248,7 @@ private:
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
     bool kernel_entry_supported_ = false;
+    bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;

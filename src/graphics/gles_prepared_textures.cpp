@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "graphics/frame_work_counters.hpp"
 #include "graphics/gles_prepared_textures.hpp"
+#include "graphics/program_target_cache.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/surface_store.hpp"
 #include "graphics/gles_work_completion.hpp"
@@ -97,16 +99,51 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
         }
 }
 
+bool ProgramSample::current(const HostSurface* surface, std::uint64_t cpu_now,
+    std::uint64_t gpu_now) const
+{
+    return image && image->surface().get() == surface && cpu == cpu_now &&
+        gpu == gpu_now && gpu > cpu;
+}
+
+bool GlesPreparedTextures::gpu_inputs_only(const GlesProgramDraw& draw) const
+{
+    for (const auto& input : sources_) {
+        const auto& texture = *textures_.texture(input.name);
+        const auto& level = texture.levels.at(input.level);
+        const auto& surface = input.readback.surface;
+        const auto descriptor = surface->descriptor();
+        if (texture.target != gles_abi::texture_2d || input.level != 0 ||
+            texture.levels.size() != 1 || level.texels ||
+            (level.internal_format != gles_abi::rgba &&
+                level.internal_format != gles_abi::bgra_apple) ||
+            !level.width || !level.height || descriptor.width != level.width ||
+            descriptor.height != level.height || !surface->generations().gpu_newer() ||
+            !surface->work_succeeded() ||
+            std::find(draw.textures.begin(), draw.textures.begin() + gles_abi::programmable_texture_unit_count,
+                input.name) == draw.textures.begin() + gles_abi::programmable_texture_unit_count)
+            return false;
+    }
+    return true;
+}
+
+void GlesPreparedTextures::record_reads(
+    const std::shared_ptr<const GlesWorkCompletion>& completion) const
+{
+    for (const auto& input : sources_)
+        input.readback.surface->record_read(completion);
+}
+
 bool GlesPreparedTextures::capture(
     const std::shared_ptr<GlesRenderer>& renderer,
-    [[maybe_unused]] GlesProgramDraw* shared_draw)
+    [[maybe_unused]] GlesProgramDraw* shared_draw,
+    [[maybe_unused]] ProgramSample* cache)
 {
     for (auto& input : sources_) {
 #if defined(__ANDROID__)
-        // Small inputs cost less to copy than to allocate and import a
-        // hardware buffer. The ordinary CPU path also covers typed images,
-        // mip chains, and callers that explicitly need a readable snapshot.
-        constexpr std::size_t minimum_pixels = 128U * 128U;
+        // Even a small GPU-newer texture can stall the entire queue on
+        // download. Import its independent snapshot using the same native
+        // fence as larger textures. CPU readers still use capture() below.
         const auto& texture = *textures_.texture(input.name);
         const auto& level = texture.levels.at(input.level);
         const auto& surface = input.readback.surface;
@@ -114,7 +151,7 @@ bool GlesPreparedTextures::capture(
             input.level == 0 && texture.levels.size() == 1 && !level.texels &&
             (level.internal_format == gles_abi::rgba ||
                 level.internal_format == gles_abi::bgra_apple) &&
-            std::uint64_t { level.width } * level.height >= minimum_pixels &&
+            level.width && level.height &&
             surface->generations().gpu_newer()) {
             const auto descriptor = surface->descriptor();
             if (!surface->work_succeeded(gles_executing_work_sequence()) ||
@@ -124,7 +161,16 @@ bool GlesPreparedTextures::capture(
             // Match the row order of glTexImage2D. This is an independent
             // copy, so the original surface's CPU shadow remains stale.
             constexpr bool preserve_rows = true;
-            auto image = renderer->capture_program_target(surface, preserve_rows);
+            const auto generations = surface->generations();
+            std::shared_ptr<GlesProgramTarget> image;
+            if (cache && cache->current(surface.get(), generations.cpu, generations.gpu)) {
+                image = cache->image;
+                ++frame_work.sampled_hits;
+            } else {
+                image = renderer->capture_program_target(surface, preserve_rows);
+                if (cache && image)
+                    *cache = { image, generations.cpu, generations.gpu };
+            }
             if (image) {
                 auto& images = shared_draw->sampled_images;
                 for (std::size_t unit = 0; unit < images.size(); ++unit) {

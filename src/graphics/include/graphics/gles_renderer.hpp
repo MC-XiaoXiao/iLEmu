@@ -65,7 +65,8 @@ public:
     // readback. The snapshot preserves subsequent writes to the source surface.
     [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget>
     capture_program_target(
-        std::shared_ptr<HostSurface>, bool /* inverted_vertical */)
+        std::shared_ptr<HostSurface>, bool /* inverted_vertical */,
+        bool /* allow_clear */ = false)
     {
         return { };
     }

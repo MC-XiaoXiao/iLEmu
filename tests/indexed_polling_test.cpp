@@ -6,6 +6,8 @@
 #include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/kernel_iokit_display.hpp"
+#include "runtime/live_touch_scheduler.hpp"
 #include "mach/xnu_scheduler.hpp"
 
 #include <cassert>
@@ -47,6 +49,9 @@ static void check_reservation(Output& output, CompatibilityKernel& kernel)
     assert(continuation.peer_runnable());
     hint.realtime_notification_pending = false;
     assert(!continuation.peer_runnable());
+    hint.frame_preference_thread = peer;
+    assert(continuation.peer_runnable());
+    hint.frame_preference_thread.reset();
     hint.input_target_thread = peer;
     assert(continuation.peer_runnable());
     hint.input_target_thread.reset();
@@ -88,10 +93,65 @@ static void check_native_ui_fairness()
         assert(policy.choose_native_thread(scheduler, hint) == oldest);
     }
     hint.boost_ui = true;
+    hint.realtime_receiver_thread = receiver;
+    hint.frame_preference_thread = callback;
+    assert(policy.choose_native_thread(scheduler, hint) == callback);
+    hint.frame_preference_thread = receiver;
+    for (int i = 1; i < 24; ++i)
+        assert(policy.choose_native_thread(scheduler, hint) == receiver);
+    assert(policy.choose_native_thread(scheduler, hint) == oldest);
+    hint.frame_preference_thread.reset();
     for (int i = 0; i < 4; ++i)
         assert(policy.choose_native_thread(scheduler, hint) == receiver);
     hint.boost_ui = false;
     assert(policy.choose_native_thread(scheduler, hint) == oldest);
+}
+
+static void check_shared_pulse(CompatibilityKernel& kernel)
+{
+    using namespace std::chrono;
+    using Native = runtime_detail::NativeProcessRuntime;
+    auto& state = *kernel.shared_state_;
+    const auto pid = kernel.process().pid;
+    const auto port = state.allocate_mach_object();
+    assert(state.mach_port_objects.create(port, pid));
+    // A shared receive port makes the actual enqueue order observable.
+    for (auto connection : { 1U, 2U }) {
+        auto& reg = state.iokit_display_vsync[connection];
+        reg.owner_pid = connection == 1 ? pid : pid + 1;
+        reg.enabled = true;
+        reg.notification_port = port;
+        reg.registration_generation = connection;
+        reg.next_deadline = 123;
+        kernel_iokit::display::index_vsync_deadline_locked(state, connection);
+    }
+    kernel_iokit::display::deliver_due_vsync_locked(state, 123, pid);
+    auto& queue = state.mach_queues[port];
+    assert(queue.size() == 2 && queue.front().display_vsync_connection_object == 2);
+    const auto client = state.iokit_display_vsync.at(2).notification_pulse;
+    const auto now = client.queued + milliseconds { 4 };
+    auto panel = kernel.display_vsync_scheduling_snapshot();
+    assert(Native::shared_pulse_deadline(panel, client, now));
+    queue.clear();
+    state.task_thread_port_objects.set(pid, 70, port);
+    state.observe_display_vsync_receive_locked(pid, 1, 1, 1, 70);
+    assert(state.observe_display_vsync_callback_locked(pid, 0, 70) == 1);
+    panel = kernel.display_vsync_scheduling_snapshot();
+    assert(!panel.queued_at && panel.inflight.size() == 1);
+    assert(Native::shared_pulse_deadline(panel, client, now) == client.queued + milliseconds { 6 });
+    assert(!Native::shared_pulse_deadline(panel, client, now + milliseconds { 2 }));
+    assert(!Native::shared_pulse_deadline(panel, { 124, client.queued }, now));
+    state.task_thread_port_objects.erase_slot(pid, 70);
+    state.iokit_display_vsync.clear();
+    state.iokit_display_vsync_deadlines.clear();
+    LiveTouchScheduler touches;
+    const LiveTouchEvent gesture[] { { {}, { TouchPhase::Down } },
+        { seconds { 1 }, { TouchPhase::Move } } };
+    touches.schedule(gesture);
+    const auto first = touches.next_deadline();
+    const auto down = touches.poll();
+    assert(first && down.size() == 1 && down.front().host_sample_time == first);
+    assert(touches.next_deadline() == *first + seconds { 1 });
 }
 
 int main()
@@ -108,6 +168,7 @@ int main()
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
     check_reservation(output, *kernel);
+    check_shared_pulse(*kernel);
     auto& state = *kernel->shared_state_;
     auto dirty = std::make_shared<Gate::DirtySet>();
     kernel->set_native_thread_execution(true);

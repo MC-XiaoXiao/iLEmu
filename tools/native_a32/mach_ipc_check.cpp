@@ -76,7 +76,7 @@ int main()
     assert(entry.view->wall_offset_ns == state.clock.boot_time());
     state.darwin_version = DarwinGeneration::Ios10;
     kernel->prepare_thread_entry(cpu, entry);
-    assert(entry.view && !entry.view->register_timeofday);
+    assert(entry.view && entry.view->register_timeofday == ILEMU_TIMEOFDAY_COPYOUT);
     state.darwin_version = DarwinGeneration::Ios8;
     state.clock.set_counter_source({});
     kernel->prepare_thread_entry(cpu, entry);
