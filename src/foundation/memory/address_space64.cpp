@@ -1195,6 +1195,8 @@ void AddressSpace64::purge_volatile_objects()
 AddressSpace64::SharedPages* AddressSpace64::shared_pages_locked(
     std::uint64_t base) const
 {
+    if (mappings_->shared_mappings.empty())
+        return nullptr;
     const auto after = mappings_->shared_mappings.upper_bound(base);
     if (after == mappings_->shared_mappings.begin())
         return nullptr;
@@ -1212,7 +1214,7 @@ AddressSpace64::MappingState::RecentPage& AddressSpace64::MappingState::recent_p
     std::uint64_t base) const
 {
     const auto page = base / page_size;
-    return recent_pages[(page ^ (page >> 6)) % recent_pages.size()];
+    return recent_pages[(page ^ (page >> 12)) & (recent_pages.size() - 1)];
 }
 
 AddressSpace64::PageMap::iterator AddressSpace64::MappingState::local_page_lower_bound(
@@ -1417,8 +1419,10 @@ bool AddressSpace64::read_locked(
         if constexpr (ResidentOnly) {
             const auto* shared = shared_pages_locked(base);
             const auto& pages = shared ? shared->resident : mappings_->pages;
-            const auto entry = pages.find(base);
-            if (entry == pages.end())
+            const auto entry = &pages == &mappings_->pages
+                ? mappings_->local_page_lower_bound(base)
+                : pages.find(base);
+            if (entry == pages.end() || entry->first != base)
                 return false;
             page = &entry->second;
         } else {

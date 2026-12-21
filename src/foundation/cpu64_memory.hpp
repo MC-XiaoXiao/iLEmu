@@ -109,6 +109,8 @@ private:
     static constexpr std::size_t read_cache_size = 64;
     [[nodiscard]] bool read_single_page(std::uint64_t address,
         std::span<std::byte> bytes);
+    [[nodiscard]] bool write_single_page(std::uint64_t address,
+        std::span<const std::byte> bytes);
     void publish_page(std::size_t index, const AddressSpace64::Page& page,
         MemoryPermission permissions, bool written, bool purgable);
     void publish(std::uint64_t address, std::size_t size, bool written);

@@ -1803,12 +1803,6 @@ bool GuestPageBacking::file_backed() const
     return static_cast<bool>(file_writeback_);
 }
 
-bool GuestPageBacking::reflects_file_writes() const
-{
-    return file_writeback_ && !file_writeback_->immutable_snapshot &&
-           !file_writeback_->immutable_file_view;
-}
-
 std::shared_ptr<GuestFileIoState> GuestPageBacking::writeback_io_state() const
 {
     return file_writeback_ ? file_writeback_->io_state : nullptr;
@@ -2437,6 +2431,8 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     page->file_offset_ = file_offset;
     page->file_byte_count_ = byte_count;
     page->has_file_source_ = true;
+    page->reflects_file_writes_ = !mapping->immutable_snapshot &&
+        !mapping->immutable_file_view;
     page->shared_vnode_ = shared_vnode;
     {
         const std::scoped_lock lock { mutex_ };

@@ -142,7 +142,7 @@ void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
         if (page.may_have_external_writers() ||
             page.backing->shared_write_tracking_enabled())
             continue;
-        const auto region = memory_.mappings_->map.region_at_or_after(base);
+        const auto region = memory_.mappings_->map.region_summary_at(base);
         if (!region || region->address > base || region->end - base < page_size)
             continue;
         publish_page(index, page, region->permissions, written, bool(region->purgable));
@@ -186,7 +186,7 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
         (!page.file_cached && page.backing.use_count() != 1) ||
         !page.backing->verified_code(offset, sizeof(word)))
         return word;
-    const auto region = memory_.mappings_->map.region_at_or_after(base);
+    const auto region = memory_.mappings_->map.region_summary_at(base);
     if (region && region->address <= base && region->end - base >= page_size &&
         !region->purgable && region->permissions == rx)
         code = { base, page.backing.get() };
@@ -224,7 +224,7 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     }
 
     const auto base = index * page_size;
-    const auto region = memory_.mappings_->map.region_at_or_after(base);
+    const auto region = memory_.mappings_->map.region_summary_at(base);
     if (!region || region->address > base || region->end - base < page_size ||
         !has_permission(region->permissions, MemoryPermission::Read))
         return false;
@@ -250,9 +250,49 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
 
 bool Cpu64Memory::write(std::uint64_t address, std::span<const std::byte> bytes)
 {
+    constexpr auto page_size = AddressSpace64::page_size;
+    if (!bytes.empty() && bytes.size() <= page_size - address % page_size &&
+        bytes.size() <= std::numeric_limits<std::uint64_t>::max() - address &&
+        write_single_page(address, bytes))
+        return true;
     if (!memory_.write_checked_locked(address, bytes, MemoryPermission::Write))
         return false;
     publish(address, bytes.size(), true);
+    return true;
+}
+
+bool Cpu64Memory::write_single_page(std::uint64_t address,
+    std::span<const std::byte> bytes)
+{
+    constexpr auto page_size = AddressSpace64::page_size;
+    const auto base = address & ~(page_size - 1);
+    const auto index = base / page_size;
+    const auto region = memory_.mappings_->map.region_summary_at(base);
+    if (!region || region->end - base < page_size ||
+        !has_permission(region->permissions, MemoryPermission::Write))
+        return false;
+
+    const auto shared_lock = memory_.lock_shared_pages();
+    auto* shared = memory_.shared_pages_locked(base);
+    auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
+    bool faulted = false;
+    auto* page = memory_.find_or_fault_page_locked(base, pages_map, &faulted);
+    if (!memory_.write_page_locked(address, bytes, pages_map, page, faulted, true))
+        return false;
+    if (!page) {
+        const auto entry = &pages_map == &memory_.mappings_->pages
+            ? memory_.mappings_->local_page_lower_bound(base)
+            : pages_map.find(base);
+        if (entry == pages_map.end() || entry->first != base)
+            return false;
+        page = &entry->second;
+    }
+    if ((shared && shared->executable) || has_permission(region->permissions, MemoryPermission::Execute))
+        memory_.finish_write_locked(address, address + bytes.size(), shared && shared->executable);
+    if (!shared && tables_ && index < pages && !page->may_have_external_writers() &&
+        !page->backing->shared_write_tracking_enabled())
+        publish_page(static_cast<std::size_t>(index), *page, region->permissions,
+            true, region->purgable);
     return true;
 }
 

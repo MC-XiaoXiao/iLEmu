@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -48,6 +49,12 @@ public:
             MemoryPermission::Write | MemoryPermission::Execute };
         std::shared_ptr<VmPurgableObject> purgable { };
     };
+    struct RegionSummary {
+        Address address { };
+        std::uint64_t end { };
+        MemoryPermission permissions { MemoryPermission::None };
+        bool purgable { };
+    };
 
     void map_or(Address start, std::uint64_t end,
         MemoryPermission permissions,
@@ -71,9 +78,11 @@ public:
         MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         Address address) const;
+    [[nodiscard]] std::optional<RegionSummary> region_summary_at(
+        Address address) const;
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
-    void clear() { regions_.clear(); }
+    void clear() { regions_.clear(); invalidate_cache(); }
 
 private:
     struct Region {
@@ -87,8 +96,23 @@ private:
 
     void split_at(std::uint64_t point);
     void coalesce(Address start, std::uint64_t end);
+    void invalidate_cache() const noexcept
+    {
+        for (auto& slot : summary_cache_) slot.valid = false;
+    }
+    struct SummaryCacheSlot {
+        RegionSummary summary { };
+        bool valid { };
+    };
+    void cache_summary(const RegionSummary& summary) const noexcept
+    {
+        summary_cache_[next_summary_cache_++ % summary_cache_.size()] =
+            SummaryCacheSlot { summary, true };
+    }
 
     std::map<Address, Region> regions_;
+    mutable std::array<SummaryCacheSlot, 8> summary_cache_ { };
+    mutable std::size_t next_summary_cache_ { };
 };
 
 using VmMap = BasicVmMap<std::uint32_t>;

@@ -5,6 +5,7 @@
 #include "foundation/cpu64.hpp"
 #include "foundation/arm64_perf_events.hpp"
 #include "foundation/vm_purgable.hpp"
+#include "foundation/vm_map.hpp"
 
 #include <array>
 #include <barrier>
@@ -34,6 +35,25 @@ void require(bool condition, std::string_view explanation)
         std::cerr << explanation << '\n';
         std::exit(EXIT_FAILURE);
     }
+}
+
+void check_vm_map_summary_cache()
+{
+    VmMap64 map;
+    map.map_or(base, base + 2 * page_size, writable);
+    require(map.region_summary_at(base + 8).has_value(), "summary cache initial lookup");
+    require(map.accessible(base + 8, base + 32, MemoryPermission::Write), "summary cache accessible");
+    require(map.overlaps(base + 8, base + 32, MemoryPermission::Read | MemoryPermission::Write),
+        "summary cache combined permission overlap");
+    map.protect(base, base + page_size, read_only);
+    require(!map.accessible(base + 8, base + 32, MemoryPermission::Write), "protect invalidates summary cache");
+    require(map.overlaps(base + 8, base + 32, MemoryPermission::Read), "partial permission overlap");
+    require(map.overlaps(base + page_size - 8, base + page_size + 8, MemoryPermission::Write),
+        "overlap crosses into writable region");
+    map.unmap(base, base + page_size);
+    require(!map.region_summary_at(base + 8), "unmap invalidates summary cache");
+    map.clear();
+    require(!map.overlaps(base, base + page_size, MemoryPermission::None), "clear invalidates summary cache");
 }
 
 std::uint64_t read_word(Cpu64Memory& memory, std::uint64_t address)
@@ -708,6 +728,21 @@ void check_recent_pages_outside_slice()
     require(!space.read64(base).has_value(), "clear invalidates recent page cache");
 }
 
+void check_copy_resident_rejects_lower_bound_miss()
+{
+    AddressSpace64 space;
+    require(space.map(base, 2 * page_size, writable), "map resident lower-bound regression pages");
+    std::array<std::byte, 16> expected {};
+    expected.fill(std::byte { 0x5a });
+    require(space.copy_in(base + page_size, expected), "materialize only the second regression page");
+
+    std::array<std::byte, 16> output {};
+    require(!space.copy_resident(base, output),
+        "copy_resident must reject a non-resident page before a higher resident page");
+    require(space.copy_resident(base + page_size, output) && output == expected,
+        "copy_resident must read the resident higher page");
+}
+
 void run_benchmark()
 {
     constexpr std::size_t resident_pages = 8192;
@@ -779,6 +814,7 @@ void run_benchmark()
 
 int main(int argc, char** argv)
 {
+    check_vm_map_summary_cache();
     check_retained_pte_invalidation();
     check_retained_pte_native_read();
     check_retained_file_and_purgable_pages();
@@ -795,6 +831,7 @@ int main(int argc, char** argv)
     check_shared_executable_isolation();
     check_code_page_cache_permission_revocation();
     check_recent_pages_outside_slice();
+    check_copy_resident_rejects_lower_bound_miss();
     std::cout << "ARM64 memory callback checks passed\n";
     if (argc > 1 && std::string_view { argv[1] } == "--benchmark")
         run_benchmark();

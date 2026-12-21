@@ -340,6 +340,26 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         local.framebuffer = name;
         break;
     }
+    case Gl::GetError:
+        cpu.x[0] = std::exchange(local.error, 0U);
+        break;
+    case Gl::TexParameter:
+    case Gl::FramebufferStatus:
+        gl(memory, cpu, local, operation, thread, display);
+        break;
+    case Gl::GetUniformLocation:
+    case Gl::GetAttribLocation:
+    case Gl::Uniform1i:
+    case Gl::Uniform2fv:
+    case Gl::Uniform3fv:
+    case Gl::Uniform4f:
+    case Gl::Uniform4fv:
+    case Gl::UniformMatrix3fv:
+    case Gl::UniformMatrix4fv:
+        if (!sharegroups_.at(local.sharegroup).probed_programs)
+            return false;
+        gl(memory, cpu, local, operation, thread, display);
+        break;
     case Gl::ActiveTexture:
     case Gl::VertexAttribPointer:
     case Gl::EnableVertexAttribArray:

@@ -463,7 +463,10 @@ struct GuestPageBacking {
     // checked callback path.
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
-    [[nodiscard]] bool reflects_file_writes() const;
+    [[nodiscard]] bool reflects_file_writes() const noexcept
+    {
+        return reflects_file_writes_;
+    }
     // Installed once while the backing is still owned by its creator. The
     // page retains the tracker for all later aliases and maps.
     [[nodiscard]] bool bind_surface_tracker(
@@ -507,6 +510,7 @@ private:
     // Set before this page is published and never changed afterwards. This
     // avoids taking the page lock for anonymous and already-private pages.
     bool has_file_source_ { };
+    bool reflects_file_writes_ { };
     bool shared_vnode_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };

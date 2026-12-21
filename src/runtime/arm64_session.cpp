@@ -99,7 +99,7 @@ namespace {
     }
 
     constexpr std::uint64_t run_quantum = 16'384;
-    constexpr unsigned maximum_slice_local_calls = 12;
+    constexpr unsigned maximum_slice_local_calls = 32;
     constexpr auto slice_local_window = std::chrono::microseconds { 200 };
     constexpr auto counter_frequency = arm64_counter_frequency;
     constexpr auto nanoseconds_per_second =
