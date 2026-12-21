@@ -215,12 +215,19 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         timeout_ms, std::span(results).first(count));
     if (!outcome)
         return {};
+    dispatch.runs += count - 1; // The common path counts the leader.
+    for (const auto& result : std::span(results).first(count))
+        dispatch.concurrent_slots = std::max<unsigned>(
+            dispatch.concurrent_slots, result.concurrent_slots);
     for (std::size_t i = 1; i < count; ++i) {
         const auto& result = results[i];
         auto& peer = *participants[i];
+        if (peer.entry)
+            peer.entry->retire(result.unix_calls, result.fast_traps);
         import_state(peer.state, result.state);
         peer.exception_pc = result.exception_pc;
         if (result.reason == ILEMU_A32_SVC) {
+            ++dispatch.svc_exits;
             peer.stop = NativePeer::Stop::Svc;
             peer.svc = result.svc_immediate;
         } else if (result.reason == ILEMU_A32_TIMEOUT) {
@@ -315,13 +322,19 @@ GuestExit run_guest(CpuThreadState& thread,
             return session.run(thread, timeout_ms, repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr));
         });
+        if (auto* dispatch = NativeDispatchScope::current())
+            ++dispatch->runs;
         session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
+        if (auto* kernel_entry = KernelEntryScope::current())
+            kernel_entry->retire(result.unix_calls, result.fast_traps);
         import_state(thread, result.state);
         if (!outcome.inline_pages.empty())
             measure(timing, &NativeTurnTiming::publish,
                 [&] { session.publish_inline_pages(memory, outcome.inline_pages); });
         if (result.reason == ILEMU_A32_SVC) {
+            if (auto* dispatch = NativeDispatchScope::current())
+                ++dispatch->svc_exits;
             auto boundary = stopped(StopReason::Svc, result.exception_pc);
             boundary.svc = result.svc_immediate;
             return boundary;
@@ -637,7 +650,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
 
             const auto* dispatch = NativeDispatchScope::current();
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
-                dispatch && dispatch->background);
+                dispatch && dispatch->background,
+                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             active->probe_image(memory->image_probe_address());
             if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {

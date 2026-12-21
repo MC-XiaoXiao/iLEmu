@@ -83,6 +83,7 @@
 
 namespace ilemu {
 
+namespace execution { struct KernelEntry; }
 class MachOImage;
 struct KeventValue;
 class WorkqueueQosProbe;
@@ -209,6 +210,9 @@ public:
         shared_state_->panel_backlight.set_enabled(enabled);
     }
     void dispatch(Cpu& cpu, std::uint32_t svc_immediate);
+    void prepare_thread_entry(const Cpu&, execution::KernelEntry&) const;
+    void charge_thread_entry(execution::KernelEntry&);
+    [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate);
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked
     // worker from their active-concurrency count and start queued work on a
@@ -839,6 +843,7 @@ private:
 
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
+    [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number);

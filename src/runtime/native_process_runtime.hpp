@@ -168,6 +168,25 @@ public:
         }
     }
 
+    execution::KernelEntry& entry(std::size_t index) { return dispatch_[index].entry; }
+
+    void account_calls(CompatibilityKernel& kernel, GuestExecutionRequest& request)
+    {
+        auto& dispatch = *request.native_dispatch;
+        auto& entry = dispatch.entry;
+        if (const auto count = entry.unix_calls + entry.fast_traps) {
+            kernel.charge_thread_entry(entry);
+            request.result.svc_calls += count;
+            performance_counters().record_svc(count);
+            unix_calls_ += entry.unix_calls;
+            fast_traps_ += entry.fast_traps;
+        }
+        runner_entries_ += dispatch.runs;
+        runner_exits_ += dispatch.svc_exits;
+        service_calls_ += entry.serviced;
+        empty_polls_ += entry.empty_polls;
+    }
+
     void run(GuestExecutionCoordinator& coordinator,
         std::span<GuestExecutionRequest*> requests, Runtime* shared_vm,
         const std::function<void()>& service_host)
@@ -199,7 +218,10 @@ public:
         peers_.clear();
         for (std::size_t i = 1; i < requests.size(); ++i)
             peers_.push_back({ requests[i]->cpu->capture_thread_state(),
-                dispatch_[i].background, dispatch_[i].slot });
+                dispatch_[i].background, dispatch_[i].slot, &dispatch_[i].entry });
+        // RUN_SLOTS installs one immutable task view for the whole group.
+        if (std::ranges::any_of(peers_, [](const auto& peer) { return !peer.entry->view; }))
+            dispatch.entry.view.reset();
         dispatch.peers = peers_;
         using Clock = std::chrono::steady_clock;
         const auto deadline = std::min(leader.host_deadline,
@@ -345,6 +367,12 @@ public:
 
     void report() const
     {
+        output_.marker("[native-a32] thread-unix=" + std::to_string(unix_calls_) +
+            " thread-fast-traps=" + std::to_string(fast_traps_) +
+            " runner-svc-exits=" + std::to_string(runner_exits_) +
+            " runner-entries=" + std::to_string(runner_entries_) +
+            " service-svc=" + std::to_string(service_calls_) +
+            " empty-poll-svc=" + std::to_string(empty_polls_));
         output_.marker("[native-a32] parallel-host-batches=" +
             std::to_string(parallel_host_batches_) + " peak-vms=" + std::to_string(peak_vms_));
         output_.marker("[native-a32] shared-vm-batches=" + std::to_string(shared_vm_batches_) +
@@ -383,6 +411,8 @@ private:
     const std::size_t host_concurrency_;
     std::vector<execution::NativeDispatch> dispatch_;
     std::vector<execution::NativePeer> peers_;
+    std::uint64_t unix_calls_ {}, fast_traps_ {}, runner_entries_ {}, runner_exits_ {};
+    std::uint64_t service_calls_ {}, empty_polls_ {};
     unsigned panel_retries_ { };
     unsigned peak_threads_ { 1 };
     std::size_t peak_vms_ { 1 };

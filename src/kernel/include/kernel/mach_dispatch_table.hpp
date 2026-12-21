@@ -13,6 +13,10 @@ public:
     explicit MachDispatchTable(
         DarwinVersion version, std::string_view version_name = { });
     void dispatch(CompatibilityKernel& kernel, Cpu& cpu, std::uint32_t trap) const;
+    [[nodiscard]] bool has_handler(std::uint32_t trap) const
+    {
+        return trap < bindings_.size() && bindings_[trap].adapter;
+    }
 private:
     using Adapter = void (*)(CompatibilityKernel&, Cpu&, std::uint32_t);
     struct Binding {

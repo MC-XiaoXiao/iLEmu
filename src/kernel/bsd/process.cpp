@@ -13,6 +13,7 @@
 #include "kernel/kernel.hpp"
 #include "process/resource_monitor.hpp"
 #include "process/groups.hpp"
+#include "process/identity.hpp"
 #include "process/job_control.hpp"
 #include "process/uuid_policy.hpp"
 #include "security/extensions.hpp"
@@ -283,6 +284,12 @@ void CompatibilityKernel::exit_process(
 
 void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 {
+    std::uint32_t identity_value;
+    const auto identity = kernel_bsd::identity_view(process_);
+    if (ilemu_kernel_identity(&identity, number, &identity_value)) {
+        bsd_success(cpu, identity_value);
+        return;
+    }
     if (number == 491U || number == 492U) {
         dispatch_bsd_stackshot(cpu, number);
         return;
@@ -356,15 +363,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
     case 173: // waitid
         dispatch_wait(cpu, true);
         return;
-    case 20: // getpid
-        bsd_success(cpu, process_.pid);
-        return;
-    case 24: // getuid
-        bsd_success(cpu, process_.uid);
-        return;
-    case 25: // geteuid
-        bsd_success(cpu, process_.effective_uid);
-        return;
     case 39: // getppid
         bsd_success(cpu, process_.parent_pid);
         return;
@@ -374,12 +372,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         // state, so preserve that observable result without touching the
         // caller-provided output pointers.
         bsd_error(cpu, darwin::error::no_such_process);
-        return;
-    case 43: // getegid
-        bsd_success(cpu, process_.effective_gid);
-        return;
-    case 47: // getgid
-        bsd_success(cpu, process_.gid);
         return;
     case darwin::syscall::get_process_group:
         bsd_success(cpu, process_.membership->group());
@@ -952,9 +944,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             cpu, registers[0], registers[1], timeout_interval, true);
         return;
     }
-    case 327: // issetugid
-        bsd_success(cpu, 0);
-        return;
     case 355: { // getaudit
         // Darwin 8 auditinfo: auid, two mask words, terminal port/machine,
         // and audit session ID (six 32-bit words).

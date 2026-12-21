@@ -114,7 +114,8 @@ public:
         return private_write_repair_supported_ && supports_run_repair() && inline_batch_limit_ != 0;
     }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
-    void set_thread_slot(std::uint32_t slot, bool background) noexcept;
+    void set_thread_slot(std::uint32_t slot, bool background,
+        const IlemuKernelView* view = nullptr);
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
@@ -243,6 +244,8 @@ private:
     std::uint64_t layout_generation_ = 0;
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
+    bool kernel_entry_supported_ = false;
+    std::optional<IlemuKernelView> kernel_view_;
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;

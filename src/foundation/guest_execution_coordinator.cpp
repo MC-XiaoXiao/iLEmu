@@ -467,6 +467,9 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
                 deadline = request.host_deadline;
             if (!request.continuation->resume(*request.cpu, request.result, deadline))
                 break;
+            // A resumed completion can deliver a signal or change credentials.
+            if (request.native_dispatch)
+                request.native_dispatch->entry.view.reset();
             // The core consumed this implementation boundary. Its Guest
             // ticks remain in result, while the next run supplies the stop.
             request.result.reason = {};

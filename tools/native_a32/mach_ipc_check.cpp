@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "kernel/kernel.hpp"
+#include "execution/kernel_entry.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -63,6 +64,53 @@ int main()
     const auto put = [&](std::initializer_list<unsigned> words) {
         assert(memory->copy_in(base, std::as_bytes(std::span(words))));
     };
+    constexpr auto poll = option_receive | option_receive_timeout;
+    execution::KernelEntry entry;
+    kernel->prepare_thread_entry(cpu, entry);
+    assert(entry.view && entry.view->pid == pid);
+    assert(entry.view->boot_host_ns == UINT64_MAX && !entry.view->register_timeofday);
+    const auto ticks = state.clock.now();
+    state.clock.set_counter_source([ticks] { return ticks; }, execution::ClockOrigin { ticks + 1, ticks });
+    kernel->prepare_thread_entry(cpu, entry);
+    assert(entry.view && entry.view->boot_host_ns == 1 && entry.view->register_timeofday);
+    assert(entry.view->wall_offset_ns == state.clock.boot_time());
+    state.darwin_version = DarwinGeneration::Ios10;
+    kernel->prepare_thread_entry(cpu, entry);
+    assert(entry.view && !entry.view->register_timeofday);
+    state.darwin_version = DarwinGeneration::Ios8;
+    state.clock.set_counter_source({});
+    kernel->prepare_thread_entry(cpu, entry);
+    const auto try_poll = [&](unsigned trap, unsigned options, unsigned timeout) {
+        auto& r = cpu.registers();
+        r[0] = base;
+        r[1] = options;
+        r[3] = 256;
+        r[4] = dest;
+        r[5] = timeout;
+        r[12] = 0U - trap;
+        return kernel->try_thread_dispatch(cpu, 0x80);
+    };
+    {
+        const execution::KernelEntryScope scope { &entry };
+        auto& r = cpu.registers();
+        entry.retire(3, 2);
+        r[12] = 39;
+        assert(!kernel->try_thread_dispatch(cpu, 0));
+        assert(kernel->try_thread_dispatch(cpu, 0x80));
+        assert(r[0] == kernel->process().parent_pid && entry.charged == 3);
+        r[12] = 0U - 28U; // mach_task_self
+        assert(kernel->try_thread_dispatch(cpu, 0x80) && r[0]);
+        const auto sequence = state.next_mach_wait_queue_sequence;
+        for (auto trap : { 31U, 32U }) {
+            assert(try_poll(trap, poll, 0));
+            assert(r[0] == receive_timed_out);
+            assert(!try_poll(trap, both, 0));
+            assert(!try_poll(trap, poll, 1));
+            assert(!try_poll(trap, option_receive, 0));
+        }
+        assert(entry.empty_polls == 2 && kernel->pending_mach_receives_.empty());
+        assert(state.mach_receive_waiters.empty() && state.next_mach_wait_queue_sequence == sequence);
+    }
     put({ 0, 0, dest, 0, 0, id });
     assert(call(base, option_send, 28) == send_invalid_header);
     assert(call(end - 24, option_send, 28) == send_invalid_data);
@@ -103,7 +151,7 @@ int main()
     assert(call(base, option_send | option_send_timeout, 24) == send_timed_out);
     assert(memory->read32(base) == disposition_move_send && refs() == before + 1);
     assert(memory->read32(base + 4) == 24);
-    constexpr auto poll = option_receive | option_receive_timeout;
+    assert(!try_poll(31, poll, 0) && state.mach_message_count_locked(object) == 1);
     assert(call(base, poll | option_receive_large, 0, 8) == receive_too_large);
     assert(call(base, poll, 0) == 0);
     assert(call(base, poll, 0) == receive_timed_out);
@@ -143,6 +191,7 @@ int main()
     receive_name = dest;
     call(base, option_receive, 0);
     assert(kernel->pending_mach_receives_.contains(0));
+    assert(!try_poll(32, poll, 0));
     Cpu sender(1, *memory, monitor);
     auto& r = sender.registers();
     r[0] = base;

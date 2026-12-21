@@ -2,6 +2,7 @@
 #pragma once
 
 #include "execution/arm_state.hpp"
+#include "execution/kernel_entry.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -12,11 +13,12 @@ namespace ilemu::execution {
 
 // One address-space owner can lend additional runnable register contexts to
 // its native helper. Each peer stops before the owner publishes guest memory.
-// Only the runtime may enter the kernel or change Mach scheduling state.
+// Only the runtime may publish mutable kernel state.
 struct NativePeer {
     CpuThreadState state;
     bool background = false;
     std::uint32_t slot = 0;
+    KernelEntry* entry = nullptr;
     enum class Stop { NotEntered, RetryInstruction, Svc, Timeout, Breakpoint, Undefined };
     Stop stop = Stop::NotEntered;
     std::uint32_t svc = 0;
@@ -40,8 +42,12 @@ struct NativeDispatch {
     std::uint32_t slot = 0;
     std::span<NativePeer> peers {};
     unsigned peers_run = 0;
+    unsigned concurrent_slots = 0;
+    unsigned runs = 0;
+    unsigned svc_exits = 0;
     bool watchdog_expired = false;
     NativeTurnTiming* timing = nullptr;
+    KernelEntry entry;
 };
 
 // Confined to the executing channel. The normal Cpu / JIT interfaces have
@@ -49,13 +55,14 @@ struct NativeDispatch {
 class NativeDispatchScope {
 public:
     explicit NativeDispatchScope(NativeDispatch& dispatch) noexcept
-        : previous_(std::exchange(current_, &dispatch)) {}
+        : entry_(&dispatch.entry), previous_(std::exchange(current_, &dispatch)) {}
     ~NativeDispatchScope() { current_ = previous_; }
     NativeDispatchScope(const NativeDispatchScope&) = delete;
     NativeDispatchScope& operator=(const NativeDispatchScope&) = delete;
     static NativeDispatch* current() noexcept { return current_; }
 
 private:
+    KernelEntryScope entry_;
     NativeDispatch* previous_;
     static inline thread_local NativeDispatch* current_ = nullptr;
 };

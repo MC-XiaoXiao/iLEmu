@@ -21,6 +21,7 @@
 #include "device_state/darwin_kernel_identity.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "bsd/support.hpp"
+#include "bsd/process/identity.hpp"
 #include "bsd/filesystem/mounted_volume.hpp"
 
 #include "storage/app_support_hle.hpp"
@@ -5410,20 +5411,132 @@ void CompatibilityKernel::inherit_process_state(
 
 bool CompatibilityKernel::can_batch_svc(const Cpu& cpu) const
 {
+    return cpu.accepts_svc_offers() && can_continue_thread(cpu);
+}
+
+bool CompatibilityKernel::can_continue_thread(const Cpu& cpu) const
+{
     const auto processor = cpu.processor_id();
-    // The native executor offers a continuation only during an immediate
-    // SVC on the control owner. Multi-thread slices defer every SVC until
-    // the whole group has stopped, regardless of the virtual CPU count.
     // Leave one full runner watchdog interval before a periodic PC sample.
     // An enabled sampler need not exclude the entire one-second period.
     constexpr std::chrono::nanoseconds watchdog = execution::NativeDispatch::max_watchdog;
-    return cpu.accepts_svc_offers() &&
-        (virtual_processor_count_ == 1U || native_thread_execution_) &&
-        !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
-        pending_thread_aborts_.empty() && shared_state_->file_io.empty() &&
+    return !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
+        pending_thread_aborts_.empty() && !shared_state_->file_io.owns(process_.pid) &&
         !userland_hle_.has_deferred_guest_calls() &&
         !shared_state_->microstackshots.sample_due_within(
             shared_state_->clock.now(), watchdog.count());
+}
+
+// Called on the owner before releasing the execution lanes, or under
+// mutex_ at the end of an immediate entry. Never retain a mutable kernel
+// object across the VM lease. A grouped run cannot change its own view.
+void CompatibilityKernel::prepare_thread_entry(const Cpu& cpu,
+    execution::KernelEntry& entry) const
+{
+    entry.view.reset();
+    if (cpu.guest_debugging_enabled() || performance_counters().cpu_source_diagnostics_enabled() ||
+        !can_continue_thread(cpu))
+        return;
+    auto& view = entry.view.emplace(kernel_bsd::identity_view(process_));
+    // A clock advanced beyond host time must keep its monotonic floor.
+    // Only cache the translation once the host has caught up with it.
+    const auto origin = shared_state_->clock.counter_origin();
+    if (!origin || origin->host_ns < origin->value_ns)
+        return;
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < 0 || origin->host_ns > static_cast<std::uint64_t>(now))
+        return;
+    view.boot_host_ns = origin->host_ns - origin->value_ns;
+    if (shared_state_->darwin_version < DarwinGeneration::Ios10) {
+        const auto wall = shared_state_->clock.wall_time_origin();
+        if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
+            view.register_timeofday = 1;
+            view.wall_offset_ns = wall->value_ns - origin->value_ns;
+        }
+    }
+}
+
+void CompatibilityKernel::charge_thread_entry(execution::KernelEntry& entry)
+{
+    if (entry.unix_calls != entry.charged) {
+        task_syscalls_->record_unix(entry.unix_calls - entry.charged);
+        entry.charged = entry.unix_calls;
+    }
+}
+
+// Register-only handlers must never lease a VM, wait for a guest object,
+// or invoke a scheduler or lifetime callback. The coordinator
+// pins the task and Cpu until the channel returns. Lock order is task, then
+// mach_mutex inside the ABI handler. No lock is held while running guest code.
+bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
+{
+    if (immediate != 0x80U)
+        return false;
+    const auto number = cpu.registers()[12];
+    const auto trap = 0U - number;
+    switch (trap) {
+    case 31: case 32: { // mach_msg / mach_msg_overwrite, empty poll only
+        using namespace darwin::mach_message;
+        constexpr auto poll = option_receive | option_receive_timeout;
+        constexpr auto optional = option_receive_large | option_receive_voucher | 0xff00'0000U;
+        auto& r = cpu.registers();
+        if ((r[1] & ~optional) != poll || r[5] ||
+            !shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        const TaskEntryLock task_lock { mutex_ };
+        // A pending callback can replace the syscall, and a previously
+        // claimed message need no longer appear in its destination queue.
+        if (pending_mach_receives_.contains(cpu.processor_id()) ||
+            hid_event_system_hle_.pending_event_ready(
+                process_.pid, cpu.processor_id(), shared_state_->clock.now()))
+            return false;
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto object = mach_support::resolve_receive_object(*shared_state_, process_.pid, r[4]);
+            if (!object || !mach_support::receive_queue_empty_locked(*shared_state_, *object))
+                return false;
+        }
+        if (auto* entry = execution::KernelEntryScope::current()) {
+            charge_thread_entry(*entry);
+            ++entry->empty_polls;
+        }
+        task_syscalls_->record_mach();
+        process_.waiting_for_events = false;
+        r[0] = receive_timed_out;
+        cpu.clear_halt();
+        return true;
+    }
+    case 20: case 22: case 23: // move/insert/extract port set member
+    case 26: case 27: case 28: case 29: // reply port and self rights
+        if (!shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        break;
+    default:
+        switch (number) {
+        case 39: // getppid
+        case darwin::syscall::get_process_group:
+        case darwin::syscall::get_process_group_id:
+        case darwin::syscall::get_session_id:
+        case 372: // thread_selfid
+            if (!shared_state_->bsd_dispatch_table.has_direct_handler(number))
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    const TaskEntryLock task_lock { mutex_ };
+    if (auto* entry = execution::KernelEntryScope::current())
+        charge_thread_entry(*entry);
+    if (number > INT32_MAX) {
+        task_syscalls_->record_mach();
+        dispatch_mach(cpu, trap);
+    } else {
+        task_syscalls_->record_unix();
+        shared_state_->bsd_dispatch_table.dispatch(*this, cpu, number);
+    }
+    return true;
 }
 
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
@@ -5437,6 +5550,9 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     // syscalls cannot force every blocked descriptor tree to be rescanned.
     note_timer_deadline_transition(!poll_gate_.attached());
     TaskEntryLock dispatch_lock { mutex_ };
+    auto* entry = execution::KernelEntryScope::current();
+    if (entry)
+        charge_thread_entry(*entry);
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);
@@ -5518,6 +5634,12 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     static_cast<void>(deliver_pending_signal(cpu));
     if (process_.exited)
         cpu.halt(Dynarmic::HaltReason::UserDefined1);
+    if (entry) {
+        if (cpu.accepts_svc_offers())
+            prepare_thread_entry(cpu, *entry);
+        else
+            entry->view.reset();
+    }
 }
 
 void CompatibilityKernel::dispatch_arm_fast_trap(Cpu& cpu)

@@ -5461,16 +5461,29 @@ void EmulatorSession::run()
                 auto& first = prepared_slices.front();
                 if (!parallel_guest_batch && !scheduler.activate_native_slice(first.scheduled))
                     throw std::logic_error { "native singleton admission is no longer pending" };
-                for (auto& prepared : prepared_slices)
-                    execution_requests.push_back(&prepared.execution);
                 auto* shared_vm = first.runtime == prepared_slices.back().runtime
                     ? first.runtime : nullptr;
+                for (auto& prepared : prepared_slices) {
+                    auto& request = prepared.execution;
+                    if (!gdb_server && !request.single_step && !request.progress_step) {
+                        auto& entry = native_process_runtime.entry(execution_requests.size());
+                        auto* kernel = prepared.runtime->kernel.get();
+                        kernel->prepare_thread_entry(*request.cpu, entry);
+                        if (!shared_vm || prepared_slices.size() == 1)
+                            entry.service = [kernel, cpu = request.cpu](std::uint32_t svc) {
+                                return kernel->try_thread_dispatch(*cpu, svc);
+                            };
+                    }
+                    execution_requests.push_back(&request);
+                }
                 GlesCopyAssist assist { first.execution.continuation != nullptr };
                 const RestoreInput restore;
                 if (physical_input && !host_awaiting && first.execution.continuation)
                     Cpu::serial_input = &serial_input;
                 native_process_runtime.run(*guest_execution_coordinator,
                     execution_requests, shared_vm, service_host);
+                for (auto& prepared : prepared_slices)
+                    native_process_runtime.account_calls(*prepared.runtime->kernel, prepared.execution);
                 if (native_turn_timing)
                     for (const auto& prepared : prepared_slices)
                         native_process_runtime.report_turn(

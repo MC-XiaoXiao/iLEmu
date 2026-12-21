@@ -276,6 +276,61 @@ int main(int argc, char** argv)
     session.sync_layout();
     assert(session.clear_ranges_.empty());
     session.remember_clear(base, page);
+    if (runner.kernel_entry_supported_ && runner.svc_clock_supported_) {
+        // svc #0x80; subs r2, #1; bne start; mvn ip, #30; svc #0x80
+        const unsigned queries[] { svc, 0xe2522001, 0x1afffffc, 0xe3e0c01e, svc };
+        std::memcpy(code.data(), queries, sizeof(queries));
+        runner.push(base, code);
+        IlemuKernelView view {};
+        view.pid = 42;
+        runner.set_thread_slot(5, false, &view);
+        state.registers[12] = 20;
+        state.registers[2] = 256;
+        const auto limit = runner.run(state, 100).result;
+        assert(limit.reason == ILEMU_A32_SVC && limit.state.regs[15] == base + 4);
+        assert(limit.state.regs[0] == view.pid && limit.state.regs[2] == 1);
+        assert(limit.unix_calls == 255 && limit.fast_traps == 0);
+        state.registers[12] = 0U - 3U;
+        state.registers[2] = 128;
+        const auto time = runner.run(state, 100).result;
+        assert(time.reason == ILEMU_A32_SVC && time.state.regs[12] == 0U - 31U);
+        assert(time.fast_traps == 128 && time.unix_calls == 0);
+        assert(time.state.regs[0] || time.state.regs[1]);
+        // The first stop shortens the other timer. Allow a peer timeout,
+        // but never an unretired clock trap. Exercise both slot positions.
+        std::array<bool, 2> sampled {};
+        for (unsigned i = 0; i < 8; ++i) {
+            assert(runner.run_threads(states, background, std::array { 0U, 5U }, 100, result));
+            for (unsigned j = 0; j < result.size(); ++j) {
+                const auto& run = result[j];
+                assert(run.reason == ILEMU_A32_TIMEOUT ||
+                    (run.reason == ILEMU_A32_SVC && run.fast_traps == 128 &&
+                        run.state.regs[12] == 0U - 31U));
+                if (run.fast_traps) {
+                    assert(run.state.regs[0] || run.state.regs[1]);
+                    sampled[j] = true;
+                }
+            }
+        }
+        assert(sampled[0] && sampled[1]);
+
+        state.registers[2] = 1;
+        state.registers[12] = 116;
+        view.register_timeofday = 1;
+        view.wall_offset_ns = 1000000000000ULL;
+        runner.set_thread_slot(0, false, &view);
+        const auto wall = runner.run(state, 100).result;
+        assert(wall.unix_calls == 1 && wall.state.regs[0] >= 1000 && wall.state.regs[1] < 1000000);
+        state.registers[12] = 0x80000000U;
+        state.registers[3] = 3;
+        state.cthread_self = 0x12345000U;
+        const auto tls = runner.run(state, 100).result;
+        assert(tls.fast_traps == 1 && tls.state.regs[0] == *state.cthread_self);
+        runner.set_thread_slot(0, false);
+        const auto ordinary = runner.run(state, 100).result;
+        assert(ordinary.exception_pc == base && !ordinary.fast_traps);
+        std::puts("PASS identity, 255-call limit, per-carrier clocks, gettimeofday and TLS");
+    }
     assert(session.reset_for_exec() && session.clear_ranges_.empty());
     std::puts("PASS range MAP/PUSH, EEXIST eviction, FIND fallback, SMP new/reused slots, reset");
 }
