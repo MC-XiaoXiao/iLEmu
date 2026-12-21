@@ -32,7 +32,7 @@ namespace {
     using Profile = EaglContextFirstArm64Profile;
     constexpr auto read_write = MemoryPermission::Read | MemoryPermission::Write;
     constexpr auto read_execute = MemoryPermission::Read | MemoryPermission::Execute;
-    constexpr std::uint32_t host_svc = 0xa8;
+    constexpr auto host_svc = Arm64HostGles::gateway_svc;
     constexpr std::uint32_t iosurface_attachment = 0x38e;
     constexpr std::uint32_t trap = 0xd4000001U | (host_svc << 5U);
     constexpr std::uint32_t bad_attribute = 10000;
@@ -259,6 +259,116 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
     child->string_addresses_ = string_addresses_;
     child->output_ = output_;
     return child;
+}
+
+bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
+    std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources& display)
+{
+    if (svc != host_svc || !gateway_ || host_call_)
+        return false;
+    const auto pc = cpu.pc - 4U;
+    if (pc < gateway_ || pc - gateway_ >= table_length * 4U ||
+        (pc - gateway_) % 4U != 0 || std::ranges::find(entries_, pc) != entries_.end())
+        return false;
+
+    const auto context = contexts_.find(cpu.x[0]);
+    if (context == contexts_.end())
+        return false;
+    auto& local = context->second;
+    const auto operation = operations_[(pc - gateway_) / 4U];
+
+    switch (operation) {
+    case Gl::BindTexture: {
+        const auto target = static_cast<std::uint32_t>(cpu.x[1]);
+        const auto name = static_cast<std::uint32_t>(cpu.x[2]);
+        const auto binding = texture_binding(target);
+        if (!binding)
+            return false;
+        auto& current = local.bindings()[*binding];
+        const auto& textures = sharegroups_.at(local.sharegroup).textures;
+        if (current) {
+            // A deleted texture can remain bound in another context.
+            // Keep an exact owner in the namespace so releasing this
+            // binding cannot destroy storage, even after name reuse.
+            const auto old = textures.find(current->name);
+            if (old == textures.end() || old->second != current)
+                return false;
+        }
+        if (name) {
+            const auto next = textures.find(name);
+            if (next == textures.end() || !next->second || next->second->target != target)
+                return false;
+            current = next->second;
+        } else {
+            current.reset();
+        }
+        break;
+    }
+    case Gl::UseProgram: {
+        const auto name = static_cast<std::uint32_t>(cpu.x[1]);
+        auto& group = sharegroups_.at(local.sharegroup);
+        if (!group.probed_programs || !group.programmable() || !group.worker)
+            return false;
+        if (name) {
+            const auto* program = group.programs.program(name);
+            if (!program || !program->linked || !group.worker->contains(name))
+                return false;
+        }
+        // delete_unused_program can enqueue worker maintenance when
+        // the last context leaves a delete-pending program.
+        if (local.program != name) {
+            const auto* previous = group.programs.program(local.program);
+            if (previous && previous->delete_pending)
+                return false;
+            local.program = name;
+        }
+        break;
+    }
+    case Gl::BindRenderbuffer: {
+        const auto name = static_cast<std::uint32_t>(cpu.x[2]);
+        if (static_cast<std::uint32_t>(cpu.x[1]) != gles_abi::renderbuffer ||
+            (name && !sharegroups_.at(local.sharegroup).renderbuffers.contains(name)))
+            return false;
+        local.renderbuffer = name;
+        break;
+    }
+    case Gl::BindFramebuffer: {
+        const auto name = static_cast<std::uint32_t>(cpu.x[2]);
+        if (static_cast<std::uint32_t>(cpu.x[1]) != gles_abi::framebuffer ||
+            (name && !local.framebuffers.contains(name)))
+            return false;
+        local.framebuffer = name;
+        break;
+    }
+    case Gl::ActiveTexture:
+    case Gl::VertexAttribPointer:
+    case Gl::EnableVertexAttribArray:
+    case Gl::DisableVertexAttribArray:
+        // First use may initialize the programmable renderer and park.
+        if (!sharegroups_.at(local.sharegroup).probed_programs)
+            return false;
+        [[fallthrough]];
+    case Gl::ClearColor:
+    case Gl::ClearDepth:
+    case Gl::ClearStencil:
+    case Gl::DepthMask:
+    case Gl::StencilMask:
+    case Gl::StencilMaskSeparate:
+    case Gl::Enable:
+    case Gl::Disable:
+    case Gl::ColorMask:
+    case Gl::Viewport:
+    case Gl::Scissor:
+    case Gl::BlendFunc:
+    case Gl::BlendColor:
+    case Gl::PixelStore:
+        gl(memory, cpu, local, operation, thread, display);
+        break;
+    default:
+        return false;
+    }
+    cpu.pc = cpu.x[30];
+    return true;
 }
 
 bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,

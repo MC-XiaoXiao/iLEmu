@@ -233,7 +233,7 @@ private:
             std::uint64_t base { std::numeric_limits<std::uint64_t>::max() };
             PageMap::iterator iterator {};
         };
-        mutable std::array<RecentPage, 64> recent_pages {};
+        mutable std::array<RecentPage, 256> recent_pages {};
         bool cpu_slice_active {};
 
         // Accessed under the map lease shared by all vfork facades. Advance

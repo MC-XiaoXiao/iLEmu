@@ -13,6 +13,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
+#include "kernel/arm64_file_sync.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
@@ -1891,12 +1892,38 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
+    int fd, Arm64FileSync* file_sync)
+{
+    const auto file = files_.find(fd);
+    if (file == files_.end())
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto& description = file->second.description;
+    if (description->posix_shared_memory)
+        return ReturnValue::failure(error::invalid_argument);
+    if (description->hfs_device_offset)
+        return { };
+    const auto host_fd = description->host_descriptor();
+    if (!memory_.flush_shared_file_descriptor(host_fd))
+        return ReturnValue::failure(error::io);
+
+    const auto synchronize = [](int descriptor) {
+        return ::fsync(descriptor) == 0 ? 0U : file_error();
+    };
+    if (host_fd >= 0 && file_sync &&
+        file_sync->submit(pid(), current_thread_slot_, description, synchronize)) {
+        thread_blocked_ = true;
+        return { };
+    }
+    const auto result = synchronize(host_fd);
+    return result ? ReturnValue::failure(result) : ReturnValue { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     std::uint32_t number, const Arguments& args)
 {
     const auto credentials = current_posix_identity();
-    const bool descriptor_form =
-        number == 95 || number == 123 || number == 124 || number == 201;
+    const bool descriptor_form = number == 123 || number == 124 || number == 201;
     const bool change_mode = number == 15 || number == 124;
     const bool owner_no_follow = number == darwin::syscall::change_owner_no_follow;
     const bool change_owner = number == 16 || number == 123 || owner_no_follow;
@@ -1917,16 +1944,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         return ReturnValue::failure(bsd::posix_shm::truncate(*shared_state_,
             object, file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
-    if (number == 95) { // fsync does not change guest data or attributes.
-        if (file->second.description->hfs_device_offset)
-            return { };
-        if (!memory_.flush_shared_file_descriptor(file->second.descriptor()))
-            return ReturnValue::failure(error::io);
-        return ::fsync(file->second.descriptor()) == 0
-                   ? ReturnValue { }
-                   : ReturnValue::failure(file_error());
-    }
-
     const auto path_address = number == 57 ? args[1] : args[0];
     const auto path = descriptor_form
                           ? std::optional<std::string> { }

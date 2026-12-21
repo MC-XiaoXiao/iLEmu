@@ -449,7 +449,12 @@ void Arm64DarwinKernel::terminate_process(
     process_->termination_signal = signal;
 }
 
-void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
+void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t immediate)
+{
+    dispatch(cpu, immediate, nullptr);
+}
+
+void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t, Arm64FileSync* file_sync)
 {
     const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     // Darwin uses x16 for ARM64 SVC dispatch. The exception handler does not
@@ -487,7 +492,7 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
         return;
     }
     return_bsd(
-        cpu, dispatch_bsd(cpu, static_cast<std::uint32_t>(selector), args));
+        cpu, dispatch_bsd(cpu, static_cast<std::uint32_t>(selector), args, file_sync));
 }
 
 void Arm64DarwinKernel::return_bsd(Cpu64& cpu, ReturnValue result)
@@ -888,7 +893,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     return finish(data);
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
+    const Arguments& args, Arm64FileSync* file_sync)
 {
     const auto fd = word(args[0]);
     const auto operation = static_cast<std::uint32_t>(args[1]);
@@ -918,7 +924,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     if (operation == fcntl_command::preallocate)
         return preallocate_file(args);
     if (operation == 51U) // F_FULLFSYNC
-        return mutate_file(95U, args);
+        return sync_file(fd, file_sync);
     if (operation == fcntl_command::set_record_lock ||
         operation == fcntl_command::set_record_lock_wait)
         return record_lock(fd, operation, args[2]);
@@ -2111,7 +2117,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::memorystatus_control(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
-    Cpu64& cpu, std::uint32_t number, const Arguments& args)
+    Cpu64& cpu, std::uint32_t number, const Arguments& args,
+    Arm64FileSync* file_sync)
 {
     switch (number) {
     case 1:
@@ -2147,12 +2154,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return wait4(args);
     case 42: // pipe returns both descriptors in x0/x1
         return pipe();
+    case 95: // fsync
+        return sync_file(word(args[0]), file_sync);
     case 9: // link
     case 10: // unlink
     case 15: // chmod
     case 16: // chown
     case 57: // symlink
-    case 95: // fsync
     case 123: // fchown
     case 124: // fchmod
     case 128: // rename
@@ -2512,7 +2520,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     }
     case 92:
     case 406:
-        return fcntl(args);
+        return fcntl(args, file_sync);
     case 93: // select
     case 407: // select_nocancel
         return select(cpu, args);

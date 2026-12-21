@@ -153,6 +153,13 @@ void Arm64GlesBridge::install(
     std::ranges::copy(functions.slots, slots_.begin());
 }
 
+bool Arm64GlesBridge::dispatch_slice_local(AddressSpace64& memory,
+    Arm64State& state, std::uint32_t svc, std::uint32_t thread,
+    Arm64DisplayResources& display)
+{
+    return host_ && host_->dispatch_slice_local(memory, state, svc, thread, display);
+}
+
 bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
     Arm64DisplayResources& display, bool gpu_denied, KernelSharedState* kernel)

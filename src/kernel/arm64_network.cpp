@@ -100,8 +100,23 @@ namespace {
     const KernelSharedState::KernelEvent* next_kernel_event(const KernelSharedState& shared,
         const Arm64SocketDescription::SystemEvents& subscription)
     {
-        const auto matching = std::ranges::find_if(shared.kernel_events, [&](const auto& event) {
-            if (event.identifier < subscription.next_identifier)
+        const auto& events = shared.kernel_events;
+        if (events.empty())
+            return nullptr;
+        auto first = events.begin();
+        const auto oldest = events.front().identifier;
+        const auto newest = events.back().identifier;
+        const auto next = subscription.next_identifier;
+        // Publication orders the retained events by identifier except when
+        // the 32-bit identifiers wrap inside the retained history.
+        if (oldest < next && oldest <= newest) {
+            if (newest < next)
+                return nullptr;
+            first = std::ranges::lower_bound(events, next,
+                {}, &KernelSharedState::KernelEvent::identifier);
+        }
+        const auto matching = std::ranges::find_if(first, events.end(), [&](const auto& event) {
+            if (event.identifier < next)
                 return false;
             const auto limit = std::ranges::upper_bound(subscription.filters, event.identifier,
                 {}, &Arm64SocketDescription::EventFilter::first_identifier);
@@ -113,7 +128,7 @@ namespace {
                 (event_class == any || (event_class == event.event_class &&
                     (subclass == any || subclass == event.event_subclass))));
         });
-        return matching == shared.kernel_events.end() ? nullptr : &*matching;
+        return matching == events.end() ? nullptr : &*matching;
     }
 
     std::uint32_t host_error(const HostSocketResult& result)
@@ -1259,7 +1274,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         if (system_events) {
             const std::lock_guard lock { shared_state_->socket_mutex };
             const auto next = shared_state_->next_kernel_event_identifier;
-            socket->system_events.emplace();
+            socket->system_events.emplace(Arm64SocketDescription::SystemEvents {});
             socket->system_events->next_identifier = next;
             socket->system_events->filters.push_back({ next, { } });
         } else if (ip && network_policy_ != HostNetworkPolicy::Isolated) {

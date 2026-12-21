@@ -6,6 +6,8 @@
 
 #include "arm64_execution_round.hpp"
 #include "arm64_gles_bridge.hpp"
+#include "arm64_host_gles.hpp"
+#include "arm64_slice_continuation.hpp"
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
 #include "debug/control_channel.hpp"
@@ -27,6 +29,7 @@
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_display_resources.hpp"
+#include "kernel/arm64_file_sync.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/mach_timer.hpp"
 #include "kernel/kernel_iokit_display.hpp"
@@ -94,6 +97,8 @@ namespace {
     }
 
     constexpr std::uint64_t run_quantum = 16'384;
+    constexpr unsigned maximum_slice_local_gl_calls = 12;
+    constexpr auto slice_local_gl_window = std::chrono::microseconds { 200 };
     constexpr auto counter_frequency = arm64_counter_frequency;
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
@@ -304,7 +309,8 @@ namespace {
         void wake_threads(bool coalesce = false,
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
-            std::uint64_t timestamp);
+            std::uint64_t timestamp, bool check_graphics);
+        void wake_file_sync();
         bool poll_host_graphics(std::uint32_t pid, Arm64Process& process);
         void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
@@ -346,6 +352,7 @@ namespace {
             device_.processor.topology.logical_cpu_count, execution_frequency_,
             arm64_minimum_user_base_priority };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
+        std::optional<Arm64FileSync> file_sync_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
         std::uint32_t next_pid_ { initial_pid + 1U };
@@ -398,6 +405,7 @@ namespace {
         }
         if (!options.ticks && (options.windowed || options.control_enabled)) {
             realtime_pacer_.emplace(shared_->clock.now(), options.time_dilation);
+            file_sync_.emplace();
             shared_->clock.set_counter_source([pacer = *realtime_pacer_] {
                 return pacer.allowed_device_monotonic_time();
             });
@@ -572,6 +580,8 @@ namespace {
                 ledger.held = false;
             }
         }
+        if (file_sync_ && file_sync_->pending())
+            wake_file_sync();
         // Interactive execution can enter the kernel several times within a
         // single host polling interval. Handed-off threads and completed
         // Mach receivers can become runnable between full scans.
@@ -634,8 +644,23 @@ namespace {
             kernel_network::deliver_due_arm64_wifi_scan(*shared_, device_now);
         }
         if (poll_all) {
-            for (auto& [pid, process] : processes_)
-                wake_process(pid, *process, timestamp);
+            // Interactive slices register every parked GLES continuation.
+            // Visit the indexed tickets in PID order before the matching
+            // kernel waits, without touching each task's renderer state.
+            const bool check_graphics = !realtime_pacer_;
+            auto graphics = gles_waiting_tasks_.begin();
+            for (auto& [pid, process] : processes_) {
+                while (graphics != gles_waiting_tasks_.end() && *graphics < pid)
+                    graphics = gles_waiting_tasks_.erase(graphics);
+                if (graphics != gles_waiting_tasks_.end() && *graphics == pid) {
+                    if (poll_host_graphics(pid, *process))
+                        ++graphics;
+                    else
+                        graphics = gles_waiting_tasks_.erase(graphics);
+                }
+                wake_process(pid, *process, timestamp, check_graphics);
+            }
+            gles_waiting_tasks_.erase(graphics, gles_waiting_tasks_.end());
             if (next_wait_poll_) {
                 // When many tasks have waiters, a fixed period can spend most
                 // of the main thread scanning them. Budget roughly one eighth
@@ -651,7 +676,7 @@ namespace {
 
         const auto wake_target = [&](std::uint32_t task) {
             if (const auto process = processes_.find(task); process != processes_.end())
-                wake_process(process->first, *process->second, timestamp);
+                wake_process(process->first, *process->second, timestamp, true);
         };
         if (preferred)
             wake_target(preferred->process);
@@ -668,10 +693,25 @@ namespace {
         return process.gles.has_pending_host_call();
     }
 
-    void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
-        std::uint64_t timestamp)
+    void Arm64Session::wake_file_sync()
     {
-        if (process.gles.has_pending_host_call() && !poll_host_graphics(pid, process))
+        while (const auto wake = file_sync_->take_completion()) {
+            const XnuThreadId thread { wake->pid, wake->slot };
+            const auto scheduled = scheduler_.info(thread);
+            if (!scheduled || scheduled->state != XnuThreadState::Waiting)
+                continue;
+            auto& process = *processes_.at(wake->pid);
+            process.threads.complete_wait(wake->slot, process.cpu,
+                wake->error, wake->error != 0U);
+            static_cast<void>(scheduler_.wake_thread(thread));
+        }
+    }
+
+    void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
+        std::uint64_t timestamp, bool check_graphics)
+    {
+        if (check_graphics && process.gles.has_pending_host_call() &&
+            !poll_host_graphics(pid, process))
             std::erase(gles_waiting_tasks_, pid);
         for (const auto& wake : process.kernel->collect_ready_threads(timestamp)) {
             const XnuThreadId thread { pid, wake.slot };
@@ -794,14 +834,16 @@ namespace {
 
     void Arm64Session::register_host_io_wake()
     {
+        const auto wake_frontend = [display = display_presenter_, control = control_.get()] {
+            if (display)
+                display->wake_event_wait();
+            if (control)
+                control->wake_event_wait();
+        };
         if (options_.network != HostNetworkPolicy::Isolated)
-            HostSocketEvents::instance().set_wake(
-                [display = display_presenter_, control = control_.get()] {
-                    if (display)
-                        display->wake_event_wait();
-                    if (control)
-                        control->wake_event_wait();
-                });
+            HostSocketEvents::instance().set_wake(wake_frontend);
+        if (file_sync_ && (display_presenter_ || control_))
+            file_sync_->set_wake(wake_frontend);
     }
 
     void Arm64Session::present_frame()
@@ -945,10 +987,16 @@ namespace {
     bool Arm64Session::wait_for_host_input(
         std::optional<std::uint64_t> guest_deadline)
     {
+        // The main-thread event pump moves one queued frame per poll. Keep
+        // draining the mailbox before blocking for a new event or deadline.
+        if (display_presenter_ && display_presenter_->has_pending_presentation())
+            return true;
+
         const bool control_open = control_ && !control_->closed();
         const auto graphics_epoch = gles_completion_generation();
         const bool graphics_wait = scheduler_.host_await_count() != 0;
-        if (graphics_wait) {
+        const auto file_epoch = file_sync_ ? file_sync_->generation() : 0;
+        if (graphics_wait || (file_sync_ && file_sync_->pending())) {
             wake_threads();
             if (scheduler_.runnable_count() || has_pending_mach_receive_wakes())
                 return true;
@@ -957,9 +1005,10 @@ namespace {
             [](const auto& entry) {
                 return entry.second->kernel->has_pending_host_socket_io();
             });
+        const bool file_wait = file_sync_ && file_sync_->pending();
         if (!guest_deadline && !control_open && !display_presenter_ &&
             touch_scheduler_.empty() && button_scheduler_.empty() &&
-            !host_socket_wait && !graphics_wait)
+            !host_socket_wait && !graphics_wait && !file_wait)
             return false;
         const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
@@ -992,13 +1041,24 @@ namespace {
             // Registration shares the publisher's mutex. A completion before
             // registration changes the generation, and a later one wakes the
             // selected frontend through its event queue or pipe.
-            if (gles_completion_generation() == graphics_epoch) {
+            if (gles_completion_generation() == graphics_epoch &&
+                (!file_wait || file_sync_->generation() == file_epoch)) {
                 if (control_open)
                     control_->wait_for(duration);
                 else if (!display_presenter_->wait_for_event(duration))
                     control_quit_ = true;
             }
             set_gles_completion_wake({ });
+        } else if (file_wait) {
+            if (graphics_wait) {
+                set_gles_completion_wake([files = &*file_sync_] {
+                    files->notify_host_activity();
+                });
+            }
+            if (!graphics_wait || gles_completion_generation() == graphics_epoch)
+                file_sync_->wait(file_epoch, duration);
+            if (graphics_wait)
+                set_gles_completion_wake({ });
         } else if (graphics_wait) {
             wait_gles_host_activity(graphics_epoch, duration);
         } else {
@@ -1225,6 +1285,8 @@ namespace {
     void Arm64Session::retire_exited_process(
         std::uint32_t pid, Arm64Process& process)
     {
+        if (file_sync_)
+            file_sync_->abandon(pid);
         std::erase(gles_waiting_tasks_, pid);
         auto& kernel = *process.kernel;
         process.gles.flush_shared_publications();
@@ -1288,6 +1350,8 @@ namespace {
         const auto error = parent.kernel->prepare_exec(request);
         if (error != 0)
             return error;
+        if (file_sync_)
+            file_sync_->abandon(caller.process);
         parent.public_api.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
@@ -1350,12 +1414,37 @@ namespace {
         const auto quantum =
             options_.ticks ? std::min(slice_limit, *options_.ticks - progress.ticks)
                            : slice_limit;
-        kernel.prepare_signal_delivery(cpu);
-        if (process.public_api)
-            process.public_api->prepare_thread(slot);
-        const auto result = kernel.exited() ? Cpu64RunResult { }
-                                             : cpu.run_at(quantum, origin);
-        progress.ticks += result.ticks_consumed;
+        // Deterministic execution keeps every original scheduling boundary.
+        const bool continue_gles = realtime_pacer_ && next_wait_poll_ && !progress.preferred;
+        const auto local_deadline = continue_gles
+            ? std::min(*next_wait_poll_, std::chrono::steady_clock::now() + slice_local_gl_window)
+            : std::chrono::steady_clock::time_point {};
+        unsigned local_calls = 0;
+        const auto run = [&](std::uint64_t remaining, std::uint64_t lane_origin) {
+            kernel.prepare_signal_delivery(cpu);
+            // Cpu64 consumes the one-shot fetch bypass on entry. Public HLE
+            // must leave this slice before it can install another one.
+            if (local_calls == 0 && process.public_api)
+                process.public_api->prepare_thread(slot);
+            return kernel.exited() ? Cpu64RunResult {} : cpu.run_at(remaining, lane_origin);
+        };
+        const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
+            [&](std::uint32_t svc) {
+                if (!continue_gles || svc != Arm64HostGles::gateway_svc ||
+                    local_calls >= maximum_slice_local_gl_calls ||
+                    has_pending_mach_receive_wakes() || host_.stop_requested() ||
+                    (!gles_waiting_tasks_.empty() &&
+                        gles_completion_generation() != observed_gles_completion_) ||
+                    std::chrono::steady_clock::now() >= local_deadline ||
+                    scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)
+                    return false;
+                if (!process.gles.dispatch_slice_local(*process.memory, state,
+                        svc, slot, *shared_->arm64_display))
+                    return false;
+                ++local_calls;
+                return true;
+            });
+        progress.ticks += consumed;
         execution_clock_ = cpu.execution_clock_ticks();
         if (!realtime_pacer_)
             shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
@@ -1399,7 +1488,8 @@ namespace {
                 .pc = state.pc - 4U,
                 .thread = slot,
             };
-            kernel.dispatch(cpu, *result.svc);
+            kernel.dispatch(cpu, *result.svc,
+                file_sync_ ? &*file_sync_ : nullptr);
             if ((bsd_selector == shared_region_map_and_slide ||
                     bsd_selector == shared_region_check) &&
                 (state.pstate & carry_flag) == 0) {
@@ -1439,7 +1529,7 @@ namespace {
                                     : XnuSliceCompletion::Continue;
         const bool multicore = scheduler_.processor_count() > 1;
         const bool defer_time = multicore || realtime_pacer_;
-        scheduler_.complete_slice(slice.thread, result.ticks_consumed, completion,
+        scheduler_.complete_slice(slice.thread, consumed, completion,
             defer_time ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
@@ -1457,6 +1547,8 @@ namespace {
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
         if (thread_exited) {
+            if (file_sync_ && file_sync_->pending())
+                file_sync_->abandon_thread(pid, slot);
             cpu_limits_.erase(slice.thread);
             process.gles.forget_thread(slot);
             if (process.public_api)
@@ -1467,7 +1559,7 @@ namespace {
             ledger != cpu_limits_.end() &&
                 slice_started_at >= ledger->second.installed_at) {
             // A sysctl that installed the ledger ended this slice, after its work.
-            ledger->second.charged += result.ticks_consumed;
+            ledger->second.charged += consumed;
         }
         if (progress.shutdown)
             return;
@@ -1509,13 +1601,17 @@ namespace {
     {
         struct CompletionWake {
             bool host_sockets;
+            Arm64FileSync* file_sync;
             ~CompletionWake()
             {
+                if (file_sync)
+                    file_sync->set_wake({ });
                 if (host_sockets)
                     HostSocketEvents::instance().set_wake({ });
                 set_gles_completion_wake({ });
             }
-        } completion_wake { options_.network != HostNetworkPolicy::Isolated };
+        } completion_wake { options_.network != HostNetworkPolicy::Isolated,
+            file_sync_ ? &*file_sync_ : nullptr };
         register_host_io_wake();
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };

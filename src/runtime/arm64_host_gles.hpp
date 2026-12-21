@@ -68,6 +68,10 @@ public:
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
         std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources&,
         bool gpu_denied = false, KernelSharedState* = nullptr);
+    // This dispatcher accepts only bounded synchronous GLI state updates.
+    static constexpr std::uint32_t gateway_svc = 0xa8;
+    [[nodiscard]] bool dispatch_slice_local(AddressSpace64&, Arm64State&,
+        std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }

@@ -35,6 +35,7 @@
 namespace ilemu {
 
 class AddressSpace64;
+class Arm64FileSync;
 class Cpu64;
 class Output;
 class XnuScheduler;
@@ -82,6 +83,7 @@ public:
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;
 
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate);
+    void dispatch(Cpu64& cpu, std::uint32_t svc_immediate, Arm64FileSync* file_sync);
     void set_host_network_policy(HostNetworkPolicy policy)
     {
         network_policy_ = policy;
@@ -277,7 +279,8 @@ private:
     ReturnValue sandbox_extension(std::uint32_t operation, std::uint64_t argument);
 
     ReturnValue dispatch_bsd(
-        Cpu64& cpu, std::uint32_t number, const Arguments& args);
+        Cpu64& cpu, std::uint32_t number, const Arguments& args,
+        Arm64FileSync* file_sync);
     ReturnValue process_information(const Arguments& args);
     ReturnValue process_workqueue_information(const Arguments& args) const;
     ReturnValue process_resource_information(const Cpu64& cpu, const Arguments& args);
@@ -430,13 +433,14 @@ private:
     [[nodiscard]] std::optional<std::uint64_t> next_kevent_deadline() const;
     void forget_kevent_descriptor(int fd);
     ReturnValue mutate_file(std::uint32_t number, const Arguments& args);
+    ReturnValue sync_file(int fd, Arm64FileSync* file_sync);
     // The caller holds the shared filesystem mutex.
     [[nodiscard]] bool writable_guest_path(
         const std::filesystem::path& host) const;
     bool create_file_metadata(const std::filesystem::path& host, int descriptor,
         std::uint32_t type, std::uint32_t mode,
         std::optional<std::uint32_t> protection = std::nullopt);
-    ReturnValue fcntl(const Arguments& args);
+    ReturnValue fcntl(const Arguments& args, Arm64FileSync* file_sync);
     ReturnValue preallocate_file(const Arguments& args);
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);

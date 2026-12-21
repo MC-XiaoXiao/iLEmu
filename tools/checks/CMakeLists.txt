@@ -49,6 +49,9 @@ target_link_libraries(ilemu_arm64_keybag_state_check PRIVATE iLEmu::kernel)
 target_compile_definitions(ilemu_arm64_keybag_state_check PRIVATE
     "ILEMU_KEYBAG_VOLUME=\"${CMAKE_CURRENT_BINARY_DIR}/arm64_keybag_volume\"")
 
+add_executable(ilemu_display_vsync_check display_vsync.cpp)
+target_link_libraries(ilemu_display_vsync_check PRIVATE iLEmu::kernel)
+
 add_executable(ilemu_arm64_mach_importance_check arm64_mach_importance.cpp)
 target_link_libraries(ilemu_arm64_mach_importance_check PRIVATE iLEmu::kernel)
 target_include_directories(ilemu_arm64_mach_importance_check PRIVATE "${PROJECT_SOURCE_DIR}/src/kernel")
@@ -60,3 +63,10 @@ target_link_libraries(ilemu_arm64_kevent_check PRIVATE iLEmu::kernel)
 target_include_directories(ilemu_arm64_kevent_check PRIVATE "${PROJECT_SOURCE_DIR}/src/kernel")
 target_compile_definitions(ilemu_arm64_kevent_check PRIVATE
     "ILEMU_KEVENT_VOLUME=\"${CMAKE_CURRENT_BINARY_DIR}/arm64_kevent_volume\"")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(ilemu_arm64_file_sync_check arm64_file_sync.cpp)
+    target_link_libraries(ilemu_arm64_file_sync_check PRIVATE iLEmu::kernel iLEmu::runtime)
+    target_include_directories(ilemu_arm64_file_sync_check PRIVATE "${PROJECT_SOURCE_DIR}/src/runtime")
+    target_link_options(ilemu_arm64_file_sync_check PRIVATE "LINKER:--wrap=fsync")
+endif()

@@ -337,8 +337,11 @@ void check_system_events(Fixture& f)
     namespace socket = darwin::socket;
     constexpr auto set_event_filter = 0x800c6502U;
     constexpr auto event_code_offset = 20U;
-    const auto fd = f.call(97, std::array<std::uint64_t, 3> {
-        control::protocol_family_system, socket::raw, control::protocol_event });
+    const auto open = [&] {
+        return f.call(97, std::array<std::uint64_t, 3> {
+            control::protocol_family_system, socket::raw, control::protocol_event });
+    };
+    auto fd = open();
     const auto queue = f.queue();
     f.add(queue, { fd, filter_read, event_add | event_clear });
     f.expect_empty(queue);
@@ -368,16 +371,33 @@ void check_system_events(Fixture& f)
         f.event().data == static_cast<std::int64_t>(net::kernel_event_header_size),
         "publishing a matching system event invalidates an empty scan");
     f.expect_empty(queue);
-    const auto receive = [&](std::uint32_t flags) {
+    const auto receive = [&](std::uint32_t flags, std::uint32_t code) {
         require(f.call(darwin::syscall::receive_from, std::array<std::uint64_t, 6> {
                 fd, message_bytes, net::kernel_event_header_size,
                 flags | socket::message_dont_wait, 0, 0 }) == net::kernel_event_header_size &&
-            f.memory.read32(message_bytes + event_code_offset) == net::kernel_event_link_on,
-            "peek and receive return only the event posted under the matching filter");
+            f.memory.read32(message_bytes + event_code_offset) == code,
+            "receive the first eligible system event");
     };
-    receive(socket::message_peek);
-    receive(0);
+    receive(socket::message_peek, net::kernel_event_link_on);
+    receive(0, net::kernel_event_link_on);
     f.expect_empty(queue);
+    post(net::kernel_event_link_off);
+    require(f.kevent(queue, {}, 1) == 1,
+        "an event arrives after catching up to the retained history");
+    receive(0, net::kernel_event_link_off);
+    f.call(6, std::array { fd });
+
+    {
+        const std::lock_guard lock { f.shared->socket_mutex };
+        f.shared->kernel_events.clear();
+        f.shared->next_kernel_event_identifier = UINT32_MAX - 2U;
+    }
+    post(net::kernel_event_link_off);
+    fd = open();
+    post(net::kernel_event_link_on);
+    post(net::kernel_event_link_off);
+    post(net::kernel_event_link_off);
+    receive(0, net::kernel_event_link_on);
     f.call(6, std::array { fd });
 }
 

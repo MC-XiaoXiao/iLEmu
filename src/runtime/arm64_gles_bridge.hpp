@@ -40,6 +40,8 @@ namespace runtime_detail {
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
             Arm64DisplayResources&, bool gpu_denied = false,
             KernelSharedState* = nullptr);
+        [[nodiscard]] bool dispatch_slice_local(AddressSpace64&, Arm64State&,
+            std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
 
     private:
         enum class Gl : std::size_t {

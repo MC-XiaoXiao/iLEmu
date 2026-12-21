@@ -951,10 +951,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
             return set_error(context, invalid_operation);
         const auto namespace_size = 1U << (8U * index_size);
-        // A quad has only six indices. Searching its packed vertices avoids
-        // allocating and filling a 256 KiB lookup table for a GLushort draw.
+        // Searching a short list of packed vertices avoids filling the
+        // 256 KiB lookup table for small unsigned-short index batches.
+        const auto linear_limit = index_size == 2U ? 64U : 16U;
         std::vector<std::uint32_t> packed_indices;
-        if (count > 16)
+        if (count > linear_limit)
             packed_indices.assign(namespace_size, UINT32_MAX);
         source_vertices.reserve(std::min(count, namespace_size));
         draw.indices.reserve(count);

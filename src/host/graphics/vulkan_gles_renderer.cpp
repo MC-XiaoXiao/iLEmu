@@ -566,14 +566,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkDeviceSize source_bytes { };
         };
 
-        // Only complete, unobserved transfers are retired. Failed/unsubmitted
-        // transfers stay quarantined until renderer shutdown reconciles GPU use.
+        // Retain one mapped buffer from a transfer whose GPU work and CPU
+        // consumer have both finished. Unsubmitted transfers and transfers
+        // with a failed fence stay quarantined until renderer shutdown.
         void collect_readbacks()
         {
             std::erase_if(readbacks_, [this](const auto& transfer) {
                 if (transfer.use_count() != 1 || !transfer->completion ||
                     transfer->completion->status() != VK_SUCCESS)
                     return false;
+                constexpr VkDeviceSize maximum_cached_download = 4U * mebibyte;
+                if (transfer->download.size <= maximum_cached_download &&
+                    transfer->download.size > readback_download_.size) {
+                    readback_download_ = std::move(transfer->download);
+                }
                 readback_bytes_ -= transfer->bytes;
                 readback_source_bytes_ -= transfer->source_bytes;
                 return true;
@@ -721,7 +727,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void upload(Buffer& buffer, const void* data, std::size_t size,
             VkDeviceSize offset = 0,
             PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
-        void download(Buffer& buffer, void* destination, std::size_t size,
+        [[nodiscard]] std::span<const std::byte> mapped_download(
+            const Buffer& buffer, std::size_t size, PerfSurfaceKind surface) const;
+        void download(const Buffer& buffer, void* destination, std::size_t size,
             PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
         void begin_commands();
         void submit_commands(bool wait = true,
@@ -849,6 +857,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::map<GlesRenderTargetKey, Target> targets_;
         std::vector<std::shared_ptr<RetiredResources>> retired_resources_;
         std::vector<std::shared_ptr<ReadbackTransfer>> readbacks_;
+        Buffer readback_download_;
         VkDeviceSize readback_bytes_ { };
         VkDeviceSize readback_source_bytes_ { };
         std::multimap<std::pair<std::uint32_t, std::uint32_t>, PooledTarget>
@@ -1808,6 +1817,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (device_ != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device_);
             readbacks_.clear();
+            readback_download_ = { };
             readback_bytes_ = 0;
             readback_source_bytes_ = 0;
             for (auto& owner : retired_resources_)
@@ -2367,6 +2377,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         for (const auto& owner : retired_resources_)
             add(owner->bytes);
+        add(readback_download_.size);
         for (auto transfer = readbacks_.begin(); transfer != readbacks_.end();
             ++transfer) {
             add((*transfer)->download.size);
@@ -2443,8 +2454,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    void VulkanGlesRenderer::download(Buffer& buffer, void* destination,
-        std::size_t size, PerfSurfaceKind surface) const
+    std::span<const std::byte> VulkanGlesRenderer::mapped_download(
+        const Buffer& buffer, std::size_t size, PerfSurfaceKind surface) const
     {
         if (size > buffer.size) {
             throw std::runtime_error {
@@ -2460,8 +2471,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(vkInvalidateMappedMemoryRanges(device_, 1, &range),
                 "vkInvalidateMappedMemoryRanges");
         }
-        std::memcpy(destination, buffer.mapped, size);
         performance_counters().record_readback(size, surface);
+        return { static_cast<const std::byte*>(buffer.mapped), size };
+    }
+
+    void VulkanGlesRenderer::download(const Buffer& buffer, void* destination,
+        std::size_t size, PerfSurfaceKind surface) const
+    {
+        const auto bytes = mapped_download(buffer, size, surface);
+        std::memcpy(destination, bytes.data(), bytes.size());
     }
 
     void VulkanGlesRenderer::begin_commands()
@@ -3180,26 +3198,57 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (readback_damage != nullptr)
             readback_damage->reset();
         std::unique_lock lock { mutex_ };
-        // Match the native dirty baseline to the CPU pixels atomically with
-        // respect to other native readback acknowledgements. The established
-        // order is renderer -> short surface lock; neither spans a GPU wait.
-        if (source)
-            *snapshot = source->snapshot_cpu(reason);
         collect_readbacks();
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
         const auto found = targets_.find(target);
-        const auto stale_cpu_cache = snapshot &&
-            (snapshot->cpu_generation < snapshot->gpu_generation ||
-                (found != targets_.end() &&
-                    found->second.direct_read_since_cache));
+
+        // Match the native dirty baseline to the CPU pixels atomically with
+        // respect to other native readback acknowledgements. The established
+        // order is renderer -> short surface lock; neither spans a GPU wait.
+        std::optional<HostSurface::CpuMapping> mapping;
+        if (source) {
+            mapping.emplace(source->map_cpu(false, reason));
+            snapshot->cpu_generation = mapping->generation();
+            snapshot->gpu_generation = mapping->gpu_generation();
+        }
+
+        std::optional<HostRectangle> native_damage;
+        bool full_replacement = false;
         // A completed CPU write supersedes the older native image, even if
         // that image still has unacknowledged damage awaiting a later upload.
-        if ((snapshot && snapshot->cpu_generation > snapshot->gpu_generation) ||
-            found == targets_.end() || !found->second.valid ||
-            (!found->second.dirty && !stale_cpu_cache)) {
-            return true;
+        const bool cpu_newer =
+            snapshot && snapshot->cpu_generation > snapshot->gpu_generation;
+        if (!cpu_newer && found != targets_.end() && found->second.valid) {
+            const auto& surface = found->second;
+            const bool direct_read = snapshot && surface.direct_read_since_cache;
+            const bool stale_cpu_cache = snapshot &&
+                snapshot->cpu_generation < snapshot->gpu_generation;
+            if (surface.dirty || stale_cpu_cache || direct_read) {
+                // A direct-frame read can clear damage without refreshing
+                // the matching HostSurface cache. Rebuild that cache in full.
+                const HostRectangle full_damage {
+                    0, 0, surface.image.width, surface.image.height
+                };
+                native_damage = direct_read
+                    ? full_damage : surface.dirty.value_or(full_damage);
+                full_replacement = *native_damage == full_damage;
+            }
         }
+
+        if (mapping) {
+            const auto& baseline = std::as_const(*mapping).frame();
+            const auto pixel_count = baseline.pixels.size();
+            frame = { baseline.width, baseline.height, baseline.sequence, { } };
+            if (!full_replacement)
+                frame.pixels = baseline.pixels;
+            mapping.reset();
+            if (full_replacement)
+                frame.pixels.resize(pixel_count);
+        }
+        if (!native_damage)
+            return true;
+
         auto& surface = found->second;
         if (frame.width != surface.image.width ||
             frame.height != surface.image.height ||
@@ -3215,14 +3264,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
         std::shared_ptr<ReadbackTransfer> transfer;
         try {
-            // A direct-frame consumer may have acknowledged native damage
-            // without refreshing this HostSurface cache. If its generations
-            // still lag and dirty is empty, materialize the complete image.
-            const auto full_damage = HostRectangle {
-                0, 0, surface.image.width, surface.image.height };
-            const auto damage = snapshot && surface.direct_read_since_cache
-                                    ? full_damage
-                                    : surface.dirty.value_or(full_damage);
+            const auto& damage = *native_damage;
             if (readback_damage != nullptr)
                 *readback_damage = damage;
             const auto damage_pixels =
@@ -3244,17 +3286,24 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 return false;
             }
             transfer = std::make_shared<ReadbackTransfer>();
-            transfer->download = create_buffer(capacity,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            const auto remaining_bytes = readback_budget - readback_bytes_;
+            if (readback_download_.size >= capacity &&
+                readback_download_.size <= remaining_bytes) {
+                transfer->download = std::move(readback_download_);
+            } else {
+                readback_download_ = { };
+                transfer->download = create_buffer(capacity,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            }
             transfer->source = surface.image.allocation_owner;
-            transfer->bytes = capacity;
+            transfer->bytes = transfer->download.size;
             transfer->source_bytes = source_bytes;
             // Register ownership before recording any GPU use. Cancellation or
             // a failed wait cannot free a GPU-visible buffer/image prematurely.
             readbacks_.push_back(transfer);
-            readback_bytes_ += capacity;
+            readback_bytes_ += transfer->bytes;
             readback_source_bytes_ += source_bytes;
             begin_commands();
             end_render_pass();
@@ -3322,18 +3371,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         static_cast<std::size_t>(damage.y) * frame.width,
                     static_cast<std::size_t>(damage_bytes), kind);
             } else {
-                std::vector<std::uint32_t> pixels(damage_pixels);
-                download(transfer->download, pixels.data(),
+                const auto bytes = mapped_download(transfer->download,
                     static_cast<std::size_t>(damage_bytes), kind);
+                const auto row_bytes =
+                    static_cast<std::size_t>(damage.width) * sizeof(std::uint32_t);
                 for (std::uint32_t row = 0; row < damage.height; ++row) {
-                    std::copy_n(pixels.begin() + static_cast<std::size_t>(row) *
-                                                     damage.width,
-                        damage.width,
-                        frame.pixels.begin() +
-                            static_cast<std::size_t>(
-                                static_cast<std::uint32_t>(damage.y) + row) *
-                                frame.width +
-                            static_cast<std::uint32_t>(damage.x));
+                    const auto destination = static_cast<std::size_t>(
+                        static_cast<std::uint32_t>(damage.y) + row) *
+                        frame.width + static_cast<std::uint32_t>(damage.x);
+                    std::memcpy(frame.pixels.data() + destination,
+                        bytes.data() + static_cast<std::size_t>(row) * row_bytes,
+                        row_bytes);
                 }
             }
             if (stamp)
@@ -4173,73 +4221,112 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 destination, positions, rectangle, argb, mode, global_alpha);
         }
 
-        auto destination_preparation = capture_surface_preparation(destination);
+        const HostRectangle full { 0, 0, descriptor.width, descriptor.height };
+        const bool whole = rectangle == full;
+        const auto reader = whole ? destination.reader() : nullptr;
+        const bool full_overwrite = whole &&
+            (!reader || reader->ready()) &&
+            destination.work_succeeded(gles_executing_work_sequence());
+        auto destination_preparation = full_overwrite
+            ? SurfacePreparation { destination.cpu_generation(), destination.gpu_generation(),
+                { }, { } }
+            : capture_surface_preparation(destination);
+
+        VkClearValue value { };
+        value.color.float32[0] = static_cast<float>((argb >> 16U) & 0xffU) / 255.0F;
+        value.color.float32[1] = static_cast<float>((argb >> 8U) & 0xffU) / 255.0F;
+        value.color.float32[2] = static_cast<float>(argb & 0xffU) / 255.0F;
+        value.color.float32[3] = static_cast<float>((argb >> 24U) & 0xffU) / 255.0F;
         try {
             {
                 std::lock_guard lock { mutex_ };
-                auto& target = prepare_host_surface(destination,
-                    destination_preparation.cpu_frame,
-                    destination_preparation.cpu_generation,
-                    destination_preparation.gpu_generation,
-                    std::move(destination_preparation.cpu_damage));
-                if (!target.valid)
-                    return false;
-                begin_commands();
-                if (render_pass_open_ &&
-                    render_pass_target_ != destination.key()) {
+                auto& target = full_overwrite
+                    ? ensure_target(destination.key(), descriptor.width, descriptor.height)
+                    : prepare_host_surface(destination,
+                          destination_preparation.cpu_frame,
+                          destination_preparation.cpu_generation,
+                          destination_preparation.gpu_generation,
+                          std::move(destination_preparation.cpu_damage));
+                target.kind = descriptor.kind;
+                const auto cpu_generation = destination_preparation.cpu_generation;
+                const auto gpu_generation = destination_preparation.gpu_generation;
+                const bool cpu_upload_was_needed = !target.valid ||
+                    (cpu_generation > target.cpu_generation && cpu_generation > gpu_generation);
+                if (full_overwrite && cpu_upload_was_needed && cpu_generation >= gpu_generation) {
+                    begin_commands();
                     end_render_pass();
-                }
-                if (target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                    end_render_pass();
-                    VkPipelineStageFlags source_stage =
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-                    VkAccessFlags source_access { };
-                    if (target.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-                        source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    } else if (target.layout ==
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-                        source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        source_access = VK_ACCESS_TRANSFER_READ_BIT;
+                    // Preserve previous render, copy and sampling accesses
+                    // without loading the CPU image that this clear replaces.
+                    const bool fresh = target.layout == VK_IMAGE_LAYOUT_UNDEFINED;
+                    transition_image(command_slot().command, target.image.image, target.layout,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        fresh ? 0U : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT);
+                    VkImageSubresourceRange range { };
+                    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    range.levelCount = 1;
+                    range.layerCount = 1;
+                    vkCmdClearColorImage(command_slot().command, target.image.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+                    target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    target.cpu_generation = cpu_generation;
+                    target.valid = true;
+                    target.direct_read_since_cache = false;
+                } else {
+                    if (!target.valid)
+                        return false;
+                    begin_commands();
+                    if (render_pass_open_ &&
+                        render_pass_target_ != destination.key()) {
+                        end_render_pass();
                     }
-                    transition_image(command_slot().command, target.image.image,
-                        target.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        source_stage,
-                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        source_access,
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-                    target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    if (target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                        end_render_pass();
+                        VkPipelineStageFlags source_stage =
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                        VkAccessFlags source_access { };
+                        if (target.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                            source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                            source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        } else if (target.layout ==
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                            source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                            source_access = VK_ACCESS_TRANSFER_READ_BIT;
+                        }
+                        transition_image(command_slot().command, target.image.image,
+                            target.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            source_stage,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            source_access,
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                        target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    }
+                    if (!render_pass_open_) {
+                        auto begin = make_vulkan_structure<VkRenderPassBeginInfo>(
+                            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+                        begin.renderPass = render_pass_;
+                        begin.framebuffer = target.framebuffer;
+                        begin.renderArea.extent = { descriptor.width,
+                            descriptor.height };
+                        vkCmdBeginRenderPass(command_slot().command, &begin,
+                            VK_SUBPASS_CONTENTS_INLINE);
+                        render_pass_open_ = true;
+                        render_pass_target_ = destination.key();
+                    }
+                    VkClearAttachment attachment { };
+                    attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    attachment.colorAttachment = 0;
+                    attachment.clearValue = value;
+                    VkClearRect clear { };
+                    clear.rect.offset = { rectangle.x, rectangle.y };
+                    clear.rect.extent = { rectangle.width, rectangle.height };
+                    clear.layerCount = 1;
+                    vkCmdClearAttachments(
+                        command_slot().command, 1, &attachment, 1, &clear);
                 }
-                if (!render_pass_open_) {
-                    auto begin = make_vulkan_structure<VkRenderPassBeginInfo>(
-                        VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-                    begin.renderPass = render_pass_;
-                    begin.framebuffer = target.framebuffer;
-                    begin.renderArea.extent = { descriptor.width,
-                        descriptor.height };
-                    vkCmdBeginRenderPass(command_slot().command, &begin,
-                        VK_SUBPASS_CONTENTS_INLINE);
-                    render_pass_open_ = true;
-                    render_pass_target_ = destination.key();
-                }
-                VkClearAttachment attachment { };
-                attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                attachment.colorAttachment = 0;
-                attachment.clearValue.color.float32[0] =
-                    static_cast<float>((argb >> 16U) & 0xffU) / 255.0F;
-                attachment.clearValue.color.float32[1] =
-                    static_cast<float>((argb >> 8U) & 0xffU) / 255.0F;
-                attachment.clearValue.color.float32[2] =
-                    static_cast<float>(argb & 0xffU) / 255.0F;
-                attachment.clearValue.color.float32[3] =
-                    static_cast<float>((argb >> 24U) & 0xffU) / 255.0F;
-                VkClearRect clear { };
-                clear.rect.offset = { rectangle.x, rectangle.y };
-                clear.rect.extent = { rectangle.width, rectangle.height };
-                clear.layerCount = 1;
-                vkCmdClearAttachments(
-                    command_slot().command, 1, &attachment, 1, &clear);
                 record_damage(target, rectangle);
             }
             destination.mark_gpu_synchronized(

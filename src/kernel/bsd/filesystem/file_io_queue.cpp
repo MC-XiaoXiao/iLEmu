@@ -19,10 +19,15 @@ bool FileIoQueue::admits(std::size_t size) const
 }
 void FileIoQueue::push(std::shared_ptr<FileIoOperation> operation)
 {
-    bytes_ += operation->size;
-    operations_.push_back(std::move(operation));
+    stage(std::move(operation));
     if (operations_.size() == 1)
         start();
+}
+void FileIoQueue::stage(std::shared_ptr<FileIoOperation> operation)
+{
+    const auto size = operation->size;
+    operations_.push_back(std::move(operation));
+    bytes_ += size;
 }
 std::shared_ptr<FileIoOperation> FileIoQueue::front() const
 {
@@ -34,10 +39,14 @@ std::shared_ptr<FileIoOperation> FileIoQueue::admission() const
 }
 void FileIoQueue::pop()
 {
-    bytes_ -= operations_.front()->size;
-    operations_.pop_front();
+    retire_front();
     if (!operations_.empty())
         start();
+}
+void FileIoQueue::retire_front()
+{
+    bytes_ -= operations_.front()->size;
+    operations_.pop_front();
 }
 void FileIoQueue::start()
 {

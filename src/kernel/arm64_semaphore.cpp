@@ -382,8 +382,13 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     std::lock_guard lock { shared_state_->mach_mutex };
     // A queued message may boost an adaptive daemon before its thread wakes.
     // Apply the current task policy as the scheduler collects that thread.
-    if (scheduler_ && process_->execution_policy->type() == DarwinProcessType::AdaptiveDaemon)
-        scheduler_->set_task_background(pid(), task_backgrounded());
+    if (scheduler_) {
+        const auto& policy = *process_->execution_policy;
+        if (policy.type() == DarwinProcessType::AdaptiveDaemon) {
+            scheduler_->set_task_background(pid(),
+                policy.darwin_backgrounded() || !policy.importance()->boosted());
+        }
+    }
     expire_workqueue_idle_locked(now);
     for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {
         const auto& [slot, wait] = *entry;

@@ -17,6 +17,7 @@ struct Arm64SocketDescription {
         std::array<std::uint32_t, 3> codes { };
     };
     struct SystemEvents {
+        SystemEvents() = default;
         std::uint32_t next_identifier { };
         std::deque<EventFilter> filters;
     };

@@ -81,6 +81,11 @@ private:
     static constexpr std::size_t pages =
         (std::uint64_t { 1 } << address_bits) / AddressSpace64::page_size;
     struct PageTables {
+        PageTables()
+            : reads { pages }
+            , writes { pages }
+        {
+        }
         JitPageTableStorage reads { pages };
         JitPageTableStorage writes { pages };
         std::vector<std::size_t> transient_reads;
