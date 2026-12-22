@@ -13,10 +13,12 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "foundation/cpu.hpp"
 #include "execution/cooperation.hpp"
+#include "execution/native_dispatch.hpp"
 
 namespace ilemu {
 
@@ -41,11 +43,42 @@ struct GuestExecutionRequest {
     std::exception_ptr error;
     const execution::GuestCooperationSignal* cooperation_signal { };
     std::uint64_t completion_generation { };
+    // Fixed at batch publication, before any lane can complete a deferred SVC.
+    execution::GuestCooperationSignal* commit_signal { };
+    std::uint64_t commit_generation { };
     GuestExecutionContinuation* continuation { };
     std::chrono::steady_clock::time_point host_deadline {
         std::chrono::steady_clock::time_point::max() };
+    // Fresh JIT turns supply only external limits. The execution owner
+    // publishes the effective deadline after acquiring the memory lease.
+    bool new_host_turn { };
+    bool progress_step { };
     // CPU time on the execution owner; host waits and descheduling are excluded.
     std::uint64_t cpu_time_ns { };
+    // A serial scanout can span several short host tickets. Only a real
+    // continuation may use the longer absolute deadline.
+    bool continue_until_host_deadline { };
+    // Native carriers can outnumber the configured guest processors.
+    // A JIT carrier and its process-local execution slot are independent.
+    std::optional<std::size_t> host_channel { };
+    std::optional<std::size_t> scheduled_processor { };
+    execution::NativeDispatch* native_dispatch { };
+    // Only a latency-critical lane asks peers to yield on a non-SVC stop.
+    bool yield_peers_on_completion { };
+    std::optional<std::chrono::steady_clock::time_point> absolute_deadline { };
+    std::chrono::steady_clock::time_point completed_at { };
+    // Cancellation before the first CPU call consumes no guest quantum.
+    bool skipped_before_entry { };
+    // Bounded JIT runs stop at guest tick/trap boundaries only.
+    bool tick_budget_only { };
+    // A singleton can enter the kernel directly and needs its scheduler
+    // context installed immediately before the first CPU call.
+    std::function<void()> on_serial_entry { };
+
+    [[nodiscard]] std::size_t channel() const noexcept
+    {
+        return host_channel.value_or(execution_slot);
+    }
 };
 
 // Owns host execution lanes for a batch selected by the Guest scheduler. The
@@ -62,6 +95,10 @@ public:
     GuestExecutionCoordinator& operator=(
         const GuestExecutionCoordinator&) = delete;
 
+    // Called by the control owner between windows. A failed worker start
+    // leaves the existing channels usable. Reserve only the returned count.
+    [[nodiscard]] std::size_t ensure_channels(std::size_t requested);
+
     // The caller owns a request until wait() returns it. Only the control
     // thread submits/collects. A serial window may own immediate Guest kernel
     // dispatch; concurrent windows defer dispatch until every lane completes.
@@ -77,11 +114,28 @@ public:
     // kernel state or the requests. Completion wakes the coordinator directly.
     void run(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host = {});
+    // The caller must be able to service host events after the window.
+    // Uses the identical slot, execution scope and CPU-time accounting
+    // without submitting a singleton to a worker.
+    void run_on_control_owner(GuestExecutionRequest& request,
+        const std::function<void()>& service_host = {});
+    // An independently serviced frontend permits the first lane of a parallel
+    // window to run on the control owner. Deferred completion and commit still
+    // wait for every lane. Overdue service_host runs when that lane returns;
+    // callers needing it to publish host completions must keep using run().
+    void run_with_control_lane(std::span<GuestExecutionRequest*> requests,
+        const std::function<void()>& service_host = {});
     static void execute(GuestExecutionRequest& request) noexcept;
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
-    void publish_locked(GuestExecutionRequest& request);
+    static void execute_bound(GuestExecutionRequest& request, std::uint64_t* processor_owner) noexcept;
+    void publish_locked(GuestExecutionRequest& request,
+        execution::GuestCooperationSignal* commit_signal = nullptr,
+        std::uint64_t commit_generation = 0, bool control_owner = false);
+    void run_window(std::span<GuestExecutionRequest*> requests,
+        const std::function<void()>& service_host, bool use_control_lane);
+    void execute_on_channel(GuestExecutionRequest& request);
     void worker_loop(std::size_t index);
     void stop() noexcept;
 

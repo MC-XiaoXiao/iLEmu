@@ -12,6 +12,55 @@
 
 namespace ilemu::runtime_detail {
 
+void JitCacheActivity::note_execution(Clock::time_point now) noexcept
+{
+    if (last_full_retirement_) {
+        // Measure the complete idle interval. Comparing time since eviction
+        // with the current grace never learns a five-second timer when its
+        // slab is evicted after two seconds and rebuilt three seconds later.
+        const auto idle = idle_for(now);
+        if (idle < maximum_grace)
+            grace_ = std::min(maximum_grace, std::max(grace_, idle + initial_grace));
+        else
+            grace_ = initial_grace;
+        last_full_retirement_.reset();
+    }
+    last_execution_ = now;
+}
+
+void JitCacheActivity::note_full_retirement(Clock::time_point now) noexcept
+{
+    last_full_retirement_ = now;
+}
+
+JitCacheActivity::Clock::duration JitCacheActivity::idle_for(
+    Clock::time_point now) const noexcept
+{
+    return last_execution_ ? now - *last_execution_ : Clock::duration::max();
+}
+
+std::optional<JitCacheActivity::Clock::time_point>
+JitCacheActivity::suspended_retirement_deadline(bool suspended) const noexcept
+{
+    // Preserve fast app switching across the longest refault grace period.
+    // A freshly prepared image has no execution history and is still warming.
+    if (!suspended || !last_execution_ || last_full_retirement_)
+        return std::nullopt;
+    return *last_execution_ + maximum_grace;
+}
+
+bool JitCacheActivity::suspended_retirement_due(
+    Clock::time_point now, bool suspended) const noexcept
+{
+    const auto deadline = suspended_retirement_deadline(suspended);
+    return deadline && now >= *deadline;
+}
+
+bool JitCacheActivity::full_retirement_due(Clock::time_point now) const noexcept
+{
+    return idle_for(now) >= grace_;
+}
+
 std::filesystem::path nearest_existing_filesystem_path(
     const std::filesystem::path& path)
 {
@@ -34,7 +83,7 @@ std::filesystem::path nearest_existing_filesystem_path(
 
 [[nodiscard]] JitCodeCacheBudget jit_code_cache_budget(
     std::optional<std::size_t> configured,
-    const HostMemoryBudgetSnapshot& memory)
+    const HostMemoryBudgetSnapshot& memory, std::uint64_t guest_ram_bytes)
 {
     if (configured)
         return JitCodeCacheBudget { *configured, memory, true };
@@ -72,7 +121,12 @@ std::filesystem::path nearest_existing_filesystem_path(
     const auto target =
         JitCodeCacheGovernor::recommended_total_budget(effective_limit,
             effective_limit_value.has_value(), headroom, headroom_known);
-    return JitCodeCacheBudget { target, memory, false };
+    // Native code also owns host-side block indexes and relocation metadata.
+    // Limit automatic code retention by device scale as well as host headroom.
+    const auto device_target = guest_ram_bytes == 0U ? target
+        : static_cast<std::size_t>(std::min<std::uint64_t>(
+              target, guest_ram_bytes));
+    return JitCodeCacheBudget { device_target, memory, false };
 }
 
 std::size_t adaptive_jit_code_cache_size(const HostMemoryBudgetSnapshot& memory)

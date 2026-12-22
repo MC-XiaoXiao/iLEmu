@@ -2,17 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "graphics/gles_filter_profile.hpp"
+#include "gles_shader_scan.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <map>
 #include <optional>
-#include <regex>
 
 namespace ilemu {
 namespace {
-    std::optional<std::size_t> array_index(const std::string& text)
+    using shader::Cursor;
+    using std::string_view;
+
+    std::optional<std::size_t> array_index(string_view text)
     {
         std::size_t value { };
         const auto parsed =
@@ -23,169 +24,288 @@ namespace {
         return value;
     }
 
-    std::string compact(std::string_view source)
+    bool subscript(Cursor& cursor, string_view& index)
     {
-        static const std::regex comments(R"(/\*[\s\S]*?\*/|//[^\n]*)");
-        static const std::regex declarations(
-            R"(\b(?:(?:lowp|mediump|highp)\s+)?(?:vec[234]|float)\s+)");
-        auto text = std::regex_replace(
-            std::string(source), comments, "");
-        text = std::regex_replace(text, declarations, "");
-        std::erase_if(text, [](unsigned char c) { return std::isspace(c); });
-        return text;
+        if (!cursor.take("["))
+            return false;
+        const auto count = cursor.rest.find_first_not_of("0123456789");
+        if (!count || count == string_view::npos)
+            return false;
+        index = cursor.rest.substr(0, count);
+        cursor.rest.remove_prefix(count);
+        return cursor.take("]");
     }
+
+    std::string compact(string_view text)
+    {
+        std::string result;
+        result.reserve(text.size());
+        Cursor cursor { text };
+        while (!cursor.rest.empty()) {
+            if (cursor.spaces())
+                continue;
+            auto declaration = cursor;
+            declaration.precision();
+            if ((declaration.take("vec2") || declaration.take("vec3") ||
+                    declaration.take("vec4") || declaration.take("float")) &&
+                declaration.spaces()) {
+                cursor = declaration;
+                continue;
+            }
+            const auto name = cursor.word();
+            if (!name.empty())
+                result += name;
+            else {
+                result += cursor.rest.front();
+                cursor.rest.remove_prefix(1);
+            }
+        }
+        return result;
+    }
+
+    // Visit only word starts. Failed productions never retry suffixes of
+    // long identifiers. Captures borrow the two compact strings until return.
+    template <class Visit> void words(string_view text, Visit visit)
+    {
+        Cursor cursor { text };
+        while (!cursor.rest.empty()) {
+            const auto name = cursor.word();
+            if (name.empty())
+                cursor.rest.remove_prefix(1);
+            else
+                visit(name, cursor);
+        }
+    }
+
+    bool output(string_view name, Cursor& cursor)
+    {
+        return (name.ends_with("gl_FragColor") && cursor.take("=")) ||
+               (name.ends_with("gl_FragData") && cursor.take("[0]="));
+    }
+
+    bool luminance(string_view name, Cursor cursor)
+    {
+        if (!cursor.take("=dot("))
+            return false;
+        const auto color = cursor.word();
+        return !color.empty() &&
+               cursor.take(".rgb,vec3(.2125,.7154,.0721));returnvec4(") &&
+               cursor.take(color) && cursor.take(".rgb,") &&
+               cursor.take(name) && cursor.take("*") && cursor.take(name) &&
+               cursor.take(");");
+    }
+
+    string_view matrix(string_view sample, Cursor cursor)
+    {
+        if (!cursor.take(".r*"))
+            return { };
+        const auto columns = cursor.word();
+        if (columns.empty() || !cursor.take("[0]+") || !cursor.take(sample) ||
+            !cursor.take(".g*") || !cursor.take(columns) ||
+            !cursor.take("[1]+") || !cursor.take(sample) ||
+            !cursor.take(".b*") || !cursor.take(columns) ||
+            !cursor.take("[2]+") || !cursor.take(sample) ||
+            !cursor.take(".a*") || !cursor.take(columns) ||
+            !cursor.take("[3],") || !cursor.take(sample) || !cursor.take(".a)"))
+            return { };
+        return columns;
+    }
+
+    struct Sum {
+        string_view first, second, weights, index { "0" }, previous;
+        std::size_t component { };
+
+        bool parse(Cursor cursor)
+        {
+            if (!cursor.take("="))
+                return false;
+            cursor.take("(");
+            first = cursor.word();
+            if (first.empty() ||
+                (cursor.take("+") && (second = cursor.word()).empty()))
+                return false;
+            cursor.take(")");
+            if (!cursor.take("*") || (weights = cursor.word()).empty())
+                return false;
+            if (cursor.rest.starts_with("[") && !subscript(cursor, index))
+                return false;
+            if (!cursor.take(".") || cursor.rest.empty())
+                return false;
+            component = string_view("xyzw").find(cursor.rest.front());
+            cursor.rest.remove_prefix(1);
+            if (component == string_view::npos ||
+                (cursor.take("+") && (previous = cursor.word()).empty()))
+                return false;
+            return cursor.take(";");
+        }
+    };
+
+    struct Offset {
+        GlesFilterProfile::Tap tap;
+        string_view base, transform, uniform, attribute { };
+    };
 }
 
-GlesFilterProfile GlesFilterProfile::from_sources(
-    std::string_view vertex_source, std::string_view fragment_source)
+GlesFilterProfile shader::analyze_filter(
+    string_view vertex_source, string_view uncommented)
 {
+    using Operation = GlesFilterProfile::Operation;
     GlesFilterProfile result;
-    const auto fragment = compact(fragment_source);
-    // A failed identifier match must advance to the next word, rather than
-    // retrying every suffix of the same identifier.
-    static const std::regex sample_pattern(R"(\b(\w+)=texture2D\((\w+),(\w+)\);)");
-    std::map<std::string, std::string> samples;
-    for (auto it = std::sregex_iterator(
-             fragment.begin(), fragment.end(), sample_pattern);
-        it != std::sregex_iterator(); ++it) {
-        const auto& match = *it;
-        if (!result.sampler.empty() && result.sampler != match[2].str())
-            return { };
-        result.sampler = match[2].str();
-        samples.emplace(match[1].str(), match[3].str());
-    }
-    if (samples.empty())
+    const auto fragment = compact(uncommented);
+    std::map<string_view, string_view> samples;
+    std::map<string_view, std::size_t> weights;
+    string_view accumulator;
+    bool invalid_samples = false, invalid_sum = false, squared = false;
+    words(fragment, [&](string_view name, Cursor cursor) {
+        if (invalid_samples)
+            return;
+        if (cursor.take("=texture2D(")) {
+            const auto sampler = cursor.word();
+            if (sampler.empty() || !cursor.take(","))
+                return;
+            const auto coord = cursor.word();
+            if (coord.empty() || !cursor.take(");"))
+                return;
+            if (!result.sampler.empty() && result.sampler != sampler) {
+                invalid_samples = true;
+                return;
+            }
+            result.sampler = sampler;
+            samples.emplace(name, coord);
+            invalid_samples = samples.size() > GlesFilterProfile::maximum_taps;
+            return;
+        }
+        squared |= luminance(name, cursor);
+        Sum sum;
+        if (invalid_sum || !sum.parse(cursor))
+            return;
+        const auto index = array_index(sum.index);
+        if (!index || sum.previous != accumulator ||
+            (!accumulator.empty() &&
+                (name != accumulator || result.weights != sum.weights))) {
+            invalid_sum = true;
+            return;
+        }
+        accumulator = name;
+        result.weights = sum.weights;
+        for (auto term : { sum.first, sum.second }) {
+            if (!term.empty() &&
+                (!weights.emplace(term, *index * 4 + sum.component).second ||
+                    weights.size() > GlesFilterProfile::maximum_taps))
+                invalid_sum = true;
+        }
+    });
+    if (invalid_samples || samples.empty())
         return { };
-
-    if (samples.size() == 1U) {
-        const auto& sampled = samples.begin()->first;
-        // vec3[4] columns transform RGB and add alpha-scaled bias.
-        const std::regex matrix_pattern(
-            sampled + R"(\.r\*(\w+)\[0\]\+)" + sampled + R"(\.g\*\1\[1\]\+)" +
-            sampled + R"(\.b\*\1\[2\]\+)" + sampled + R"(\.a\*\1\[3\],)" +
-            sampled + R"(\.a\))");
-        std::smatch match;
-        if (std::regex_search(fragment, match, matrix_pattern)) {
+    if (samples.size() == 1) {
+        result.weights.clear();
+        const auto sample = samples.begin()->first;
+        bool divide = false, over = false;
+        words(fragment, [&](string_view name, Cursor cursor) {
+            if (name.ends_with(sample) && result.color_matrix.empty())
+                result.color_matrix = matrix(sample, cursor);
+            if (!output(name, cursor))
+                return;
+            auto quotient = cursor;
+            divide |= quotient.take(sample) && quotient.take("/") &&
+                      quotient.take(sample) && quotient.take(".a;");
+            over |= cursor.take("vec4(color0.rgb+") && cursor.take(sample) &&
+                    cursor.take(".rgb*(1.0-color0.a),color0.a+") &&
+                    cursor.take(sample) && cursor.take(".a*(1.0-color0.a));");
+        });
+        if (!result.color_matrix.empty())
             result.operation = Operation::ColorMatrix;
-            result.color_matrix = match[1].str();
-            return result;
-        }
-        // A squared-luminance alpha channel used by backdrop statistics.
-        static const std::regex luminance_pattern(
-            R"(\b(\w+)=dot\((\w+)\.rgb,vec3\(\.2125,\.7154,\.0721\)\);returnvec4\(\2\.rgb,\1\*\1\);)");
-        if (std::regex_search(fragment, match, luminance_pattern)) {
+        else if (squared)
             result.operation = Operation::LuminanceAlpha;
-            return result;
-        }
-        const std::regex unpremultiply_pattern(
-            R"((?:gl_FragData\[0\]|gl_FragColor)=)" + sampled + "/" +
-            sampled + R"(\.a;)");
-        if (std::regex_search(fragment, unpremultiply_pattern)) {
+        else if (divide)
             result.operation = Operation::Unpremultiply;
-            return result;
-        }
-        const std::regex premultiplied_color_over_sample_pattern(
-            R"((?:gl_FragData\[0\]|gl_FragColor)=vec4\(color0\.rgb\+)" +
-            sampled + R"(\.rgb\*\(1\.0-color0\.a\),color0\.a\+)" +
-            sampled + R"(\.a\*\(1\.0-color0\.a\)\);)");
-        if (std::regex_search(
-                fragment, premultiplied_color_over_sample_pattern)) {
+        else if (over)
             result.operation = Operation::PremultipliedColorOverSample;
-            return result;
-        }
-        return { };
+        else
+            return { };
+        return result;
     }
-    if (samples.size() > maximum_taps)
+    if (invalid_sum || accumulator.empty() || weights.size() != samples.size())
         return { };
-
-    // Accept a linear accumulation whose final value is the fragment output.
-    // Every sampled varying must contribute exactly once.
-    static const std::regex sum_pattern(
-        R"(\b(\w+)=\(?(\w+)(?:\+(\w+))?\)?\*(\w+)(?:\[([0-9]+)\])?\.([xyzw])(?:\+(\w+))?;)");
-    std::map<std::string, std::size_t> sample_weights;
-    std::string accumulator;
-    for (auto it = std::sregex_iterator(
-             fragment.begin(), fragment.end(), sum_pattern);
-        it != std::sregex_iterator(); ++it) {
-        const auto& m = *it;
-        if (accumulator.empty()) {
-            if (m[7].matched)
-                return { };
-            accumulator = m[1].str();
-        } else if (m[1].str() != accumulator || m[7].str() != accumulator) {
-            return { };
-        }
-        if (!result.weights.empty() && result.weights != m[4].str())
-            return { };
-        result.weights = m[4].str();
-        const auto index = m[5].matched ? array_index(m[5].str())
-                                        : std::optional<std::size_t>(0U);
-        if (!index)
-            return { };
-        const auto component =
-            *index * 4U + std::string_view("xyzw").find(m[6].str());
-        for (const auto group : { 2, 3 }) {
-            if (!m[group].matched)
-                continue;
-            const auto name = m[group].str();
-            if (!samples.contains(name) ||
-                !sample_weights.emplace(name, component).second)
-                return { };
-        }
-    }
-    const std::regex output_pattern(
-        R"((gl_FragData\[0\]|gl_FragColor)=)" + accumulator + ";");
-    if (accumulator.empty() || sample_weights.size() != samples.size() ||
-        !std::regex_search(fragment, output_pattern))
+    bool written = false;
+    words(fragment, [&](string_view name, Cursor cursor) {
+        written |= output(name, cursor) && cursor.take(accumulator) &&
+                   cursor.take(";");
+    });
+    if (!written)
         return { };
 
-    // Vertex offsets matter only after the fragment accumulation is known to
-    // be a weighted filter. Ordinary multi-texture shaders need no vertex scan.
-    const auto vertex = compact(vertex_source);
-    static const std::regex offset_pattern(
-        R"(\b(\w+)=(\w+)([+-])(\w+)\[([0-9]+)\]\*(\w+)\.xy;)");
-    struct Offset {
-        Tap tap;
-        std::string base;
-        std::string transform;
-        std::string uniform;
-    };
-    std::map<std::string, Offset> offsets;
-    for (auto it =
-             std::sregex_iterator(vertex.begin(), vertex.end(), offset_pattern);
-        it != std::sregex_iterator(); ++it) {
-        const auto& m = *it;
-        const auto index = array_index(m[5].str());
-        if (!index)
-            return { };
-        offsets.emplace(m[1].str(),
-            Offset { { *index, m[3].str() == "-" ? -1.0F : 1.0F, 0U },
-                m[2].str(), m[6].str(), m[4].str() });
-    }
+    // Only retain offsets for sampled varyings. Validate every matched
+    // subscript even for unused offsets, as required by the filter contract.
+    const auto vertex = compact(strip_comments(vertex_source));
+    std::map<string_view, Offset> offsets;
     for (const auto& [sample, varying] : samples) {
-        const auto offset = offsets.find(varying);
-        if (offset == offsets.end())
+        if (!weights.contains(sample))
             return { };
-        const auto& input = offset->second;
-        const std::regex base_pattern(input.base + R"(=(\w+)\*)" +
-                                      input.transform + R"(\.xy\+)" +
-                                      input.transform + R"(\.zw;)");
-        std::smatch base;
-        if (!std::regex_search(vertex, base, base_pattern))
-            return { };
-        if (!result.offsets.empty() &&
-            (result.offsets != input.uniform ||
-                result.coordinate_transform != input.transform ||
-                result.coordinate_attribute != base[1].str()))
+        offsets.try_emplace(varying);
+    }
+    bool invalid_offset = false;
+    words(vertex, [&](string_view name, Cursor cursor) {
+        if (!cursor.take("="))
+            return;
+        const auto base = cursor.word();
+        const bool negative = cursor.take("-");
+        if (base.empty() || (!negative && !cursor.take("+")))
+            return;
+        const auto uniform = cursor.word();
+        string_view digits;
+        if (uniform.empty() || !subscript(cursor, digits) || !cursor.take("*"))
+            return;
+        const auto transform = cursor.word();
+        if (transform.empty() || !cursor.take(".xy;"))
+            return;
+        const auto index = array_index(digits);
+        if (!index)
+            invalid_offset = true;
+        else if (auto it = offsets.find(name);
+            it != offsets.end() && it->second.base.empty())
+            it->second = { { *index, negative ? -1.0F : 1.0F, 0 }, base,
+                transform, uniform };
+    });
+    if (invalid_offset)
+        return { };
+    words(vertex, [&](string_view name, Cursor cursor) {
+        if (!cursor.take("="))
+            return;
+        const auto attribute = cursor.word();
+        if (attribute.empty() || !cursor.take("*"))
+            return;
+        const auto transform = cursor.word();
+        if (transform.empty() || !cursor.take(".xy+") ||
+            !cursor.take(transform) || !cursor.take(".zw;"))
+            return;
+        for (auto& [varying, offset] : offsets)
+            if (offset.attribute.empty() && name.ends_with(offset.base) &&
+                transform == offset.transform)
+                offset.attribute = attribute;
+    });
+    for (const auto& [sample, varying] : samples) {
+        const auto& input = offsets.at(varying);
+        if (input.attribute.empty() ||
+            (!result.offsets.empty() &&
+                (result.offsets != input.uniform ||
+                    result.coordinate_transform != input.transform ||
+                    result.coordinate_attribute != input.attribute)))
             return { };
         result.offsets = input.uniform;
         result.coordinate_transform = input.transform;
-        result.coordinate_attribute = base[1].str();
+        result.coordinate_attribute = input.attribute;
         auto tap = input.tap;
-        tap.weight_index = sample_weights.at(sample);
+        tap.weight_index = weights.at(sample);
         result.taps.push_back(tap);
     }
     result.operation = Operation::WeightedSamples;
     return result;
+}
+
+GlesFilterProfile GlesFilterProfile::from_sources(
+    string_view vertex, string_view fragment)
+{
+    return shader::analyze_filter(vertex, shader::strip_comments(fragment));
 }
 } // namespace ilemu

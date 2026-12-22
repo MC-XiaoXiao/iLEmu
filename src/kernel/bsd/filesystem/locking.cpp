@@ -7,13 +7,18 @@
 // Apple public ABI/behavior references (guest profiles may differ):
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_descrip.c
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_lockf.c
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-2782.1.97/bsd/kern/kern_descrip.c
 
 #include "filesystem/bsd_file_lock.hpp"
+#include "foundation/open_path_cache.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "fsevent_info.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,14 +66,20 @@ RegularFileOpenDescription::RegularFileOpenDescription(std::uint64_t identifier,
 
 RegularFileOpenDescription::~RegularFileOpenDescription()
 {
+    // Like fileglob's FWASWRITTEN, this survives dup/fork/SCM_RIGHTS and
+    // outstanding I/O references. Report only when the last holder closes.
+    if (written_ && final_close_handler_ && host_descriptor_ >= 0)
+        final_close_handler_(host_descriptor_, close_owner_);
     if (const auto registry = lock_registry_.lock()) {
         registry->release(*this);
         registry->unlock_record_lock(permanent_file_id_,
             RecordLockOwner::open_description(identifier_),
             { AdvisoryLockKind::Shared, 0, std::nullopt });
     }
-    if (host_descriptor_ >= 0)
+    if (host_descriptor_ >= 0) {
+        forget_open_path(host_descriptor_);
         static_cast<void>(::close(host_descriptor_));
+    }
 }
 
 std::shared_ptr<RegularFileOpenDescription> AdvisoryFileLockRegistry::open(
@@ -90,8 +101,11 @@ bool AdvisoryFileLockRegistry::try_acquire(
     if (kind == AdvisoryLockKind::Shared) {
         if (file_lock.exclusive_owner && *file_lock.exclusive_owner != owner)
             return false;
+        const bool downgraded = file_lock.exclusive_owner.has_value();
         file_lock.exclusive_owner.reset();
         file_lock.shared_owners.insert(owner);
+        if (downgraded && notify_)
+            notify_(description.permanent_file_id());
         return true;
     }
 
@@ -106,6 +120,26 @@ bool AdvisoryFileLockRegistry::try_acquire(
     return true;
 }
 
+bool AdvisoryFileLockRegistry::has_locks_for_close(
+    const RegularFileOpenDescription& description,
+    std::optional<std::uint32_t> closing_pid) const
+{
+    std::lock_guard lock { mutex_ };
+    const auto file = description.permanent_file_id();
+    const auto owner = description.identifier();
+    if (const auto flock = locks_.find(file); flock != locks_.end() &&
+        (flock->second.exclusive_owner == owner ||
+            flock->second.shared_owners.contains(owner)))
+        return true;
+    const auto records = record_locks_.find(file);
+    return records != record_locks_.end() &&
+        std::any_of(records->second.begin(), records->second.end(),
+            [&](const auto& record) {
+                return record.owner == RecordLockOwner::open_description(owner) ||
+                    (closing_pid && record.owner == RecordLockOwner::process(*closing_pid));
+            });
+}
+
 void AdvisoryFileLockRegistry::release(
     const RegularFileOpenDescription& description)
 {
@@ -114,9 +148,11 @@ void AdvisoryFileLockRegistry::release(
     if (found == locks_.end())
         return;
     const auto owner = description.identifier();
-    if (found->second.exclusive_owner == owner)
+    const bool exclusive = found->second.exclusive_owner == owner;
+    if (exclusive)
         found->second.exclusive_owner.reset();
-    found->second.shared_owners.erase(owner);
+    if ((found->second.shared_owners.erase(owner) || exclusive) && notify_)
+        notify_(description.permanent_file_id());
     if (!found->second.exclusive_owner && found->second.shared_owners.empty())
         locks_.erase(found);
 }
@@ -158,12 +194,15 @@ bool AdvisoryFileLockRegistry::try_set_record_lock(
     // Preserve any non-overlapping prefix/suffix when changing lock type.
     std::vector<OwnedRecordLock> replacement;
     replacement.reserve(file.size() + 1U);
+    bool downgraded = false;
     for (const auto& candidate : file) {
         if (candidate.owner != owner ||
             !ranges_overlap(candidate, request)) {
             replacement.push_back(candidate);
             continue;
         }
+        downgraded |= candidate.kind == AdvisoryLockKind::Exclusive &&
+            request.kind == AdvisoryLockKind::Shared;
         if (candidate.start < request.start) {
             replacement.push_back(OwnedRecordLock {
                 candidate.kind, candidate.start, request.start, owner });
@@ -176,6 +215,9 @@ bool AdvisoryFileLockRegistry::try_set_record_lock(
     replacement.push_back(OwnedRecordLock {
         request.kind, request.start, request.end, owner });
     file = std::move(replacement);
+    // A partial conversion to shared can admit another reader.
+    if (downgraded && notify_)
+        notify_(permanent_file_id);
     return true;
 }
 
@@ -189,12 +231,14 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
         return;
     std::vector<OwnedRecordLock> replacement;
     replacement.reserve(found->second.size() + 1U);
+    bool released = false;
     for (const auto& candidate : found->second) {
         if (candidate.owner != owner ||
             !ranges_overlap(candidate, range)) {
             replacement.push_back(candidate);
             continue;
         }
+        released = true;
         if (candidate.start < range.start) {
             replacement.push_back(OwnedRecordLock {
                 candidate.kind, candidate.start, range.start, owner });
@@ -209,6 +253,8 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
     } else {
         found->second = std::move(replacement);
     }
+    if (released && notify_)
+        notify_(permanent_file_id);
 }
 
 void AdvisoryFileLockRegistry::release_process_record_locks(
@@ -216,9 +262,11 @@ void AdvisoryFileLockRegistry::release_process_record_locks(
 {
     std::lock_guard lock { mutex_ };
     for (auto file = record_locks_.begin(); file != record_locks_.end();) {
-        std::erase_if(file->second, [owner_pid](const auto& candidate) {
+        const auto released = std::erase_if(file->second, [owner_pid](const auto& candidate) {
             return candidate.owner == RecordLockOwner::process(owner_pid);
         });
+        if (released && notify_)
+            notify_(file->first);
         if (file->second.empty()) {
             file = record_locks_.erase(file);
         } else {
@@ -271,9 +319,6 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
     const auto file = file_descriptors_.find(fd);
     if (file == file_descriptors_.end())
         return { };
-    const auto metadata = query_hfs_metadata(file->second, true);
-    if (!metadata)
-        return { };
     const auto guest_flags = file_status_flags_.contains(fd)
                                  ? file_status_flags_.at(fd)
                                  : darwin::open_flag::read_only;
@@ -282,12 +327,87 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
                              : access == darwin::open_flag::read_write
                                  ? O_RDWR
                                  : O_RDONLY;
-    const auto host_descriptor =
-        ::open(file->second.c_str(), host_access | O_CLOEXEC);
-    if (host_descriptor < 0)
+    struct PendingFile {
+        int descriptor;
+        ~PendingFile()
+        {
+            if (descriptor >= 0)
+                ::close(descriptor);
+        }
+    } file_handle { ::open(file->second.c_str(), host_access | O_CLOEXEC) };
+    if (file_handle.descriptor < 0)
+        return { };
+    // Resolve catalog identity on the opened vnode. A rename between a
+    // path lookup and open must not associate its locks with a replacement.
+    const auto metadata = query_hfs_metadata(file->second, true, false,
+        file_handle.descriptor, hfs::MetadataQueryFields::Identity);
+    if (!metadata)
         return { };
     auto description = shared_state_->advisory_file_locks->open(
-        metadata->permanent_id, host_descriptor);
+        metadata->permanent_id, file_handle.descriptor);
+    file_handle.descriptor = -1;
+    description->set_volume_identity(metadata->device_number, metadata->filesystem_type);
+    description->set_close_owner(process_.pid);
+    if (description->is_regular_file() && access == darwin::open_flag::read_only)
+        bind_open_path(description->host_descriptor(), rootfs_, file->second,
+            metadata->host_identity[0], metadata->host_identity[1]);
+    if (description->is_regular_file() && access != darwin::open_flag::read_only)
+        description->set_final_close_handler(
+        [weak_state = std::weak_ptr { shared_state_ }, root = rootfs_,
+            fallback = file->second, provider = hfs_metadata_,
+            device = metadata->device_number,
+            filesystem_type = metadata->filesystem_type](
+            int descriptor, std::uint32_t pid) {
+            const auto state = weak_state.lock();
+            if (!state || !state->fsevents.interested(FseventType::ContentModified))
+                return;
+            auto path = fallback;
+            std::error_code error;
+#if defined(__linux__)
+            const auto current = std::filesystem::read_symlink(
+                "/proc/self/fd/" + std::to_string(descriptor), error);
+            if (!error) {
+                auto name = current.native();
+                struct stat status {};
+                constexpr std::string_view deleted_suffix { " (deleted)" };
+                if (::fstat(descriptor, &status) == 0 && status.st_nlink == 0 &&
+                    name.ends_with(deleted_suffix))
+                    name.resize(name.size() - deleted_suffix.size());
+                path = std::move(name);
+            }
+#elif defined(__APPLE__)
+            std::array<char, 1024> current {};
+            if (::fcntl(descriptor, F_GETPATH, current.data()) == 0)
+                path = current.data();
+#endif
+            auto relative = path.lexically_relative(root);
+            if (relative.empty() || *relative.begin() == "..") {
+                error.clear();
+                const auto canonical_root = std::filesystem::weakly_canonical(root, error);
+                if (error)
+                    return;
+                relative = path.lexically_relative(canonical_root);
+                if (relative.empty() || *relative.begin() == "..")
+                    return;
+                path = root / relative;
+            }
+            auto vnode = provider.query(path, true, false, descriptor,
+                hfs::MetadataQueryFields::Stat);
+            if (!vnode)
+                return;
+            {
+                const std::lock_guard lock { state->filesystem_mutex };
+                if (const auto update = state->hfs_metadata_overrides.find(vnode->host_identity);
+                    update != state->hfs_metadata_overrides.end())
+                    hfs::MetadataProvider::apply_override(*vnode, update->second);
+                // A mount over this pathname cannot change an already open
+                // vnode's volume. Its descriptor and Guest identity stay live.
+                vnode->device_number = device;
+                vnode->filesystem_type = filesystem_type;
+            }
+            publish_fsevent_record(*state, root, FseventType::ContentModified,
+                pid, path, {}, make_fsevent_file_info(*vnode));
+        });
     regular_file_open_descriptions_[fd] = description;
     return description;
 }
@@ -317,13 +437,18 @@ void CompatibilityKernel::release_record_locks_for_descriptor(std::uint32_t fd)
 bool CompatibilityKernel::dispatch_bsd_record_locking(
     Cpu& cpu, std::uint32_t command)
 {
+    // F_SETLKWTIMEOUT uses the same flocktimeout as the later OFD command,
+    // but its locks are owned by the process and released on close.
+    constexpr std::uint32_t set_record_lock_timeout = 10;
+    const bool timed_posix = command == set_record_lock_timeout &&
+        shared_state_->darwin_version >= DarwinGeneration::Ios7;
     const bool ofd = command == darwin::fcntl_command::set_ofd_lock ||
                      command == darwin::fcntl_command::set_ofd_lock_wait ||
                      command == darwin::fcntl_command::get_ofd_lock ||
                      command == darwin::fcntl_command::set_ofd_lock_timeout;
     const bool query = command == darwin::fcntl_command::get_record_lock ||
                        command == darwin::fcntl_command::get_ofd_lock;
-    if (!ofd && command != darwin::fcntl_command::get_record_lock &&
+    if (!ofd && !timed_posix && !query &&
         command != darwin::fcntl_command::set_record_lock &&
         command != darwin::fcntl_command::set_record_lock_wait) {
         return false;
@@ -342,6 +467,12 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     }
 
     const auto address = cpu.registers()[2];
+    const bool timed = timed_posix || command == darwin::fcntl_command::set_ofd_lock_timeout;
+    const auto argument_size = darwin::record_lock::size + (timed ? 8U : 0U);
+    if (address > UINT32_MAX - (argument_size - 1U)) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
     const auto guest = read_guest_record_lock(memory_, address);
     if (!guest) {
         bsd_error(cpu, bsd_support::bad_address);
@@ -416,7 +547,7 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     }
 
     std::optional<std::uint64_t> deadline;
-    if (command == darwin::fcntl_command::set_ofd_lock_timeout) {
+    if (timed) {
         // ARM32 flocktimeout appends an eight-byte timespec to flock.
         const auto seconds = memory_.read32(address + darwin::record_lock::size);
         const auto nanoseconds = memory_.read32(address + darwin::record_lock::size + 4U);
@@ -488,7 +619,8 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     if (guest->type == darwin::record_lock::unlock) {
         shared_state_->advisory_file_locks->unlock_record_lock(
             permanent_file_id, owner, range);
-        shared_state_->note_io_event_transition();
+        if (!poll_gate_.attached())
+            shared_state_->note_io_event_transition();
         output_.write("[vfs] fcntl unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);
@@ -549,7 +681,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_locking(
 
     if ((how & darwin::flock_operation::unlock) != 0) {
         shared_state_->advisory_file_locks->release(*description);
-        shared_state_->note_io_event_transition();
+        if (!poll_gate_.attached())
+            shared_state_->note_io_event_transition();
         output_.write("[vfs] flock unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);

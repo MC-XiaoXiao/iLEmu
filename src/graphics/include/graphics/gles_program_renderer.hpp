@@ -9,6 +9,7 @@
 #include "graphics/gles_program_state.hpp"
 #include "graphics/gles_sampler_state.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_resources.hpp"
 
 #include <array>
 #include <atomic>
@@ -31,7 +32,7 @@ struct GlesDeferredTexture {
     virtual ~GlesDeferredTexture() = default;
 };
 
-struct GlesProgramDraw {
+struct GlesProgramDraw : GlesFragmentState {
     struct DeferredSample {
         std::size_t unit;
         GlesSamplerState sampler;
@@ -55,19 +56,54 @@ struct GlesProgramDraw {
         std::uint32_t location;
         std::uint32_t size { }, type { }, stride { };
         bool normalized { };
+        bool integer { };
+        std::uint32_t divisor { };
+        std::array<std::int32_t, 4> ivalue { 0, 0, 0, 1 };
+        std::array<std::uint32_t, 4> uvalue { 0, 0, 0, 1 };
+        bool unsigned_int { };
         std::array<float, 4> value { };
         // Preparation-only view. The command publisher snapshots buffer storage
         // before returning; host code never dereferences guest memory.
         std::span<const std::byte> buffer;
         std::vector<std::byte> client;
     };
+    // Additional fragment outputs are captured on the render FIFO and
+    // consumed on the core only after the draw ticket has completed.
+    struct ColorOutput {
+        std::uint32_t slot;
+        bool inverted_vertical;
+        std::shared_ptr<HostSurface> surface;
+        std::shared_ptr<void> lifetime;
+        std::shared_ptr<DisplayFrame> frame;
+    };
+    std::uint32_t primary_slot { };
+    std::vector<ColorOutput> color_outputs;
     std::uint32_t program { };
     std::uint32_t vertex_count { };
-    std::array<std::uint32_t, gles_abi::programmable_texture_unit_count>
+    struct UniformBuffer {
+        std::string block;
+        std::uint32_t binding;
+        std::vector<std::byte> data;
+    };
+    std::vector<UniformBuffer> uniform_buffers;
+    std::array<std::optional<GlesResourceStore::Sampler>,
+        gles_abi::programmable_texture_unit_count>
+        samplers;
+    // One bank each for 2D, cube, 3D and 2D array bindings.
+    std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
+#if defined(__ANDROID__)
+    // Ordered, immutable copies for the 2D bank only. A texture name may
+    // occur on several units, all of which share the same captured image.
+    std::array<std::shared_ptr<GlesProgramTarget>,
+        gles_abi::programmable_texture_unit_count> sampled_images { };
+#endif
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
+    std::vector<std::uint32_t> indices_u32;
+    std::uint32_t instance_count { 1 };
     const GlesProgramState::Program* state { };
+    bool stencil_attachment { };
     bool depth_test { };
     bool depth_write { true };
     bool dither_enabled { true };
@@ -99,6 +135,8 @@ public:
         std::string log;
         std::vector<GlesProgramState::ActiveVariable> active_attributes;
         std::vector<GlesProgramState::ActiveVariable> active_uniforms;
+        std::vector<GlesProgramState::UniformBlock> uniform_blocks;
+        GlesProgramState::FragmentLocations fragment_locations;
     };
     virtual ~GlesProgramRenderer() = default;
     [[nodiscard]] virtual GlesProgramTarget::Api program_target_api() const
@@ -202,7 +240,11 @@ public:
 // A retained host-owned result is also a queue credit: completed readbacks
 // remain accounted until the core consumes or cancels their observer.
 struct GlesWorkResult {
+    struct Credits;
+
 private:
+    std::shared_ptr<Credits> credits_;
+    std::size_t credit_bytes_ { };
     std::shared_ptr<GlesWorkCompletion> completion_ {
         std::make_shared<GlesWorkCompletion>()
     };
@@ -212,16 +254,14 @@ public:
     GlesWorkResult(const GlesWorkResult&) = delete;
     GlesWorkResult& operator=(const GlesWorkResult&) = delete;
     DisplayFrame frame;
+    // Deferred drains can return their emergency credit before closure teardown.
     std::function<void()> release_credit;
-    ~GlesWorkResult()
-    {
-        if (release_credit)
-            release_credit();
-    }
+    ~GlesWorkResult();
     [[nodiscard]] std::uint64_t sequence() const
     {
         return completion_->sequence();
     }
+    [[nodiscard]] const HostCompletionTicket& ticket() const { return completion_->ticket(); }
     [[nodiscard]] bool ready() const { return completion_->ready(); }
     [[nodiscard]] bool succeeded() const { return completion_->succeeded(); }
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> completion() const
@@ -230,9 +270,16 @@ public:
     }
     // Producer-only. Admission assigns identity before releasing the queue
     // lock; execution publishes once after writing all owned output.
-    void assign_sequence(std::uint64_t sequence) noexcept
+    // Retain the credit only after FIFO admission, even if the result
+    // outlives the executor.
+    void arm_credit(const std::shared_ptr<Credits>& credits, std::size_t bytes) noexcept
     {
-        completion_->sequence_ = sequence;
+        credits_ = credits;
+        credit_bytes_ = bytes;
+    }
+    void assign_sequence(std::uint64_t sequence, std::weak_ptr<HostCompletionSource> source = { }) noexcept
+    {
+        completion_->ticket_ = { sequence, std::move(source) };
     }
     void publish(bool succeeded) noexcept
     {
@@ -255,11 +302,38 @@ template <typename Value> struct GlesValueResult {
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(
     std::size_t result_bytes, std::function<bool(DisplayFrame&)> execute,
     std::size_t command_bytes = 0);
+// The serial owner may prepare this job only while it has exclusive
+// ownership of the FIFO head. A decline leaves the command intact.
+[[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(
+    std::size_t result_bytes, std::function<bool(DisplayFrame&)> execute,
+    std::size_t command_bytes, std::function<bool()> prepare_assist);
 // Register the exact writer before publishing its command to the same FIFO.
 // The callback owns native lifetimes and publishes actual pixel generations.
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     std::shared_ptr<HostSurface> surface,
-    std::function<bool(DisplayFrame&)> execute);
+    std::function<bool(DisplayFrame&)> execute,
+    std::shared_ptr<const GlesWorkCompletion> predecessor = { },
+    std::function<bool()> can_assist = { });
+
+// A serial execution owner may help an idle render worker with its own
+// queued copy or finish. Leaving the turn returns pending work to the FIFO.
+class GlesCopyAssist {
+public:
+    explicit GlesCopyAssist(bool enable);
+    ~GlesCopyAssist();
+    GlesCopyAssist(const GlesCopyAssist&) = delete;
+    GlesCopyAssist& operator=(const GlesCopyAssist&) = delete;
+    static bool available();
+    static bool pending();
+    // The compositor ends its FIFO job by submitting the entire Vulkan
+    // stream. A serial owner can reuse that submission for an empty flush.
+    static void compositor_submitted(const GlesRenderer& renderer);
+    [[nodiscard]] static bool compositor_covers_flush(
+        const GlesRenderer& renderer);
+    static void run(std::uint64_t sequence);
+private:
+    bool enabled_;
+};
 // Zero outside host work. This is an execution identity, not GPU completion.
 [[nodiscard]] bool gles_on_program_executor() noexcept;
 [[nodiscard]] std::uint64_t gles_executing_work_sequence();
@@ -272,9 +346,14 @@ template <typename Value> struct GlesValueResult {
     std::size_t payload_bytes);
 [[nodiscard]] std::uint64_t gles_completion_generation();
 void set_gles_completion_wake(std::function<void()> wake);
-// Only a session's idle wait uses this, never a graphics call continuation.
-void wait_gles_host_activity(
-    std::uint64_t observed, std::chrono::nanoseconds timeout);
+// Physical input can interrupt a serial JIT ticket without publishing a
+// spurious graphics completion. The predicate must only read atomics.
+void interrupt_gles_host_wait();
+void wait_gles_host_activity(std::uint64_t observed,
+    std::chrono::nanoseconds timeout, bool (*interrupted)() = nullptr);
+// Opt in before the session's first worker submission. Shutdown resets it.
+void enable_gles_worker_spin(bool prewarm = false);
+inline void enable_jit_gles_worker() { enable_gles_worker_spin(); }
 void shutdown_gles_program_worker();
 
 // Core-facing command publisher. The executor above remains a host-only API;
@@ -404,8 +483,11 @@ public:
         const std::shared_ptr<PreparedDraw>& draw,
         std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<HostSurface> surface,
         std::shared_ptr<void> target_lifetime);
+    [[nodiscard]] static std::span<const GlesProgramDraw::ColorOutput>
+    color_outputs(const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
+    [[nodiscard]] bool has_pending_work() const noexcept;
     [[nodiscard]] std::vector<std::size_t> collect_errors();
     // Guest thread-slot reuse must not inherit a retired issuer's errors.
     // Accepted commands still execute; only their now-absent observer retires.

@@ -5,6 +5,7 @@
 #include "foundation/sensor_input.hpp"
 #include <array>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,8 @@ public:
 
     [[nodiscard]] Parameters parameters() const;
     bool configure(const Parameters& parameters);
+    [[nodiscard]] std::optional<std::uint64_t> next_sample_delay_ns(
+        std::uint64_t now, const SensorInput* input = nullptr) const;
     [[nodiscard]] std::size_t pending_bytes(
         const SensorInput& input, std::uint64_t now);
     std::vector<std::byte> read(

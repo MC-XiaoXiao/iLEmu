@@ -35,6 +35,10 @@ public:
     {
         return pending_.contains(slot);
     }
+    [[nodiscard]] std::uint32_t reply_object(std::size_t slot) const
+    {
+        return pending_.at(slot).reply_object;
+    }
     [[nodiscard]] bool ready(KernelSharedState&, std::size_t slot) const;
     void cancel(KernelSharedState&, std::size_t slot);
     void clear(KernelSharedState&);

@@ -80,9 +80,12 @@ public:
     // Acquire metadata without touching native data or revoking any pointer.
     // The caller must classify the operation, then quiesce before data access
     // or mutation. Until then, existing native users run but cannot re-enter.
-    void lock_metadata()
+    // Return whether any existing leases might need quiescing. A lease
+    // registered later starts blocked until this transaction unlocks.
+    bool lock_metadata() { return lock_metadata(current_lease()); }
+
+    bool lock_metadata(Lease* lease)
     {
-        auto* lease = current_lease();
         if (lease)
             lease->suspend();
         try {
@@ -93,9 +96,11 @@ public:
             throw;
         }
         std::lock_guard lock { leases_mutex_ };
+        transaction_lease_ = lease;
         transaction_active_ = true;
         for (auto* reader = leases_; reader; reader = reader->next_)
             reader->blocked_ = true;
+        return leases_ != nullptr;
     }
 
     // Requires the metadata transaction. The predicate only reads stable view
@@ -104,6 +109,8 @@ public:
     void quiesce(Conflict conflict = nullptr, const void* operation = nullptr)
     {
         std::unique_lock lock { leases_mutex_ };
+        if (!leases_)
+            return;
         for (auto* reader = leases_; reader; reader = reader->next_) {
             reader->blocked_ = !conflict || conflict(reader->resource_, operation);
             if (reader->blocked_ && reader->active_)
@@ -118,9 +125,19 @@ public:
         });
     }
 
+    // Requires a metadata transaction. Suspended callbacks may otherwise
+    // return directly into generated code after their execution was revoked.
+    void interrupt_all_leases()
+    {
+        std::lock_guard lock { leases_mutex_ };
+        for (auto* reader = leases_; reader; reader = reader->next_)
+            reader->interrupt_(reader->context_);
+    }
+
     void lock()
     {
-        lock_metadata();
+        if (!lock_metadata())
+            return;
         try {
             quiesce();
         } catch (...) {
@@ -130,19 +147,24 @@ public:
     }
     void unlock()
     {
+        bool readers;
         {
             std::lock_guard lock { leases_mutex_ };
             transaction_active_ = false;
+            readers = leases_ != nullptr;
             for (auto* reader = leases_; reader; reader = reader->next_)
                 reader->blocked_ = false;
         }
-        leases_changed_.notify_all();
+        if (readers)
+            leases_changed_.notify_all();
+        // Capture before releasing ownership to the next metadata transaction.
+        auto* lease = transaction_lease_;
         mutex_.unlock();
-        if (auto* lease = current_lease())
+        if (lease)
             lease->resume();
     }
 
-private:
+    // Capture once at a lane boundary, after its lease has been activated.
     [[nodiscard]] Lease* current_lease() noexcept
     {
         for (auto* lease = current_; lease; lease = lease->previous_)
@@ -150,7 +172,10 @@ private:
                 return lease;
         return nullptr;
     }
+
+private:
     inline static thread_local Lease* current_ { };
+    Lease* transaction_lease_ { };
     std::mutex mutex_;
     std::mutex leases_mutex_;
     std::condition_variable leases_changed_;

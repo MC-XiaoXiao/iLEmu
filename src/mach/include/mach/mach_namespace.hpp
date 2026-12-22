@@ -99,6 +99,10 @@ public:
     [[nodiscard]] std::vector<NamedEntry> entries(TaskId task) const;
     [[nodiscard]] bool contains_task(TaskId task) const;
     [[nodiscard]] bool contains(TaskId task, MachName name) const;
+    [[nodiscard]] bool has_send_rights(MachObject object) const
+    {
+        return send_spaces_.contains(object);
+    }
     [[nodiscard]] std::size_t right_reference_count(
         MachObject object, Right right) const;
     [[nodiscard]] std::optional<std::uint32_t> user_references(
@@ -129,13 +133,17 @@ private:
         std::unordered_map<MachObject, ObjectNames> names_by_object;
     };
 
-    static void index_name(Space& space, MachObject object, MachName name);
-    static void unindex_name(Space& space, MachObject object, MachName name);
-    static void refresh_indexed_rights(Space& space, MachObject object);
+    void index_name(Space& space, MachObject object, MachName name);
+    void unindex_name(Space& space, MachObject object, MachName name);
+    void refresh_indexed_rights(Space& space, MachObject object);
     [[nodiscard]] static const std::vector<MachName>* indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
+    void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
+    void remove_send_space(MachObject object);
     std::unordered_map<TaskId, Space> spaces_;
+    // Count spaces with at least one send alias, independent of urefs.
+    std::unordered_map<MachObject, std::size_t> send_spaces_;
 };
 
 } // namespace ilemu::xnu::ipc

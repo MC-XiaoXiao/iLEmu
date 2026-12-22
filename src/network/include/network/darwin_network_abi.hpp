@@ -138,6 +138,14 @@ namespace apple80211_driver {
 
     inline constexpr std::uint32_t set_request = 0x802069c8U;
     inline constexpr std::uint32_t get_request = 0xc02069c9U;
+    inline constexpr std::uint32_t request_size = 32;
+    inline constexpr std::uint32_t event_class = 6;
+    inline constexpr std::uint32_t event_subclass = 1;
+    inline constexpr std::uint32_t event_power_changed = 1;
+    inline constexpr std::uint32_t event_ssid_changed = 2;
+    inline constexpr std::uint32_t event_bssid_changed = 3;
+    inline constexpr std::uint32_t event_link_changed = 4;
+    inline constexpr std::uint32_t event_association_completed = 9;
     inline constexpr std::uint32_t event_scan_completed = 10;
     inline constexpr std::uint32_t event_header_size = 8;
     inline constexpr std::uint32_t event_identifier_offset = 0;
@@ -146,36 +154,50 @@ namespace apple80211_driver {
     inline constexpr std::uint32_t data_length_offset = 24;
     inline constexpr std::uint32_t data_address_offset = 28;
 
-    inline constexpr std::uint32_t command_scan = 10;
-    inline constexpr std::uint32_t command_scan_result = 11;
-    inline constexpr std::uint32_t command_interface_probe = 12;
-    // Legacy AirPortFamily clients issue this zero-length capability probe
-    // while constructing the Settings network pane.  It has no payload; a
-    // successful no-op is the driver contract when the virtual interface is
-    // present.
-    inline constexpr std::uint32_t command_capability_probe = 15;
     inline constexpr std::uint32_t command_current_ssid = 1;
+    inline constexpr std::uint32_t command_auth_type = 2;
     inline constexpr std::uint32_t command_channel = 4;
+    inline constexpr std::uint32_t command_power_save = 5;
+    inline constexpr std::uint32_t command_protection_mode = 6;
+    inline constexpr std::uint32_t command_tx_power = 7;
     inline constexpr std::uint32_t command_rate = 8;
     inline constexpr std::uint32_t command_current_bssid = 9;
+    inline constexpr std::uint32_t command_scan = 10;
+    inline constexpr std::uint32_t command_scan_result = 11;
+    inline constexpr std::uint32_t command_card_capabilities = 12;
     inline constexpr std::uint32_t command_state = 13;
+    inline constexpr std::uint32_t command_phy_mode = 14;
+    inline constexpr std::uint32_t command_op_mode = 15;
     inline constexpr std::uint32_t command_rssi = 16;
     inline constexpr std::uint32_t command_noise = 17;
+    inline constexpr std::uint32_t command_interrupt_mitigation = 18;
     inline constexpr std::uint32_t command_power = 19;
     inline constexpr std::uint32_t command_associate = 20;
     inline constexpr std::uint32_t command_association_result = 21;
     inline constexpr std::uint32_t command_disassociate = 22;
+    inline constexpr std::uint32_t command_driver_name = 23;
     inline constexpr std::uint32_t command_supported_channels = 27;
+    inline constexpr std::uint32_t command_current_bss = 103;
+    inline constexpr std::uint32_t command_rssi_bounds = 106;
+    inline constexpr std::uint32_t command_current_network = 201;
+    inline constexpr std::uint32_t command_legacy_rssi_bounds = 204;
+
     inline constexpr std::uint32_t channel_list_header_size = 8;
     inline constexpr std::uint32_t channel_record_size = 12;
+    inline constexpr std::uint32_t association_authentication_offset = 6;
+    inline constexpr std::uint32_t association_security_offset = 8;
     inline constexpr std::uint32_t association_ssid_length_offset = 12;
     inline constexpr std::uint32_t association_ssid_offset = 16;
     inline constexpr std::uint32_t association_bssid_offset = 48;
     inline constexpr std::uint32_t association_header_size = 54;
-    inline constexpr std::uint32_t event_association_completed = 9;
-    inline constexpr std::uint32_t command_driver_name = 23;
-    inline constexpr std::uint32_t command_current_network = 201;
     inline constexpr std::uint32_t inline_scalar_value_offset = 20;
+    inline constexpr std::uint32_t state_init = 0;
+    inline constexpr std::uint32_t state_run = 4;
+    inline constexpr std::uint32_t op_mode_station = 1;
+    inline constexpr std::uint32_t phy_mode_11b = 1U << 2U;
+    inline constexpr std::uint32_t phy_mode_11g = 1U << 3U;
+    inline constexpr std::uint32_t auth_open = 1;
+    inline constexpr std::uint32_t auth_none = 0;
     inline constexpr std::uint32_t association_result_success = 1;
 
     inline constexpr std::uint32_t current_ssid_size = 32;
@@ -183,9 +205,15 @@ namespace apple80211_driver {
     inline constexpr std::uint32_t channel_state_size = 16;
     inline constexpr std::uint32_t channel_state_channel_offset = 8;
     inline constexpr std::uint32_t channel_state_flags_offset = 12;
+    inline constexpr std::uint32_t channel_2ghz_flag = 1U << 3U;
     inline constexpr std::uint32_t power_state_size = 24;
     inline constexpr std::uint32_t power_state_count_offset = 4;
     inline constexpr std::uint32_t power_state_first_value_offset = 8;
+
+    // Integer Mbps as consumed by Apple80211, including both 802.11b and
+    // 802.11g rates. The current link speed is reported separately.
+    inline constexpr std::array supported_rates_mbps { 1U, 2U, 6U, 11U, 12U,
+        24U, 36U, 54U };
 
     struct NetworkRecordLayout {
         std::uint32_t size { };
@@ -200,10 +228,26 @@ namespace apple80211_driver {
         std::uint32_t beacon_interval_offset { };
         std::uint32_t capabilities_offset { };
         std::uint32_t channel_flags_offset { };
+        std::optional<std::uint32_t> snr_offset;
+        struct RateSet {
+            std::uint32_t count;
+            std::uint32_t first;
+        };
+        std::optional<RateSet> rates;
     };
 
+    inline constexpr std::int32_t noise_dbm = -90;
     inline constexpr std::int32_t scan_signal_floor_dbm = -100;
     inline constexpr std::int32_t scan_signal_ceiling_dbm = 0;
+
+    [[nodiscard]] constexpr std::uint32_t signal_strength(std::int32_t dbm)
+    {
+        if (dbm <= scan_signal_floor_dbm)
+            return 0;
+        if (dbm >= scan_signal_ceiling_dbm)
+            return scan_signal_ceiling_dbm - scan_signal_floor_dbm;
+        return static_cast<std::uint32_t>(dbm - scan_signal_floor_dbm);
+    }
 
     // Builds the raw AirPortFamily network record consumed by the firmware's
     // own Apple80211-to-CoreFoundation converter. A null access point
@@ -254,6 +298,10 @@ struct InterfaceSnapshot {
     std::optional<std::array<std::byte, 28>> ipv6_address;
     std::optional<std::array<std::byte, 28>> ipv6_netmask;
 };
+
+// Both NET_RT_IFLIST and RTM_GET use the same aligned sockaddr_dl.
+void append_link_sockaddr(
+    std::vector<std::byte>& record, const InterfaceSnapshot& interface);
 
 [[nodiscard]] std::vector<std::byte> make_route_interface_list(
     std::span<const InterfaceSnapshot> interfaces,

@@ -14,6 +14,7 @@
 #include "kernel/kevent_notifications.hpp"
 #include "process/resource_monitor.hpp"
 #include "process/groups.hpp"
+#include "process/identity.hpp"
 #include "process/job_control.hpp"
 #include "process/uuid_policy.hpp"
 #include "security/extensions.hpp"
@@ -87,6 +88,10 @@ void CompatibilityKernel::release_process_mach_rights()
 void CompatibilityKernel::release_process_descriptors()
 {
     abandon_file_io();
+    for (const auto& [descriptor, file] : regular_file_open_descriptions_) {
+        static_cast<void>(descriptor);
+        file->set_close_owner(process_.pid);
+    }
     file_descriptors_.clear();
     regular_file_open_descriptions_.clear();
     virtual_block_descriptors_.clear();
@@ -94,8 +99,13 @@ void CompatibilityKernel::release_process_descriptors()
     file_status_flags_.clear();
     descriptor_flags_.clear();
     virtual_descriptors_.clear();
+    std::erase_if(pending_socket_reads_, [](const auto& pending) {
+        return static_cast<bool>(pending.second.fsevent_read);
+    });
+    fsevent_descriptors_.clear();
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
+    bluetooth_reset_open_descriptions_.clear();
     bpf_descriptors_.clear();
     host_socket_watches_.clear();
     pending_host_readiness_.clear();
@@ -117,14 +127,19 @@ void CompatibilityKernel::release_process_descriptors()
     bound_socket_names_.clear();
     listening_sockets_.clear();
     unix_listener_states_.clear();
+    if (poll_gate_.attached()) {
+        for (const auto& [fd, options] : socket_options_) {
+            if (options->unix_io_object_id && !socket_pair_endpoints_.contains(fd))
+                shared_state_->note_io_object_transition(options->unix_io_object_id);
+        }
+    }
     socket_options_.clear();
     duplicated_descriptors_.clear();
-    system_event_filters_.clear();
-    apple80211_scan_delivered_.clear();
-    system_event_next_identifiers_.clear();
+    system_event_sockets_.clear();
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
+    ++host_poll_descriptor_generation_;
 }
 
 void CompatibilityKernel::notify_orphaned_process_groups(
@@ -189,12 +204,23 @@ void CompatibilityKernel::exit_process(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);
     }
-    shared_state_->note_io_event_transition();
+    if (poll_gate_.attached())
+        shared_state_->note_process_event_transition();
+    else
+        shared_state_->note_io_event_transition();
     kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
+    note_local_device_timer_transition();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
-    apple80211_hle_.reset(process_.pid);
+    apple80211_layouts_.reset();
+    // Exit also closes shared endpoints and releases locks. Publish those
+    // effects independently of the process knote, after tearing them down.
+    const bool shared_descriptors = poll_gate_.attached() &&
+        (!host_sockets_.empty() || !regular_file_open_descriptions_.empty() ||
+            !isolated_stream_sockets_.empty() || !virtual_udp_sockets_.empty());
     release_process_descriptors();
+    if (shared_descriptors)
+        shared_state_->note_io_event_transition();
     process_.thread_disk_io_policies.clear();
     reset_pthread_runtime();
     // DisplayState is shared by all task facades. If this process was the
@@ -204,6 +230,7 @@ void CompatibilityKernel::exit_process(
     display_state_->clear_if_owner(process_.pid);
     release_process_mach_rights();
     process_.exited = true;
+    invalidate_event_poll();
     notify_orphaned_process_groups(orphaned);
     if (child_status_handler_)
         child_status_handler_(process_.parent_pid,
@@ -220,6 +247,12 @@ void CompatibilityKernel::exit_process(
 
 void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 {
+    std::uint32_t identity_value;
+    const auto identity = kernel_bsd::identity_view(process_);
+    if (ilemu_kernel_identity(&identity, number, &identity_value)) {
+        bsd_success(cpu, identity_value);
+        return;
+    }
     if (number == 491U || number == 492U) {
         dispatch_bsd_stackshot(cpu, number);
         return;
@@ -242,6 +275,8 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         return;
     if (kernel_bsd::interval_timer::dispatch(
             cpu, memory_, output_, *shared_state_, process_, number)) {
+        if (number == kernel_bsd::interval_timer::set_syscall)
+            note_local_device_timer_transition();
         return;
     }
 
@@ -291,15 +326,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
     case 173: // waitid
         dispatch_wait(cpu, true);
         return;
-    case 20: // getpid
-        bsd_success(cpu, process_.pid);
-        return;
-    case 24: // getuid
-        bsd_success(cpu, process_.uid);
-        return;
-    case 25: // geteuid
-        bsd_success(cpu, process_.effective_uid);
-        return;
     case 39: // getppid
         bsd_success(cpu, process_.parent_pid);
         return;
@@ -309,12 +335,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         // state, so preserve that observable result without touching the
         // caller-provided output pointers.
         bsd_error(cpu, darwin::error::no_such_process);
-        return;
-    case 43: // getegid
-        bsd_success(cpu, process_.effective_gid);
-        return;
-    case 47: // getgid
-        bsd_success(cpu, process_.gid);
         return;
     case darwin::syscall::get_process_group:
         bsd_success(cpu, process_.membership->group());
@@ -388,8 +408,9 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
-            // This compatibility kernel has no separate Darwin background
-            // thread policy; zero is the native default state.
+            // XNU 2050 queries UT_BACKGROUND_TRAFFIC_MGT here, separately
+            // from the CPU self-background state used by Apple daemons.
+            // Per-thread network traffic management is not installed here.
             priority = 0;
             break;
         case darwin::resource::priority_darwin_process:
@@ -548,6 +569,32 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         return;
     }
     case 96: // setpriority
+        if (shared_state_->darwin_version == DarwinGeneration::Ios6 &&
+            process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon &&
+            registers[0] == darwin::resource::priority_darwin_thread) {
+            // XNU 2050 accepts only the calling thread; every value other
+            // than PRIO_DARWIN_BG restores its saved thread importance.
+            if (registers[1] == 0U) {
+                const std::lock_guard lock { shared_state_->mach_mutex };
+                if (shared_state_->processes.at(process_.pid).in_vfork) {
+                    bsd_error(cpu, darwin::error::operation_not_permitted);
+                    return;
+                }
+            }
+            if (registers[1] != 0U || !legacy_daemon_thread_policy_handler_ ||
+                !legacy_daemon_thread_policy_handler_(cpu.processor_id(),
+                    registers[2] == 0x1000U
+                        ? LegacyDaemonThreadAction::Background
+                        : LegacyDaemonThreadAction::Restore, 0)) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+            } else {
+                bsd_success(cpu, 0);
+                if (scheduler_preemption_query_ &&
+                    scheduler_preemption_query_(cpu.processor_id()))
+                    cpu.request_guest_preemption();
+            }
+            return;
+        }
         if (registers[0] != 0 ||
             (registers[1] != 0 && registers[1] != process_.pid)) {
             bsd_error(cpu, bsd_support::invalid_argument);
@@ -583,7 +630,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         }
         return;
     case 116: { // gettimeofday
-        const auto wall_time = shared_state_->clock.wall_time();
+        const auto [seconds, microseconds] = bsd_support::get_time_of_day(shared_state_->clock);
         if (shared_state_->darwin_version >= DarwinGeneration::Ios10) {
             const auto write_pair = [&](std::uint32_t address,
                                         std::uint32_t first,
@@ -593,10 +640,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                         memory_.write32(address, first) &&
                         memory_.write32(address + 4U, second));
             };
-            if (!write_pair(registers[0],
-                    static_cast<std::uint32_t>(wall_time / 1'000'000'000ULL),
-                    static_cast<std::uint32_t>(
-                        (wall_time / 1'000ULL) % 1'000'000ULL)) ||
+            if (!write_pair(registers[0], seconds, microseconds) ||
                 !write_pair(registers[1], 0U, 0U) ||
                 (registers[2] != 0U &&
                     (registers[2] > UINT32_MAX - 8U ||
@@ -612,9 +656,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         // in r3, invokes syscall 116, then stores the two return registers into
         // it. Returning zero here makes libc overwrite the result with Unix
         // epoch 0.
-        bsd_success(cpu,
-            static_cast<std::uint32_t>(wall_time / 1'000'000'000ULL),
-            static_cast<std::uint32_t>((wall_time / 1'000ULL) % 1'000'000ULL));
+        bsd_success(cpu, seconds, microseconds);
         return;
     }
     case darwin::syscall::get_resource_usage: { // getrusage
@@ -865,9 +907,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             cpu, registers[0], registers[1], timeout_interval, true);
         return;
     }
-    case 327: // issetugid
-        bsd_success(cpu, 0);
-        return;
     case 355: { // getaudit
         // Darwin 8 auditinfo: auid, two mask words, terminal port/machine,
         // and audit session ID (six 32-bit words).

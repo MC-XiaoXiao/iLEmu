@@ -175,22 +175,6 @@ namespace {
         call.set_return(exported_object(call, variable));
     }
 
-    void return_empty_server_string(UserlandHleCall& call, bool offline_transport)
-    {
-        if (!offline_transport && !is_offline_ui_client(call)) {
-            call.resume_original();
-            return;
-        }
-        const auto result = call.argument(0);
-        const auto value_output = call.argument(2);
-        if (result == 0 || value_output == 0 || !call.write32(result, 0) ||
-            !call.write32(result + 4U, 0) || !call.write32(value_output, 0)) {
-            call.set_return(0);
-            return;
-        }
-        call.set_return(result);
-    }
-
     void return_server_value(
         UserlandHleCall& call, std::uint32_t value, bool force_offline = false)
     {
@@ -258,21 +242,6 @@ namespace {
         call.set_return(result);
     }
 
-    void return_server_success(UserlandHleCall& call)
-    {
-        if (!is_offline_ui_client(call)) {
-            call.resume_original();
-            return;
-        }
-        const auto result = call.argument(0);
-        if (result == 0 || !call.write32(result, 0) ||
-            !call.write32(result + 4U, 0)) {
-            call.set_return(0);
-            return;
-        }
-        call.set_return(result);
-    }
-
     void return_server_success(UserlandHleCall& call, std::uint32_t result)
     {
         if (result == 0 || !call.write32(result, 0) ||
@@ -281,6 +250,15 @@ namespace {
             return;
         }
         call.set_return(result);
+    }
+
+    void return_offline_server_success(UserlandHleCall& call)
+    {
+        if (!is_offline_ui_client(call)) {
+            call.resume_original();
+            return;
+        }
+        return_server_success(call, call.argument(0));
     }
 
     void return_server_failure(UserlandHleCall& call, std::uint32_t result,
@@ -566,17 +544,11 @@ namespace {
 
 } // namespace
 
-void register_core_telephony_hle(UserlandHleRegistry& registry)
-{
-    const auto wifi_state = std::make_shared<WifiState>();
-    register_core_telephony_hle(registry, [wifi_state] { return wifi_state; });
-}
-
 void register_core_telephony_hle(UserlandHleRegistry& registry,
     WifiStateProvider wifi_state,
     std::function<void(const WifiSnapshot&, const WifiSnapshot&)>
         wifi_state_changed,
-    bool offline_transport)
+    bool offline_transport, DarwinVersion version)
 {
     for (const auto symbol : core_telephony_data_exports) {
         registry.register_guest_data_symbol(
@@ -614,6 +586,53 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         [offline_transport](UserlandHleCall& call) {
             if (offline_transport && is_offline_ui_client(call)) {
                 call.set_return(offline_springboard_registration_status);
+                return;
+            }
+            call.resume_original_persistently();
+        });
+
+    // On 1.x both notifications tear down and recreate the No Service view,
+    // even when the SIM and registration values are unchanged. Both values
+    // are fixed offline. Keep the initial controller check-in and direct
+    // refreshes (airplane mode passes nil) on their native paths.
+    if (offline_transport && version == DarwinGeneration::IphoneOs1) {
+        for (const auto selector :
+            { "_SIMStatusChanged:", "_serviceStatusChanged:" }) {
+            registry.register_objc_instance_method(
+                std::string { springboard_image }, "SBStatusBarController",
+                selector,
+                std::string { "-[SBStatusBarController " } + selector + "]",
+                [](UserlandHleCall& call) {
+                    if (call.argument(2) == 0) {
+                        call.resume_original_persistently();
+                        return;
+                    }
+                    call.set_return(0);
+                });
+        }
+    }
+
+    // An offline modem needs no radio dormancy assertion. Skip this radio-only
+    // policy so SpringBoard does not wait for CommCenter during launch or enter
+    // connection recovery when an unavailable assertion is reported.
+    registry.register_objc_instance_method(std::string { springboard_image },
+        "SBTelephonyManager", "setFastDormancySuspended:",
+        "-[SBTelephonyManager setFastDormancySuspended:]",
+        [offline_transport](UserlandHleCall& call) {
+            if (offline_transport) {
+                call.set_return(0);
+                return;
+            }
+            call.resume_original_persistently();
+        });
+    // The offline telephony backend needs no user identity module. Keep this
+    // policy query out of the same synchronous CommCenter recovery path.
+    registry.register_objc_instance_method(std::string { springboard_image },
+        "SBTelephonyManager", "needsUserIdentificationModule",
+        "-[SBTelephonyManager needsUserIdentificationModule]",
+        [offline_transport](UserlandHleCall& call) {
+            if (offline_transport) {
+                call.set_return(0);
                 return;
             }
             call.resume_original_persistently();
@@ -753,6 +772,20 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             static_cast<void>(call.write32(call.argument(3), 0));
             return_server_success(call, call.argument(0));
         });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyNextCallWithTypes",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // The type mask precedes the cursor and retained call output.
+            // An offline modem has no calls to enumerate.
+            static_cast<void>(call.write32(call.argument(3), 0));
+            static_cast<void>(call.write32(call.argument(4), 0));
+            return_server_success(call, call.argument(0));
+        },
+        UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals);
     for (const auto symbol : offline_scalar_queries) {
         registry.register_function(std::string { core_telephony_image },
             std::string { symbol }, [](UserlandHleCall& call) {
@@ -821,14 +854,29 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             call.set_return(0);
         });
 
+    const bool accelerated = registry.routine_policy() ==
+        UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration;
+    const bool force_offline = accelerated && offline_transport;
     registry.register_function(std::string { core_telephony_image },
-        "_CTRegistrationGetStatus", [](UserlandHleCall& call) {
-            return_firmware_object(call, "_kCTRegistrationStatusNotRegistered");
+        "_CTRegistrationGetStatus", [force_offline](UserlandHleCall& call) {
+            return_firmware_object(
+                call, "_kCTRegistrationStatusNotRegistered", force_offline);
         });
     registry.register_function(std::string { core_telephony_image },
-        "_CTRegistrationGetNetworkSelectionMode", [](UserlandHleCall& call) {
-            return_firmware_object(
-                call, "_kCTRegistrationNetworkSelectionModeDisabled");
+        "_CTRegistrationGetNetworkSelectionMode",
+        [force_offline](UserlandHleCall& call) {
+            return_firmware_object(call,
+                "_kCTRegistrationNetworkSelectionModeDisabled", force_offline);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "_CTRegistrationNetworkNeedReselect",
+        [offline_transport](UserlandHleCall& call) {
+            // 10A405 returns a boolean registration-property query. With no
+            // modem or selected cellular network, no reselection is pending.
+            if (offline_transport)
+                call.set_return(0U);
+            else
+                call.resume_original_persistently();
         });
     registry.register_function(std::string { core_telephony_image },
         "_CTSIMSupportGetSIMStatus",
@@ -839,6 +887,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             // replay/virtual transports continue through their native path.
             if (offline_transport) {
                 return_firmware_object(call, offline_sim_status_export, true);
+                return;
             }
             call.resume_original();
         });
@@ -850,7 +899,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     for (const auto symbol : offline_server_string_queries) {
         registry.register_function(std::string { core_telephony_image },
             std::string { symbol }, [offline_transport](UserlandHleCall& call) {
-                return_empty_server_string(call, offline_transport);
+                return_server_value(call, 0, offline_transport);
             });
     }
     registry.register_function(std::string { core_telephony_image },
@@ -868,6 +917,26 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 true);
         });
     registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetEmergencyCallStatus",
+        [offline_transport, version](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1) ||
+                !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean*. With an offline radio there
+            // is no active emergency call. iOS 7 treats ENODEV as a lost
+            // CommCenter connection and retries every second, relaying out
+            // the icon list even while a page transition is in progress.
+            const bool written = call.memory().write8(call.argument(2), 0);
+            if (version == DarwinGeneration::Ios7 && written) {
+                return_server_success(call, call.argument(0));
+                return;
+            }
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionGetEmergencyCallBackMode",
         [offline_transport](UserlandHleCall& call) {
             if (!offline_transport) {
@@ -883,6 +952,117 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 static_cast<void>(call.memory().write8(call.argument(2), 0));
             return_server_success(call, call.argument(0));
         });
+    if (force_offline) {
+        // 10A405 returns CTError indirectly in r0. Validate every required
+        // argument and commit both error words before writing any outputs.
+        const auto server_query = [&](const char* symbol, std::size_t last_argument,
+            auto write_outputs, std::uint32_t error = 0U,
+            UserlandHleRegistry::SymbolLookup lookup =
+                UserlandHleRegistry::SymbolLookup::Image) {
+            registry.register_function(std::string { core_telephony_image }, symbol,
+                [last_argument, write_outputs, error](UserlandHleCall& call) {
+                    const auto result = call.argument(0);
+                    if (!result ||
+                        !call.memory().accessible(result, 8U, MemoryPermission::Write)) {
+                        call.set_return(0);
+                        return;
+                    }
+                    // Arguments beyond r3 live on the guest stack, which
+                    // may alias the result or another output.
+                    std::array<std::uint32_t, 6> args { result };
+                    bool valid = true;
+                    for (std::size_t i = 1; valid && i <= last_argument; ++i) {
+                        args[i] = call.argument(i);
+                        valid = args[i] != 0;
+                    }
+                    const auto code = valid ? error : 22U;
+                    if (!call.write32(result, code ? 1U : 0U) ||
+                        !call.write32(result + 4U, code) ||
+                        (valid && !write_outputs(call, args))) {
+                        call.set_return(0);
+                        return;
+                    }
+                    call.set_return(result);
+                },
+                lookup);
+        };
+        // iOS 8 messaging clients make both queries synchronously at startup.
+        // With no carrier data context or SMS transport, neither MMS nor
+        // phone-number registration is available. The latter returns an
+        // indirect CTError and writes a single Boolean byte through r2.
+        if (version == DarwinGeneration::Ios8) {
+            registry.register_objc_instance_method(std::string { core_telephony_image },
+                "CTMessageCenter", "isMmsConfigured", "-[CTMessageCenter isMmsConfigured]",
+                [](UserlandHleCall& call) { call.set_return(0); });
+            server_query("__CTServerConnectionIsPhoneNumberRegistrationSupported", 2U,
+                [](UserlandHleCall& call, const auto& args) {
+                    return call.memory().write8(args[2], 0);
+                });
+        }
+        for (const auto symbol : {
+                 "__CTServerConnectionNetworkSelectionMenuAvailable",
+                 "__CTServerConnectionIsUserIdentityModuleRequired",
+                 "__CTServerConnectionGetCellularDataIsEnabled",
+                 "__CTServerConnectionGetResetCellularAccountSettingsIsAllowed",
+                 "__CTServerConnectionGetEnableOnlyHomeNetwork",
+             }) {
+            server_query(symbol, 2U, [](UserlandHleCall& call, const auto& args) {
+                return call.memory().write8(args[2], 0);
+            });
+        }
+        server_query("__CTServerConnectionGetVoiceMailAvailable", 5U,
+            [](UserlandHleCall& call, const auto& args) {
+                const auto available = args[2];
+                const auto has_count = args[3];
+                const auto count = args[4];
+                const auto status = args[5];
+                auto& memory = call.memory();
+                return memory.accessible(available, 1U, MemoryPermission::Write) &&
+                    memory.accessible(has_count, 1U, MemoryPermission::Write) &&
+                    memory.accessible(count, 4U, MemoryPermission::Write) &&
+                    memory.accessible(status, 4U, MemoryPermission::Write) &&
+                    memory.write8(available, 0) && memory.write8(has_count, 0) &&
+                    call.write32(count, 0) && call.write32(status, 0);
+            },
+            0U, UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals);
+        server_query("__CTServerConnectionGetRegistrationStatus", 2U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2],
+                    exported_object(call, "_kCTRegistrationStatusNotRegistered"));
+            });
+        for (const auto symbol : {
+                 "__CTServerConnectionCopyCellBroadcastAlertTypes",
+                 "__CTServerConnectionCopyCallManagementState",
+             }) {
+            server_query(symbol, 2U, [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2], 0);
+            });
+        }
+        server_query("__CTServerConnectionGetRegistrationCauseCode", 2U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2], 0xffffffffU);
+            });
+        server_query("__CTServerConnectionRegisterCallService", 4U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[4], 0);
+            },
+            equipment_info_unavailable_error);
+        server_query("__CTServerConnectionUnregisterCallService", 2U,
+            [](UserlandHleCall&, const auto&) { return true; });
+        for (const auto symbol : {
+                 "_CTCopyCallManagementState",
+                 "_CTRegistrationCopyLocalizedOperatorName",
+                 "_CTRegistrationCopySupportedDataRates",
+                 "_CTCellularDataPlanGetIsEnabled",
+                 "_CTRegistrationGetCellularDataIsEnabled",
+                 "_CTRegistrationGetInternationalDataAccessStatus",
+                 "_CTRegistrationGetCDMAInternationalRoaming",
+                 "_CTRegistrationIsCDMAInternationalRoamingSettingAllowed",
+             }) {
+            registry.register_function(std::string { core_telephony_image }, symbol,
+                [](UserlandHleCall& call) { call.set_return(0); });
+        }
+    }
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionCopySystemCapabilities",
         [offline_transport](UserlandHleCall& call) {
@@ -899,12 +1079,116 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             return_server_failure(call, call.argument(0), call.argument(2),
                 equipment_info_unavailable_error);
         });
-    // These queries require physical modem/SIM data. The offline transport
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyDataStatus",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // The packet-context identifier occupies argument 2; the retained
+            // status dictionary is returned through argument 3.
+            return_server_failure(call, call.argument(0), call.argument(3),
+                call.argument(1) && call.argument(3)
+                    ? equipment_info_unavailable_error
+                    : 22U);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionSetCampOnlyMode",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean: no offline modem to configure.
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionIsInHomeCountry",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean*: no offline carrier country.
+            static_cast<void>(call.memory().write8(call.argument(2), 0));
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetPacketContextCount",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1) ||
+                !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, int32_t*: preserve the native zero count
+            // when the offline modem cannot enumerate packet contexts.
+            return_server_failure(call, call.argument(0), call.argument(2),
+                equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetPacketContextActiveByServiceType",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2) ||
+                !call.argument(3) || !call.argument(4) ||
+                call.objc_string_argument(2) !=
+                    "kCTDataConnectionServiceTypeInternet") {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, service, Boolean*, int32_t*: no context.
+            static_cast<void>(call.memory().write8(call.argument(3), 0));
+            static_cast<void>(call.write32(call.argument(4), 0xffffffffU));
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyPacketContextInterfaceNameByServiceType",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // wifid queries the cellular interface before serving Wi-Fi clients.
+            // The service type is argument 2 and the retained CFString output
+            // is argument 3. An offline modem has no packet-context interface.
+            return_server_failure(call, call.argument(0), call.argument(3),
+                call.argument(1) && call.argument(2) && call.argument(3)
+                    ? equipment_info_unavailable_error
+                    : 22U);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyMobileSubscriberCountryCode",
+        [offline_transport, version](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // SpringBoard on 3.x and 4.x treats a failed locale lookup as a lost
+            // CommCenter connection. Each recovery refreshes the call UI,
+            // wakes the display and repeats the same lookup. An offline
+            // subscriber has no country code, but the query succeeded.
+            if ((version == DarwinGeneration::IphoneOs3 ||
+                    version == DarwinGeneration::Ios4) &&
+                call.image_loaded(springboard_image)) {
+                return_server_value(call, 0, offline_transport);
+                return;
+            }
+            return_server_failure(call, call.argument(0), call.argument(2),
+                equipment_info_unavailable_error);
+        });
+    // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
     // CommCenter. Let each native client handle the missing hardware result.
     for (const auto symbol : {
              "__CTServerConnectionCopyMobileEquipmentInfo",
+             "__CTServerConnectionCopyMobileSubscriberIdentity",
+             "__CTServerConnectionCopyBootloaderVersion",
              "__CTServerConnectionCopyAudioVocoderInfo",
+             "__CTServerConnectionGetCarrierEntitlements",
              "__CTServerConnectionCopyGid1",
              "__CTServerConnectionCopyGid2",
          }) {
@@ -938,11 +1222,11 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
              "__CTServerConnectionUnregisterForNotification",
          }) {
         registry.register_function(std::string { core_telephony_image }, symbol,
-            [](UserlandHleCall& call) { return_server_success(call); });
+            return_offline_server_success);
     }
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionSetCTMMode",
-        [](UserlandHleCall& call) { return_server_success(call); });
+        return_offline_server_success);
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionNetworkTimeUpdatesAllowed",
         [](UserlandHleCall& call) { return_server_boolean(call, false); });
@@ -951,7 +1235,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     // terminate the request at the user-space CoreTelephony boundary.
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionSelectNetwork",
-        [](UserlandHleCall& call) { return_server_success(call); });
+        return_offline_server_success);
 }
 
 } // namespace ilemu

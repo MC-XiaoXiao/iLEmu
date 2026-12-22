@@ -176,7 +176,7 @@ void kernel_network::sync_arm64_wifi_link_locked(
     KernelSharedState& shared, HostNetworkPolicy policy)
 {
     namespace net = darwin::network;
-    if (policy == HostNetworkPolicy::Isolated || !shared.arm64_wifi_state)
+    if (!uses_host_sockets(policy) || !shared.arm64_wifi_state)
         return;
 
     const auto radio = shared.arm64_wifi_state->snapshot();
@@ -1282,9 +1282,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
             socket->system_events.emplace(Arm64SocketDescription::SystemEvents {});
             socket->system_events->next_identifier = next;
             socket->system_events->filters.push_back({ next, { } });
-        } else if (ip && network_policy_ != HostNetworkPolicy::Isolated) {
-            const auto created =
-                HostSocket::create(network_policy_, family, type, protocol);
+        } else if (ip && uses_host_sockets(network_policy_)) {
+            const auto created = HostSocket::create(network_policy_, family, type, protocol,
+                network_policy_ == HostNetworkPolicy::Host
+                    ? shared_state_->arm64_wifi_state
+                    : nullptr);
             if (!created.socket)
                 return ReturnValue::failure(created.darwin_error);
             socket->host = created.socket;

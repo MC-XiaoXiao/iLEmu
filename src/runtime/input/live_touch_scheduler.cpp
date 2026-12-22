@@ -31,7 +31,10 @@ std::vector<TouchInput> LiveTouchScheduler::poll()
     std::vector<TouchInput> result;
     const auto now = std::chrono::steady_clock::now();
     while (!events_.empty() && events_.front().deadline <= now) {
-        result.push_back(events_.front().input);
+        const auto& event = events_.front();
+        auto input = event.input;
+        input.host_sample_time = event.deadline;
+        result.push_back(input);
         events_.pop_front();
     }
     return result;

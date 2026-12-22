@@ -30,9 +30,11 @@ public:
     // tasks several complete serial quanta merely to choose an execution mode.
     [[nodiscard]] std::optional<std::uint64_t> measurement_tick_limit(
         XnuThreadId thread) const;
+    // Zero preserves the configured CPU count for callers without a measured width.
     void observe(XnuThreadId thread, std::uint64_t ticks_consumed,
         std::uint64_t svc_calls, std::uint64_t host_execution_ns,
-        bool ran_parallel, bool translated_code = false);
+        bool ran_parallel, bool translated_code = false,
+        std::size_t parallel_lanes = 0U);
     void forget(XnuThreadId thread);
     void forget_process(std::uint32_t process_id);
 
@@ -47,6 +49,7 @@ private:
     struct Sample {
         std::uint64_t ticks { };
         std::uint64_t host_ns { };
+        std::size_t lanes { };
         std::uint8_t count { };
     };
 

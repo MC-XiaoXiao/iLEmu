@@ -17,24 +17,30 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
 #include <vector>
 #include "foundation/task_vm_events.hpp"
 #include "execution/exclusive_memory.hpp"
+#include "execution/native_memory.hpp"
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 
 #include "foundation/file_page_cache.hpp"
 #include "foundation/file_read_ahead.hpp"
+#include "foundation/firmware_routine.hpp"
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
+#include "foundation/native_tracked_pages.hpp"
 #include "foundation/vm_map.hpp"
 #include "foundation/shared_memory_identity.hpp"
+#include "foundation/shared_immutable_code.hpp"
 
 namespace ilemu {
+class NativeCanonicalArena;
 class FilePageTransform;
 
 class HostFilePager;
@@ -77,6 +83,7 @@ struct FileMappingBatchContext {
 class AddressSpace {
     struct ParallelView;
 public:
+    class ExecutionMemoryContext;
     using MappingRegion = VmMap::MappingRegion;
     static constexpr std::uint32_t page_size = guest_memory_page_size;
     static constexpr std::size_t page_count =
@@ -84,6 +91,28 @@ public:
 
     AddressSpace();
     ~AddressSpace();
+    // Set once before starting execution or compilation.
+    void set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache);
+    [[nodiscard]] const SharedImmutableCodeGuard* immutable_guard() const noexcept
+    {
+        return immutable_guard_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool immutable_domain_contains(std::uint32_t pc) const noexcept;
+    [[nodiscard]] bool verify_canonical_immutable_domain();
+    void disable_immutable_execution();
+    [[nodiscard]] bool immutable_debug_disabled() const noexcept { return immutable_debug_disabled_.load(); }
+
+    // The native runner checks this fixed image address on session startup.
+    void set_native_image_probe_address(std::uint32_t address);
+    // Strengthen the verified ARMv6 unlock store in the runner's RX copy.
+    // The firmware, checked reads and the software CPU keep the original STR.
+    void set_native_release_store(std::uint32_t entry,
+        const FirmwareRoutine& routine, std::uint32_t offset);
+    // A task with a potentially writable alias takes a serial native lease.
+    [[nodiscard]] bool native_has_writable_aliases() const noexcept
+    {
+        return native_has_writable_aliases_.load(std::memory_order_acquire);
+    }
 
     // Bind before execution. The task owns history across address-space
     // replacement; current actor scopes may charge a different task.
@@ -106,16 +135,17 @@ public:
     // Checked CPU callbacks call this before touching bytes. A false result
     // records a host page-in wait in the current FilePageFaultScope.
     [[nodiscard]] bool prepare_file_access(std::uint32_t address,
-        std::size_t size, MemoryPermission access);
+        std::size_t size, MemoryPermission access,
+        const ExecutionMemoryContext* context = nullptr);
 
     // Selects the synchronization policy before guest execution starts. The
     // physical single-core device runs all memory access on the scheduler
     // thread; multi-core sessions synchronize memory accesses. Direct JIT
     // access is available only inside a serialized exclusive scope.
     void set_parallel_access(bool enabled);
-    // A serialized execution slice can hold the memory lock once. Nested
-    // accesses on its own thread reuse that lock; other host readers retain
-    // ordinary exclusion. Parallel guest lanes must not use this scope.
+    // A guest lane running alone in this VM can hold the memory lock once.
+    // Nested accesses on that thread reuse the lock. Other address spaces
+    // can execute independently; shared writable backings use checked access.
     class ExclusiveAccess {
     public:
         explicit ExclusiveAccess(AddressSpace& memory);
@@ -153,8 +183,23 @@ public:
         std::optional<GuestMemoryGate::Lease> lease_;
         bool enabled_ { true };
     };
-    void suspend_parallel_access();
-    void resume_parallel_access();
+    // Borrowed only for the current JIT run, inside its access scopes. A
+    // null context on ordinary accesses always selects the live TLS scopes.
+    class ExecutionMemoryContext {
+    public:
+        explicit ExecutionMemoryContext(AddressSpace& memory) noexcept;
+        ExecutionMemoryContext(const ExecutionMemoryContext&) = delete;
+        ExecutionMemoryContext& operator=(const ExecutionMemoryContext&) = delete;
+    private:
+        friend class AddressSpace;
+        TaskVmEvents* actor_;
+        GuestMemoryGate::Lease* lease_;
+        ParallelAccess* parallel_;
+        bool exclusive_;
+        bool file_faults_;
+    };
+    void suspend_parallel_access(const ExecutionMemoryContext* context = nullptr);
+    void resume_parallel_access(const ExecutionMemoryContext* context = nullptr);
     void leave_parallel_access();
 
     // Resolve a mapped byte to its stable page owner and byte offset. Lazy
@@ -191,8 +236,30 @@ public:
     };
     [[nodiscard]] std::optional<InstructionPageView>
     instruction_page_view(std::uint32_t address);
+    // A resident RX snapshot whose instruction bytes cannot become writable
+    // through another mapping. Mapping/content changes revoke reads.
+    struct ImmutableExecutablePage {
+        std::shared_ptr<const GuestPageBacking> backing;
+        std::shared_ptr<const std::array<std::byte, page_size>> instruction_overlay;
+        std::span<const std::byte> bytes;
+        std::uint32_t base;
+        std::uint64_t generation;
+        mutable std::optional<ExecutableBackingIdentity> identity;
+        [[nodiscard]] std::optional<std::uint32_t> read32(
+            const AddressSpace& memory, std::uint32_t address) const noexcept;
+        [[nodiscard]] std::optional<ExecutableBackingIdentity> backing_identity(
+            const AddressSpace& memory, std::uint32_t address,
+            std::size_t size) const noexcept;
+    };
+    [[nodiscard]] std::optional<ImmutableExecutablePage>
+    pin_immutable_executable_page(std::uint32_t address) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
+    // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
+    // pages when this thread holds exclusive ownership of the address space.
+    // Returns nullptr whenever parallel lanes, observers, or disabled tables
+    // require checked exclusive memory callbacks.
+    [[nodiscard]] const std::uint8_t* jit_private_exclusive_bitmap();
     // Debug watchpoints can require every access to pass through callbacks.
     // Existing JITs retain a valid all-null table after this call.
     void disable_jit_page_table();
@@ -204,7 +271,8 @@ public:
     // Keep the touched pages on the checked-write path from that point onward;
     // otherwise a later ordinary store could bypass reservation invalidation
     // through an already compiled direct-write block.
-    void track_exclusive_access(std::uint32_t address, std::size_t size);
+    void track_exclusive_access(std::uint32_t address, std::size_t size,
+        const ExecutionMemoryContext* context = nullptr);
     // A serialized processor loses its local reservation at a real Guest
     // thread switch. Restore direct writes for pages that no longer need the
     // checked exclusive-monitor path; every other write restriction remains.
@@ -217,9 +285,18 @@ public:
 
     bool map(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, VmMappingAttributes attributes = {});
-    enum class AnonymousMappingMode { Exclusive, Replace };
+    enum class AnonymousMappingMode { Exclusive, Replace, Anywhere };
+    // Private host reservations are never made visible as guest VM mappings.
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end(
+        std::uint32_t address, std::uint32_t size) const;
+    [[nodiscard]] bool supports_native_anywhere_probe() const;
+    [[nodiscard]] bool supports_native_anywhere_search() const;
+    [[nodiscard]] std::optional<std::uint32_t> map_native_anonymous_anywhere(
+        std::uint32_t start, std::uint32_t size, MemoryPermission permissions,
+        VmMappingAttributes attributes = {});
     // Publish a fresh zero-fill mapping under one address-space lock. Replace
-    // retires old backing/JIT state; Exclusive rejects any existing mapping.
+    // retires old backing/JIT state. Anywhere also checks an existing runner
+    // before committing a free address chosen by the guest VM allocator.
     bool map_anonymous(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, AnonymousMappingMode mode,
         VmMappingAttributes attributes = {});
@@ -240,7 +317,9 @@ public:
     class RetiredMappings;
     // Flush shared data and revoke live pointers/leases before detaching VM
     // ownership. The returned object only releases already-retired storage.
-    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings();
+    enum class Retirement { Clear, Exec };
+    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings(
+        Retirement reason = Retirement::Clear);
     struct ProtectResult {
         bool succeeded { };
         bool protection_failure { };
@@ -283,8 +362,29 @@ public:
     // loaders continue to use the permission-bypassing copy_in APIs.
     [[nodiscard]] bool copy_to_user(std::uint32_t address,
         std::span<const std::byte> data, std::size_t* transferred = nullptr);
+    // HLE may replay a guest routine if a destination is unsuitable. Reject
+    // the entire store before changing bytes, including for overlapping moves.
+    [[nodiscard]] bool try_copy_to_private_data(
+        std::span<const CopyInOperation> operations);
+    // Return data-visible bytes without faulting in a file or reading a
+    // shared writable backing. Unmaterialized anonymous pages read as zero.
+    [[nodiscard]] std::optional<std::vector<std::byte>> try_read_private_data(
+        std::uint32_t address, std::size_t size);
+    // Stream between resident private pages eligible for direct JIT access.
+    // Preflight the full transfer and the optional single-page preceding
+    // store before writing bytes, so the caller can replay unsupported calls.
+    [[nodiscard]] bool try_move_private_data(std::uint32_t destination,
+        std::uint32_t source, std::uint32_t size,
+        const CopyInOperation& preceding_store);
+    [[nodiscard]] bool try_fill_private_data(std::uint32_t destination,
+        std::byte value, std::uint32_t size,
+        const CopyInOperation& preceding_store);
     [[nodiscard]] bool copy_out(
         std::uint32_t address, std::span<std::byte> data) const;
+    // Only a positive answer certifies a match. Missing and nonresident
+    // pages stay on the caller's ordinary checked read path.
+    [[nodiscard]] bool matches_resident_bytes(
+        std::uint32_t address, std::span<const std::byte> expected) const;
     // Installs page-aligned immutable file backing. A guest write automatically
     // detaches that page, providing MAP_PRIVATE/shared-region COW semantics.
     bool map_file(std::uint32_t address, std::uint32_t size,
@@ -338,11 +438,16 @@ public:
     bool map_shared_mapping(std::uint32_t address, const SharedMapping& mapping,
         PageMappingMode mode, VmInheritance inheritance);
 
-    // A mapping lease is created atomically with a shared-page mapping. Any
-    // guest unmap touching that range invalidates the token, so a later owner
-    // release cannot erase unrelated pages remapped at the same virtual
-    // address.
-    bool unmap_mapping_lease(std::uint64_t mapping_lease_token);
+    // Install and initialize private read/write memory under a mapping lease.
+    [[nodiscard]] std::uint64_t map_anonymous_with_lease(
+        std::uint32_t address, std::uint32_t size,
+        std::span<const std::byte> initial_data);
+    // Guest unmaps touching the range invalidate the lease. Copy data out
+    // only while the lease still owns the range, then remove the mapping.
+    [[nodiscard]] bool read_mapping_lease(std::uint64_t token,
+        std::uint32_t offset, std::span<std::byte> data);
+    bool unmap_mapping_lease(std::uint64_t mapping_lease_token,
+        std::span<std::byte> data = { });
     // Observe the same range invalidation protocol without owning an unmap.
     // A handle never retains an AddressSpace or calls it from its destructor.
     class MappingObservation {
@@ -355,27 +460,44 @@ public:
     private:
         friend class AddressSpace;
         std::shared_ptr<std::atomic_bool> live_;
+        std::uint64_t token_ { };
     };
     [[nodiscard]] MappingObservation observe_mapping(
         std::uint32_t address, std::size_t size);
+    // Clear a guest fast-path flag in the observed mapping when any of its
+    // source pages is remapped or protected. Publish under ExclusiveAccess.
+    void guard_readable_pages(const MappingObservation& mapping,
+        std::uint32_t flag, std::span<const std::uint32_t> page_bases);
+    // Claim a free RX page or append to the same observed mapping. The
+    // ownership check and privileged write share the address-space lock.
+    bool write_code_page(std::uint32_t address, std::span<const std::byte> code,
+        MappingObservation& owner);
     [[nodiscard]] std::optional<std::vector<std::byte>> read_bytes(
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::optional<std::string> read_c_string(
         std::uint32_t address, std::size_t maximum_size = 4096) const;
 
     [[nodiscard]] std::optional<std::uint8_t> read8(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint32_t> read32(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint64_t> read64(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
 
-    bool write8(std::uint32_t address, std::uint8_t value);
-    bool write16(std::uint32_t address, std::uint16_t value);
-    bool write32(std::uint32_t address, std::uint32_t value);
-    bool write64(std::uint32_t address, std::uint64_t value);
+    bool write8(std::uint32_t address, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write16(std::uint32_t address, std::uint16_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write32(std::uint32_t address, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write64(std::uint32_t address, std::uint64_t value,
+        const ExecutionMemoryContext* context = nullptr);
 
     [[nodiscard]] bool accessible(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
@@ -392,6 +514,18 @@ public:
     [[nodiscard]] std::optional<ExecutableBackingIdentity>
     executable_backing_identity(std::uint32_t address, std::size_t size,
         ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped) const;
+    struct ImmutableFileDataRange {
+        std::uint32_t offset;
+        std::uint32_t size;
+    };
+    // Validate sorted, disjoint data ranges against one immutable private RX
+    // file source. Fetch overlays do not change data. On privately changed
+    // pages compare only the requested bytes, allowing unrelated HLE patches.
+    // This neither faults cold pages nor hashes their mapping layout. Reuse a
+    // successful result only while executable_content_generation is unchanged.
+    [[nodiscard]] bool matches_immutable_file_data(std::uint32_t base,
+        std::span<const ImmutableFileDataRange> ranges,
+        const ImmutableFileView& source) const;
     // Monotonic, lock-free content/mapping stamp for cheap JIT probe validity.
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
@@ -430,17 +564,23 @@ public:
         const execution::ExclusiveReservation& reservation);
 
     bool compare_exchange8(
-        std::uint32_t address, std::uint8_t expected, std::uint8_t value);
+        std::uint32_t address, std::uint8_t expected, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange16(
-        std::uint32_t address, std::uint16_t expected, std::uint16_t value);
+        std::uint32_t address, std::uint16_t expected, std::uint16_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange32(
-        std::uint32_t address, std::uint32_t expected, std::uint32_t value);
+        std::uint32_t address, std::uint32_t expected, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange64(
-        std::uint32_t address, std::uint64_t expected, std::uint64_t value);
+        std::uint32_t address, std::uint64_t expected, std::uint64_t value,
+        const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] std::optional<std::uint8_t> exchange8(
-        std::uint32_t address, std::uint8_t value);
+        std::uint32_t address, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] std::optional<std::uint32_t> exchange32(
-        std::uint32_t address, std::uint32_t value);
+        std::uint32_t address, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
 
     [[nodiscard]] bool mapped(
         std::uint32_t address, std::size_t size = 1) const;
@@ -502,8 +642,16 @@ public:
     [[nodiscard]] std::unique_ptr<AddressSpace> clone() const;
 
 private:
+    friend class ExecutionMemory;
+    class NativeLease;
+    [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
+    acquire_native_memory(std::optional<MemoryFault>& fault);
+    [[nodiscard]] std::unique_ptr<execution::NativeSoftwareAssistLease>
+    acquire_native_software_assist();
     bool copy_in_batch_locked(std::span<const CopyInOperation> operations,
         bool guest_write);
+    void copy_resident_bytes_locked(
+        std::uint32_t address, std::span<std::byte> data) const;
     struct ParallelView {
         void clear();
         JitPageTableStorage reads;
@@ -517,10 +665,11 @@ private:
     std::unique_ptr<ParallelState> parallel_state_;
     static thread_local ParallelAccess* parallel_scope_;
     [[nodiscard]] ParallelAccess* parallel_scope() const noexcept;
-    void grant_parallel_page_locked(std::uint32_t address, bool writing);
+    void grant_parallel_page_locked(std::uint32_t address, bool writing,
+        const ExecutionMemoryContext* context);
     void invalidate_parallel_page_locked(std::uint32_t address);
     void clear_parallel_views_locked();
-    [[nodiscard]] std::uint8_t** parallel_table_locked(bool writing);
+    [[nodiscard]] std::uint8_t** parallel_table_locked(const ParallelAccess* scope, bool writing);
 
     struct Page {
         std::shared_ptr<GuestPageBacking> backing;
@@ -536,6 +685,9 @@ private:
         // detach.
         mutable bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
+        // Imported COW views can observe writes through an existing shared
+        // mapping until the first private store detaches their backing.
+        bool copy_may_observe_shared { };
     };
     struct FileMapping {
         std::uint64_t end { };
@@ -548,6 +700,13 @@ private:
         std::shared_ptr<const FilePageTransform> transform { };
         FileReadAhead read_ahead { };
     };
+    std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
+    std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
+    std::atomic<SharedImmutableCodeGuard*> immutable_guard_{};
+    std::atomic<bool> immutable_debug_disabled_{};
+    void observe_immutable_mapping_locked(std::uint32_t address, const FileMapping& mapping,
+        MemoryPermission permissions, const std::shared_ptr<const DyldSharedCache>& generation);
+    void immutable_change_locked(std::uint32_t first, std::uint64_t end, bool exclude = false);
     struct TrackedWriteRange {
         std::uint32_t begin { };
         std::uint64_t end { };
@@ -557,6 +716,8 @@ private:
         std::uint64_t end { };
         bool observation_only { };
         std::weak_ptr<std::atomic_bool> observation { };
+        std::uint32_t read_flag {};
+        std::vector<std::uint32_t> read_pages {};
     };
     static constexpr std::size_t page_lookup_chunk_size = 1024;
     static constexpr std::size_t page_lookup_chunk_count =
@@ -573,19 +734,29 @@ private:
 
     template <typename T>
     [[nodiscard]] std::optional<T> read_integer(
-        std::uint32_t address, MemoryPermission access) const;
-    template <typename T> bool write_integer(std::uint32_t address, T value);
+        std::uint32_t address, MemoryPermission access,
+        const ExecutionMemoryContext* context) const;
+    template <typename T> bool write_integer(std::uint32_t address, T value,
+        const ExecutionMemoryContext* context);
     struct ExclusiveAttempt {
         std::uint64_t key;
         bool accessible = false;
     };
     template <typename T, bool Reserved = false>
     bool compare_exchange_integer(std::uint32_t address, T expected, T value,
-        ExclusiveAttempt* attempt = nullptr);
+        ExclusiveAttempt* attempt = nullptr, const ExecutionMemoryContext* context = nullptr);
     template <typename T>
     [[nodiscard]] std::optional<T> exchange_integer(
-        std::uint32_t address, T value);
+        std::uint32_t address, T value, const ExecutionMemoryContext* context);
 
+    [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
+        std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
+        std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] bool try_write_leased_locked(
+        std::uint32_t address, std::span<const std::byte> bytes);
+    [[nodiscard]] bool try_direct_preceding_store_locked(
+        const CopyInOperation& store);
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
     [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const;
@@ -600,11 +771,19 @@ private:
     void unmap_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     std::shared_ptr<FileWritebackRequest> flush_shared_file_pages_locked(
         std::uint32_t address, std::uint64_t end, bool synchronous = false);
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end_locked(
+        std::uint32_t first, std::uint64_t end) const;
+    bool admit_native_mapping_locked(std::uint32_t first, std::uint64_t end);
     void map_range_locked(std::uint32_t address, std::uint64_t end,
         MemoryPermission permissions, VmMappingAttributes attributes);
     void unmap_range_locked(std::uint32_t address, std::uint64_t end,
         bool flush_shared_files = true);
+    [[nodiscard]] MappingObservation observe_mapping_locked(
+        std::uint32_t address, std::size_t size);
     void invalidate_mapping_leases_locked(
+        std::uint32_t address, std::uint64_t end);
+    void invalidate_read_guards_locked(std::uint32_t address, std::uint64_t end);
+    [[nodiscard]] std::uint64_t create_mapping_lease_locked(
         std::uint32_t address, std::uint64_t end);
     void privatize_range_locked(std::uint32_t address, std::uint64_t end);
     bool map_page_ranges(std::uint32_t address, std::uint32_t size,
@@ -622,6 +801,9 @@ private:
     void rebuild_page_lookup_locked();
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
+    [[nodiscard]] bool allows_direct_write_locked(std::uint32_t base,
+        const Page* page, std::uint8_t permissions, std::uint8_t translation,
+        bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
         JitPageRefresh refresh = JitPageRefresh::All);
     void refresh_jit_page_range_locked(
@@ -634,7 +816,7 @@ private:
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
         Page& page, bool* jit_eligibility_changed = nullptr,
-        bool guest_write = false);
+        bool guest_write = false, const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
@@ -650,6 +832,14 @@ private:
         std::uint32_t address, std::size_t size, Page& page);
     void mark_written_locked(std::uint32_t address, std::size_t size);
     void mark_written_batch_locked(std::span<const WrittenRange> ranges);
+    void note_canonical_page_change_locked(std::uint32_t base) const noexcept;
+    void note_canonical_range_change_locked(std::uint32_t first, std::uint64_t end) const noexcept;
+    void invalidate_canonical_validation_locked() const noexcept;
+    void advance_canonical_epoch_locked() const noexcept;
+    void mark_canonical_dirty_locked(std::uint32_t base) const noexcept;
+    void note_native_page_change_locked(std::uint32_t base) noexcept;
+    void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
+    void invalidate_native_mirrors_locked() const noexcept;
     void bump_executable_content_generation_locked() noexcept;
     void stamp_instruction_pages_locked(std::uint32_t, std::uint64_t end);
     void add_page_permissions_locked(
@@ -665,9 +855,10 @@ private:
     [[nodiscard]] ReadLock read_lock() const;
     [[nodiscard]] WriteLock write_lock();
     // Does not grant access to backing bytes or permission to revoke pointers.
-    [[nodiscard]] WriteLock metadata_lock() const;
+    [[nodiscard]] WriteLock metadata_lock(const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] WriteLock scalar_access_lock(
-        std::uint32_t address, std::size_t size, bool writing) const;
+        std::uint32_t address, std::size_t size, bool writing,
+        const ExecutionMemoryContext* context) const;
     static thread_local const ExclusiveAccess* exclusive_access_;
 
     // Checked accesses and mapping changes take exclusive ownership. Native
@@ -680,8 +871,15 @@ private:
     // COW replacement does not change residency. Never update per load/store.
     ResidentPageStatistics resident_pages_;
     void record_resident_page_locked();
+    [[nodiscard]] static TaskVmEvents* access_actor(const ExecutionMemoryContext* context) noexcept
+    {
+        return context ? context->actor_ : TaskVmEvents::current();
+    }
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
-        MemoryPermission access, bool execution = false);
+        MemoryPermission access, bool execution = false,
+        TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
+    void account_scalar_access_locked(std::uint32_t address, std::size_t size,
+        MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;
     // The emulated pmap is local to this address space. Fork shares VM
     // permission chunks and physical bytes, never installed translations.
@@ -710,6 +908,7 @@ private:
     std::unique_ptr<JitPageTableStorage> jit_instruction_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_read_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_write_page_table_;
+    std::unique_ptr<JitPageBitmapStorage> jit_private_exclusive_bitmap_;
     // Only pages with a live direct-write entry can need invalidation when a
     // physical backing becomes write-tracked in another address space.  Keep a
     // sparse index instead of rescanning every resident guest page at each
@@ -731,12 +930,20 @@ private:
     // counts avoid clustering the naturally page-aligned address keys.
     tsl::robin_pg_map<std::uint32_t, std::uint64_t>
         exclusive_write_tracked_pages_;
+    // Physical keys are granule aligned. Odd tokens identify a single
+    // serial monitor, including replacements on the very same granule.
+    struct PrivateReservation {
+        std::uint64_t token { }, physical { };
+        std::uint32_t address { };
+    } private_reservation_;
+    std::uint64_t private_sequence_ { };
     // Latest independent guard stamp per private granule. Retiring a stale
     // monitor must not remove a newer monitor's guard. Bounded by live slots.
     tsl::robin_pg_map<std::uint32_t, std::uint64_t> exclusive_guard_stamps_;
-    // Conservative membership: stale entries are harmless, but every backing
-    // of a guarded page must be present. Shared pixel stores can then reject
-    // unrelated reservations without scanning all virtual page markers.
+    // Conservative membership for guarded shared-writable backings. Private
+    // writes resolve their virtual page marker directly, without this index.
+    // Stale entries are harmless; shared stores use it to reject unrelated
+    // reservations without scanning all virtual page markers.
     struct BackingPointerHash {
         std::size_t operator()(const GuestPageBacking* backing) const noexcept;
     };
@@ -757,6 +964,30 @@ private:
     std::shared_ptr<HostFilePager> file_pager_;
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
+    NativeTrackedPages<page_size> native_write_tracked_pages_;
+    NativeTrackedPages<page_size> native_canonical_tracked_pages_;
+    // Physical reservation lookup can publish under a shared memory lock.
+    mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
+    mutable std::array<std::uint32_t, 128> native_canonical_changes_ {};
+    mutable std::atomic<unsigned> native_canonical_change_count_ {};
+    mutable std::atomic<bool> native_canonical_dirty_all_ { true };
+    std::uint64_t native_canonical_checked_epoch_ {};
+    std::optional<std::uint32_t> native_image_probe_address_;
+    struct NativeReleaseStore {
+        std::uint32_t entry;
+        std::uint32_t offset;
+        FirmwareRoutine routine;
+    };
+    std::optional<NativeReleaseStore> native_release_store_;
+    bool native_exec_after_worker_ = false;
+    bool native_layout_staging_exec_ = false;
+    std::atomic<bool> native_has_writable_aliases_ { };
+    std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
+    std::array<std::shared_ptr<NativeCanonicalArena>,
+        execution::native_canonical_arena_count> native_canonical_arenas_;
+    // Only in-place changes of FileMapping::needs_copy can change a file
+    // interval's canonical eligibility without replacing its resident page.
+    std::uint64_t native_file_copy_revision_ = 1;
 };
 
 } // namespace ilemu

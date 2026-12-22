@@ -1052,7 +1052,7 @@ Arm64WaitSources Arm64DarwinKernel::wait_sources() const
         sources.guest_io |= scan.tracks_guest_io;
         sources.notifications |= scan.tracks_notifications;
         sources.vnode |= scan.tracks_vnode;
-        sources.ports |= scan.mach_dependencies;
+        sources.ports.merge(scan.mach_dependencies);
     };
     for (const auto& [slot, wait] : kevent_waits_)
         watch(wait.queue.lock());

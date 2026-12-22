@@ -7,6 +7,7 @@
 #include "foundation/cpu.hpp"
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
+#include "graphics/camera_scanout.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/surface_store.hpp"
@@ -31,10 +32,36 @@ struct MobileFramebufferHle::NativeSubmission {
             std::shared_ptr<HostSurface> source;
             std::shared_ptr<SurfaceTransportLease> transport;
             HostRectangle source_rectangle, destination_rectangle, clip;
+            HostRotation rotation;
         };
         std::vector<Copy> copies;
         std::vector<HostRectangle> damage;
         std::uint32_t background { };
+        bool single_panel_layer { };
+        bool capture_overlay { };
+
+        bool opaque_panel(const HostRectangle& full) const
+        {
+            if (!single_panel_layer || copies.empty())
+                return false;
+            const auto& layer = copies.front();
+            if (layer.destination_rectangle != full ||
+                layer.source_rectangle != full)
+                return false;
+            // BGRA and ARGB1555 may be translucent. Even RGB555 can have
+            // newer native writes. Inspect only an authoritative CPU shadow
+            // on the ordered worker, never force a GPU readback or snapshot.
+            const auto mapping = layer.source->try_map_current_cpu(false);
+            if (!mapping)
+                return false;
+            const auto& frame = mapping->frame();
+            return frame.width == full.width && frame.height == full.height &&
+                   frame.pixels.size() ==
+                       static_cast<std::size_t>(full.width) * full.height &&
+                   std::ranges::all_of(frame.pixels, [](std::uint32_t pixel) {
+                       return (pixel >> 24U) == 255U;
+                   });
+        }
 
         bool execute() const
         {
@@ -42,7 +69,16 @@ struct MobileFramebufferHle::NativeSubmission {
             if (!encoder)
                 return false;
             const auto descriptor = target->descriptor();
-            const HostRectangle full { 0, 0, descriptor.width, descriptor.height };
+            const HostRectangle full { 0, 0, descriptor.width,
+                descriptor.height };
+            // Partial damage clips every ordinary draw. Replace preservation,
+            // clears and clipped blending together with one complete overwrite.
+            if (previous && opaque_panel(full)) {
+                return encoder->copy(copies.front().source, target, full, full,
+                           HostCompositeMode::Copy, 0xffU, HostFilter::Nearest,
+                           HostRotation::Identity) &&
+                       encoder->submit(PerfSubmitReason::Compositor);
+            }
             if (previous && !encoder->copy(previous, target, full, full,
                     HostCompositeMode::Copy, 0xffU, HostFilter::Nearest,
                     HostRotation::Identity))
@@ -50,21 +86,38 @@ struct MobileFramebufferHle::NativeSubmission {
             for (const auto rectangle : damage)
                 if (!encoder->fill(target, rectangle, background))
                     return false;
-            for (const auto& copy : copies)
-                if (!encoder->copy(copy.source, target, copy.source_rectangle,
-                        copy.destination_rectangle,
+            const auto& camera = target_lease->camera;
+            if (capture_overlay && !encoder->fill(camera->overlay, full, 0))
+                return false;
+            for (const auto& copy : copies) {
+                // A live camera always has full damage and exactly one
+                // bottom video plane. Save the graphics independently so
+                // the native panel can resample it between guest swaps.
+                const bool graphics = camera && &copy != &copies.front();
+                if (graphics && !capture_overlay)
+                    continue;
+                if (!encoder->copy(copy.source,
+                        graphics ? camera->overlay : target,
+                        copy.source_rectangle, copy.destination_rectangle,
                         HostCompositeMode::PremultipliedSourceOver, 0xffU,
-                        HostFilter::Nearest, HostRotation::Identity, copy.clip))
+                        HostFilter::Nearest, copy.rotation, copy.clip))
                     return false;
+            }
+            if (camera && camera->overlay &&
+                !encoder->copy(camera->overlay, target, full, full,
+                    HostCompositeMode::PremultipliedSourceOver))
+                return false;
             return encoder->submit(PerfSubmitReason::Compositor);
         }
     };
     std::shared_ptr<Work> work;
     std::shared_ptr<GraphicsCallLease> lease;
     std::shared_ptr<GlesWorkResult> result;
+    std::shared_ptr<GlesWorkResult> boot_readback;
     std::shared_ptr<DisplayState> display;
     std::map<std::uint32_t, SubmittedLayer> layers;
     std::uint64_t owner { };
+    bool has_visible_scanout { };
 };
 
 MobileFramebufferHle::SubmissionResult
@@ -109,6 +162,8 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         HostRectangle source_rectangle;
         HostRectangle destination_rectangle;
         std::uint64_t generation { };
+        HostRotation rotation { };
+        bool video { };
     };
     std::vector<PreparedLayer> prepared_layers;
     prepared_layers.reserve(layers_.size());
@@ -127,8 +182,10 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                 backing->provenance.producer_process_id, backing->width,
                 backing->height);
         }
-        const auto source =
-            surface_store_->host_surface(effective_state.surface_id);
+        const bool video = backing && surface_is_nv12(backing->pixel_format);
+        const auto source = video
+            ? surface_store_->video_scanout(call.memory(), state.surface_id)
+            : surface_store_->host_surface(state.surface_id);
         if (debug_submission) {
             std::string message =
                 "[mfb-debug] layer pid=" + std::to_string(call.process_id()) +
@@ -174,7 +231,8 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         // need their direct mapped writes imported before presentation.
         if (source && !source->work_succeeded())
             return SubmissionResult::Failed;
-        if (source && source->gpu_generation() <= source->cpu_generation() &&
+        if (source && !video &&
+            source->gpu_generation() <= source->cpu_generation() &&
             surface_store_->try_synchronize_from_guest(
                 call.memory(), effective_state.surface_id) !=
                 SurfaceStore::CpuImportResult::Completed) {
@@ -184,7 +242,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         const auto destination_rectangle =
             exact_rectangle(effective_state.destination);
         if (!backing ||
-            (backing->pixel_format != surface_pixel_format_bgra &&
+            (!video && backing->pixel_format != surface_pixel_format_bgra &&
                 !surface_is_packed_555(backing->pixel_format)) ||
             !source || !source_rectangle || !destination_rectangle ||
             static_cast<std::uint32_t>(source_rectangle->x) >
@@ -205,11 +263,26 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
             destination_rectangle->height > display_->height()) {
             return SubmissionResult::Failed;
         }
-        prepared_layers.push_back(
-            { layer, effective_state, source, *source_rectangle,
-                *destination_rectangle,
-                std::max(source->cpu_generation(), source->gpu_generation()) });
+        // QuartzCore submits portrait panel coordinates for a landscape
+        // drawable. The low flag bits give the clockwise quarter turns.
+        auto rotation = HostRotation::Identity;
+        if (source_rectangle->width == destination_rectangle->height &&
+            source_rectangle->height == destination_rectangle->width &&
+            source_rectangle->width != source_rectangle->height) {
+            if ((state.flags & 3U) == 1U)
+                rotation = HostRotation::Clockwise90;
+            else if ((state.flags & 3U) == 3U)
+                rotation = HostRotation::Clockwise270;
+        }
+        prepared_layers.push_back({ layer, effective_state, source,
+            *source_rectangle, *destination_rectangle,
+            std::max(source->cpu_generation(), source->gpu_generation()),
+            rotation, video });
     }
+    // The hardware video plane sits below the alpha-bearing graphics
+    // plane. Plane numbers identify hardware slots, not a painter's order.
+    std::stable_partition(prepared_layers.begin(), prepared_layers.end(),
+        [](const PreparedLayer& layer) { return layer.video; });
 
     if (debug_submission) {
         call.output().write(
@@ -367,6 +440,10 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                 }
                 add_damage(current->destination_rectangle);
             } else if (current->generation != submitted.generation) {
+                if (current->rotation != HostRotation::Identity) {
+                    add_damage(current->destination_rectangle);
+                    continue;
+                }
                 const auto source_damage =
                     current->source->damage_since(submitted.generation);
                 for (const auto rectangle : source_damage) {
@@ -396,11 +473,32 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         for (const auto& layer : prepared_layers)
             submitted_layers_.emplace(layer.order,
                 SubmittedLayer { layer.state, layer.source->key(), layer.generation });
+        if (display_->showing_boot_logo())
+            return SubmissionResult::Retained;
         publish_native_scanout(call);
         return SubmissionResult::Submitted;
     }
+    std::optional<CameraPreview> preview;
+#if defined(__ANDROID__)
+    if (!prepared_layers.empty() && prepared_layers.front().video &&
+        prepared_layers.front().rotation != HostRotation::FlipVertical &&
+        (prepared_layers.size() == 1 || !prepared_layers[1].video) &&
+        host_graphics_->native_presentation_available()) {
+        preview = surface_store_->camera_preview(
+            prepared_layers.front().state.surface_id);
+        if (preview && !preview->lease.expired())
+            damage.assign(1, full_display);
+        else
+            preview.reset();
+    }
+#endif
     const auto copy_capacity = prepared_layers.size() * damage.size();
+    const auto check_boot_handoff = display_->showing_boot_logo();
+    const auto scanout_bytes = check_boot_handoff
+        ? display_->geometry().pixel_count() * sizeof(std::uint32_t)
+        : 0U;
     const auto bytes = sizeof(NativeSubmission) + sizeof(NativeSubmission::Work) +
+                       scanout_bytes +
                        copy_capacity * sizeof(NativeSubmission::Work::Copy) +
                        damage.capacity() * sizeof(HostRectangle) +
                        prepared_layers.size() *
@@ -429,10 +527,61 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         return SubmissionResult::Failed;
     work->target_lease = make_host_surface_presentation_lease(
         work->target, composition_lifetime_);
-    if (scanout_contents_valid_) {
+#if defined(__ANDROID__)
+    if (prepared_layers.size() == 1 && !prepared_layers.front().video) {
+        const auto& panel = prepared_layers.front();
+        if (panel.rotation == HostRotation::Identity &&
+            panel.source_rectangle == full_display &&
+            panel.destination_rectangle == full_display) {
+            const auto camera = panel.source->camera_scanout();
+            if (camera && !camera->preview.lease.expired()) {
+                work->target_lease->camera = camera;
+                damage.assign(1, full_display);
+            }
+        }
+    }
+#endif
+    if (preview) {
+        const auto& video = prepared_layers.front();
+        const auto size = video.source->descriptor();
+        auto camera = std::make_shared<CameraScanout>(
+            CameraScanout { *preview, size.width, size.height,
+                video.source_rectangle, video.destination_rectangle,
+                video.rotation, background_argb_, { }, { } });
+        const auto previous = scanout_lease_ ? scanout_lease_->camera : nullptr;
+        // Reuse the frozen controls only while every graphics plane still
+        // has the same identity, geometry and content generation.
+        const bool unchanged =
+            previous && previous->overlay &&
+            submitted_layers_.size() == prepared_layers.size() &&
+            std::all_of(prepared_layers.begin() + 1, prepared_layers.end(),
+                [&](const PreparedLayer& layer) {
+                    const auto it = submitted_layers_.find(layer.order);
+                    return it != submitted_layers_.end() &&
+                           it->second.state == layer.state &&
+                           it->second.surface_key == layer.source->key() &&
+                           it->second.generation == layer.generation;
+                });
+        if (unchanged) {
+            camera->overlay = previous->overlay;
+            camera->overlay_lease = previous->overlay_lease;
+        } else {
+            camera->overlay = acquire_composition_surface();
+            if (!camera->overlay)
+                return SubmissionResult::Failed;
+            camera->overlay_lease = make_host_surface_presentation_lease(
+                camera->overlay, composition_lifetime_);
+            work->capture_overlay = true;
+        }
+        work->target_lease->camera = std::move(camera);
+    }
+    // Full damage starts by clearing every pixel. Only partial updates
+    // need to preserve the previously published scanout.
+    if (scanout_contents_valid_ && !(damage.size() == 1 && damage.front() == full_display)) {
         work->previous = scanout_surface_;
         work->previous_lease = scanout_lease_;
     }
+    work->single_panel_layer = prepared_layers.size() == 1;
     work->background = background_argb_;
     work->damage = std::move(damage);
     work->copies.reserve(copy_capacity);
@@ -446,8 +595,9 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                              layer.generation });
         for (const auto rectangle : work->damage) {
             if (const auto clip = intersection(rectangle, layer.destination_rectangle))
-                work->copies.push_back({ layer.source, transport,
-                    layer.source_rectangle, layer.destination_rectangle, *clip });
+                work->copies.push_back(
+                    { layer.source, transport, layer.source_rectangle,
+                        layer.destination_rectangle, *clip, layer.rotation });
         }
     }
     pending->result = enqueue_gles_surface_write(work->target,
@@ -471,26 +621,60 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
 void MobileFramebufferHle::await_native_layers(
     UserlandHleCall& call, std::shared_ptr<NativeSubmission> pending)
 {
-    const auto result = pending->result;
+    const auto result =
+        pending->boot_readback ? pending->boot_readback : pending->result;
     call.suspend_for_host([result] { return result->ready(); },
-        [this, pending](UserlandHleCall& resumed) {
+        [this, pending, result](UserlandHleCall& resumed) {
             try {
                 bool live = pending->lease == sync_lease_ &&
                             !pending->lease->cancelled && !pending->lease->consumed &&
                             pending->owner == composition_owner_ &&
                             pending->display == display_ &&
-                            pending->result->succeeded() && display_write_allowed(resumed);
+                            result->succeeded() && display_write_allowed(resumed);
                 for (const auto& [order, layer] : pending->layers) {
                     static_cast<void>(order);
                     const auto backing = surface_store_->find(layer.state.surface_id);
-                    const auto source = surface_store_->host_surface(layer.state.surface_id);
-                    live = live && backing && source && source->key() == layer.surface_key &&
+                    // Both regular and video scanout surfaces use the
+                    // publication key. A recycled transport ID is insufficient.
+                    live = live && backing &&
+                           layer.surface_key == HostSurfaceKey { 0,
+                               backing->provenance.publication_sequence } &&
                            application_surface_allowed(
                                backing->provenance.producer_process_id,
                                backing->provenance.publication_sequence);
                 }
                 if (!live) {
-                    finish_swap(resumed, pending->lease, false);
+                    finish_swap(
+                        resumed, pending->lease, SubmissionResult::Failed);
+                    return;
+                }
+                // BackBoard's setup swaps can have layers and still be entirely
+                // black. Inspect the finished composition while the logo owns
+                // the panel. Normal scanout stays on the GPU.
+                const auto boot_handoff = display_->showing_boot_logo();
+                if (boot_handoff && !pending->boot_readback) {
+                    pending->boot_readback = enqueue_gles_host_work(0,
+                        [pending](DisplayFrame&) {
+                            DisplayFrame scanout;
+                            auto& work = *pending->work;
+                            if (!work.renderer->read_surface(*work.target,
+                                    scanout,
+                                    PerfCpuMapReason::DeferredDisplayRead))
+                                return false;
+                            pending->has_visible_scanout =
+                                has_visible_content(scanout.pixels);
+                            return true;
+                        });
+                    if (pending->boot_readback) {
+                        pending->lease->result = pending->boot_readback;
+                        await_native_layers(resumed, pending);
+                    } else {
+                        resumed.suspend_for_host(
+                            [] { return gles_host_work_capacity(0); },
+                            [this, pending](UserlandHleCall& retry) {
+                                await_native_layers(retry, pending);
+                            });
+                    }
                     return;
                 }
                 scanout_surface_ = pending->work->target;
@@ -498,12 +682,17 @@ void MobileFramebufferHle::await_native_layers(
                 submitted_layers_ = std::move(pending->layers);
                 submitted_background_argb_ = pending->work->background;
                 scanout_contents_valid_ = true;
-                publish_native_scanout(resumed);
-                finish_swap(resumed, pending->lease, true);
+                const auto publish =
+                    !boot_handoff || pending->has_visible_scanout;
+                if (publish)
+                    publish_native_scanout(resumed);
+                finish_swap(resumed, pending->lease,
+                    publish ? SubmissionResult::Submitted
+                            : SubmissionResult::Retained);
             } catch (...) {
-                finish_swap(resumed, pending->lease, false);
+                finish_swap(resumed, pending->lease, SubmissionResult::Failed);
             }
-        }, result->sequence());
+        }, result->ticket());
 }
 
 void MobileFramebufferHle::publish_native_scanout(UserlandHleCall& call)

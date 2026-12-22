@@ -109,6 +109,8 @@ public:
             (address & static_cast<std::uint32_t>(kind - 1U)) != 0) {
             return false;
         }
+        for (std::size_t i = 0; i < selected->first->cpus->size(); ++i)
+            selected->first->cpus->cpu(i).set_debug_breakpoints_enabled(true);
         const auto key = std::pair { thread.process, address };
         if (const auto existing = breakpoints_.find(key);
             existing != breakpoints_.end()) {

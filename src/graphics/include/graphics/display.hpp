@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -23,7 +24,7 @@ namespace ilemu {
 class HostSurface;
 class HostSurfacePresentationLease;
 
-// CPU panel sinks use the same attenuation as the native black overlay pass.
+// CPU panel sinks use the same attenuation as the native fade to black.
 void apply_display_backlight(
     std::span<std::uint32_t> pixels, std::uint8_t level);
 
@@ -99,6 +100,13 @@ public:
     explicit DisplayState(DisplayGeometry geometry,
         std::chrono::nanoseconds nominal_period = { });
 
+    void set_nominal_period(std::chrono::nanoseconds period)
+    {
+        std::lock_guard lock { mutex_ };
+        nominal_period_ = period;
+    }
+    void set_boot_logo(std::vector<std::uint32_t> pixels);
+    [[nodiscard]] bool showing_boot_logo() const;
     void set_presenter(Presenter presenter);
     // Headless frame notifications avoid materializing pixels. Runs under the
     // display lock and must not reenter DisplayState.
@@ -112,10 +120,10 @@ public:
         std::uint32_t owner_process_id = 0,
         std::function<std::uint64_t()> content_revision_reader = { },
         std::shared_ptr<HostSurfacePresentationLease> presentation_lease = { });
-    // The framebuffer keeps its last scanout contents while the LCD is off.
-    // Presenters and snapshots expose a black panel until power is restored.
+    // Power and scanout are independent. A frame committed while dark can
+    // be revealed at wake, but the previous power cycle's frame cannot.
     void set_powered_on(bool powered_on);
-    void set_backlight_level(std::uint8_t level);
+    void set_backlight_level(std::uint8_t level, bool defer_refresh = false);
     void present(std::uint32_t owner_process_id = 0);
     // Detach content produced by an exited process and submit a safe black
     // boundary. Returns false when a newer process already owns the scanout.
@@ -130,11 +138,18 @@ public:
     [[nodiscard]] std::uint32_t content_owner_process_id() const;
     [[nodiscard]] bool powered_on() const;
     [[nodiscard]] std::uint8_t backlight_level() const;
+    // The panel timer may sample this under the kernel lock. Do not take
+    // the display lock in that order (the orientation resolver does the reverse).
+    [[nodiscard]] std::uint8_t submitted_backlight_level() const
+    {
+        return submitted_backlight_level_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] DisplayGeometry geometry() const { return geometry_; }
     [[nodiscard]] std::uint32_t width() const { return geometry_.width; }
     [[nodiscard]] std::uint32_t height() const { return geometry_.height; }
 
 private:
+    [[nodiscard]] DisplayFrame presentation_frame_locked();
     void refresh_surface_content_revision();
 
     DisplayGeometry geometry_;
@@ -152,9 +167,12 @@ private:
     OrientationResolver orientation_resolver_;
     std::uint64_t sequence_ { };
     std::uint64_t content_revision_ { };
+    bool showing_boot_logo_ { };
     bool powered_on_ { true };
     std::uint8_t backlight_level_ { 255 };
+    std::atomic<std::uint8_t> submitted_backlight_level_ { 255 };
     DisplayOrientation content_orientation_ { DisplayOrientation::Portrait };
+    bool scanout_ready_ { true };
 };
 
 } // namespace ilemu

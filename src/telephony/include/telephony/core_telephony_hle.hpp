@@ -10,6 +10,8 @@
 #include <functional>
 #include <memory>
 
+#include "foundation/darwin_version.hpp"
+
 namespace ilemu {
 
 class UserlandHleRegistry;
@@ -24,11 +26,10 @@ using WifiStateProvider = std::function<std::shared_ptr<WifiState>()>;
 // SIM-ready capability so stock SpringBoard does not manufacture a missing-
 // SIM modal from an intentionally absent modem. A replay/virtual transport
 // leaves the firmware's own SIM result untouched.
-void register_core_telephony_hle(UserlandHleRegistry& registry);
 void register_core_telephony_hle(UserlandHleRegistry& registry,
     WifiStateProvider wifi_state,
     std::function<void(const WifiSnapshot&, const WifiSnapshot&)>
         wifi_state_changed = { },
-    bool offline_transport = true);
+    bool offline_transport = true, DarwinVersion version = { });
 
 } // namespace ilemu

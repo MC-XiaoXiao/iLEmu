@@ -20,7 +20,7 @@ public:
     [[nodiscard]] static std::vector<std::uint32_t> load(
         const std::filesystem::path& path, DisplayGeometry panel);
     [[nodiscard]] static std::vector<std::uint32_t> placeholder(
-        DisplayGeometry panel);
+        DisplayGeometry panel, DisplayGeometry user_interface);
 };
 
 } // namespace ilemu

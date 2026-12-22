@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
+#include "execution/native_memory.hpp"
 #include "execution/run.hpp"
 #include <cstddef>
 #include <functional>
@@ -21,14 +22,23 @@ struct ExecutionMemoryPolicy {
 // Concurrent guest lanes must use AddressSpace parallel policy. Serialized
 // schedulers synchronize shared-write tracking before entering any executor.
 class ExecutionMemory final : public execution::InstructionSource,
-                              public execution::MemoryAccess {
+                              public execution::MemoryAccess,
+                              public execution::NativeMemory {
 public:
     ExecutionMemory(AddressSpace&, const ArmCpuModel&,
         ExecutionMemoryPolicy = { }, std::size_t maximum_views = 4096);
     ~ExecutionMemory() override;
+    [[nodiscard]] static std::optional<std::uint32_t>
+    native_runner_pid(const AddressSpace&);
     std::unique_ptr<execution::InstructionLease> acquire_code_lease(
         std::uint32_t pc, bool thumb) override;
     execution::MemoryAccess* data_memory() noexcept override { return this; }
+    execution::NativeMemory* native_memory() noexcept override { return this; }
+    std::unique_ptr<execution::NativeMemoryLease> acquire_native_memory() override;
+    std::unique_ptr<execution::NativeSoftwareAssistLease>
+    acquire_native_software_assist() override;
+    std::shared_ptr<const execution::CodeIdentity>
+    instruction_model_identity() const noexcept override;
     execution::ThumbArithmeticProfile
     thumb_arithmetic_profile() const noexcept override;
     execution::ThumbMemoryProfile thumb_memory_profile() const noexcept override;
@@ -51,6 +61,7 @@ public:
     std::uint64_t ticks_for_instruction(
         bool thumb, std::uint32_t address, std::uint32_t word) const override;
     execution::DirectMemory direct_memory() override;
+    bool try_write_leased(std::uint32_t, std::span<const std::byte>) override;
     std::unique_ptr<execution::ExclusiveMonitor> create_exclusive_monitor() override;
     execution::MemoryRead read(std::uint32_t, execution::AccessSize) override;
     std::optional<execution::MemoryFault> write(

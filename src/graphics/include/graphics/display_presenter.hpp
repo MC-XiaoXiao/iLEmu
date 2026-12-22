@@ -14,9 +14,10 @@
 #include <vector>
 
 #include "foundation/display_geometry.hpp"
-#include "graphics/gles_renderer.hpp"
 #include "foundation/system_button_input.hpp"
+#include "foundation/text_input.hpp"
 #include "foundation/touch_input.hpp"
+#include "graphics/gles_renderer.hpp"
 
 namespace ilemu {
 
@@ -31,7 +32,13 @@ public:
     vulkan_presenter_configuration() const = 0;
     virtual void set_host_graphics(
         std::shared_ptr<HostGraphicsDevice> graphics) = 0;
+    // Zero restores the frontend's nominal refresh interval.
+    virtual void set_measured_display_period(std::chrono::nanoseconds) { }
+    // A panel-synchronized source already paces its own submissions.
+    virtual void set_source_paced(bool) { }
     virtual void present(DisplayFrame frame) = 0;
+    // Direct admission can hand a frame to the presenter without an owner poll.
+    [[nodiscard]] virtual bool needs_event_pump_after_present() const { return true; }
     virtual void flush_presentation() = 0;
     // A Guest submission can arrive just before the scheduler enters its
     // interactive idle wait.  The scheduler must poll again before sleeping
@@ -41,11 +48,18 @@ public:
     [[nodiscard]] virtual std::uint64_t presented_frames() const = 0;
     // Returns false after the user closes the window.
     [[nodiscard]] virtual bool poll_events() = 0;
+    // An implemented wake must also interrupt a wait that is about to start.
+    [[nodiscard]] virtual bool supports_completion_wake() const noexcept
+    { return false; }
     virtual void wake_event_wait() noexcept { }
     // Blocks on the host event queue until an event or the supplied deadline.
     // The caller remains responsible for processing Guest deadlines.
     [[nodiscard]] virtual bool wait_for_event(
         std::chrono::nanoseconds timeout) = 0;
+    [[nodiscard]] virtual std::vector<TextInput> take_text_events()
+    {
+        return { };
+    }
     [[nodiscard]] virtual std::vector<TouchInput> take_touch_events() = 0;
     [[nodiscard]] virtual std::vector<SystemButtonInput>
     take_button_events() = 0;

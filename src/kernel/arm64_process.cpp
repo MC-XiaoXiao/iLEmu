@@ -476,13 +476,12 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
 
     try {
         auto kernel = std::make_unique<Arm64DarwinKernel>(child_memory, output_,
-            rootfs_, shared_state_, std::move(child), device_, &hfs_volumes_);
+            rootfs_, shared_state_, std::move(child), device_, &hfs_volumes_, network_policy_);
         {
             const std::lock_guard lock { shared_state_->mach_mutex };
             const auto& parent = shared_state_->processes.at(process_->pid);
             shared_state_->processes.at(child_pid).seatbelt_profile = parent.seatbelt_profile;
         }
-        kernel->set_host_network_policy(network_policy_);
         files.exchange_with(*kernel);
         return { std::move(kernel), 0 };
     } catch (...) {
@@ -704,7 +703,8 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 {
     working_directory_ = request.image.working_directory;
     const auto type = request.attributes.process_type;
-    process_->execution_policy->set_spawn_policy(type, XnuQosTier::Unspecified);
+    process_->execution_policy->set_spawn_policy(
+        type, XnuQosTier::Unspecified, shared_state_->darwin_version);
     if (shared_state_->darwin_version == DarwinGeneration::Ios7 &&
         (type == DarwinProcessType::App || type == DarwinProcessType::TalApp ||
             type == DarwinProcessType::InteractiveDaemon)) {

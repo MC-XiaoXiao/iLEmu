@@ -85,6 +85,12 @@ void record_springboard_lock_state(KernelSharedState& state, bool active);
 [[nodiscard]] std::optional<std::uint32_t> event_type(
     std::span<const std::byte> message);
 
+// Identify a firmware-forwarded touch on the live application route.
+// The caller holds mach_mutex. No host input sequence is synthesized.
+[[nodiscard]] bool forwarded_touch_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& message,
+    std::uint32_t destination, std::uint32_t receiver);
+
 // These functions observe launchd's ordinary bootstrap MIG traffic. The caller
 // must hold KernelSharedState::mach_mutex.
 void record_bootstrap_lookup_locked(KernelSharedState& state,
@@ -101,6 +107,10 @@ void record_bootstrap_registration_locked(
     std::uint32_t receiver_process_id = 0,
     SceneCoordinator* scenes = nullptr);
 
+// Thread-safe entry point for committed host text.
+[[nodiscard]] bool enqueue_text(KernelSharedState& state, std::string_view utf8,
+    SceneCoordinator* scenes = nullptr);
+
 // A complete Home Down/Up pair wakes a sleeping lock screen before touch.
 [[nodiscard]] EnqueueResult enqueue_system_button(KernelSharedState& state,
     const SystemButtonInput& input, std::uint64_t* input_sequence = nullptr);
@@ -108,11 +118,6 @@ void record_bootstrap_registration_locked(
 // Marks the first subsequent SpringBoard touch gesture as lock-screen unlock
 // input. Its service lookups are not foreground launch intents.
 void record_lock_wake_request(KernelSharedState& state);
-
-// Publishes the firmware event for the new physical ringer/silent switch
-// position. The switch value remains in the device-state provider.
-[[nodiscard]] EnqueueResult enqueue_ringer_switch_change(
-    KernelSharedState& state, bool active);
 
 // Re-evaluates the PID-bound foreground readiness rendezvous. Version adapters
 // can contribute a committed client scene, while flattened display stacks can

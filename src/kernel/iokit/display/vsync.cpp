@@ -35,20 +35,13 @@ namespace ilemu::kernel_iokit::display {
 namespace {
 
     namespace device_mig = xnu::mig::device;
+    using mach_support::read_little_word;
+    using mach_support::write_little_word;
 
     constexpr std::uint32_t mach_receive_invalid_data = 0x10004008U;
     constexpr std::uint32_t mig_reply_identifier_delta = 100;
     constexpr std::uint32_t reply_size = 36;
     constexpr std::uint32_t mobile_framebuffer_service_type = 0;
-
-    void write_word(
-        std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value)
-    {
-        for (std::size_t byte = 0; byte < sizeof(value); ++byte) {
-            bytes[offset + byte] = static_cast<std::byte>(value >> (byte * 8U));
-        }
-    }
-
     std::uint32_t write_simple_reply(AddressSpace& memory,
         std::uint32_t address, std::uint32_t local_port,
         std::uint32_t message_id, std::uint32_t result)
@@ -121,8 +114,18 @@ namespace {
                    message.display_vsync_registration_generation ==
                        registration_generation;
         });
-        if (messages.size() != old_size)
+        if (messages.size() == old_size)
+            return;
+        if (!state.io_object_generation) {
             state.note_mach_queue_topology_change_locked();
+            return;
+        }
+        state.note_mach_queue_topology_change_locked(notification_port);
+        if (const auto links = state.mach_port_set_links_by_member.find(notification_port);
+            links != state.mach_port_set_links_by_member.end()) {
+            for (const auto& link : links->second)
+                state.note_mach_queue_topology_change_locked(link.set_object);
+        }
     }
 
     namespace vsync = iokit_abi::display_vsync;
@@ -164,9 +167,17 @@ namespace {
             ((deadline % second) * arm64_counter_frequency + second - 1U) / second;
     }
 
+    std::uint64_t vsync_period(std::uint64_t period_ns, bool wide)
+    {
+        if (!wide)
+            return period_ns;
+        constexpr auto second = VirtualClock::nanoseconds_per_second;
+        return (period_ns * arm64_counter_frequency + second / 2U) / second;
+    }
+
     void refresh_queued_vsync_sample(KernelSharedState::MachMessage& message,
         const KernelSharedState::IOKitDisplayVSync& registration,
-        std::uint64_t frame_time)
+        std::uint64_t frame_time, std::uint64_t period_ns)
     {
         const VsyncWireLayout wire(registration.wide_notification);
         auto& bytes = message.bytes;
@@ -192,39 +203,45 @@ namespace {
         const auto sample = vsync_sample_time(frame_time, registration.wide_notification);
         if (sample <= previous)
             return;
-        write_word(bytes, wire.sample_offset, static_cast<std::uint32_t>(sample));
-        write_word(bytes, high_offset, static_cast<std::uint32_t>(sample >> 32U));
+        write_little_word(bytes, wire.sample_offset, static_cast<std::uint32_t>(sample));
+        write_little_word(bytes, high_offset, static_cast<std::uint32_t>(sample >> 32U));
+        const auto period = vsync_period(period_ns, registration.wide_notification);
+        write_little_word(bytes, high_offset + wire.slot_size,
+            static_cast<std::uint32_t>(period));
+        write_little_word(bytes, high_offset + 2U * wire.slot_size,
+            static_cast<std::uint32_t>(period >> 32U));
     }
 
     KernelSharedState::MachMessage make_vsync_message(
         std::uint32_t connection_object,
         const KernelSharedState::IOKitDisplayVSync& registration,
-        std::uint64_t deadline)
+        std::uint64_t frame_time, std::uint64_t period_ns)
     {
         using namespace iokit_abi::display_vsync;
         const VsyncWireLayout wire(registration.wide_notification);
 
         KernelSharedState::MachMessage message;
         message.bytes.resize(wire.message_size);
-        write_word(message.bytes, darwin::mig_wire::header_bits_offset,
+        write_little_word(message.bytes, darwin::mig_wire::header_bits_offset,
             darwin::mig_wire::message_bits(
                 darwin::mig_wire::disposition_copy_send));
-        write_word(message.bytes, darwin::mig_wire::header_size_offset,
+        write_little_word(message.bytes, darwin::mig_wire::header_size_offset,
             static_cast<std::uint32_t>(wire.message_size));
-        write_word(message.bytes, darwin::mig_wire::header_remote_port_offset,
+        write_little_word(message.bytes, darwin::mig_wire::header_remote_port_offset,
             registration.notification_port);
-        write_word(message.bytes, darwin::mig_wire::header_identifier_offset,
+        write_little_word(message.bytes,
+            darwin::mig_wire::header_identifier_offset,
             message_identifier);
-        write_word(message.bytes, notification_header_offset,
+        write_little_word(message.bytes, notification_header_offset,
             static_cast<std::uint32_t>(wire.completion_size));
-        write_word(message.bytes,
+        write_little_word(message.bytes,
             notification_header_offset + sizeof(std::uint32_t),
             async_completion_type);
         const auto write_slot = [&](std::size_t offset, std::uint64_t value) {
-            write_word(
+            write_little_word(
                 message.bytes, offset, static_cast<std::uint32_t>(value));
             if (registration.wide_notification) {
-                write_word(message.bytes, offset + sizeof(std::uint32_t),
+                write_little_word(message.bytes, offset + sizeof(std::uint32_t),
                     static_cast<std::uint32_t>(value >> 32U));
             }
         };
@@ -234,12 +251,11 @@ namespace {
                 registration.async_reference[index]);
         }
 
-        write_word(message.bytes, wire.completion_offset, iokit_abi::success);
+        write_little_word(message.bytes, wire.completion_offset, iokit_abi::success);
         // IOMobileFramebuffer combines pairs of low 32-bit words even on
         // LP64, where IOKit carries each word in a 64-bit argument slot.
-        const auto sample_time = vsync_sample_time(deadline, registration.wide_notification);
-        const auto period = registration.wide_notification
-            ? arm64_counter_frequency / refresh_rate_hz : period_absolute_time;
+        const auto sample_time = vsync_sample_time(frame_time, registration.wide_notification);
+        const auto period = vsync_period(period_ns, registration.wide_notification);
         const std::array arguments { static_cast<std::uint32_t>(
                                          registration.sequence),
             0U, static_cast<std::uint32_t>(sample_time),
@@ -432,14 +448,13 @@ std::optional<MethodResult> dispatch_connect_method_locked(
                       VsyncDisabled);
         if (vsync.enabled) {
             const auto now = state.clock.now();
-            const auto period = iokit_abi::display_vsync::period_absolute_time;
             // The LCD scan phase is independent of client registration.
             // Preserve a future pulse across the disable/enable pairs emitted
             // by GraphicsServices; repeatedly scheduling at now + period lets a
             // busy client chase the deadline forever and starves its animation
             // callback.
             if (!vsync.next_deadline || *vsync.next_deadline <= now) {
-                vsync.next_deadline = now - now % period + period;
+                vsync.next_deadline = state.next_panel_pulse(now);
             }
             index_vsync_deadline_locked(state, connection_object);
         }
@@ -648,6 +663,9 @@ void index_vsync_deadline_locked(
 
 void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
 {
+    if (state.iokit_display_vsync_deadlines.empty() ||
+        state.iokit_display_vsync_deadlines.begin()->first > deadline)
+        return;
     while (!state.iokit_display_vsync_deadlines.empty() &&
            state.iokit_display_vsync_deadlines.begin()->first <= deadline) {
         const auto indexed_deadline =
@@ -685,7 +703,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
         auto& queue = state.mach_queues[registration.notification_port];
         const auto pending = find_queued_vsync(queue, connection_object,
             registration.registration_generation);
-        const auto period = vsync::period_absolute_time;
+        const auto period = state.display_period_ns;
         // Sample the latest elapsed panel pulse in the clock domain used by
         // mach_absolute_time and animation begin times.
         const auto elapsed_periods = (deadline - indexed_deadline) / period;
@@ -696,7 +714,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
                 std::chrono::steady_clock::now();
             state.enqueue_mach_message_locked(registration.notification_port,
                 make_vsync_message(
-                    connection_object, registration, frame_time));
+                    connection_object, registration, frame_time, period));
             performance_counters().record_vsync_due(registration.owner_pid,
                 static_cast<std::uint32_t>(registration.async_reference
                         [iokit_abi::display_vsync::async_refcon_index]),
@@ -707,12 +725,25 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
         } else {
             // Preserve the queue position and message sequence while replacing
             // the sample with the latest elapsed pulse of this registration.
-            refresh_queued_vsync_sample(*pending, registration, frame_time);
+            refresh_queued_vsync_sample(*pending, registration, frame_time, period);
             performance_counters().record_display_vsync_coalesced();
         }
         registration.next_deadline = frame_time + period;
+        if (state.panel_phase) {
+            // Keep the delivered edge immutable. Slew the following interval
+            // toward the nearest observed edge within the accepted panel
+            // range. Identical frame times always produce identical deadlines.
+            const auto forward = (*state.panel_phase + period - frame_time % period) % period;
+            const auto interval = forward <= period / 2
+                ? std::min<std::uint64_t>(17'200'000, period + forward)
+                : std::max<std::uint64_t>(16'000'000, forward);
+            if (frame_time + interval > deadline)
+                registration.next_deadline = frame_time + interval;
+            state.display_anchor_ns = *registration.next_deadline;
+        }
         index_vsync_deadline_locked(state, connection_object);
     }
+    state.note_kernel_event_transition();
 }
 
 void open_connection_locked(KernelSharedState& state,

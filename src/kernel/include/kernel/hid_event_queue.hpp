@@ -13,11 +13,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -33,6 +36,7 @@ public:
         bool keyboard_events { };
         bool digitizer_events { true };
         ClientDelivery client_delivery { ClientDelivery::Callback };
+        std::uint32_t session_refcon { };
     };
     struct Observer {
         std::uint32_t process;
@@ -56,13 +60,20 @@ public:
     struct AmbientLight {
         std::uint32_t lux;
     };
+    struct Contact {
+        TouchInput input;
+        std::uint32_t identity;
+        // An unchanged contact is still in range at its reported position.
+        bool changed;
+        std::array<float, 2> origin { };
+        std::uint32_t index { 1U };
+    };
     struct Event {
         std::variant<TouchInput, KeyboardInput, Acceleration, AmbientLight>
             input;
         std::uint64_t timestamp;
-        std::uint32_t identity { 1U };
-        std::optional<std::array<float, 2>> contact_origin { };
         std::uint64_t input_sequence { };
+        std::vector<Contact> contacts { };
     };
     struct ObserverDelivery {
         Observer observer;
@@ -76,7 +87,9 @@ public:
         if (consumer.client_delivery == ClientDelivery::NativeQueues)
             observers_.clear();
         events_.clear();
-        contact_origin_.reset();
+        if (!has_digitizer_observer_locked())
+            active_contacts_.clear();
+        reset_native_touch_handoff_locked();
         refresh_pending_events_locked();
         receiver_generation_.fetch_add(1, std::memory_order_release);
     }
@@ -87,7 +100,7 @@ public:
         if (consumer_ && consumer_->process == process) {
             consumer_.reset();
             events_.clear();
-            contact_origin_.reset();
+            reset_native_touch_handoff_locked();
             changed = true;
         }
         const auto removed = std::erase_if(observers_, [process](const ObserverState& state) {
@@ -95,6 +108,7 @@ public:
         });
         if (changed || removed != 0U)
             receiver_generation_.fetch_add(1, std::memory_order_release);
+        reset_unobserved_contacts_locked();
         refresh_pending_events_locked();
     }
     void observe(Observer observer)
@@ -118,6 +132,7 @@ public:
         if (existing->observer.processor != observer.processor)
             existing->events.clear();
         existing->observer = observer;
+        reset_unobserved_contacts_locked();
         refresh_pending_events_locked();
         receiver_generation_.fetch_add(1, std::memory_order_release);
     }
@@ -130,6 +145,7 @@ public:
         });
         if (removed != 0U)
             receiver_generation_.fetch_add(1, std::memory_order_release);
+        reset_unobserved_contacts_locked();
         refresh_pending_events_locked();
     }
     [[nodiscard]] std::uint64_t receiver_generation_snapshot() const noexcept
@@ -141,38 +157,40 @@ public:
         std::lock_guard lock { mutex_ };
         return consumer_;
     }
-    [[nodiscard]] bool enqueue(Event event)
+    [[nodiscard]] bool enqueue(Event event, std::size_t* contact_count = nullptr)
     {
         std::lock_guard lock { mutex_ };
-        const auto touch = std::holds_alternative<TouchInput>(event.input);
+        const auto* touch = std::get_if<TouchInput>(&event.input);
         const auto primary =
             consumer_ && (!touch || consumer_->digitizer_events) &&
             (!std::holds_alternative<KeyboardInput>(event.input) ||
                              consumer_->keyboard_events);
-        const auto observed = std::any_of(observers_.begin(), observers_.end(),
-            [touch](const ObserverState& state) {
-                return touch && state.observer.digitizer_events;
-            });
+        const auto observed = touch && has_digitizer_observer_locked();
         if (!primary && !observed)
             return false;
-        if (const auto* contact = std::get_if<TouchInput>(&event.input)) {
-            if (contact->phase == TouchPhase::Down)
-                contact_origin_ = std::array { contact->x, contact->y };
-            event.contact_origin = contact_origin_;
-            if (contact->phase == TouchPhase::Up ||
-                contact->phase == TouchPhase::Cancel)
-                contact_origin_.reset();
-        }
-        if (primary)
-            append(events_, event);
         if (touch) {
+            snapshot_contacts_locked(event, *touch);
+            if (contact_count)
+                *contact_count = event.contacts.size();
             for (auto& state : observers_) {
                 if (state.observer.digitizer_events)
                     append(state.events, event);
             }
         }
+        if (primary)
+            append(events_, std::move(event));
         events_pending_.store(true, std::memory_order_release);
+        delivery_generation_.fetch_add(1, std::memory_order_release);
         return true;
+    }
+    [[nodiscard]] std::uint64_t delivery_generation_snapshot() const noexcept
+    {
+        return delivery_generation_.load(std::memory_order_acquire);
+    }
+    void redrive_pending(std::uint32_t process, std::size_t processor)
+    {
+        if (has_pending(process, processor))
+            delivery_generation_.fetch_add(1, std::memory_order_release);
     }
     [[nodiscard]] std::optional<Event> take(
         std::uint32_t process, std::size_t processor)
@@ -181,10 +199,40 @@ public:
         if (!consumer_ || consumer_->process != process ||
             consumer_->processor != processor || events_.empty())
             return std::nullopt;
-        auto event = events_.front();
+        prefer_recent_native_move_locked();
+        auto event = std::move(events_.front());
         events_.pop_front();
         refresh_pending_events_locked();
         return event;
+    }
+    void note_native_touch_handoff(std::uint32_t process, std::size_t processor,
+        const Event& event, bool delivered)
+    {
+        const auto* touch = std::get_if<TouchInput>(&event.input);
+        if (!touch)
+            return;
+        std::lock_guard lock { mutex_ };
+        if (!consumer_ || consumer_->process != process ||
+            consumer_->processor != processor ||
+            consumer_->client_delivery != ClientDelivery::NativeQueues)
+            return;
+        if (!delivered || event.contacts.size() != 1 ||
+            touch->phase != TouchPhase::Move) {
+            reset_native_touch_handoff_locked();
+            if (delivered && event.contacts.size() == 1 &&
+                touch->phase == TouchPhase::Down)
+                last_native_touch_handoff_ = event;
+            return;
+        }
+        if (!last_native_touch_handoff_ ||
+            last_native_touch_handoff_->contacts.front().identity !=
+                event.contacts.front().identity) {
+            reset_native_touch_handoff_locked();
+            return;
+        }
+        last_native_touch_handoff_ = event;
+        if (native_touch_moves_delivered_ < initial_native_move_count)
+            ++native_touch_moves_delivered_;
     }
     [[nodiscard]] std::optional<ObserverDelivery> take_observer(
         std::uint32_t process, std::size_t processor)
@@ -199,7 +247,7 @@ public:
         if (observer == observers_.end())
             return std::nullopt;
         ObserverDelivery delivery { observer->observer,
-            observer->events.front() };
+            std::move(observer->events.front()) };
         observer->events.pop_front();
         refresh_pending_events_locked();
         return delivery;
@@ -275,6 +323,140 @@ public:
     }
 
 private:
+    [[nodiscard]] bool has_digitizer_observer_locked() const
+    {
+        return std::any_of(observers_.begin(), observers_.end(),
+            [](const ObserverState& state) {
+                return state.observer.digitizer_events;
+            });
+    }
+
+    void reset_unobserved_contacts_locked()
+    {
+        if ((!consumer_ || !consumer_->digitizer_events) &&
+            !has_digitizer_observer_locked())
+            active_contacts_.clear();
+    }
+
+    [[nodiscard]] Contact new_contact_locked(const TouchInput& input)
+    {
+        // Finger indices are small reusable slots. Identities distinguish
+        // successive contacts that reuse the same slot.
+        std::uint32_t index = 1U;
+        while (std::any_of(active_contacts_.begin(), active_contacts_.end(),
+            [index](const Contact& contact) { return contact.index == index; }))
+            ++index;
+        do {
+            ++last_contact_identity_;
+        } while (last_contact_identity_ == 0U ||
+            std::any_of(active_contacts_.begin(), active_contacts_.end(),
+                [this](const Contact& contact) {
+                    return contact.identity == last_contact_identity_;
+                }));
+        return { input, last_contact_identity_, true, { input.x, input.y },
+            index };
+    }
+
+    void snapshot_contacts_locked(Event& event, const TouchInput& input)
+    {
+        auto found = std::find_if(active_contacts_.begin(), active_contacts_.end(),
+            [&input](const Contact& contact) {
+                return contact.input.contact_id == input.contact_id;
+            });
+        // A receiver can open while a finger is already on the display.
+        // Keep the identity from its first observed move through release.
+        if (found == active_contacts_.end()) {
+            active_contacts_.push_back(new_contact_locked(input));
+            found = active_contacts_.end() - 1;
+        }
+        found->input = input;
+        found->changed = true;
+        if (input.phase == TouchPhase::Down)
+            found->origin = { input.x, input.y };
+        event.contacts = active_contacts_;
+        if (input.phase == TouchPhase::Up || input.phase == TouchPhase::Cancel) {
+            active_contacts_.erase(found);
+        } else {
+            found->input.phase = TouchPhase::Move;
+            found->changed = false;
+        }
+    }
+
+    // Keep the initial report history until the primary native transport has
+    // handed off Down and two following moves. Raw handoff does not establish
+    // that a downstream gesture recognizer has transitioned state.
+    static constexpr unsigned initial_native_move_count = 2;
+
+    void reset_native_touch_handoff_locked()
+    {
+        last_native_touch_handoff_.reset();
+        native_touch_moves_delivered_ = 0;
+    }
+
+    // Compare a sample with the straight path between its neighbours at
+    // the original report time. All three events are from the same finger.
+    struct MoveCost {
+        bool turn;
+        double error_squared;
+        std::uint64_t span;
+
+        auto operator<=>(const MoveCost&) const = default;
+    };
+
+    static MoveCost move_cost(const Event& before, const Event& sample,
+        const Event& after)
+    {
+        const auto& a = std::get<TouchInput>(before.input);
+        const auto& b = std::get<TouchInput>(sample.input);
+        const auto& c = std::get<TouchInput>(after.input);
+        const auto dx = static_cast<double>(b.x) - a.x;
+        const auto dy = static_cast<double>(b.y) - a.y;
+        const auto sx = static_cast<double>(c.x) - b.x;
+        const auto sy = static_cast<double>(c.y) - b.y;
+        const auto dot = dx * sx + dy * sy;
+        const auto cross = dx * sy - dy * sx;
+        const bool timed = before.timestamp < sample.timestamp &&
+            sample.timestamp < after.timestamp;
+        const auto fraction = timed
+            ? static_cast<double>(sample.timestamp - before.timestamp) /
+                static_cast<double>(after.timestamp - before.timestamp)
+            : 0.5;
+        const auto x = dx - (dx + sx) * fraction;
+        const auto y = dy - (dy + sy) * fraction;
+        return { dot <= 0 || cross * cross > dot * dot / 16.0,
+            x * x + y * y, after.input_sequence - before.input_sequence };
+    }
+
+    void prefer_recent_native_move_locked()
+    {
+        if (native_touch_moves_delivered_ < initial_native_move_count)
+            return;
+        const auto& last = *last_native_touch_handoff_;
+        double path_error = 0;
+        while (events_.size() >= 3) {
+            const auto& first_event = events_[0];
+            if (first_event.contacts.size() != 1 ||
+                first_event.contacts.front().identity != last.contacts.front().identity ||
+                !compatible_moves(first_event, events_[1]) ||
+                !compatible_moves(first_event, events_[2]))
+                return;
+
+            // Keep two recent moves so a pan can continue after crossing its
+            // recognition threshold, even if Up is already queued. A
+            // rounded timestamp cannot establish the original velocity.
+            if (last.timestamp >= first_event.timestamp ||
+                first_event.timestamp >= events_[1].timestamp)
+                return;
+            const auto cost = move_cost(last, first_event, events_[1]);
+            // Each replacement moves the line from the last handoff by
+            // at most this distance over the previously skipped samples.
+            path_error += std::sqrt(cost.error_squared);
+            if (cost.turn || path_error > 0.5)
+                return;
+            events_.pop_front();
+        }
+    }
+
     void refresh_pending_events_locked()
     {
         events_pending_.store(!events_.empty() ||
@@ -282,21 +464,74 @@ private:
                 [](const ObserverState& state) { return !state.events.empty(); }),
             std::memory_order_release);
     }
-    static void append(std::deque<Event>& queue, const Event& event)
+    static void append(std::deque<Event>& queue, Event event)
     {
-        const auto* touch = std::get_if<TouchInput>(&event.input);
-        if (touch && touch->phase == TouchPhase::Move && !queue.empty()) {
-            const auto* previous = std::get_if<TouchInput>(&queue.back().input);
-            if (previous && previous->phase == TouchPhase::Move &&
-                queue.back().identity == event.identity) {
-                // A digitizer position supersedes an undelivered position of
-                // the same contact. Keep lifecycle edges and other event
-                // types ordered, including the final move before release.
-                queue.back() = event;
+        constexpr std::ptrdiff_t pending_move_limit = 4;
+        if (!queue.empty() && compatible_moves(queue.back(), event)) {
+            const auto& previous = std::get<TouchInput>(queue.back().input);
+            const auto& current = std::get<TouchInput>(event.input);
+            // Combine different fingers from one hardware sample. Two moves
+            // of the same finger can also share a rounded SDL timestamp.
+            if (current.host_sample_time &&
+                current.host_sample_time == previous.host_sample_time &&
+                std::none_of(queue.back().contacts.begin(), queue.back().contacts.end(),
+                    [&current](const Contact& contact) {
+                        return contact.changed &&
+                            contact.input.contact_id == current.contact_id;
+                    })) {
+                merge_move_changes(event, queue.back());
+                queue.back() = std::move(event);
                 return;
             }
         }
-        queue.push_back(event);
+        queue.push_back(std::move(event));
+        const auto& newest = queue.back();
+        if (queue.size() <= static_cast<std::size_t>(pending_move_limit) ||
+            newest.contacts.size() != 1 || !is_move(newest))
+            return;
+
+        const auto first = queue.end() - (pending_move_limit + 1);
+        if (!std::all_of(first, queue.end() - 1, [&newest](const Event& queued) {
+                return compatible_moves(queued, newest);
+            }))
+            return;
+
+        // Preserve the onset and endpoint. At the existing queue limit,
+        // drop the least disruptive interior point, preferring straight
+        // segments over turns even when reports are evenly spaced.
+        const auto cost = [](auto it) { return move_cost(it[-1], *it, it[1]); };
+        auto discard = first + 1;
+        auto least = cost(discard);
+        for (auto sample = discard + 1; sample != queue.end() - 1; ++sample) {
+            const auto candidate = cost(sample);
+            if (candidate < least) {
+                discard = sample;
+                least = candidate;
+            }
+        }
+        queue.erase(discard);
+    }
+
+    [[nodiscard]] static bool is_move(const Event& event)
+    {
+        const auto* touch = std::get_if<TouchInput>(&event.input);
+        return touch && touch->phase == TouchPhase::Move;
+    }
+
+    [[nodiscard]] static bool compatible_moves(const Event& first, const Event& second)
+    {
+        return is_move(first) && is_move(second) &&
+            std::equal(first.contacts.begin(), first.contacts.end(),
+                second.contacts.begin(), second.contacts.end(),
+                [](const Contact& left, const Contact& right) {
+                    return left.identity == right.identity;
+                });
+    }
+
+    static void merge_move_changes(Event& destination, const Event& source)
+    {
+        for (std::size_t i = 0; i < destination.contacts.size(); ++i)
+            destination.contacts[i].changed |= source.contacts[i].changed;
     }
 
     struct ObserverState {
@@ -307,10 +542,14 @@ private:
     std::optional<Consumer> consumer_;
     std::deque<Event> events_;
     std::vector<ObserverState> observers_;
-    std::optional<std::array<float, 2>> contact_origin_;
-    // Receiver configuration invalidates scheduler eligibility; queued input
-    // retains the existing receiver cadence without changing this revision.
+    std::vector<Contact> active_contacts_;
+    std::uint32_t last_contact_identity_ { };
+    std::optional<Event> last_native_touch_handoff_;
+    unsigned native_touch_moves_delivered_ { };
+    // Registration changes invalidate receiver identity. Queued reports and
+    // callback completions only need to revisit the registered receivers.
     std::atomic_uint64_t receiver_generation_ { 1 };
+    std::atomic_uint64_t delivery_generation_ { 0 };
     std::atomic_bool events_pending_ { false };
 };
 

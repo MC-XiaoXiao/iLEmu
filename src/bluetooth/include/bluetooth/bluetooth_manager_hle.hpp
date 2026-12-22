@@ -7,12 +7,15 @@
 
 #pragma once
 
+#include "foundation/darwin_version.hpp"
+
 namespace ilemu {
 
 class UserlandHleRegistry;
 
-// Reports the absence of a controller at MobileBluetooth's public session
-// boundary so guest clients can take their native offline path.
-void register_bluetooth_manager_hle(UserlandHleRegistry& registry);
+// Reports the absence of a controller at the MobileBluetooth session and
+// CoreBluetooth transport boundaries.
+void register_bluetooth_manager_hle(
+    UserlandHleRegistry& registry, DarwinVersion version);
 
 } // namespace ilemu

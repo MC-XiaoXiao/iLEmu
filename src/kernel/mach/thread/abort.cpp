@@ -32,6 +32,7 @@ bool CompatibilityKernel::abort_thread(
     if (kernel_entry_pending || has_pending_event_locked(processor) ||
         pending_waits_.contains(processor)) {
         pending_thread_aborts_.insert(processor);
+        invalidate_event_poll();
         if (!kernel_entry_pending)
             return complete_thread_abort(cpu);
     }

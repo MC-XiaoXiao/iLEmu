@@ -974,10 +974,10 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
 
     if (!refresh_level())
         return false;
-    destination.parameters[texture_min_filter] = texture.sampler.min_filter;
-    destination.parameters[texture_mag_filter] = texture.sampler.mag_filter;
-    destination.parameters[texture_wrap_s] = texture.sampler.wrap_s;
-    destination.parameters[texture_wrap_t] = texture.sampler.wrap_t;
+    destination.min_filter = texture.sampler.min_filter;
+    destination.mag_filter = texture.sampler.mag_filter;
+    destination.wrap_s = texture.sampler.wrap_s;
+    destination.wrap_t = texture.sampler.wrap_t;
     return true;
 }
 
@@ -1213,7 +1213,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         const auto* assigned = group.programs.uniform(context.program, uniform.name);
         const auto unit = assigned ? assigned->integer.value_or(0) : 0;
         if (uniform.size != 1 || unit < 0 ||
-            static_cast<std::size_t>(unit) >= draw.textures.size())
+            static_cast<std::size_t>(unit) >= draw.samplers.size())
             return set_error(context, invalid_operation);
         const auto index = static_cast<std::size_t>(unit);
         if (draw.textures[index] || std::ranges::find(draw.deferred_samples, index,
@@ -1491,7 +1491,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.blend_enabled = context.blend_enabled;
     raster.blend_source = context.blend_source;
     raster.blend_destination = context.blend_destination;
-    raster.blend_constant = context.blend_constant;
+    raster.blend_color = context.blend_constant;
     raster.color_mask = context.color_mask;
     raster.render_target_inverted_vertical = target->inverted_vertical;
     wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,

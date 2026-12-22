@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Implement the virtual JPEG device and guest encode requests.
+// Implement the virtual JPEG device and guest image requests.
 
 #pragma once
 
@@ -24,6 +24,8 @@ namespace kernel_iokit::jpeg {
     inline constexpr auto service_class = "AppleJPEGDriver";
 
     enum class Selector : std::uint32_t {
+        InitializeDecoder = 0,
+        DecodeSurface = 1,
         Initialize = 2,
         EncodeSurface = 3,
     };

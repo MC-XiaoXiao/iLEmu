@@ -20,7 +20,6 @@ namespace {
 
     namespace error = darwin::error;
     using bsd::Fsevent;
-    using bsd::FseventType;
     using bsd::FseventVnode;
     using bsd::FseventWatch;
     constexpr std::uint32_t clone_watch = 0x80187301U;
@@ -224,7 +223,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::copy_fsevents_locked(
 {
     std::vector<std::byte> bytes;
     if (watch.dropped) {
-        append(bytes, static_cast<std::uint32_t>(FseventType::EventsDropped));
+        append(bytes, static_cast<std::uint32_t>(bsd::FseventType::EventsDropped));
         append(bytes, 0U);
         append(bytes, event_done);
     }
@@ -281,7 +280,7 @@ void Arm64DarwinKernel::clear_fsevent_waits()
     fsevent_read_waits_.clear();
 }
 
-void Arm64DarwinKernel::publish_fsevent_locked(FseventType type,
+void Arm64DarwinKernel::publish_fsevent_locked(bsd::FseventType type,
     const hfs::Metadata& metadata, const hfs::Metadata* destination)
 {
     auto& watchers = shared_state_->fsevent_watchers;
@@ -326,7 +325,7 @@ void Arm64DarwinKernel::publish_fsevent_locked(FseventType type,
             event = std::make_shared<Fsevent>(Fsevent { type, pid(), ticks,
                 vnode(metadata), destination ? std::optional(vnode(*destination)) : std::nullopt });
         }
-        if (!watch->queue.empty() && type == FseventType::ContentModified) {
+        if (!watch->queue.empty() && type == bsd::FseventType::ContentModified) {
             auto& last = watch->queue.back();
             if (last.event->type == type && last.event->pid == event->pid &&
                 last.event->vnode.inode == event->vnode.inode &&
@@ -348,7 +347,7 @@ void Arm64DarwinKernel::publish_fsevent_locked(FseventType type,
         shared_state_->note_io_event_transition();
 }
 
-void Arm64DarwinKernel::publish_file_fsevent_locked(FseventType type,
+void Arm64DarwinKernel::publish_file_fsevent_locked(bsd::FseventType type,
     const std::filesystem::path& host, bool follow, int descriptor)
 {
     if (shared_state_->fsevent_watchers.empty())

@@ -5,7 +5,10 @@
 #include "foundation/cpu.hpp"
 #include "foundation/userland_hle.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -19,13 +22,14 @@ void UserlandHleCall::suspend_until(std::function<bool()> ready,
         throw std::logic_error { "invalid pending HLE continuation" };
     pending_ready_ = std::move(ready);
     pending_completion_ = std::move(completion);
-    pending_sequence_ = completion_sequence;
+    pending_ticket_.sequence = completion_sequence;
 }
 
 void UserlandHleCall::suspend_for_host(std::function<bool()> ready,
-    Continuation completion, std::uint64_t completion_sequence)
+    Continuation completion, HostCompletionTicket ticket)
 {
-    suspend_until(std::move(ready), std::move(completion), completion_sequence);
+    suspend_until(std::move(ready), std::move(completion));
+    pending_ticket_ = std::move(ticket);
     pending_host_continuation_ = true;
 }
 
@@ -52,8 +56,26 @@ bool UserlandHleRegistry::run_kernel_operation(Cpu& cpu,
 void UserlandHleRegistry::park_call(UserlandHleCall& call)
 {
     std::array<std::uint32_t, 16> arguments;
-    for (std::size_t i = 0; i < arguments.size(); ++i)
-        arguments[i] = call.argument(i);
+    if (call.saved_arguments_) {
+        arguments = *call.saved_arguments_;
+    } else {
+        // Snapshot the AAPCS stack arguments together. Keep the scalar path
+        // for partially mapped stacks so unreadable words still become zero
+        // independently, including at the end of the guest address space.
+        const auto& registers = call.cpu_.registers();
+        const auto prefix = call.prefix_argument_count_;
+        const auto count = 4U - prefix;
+        std::copy_n(registers.begin() + prefix, count, arguments.begin());
+        auto stack = std::as_writable_bytes(std::span { arguments }.subspan(count));
+        const auto sp = registers[13];
+        if (std::endian::native != std::endian::little ||
+            sp % AddressSpace::page_size > AddressSpace::page_size - stack.size() ||
+            !memory_.accessible(sp, stack.size(), MemoryPermission::Read) ||
+            !memory_.copy_out(sp, stack)) {
+            for (std::size_t i = count; i < arguments.size(); ++i)
+                arguments[i] = call.argument(i);
+        }
+    }
     const auto slot = call.cpu_.processor_id();
     pending_host_calls_.insert_or_assign(
         slot, PendingHostCall { call.process_id_, process_incarnation_,
@@ -61,10 +83,13 @@ void UserlandHleRegistry::park_call(UserlandHleCall& call)
                   call.cpu_.registers(), arguments, call.cpu_.cpsr(),
                   std::string { call.symbol_ }, call.prefix_argument_count_,
                   call.entry_address_, call.registration_id_,
-                  call.pending_sequence_, call.pending_host_continuation_ &&
+                  std::move(call.pending_ticket_), call.pending_host_continuation_ &&
                       call.return_boundary_ == UserlandHleCall::ReturnBoundary::LinkRegister,
-                  std::move(call.pending_ready_),
+                  call.pending_host_continuation_, std::move(call.pending_ready_),
                   std::move(call.pending_completion_), call.return_boundary_ });
+    // The serial completion owner installs a replacement wait directly.
+    if (pending_call_wake_ && !call.reparking_)
+        pending_call_wake_(slot);
     // Even an already completed ticket parks once. The next serial kernel
     // boundary observes its retained level state, so publication cannot race
     // the scheduler's subsequent Block transition and lose a wakeup.
@@ -87,6 +112,12 @@ bool UserlandHleRegistry::pending_host_continuation(std::size_t processor) const
     return pending != pending_host_calls_.end() && pending->second.host_continuation;
 }
 
+bool UserlandHleRegistry::pending_call_uses_host_wake(std::size_t processor) const
+{
+    const auto pending = pending_host_calls_.find(processor);
+    return pending != pending_host_calls_.end() && pending->second.host_wake;
+}
+
 bool UserlandHleRegistry::pending_call_ready(std::size_t processor) const
 {
     const auto pending = pending_host_calls_.find(processor);
@@ -99,23 +130,31 @@ std::optional<std::uint64_t> UserlandHleRegistry::pending_call_sequence(
     const auto found = pending_host_calls_.find(processor);
     if (found == pending_host_calls_.end())
         return std::nullopt;
-    return found->second.sequence;
+    return found->second.ticket.sequence;
 }
 
-bool UserlandHleRegistry::complete_pending_call(
-    Cpu& cpu, std::uint32_t process_id)
+HostCompletionTicket UserlandHleRegistry::pending_call_ticket(std::size_t processor) const
+{
+    const auto found = pending_host_calls_.find(processor);
+    return found == pending_host_calls_.end() ? HostCompletionTicket { } : found->second.ticket;
+}
+
+EventDelivery UserlandHleRegistry::complete_pending_call(
+    Cpu& cpu, std::uint32_t process_id, bool defer_siblings)
 {
     const auto slot = cpu.processor_id();
     const auto found = pending_host_calls_.find(slot);
-    if (found == pending_host_calls_.end() || !found->second.ready())
-        return false;
+    if (found == pending_host_calls_.end())
+        return EventDelivery::TopologyChanged;
+    if (!found->second.ready())
+        return EventDelivery::NegativeCached;
     auto pending = std::move(found->second);
     pending_host_calls_.erase(found); // one consumer, before any continuation
     if (pending.process_id != process_id ||
         pending.incarnation != process_incarnation_ ||
         pending.mapping_generation != mapping_generation_ ||
         pending.thread_generation != host_call_thread_generations_[slot])
-        return false;
+        return EventDelivery::TopologyChanged;
     cpu.registers() = pending.registers;
     cpu.set_cpsr(pending.cpsr);
     cpu.clear_halt();
@@ -125,15 +164,21 @@ bool UserlandHleRegistry::complete_pending_call(
     call.entry_address_ = pending.entry_address;
     call.registration_id_ = pending.registration_id;
     call.return_boundary_ = pending.return_boundary;
+    call.reparking_ = defer_siblings;
     pending.completion(call);
     const bool completed = !call.pending_ready_;
     if (!finish_call(call))
         throw std::runtime_error { "cannot resume pending HLE return path" };
-    return completed;
+    // A completion may release another parked call without a new host edge.
+    if (!defer_siblings && pending_call_wake_)
+        for (const auto& [other, sibling] : pending_host_calls_)
+            if (other != slot && sibling.ready())
+                pending_call_wake_(other);
+    return completed ? EventDelivery::CompletedRunnable : EventDelivery::AdvancedReparked;
 }
 
 void UserlandHleRegistry::register_call_gate(
-    std::string suffix, std::function<void(UserlandHleCall&, Handler)> gate)
+    std::string suffix, std::function<void(UserlandHleCall&, const Handler&)> gate)
 {
     call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
 }

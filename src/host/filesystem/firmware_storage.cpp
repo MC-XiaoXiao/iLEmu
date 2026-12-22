@@ -72,7 +72,7 @@ namespace {
             offset < static_cast<std::size_t>(received);) {
             const std::string name { names.data() + offset };
             offset += name.size() + 1;
-            if (!name.starts_with("user."))
+            if (!FirmwareStorage::preserve_attribute(name))
                 continue;
             const auto size = read(name.c_str(), nullptr, 0);
             if (size < 0)
@@ -94,6 +94,8 @@ namespace {
             if (!name.starts_with("user.") ||
                 name.find('\0') != std::string::npos)
                 throw std::runtime_error("invalid firmware attribute name");
+            if (!FirmwareStorage::preserve_attribute(name))
+                continue;
             const auto written = descriptor >= 0
                                      ? ::fsetxattr(descriptor, name.c_str(),
                                            value.data(), value.size(), 0)
@@ -173,13 +175,19 @@ void FirmwareStorage::normalize(
     if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))
         throw std::runtime_error(
             "unsupported firmware file type: " + path.string());
+    // Already prepared inodes retain their guest mode. Other attributes
+    // only need to be read when applying an update or migrating permissions.
+    const auto normalized_mode = S_ISDIR(info.st_mode) ? 0700U : 0600U;
+    if (values.empty() && (info.st_mode & 07777U) == normalized_mode &&
+        ::fgetxattr(descriptor, "user.hfsfuse.record.file_mode", nullptr, 0) >= 0)
+        return;
     try {
         const auto existing = read_attributes(path, descriptor);
         for (const auto& [name, value] : existing)
             values.try_emplace(name, value);
         numeric(values, "file_mode", info.st_mode);
-        const auto mode = S_ISDIR(info.st_mode) ? 0700U : 0600U;
-        if ((info.st_mode & 07777U) != mode && ::fchmod(descriptor, mode) != 0)
+        if ((info.st_mode & 07777U) != normalized_mode &&
+            ::fchmod(descriptor, normalized_mode) != 0)
             throw std::system_error(
                 errno, std::generic_category(), path.string());
         for (const auto& [name, value] : existing) {
@@ -201,10 +209,14 @@ void FirmwareStorage::prepare(const std::filesystem::path& root)
         return;
     for (const auto& child : std::filesystem::directory_iterator(root)) {
         try {
-            const auto info = host_status(child.path());
-            if (S_ISDIR(info.st_mode))
+            // Type observers reuse the iterator's cached type when available.
+            // Exclude symlinks first, before observers that follow their target.
+            // normalize() still validates the pinned inode and migrates modes.
+            if (child.is_symlink())
+                continue;
+            if (child.is_directory())
                 prepare(child.path());
-            else if (S_ISREG(info.st_mode))
+            else if (child.is_regular_file())
                 normalize(child.path());
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::no_such_file_or_directory)

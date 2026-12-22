@@ -12,6 +12,7 @@
 #include "foundation/shared_memory_identity.hpp"
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,8 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,6 +41,7 @@ inline constexpr std::uint32_t guest_memory_page_size = 4096;
 inline constexpr std::uint32_t guest_exclusive_granule_size = 64;
 inline constexpr std::size_t guest_file_read_batch_pages = 32;
 using GuestPageBytes = std::array<std::byte, guest_memory_page_size>;
+class NativeCanonicalSlot;
 
 // Runtime-only identity of the host file object and metadata generation
 // observed while its descriptor was opened. ContentIdentity alone is
@@ -66,11 +70,10 @@ using GuestFileGeneration = RuntimeBackingGeneration;
 [[nodiscard]] std::optional<GuestFileGeneration> file_descriptor_generation(int descriptor);
 
 // Cross-process immutable backing for a validated file generation. The
-// backing file is content-addressed and opened read-only, then mapped with
-// MAP_SHARED so independent emulator processes fault the same host page-cache
-// pages instead of allocating one heap snapshot per process. The lease keeps
-// the backing pathname alive until every process using it has released its
-// mapping; stale leases are reclaimed after a crashed process exits.
+// backing file is content-addressed and opened read-only, then mapped through
+// the OS page cache so emulator processes share clean host pages. The lease
+// keeps the backing pathname alive until every process using it has released
+// its mapping; stale leases are reclaimed after a crashed process exits.
 class ImmutableFileView {
 public:
     ~ImmutableFileView();
@@ -154,14 +157,42 @@ struct GuestFileMutationEvent {
     bool dirty_subtree { };
 };
 
+// Socket and vnode subscriptions share one ID space. Zero means untracked.
+inline std::uint32_t allocate_io_object_id() noexcept
+{
+    static std::atomic_uint32_t next { 1 };
+    auto id = next.fetch_add(1, std::memory_order_relaxed);
+    while (!id)
+        id = next.fetch_add(1, std::memory_order_relaxed);
+    return id;
+}
+
+struct VnodeWatchHandle {
+    const std::uint32_t io_object_id { allocate_io_object_id() };
+    // Zero explicitly invalidates a snapshot until the next stat.
+    std::atomic_uint64_t revision { };
+    // Written under the registry lock. Each observer compares its own revision.
+    struct Changes {
+        std::uint64_t write { }, extend { }, attrib { }, removed { }, renamed { };
+    } changes;
+};
+
 // One emulator-wide view of pathname generations. A pathname is only a lookup
 // key: mappings retain their own GuestFileBacking and therefore keep an old
 // vnode/generation alive after replacement or unlink. Mutations advance the
 // revision even when coarse host timestamps do not change.
 class GuestFileGenerationRegistry {
 public:
+    void set_watch_notifier(std::function<void(std::uint32_t)> notify);
+    [[nodiscard]] std::shared_ptr<const VnodeWatchHandle> acquire_watch(
+        const std::string& normalized_path, GuestFileGenerationSnapshot& initial);
+    [[nodiscard]] static std::string normalize_watch_path(
+        const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot observe(
         const std::filesystem::path& path);
+    [[nodiscard]] GuestFileGenerationSnapshot observe_watch(
+        const std::string& normalized_path, const std::filesystem::path& path,
+        const VnodeWatchHandle* handle, VnodeWatchHandle::Changes& changes);
     [[nodiscard]] GuestFileGenerationSnapshot publish(
         const std::filesystem::path& path, GuestFileMutationKind mutation);
     [[nodiscard]] GuestFileGenerationSnapshot publish_descriptor(
@@ -181,6 +212,10 @@ public:
     [[nodiscard]] std::vector<GuestFileMutationEvent> take_mutations(
         std::size_t maximum_events);
     [[nodiscard]] std::size_t pending_mutation_count() const;
+    [[nodiscard]] bool mutations_pending() const noexcept
+    {
+        return mutations_pending_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::optional<GuestFileGenerationSnapshot> current(
         const std::filesystem::path& path) const;
     [[nodiscard]] std::size_t tracked_path_count() const;
@@ -197,8 +232,10 @@ private:
     struct Entry {
         GuestFileGenerationSnapshot snapshot;
         std::list<std::string>::iterator lru_position;
+        bool needs_reobserve { };
+        std::weak_ptr<VnodeWatchHandle> watch;
     };
-    using EntryMap = std::map<std::string, Entry>;
+    using EntryMap = std::map<std::string, Entry, std::less<>>;
     using VnodeIdentity = std::pair<std::uint64_t, std::uint64_t>;
     struct EntryPathLess {
         bool operator()(EntryMap::iterator left, EntryMap::iterator right) const
@@ -216,19 +253,28 @@ private:
         std::optional<GuestFileGeneration> generation,
         GuestFileMutationKind mutation, bool force_revision,
         std::optional<ContentIdentity> content_identity = std::nullopt);
+    [[nodiscard]] GuestFileGenerationSnapshot record_normalized(
+        const std::string& normalized_path,
+        std::optional<GuestFileGeneration> generation,
+        GuestFileMutationKind mutation, bool force_revision,
+        std::optional<ContentIdentity> content_identity = std::nullopt);
     [[nodiscard]] GuestFileGenerationSnapshot observe_normalized(
         std::string normalized_path, const GuestFileGeneration& generation);
     [[nodiscard]] GuestFileGenerationSnapshot record_descriptor(
         const std::filesystem::path& path,
         const GuestFileGeneration& generation, GuestFileMutationKind mutation,
         std::optional<ContentIdentity> content_identity = std::nullopt);
-    [[nodiscard]] std::map<std::string, Entry>::iterator ensure_entry_locked(
+    [[nodiscard]] EntryMap::iterator ensure_entry_locked(
         const std::string& normalized_path);
-    void touch_entry_locked(std::map<std::string, Entry>::iterator iterator);
-    void erase_entry_locked(std::map<std::string, Entry>::iterator iterator);
+    void touch_entry_locked(EntryMap::iterator iterator);
+    void erase_entry_locked(EntryMap::iterator iterator);
     void set_snapshot_locked(EntryMap::iterator iterator,
         GuestFileGenerationSnapshot snapshot);
-    void erase_subtree_entries_locked(const std::string& normalized_path);
+    void invalidate_watch_locked(Entry& entry);
+    void erase_subtree_entries_locked(const std::string& normalized_path,
+        GuestFileMutationKind mutation);
+    std::function<void(std::uint32_t)> notify_watch_;
+    std::atomic_bool mutations_pending_ { };
     void evict_entries_locked();
     void enqueue_mutation_locked(
         const std::string& normalized_path, GuestFileMutationKind mutation);
@@ -392,10 +438,22 @@ private:
 };
 
 struct GuestPageBacking {
-    // Preserve vector and cache-line alignment in shared allocations.
-    alignas(64) mutable GuestPageBytes bytes { };
+private:
+    using ByteView = std::span<const std::byte, guest_memory_page_size>;
+    // Preserve vector and cache-line alignment for owned storage.
+    struct alignas(64) OwnedBytes {
+        GuestPageBytes bytes;
+    };
+    struct BorrowedBytes {
+        ByteView bytes;
+        std::shared_ptr<GuestFileBacking> file;
+        std::uint64_t file_offset;
+    };
 
+public:
     GuestPageBacking();
+    explicit GuestPageBacking(std::shared_ptr<NativeCanonicalSlot>);
+    explicit GuestPageBacking(BorrowedBytes source);
     ~GuestPageBacking();
     GuestPageBacking(const GuestPageBacking& other);
     GuestPageBacking& operator=(const GuestPageBacking&) = delete;
@@ -403,6 +461,39 @@ struct GuestPageBacking {
     // Includes unmapped cache entries and other sessions, so this is an
     // upper bound on the resident backing count of any single session.
     [[nodiscard]] static std::size_t live_count() noexcept;
+    // ARM64's direct page tables use one pointer type for read and write
+    // entries. File-cached pages are installed read-only and detached before
+    // a store. Other consumers use bytes() for a const view.
+    class PageBytes {
+    public:
+        explicit PageBytes(GuestPageBacking& page) : page_ { page } { }
+        [[nodiscard]] ByteView operator()() const noexcept
+        {
+            return ByteView { page_.bytes_, guest_memory_page_size };
+        }
+        [[nodiscard]] const std::byte* data() const noexcept { return page_.bytes_; }
+        [[nodiscard]] std::byte* data() noexcept
+        {
+            return const_cast<std::byte*>(page_.bytes_);
+        }
+        auto begin() { return page_.writable_bytes().begin(); }
+        auto end() { return page_.writable_bytes().end(); }
+        auto begin() const { return operator()().begin(); }
+        auto end() const { return operator()().end(); }
+        auto size() const noexcept { return guest_memory_page_size; }
+        void fill(std::byte value) { page_.writable_bytes().fill(value); }
+        std::byte& operator[](std::size_t i) { return page_.writable_bytes()[i]; }
+        const std::byte& operator[](std::size_t i) const { return page_.bytes_[i]; }
+
+    private:
+        GuestPageBacking& page_;
+    };
+    PageBytes bytes { *this };
+    [[nodiscard]] GuestPageBytes copy_bytes() const;
+    [[nodiscard]] const std::shared_ptr<NativeCanonicalSlot>& native_slot() const noexcept
+    {
+        return native_slot_;
+    }
 
     // The initial reservation seed uniquely names this physical storage and
     // stays fixed when individual exclusive granules are invalidated. Reading
@@ -457,6 +548,8 @@ struct GuestPageBacking {
     [[nodiscard]] std::uint64_t shared_write_generation() const;
     void enable_shared_execution_tracking();
     [[nodiscard]] static std::uint64_t shared_execution_generation() noexcept;
+    [[nodiscard]] std::shared_ptr<const std::atomic<std::uint64_t>>
+    pin_shared_write_generation();
     void mark_shared_write();
     // A firmware synchronization boundary can publish a completed range of
     // direct Guest writes once, without keeping every individual store on the
@@ -486,12 +579,31 @@ struct GuestPageBacking {
     [[nodiscard]] std::shared_ptr<GuestFileIoState> writeback_io_state() const;
 
 private:
+    friend class AddressSpace;
     friend class FilePageCache;
     friend class FileMappingPreparation;
     friend class SharedFileWriteback;
     friend class FilePageRead;
     friend class PreparedFilePages;
 
+    [[nodiscard]] bool has_immutable_bytes() const noexcept
+    {
+        return !owned_bytes_ && !native_slot_;
+    }
+    [[nodiscard]] GuestPageBytes& writable_bytes() const noexcept
+    {
+        assert(!has_immutable_bytes());
+        if (owned_bytes_)
+            return owned_bytes_->bytes;
+        return *native_bytes_;
+    }
+
+    std::unique_ptr<OwnedBytes> owned_bytes_;
+    std::shared_ptr<NativeCanonicalSlot> native_slot_;
+    GuestPageBytes* native_bytes_ = nullptr;
+    // Direct JIT reads use a stable address. file_writeback_ pins any mapped
+    // bytes for the backing's lifetime.
+    const std::byte* const bytes_;
     mutable std::mutex mutex_;
     mutable std::shared_mutex instruction_mutex_;
     mutable std::shared_ptr<GuestFileBacking> file_backing_;
@@ -512,9 +624,15 @@ private:
     bool has_file_source_ { };
     bool reflects_file_writes_ { };
     bool shared_vnode_ { };
+    // A published weak owner token must survive the next private write.
+    std::atomic<bool> shared_identity_published_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
+    // The observer owns only the token; it cannot make a COW backing look
+    // shared. The backing owns its token for the whole publication lifetime.
+    std::shared_ptr<std::atomic<std::uint64_t>> shared_write_token_;
+    std::atomic<std::atomic<std::uint64_t>*> shared_write_token_ptr_ { };
     std::shared_ptr<GuestSurfaceWriteTracker> surface_tracker_owner_;
     std::atomic<GuestSurfaceWriteTracker*> surface_tracker_ { };
 };
@@ -569,6 +687,10 @@ struct SharedFileIdentityResult {
 [[nodiscard]] SharedFileIdentityResult shared_file_identity(
     const std::filesystem::path& path,
     std::optional<std::uint64_t> generation_revision = std::nullopt);
+// Probe without reading the file. Parsers already have a cold-path read
+// and can hash those bytes directly on a miss.
+[[nodiscard]] std::optional<ContentIdentity> cached_file_identity(
+    const std::filesystem::path& path, const GuestFileGeneration& generation);
 void seed_shared_file_identity(const std::filesystem::path& path,
     const GuestFileGeneration& generation,
     const ContentIdentity& content_identity,
@@ -687,6 +809,11 @@ public:
         std::uint64_t file_offset, std::uint32_t byte_count,
         bool shared_vnode = false);
 
+    // Pin an already materialized private cache entry without waiting for
+    // the cache or a page-in. A miss never allocates or reads file data.
+    [[nodiscard]] std::shared_ptr<GuestPageBacking> try_resident_private_page(
+        const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count);
+
     // Probe a cold range without allocating placeholder pages on a guest lane.
     [[nodiscard]] bool needs_file_read(
         const std::shared_ptr<GuestFileBacking>& mapping,
@@ -705,6 +832,10 @@ public:
     [[nodiscard]] bool flush_shared_vnode(int file_descriptor,
         std::uint64_t begin = 0, std::uint64_t end = UINT64_MAX, bool synchronous = false);
     void reflect_shared_vnode_truncate(int file_descriptor, std::uint64_t size);
+
+    // At the serialized VM boundary, invalidate detached reads and discard
+    // resident bytes beyond the new EOF before the vnode can grow again.
+    void reflect_truncate(const GuestFileGeneration& generation);
 
     [[nodiscard]] std::size_t page_count() const;
     [[nodiscard]] FilePageCacheStats stats() const;
@@ -744,12 +875,21 @@ private:
         bool derived_immutable { };
         bool immutable_data_only { };
 
-        [[nodiscard]] bool operator<(const Key& other) const;
+        friend bool operator==(const Key&, const Key&) = default;
     };
 
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept;
+    };
+
+    struct PageRecord;
+    // Rehash preserves pointers to entries. Move a node between the two
+    // lists without copying the pathname or looking up the victim again.
+    using PageList = std::list<std::pair<const Key, PageRecord>*>;
     struct PageRecord {
         std::shared_ptr<GuestPageBacking> page;
-        std::list<Key>::iterator lru_position;
+        std::weak_ptr<GuestPageBacking> backing;
+        PageList::iterator position;
     };
 
     struct MutablePageKey {
@@ -765,7 +905,6 @@ private:
         std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode);
     void insert_page_locked(const Key& key, std::shared_ptr<GuestPageBacking> page);
     void maintain_pages_locked();
-    void touch_locked(std::map<Key, PageRecord>::iterator iterator);
     void erase_path_locked(const std::string& path);
     void touch_identity_locked(
         std::map<std::string, Identity>::iterator iterator);
@@ -783,13 +922,11 @@ private:
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
-    std::map<Key, PageRecord> pages_;
-    std::list<Key> lru_;
-    // Eviction releases ownership, but another address space may still map
-    // this exact generation. Reuse that physical page instead of duplicating
-    // it for every process whose working set exceeds the strong-cache limit.
-    std::map<Key, std::weak_ptr<GuestPageBacking>> evicted_pages_;
-    std::size_t evictions_since_prune_ { };
+    std::unordered_map<Key, PageRecord, KeyHash> pages_;
+    PageList lru_;
+    // Eviction drops only our strong reference. A live mapping can still
+    // supply the original physical page for this exact generation.
+    PageList evicted_;
     std::multimap<MutablePageKey, std::weak_ptr<GuestPageBacking>>
         mutable_pages_;
     std::size_t mutable_page_insertions_since_prune_ { };

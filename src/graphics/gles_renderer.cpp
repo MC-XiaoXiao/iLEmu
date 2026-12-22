@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,7 +37,56 @@ std::optional<std::uint32_t> GlesDepth24Attachment::quantize(float depth)
         static_cast<double>(std::clamp(depth, 0.0F, 1.0F)) * maximum_sample));
 }
 
+template <class T>
+void GlesAttachmentPixels<T>::prepare(std::uint32_t width, std::uint32_t height,
+    const std::shared_ptr<const std::vector<Clear>>& clears)
+{
+    const auto size = static_cast<std::size_t>(width) * height;
+    if (pixels.size() != size) {
+        pixels.assign(size, std::is_same_v<T, float> ? T { 1 } : T { });
+        generation = 0;
+    }
+    if (!clears)
+        return;
+    for (const auto& clear : *clears) {
+        if (clear.generation <= generation)
+            continue;
+        const auto [x, y, w, h] =
+            clear.scissor.value_or(std::array<std::int32_t, 4> { 0, 0,
+                static_cast<std::int32_t>(width),
+                static_cast<std::int32_t>(height) });
+        const auto left = std::max(x, 0), bottom = std::max(y, 0);
+        const auto right =
+            std::min<std::int64_t>(std::int64_t { x } + w, width);
+        const auto top = std::min<std::int64_t>(std::int64_t { y } + h, height);
+        for (auto row = bottom; row < top && right > left; ++row) {
+            auto* begin =
+                pixels.data() + static_cast<std::size_t>(row) * width + left;
+            if constexpr (std::is_same_v<T, float>)
+                std::fill_n(
+                    begin, right - left, std::clamp(clear.value, 0.0F, 1.0F));
+            else {
+                for (auto* pixel = begin; pixel != begin + (right - left);
+                    ++pixel)
+                    *pixel = static_cast<T>(
+                        (*pixel & ~clear.mask) | (clear.value & clear.mask));
+            }
+        }
+        generation = clear.generation;
+    }
+}
+
+template struct GlesAttachmentPixels<float>;
+template struct GlesAttachmentPixels<std::uint8_t>;
+
 namespace {
+
+    template <class T> struct ReferenceBuffer {
+        GlesAttachmentPixels<T> storage;
+        std::uint64_t owner { };
+    };
+
+
 
     class ReferenceDepth24 final : public GlesDepth24Attachment {
     public:
@@ -147,7 +198,49 @@ namespace {
             const GlesRasterState& state) override
         {
             static_cast<void>(target);
-            return GlesSoftwareRasterizer::draw(frame, vertices, mode, state);
+            const bool use_depth = state.depth.attachment && state.depth.test;
+            const bool use_stencil =
+                state.stencil_identity && state.stencil_test;
+            if (!use_depth && !use_stencil)
+                return GlesSoftwareRasterizer::draw(frame, vertices, mode, state);
+            if (frame.width == 0 || frame.height == 0 ||
+                frame.pixels.size() !=
+                    static_cast<std::size_t>(frame.width) * frame.height) {
+                return false;
+            }
+            std::lock_guard lock { depth_mutex_ };
+            std::span<float> depth;
+            std::span<std::uint8_t> stencil;
+            if (use_depth) {
+                const auto [entry, inserted] =
+                    depth_buffers_.try_emplace(state.depth.attachment);
+                if (inserted)
+                    discard_expired_depth();
+                entry->second.owner = state.resource_owner;
+                auto& storage = state.depth.storage ? *state.depth.storage
+                                                    : entry->second.storage;
+                storage.prepare(frame.width, frame.height, state.depth.clears);
+                depth = storage.pixels;
+            }
+            if (use_stencil) {
+                const auto [entry, inserted] =
+                    stencil_buffers_.try_emplace(state.stencil_identity);
+                if (inserted)
+                    discard_expired_depth();
+                entry->second.owner = state.resource_owner;
+                auto& storage = state.stencil_storage ? *state.stencil_storage
+                                                      : entry->second.storage;
+                auto clears = state.stencil_clears;
+                if (!clears && state.stencil_generation)
+                    clears = std::make_shared<std::vector<GlesStencilClear>>(
+                        1, GlesStencilClear { state.stencil_generation,
+                               state.stencil_clear, state.stencil_clear_mask,
+                               state.stencil_clear_scissor });
+                storage.prepare(frame.width, frame.height, clears);
+                stencil = storage.pixels;
+            }
+            return GlesSoftwareRasterizer::draw(
+                frame, vertices, mode, state, depth, stencil);
         }
 
         bool synchronize(DisplayFrame& frame, GlesRenderTargetKey target,
@@ -184,12 +277,20 @@ namespace {
         bool release(std::span<const GlesRenderTargetKey> targets) override
         {
             static_cast<void>(targets);
+            std::lock_guard lock { depth_mutex_ };
+            discard_expired_depth();
             return true;
         }
 
         bool release_owner(std::uint64_t owner) override
         {
-            static_cast<void>(owner);
+            std::lock_guard lock { depth_mutex_ };
+            std::erase_if(stencil_buffers_, [owner](const auto& entry) {
+                return entry.first.expired() || entry.second.owner == owner;
+            });
+            std::erase_if(depth_buffers_, [owner](const auto& entry) {
+                return entry.first.expired() || entry.second.owner == owner;
+            });
             return true;
         }
 
@@ -207,6 +308,25 @@ namespace {
         {
             return PerfFallbackReason::None;
         }
+
+    private:
+        void discard_expired_depth()
+        {
+            std::erase_if(stencil_buffers_,
+                [](const auto& entry) { return entry.first.expired(); });
+            std::erase_if(depth_buffers_,
+                [](const auto& entry) { return entry.first.expired(); });
+        }
+
+        // Color invalidation and attachment rebinding leave renderbuffer
+        // contents intact. Weak identity keeps deleted storage reclaimable.
+        std::mutex depth_mutex_;
+        std::map<std::weak_ptr<const void>, ReferenceBuffer<std::uint8_t>,
+            std::owner_less<>>
+            stencil_buffers_;
+        std::map<std::weak_ptr<const void>, ReferenceBuffer<float>,
+            std::owner_less<>>
+            depth_buffers_;
     };
 
     struct SharedRendererState {
@@ -434,11 +554,6 @@ std::shared_ptr<GlesRenderer> shared_gles_renderer()
         *state.renderer = create_renderer(
             state.backend, state.pipeline_cache, state.presenter);
     return *state.renderer;
-}
-
-void release_gles_render_target(GlesRenderTargetKey target)
-{
-    release_gles_render_targets(std::span { &target, 1U });
 }
 
 void release_gles_render_targets(std::span<const GlesRenderTargetKey> targets)

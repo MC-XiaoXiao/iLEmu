@@ -17,12 +17,13 @@ class DarwinVersion;
 struct ConsoleProgressImageProfile;
 
 // The mobile framebuffer returns the panel to XNU's graphical console when
-// its last type-zero user client closes. Callers serialize with mach_mutex.
+// its last type-zero user client closes after the initial scanout handoff.
+// Callers serialize with mach_mutex.
 class DisplayConsole {
 public:
     void configure(DarwinVersion version);
-    void acquire(std::uint64_t now);
     void open(std::uint32_t connection);
+    void frame_presented();
     void close(std::uint32_t connection, std::uint64_t now);
     [[nodiscard]] std::optional<std::uint64_t> next_deadline() const;
     [[nodiscard]] std::optional<std::vector<std::uint32_t>> take_frame(
@@ -32,6 +33,7 @@ public:
 private:
     const ConsoleProgressImageProfile* profile_ { };
     std::set<std::uint32_t> clients_;
+    bool guest_has_presented_ { };
     std::uint64_t started_at_ { };
     std::optional<std::uint64_t> deadline_;
 };

@@ -24,6 +24,9 @@ enum class DarwinProcessRole : std::int32_t {
 enum class DarwinProcessType : std::uint32_t {
     Unspecified, App, TalApp, StandardDaemon, InteractiveDaemon,
     BackgroundDaemon, AdaptiveDaemon,
+    // Pre-QoS embedded apptype bit 1: threads start self-backgrounded,
+    // without imposing the modern background daemon task ceiling.
+    LegacyAppleDaemon,
 };
 
 struct ProcessPriorityProfile {
@@ -46,19 +49,31 @@ public:
     {
         return role_.load(std::memory_order_relaxed);
     }
+    // Installed once before dispatch. Remote role changes are serialized
+    // with installation by the process table lock.
+    void set_policy_dirty_flag(const std::shared_ptr<std::atomic_bool>& flag)
+    {
+        policy_dirty_ = flag;
+        if (type() == DarwinProcessType::AdaptiveDaemon)
+            importance_->set_boost_dirty_flag(flag);
+    }
     void set_role(DarwinProcessRole role) noexcept
     {
-        role_.store(role, std::memory_order_relaxed);
+        if (role_.exchange(role, std::memory_order_relaxed) != role && policy_dirty_)
+            policy_dirty_->store(true, std::memory_order_release);
     }
-    void set_spawn_policy(DarwinProcessType type, XnuQosTier clamp) noexcept
+    void set_spawn_policy(DarwinProcessType type, XnuQosTier clamp,
+        DarwinVersion version) noexcept
     {
         if (type != DarwinProcessType::Unspecified) {
             type_.store(type, std::memory_order_relaxed);
             using Traits = xnu::ipc::TaskImportance::Traits;
-            const auto traits = [type] {
+            const auto traits = [type, version] {
                 switch (type) {
                 case DarwinProcessType::App:
                 case DarwinProcessType::TalApp:
+                    if (version < DarwinGeneration::Ios8)
+                        return Traits { true, false, false, false };
                     return Traits { false, true, false, true };
                 case DarwinProcessType::StandardDaemon:
                 case DarwinProcessType::InteractiveDaemon:
@@ -73,6 +88,12 @@ public:
         }
         if (clamp != XnuQosTier::Unspecified)
             clamp_.store(clamp, std::memory_order_relaxed);
+        if (policy_dirty_) {
+            if (type != DarwinProcessType::Unspecified)
+                importance_->set_boost_dirty_flag(
+                    type == DarwinProcessType::AdaptiveDaemon ? policy_dirty_ : nullptr);
+            policy_dirty_->store(true, std::memory_order_release);
+        }
     }
     [[nodiscard]] const std::shared_ptr<xnu::ipc::TaskImportance>& importance() const
     {
@@ -163,6 +184,7 @@ private:
 
     std::shared_ptr<xnu::ipc::TaskImportance> importance_ {
         std::make_shared<xnu::ipc::TaskImportance>() };
+    std::shared_ptr<std::atomic_bool> policy_dirty_;
     std::atomic<DarwinProcessRole> role_ { DarwinProcessRole::Default };
     std::atomic<DarwinProcessType> type_ { DarwinProcessType::Unspecified };
     std::atomic<XnuQosTier> clamp_ { XnuQosTier::Unspecified };

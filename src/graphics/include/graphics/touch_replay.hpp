@@ -17,7 +17,7 @@
 namespace ilemu {
 
 // Host-time replay keeps UI automation independent of guest scheduling speed.
-// Each text line is: <delay-ms> <down|move|up|cancel> <x> <y>.
+// Each text line is: <delay-ms> <down|move|up|cancel> <x> <y> [contact-id].
 class TouchReplay {
 public:
     explicit TouchReplay(const std::filesystem::path& path);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "execution/arm_state.hpp"
+#include "execution/clock_origin.hpp"
 #include "execution/instruction_profile.hpp"
 #include "execution/memory.hpp"
 
@@ -11,10 +12,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <variant>
 
 namespace ilemu::execution {
+
+class NativeMemory;
 
 enum class StopReason : std::uint32_t {
     None = 0,
@@ -52,6 +57,49 @@ public:
     virtual ~TranslationObserver() = default;
     virtual void translation_completed(std::uint64_t nanoseconds) noexcept = 0;
 };
+// A serial SVC handler can authorize a bounded number of SVC #0x80
+// completions during the next Run only. No offer survives another stop.
+// BSD results clear carry. A sampled Mach trap preserves the flags.
+// The backend may decline.
+struct SvcBatch {
+    // Repeat an identical word copyout with null r1 and the same r2.
+    struct Copyout {
+        std::uint32_t next_pc, number, destination, value;
+        bool thumb;
+    };
+    // Pure queries ignore the arguments and return a snapshot in r0, zero in r1.
+    struct Result { std::uint32_t number, value; };
+    // Sample only on demand, on the execution owner under the current lease.
+    // The reader cannot access guest state or reenter the executor. A sample
+    // may be discarded if the backend declines the call.
+    struct Sample {
+        // A negative signed r12 selects the Mach calling convention.
+        std::uint32_t number = 0;
+        std::function<std::array<std::uint32_t, 2>()> read;
+        // Only a serial owner with a fixed 1:1 time source can authorize
+        // independent samples. The mapping expires with the offer.
+        std::optional<ClockOrigin> clock {};
+    };
+    struct Results {
+        std::array<Result, 5> fixed;
+        Sample sample {};
+    };
+    std::variant<Copyout, Results> request;
+    std::uint32_t completed = 0;
+};
+// For one native entry, a serial caller may authorize specific void
+// bridges whose only inputs are r0..r3. Replay every accepted call in
+// order before processing the next stop. The backend may always decline.
+struct RegisterCallBatch {
+    static constexpr unsigned capacity = 16;
+    struct Entry { std::uint32_t address, instruction; };
+    struct Call { std::uint32_t index, arguments[4]; };
+    std::array<Entry, capacity> entries {};
+    std::array<Call, capacity> calls {};
+    // A prefixed bridge must stop before a different explicit context.
+    std::optional<std::uint32_t> required_r0;
+    unsigned completed = 0;
+};
 struct RunRequest {
     std::uint64_t tick_budget;
     ExecutionMode mode = ExecutionMode::Run;
@@ -60,6 +108,10 @@ struct RunRequest {
     TranslationObserver* translation_observer = nullptr;
     std::optional<std::uint32_t> block_end_pc;
     bool stop_at_control_flow = false;
+    // Owner metadata. Never transferred to Guest state or runner protocol.
+    std::uint64_t guest_thread_incarnation = 0;
+    SvcBatch* svc_batch = nullptr;
+    RegisterCallBatch* register_calls = nullptr;
 };
 struct RunResult {
     StopReason reason = StopReason::None;
@@ -70,6 +122,7 @@ struct RunResult {
     std::uint32_t pc = 0;
     std::optional<std::uint32_t> instruction;
     std::optional<MemoryFault> memory_fault;
+    std::uint64_t low_address_assisted_instructions = 0;
 };
 
 // Opaque instruction-view identity. Tokens must not own guest backing or source
@@ -165,6 +218,12 @@ public:
     }
     // Fixed throughout a Run. Native cache keys include the profile, so a
     // source can change CPU policy between calls without reusing stale code.
+    // A non-null identity guarantees immutable instruction profiles. Sources
+    // with dynamic policies leave this empty to resample them on each run.
+    virtual std::shared_ptr<const CodeIdentity> instruction_model_identity() const noexcept
+    {
+        return {};
+    }
     virtual ThumbArithmeticProfile thumb_arithmetic_profile() const noexcept
     {
         return ThumbArithmeticProfile::Architectural;
@@ -202,6 +261,7 @@ public:
         return FloatingExceptionProfile::Untrapped;
     }
     virtual MemoryAccess* data_memory() noexcept { return nullptr; }
+    virtual NativeMemory* native_memory() noexcept { return nullptr; }
     // Executed fetches install/validate runtime translations and charge guest
     // VM events. Inspection below must not charge them. Thumb-wide fetches
     // prepare each halfword separately, including a second-page fault. Empty

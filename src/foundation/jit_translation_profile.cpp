@@ -183,7 +183,10 @@ namespace {
         if (expected_bytes > jit_translation_profile_maximum_file_bytes) {
             return false;
         }
-        std::filesystem::create_directories(directory);
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error)
+            return false;
         const auto stem = profile_file_stem(identity);
         const auto target = directory / (stem + ".profile");
         const auto temporary = directory / (stem + ".profile.tmp");
@@ -205,7 +208,6 @@ namespace {
             if (!stream)
                 return false;
         }
-        std::error_code error;
         std::filesystem::rename(temporary, target, error);
         if (error) {
             error.clear();
@@ -317,7 +319,10 @@ namespace {
         auto checksum = fnv_offset_basis;
         hash_bytes(checksum, material.data(), material.size());
 
-        std::filesystem::create_directories(directory);
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error)
+            return false;
         const auto target = profile_index_path(directory);
         const auto temporary = directory / "profiles.index.tmp";
         {
@@ -343,7 +348,6 @@ namespace {
             if (!stream)
                 return false;
         }
-        std::error_code error;
         std::filesystem::rename(temporary, target, error);
         if (error) {
             error.clear();
@@ -629,11 +633,13 @@ void JitTranslationProfile::discard(std::uint64_t location_descriptor) noexcept
         return;
     try {
         const std::lock_guard lock { mutex_ };
+        const auto known = known_locations_.find(location_descriptor);
+        if (known != known_locations_.end())
+            discarded_locations_.insert(location_descriptor);
         profile_portable_artifact_locations_.erase(location_descriptor);
-        if (!known_locations_.contains(location_descriptor))
+        if (known == known_locations_.end())
             return;
-        discarded_locations_.insert(location_descriptor);
-        known_locations_.erase(location_descriptor);
+        known_locations_.erase(known);
         revision_.fetch_add(1U, std::memory_order_release);
     } catch (...) {
         // Invalidating a host optimization hint must not affect the guest.

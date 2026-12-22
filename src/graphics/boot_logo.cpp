@@ -5,6 +5,7 @@
 #include "graphics/boot_logo.hpp"
 #include "boot_placeholder.hpp"
 
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -76,11 +77,15 @@ std::vector<std::uint32_t> BootLogo::load(
     return render(image.value, panel);
 }
 
-std::vector<std::uint32_t> BootLogo::placeholder(DisplayGeometry panel)
+std::vector<std::uint32_t> BootLogo::placeholder(
+    DisplayGeometry panel, DisplayGeometry user_interface)
 {
+    const std::span<const unsigned char> png =
+        display_scale_factor(panel, user_interface) >= 2U
+            ? std::span<const unsigned char> { boot_placeholder_2x_png }
+            : std::span<const unsigned char> { boot_placeholder_1x_png };
     PngImage image;
-    if (!png_image_begin_read_from_memory(
-            &image.value, boot_placeholder_png, sizeof(boot_placeholder_png)))
+    if (!png_image_begin_read_from_memory(&image.value, png.data(), png.size()))
         throw std::runtime_error { image.value.message };
     return render(image.value, panel);
 }

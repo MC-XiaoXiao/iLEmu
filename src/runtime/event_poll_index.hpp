@@ -1,0 +1,149 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#pragma once
+
+#include "kernel/event_poll_gate.hpp"
+#include "foundation/event_delivery.hpp"
+
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace ilemu::runtime_detail {
+
+// Serial scheduler index. Only DirtySet is shared with producers. Keep
+// runtime order, including when a dirty task and an expired timer coincide.
+class EventPollIndex {
+    using DirtySet = EventPollGate::DirtySet;
+    using Mask = DirtySet::Mask;
+
+    static void set(Mask& mask, std::size_t slot, bool enabled)
+    {
+        const auto bit = std::uint64_t { 1 } << (slot % 64);
+        auto& word = mask[slot / 64];
+        word = enabled ? word | bit : word & ~bit;
+    }
+
+public:
+    struct Selections {
+        std::uint64_t full { }, dirty { }, epoch { }, deadline { }, self_rearm { };
+    } selections;
+    struct RearmReasons {
+        std::uint64_t repark { }, negative { }, topology { }, race { }, other { };
+    } rearms;
+
+    void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,
+        bool file_changed, bool vnode_changed, bool process_changed, bool fsevents_changed,
+        bool graphics_changed = false, bool mach_changed = false)
+    {
+        word_ = 0;
+        for (std::size_t w = 0; w < ready_.size(); ++w) {
+            // Never clear a producer bit after polling its kernel. A racing
+            // invalidation either joins this pass or survives for the next.
+            dirty_[w] = dirty.words[w].exchange(0, std::memory_order_acq_rel);
+            ready_[w] = dirty_[w];
+            if (graphics_changed)
+                ready_[w] |= graphics_[w];
+            if (mach_changed)
+                ready_[w] |= mach_[w];
+            if (io_changed)
+                ready_[w] |= io_[w];
+            if (hid_changed)
+                ready_[w] |= hid_[w];
+            if (file_changed)
+                ready_[w] |= file_[w];
+            if (vnode_changed)
+                ready_[w] |= vnode_[w];
+            if (process_changed)
+                ready_[w] |= process_[w];
+            if (fsevents_changed)
+                ready_[w] |= fsevents_[w];
+        }
+        before_deadlines_ = ready_;
+        if (full) {
+            armed_.fill(0);
+            graphics_.fill(0);
+            mach_.fill(0);
+            rearm_.fill(0);
+            io_.fill(0);
+            hid_.fill(0);
+            file_.fill(0);
+            vnode_.fill(0);
+            process_.fill(0);
+            fsevents_.fill(0);
+        }
+    }
+
+    template <class Due>
+    void include_deadlines(Due due)
+    {
+        for (std::size_t w = 0; w < armed_.size(); ++w) {
+            for (auto bits = armed_[w] & ~ready_[w]; bits; bits &= bits - 1U) {
+                const auto slot = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+                if (due(slot))
+                    set(ready_, slot, true);
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t next()
+    {
+        while (word_ < ready_.size() && !ready_[word_])
+            ++word_;
+        if (word_ == ready_.size())
+            return DirtySet::capacity;
+        auto& bits = ready_[word_];
+        const auto slot = word_ * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+        // Assign one reason per visit. An immediate retry published by the
+        // last poll is a subset of dirty, never an extra poll.
+        const auto bit = std::uint64_t { 1 } << (slot % 64);
+        if (dirty_[word_] & bit) {
+            if (rearm_[word_] & bit) {
+                ++selections.self_rearm;
+                switch (reason_[slot]) {
+                case EventDelivery::AdvancedReparked: ++rearms.repark; break;
+                case EventDelivery::NegativeCached: ++rearms.negative; break;
+                case EventDelivery::TopologyChanged: ++rearms.topology; break;
+                case EventDelivery::ProducerRace: ++rearms.race; break;
+                case EventDelivery::CompletedRunnable: ++rearms.other; break;
+                }
+            } else
+                ++selections.dirty;
+        } else if (before_deadlines_[word_] & bit)
+            ++selections.epoch;
+        else
+            ++selections.deadline;
+        bits &= bits - 1U;
+        return slot;
+    }
+
+    void record(std::size_t slot, const EventPollGate& gate,
+        EventPublication publication = { })
+    {
+        if (slot >= DirtySet::capacity)
+            return;
+        set(armed_, slot, gate.armed());
+        set(rearm_, slot, publication.retry.has_value());
+        if (publication.retry)
+            reason_[slot] = *publication.retry;
+        set(graphics_, slot, gate.interested(EventPollGate::Graphics));
+        set(mach_, slot, gate.interested(EventPollGate::Mach));
+        set(io_, slot, gate.interested(EventPollGate::Io));
+        set(hid_, slot, gate.interested(EventPollGate::Hid));
+        set(file_, slot, gate.interested(EventPollGate::File));
+        set(vnode_, slot, gate.interested(EventPollGate::Vnode));
+        set(process_, slot, gate.interested(EventPollGate::Process));
+        set(fsevents_, slot, gate.interested(EventPollGate::Fsevents));
+    }
+
+private:
+    Mask ready_ { }, armed_ { }, io_ { }, hid_ { }, file_ { };
+    Mask vnode_ { }, process_ { }, fsevents_ { }, graphics_ { }, mach_ { };
+    Mask dirty_ { }, before_deadlines_ { }, rearm_ { };
+    std::array<EventDelivery, DirtySet::capacity> reason_ { };
+    std::size_t word_ { };
+};
+
+} // namespace ilemu::runtime_detail

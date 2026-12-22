@@ -1939,7 +1939,7 @@ struct Arm64HostGlesSamplingCheck {
         alias.sampler.mag_filter = nearest;
         refresh(alias, flipped);
         require(level(alias.name).revision != revision &&
-                group.sampled_textures.texture(alias.name)->parameters.at(texture_mag_filter) == nearest,
+                group.sampled_textures.texture(alias.name)->mag_filter == nearest,
             "two names sharing storage lost their independent image and sampler state");
 
         const std::array names { texture->name };

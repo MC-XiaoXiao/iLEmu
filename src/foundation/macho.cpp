@@ -55,6 +55,7 @@ namespace {
     constexpr std::uint32_t lc_reexport_dylib = 0x8000001fU;
     constexpr std::uint32_t lc_lazy_load_dylib = 0x20;
     constexpr std::uint32_t lc_segment_64 = 0x19;
+    constexpr std::uint32_t lc_encryption_info = 0x21;
     constexpr std::uint32_t lc_load_upward_dylib = 0x80000023U;
     constexpr std::uint32_t lc_code_signature = 0x1d;
     constexpr std::uint32_t lc_uuid = 0x1b;
@@ -519,9 +520,10 @@ namespace {
     std::shared_ptr<const std::vector<std::byte>> read_file_snapshot(
         const std::filesystem::path& path,
         std::optional<GuestFileGeneration>& generation,
-        const std::optional<ContentIdentity>& known_identity = std::nullopt,
+        std::optional<ContentIdentity> known_identity = std::nullopt,
         std::uint64_t architecture_key = 0U,
-        ImmutableSnapshotKind snapshot_kind = ImmutableSnapshotKind::RuntimeHot)
+        ImmutableSnapshotKind snapshot_kind = ImmutableSnapshotKind::RuntimeHot,
+        std::optional<ContentIdentity>* cached_container = nullptr)
     {
         ScopedFileDescriptor input;
         std::shared_ptr<const std::vector<std::byte>> image_bytes;
@@ -540,6 +542,10 @@ namespace {
                                        path.string() };
         }
         generation = file_generation_from_stat(file_stat);
+        if (!known_identity && cached_container) {
+            *cached_container = cached_file_identity(path, *generation);
+            known_identity = *cached_container;
+        }
         if (known_identity) {
             image_bytes = find_immutable_snapshot(*generation,
                 *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
@@ -964,10 +970,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         image.file_generation_ = *known_generation;
     }
 
-    if (!image_bytes && !image.immutable_file_view_) {
+    std::optional<ContentIdentity> cached_container;
+    const bool read_from_file = !image_bytes && !image.immutable_file_view_;
+    if (read_from_file) {
         image_bytes = read_file_snapshot(path, image.file_generation_,
             known_identity, static_cast<std::uint64_t>(architecture),
-            snapshot_kind);
+            snapshot_kind, &cached_container);
+        if (!known_identity)
+            known_identity = cached_container;
     }
 
     const auto header_offset = image_header_offset.value_or(0U);
@@ -996,9 +1006,9 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     // ContentIdentity names the bytes on disk, not the architecture-specific
     // view selected below.  The watcher and file identity cache hash the
     // complete container, so using the same identity here is required for
-    // cold catalog scans, loader lookups, and hot refreshes to agree.  FAT
-    // images always compute this value locally because a caller-provided
-    // identity from an older catalog may have named only a selected slice.
+    // cold catalog scans, loader lookups, and hot refreshes to agree. Only
+    // reuse a generation-validated container identity for FAT images: an
+    // older caller-provided catalog identity may name a selected slice.
     const auto container_magic = read_be_u32(container, 0U);
     // An ARMv8 process can request this ARM32 parser after the runtime has
     // selected its compatibility ABI.
@@ -1014,8 +1024,10 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             "FAT Mach-O cannot use a shared cache file view"
         };
     }
-    const ContentIdentity container_identity =
-        known_identity && !fat_container ? *known_identity : sha256(container);
+    if (fat_container && read_from_file && !cached_container)
+        cached_container = cached_file_identity(path, *image.file_generation_);
+    const auto& identity = fat_container ? cached_container : known_identity;
+    const ContentIdentity container_identity = identity ? *identity : sha256(container);
     if (fat_container) {
         image.fat_container_ = true;
         const auto architecture_count = read_be_u32(container, 4U);
@@ -1128,7 +1140,6 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         0x1b,
         0x1d,
         0x1e,
-        0x21,
         0x80000022U,
         0x24,
         0x25,
@@ -1299,6 +1310,12 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             }
             code_signature = std::pair { read_u32(bytes, offset + 8U),
                 read_u32(bytes, offset + 12U) };
+        } else if (command == lc_encryption_info) {
+            if (command_size < 20U) {
+                throw std::runtime_error { "truncated LC_ENCRYPTION_INFO" };
+            }
+            image.encryption_info_.push_back({ read_u32(bytes, offset + 8U),
+                read_u32(bytes, offset + 12U), read_u32(bytes, offset + 16U) });
         } else if (command == lc_function_starts) {
             if (command_size < 16U) {
                 throw std::runtime_error { "truncated LC_FUNCTION_STARTS" };
@@ -1467,6 +1484,25 @@ const MachDylib* MachOImage::dylib_identity() const
     return nullptr;
 }
 
+const MachEncryptionInfo* MachOImage::encrypted_range() const
+{
+    const auto found =
+        std::find_if(encryption_info_.begin(), encryption_info_.end(),
+            [](const MachEncryptionInfo& info) { return info.crypt_id != 0U; });
+    return found == encryption_info_.end() ? nullptr : &*found;
+}
+
+void MachOImage::require_supported_encryption() const
+{
+    if (const auto* info = encrypted_range()) {
+        throw std::runtime_error {
+            "cannot map protected Mach-O " + path_.string() +
+            " (LC_ENCRYPTION_INFO cryptid=" + std::to_string(info->crypt_id) +
+            "): no protected page provider is available"
+        };
+    }
+}
+
 const MachSymbol* MachOImage::find_symbol(std::string_view name) const
 {
     const auto it = std::find_if(symbols_.begin(), symbols_.end(),
@@ -1509,9 +1545,11 @@ std::optional<std::uint16_t> MachOImage::read_vm_u16(
             segment.file_size - (address - segment.vm_address) < 2) {
             continue;
         }
-        const auto offset = static_cast<std::size_t>(segment.file_offset) +
+        const auto offset = static_cast<std::uint64_t>(segment.file_offset) +
                             (address - segment.vm_address);
         const auto bytes = byte_span();
+        if (offset > bytes.size() || bytes.size() - offset < 2U)
+            return std::nullopt;
         return static_cast<std::uint16_t>(
             std::to_integer<std::uint16_t>(bytes[offset]) |
             (std::to_integer<std::uint16_t>(bytes[offset + 1]) << 8U));
@@ -1552,10 +1590,21 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     constexpr std::uint32_t maximum_method_lists = 4096U;
     constexpr std::uint32_t maximum_methods_per_list = 4096U;
 
+    // The immutable file still contains preferred addresses. Walk Objective-C
+    // metadata in that coordinate system, translating only local reads and
+    // the returned IMP. Shared-cache strings keep their original addresses.
+    const auto read_word = [&](std::uint32_t address)
+        -> std::optional<std::uint32_t> {
+        if (address > std::numeric_limits<std::uint32_t>::max() - load_slide_)
+            return std::nullopt;
+        return read_vm_u32(address + load_slide_);
+    };
     const auto string_equals = [&](std::uint32_t address,
                                    std::string_view expected) {
-        if (const auto local = vm_c_string(byte_span(), segments_, address)) {
-            return *local == expected;
+        if (address <= std::numeric_limits<std::uint32_t>::max() - load_slide_) {
+            if (const auto local =
+                    vm_c_string(byte_span(), segments_, address + load_slide_))
+                return *local == expected;
         }
         if (!external_string)
             return false;
@@ -1564,7 +1613,9 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     };
 
     const auto executable = [&](std::uint32_t implementation) {
-        const auto address = implementation & ~1U;
+        if (implementation > std::numeric_limits<std::uint32_t>::max() - load_slide_)
+            return false;
+        const auto address = (implementation + load_slide_) & ~1U;
         return std::any_of(segments_.begin(), segments_.end(),
             [&](const MachSegment& segment) {
                 return (segment.initial_protection & 4) != 0 &&
@@ -1581,7 +1632,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
         if (list > std::numeric_limits<std::uint32_t>::max() - 4U) {
             return std::nullopt;
         }
-        const auto count = read_vm_u32(list + 4U);
+        const auto count = read_word(list + 4U);
         if (!count || *count > maximum_methods_per_list)
             return std::nullopt;
         for (std::uint32_t index = 0; index < *count; ++index) {
@@ -1592,12 +1643,12 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 return std::nullopt;
             }
             const auto entry = static_cast<std::uint32_t>(entry64);
-            const auto name = read_vm_u32(entry);
-            const auto implementation = read_vm_u32(entry + 8U);
+            const auto name = read_word(entry);
+            const auto implementation = read_word(entry + 8U);
             if (!name || !implementation)
                 continue;
             if (string_equals(*name, selector) && executable(*implementation)) {
-                return implementation;
+                return *implementation + load_slide_;
             }
         }
         return std::nullopt;
@@ -1607,7 +1658,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                                          objc2_class_data_offset) {
             return false;
         }
-        const auto data = read_vm_u32(object + objc2_class_data_offset);
+        const auto data = read_word(object + objc2_class_data_offset);
         if (!data)
             return false;
         const auto class_ro = *data & ~objc2_data_pointer_flags;
@@ -1616,7 +1667,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                            objc2_class_ro_name_offset) {
             return false;
         }
-        const auto name = read_vm_u32(class_ro + objc2_class_ro_name_offset);
+        const auto name = read_word(class_ro + objc2_class_ro_name_offset);
         if (!name)
             return false;
         return string_equals(*name, class_name);
@@ -1633,20 +1684,20 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section_offset + sizeof(std::uint32_t) <= section.size;
                 section_offset += sizeof(std::uint32_t)) {
                 const auto pointer64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (pointer64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 auto object =
-                    read_vm_u32(static_cast<std::uint32_t>(pointer64));
+                    read_word(static_cast<std::uint32_t>(pointer64));
                 if (!object || *object == 0U ||
                     *object > std::numeric_limits<std::uint32_t>::max() -
                                   objc2_class_data_offset) {
                     continue;
                 }
                 if (class_method) {
-                    object = read_vm_u32(*object);
+                    object = read_word(*object);
                     if (!object || *object == 0U ||
                         *object > std::numeric_limits<std::uint32_t>::max() -
                                       objc2_class_data_offset) {
@@ -1654,7 +1705,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                     }
                 }
                 const auto data =
-                    read_vm_u32(*object + objc2_class_data_offset);
+                    read_word(*object + objc2_class_data_offset);
                 if (!data)
                     continue;
                 const auto class_ro = *data & ~objc2_data_pointer_flags;
@@ -1664,16 +1715,16 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                     continue;
                 }
                 const auto name =
-                    read_vm_u32(class_ro + objc2_class_ro_name_offset);
+                    read_word(class_ro + objc2_class_ro_name_offset);
                 if (!name)
                     continue;
                 if (!string_equals(*name, class_name))
                     continue;
                 const auto methods =
-                    read_vm_u32(class_ro + objc2_class_ro_methods_offset);
+                    read_word(class_ro + objc2_class_ro_methods_offset);
                 if (!methods || *methods == 0U)
                     break;
-                const auto entsize_and_flags = read_vm_u32(*methods);
+                const auto entsize_and_flags = read_word(*methods);
                 if (!entsize_and_flags)
                     break;
                 const auto entry_size =
@@ -1697,29 +1748,29 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section_offset + sizeof(std::uint32_t) <= section.size;
                 section_offset += sizeof(std::uint32_t)) {
                 const auto pointer64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (pointer64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 const auto category =
-                    read_vm_u32(static_cast<std::uint32_t>(pointer64));
+                    read_word(static_cast<std::uint32_t>(pointer64));
                 if (!category || *category == 0U ||
                     *category > std::numeric_limits<std::uint32_t>::max() -
                                     objc2_category_class_methods_offset) {
                     continue;
                 }
                 const auto object =
-                    read_vm_u32(*category + objc2_category_class_offset);
+                    read_word(*category + objc2_category_class_offset);
                 if (!object || !class_has_name(*object))
                     continue;
                 const auto methods_offset =
                     class_method ? objc2_category_class_methods_offset
                                  : objc2_category_instance_methods_offset;
-                const auto methods = read_vm_u32(*category + methods_offset);
+                const auto methods = read_word(*category + methods_offset);
                 if (!methods || *methods == 0U)
                     continue;
-                const auto entsize_and_flags = read_vm_u32(*methods);
+                const auto entsize_and_flags = read_word(*methods);
                 if (!entsize_and_flags)
                     continue;
                 const auto entry_size =
@@ -1746,26 +1797,26 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                 section.size;
                 section_offset += alignof(std::uint32_t)) {
                 const auto object64 =
-                    static_cast<std::uint64_t>(section.address) +
+                    static_cast<std::uint64_t>(section.address - load_slide_) +
                     section_offset;
                 if (object64 > std::numeric_limits<std::uint32_t>::max()) {
                     break;
                 }
                 const auto object = static_cast<std::uint32_t>(object64);
-                const auto name = read_vm_u32(object + objc1_class_name_offset);
+                const auto name = read_word(object + objc1_class_name_offset);
                 if (!name)
                     continue;
                 if (!string_equals(*name, class_name))
                     continue;
                 const auto method_object =
-                    class_method ? read_vm_u32(object)
+                    class_method ? read_word(object)
                                  : std::optional<std::uint32_t> { object };
                 if (!method_object || *method_object == 0U ||
                     *method_object > std::numeric_limits<std::uint32_t>::max() -
                                          objc1_class_method_lists_offset) {
                     continue;
                 }
-                const auto lists = read_vm_u32(
+                const auto lists = read_word(
                     *method_object + objc1_class_method_lists_offset);
                 if (!lists || *lists == 0U || *lists == 0xffffffffU) {
                     continue;
@@ -1785,7 +1836,7 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
                         std::numeric_limits<std::uint32_t>::max()) {
                         break;
                     }
-                    const auto pointer = read_vm_u32(
+                    const auto pointer = read_word(
                         static_cast<std::uint32_t>(pointer_address));
                     if (!pointer || *pointer == 0U || *pointer == 0xffffffffU) {
                         break;
@@ -1836,11 +1887,13 @@ void MachOImage::apply_load_slide(std::uint32_t slide)
         address = shifted(address);
     if (entry_point_)
         *entry_point_ = shifted(*entry_point_);
+    load_slide_ = shifted(load_slide_);
 }
 
 void MachOImage::map_into(
     AddressSpace& memory, FileMappingBatchContext* batch_context) const
 {
+    require_supported_encryption();
     const auto bytes = byte_span();
     for (const auto& segment : segments_) {
         if (segment.vm_size == 0 || segment.name == "__PAGEZERO") {
@@ -1895,14 +1948,13 @@ void MachOImage::map_into(
             }
         };
 
-        const bool immutable_executable =
+        const bool immutable_file_segment =
             !fat_container_ && segment.file_size != 0 &&
-            has_permission(permissions, MemoryPermission::Execute) &&
             !has_permission(permissions, MemoryPermission::Write) &&
             segment.file_offset % AddressSpace::page_size ==
                 segment.vm_address % AddressSpace::page_size;
         const auto mapping_end = base + mapping_size;
-        if (!immutable_executable) {
+        if (!immutable_file_segment) {
             map_anonymous(base, mapping_end);
         } else {
             const auto file_guest_start =
@@ -1928,15 +1980,10 @@ void MachOImage::map_into(
                         static_cast<std::uint32_t>(
                             file_guest_end - file_guest_start),
                         permissions, path_, file_offset, file_generation_,
-                        content_identity_,
-                        batch_context && batch_context->backing
-                            ? std::shared_ptr<const std::vector<std::byte>> { }
-                            : bytes_,
+                        content_identity_, bytes_,
                         immutable_file_view_, batch_context, attributes)) {
-                    // File backing is an optimization for immutable text, not
-                    // part of the Mach-O loading contract. A transient host
-                    // mapping failure must retain the original anonymous-copy
-                    // behavior instead of terminating the whole emulator.
+                    // Use the parsed bytes when file backing is unavailable,
+                    // including when the source generation has changed.
                     map_anonymous(static_cast<std::uint32_t>(file_guest_start),
                         static_cast<std::uint32_t>(file_guest_end));
                 }

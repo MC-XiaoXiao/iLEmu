@@ -234,12 +234,14 @@ namespace {
                         static_cast<std::uint32_t>(rectangle.y) + y) *
                         frame.width +
                     static_cast<std::uint32_t>(rectangle.x);
+                auto* pixels = frame.pixels.data() + row;
+                if (mode == HostCompositeMode::Copy) {
+                    std::fill_n(pixels, rectangle.width, argb);
+                    continue;
+                }
                 for (std::uint32_t x = 0; x < rectangle.width; ++x) {
-                    auto& pixel = frame.pixels[row + x];
-                    if (mode == HostCompositeMode::Copy) {
-                        pixel = argb;
-                    } else if (mode ==
-                               HostCompositeMode::ConstantAlphaCrossfade) {
+                    auto& pixel = pixels[x];
+                    if (mode == HostCompositeMode::ConstantAlphaCrossfade) {
                         pixel =
                             constant_alpha_crossfade(argb, pixel, global_alpha);
                     } else {
@@ -315,6 +317,39 @@ namespace {
             clipped = { clipped_left, clipped_top,
                 static_cast<std::uint32_t>(clipped_right - clipped_left),
                 static_cast<std::uint32_t>(clipped_bottom - clipped_top) };
+            // Identity nearest copies with equal extents are the common
+            // framebuffer-preservation path. The generic sampler below does
+            // two 64-bit divisions per pixel and allocates a second full
+            // rectangle even though the mapping is one-to-one. The source
+            // snapshot already makes same-surface copies safe, so copy rows
+            // directly and preserve the exact clip semantics.
+            if (mode == HostCompositeMode::Copy &&
+                rotation == HostRotation::Identity &&
+                source_rectangle.width == destination_rectangle.width &&
+                source_rectangle.height == destination_rectangle.height) {
+                const auto source_offset_x =
+                    clipped.x - destination_rectangle.x;
+                const auto source_offset_y =
+                    clipped.y - destination_rectangle.y;
+                for (std::uint32_t y = 0; y < clipped.height; ++y) {
+                    const auto source_row =
+                        (static_cast<std::size_t>(source_rectangle.y) +
+                            static_cast<std::size_t>(source_offset_y) + y) *
+                            source_frame.width +
+                        static_cast<std::size_t>(source_rectangle.x) +
+                        static_cast<std::size_t>(source_offset_x);
+                    const auto destination_row =
+                        (static_cast<std::size_t>(clipped.y) + y) *
+                            destination_frame.width +
+                        static_cast<std::size_t>(clipped.x);
+                    std::copy_n(source_frame.pixels.data() + source_row,
+                        clipped.width,
+                        destination_frame.pixels.data() + destination_row);
+                }
+                destination_mapping.set_damage(clipped);
+                performance_counters().record_host_copy();
+                return true;
+            }
             std::vector<std::uint32_t> sampled(
                 static_cast<std::size_t>(clipped.width) * clipped.height);
             for (std::uint32_t y = 0; y < clipped.height; ++y) {
@@ -603,15 +638,12 @@ HostSurface::HostSurface(HostSurfaceKey key, HostSurfaceDescriptor descriptor,
     std::span<const std::uint32_t> initial_pixels)
     : key_ { key }
     , descriptor_ { descriptor }
-    , cpu_frame_ { descriptor.width, descriptor.height, 0,
-        std::vector<std::uint32_t>(
-            static_cast<std::size_t>(descriptor.width) * descriptor.height, 0) }
+    , cpu_frame_ { descriptor.width, descriptor.height, 0, { } }
     , cpu_damage_ { HostRectangle {
           0, 0, descriptor.width, descriptor.height } }
 {
-    if (initial_pixels.size() == cpu_frame_.pixels.size())
-        std::copy(initial_pixels.begin(), initial_pixels.end(),
-            cpu_frame_.pixels.begin());
+    if (initial_pixels.size() == pixel_count())
+        cpu_frame_.pixels.assign(initial_pixels.begin(), initial_pixels.end());
     record_damage_locked(cpu_generation_, cpu_damage_);
 }
 
@@ -636,15 +668,21 @@ void HostSurface::record_read(
 
 bool HostSurface::begin_write(
     std::shared_ptr<const GlesWorkCompletion> completion,
-    std::shared_ptr<const GlesWorkCompletion>& previous)
+    std::shared_ptr<const GlesWorkCompletion>& previous,
+    const std::shared_ptr<const GlesWorkCompletion>& predecessor)
 {
     if (!completion || completion->sequence() == 0 || completion->ready())
         throw std::invalid_argument { "invalid surface write admission" };
     std::lock_guard lock { mutex_ };
+    if (predecessor && (writer_ != predecessor ||
+            predecessor->sequence() >= completion->sequence() ||
+            presentation_lease_count_ != 0 || (reader_ && !reader_->ready())))
+        return false;
     if (writer_) {
-        if (!writer_->ready())
+        const auto ready = writer_->ready();
+        if (!ready && !predecessor)
             return false;
-        if (!writer_->succeeded())
+        if (ready && !writer_->succeeded())
             throw std::runtime_error { "surface write dependency failed" };
     }
     previous = writer_;
@@ -710,11 +748,20 @@ std::uint64_t HostSurface::scanout_presentation_sequence() const
     return scanout_presentation_sequence_;
 }
 
+void HostSurface::ensure_cpu_pixels_locked()
+{
+    if (!retained_cpu_frame_ && cpu_frame_.pixels.empty())
+        cpu_frame_.pixels.resize(pixel_count());
+}
+
 HostSurface::CpuMapping HostSurface::map_cpu(
     bool write, PerfCpuMapReason reason)
 {
     performance_counters().record_cpu_map(write, reason);
-    return CpuMapping { *this, write };
+    CpuMapping mapping { *this, false };
+    ensure_cpu_pixels_locked();
+    mapping.write_ = write;
+    return mapping;
 }
 
 std::optional<HostSurface::CpuMapping> HostSurface::try_map_current_cpu(
@@ -725,6 +772,7 @@ std::optional<HostSurface::CpuMapping> HostSurface::try_map_current_cpu(
         (writer_ && !writer_->succeeded()) ||
         gpu_generation_ > cpu_generation_)
         return std::nullopt;
+    ensure_cpu_pixels_locked();
     performance_counters().record_cpu_map(write, reason);
     mapping.write_ = write;
     return mapping;
@@ -766,6 +814,7 @@ DisplayFrame& HostSurface::mutable_cpu_frame_locked()
         cpu_frame_.pixels = retained_cpu_frame_->storage->frame.pixels;
         retained_cpu_frame_.reset();
     }
+    ensure_cpu_pixels_locked();
     return cpu_frame_;
 }
 
@@ -774,7 +823,9 @@ HostSurface::CpuSnapshot HostSurface::snapshot_cpu(PerfCpuMapReason reason) cons
     performance_counters().record_cpu_map(false, reason);
     std::lock_guard lock { mutex_ };
     const auto& frame = current_cpu_frame_locked();
-    return { DisplayFrame { frame.width, frame.height, frame.sequence, frame.pixels },
+    return { DisplayFrame { frame.width, frame.height, frame.sequence,
+                 frame.pixels.empty() ? std::vector<std::uint32_t>(pixel_count())
+                                      : frame.pixels },
         cpu_generation_, gpu_generation_ };
 }
 
@@ -786,7 +837,7 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
         gpu_generation_ != snapshot.gpu_generation ||
         snapshot.frame.width != descriptor_.width ||
         snapshot.frame.height != descriptor_.height ||
-        snapshot.frame.pixels.size() != current_cpu_frame_locked().pixels.size())
+        snapshot.frame.pixels.size() != pixel_count())
         return false;
     cpu_frame_.pixels = snapshot.frame.pixels;
     retained_cpu_frame_.reset();
@@ -800,7 +851,7 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
 void HostSurface::replace_cpu(std::span<const std::uint32_t> pixels)
 {
     std::lock_guard lock { mutex_ };
-    if (pixels.size() != current_cpu_frame_locked().pixels.size())
+    if (pixels.size() != pixel_count())
         return;
     cpu_frame_.pixels.assign(pixels.begin(), pixels.end());
     retained_cpu_frame_.reset();
@@ -810,7 +861,7 @@ void HostSurface::replace_cpu(std::span<const std::uint32_t> pixels)
 void HostSurface::replace_cpu(std::vector<std::uint32_t>&& pixels)
 {
     std::lock_guard lock { mutex_ };
-    if (pixels.size() != current_cpu_frame_locked().pixels.size())
+    if (pixels.size() != pixel_count())
         return;
     cpu_frame_.pixels = std::move(pixels);
     retained_cpu_frame_.reset();
@@ -846,7 +897,7 @@ std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained(
     std::vector<std::uint32_t>&& pixels)
 {
     std::lock_guard lock { mutex_ };
-    if (pixels.size() != current_cpu_frame_locked().pixels.size())
+    if (pixels.size() != pixel_count())
         return {};
     try {
         auto storage = std::make_shared<RetainedCpuStorage>(DisplayFrame {
@@ -934,6 +985,7 @@ std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained_region(
     publication->attach(std::move(next));
     std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
     retained_cpu_frame_ = std::move(publication);
+    camera_scanout_.reset();
     cpu_damage_.swap(pending_damage);
     cpu_generation_ = next_generation_ = generation;
     trim_damage_history_locked();
@@ -947,6 +999,7 @@ void HostSurface::replace_cpu_region(
     if (!valid_cpu_region(descriptor_, rectangle, pixels))
         return;
     copy_cpu_region(mutable_cpu_frame_locked(), descriptor_.width, rectangle, pixels);
+    camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
@@ -991,6 +1044,19 @@ std::vector<HostRectangle> HostSurface::damage_since(
     return result;
 }
 
+void HostSurface::set_camera_scanout(
+    std::shared_ptr<const CameraScanout> camera)
+{
+    std::lock_guard lock { mutex_ };
+    camera_scanout_ = std::move(camera);
+}
+
+std::shared_ptr<const CameraScanout> HostSurface::camera_scanout() const
+{
+    std::lock_guard lock { mutex_ };
+    return camera_scanout_;
+}
+
 std::uint64_t HostSurface::mark_gpu_write()
 {
     return mark_gpu_write(
@@ -1006,6 +1072,7 @@ std::uint64_t HostSurface::mark_gpu_write(HostRectangle damage)
 std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
+    camera_scanout_.reset();
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -1044,6 +1111,7 @@ void HostSurface::release_presentation_lease()
 
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
+    camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });
@@ -1055,6 +1123,14 @@ void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 void HostSurface::record_damage_locked(
     std::uint64_t generation, std::span<const HostRectangle> rectangles)
 {
+    // Older consumers already need every pixel. Consumers at this
+    // generation only need subsequent writes, including partial ones.
+    if (rectangles.size() == 1 && descriptor_.width && descriptor_.height &&
+        rectangles.front() == HostRectangle { 0, 0, descriptor_.width, descriptor_.height }) {
+        damage_history_.clear();
+        discarded_damage_generation_ = generation;
+        return;
+    }
     std::vector<HostRectangle> normalized;
     for (const auto rectangle : rectangles)
         add_damage_rectangle(normalized, rectangle);

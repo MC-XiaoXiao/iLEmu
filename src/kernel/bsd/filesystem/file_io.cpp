@@ -143,6 +143,10 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
             return { };
         }
         shared_state_->file_io.push(operation);
+        // A failed asynchronous copyin has no worker to publish completion.
+        // File interest may already be armed for an unrelated page read.
+        if (poll_gate_.attached() && shared_state_->file_io.needs_service(process_.pid))
+            invalidate_event_poll();
     } else {
         // Synchronous backpressure retains only the description, cursor and
         // user arguments. Copyin occurs after reserving payload capacity.
@@ -193,31 +197,51 @@ void CompatibilityKernel::wait_for_file_io(
 
 void CompatibilityKernel::service_file_io()
 {
+    auto& queue = shared_state_->file_io;
+    if (queue.empty())
+        return;
     // A shared snapshot can overwrite in-flight descriptor I/O. Keep commit
     // behind persistence, then use the existing revision replay for writes.
     if (shared_state_->shared_file_writer->pending())
         return;
-    auto& queue = shared_state_->file_io;
+    const bool indexed = poll_gate_.attached();
+    const auto release_description = [&](FileIoOperation& operation, bool mutation) {
+        // A read or failed admission can still drop the last fileglob after
+        // close(2). Publish its final-close effects after releasing the reference.
+        const auto& file = operation.description;
+        // Regular writes publish their own registry mutation. Final close
+        // publishes its own filesystem events. Only lock release and opaque
+        // host calls also need to wake unrelated descriptor waiters.
+        const bool shared = !indexed ||
+            (mutation && operation.kind != FileIoOperation::Kind::Write) ||
+            (file && file.use_count() == 1 &&
+                shared_state_->advisory_file_locks->has_locks_for_close(*file));
+        operation.description.reset();
+        return shared;
+    };
+    const auto publish = [&](bool shared) {
+        if (shared)
+            shared_state_->note_io_event_transition();
+        else
+            note_local_io_event_transition_locked();
+        // Both FIFO admission and deferred filesystem dispatch in another
+        // task may now proceed, even if the next request completes inline.
+        if (indexed)
+            shared_state_->note_file_event_transition();
+    };
     queue.start_ready();
     for (;;) {
-        if (const auto waiting = queue.admission();
-            waiting &&
-            (waiting->abandoned || (waiting->owner == process_.pid &&
-                                       queue.admits(waiting->size)))) {
+        if (const auto waiting = queue.admissible(process_.pid)) {
             queue.retire_admission();
             if (waiting->abandoned || !copy_file_io_input(*waiting)) {
                 waiting->committed = true;
-                waiting->description.reset();
-                shared_state_->note_io_event_transition();
+                publish(release_description(*waiting, false));
                 continue;
             }
             queue.push(waiting);
         }
-        const auto operation = queue.front();
+        const auto operation = queue.completed(process_.pid);
         if (!operation)
-            break;
-        if (!operation->ready() ||
-            (!operation->abandoned && operation->owner != process_.pid))
             break;
         const auto host_error = operation->cancelled || operation->error ||
                 operation->host_work ? 0
@@ -266,6 +290,8 @@ void CompatibilityKernel::service_file_io()
                 static_cast<void>(shared_state_->guest_file_generation_registry
                         ->publish_descriptor(operation->path, descriptor,
                             GuestFileMutationKind::Write));
+                if (!bytes.empty())
+                    operation->description->mark_written();
             } else if (!operation->abandoned) {
                 const GuestReadBuffer target { operation->address,
                     operation->vectors };
@@ -291,13 +317,16 @@ void CompatibilityKernel::service_file_io()
         operation->host_work.reset();
         operation->host_call = {};
         operation->host_complete = {};
-        operation->description.reset();
+        const bool shared = release_description(*operation,
+            operation->kind == FileIoOperation::Kind::Write ||
+                (operation->kind == FileIoOperation::Kind::HostCall &&
+                    !operation->read_only_host_call));
         operation->mapping_identity.reset();
         operation->committed = true;
         // Commit finishes the ordered file effects. The parked continuation
         // retains its result without holding up the next host transfer.
         queue.pop();
-        shared_state_->note_io_event_transition();
+        publish(shared);
         if (!operation->abandoned && operation->notification_signal)
             static_cast<void>(deliver_signal(operation->notification_signal));
         if (operation->synchronous && !operation->abandoned)

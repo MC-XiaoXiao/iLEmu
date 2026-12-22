@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 namespace ilemu {
@@ -59,6 +60,29 @@ std::optional<PcmSampleFormat> PcmSampleFormat::from_lpcm(
         return std::nullopt;
     format.sample_bytes_ = bits / 8U;
     return format;
+}
+
+void PcmSampleFormat::encode_mono(std::span<const std::int16_t> samples,
+    std::span<std::byte> output, std::uint32_t channels, bool planar) const
+{
+    if (!channels || samples.size() > output.size() / sample_bytes_ / channels)
+        return;
+    const auto shift =
+        fractional_bits_ ? fractional_bits_ : sample_bytes_ * 8U - 1U;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const float normalized = static_cast<float>(samples[i]) / 32768.0F;
+        const auto value =
+            floating_point_
+                ? std::bit_cast<std::uint32_t>(normalized)
+                : static_cast<std::uint32_t>(static_cast<std::int32_t>(
+                      std::ldexp(normalized, static_cast<int>(shift))));
+        for (std::uint32_t channel = 0; channel < channels; ++channel) {
+            const auto index =
+                planar ? channel * samples.size() + i : i * channels + channel;
+            std::memcpy(
+                output.data() + index * sample_bytes_, &value, sample_bytes_);
+        }
+    }
 }
 
 AudioSamples PcmSampleFormat::decode(

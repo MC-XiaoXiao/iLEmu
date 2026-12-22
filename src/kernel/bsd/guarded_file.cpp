@@ -212,6 +212,7 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
             bsd_error(cpu, darwin::error::invalid_argument);
             return;
         }
+        const PendingFilesystemDispatch original { number, registers };
         registers[1] = flags;
         if (number == 484U) {
             registers[2] = registers[4]; // data protection class
@@ -221,6 +222,14 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
         } else {
             registers[2] = mode;
             dispatch_bsd_filesystem(cpu, 5U);
+        }
+        // Namespace and writeback barriers may park open before it allocates
+        // a descriptor. Retry the guarded ABI, including the guard pointer,
+        // instead of treating the pathname in r0 as a completed descriptor.
+        if (auto pending = pending_filesystem_dispatches_.find(cpu.processor_id());
+            pending != pending_filesystem_dispatches_.end()) {
+            pending->second = original;
+            return;
         }
         if ((cpu.cpsr() & bsd_support::carry_flag) != 0U)
             return;

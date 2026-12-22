@@ -47,6 +47,18 @@ namespace {
     constexpr std::uint32_t einval = 22;
     constexpr std::uint32_t enotconn = 57;
 
+    bool device_requires_host_poll(
+        std::string_view kind, bool indexed)
+    {
+        // Offline serial replies are queued synchronously by write(), which
+        // publishes I/O readiness. Compass samples and delayed baseband
+        // replies can become readable without another guest write.
+        return kind == bsd::baseband_device::descriptor_kind ||
+            kind == CompassDevice::descriptor_kind ||
+            (kind == bsd::offline_serial_device::descriptor_kind &&
+                !indexed);
+    }
+
     template <typename Predicate>
     bool any_descriptor_knote(const std::vector<KeventRegistration>& registrations,
         Predicate&& predicate)
@@ -60,13 +72,22 @@ namespace {
             });
     }
 
-    void post_kernel_event(KernelSharedState& state, std::uint32_t event_class,
+    KernelSharedState::KernelEvent make_kernel_event_locked(
+        KernelSharedState& state, std::uint32_t event_class,
         std::uint32_t event_subclass, std::uint32_t event_code,
         std::span<const std::byte> event_data)
     {
-        std::lock_guard socket_lock { state.socket_mutex };
-        kernel_network::post_kernel_event_locked(
-            state, event_class, event_subclass, event_code, event_data);
+        const auto identifier = state.next_kernel_event_identifier++;
+        return {
+            identifier,
+            darwin::network::kernel_event_vendor_apple,
+            event_class,
+            event_subclass,
+            event_code,
+            darwin::network::make_kernel_event(identifier,
+                darwin::network::kernel_event_vendor_apple, event_class,
+                event_subclass, event_code, event_data),
+        };
     }
 
 } // namespace
@@ -76,22 +97,19 @@ namespace kernel_network {
         std::uint32_t event_class, std::uint32_t event_subclass,
         std::uint32_t event_code, std::span<const std::byte> event_data)
     {
-        const auto identifier = state.next_kernel_event_identifier++;
-        KernelSharedState::KernelEvent event {
-            identifier,
-            darwin::network::kernel_event_vendor_apple,
-            event_class,
-            event_subclass,
-            event_code,
-            darwin::network::make_kernel_event(identifier,
-                darwin::network::kernel_event_vendor_apple,
-                event_class, event_subclass, event_code, event_data),
-        };
-        state.kernel_events.push_back(std::move(event));
-        while (state.kernel_events.size() >
-               darwin::network::maximum_retained_kernel_events) {
+        const auto event =
+            std::make_shared<const KernelSharedState::KernelEvent>(
+                make_kernel_event_locked(state, event_class, event_subclass,
+                    event_code, event_data));
+        state.kernel_events.push_back(*event);
+        if (state.kernel_events.size() > darwin::network::maximum_retained_kernel_events)
             state.kernel_events.pop_front();
-        }
+        std::erase_if(state.system_event_listeners, [&](const auto& entry) {
+            const auto socket = entry.lock();
+            if (socket)
+                socket->enqueue(event);
+            return !socket;
+        });
         state.note_io_event_transition();
     }
 
@@ -137,36 +155,41 @@ namespace kernel_network {
     }
 } // namespace kernel_network
 
-void CompatibilityKernel::set_host_network_policy(HostNetworkPolicy policy)
+void CompatibilityKernel::initialize_wifi(
+    std::vector<std::string> preferred_networks, bool powered)
 {
-    host_network_policy_ = policy;
-    constexpr bool service_available = true;
-    bool availability_changed = false;
+    {
+        std::lock_guard network_lock { shared_state_->network_mutex };
+        shared_state_->network_interfaces.try_emplace(
+            "en0",
+            KernelSharedState::NetworkInterface {
+                darwin::network::interface_flag_broadcast |
+                    darwin::network::interface_flag_simplex |
+                    darwin::network::interface_flag_multicast,
+                2, darwin::network::interface_family_ethernet, 0,
+                darwin::network::default_ethernet_mtu,
+                darwin::network::interface_type_ethernet,
+                darwin::network::media_type_ieee80211,
+                virtual_network::interface_mac_address, 6 });
+    }
+    // Publish the shared radio once at boot. Each task has a host socket
+    // policy, but neither fork nor a policy change should power-cycle en0.
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        // The policy gates host socket reachability, not guest hardware.
-        // Isolated devices retain their virtual 802.11 controller and local
-        // network state while BSD internet sockets remain host-inaccessible.
-        availability_changed =
-            shared_state_->wifi_service_available != service_available;
-        shared_state_->wifi_service_available = service_available;
+        if (shared_state_->wifi_service_available)
+            return;
+        shared_state_->wifi_service_available = true;
     }
-    // Every forked process receives its own kernel facade and host socket
-    // policy, but the radio is one shared device. Reapplying an unchanged host
-    // capability must not undo a guest Wi-Fi or airplane-mode decision.
-    if (!availability_changed)
-        return;
-
+    wifi_state_->set_preferred_networks(std::move(preferred_networks));
     const auto before = wifi_state_->snapshot();
-    // Publishing a usable backend powers the radio. Association is restored
-    // only when the guest data partition already marks a visible network as
-    // preferred; a fresh device remains idle until its first native join.
-    const auto power_changed = wifi_state_->set_power(service_available);
-    if (power_changed) {
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
-    }
+    if (wifi_state_->set_power(powered))
+        apply_wifi_transition(before, wifi_state_->snapshot());
+}
+
+void CompatibilityKernel::disable_wifi_network()
+{
+    wifi_state_->clear_access_points();
+    initialize_wifi({}, false);
 }
 
 std::optional<darwin::network::InterfaceSnapshot>
@@ -222,13 +245,8 @@ bool CompatibilityKernel::receive_socket_message(
 
     GuestSocketReceiveTarget target {memory_, 0, 0, iovecs};
 
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min(packet.size(), receive_capacity);
@@ -238,10 +256,20 @@ bool CompatibilityKernel::receive_socket_message(
             bsd_error(cpu, efault);
         } else {
             if ((message.flags() & 0x2U) == 0) // MSG_PEEK
-                statistics.consume();
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
 
     if (const auto udp = virtual_udp_sockets_.find(fd);
@@ -490,6 +518,7 @@ bool CompatibilityKernel::receive_socket_message(
         return true;
     }
     auto& queue = endpoint->second.receive_queue();
+    const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
     const bool end_of_stream = !endpoint->second.local_read_open() ||
                                !endpoint->second.peer_write_open();
     SocketRightsControl control;
@@ -512,6 +541,8 @@ bool CompatibilityKernel::receive_socket_message(
                     return import_descriptor(transfer);
                 });
         });
+    if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
+        shared_state_->note_io_object_transition(endpoint->second.io_object_id());
     if (!received.ready)
         return false;
     if (received.error != 0) {
@@ -543,8 +574,9 @@ bool CompatibilityKernel::receive_socket_message(
 }
 
 bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
-    std::uint32_t address, std::uint32_t size, const GuestSocketAddressOutput& source,
-    std::span<const GuestReadVector> vectors)
+    std::uint32_t address, std::uint32_t size,
+    const GuestSocketAddressOutput& source,
+    std::span<const GuestReadVector> vectors, bool peek)
 {
     if (socket_defunct(fd)) {
         bsd_error(cpu, bsd_support::not_connected);
@@ -557,13 +589,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     if (bpf_descriptors_.contains(fd)) {
         return receive_bpf_bytes(cpu, fd, address, size, vectors);
     }
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min<std::size_t>(packet.size(), size);
@@ -571,14 +598,30 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
             !source.copy_received(memory_, {})) {
             bsd_error(cpu, efault);
         } else {
-            statistics.consume();
+            if (!peek)
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
-        event_stream->second && event_stream->second->readable()) {
+        event_stream->second) {
+        // A fork or dup can share the stream. Keep the prepared span valid
+        // through copyout and consume only after a successful copy.
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (!event_stream->second->readable())
+            return false;
         const auto previous_format = event_stream->second->format();
         const auto bytes = event_stream->second->prepare_read(size);
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
@@ -601,7 +644,7 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind) {
-        const auto bytes = offline_serial_state_.read(size);
+        const auto bytes = shared_state_->offline_serial->read(size);
         if (bytes.empty())
             return false;
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
@@ -683,26 +726,6 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
-        descriptor->second == "system-event-socket") {
-        const auto event = consume_system_event(fd);
-        if (!event)
-            return false;
-        const auto copied_size =
-            std::min<std::size_t>(size, event->bytes.size());
-        if (!GuestReadBuffer {address, vectors}.copy(
-                memory_, std::span<const std::byte> { event->bytes }.first(
-                             copied_size))) {
-            bsd_error(cpu, darwin::error::bad_address);
-        } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(copied_size));
-            output_.write(
-                "[network] kern_event id=" + std::to_string(event->identifier) +
-                " code=" + std::to_string(event->event_code) + "\n");
-        }
-        return true;
-    }
-    if (const auto descriptor = virtual_descriptors_.find(fd);
-        descriptor != virtual_descriptors_.end() &&
         descriptor->second == "route-socket") {
         const auto message = consume_route_message(fd);
         if (!message)
@@ -727,6 +750,7 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
         if (!endpoint->second.description)
             return false;
         auto& queue = endpoint->second.receive_queue();
+        const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
         const bool end_of_stream = !endpoint->second.local_read_open() ||
                                    !endpoint->second.peer_write_open();
         SocketRightsControl control;
@@ -749,6 +773,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                         return import_descriptor(transfer);
                     });
             });
+        if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
     }
     if (!received.ready)
         return false;
@@ -903,7 +929,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     if (!accepted_fd) {
         if (shared_state_->darwin_version >= DarwinGeneration::Ios6) {
             listener->second->pending_endpoints.pop_front();
-            shared_state_->note_io_event_transition();
+            shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         }
         bsd_error(cpu, 24); // EMFILE
         return true;
@@ -911,6 +937,10 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     auto accepted =
         std::move(listener->second->pending_endpoints.front());
     listener->second->pending_endpoints.pop_front();
+    if (poll_gate_.attached()) {
+        shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
+        shared_state_->note_io_object_transition(accepted.endpoint.io_object_id());
+    }
     const auto pair = accepted.endpoint.pair;
     virtual_descriptors_[*accepted_fd] = "unix-stream";
     socket_pair_endpoints_[*accepted_fd] = std::move(accepted.endpoint);
@@ -979,27 +1009,19 @@ void CompatibilityKernel::apply_wifi_transition(
                 kernel_network::make_interface_snapshot(name, interface);
         }
 
-        if (after.powered) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_up);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_up |
-                        darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
-        }
-        if (after.associated_access_point) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_running |
-                darwin::network::interface_flag_output_active);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
+        // IFF_OACTIVE describes an in-progress transmission, not association.
+        constexpr auto link_flags =
+            darwin::network::interface_flag_up |
+            darwin::network::interface_flag_running |
+            darwin::network::interface_flag_output_active;
+        interface.flags &= static_cast<std::uint16_t>(~link_flags);
+        if (after.powered)
+            interface.flags |= darwin::network::interface_flag_up;
+        if (after.associated_access_point)
+            interface.flags |= darwin::network::interface_flag_running;
+        else {
+            interface.ipv4_signature = { };
+            interface.ipv6_signature = { };
         }
 
         interface.has_ipv4 = after.ipv4.has_value();
@@ -1048,70 +1070,39 @@ void CompatibilityKernel::apply_wifi_transition(
             darwin::network::kernel_event_inet_address_deleted,
             std::move(deleted_address_snapshot));
     }
+    namespace driver = darwin::network::apple80211_driver;
     const bool association_changed =
-        before.associated_access_point.has_value() != after.associated_access_point.has_value() ||
-        (before.associated_access_point && after.associated_access_point &&
-            before.associated_access_point->bssid != after.associated_access_point->bssid);
+        was_linked != is_linked ||
+        (was_linked && is_linked &&
+            before.associated_access_point->bssid !=
+                after.associated_access_point->bssid);
     if (before.powered != after.powered)
-        inject_wifi_driver_event(0, 1); // APPLE80211_M_POWER_CHANGED
+        inject_wifi_driver_event(driver::event_power_changed);
     if (association_changed) {
-        inject_wifi_driver_event(0, 2); // APPLE80211_M_SSID_CHANGED
-        inject_wifi_driver_event(0, 3); // APPLE80211_M_BSSID_CHANGED
+        inject_wifi_driver_event(driver::event_ssid_changed);
+        inject_wifi_driver_event(driver::event_bssid_changed);
     }
     if (before.powered != after.powered || association_changed)
-        inject_wifi_driver_event(0, 4); // APPLE80211_M_LINK_CHANGED
-
+        inject_wifi_driver_event(driver::event_link_changed);
 }
 
-void CompatibilityKernel::inject_wifi_driver_event(
-    std::uint32_t, std::uint32_t event)
+void CompatibilityKernel::inject_wifi_driver_event(std::uint32_t code)
 {
-    if (event == 0)
-        return;
-    namespace wifi_driver = darwin::network::apple80211_driver;
-    for (const auto& [descriptor, kind] : virtual_descriptors_) {
-        if (kind == wifi_driver::event_descriptor_kind) {
-            auto& stream = wifi_driver_event_streams_[descriptor];
-            if (!stream)
-                stream = std::make_shared<wifi_driver::EventStream>();
-            stream->enqueue(event);
-        }
-    }
-    // Native Apple80211 clients consume a kern_event_msg with a fixed
-    // IFNAMSIZ name payload through PF_SYSTEM/SYSPROTO_EVENT.
-    constexpr std::uint32_t ieee80211_event_class = 6;
-    constexpr std::uint32_t apple80211_event_subclass = 1;
-    constexpr std::uint32_t link_changed_event = 4;
-    constexpr std::size_t link_changed_data_size = 8 * sizeof(std::uint32_t);
-    std::vector<std::byte> payload(darwin::network::interface_name_size +
-        (event == link_changed_event ? link_changed_data_size : 0));
-    if (event == link_changed_event) {
-        const auto radio = wifi_state_->snapshot();
-        const auto signal = radio.associated_access_point
-            ? std::clamp(radio.associated_access_point->rssi -
-                    wifi_driver::scan_signal_floor_dbm,
-                  0, wifi_driver::scan_signal_ceiling_dbm -
-                         wifi_driver::scan_signal_floor_dbm)
-            : 0;
-        // Common link/signal prefix followed by the complete extended tail.
-        // Native readers validate the tail length even on a successful link;
-        // zeroed optional metadata also preserves legacy prefix consumers.
-        const std::array<std::uint32_t, 8> link_data {
-            radio.associated_access_point ? 0U : 1U,
-            static_cast<std::uint32_t>(signal), 0, 0, 0, 0, 0, 0
-        };
-        for (std::size_t index = 0; index < link_data.size(); ++index) {
-            for (std::size_t byte = 0; byte < 4; ++byte) {
-                payload[darwin::network::interface_name_size + index * 4 + byte] =
-                    static_cast<std::byte>((link_data[index] >> (byte * 8)) & 0xffU);
-            }
-        }
-    }
-    constexpr std::string_view name { "en0" };
-    std::transform(name.begin(), name.end(), payload.begin(),
-        [](char value) { return static_cast<std::byte>(value); });
-    post_kernel_event(*shared_state_, ieee80211_event_class,
-        apple80211_event_subclass, event, payload);
+    namespace driver = darwin::network::apple80211_driver;
+    const auto event = code == driver::event_link_changed
+                           ? driver::link_event(wifi_state_->snapshot())
+                           : driver::Event { code, { } };
+    std::lock_guard lock { shared_state_->socket_mutex };
+    // The ioctl issuer, the scan requester and the listeners need not
+    // belong to the same process. Each open stream receives one copy.
+    std::erase_if(shared_state_->wifi_event_listeners, [&](const auto& entry) {
+        const auto listener = entry.lock();
+        if (listener)
+            listener->enqueue(event);
+        return !listener;
+    });
+    kernel_network::post_kernel_event_locked(*shared_state_, driver::event_class,
+        driver::event_subclass, code, event.kernel_data("en0"));
 }
 
 void CompatibilityKernel::post_network_event(std::string_view interface_name,
@@ -1137,9 +1128,12 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
                       ? darwin::network::make_ipv6_network_event_data(snapshot)
                       : darwin::network::make_network_event_data(snapshot));
 
-    post_kernel_event(*shared_state_,
-        darwin::network::kernel_event_network_class, event_subclass,
-        event_code, event_data);
+    {
+        std::lock_guard socket_lock { shared_state_->socket_mutex };
+        kernel_network::post_kernel_event_locked(*shared_state_,
+            darwin::network::kernel_event_network_class, event_subclass,
+            event_code, event_data);
+    }
     refresh_network_policy_clients();
 }
 
@@ -1150,54 +1144,60 @@ void CompatibilityKernel::post_data_link_event(
         darwin::network::kernel_event_data_link_subclass, event_code);
 }
 
-bool CompatibilityKernel::system_event_matches(
-    std::uint32_t fd, const KernelSharedState::KernelEvent& event) const
+void CompatibilityKernel::set_system_event_filter(
+    SystemEventSocket& socket, const std::array<std::uint32_t, 3>& filter)
 {
-    const auto filter = system_event_filters_.find(fd);
-    if (filter == system_event_filters_.end())
-        return true;
-    const auto [vendor, event_class, subclass] = filter->second;
-    if (vendor == darwin::network::kernel_event_any)
-        return true;
-    if (vendor != event.vendor)
-        return false;
-    if (event_class == darwin::network::kernel_event_any)
-        return true;
-    if (event_class != event.event_class)
-        return false;
-    return subclass == darwin::network::kernel_event_any ||
-           subclass == event.event_subclass;
+    namespace driver = darwin::network::apple80211_driver;
+    std::lock_guard lock { shared_state_->socket_mutex };
+    if (socket.filter == filter)
+        return;
+    socket.filter = filter;
+    if (filter != std::array { darwin::network::kernel_event_vendor_apple,
+                      driver::event_class, driver::event_subclass })
+        return;
+
+    // The radio may already be linked when a new monitor attaches. A
+    // snapshot belongs to this socket only, never to existing subscribers.
+    const auto event = driver::link_event(wifi_state_->snapshot());
+    socket.enqueue(std::make_shared<const KernelSharedState::KernelEvent>(
+        make_kernel_event_locked(*shared_state_, driver::event_class,
+            driver::event_subclass, event.code, event.kernel_data("en0"))));
+    shared_state_->note_io_event_transition();
 }
 
-bool CompatibilityKernel::system_event_available(std::uint32_t fd) const
+void KernelSharedState::SystemEventSocket::enqueue(
+    const std::shared_ptr<const KernelEvent>& event)
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return false;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    return std::any_of(shared_state_->kernel_events.begin(),
-        shared_state_->kernel_events.end(), [&](const auto& event) {
-            return event.identifier >= cursor->second &&
-                   system_event_matches(fd, event);
-        });
+    // XNU's wildcard at either outer level covers its children too.
+    constexpr auto any = darwin::network::kernel_event_any;
+    const auto [vendor, event_class, subclass] = filter;
+    if (vendor != any) {
+        if (vendor != event->vendor)
+            return;
+        if (event_class != any &&
+            (event_class != event->event_class ||
+                (subclass != any && subclass != event->event_subclass)))
+            return;
+    }
+    if (pending.size() >= darwin::network::maximum_retained_kernel_events)
+        return;
+    if (pending.empty())
+        ++read_generation;
+    pending_bytes += static_cast<std::uint32_t>(event->bytes.size());
+    pending.push_back(event);
 }
 
-std::optional<KernelSharedState::KernelEvent>
-CompatibilityKernel::consume_system_event(std::uint32_t fd)
+std::span<const std::byte> KernelSharedState::SystemEventSocket::next() const
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return std::nullopt;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto event = std::find_if(shared_state_->kernel_events.begin(),
-        shared_state_->kernel_events.end(), [&](const auto& candidate) {
-            return candidate.identifier >= cursor->second &&
-                   system_event_matches(fd, candidate);
-        });
-    if (event == shared_state_->kernel_events.end())
-        return std::nullopt;
-    cursor->second = event->identifier + 1U;
-    return *event;
+    if (pending.empty())
+        return { };
+    return pending.front()->bytes;
+}
+
+void KernelSharedState::SystemEventSocket::consume()
+{
+    pending_bytes -= static_cast<std::uint32_t>(pending.front()->bytes.size());
+    pending.pop_front();
 }
 
 bool CompatibilityKernel::route_message_available(std::uint32_t fd) const
@@ -1341,12 +1341,12 @@ void CompatibilityKernel::synchronize_interface_routes(
     }
     for (const auto& removed : update.removed) {
         post_route_message(darwin::route::make_entry_message(removed, 0, 0,
-                               false, false, darwin::route::message_delete),
+                               false, nullptr, darwin::route::message_delete),
             removed.family);
     }
     for (const auto& added : update.added) {
         post_route_message(darwin::route::make_entry_message(added, 0, 0, false,
-                               false, darwin::route::message_add),
+                               nullptr, darwin::route::message_add),
             added.family);
     }
     if (!update.removed.empty() || !update.added.empty()) {
@@ -1358,16 +1358,21 @@ void CompatibilityKernel::synchronize_interface_routes(
     }
 }
 
-bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
+bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
+    std::uint64_t* read_generation) const
 {
+    if (const auto stream = fsevent_descriptors_.find(fd);
+        stream != fsevent_descriptors_.end())
+        return stream->second->state().pending != 0;
     if (const auto policy = network_policy_descriptors_.find(fd);
         policy != network_policy_descriptors_.end())
         return policy->second->readable();
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
-        return control->second->statistics &&
-            control->second->statistics->pending_bytes() != 0;
+        if (read_generation)
+            *read_generation = control->second->read_generation;
+        return control->second->pending_bytes() != 0;
     }
     const auto descriptor = virtual_descriptors_.find(fd);
     if (descriptor != virtual_descriptors_.end() &&
@@ -1377,7 +1382,7 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (file_descriptors_.contains(fd))
         return true;
-    if (bpf_descriptor_readable(fd))
+    if (bpf_descriptor_readable(fd, read_generation))
         return true;
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == "random") {
@@ -1387,7 +1392,12 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
-        event_stream->second && event_stream->second->readable()) {
+        event_stream->second) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (!event_stream->second->readable())
+            return false;
+        if (read_generation)
+            *read_generation = event_stream->second->read_generation();
         return true;
     }
     if (descriptor != virtual_descriptors_.end() &&
@@ -1400,17 +1410,16 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind &&
-        offline_serial_state_.pending_bytes() != 0) {
+        shared_state_->offline_serial->pending_bytes() != 0) {
         return true;
     }
-    if (const auto host = host_sockets_.find(fd);
-        host != host_sockets_.end() && host->second->readable()) {
-        return true;
-    }
+    // These backends own the descriptor's complete receive state. A negative
+    // result cannot become ready through a different descriptor kind below.
+    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
+        return host->second->readable() || socket_defunct(fd);
     if (const auto udp = virtual_udp_sockets_.find(fd);
-        udp != virtual_udp_sockets_.end() && udp->second->readable()) {
-        return true;
-    }
+        udp != virtual_udp_sockets_.end())
+        return udp->second->readable(read_generation) || socket_defunct(fd);
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (socket_defunct(fd))
         return true;
@@ -1423,25 +1432,32 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
             }
         }
     }
-    const auto socket_ready = [&](std::uint32_t socket_fd) {
-        const auto endpoint = socket_pair_endpoints_.find(socket_fd);
-        if (endpoint == socket_pair_endpoints_.end())
-            return false;
+    if (const auto endpoint = socket_pair_endpoints_.find(fd);
+        endpoint != socket_pair_endpoints_.end()) {
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         return endpoint->second.description &&
                (!endpoint->second.receive_queue().bytes.empty() ||
                    !endpoint->second.local_read_open() ||
                    !endpoint->second.peer_write_open());
-    };
-    if (socket_ready(fd))
+    }
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (socket->second->pending.empty())
+            return false;
+        if (read_generation)
+            *read_generation = socket->second->read_generation;
         return true;
-    if (system_event_available(fd))
-        return true;
+    }
     if (route_message_available(fd))
         return true;
     const auto queue = kqueues_.find(fd);
     if (queue == kqueues_.end())
         return false;
+    // A sole timer's next expiry identifies its readable edge. A delayed
+    // parent probe may miss the quiet interval between two expirations.
+    if (read_generation && queue->second.size() == 1U && queue->second.front().timer)
+        *read_generation = queue->second.front().timer->deadline().value_or(0U);
     // The zero-capacity probe shares kevent's filter and EV_CLEAR rules. It
     // updates readiness observations without copying out or consuming events.
     return const_cast<CompatibilityKernel*>(this)->collect_ready_kevents(
@@ -1465,6 +1481,7 @@ bool CompatibilityKernel::descriptor_writable(std::uint32_t fd) const
     }
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
         return control->second->peer.has_value();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
@@ -1481,37 +1498,106 @@ bool CompatibilityKernel::descriptor_writable(std::uint32_t fd) const
     return false;
 }
 
+std::chrono::steady_clock::time_point
+CompatibilityKernel::descriptor_host_probe_deadline_locked(
+    std::uint32_t fd, bool want_read, bool want_write) const
+{
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::time_point::max();
+    const auto periodic = [&] {
+        deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds { 1 });
+    };
+    // A second visit to an active node is a cycle. Completed subtrees have
+    // already contributed their deadlines, including converging dup chains.
+    if (!want_read && !want_write)
+        return deadline;
+    // A write-only visit must not hide a later read through the same alias.
+    DescriptorPollVisited reads, writes;
+    struct Visit {
+        std::uint32_t fd;
+        bool read, write, finished;
+    };
+    boost::container::small_vector<Visit, 8> stack;
+    stack.push_back({ fd, want_read, want_write, false });
+    while (!stack.empty()) {
+        const auto [current, read, write, finished] = stack.back();
+        stack.pop_back();
+        auto& visited = read ? reads : writes;
+        if (finished) {
+            visited.find(current)->second = false;
+            continue;
+        }
+        const auto dup = duplicated_descriptors_.find(current);
+        const auto queue = kqueues_.find(current);
+        if (dup != duplicated_descriptors_.end() || queue != kqueues_.end()) {
+            const auto [entry, inserted] = visited.try_emplace(current, true);
+            if (!inserted) {
+                if (entry->second)
+                    periodic();
+                continue;
+            }
+            stack.push_back({ current, read, write, true });
+            if (dup != duplicated_descriptors_.end()) {
+                stack.push_back({ dup->second, read, write, false });
+            } else if (read) {
+                for (const auto& event : queue->second) {
+                    const bool readable = event.filter == darwin::kqueue::filter_read;
+                    const bool writable = event.filter == darwin::kqueue::filter_write;
+                    if (event.enabled && (readable || writable))
+                        stack.push_back({ static_cast<std::uint32_t>(event.ident),
+                            readable, writable, false });
+                }
+            }
+            continue;
+        }
+        const auto kind = virtual_descriptors_.find(current);
+        if (kind == virtual_descriptors_.end())
+            continue;
+        if (kind->second == bsd::baseband_device::descriptor_kind) {
+            if (!read)
+                continue;
+            if (const auto endpoint = baseband_open_description(current))
+                deadline = std::min(deadline, endpoint->next_receive_deadline());
+        } else if (kind->second == CompassDevice::descriptor_kind) {
+            if (!read)
+                continue;
+            const auto now = Clock::now();
+            const auto delay = shared_state_->compass.next_sample_delay_ns(
+                shared_state_->clock.now(), shared_state_->sensors.get());
+            if (delay) {
+                const auto ns = shared_state_->sensors ? *delay : 16'000'000U;
+                deadline = std::min(deadline, now + std::chrono::nanoseconds { ns });
+            }
+        } else if (device_requires_host_poll(kind->second, poll_gate_.attached())) {
+            periodic();
+        }
+    }
+    return deadline;
+}
+
 bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
 {
     // Most pending waits refer to leaf descriptors. Avoid allocating a cycle
     // guard for those immutable terminal cases; recursive traversal handles
     // dup chains and kqueues with active read/write knotes.
     if (!duplicated_descriptors_.contains(fd)) {
-        if (virtual_udp_sockets_.contains(fd) ||
-            bpf_descriptors_.contains(fd) ||
-            wifi_driver_event_streams_.contains(fd)) {
-            return true;
-        }
+        // In-memory UDP, BPF and Wi-Fi events publish the shared I/O
+        // generation. Delayed Wi-Fi completions use the guest timer queue.
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
-            (kind->second == bsd::baseband_device::descriptor_kind ||
-                kind->second == bsd::offline_serial_device::descriptor_kind ||
-                kind->second == CompassDevice::descriptor_kind)) {
+            device_requires_host_poll(kind->second, poll_gate_.attached())) {
             return true;
         }
         const auto queue = kqueues_.find(fd);
         if (queue == kqueues_.end())
             return false;
-        const auto active = any_descriptor_knote(queue->second,
-            [](std::uint32_t) { return true; });
-        if (!active)
-            return false;
-        // The root is already classified. Retain its cycle marker without
-        // repeating the descriptor lookups in the recursive leaf probe.
         DescriptorPollVisited visited;
-        visited.try_emplace(fd, true);
         return any_descriptor_knote(queue->second,
             [&](std::uint32_t descriptor) {
+                // Mark the root only when its first active descriptor is
+                // reached, avoiding a separate scan of the same knote prefix.
+                if (visited.empty())
+                    visited.try_emplace(fd, true);
                 return descriptor_requires_host_poll(descriptor, visited);
             });
     }
@@ -1525,15 +1611,9 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd,
     const auto duplicate = duplicated_descriptors_.find(fd);
     const auto queue = kqueues_.find(fd);
     if (duplicate == duplicated_descriptors_.end()) {
-        if (virtual_udp_sockets_.contains(fd) ||
-            bpf_descriptors_.contains(fd) || wifi_driver_event_streams_.contains(fd)) {
-            return true;
-        }
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
-            (kind->second == bsd::baseband_device::descriptor_kind ||
-                kind->second == bsd::offline_serial_device::descriptor_kind ||
-                kind->second == CompassDevice::descriptor_kind)) {
+            device_requires_host_poll(kind->second, poll_gate_.attached())) {
             return true;
         }
         if (queue == kqueues_.end())
@@ -1624,46 +1704,71 @@ bool CompatibilityKernel::mach_kevent_observation_current(
 }
 
 bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
-    std::vector<MachPollDependency>* dependencies) const
+    MachPollDependencies* dependencies) const
 {
-    if (!kqueues_.contains(queue_fd))
+    if (!kqueues_.contains(queue_fd) &&
+        !(poll_gate_.attached() && duplicated_descriptors_.contains(queue_fd)))
         return true;
-    DescriptorPollVisited visited;
-    const auto required = [&](auto&& self, std::uint32_t fd, bool nested) -> bool {
+    // Flat JIT queues never need a cycle guard. Seed the root only when
+    // traversal actually reaches another queue or an alias.
+    std::optional<DescriptorPollVisited> visited;
+    if (!poll_gate_.attached())
+        visited.emplace();
+    const auto required = [&](auto&& self, std::uint32_t fd, bool untracked) -> bool {
         const auto queue = kqueues_.find(fd);
         const auto duplicate = duplicated_descriptors_.find(fd);
         if (queue == kqueues_.end() && duplicate == duplicated_descriptors_.end())
             return false;
         // Retain conservative polling for cycles, while reusing completed
         // negative results when several descriptor paths reach the same queue.
-        const auto [entry, inserted] = visited.try_emplace(fd, true);
-        if (!inserted)
-            return entry->second;
+        if (visited || fd != queue_fd || queue == kqueues_.end()) {
+            if (!visited) {
+                visited.emplace();
+                if (fd != queue_fd)
+                    visited->try_emplace(queue_fd, true);
+            }
+            const auto [entry, inserted] = visited->try_emplace(fd, true);
+            if (!inserted)
+                return entry->second;
+        }
         if (queue == kqueues_.end()) {
             const auto result = self(self, duplicate->second, true);
-            visited.find(fd)->second = result;
+            visited->find(fd)->second = result;
             return result;
         }
         for (const auto& registration : queue->second) {
             if (!registration.enabled)
                 continue;
-            // The outer wait's deadline cache covers its direct timers.
-            // Nested timers still require the existing full readiness probe.
-            if ((nested && registration.timer) ||
-                (registration.filter == darwin::kqueue::filter_mach_port &&
-                    !mach_kevent_observation_current(registration)))
+            // pending_io_deadline_locked covers timers below readable
+            // queues. Keep the conservative probe on all other paths.
+            if (untracked && registration.timer)
                 return true;
+            if (registration.filter == darwin::kqueue::filter_mach_port &&
+                !mach_kevent_observation_current(registration)) {
+                // A nested descriptor probe may have short-circuited before
+                // this knote. Resolve it under the IPC lock before deciding
+                // that the whole wait has an unknown Mach dependency.
+                if (!poll_gate_.attached() || ready_mach_kevent_name(registration) ||
+                    !mach_kevent_observation_current(registration))
+                    return true;
+            }
             if (dependencies &&
                 registration.filter == darwin::kqueue::filter_mach_port) {
                 dependencies->push_back({ registration.empty_mach_queue_object,
                     registration.empty_mach_queue_generation });
             }
-            if ((registration.filter == darwin::kqueue::filter_read ||
-                    registration.filter == darwin::kqueue::filter_write) &&
-                self(self, static_cast<std::uint32_t>(registration.ident), true))
+            if (registration.filter != darwin::kqueue::filter_read &&
+                registration.filter != darwin::kqueue::filter_write)
+                continue;
+            const auto child = static_cast<std::uint32_t>(registration.ident);
+            if (child == queue_fd || self(self, child,
+                    untracked || registration.filter != darwin::kqueue::filter_read ||
+                        registration.deferred_delete ||
+                        (registration.flags & darwin::kqueue::event_clear) != 0U))
                 return true;
         }
-        visited.find(fd)->second = false;
+        if (visited)
+            visited->find(fd)->second = false;
         return false;
     };
     // Leaf descriptors retain their I/O-generation and host-probe wakeups;
@@ -1738,6 +1843,11 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     std::uint32_t fd, std::uint32_t& darwin_error) const
 {
     darwin_error = 0;
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return socket->second->pending_bytes;
+    }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == CompassDevice::descriptor_kind) {
@@ -1748,6 +1858,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
         event_stream->second) {
+        std::lock_guard lock { shared_state_->socket_mutex };
         return event_stream->second->pending_byte_count();
     }
     if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
@@ -1777,7 +1888,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind) {
         return static_cast<std::uint32_t>(
-            std::min<std::size_t>(offline_serial_state_.pending_bytes(),
+            std::min<std::size_t>(shared_state_->offline_serial->pending_bytes(),
                 std::numeric_limits<std::uint32_t>::max()));
     }
     if (const auto endpoint = socket_pair_endpoints_.find(fd);
@@ -1790,8 +1901,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
-        return control->second->statistics ?
-            control->second->statistics->pending_bytes() : 0U;
+        return control->second->pending_bytes();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
@@ -1828,8 +1938,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::optional<std::uint32_t> required_qos_bucket)
 {
     // Delivery can erase or disable registrations and install a servicer.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
+    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+        ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
+    }
     const KeventWireFormat wire { format };
     const auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
@@ -1891,6 +2003,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                     deletion))
                 return std::nullopt;
             ++written;
+            if (poll_gate_.attached())
+                note_local_io_event_transition_locked(true);
             registration = queue->second.erase(registration);
             continue;
         }
@@ -1901,7 +2015,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
             continue;
         }
-        const auto source_state =
+        // EV_CLEAR needs the edge observed by the readiness test itself.
+        // A shared queue can drain and refill between two separate probes.
+        auto source_state =
             kevent_source_state(*registration).value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
@@ -1934,13 +2050,20 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->filter == darwin::kqueue::filter_read
                 ? descriptor != queue_fd &&
                     (terminal_listener_pending ? *terminal_listener_pending != 0
-                        : descriptor_readable(descriptor))
+                        : descriptor_readable(descriptor, &source_state.generation))
             : registration->filter == darwin::kqueue::filter_write
                 ? descriptor_writable(static_cast<std::uint32_t>(registration->ident))
             : registration->filter == darwin::kqueue::filter_mach_port
                 ? ready_mach_name.has_value()
                 : source_state.ready;
         if (!ready) {
+            if (registration->clear_delivered &&
+                registration->filter == darwin::kqueue::filter_read &&
+                kqueues_.contains(descriptor)) {
+                // The last scan may have omitted this suppressed edge.
+                note_timer_deadline_transition();
+                note_local_io_event_transition_locked(true);
+            }
             registration->clear_delivered = false;
             ++registration;
             continue;
@@ -1997,6 +2120,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->clear_delivered &&
             registration->clear_source_generation == source_state.generation &&
             registration->clear_available == available) {
+            if (registration->filter == darwin::kqueue::filter_read &&
+                kqueues_.contains(descriptor))
+                suppressed_kqueue_read_ = true;
             ++registration;
             continue;
         }
@@ -2012,12 +2138,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
             continue;
         }
-        result_flags |= registration->flags &
+        result_flags |= static_cast<std::uint16_t>(registration->flags &
             (darwin::kqueue::event_add | darwin::kqueue::event_enable |
                 darwin::kqueue::event_clear |
                 darwin::kqueue::event_dispatch |
                 darwin::kqueue::event_one_shot |
-                darwin::kqueue::event_udata_specific);
+                darwin::kqueue::event_udata_specific));
         if (clears_after_delivery)
             result_flags |= darwin::kqueue::event_clear;
         const auto event = event_address + written * wire.size();
@@ -2088,8 +2214,15 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->timer->consume(shared_state_->clock.now());
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
-            else
+            else {
                 note_timer_deadline_transition();
+                // Only a previously suppressed EV_CLEAR parent needs to
+                // observe a drain. A still-active parent will rearm this bit.
+                if (suppressed_kqueue_read_) {
+                    suppressed_kqueue_read_ = false;
+                    note_local_io_event_transition_locked(true);
+                }
+            }
         }
         if (clears_after_delivery) {
             registration->clear_delivered = true;
@@ -2097,6 +2230,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->clear_source_generation = source_state.generation;
             if (registration->filter == darwin::kqueue::filter_user)
                 registration->user_triggered = false;
+            if (poll_gate_.attached() && registration->filter == darwin::kqueue::filter_signal)
+                registration->data = 0;
             if (registration->vnode_watch)
                 registration->vnode_watch->acknowledge(filter_flags);
         }
@@ -2107,6 +2242,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 darwin::kqueue::event_udata_specific)) ==
                 (darwin::kqueue::event_dispatch |
                     darwin::kqueue::event_udata_specific);
+        if (poll_gate_.attached() && (one_shot_delivery ||
+                (registration->flags & darwin::kqueue::event_dispatch) != 0U))
+            note_local_io_event_transition_locked(true);
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
         } else {

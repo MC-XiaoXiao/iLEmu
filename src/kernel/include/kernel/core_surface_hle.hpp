@@ -86,12 +86,6 @@ private:
             surface_transport::Kind::CoreSurfaceClientBuffer
         };
         bool owns_memory { };
-        // Lookup imports a shared backing into this process' AddressSpace.
-        // Keep the exact page range so the final client release can drop the
-        // mapping without touching wrapped guest memory.
-        std::uint32_t imported_mapping_base { };
-        std::uint32_t imported_mapping_size { };
-        std::uint64_t imported_mapping_lease_token { };
         std::vector<std::uint32_t> lock_options;
         std::vector<SurfacePlane> planes;
         std::shared_ptr<const BufferLifetime> identity {
@@ -155,6 +149,8 @@ private:
     void recycle_imported_mapping(std::uint32_t base, std::uint32_t size);
     void release_imported_mapping(AddressSpace& memory, std::uint32_t base,
         std::uint32_t size, std::uint64_t mapping_lease_token);
+    void update_mapping_references(AddressSpace& memory, std::uint32_t id,
+        std::uint32_t base, std::uint32_t size, bool retain);
     [[nodiscard]] Buffer* find(std::uint32_t client);
     void submit(Buffer& buffer, UserlandHleCall& call);
 
@@ -162,9 +158,22 @@ private:
     std::map<std::pair<std::uint32_t, surface_transport::Kind>, std::uint32_t>
         clients_by_id_;
     std::map<std::uint32_t, std::vector<std::uint32_t>> free_client_buffers_;
-    // Imported page ranges come from the HLE data arena, whose general-purpose
-    // allocator is intentionally monotonic. Reuse only ranges that this class
-    // allocated, unmapped, and observed through final client release.
+    // A single leased range may be wrapped by several local surface IDs.
+    // Track their IDs so a stale wrapper cannot release a newer lease on
+    // the same address. Other processes and Mach ports own the pages, not
+    // this process' mapping.
+    struct SurfaceMapping {
+        std::uint32_t size;
+        std::uint64_t token;
+        std::vector<std::uint32_t> surface_ids;
+    };
+    std::map<std::uint32_t, SurfaceMapping> surface_mappings_;
+    struct SurfaceRange {
+        std::uint32_t base;
+        std::uint32_t size;
+    };
+    std::map<std::uint32_t, SurfaceRange> deferred_mapping_releases_;
+    // Reuse only reserved ranges no longer mapped in this process.
     std::map<std::uint32_t, std::uint32_t> free_imported_mappings_;
     std::size_t unsupported_trace_count_ { };
     std::optional<std::uint64_t> last_scanout_generation_;

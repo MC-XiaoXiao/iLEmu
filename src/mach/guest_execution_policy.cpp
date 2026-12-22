@@ -38,9 +38,9 @@ GuestExecutionPolicy::GuestExecutionPolicy(
     }
 }
 
-std::chrono::nanoseconds GuestExecutionPolicy::budget(
+GuestExecutionPolicy::Budget GuestExecutionPolicy::plan_budget(
     const XnuScheduler& scheduler,
-    const GuestExecutionBudgetRequest& request)
+    const GuestExecutionBudgetRequest& request) const
 {
     PerformanceLatencyScope latency { PerfLatencyKind::GuestExecutionBudget,
         performance_counters().cpu_source_diagnostics_enabled() };
@@ -50,11 +50,10 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
             "guest execution budget requires a registered XNU thread"
         };
     }
-    const auto history = histories_.find(request.thread);
-    const auto saturation_level =
-        history == histories_.end() ? 0U : history->second.saturation_level;
-    const auto translation_active = history != histories_.end() &&
-        history->second.translation_active;
+    const auto found = histories_.find(request.thread);
+    const auto turn = found == histories_.end() ? ThreadHistory { } : found->second;
+    const auto saturation_level = turn.saturation_level;
+    const auto translation_active = turn.translation_active;
     auto policy_cap = throughput_budget_;
 
     // A thread which just translated guest code is still building its cold
@@ -86,6 +85,11 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
     if (request.latency_sensitive)
         policy_cap = std::min(policy_cap, latency_budget_);
 
+    if (request.background_throttled)
+        policy_cap = std::min(policy_cap, std::chrono::nanoseconds { 350'000 });
+    else if (request.interacting)
+        policy_cap = std::min(policy_cap, std::chrono::nanoseconds { 1'750'000 });
+
     const auto adaptive_target = std::min(throughput_budget_,
         initial_budget_ * static_cast<std::int64_t>(saturation_level + 1U));
     const auto translation_floor = translation_active
@@ -114,20 +118,32 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
     limit_for_deadline(request.host_control_delay);
     limit_for_deadline(request.guest_realtime_deadline_delay);
     result = std::clamp(result, minimum_budget_, throughput_budget_);
-    auto& turn = histories_[request.thread];
-    if (turn.deadline <= request.now) {
-        turn.deadline = request.now + result;
-        turn.continuation_host_ns = 0;
-        turn.continuation_budget_ns = static_cast<std::uint64_t>(result.count());
-    } else {
+    if (turn.deadline > request.now) {
         // Host waits and short deferred returns share one fixed response
         // deadline. A different dispatch hint cannot renew this turn.
         result = std::min(result,
             std::max(minimum_budget_, std::chrono::duration_cast<
                 std::chrono::nanoseconds>(turn.deadline - request.now)));
-        turn.deadline = std::min(turn.deadline, request.now + result);
+        return { result, std::min(turn.deadline, request.now + result), false };
     }
-    return result;
+    return { result, request.now + result, true };
+}
+
+void GuestExecutionPolicy::commit_budget(XnuThreadId thread, const Budget& budget)
+{
+    auto& turn = histories_[thread];
+    turn.deadline = budget.deadline;
+    if (budget.new_turn) {
+        turn.continuation_host_ns = 0;
+        turn.continuation_budget_ns = static_cast<std::uint64_t>(budget.duration.count());
+    }
+}
+
+bool GuestExecutionPolicy::needs_progress_step(XnuThreadId thread) const
+{
+    const auto history = histories_.find(thread);
+    return history != histories_.end() &&
+        history->second.empty_cooperations >= maximum_empty_cooperations;
 }
 
 void GuestExecutionPolicy::host_completed(XnuThreadId thread)
@@ -163,13 +179,19 @@ std::optional<XnuThreadId> GuestExecutionPolicy::host_continuation(
 
 XnuSliceCompletion GuestExecutionPolicy::observe(
     XnuThreadId thread, XnuSliceCompletion completion, bool translated_code,
-    std::uint64_t host_execution_ns, std::chrono::nanoseconds host_slice_budget)
+    std::uint64_t host_execution_ns, std::chrono::nanoseconds host_slice_budget,
+    std::uint64_t ticks_consumed, std::chrono::steady_clock::time_point execution_deadline)
 {
     if (completion == XnuSliceCompletion::Terminate) {
         forget(thread);
         return completion;
     }
     auto history = histories_.find(thread);
+    // Only the serial owner updates policy state. Carry the worker's actual
+    // deadline across a host wait or deferred continuation.
+    if (history != histories_.end() &&
+        execution_deadline != std::chrono::steady_clock::time_point {})
+        history->second.deadline = execution_deadline;
     if (completion == XnuSliceCompletion::HostAwait && host_continuation_ == thread)
         host_continuation_.reset();
     const auto continuation = completion == XnuSliceCompletion::Continue ||
@@ -202,6 +224,17 @@ XnuSliceCompletion GuestExecutionPolicy::observe(
         if (host_continuation_ == thread)
             host_continuation_.reset();
     }
+    if (completion == XnuSliceCompletion::HostCooperate && ticks_consumed == 0) {
+        if (history == histories_.end())
+            history = histories_.try_emplace(thread).first;
+        auto& empty = history->second.empty_cooperations;
+        if (empty < maximum_empty_cooperations)
+            ++empty;
+        // An empty return is not a throughput sample.
+        return completion;
+    }
+    if (history != histories_.end())
+        history->second.empty_cooperations = 0;
     if (translated_code) {
         if (history == histories_.end())
             history = histories_.try_emplace(thread).first;

@@ -52,6 +52,8 @@ struct BootOptions {
     HostNetworkPolicy network { HostNetworkPolicy::Host };
     GlesBackend gles_backend { GlesBackend::Auto };
     bool windowed { };
+    bool simulate_screen_brightness { true };
+    bool use_microphone { };
     bool quiet_output { };
     bool control_enabled { };
     bool disable_scheduler_preemption { };

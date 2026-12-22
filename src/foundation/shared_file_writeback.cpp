@@ -26,17 +26,16 @@ namespace {
     {
         const auto& file = range.file;
         const auto descriptor = file->io_state->file_descriptor;
-        struct stat status { };
-        const bool sized = ::fstat(descriptor, &status) == 0 && status.st_size >= 0;
-        const auto size = sized ? static_cast<std::uint64_t>(status.st_size) : 0U;
-        // A mapped page does not own the vnode's length. After truncation,
-        // retire writes in the old page tail without extending the file again.
-        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
-            range.bytes.size(), range.offset < size ? size - range.offset : 0U));
+        // A mapping can outlive a truncate. Flushing its original extent
+        // must not grow the vnode again or resurrect a discarded suffix.
+        const auto current = file_descriptor_generation(descriptor);
+        const auto count = current && current->file_size > range.offset
+            ? std::min<std::uint64_t>(range.bytes.size(), current->file_size - range.offset)
+            : 0;
         std::size_t written = 0;
-        while (written < length) {
+        while (written < count) {
             const auto result = ::pwrite(descriptor,
-                range.bytes.data() + written, length - written,
+                range.bytes.data() + written, count - written,
                 static_cast<off_t>(range.offset + written));
             if (result < 0 && errno == EINTR)
                 continue;
@@ -53,7 +52,7 @@ namespace {
                     descriptor, GuestFileMutationKind::SharedWriteback));
         }
         retire_snapshots(range);
-        return sized && written == length;
+        return current && written == count;
     }
 }
 
@@ -140,11 +139,12 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
     files_.insert(file->io_state);
     const std::scoped_lock lock { page->mutex_ };
     const auto count = page->file_byte_count_;
+    const auto& bytes = page->writable_bytes();
     if (page->file_flushed_bytes_ &&
         (page->file_writeback_request_ == request_ ||
             (page->file_writeback_request_->ready() &&
                 page->file_writeback_request_->succeeded())) &&
-        std::equal(page->bytes.begin(), page->bytes.begin() + count,
+        std::equal(bytes.begin(), bytes.begin() + count,
             page->file_flushed_bytes_->begin()))
         return;
     if (range_.file &&
@@ -157,10 +157,10 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
         range_.offset = page->file_offset_;
     }
     range_.bytes.insert(
-        range_.bytes.end(), page->bytes.begin(), page->bytes.begin() + count);
+        range_.bytes.end(), bytes.begin(), bytes.begin() + count);
     range_.pages.push_back(page);
     page->file_flushed_bytes_ =
-        std::make_shared<const GuestPageBytes>(page->bytes);
+        std::make_shared<const GuestPageBytes>(bytes);
     page->file_writeback_request_ = request_;
     range_.snapshots.emplace_back(
         page->file_offset_, page->file_flushed_bytes_);

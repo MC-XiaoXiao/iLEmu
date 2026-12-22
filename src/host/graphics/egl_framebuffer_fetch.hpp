@@ -31,7 +31,8 @@ class EglFramebufferFetch {
 public:
     void release();
     [[nodiscard]] bool draw(GLenum mode, std::uint32_t count,
-        std::span<const std::uint16_t> indices, GLuint index_buffer,
+        std::span<const std::uint16_t> indices,
+        std::span<const std::uint32_t> indices_u32, GLuint index_buffer,
         GLuint texture_unit, std::uint32_t width, std::uint32_t height,
         bool scissor_enabled, const std::array<std::int32_t, 4>& scissor,
         bool uint_indices);

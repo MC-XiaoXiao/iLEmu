@@ -16,6 +16,7 @@
 #include "mach/xnu_qos_policy.hpp"
 #include "mach/xnu_scheduler_load.hpp"
 #include <array>
+#include <bit>
 #include <chrono>
 #include <compare>
 #include <cstddef>
@@ -130,6 +131,8 @@ struct XnuScheduledSlice {
     std::chrono::steady_clock::time_point runnable_since;
     std::uint64_t runnable_generation { };
     bool front_continuation { };
+    std::uint64_t native_token { };
+    std::uint64_t reservation_token { };
 };
 
 struct XnuThreadSchedulingInfo {
@@ -248,6 +251,12 @@ public:
     bool set_base_priority(XnuThreadId thread, std::int32_t priority);
     bool set_precedence(XnuThreadId thread, std::int32_t task_priority,
         std::int32_t importance);
+    // XNU 2050 Apple daemons use reversible thread self-backgrounding, not
+    // a task-wide max_priority change. Direct Mach precedence remains valid.
+    bool set_legacy_daemon_background(XnuThreadId thread,
+        std::int32_t task_priority, bool background);
+    bool save_legacy_daemon_importance(XnuThreadId thread,
+        std::int32_t importance);
     bool set_task_priority(XnuThreadId thread, std::int32_t priority);
     bool set_legacy_policy(XnuThreadId thread, bool timeshare,
         std::int32_t task_priority, std::int32_t priority);
@@ -279,10 +288,64 @@ public:
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next(
         std::size_t processor,
         std::optional<XnuThreadId> preferred = std::nullopt);
+    // Speculative JIT selection removes queue eligibility only. Resolve each
+    // reservation once, before any ordered kernel dispatch can change its owner.
+    [[nodiscard]] std::optional<XnuScheduledSlice> reserve_slice(
+        std::size_t processor, std::optional<XnuThreadId> preferred = std::nullopt);
+    bool activate_reserved_slice(const XnuScheduledSlice&);
+    bool cancel_reserved_slice(const XnuScheduledSlice&);
+    // Native reservations can share a guest processor while their helpers
+    // run. Install its serial context only when the control owner commits.
+    [[nodiscard]] std::optional<XnuScheduledSlice> reserve_native_slice(
+        std::size_t processor, XnuThreadId thread);
+    [[nodiscard]] bool native_slice_pending(const XnuScheduledSlice&) const;
+    bool activate_native_slice(const XnuScheduledSlice&);
     // Read the same eligible local/global head as ordinary selection, without
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
         std::size_t processor) const;
+    // Select a leader before choosing its processor. A local winner
+    // must still be reserved on its bound processor.
+    [[nodiscard]] std::optional<XnuThreadId> peek_next_for_any_processor() const;
+    // Read-only dispatch hint. Search only queued records, preserving local
+    // bindings, realtime deadlines and the queue's continuation/FIFO order.
+    template <class Eligible>
+    [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
+        std::size_t processor, Eligible eligible) const
+    {
+        if (processor >= processor_run_queues_.size())
+            return std::nullopt;
+        const auto first = [&](const RunQueue& queue, bool local)
+            -> std::optional<QueueCandidate> {
+            const auto candidate = [local](const ThreadRecord& record) {
+                return QueueCandidate { record.id, record.info.scheduled_priority,
+                    record.info.realtime_deadline, record.enqueue_sequence,
+                    record.info.realtime, record.front_continuation, local };
+            };
+            for (const auto& key : queue.realtime_order)
+                if (eligible(key.thread))
+                    return candidate(threads_.at(key.thread));
+            for (auto word = queue.bitmap.size(); word-- > 0;) {
+                for (auto bits = queue.bitmap[word]; bits;) {
+                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
+                    bits &= ~(std::uint32_t { 1 } << bit);
+                    for (const auto& record : queue.queues[word * 32U + bit])
+                        if (!record.realtime_queue_key && eligible(record.id))
+                            return candidate(record);
+                }
+            }
+            return std::nullopt;
+        };
+        const auto local = first(processor_run_queues_[processor], true);
+        const auto global = first(processor_set_run_queue_, false);
+        // On equal ordinary priority keep the unbound candidate available
+        // for a later lane. A bound peer has only this opportunity.
+        if (local && (!global || candidate_is_better(*local, *global) ||
+                (!local->realtime && !global->realtime && local->priority == global->priority)))
+            return local->thread;
+        return global ? std::optional { global->thread } : std::nullopt;
+    }
+
     [[nodiscard]] XnuPreemption preemption_for(
         XnuThreadId running_thread, std::size_t processor) const;
     // XNU's scheduler policy owns the yield decision. Resolve the physical
@@ -292,8 +355,8 @@ public:
     bool complete_slice(XnuThreadId thread, std::uint64_t consumed_ticks,
         XnuSliceCompletion completion,
         XnuTimeAccounting time_accounting = XnuTimeAccounting::Advance);
-    // Translation and host syscall work can consume the execution quantum
-    // without inflating architectural Guest CPU usage and priority decay.
+    // Interactive scheduling charges running CPU time to the quantum and
+    // priority decay. Guest-visible CPU statistics use instruction ticks.
     bool complete_slice(XnuThreadId thread, XnuSliceCharge charge,
         XnuSliceCompletion completion,
         XnuTimeAccounting time_accounting = XnuTimeAccounting::Advance);
@@ -336,6 +399,10 @@ public:
     // Running threads so reclamation never depends on global queue activity.
     [[nodiscard]] std::size_t process_runnable_count(
         std::uint32_t process) const;
+    // Snapshot only queued siblings. A native group may already have
+    // reserved its leader, which still counts as runnable for accounting.
+    void queued_threads_by_age(std::uint32_t process,
+        std::vector<XnuThreadId>& result) const;
     // Return the oldest runnable thread for a process without changing any
     // Guest scheduling state.  Interactive display completion uses this only
     // inside a bounded host-side callback lease to let a blocked callback's
@@ -405,6 +472,8 @@ private:
     struct ThreadRecord : mcl::intrusive_list_node<ThreadRecord> {
         XnuThreadSchedulingInfo info;
         std::int32_t importance { };
+        std::int32_t legacy_daemon_saved_importance { };
+        bool legacy_daemon_background { };
         std::int32_t legacy_base_priority { };
         XnuTaskQosPolicy task_qos;
         XnuSchedulerLoad::Bucket load_bucket { XnuSchedulerLoad::Bucket::Fixed };
@@ -413,6 +482,7 @@ private:
         // A hold can change visible state before the dispatched slice returns.
         // Its execution must still be accounted exactly once.
         bool execution_pending { };
+        std::uint64_t execution_token { };
         std::int32_t queued_priority { };
         std::uint64_t enqueue_sequence { };
         std::uint64_t runnable_enqueue_sequence { };
@@ -443,7 +513,8 @@ private:
         RealtimeQueue::node_type realtime_node;
     };
 
-    enum class QueuePosition { Front, Back };
+    enum class QueuePosition { Front, Back, Restore };
+    enum class Selection { Immediate, Native, Reserve };
 
     static std::int32_t clamp_priority(std::int32_t priority);
     static std::uint32_t priority_usage_shift(
@@ -453,6 +524,11 @@ private:
     void transition_state(XnuThreadId thread, ThreadRecord& record,
         XnuThreadState state);
     void release_processor_context(const ThreadRecord& record);
+    void install_processor_context(const ThreadRecord& record, std::size_t processor);
+    [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
+        std::size_t processor, std::optional<XnuThreadId> preferred, Selection selection);
+    void dispatch_slice(ThreadRecord& record, std::size_t processor, bool native);
+    ThreadRecord* reserved_record(const XnuScheduledSlice& slice);
     void finish_host_await(ThreadRecord& record);
     void enqueue(ThreadRecord& record, QueuePosition position);
     void remove_from_queue(XnuThreadId thread, ThreadRecord& record);
@@ -529,6 +605,7 @@ private:
     bool external_realtime_clock_ { };
     std::uint64_t scheduler_tick_ { };
     std::uint64_t next_enqueue_sequence_ { };
+    std::uint64_t next_execution_token_ { };
     bool dispatch_diagnostics_enabled_ { };
 };
 

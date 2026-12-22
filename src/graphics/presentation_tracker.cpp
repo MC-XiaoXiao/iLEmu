@@ -43,12 +43,6 @@ std::optional<PresentationFrame> PresentationTracker::latest() const
     return latest_;
 }
 
-std::vector<PresentationScene> PresentationTracker::latest_scenes() const
-{
-    std::lock_guard lock { mutex_ };
-    return latest_scenes_locked();
-}
-
 std::optional<PresentationScene> PresentationTracker::latest_scene(
     std::uint32_t producer_process_id) const
 {

@@ -32,22 +32,22 @@ bool Mbx2dHle::CpuDraw::Framebuffer::execute(
     const auto r = output->rectangle;
     std::optional<std::vector<std::uint32_t>> merged;
     if (output->blend || output->coverage) {
-        std::vector<std::uint32_t> destination(
+        std::vector<std::uint32_t> destination_pixels(
             static_cast<std::size_t>(r.width) * r.height);
         for (std::uint32_t row = 0; row < r.height; ++row)
-            std::copy_n(frame.pixels.begin() +
+            std::copy_n(frame.pixels.data() +
                             (static_cast<std::size_t>(r.y) + row) * width + r.x,
                 r.width,
-                destination.begin() + static_cast<std::size_t>(row) * r.width);
-        merged = output->merge(std::move(destination));
+                destination_pixels.data() + static_cast<std::size_t>(row) * r.width);
+        merged = output->merge(std::move(destination_pixels));
         if (!merged)
             return false;
     }
     const auto& pixels = merged ? *merged : output->pixels;
     for (std::uint32_t row = 0; row < r.height; ++row)
-        std::copy_n(pixels.begin() + static_cast<std::size_t>(row) * r.width,
+        std::copy_n(pixels.data() + static_cast<std::size_t>(row) * r.width,
             r.width,
-            frame.pixels.begin() +
+            frame.pixels.data() +
                 (static_cast<std::size_t>(r.y) + row) * width + r.x);
     return true;
 }
@@ -141,7 +141,7 @@ try {
                 resumed.set_return(mbx2d_abi::failure);
             }
         },
-        result->sequence());
+        result->ticket());
 } catch (...) {
     cpu->lease->cancelled = true;
     if (cpu->lease->ready())

@@ -6,6 +6,7 @@
 
 namespace ilemu {
 class FilePageCache;
+class ImmutableFileView;
 struct GuestPageBacking;
 
 // An immutable loader recipe applied before a private file page becomes
@@ -14,6 +15,11 @@ struct GuestPageBacking;
 class FilePageTransform {
 public:
     virtual ~FilePageTransform() = default;
+    // Return only a fully materialized private page from this exact view
+    // and recipe. A speculative lookup must not wait, read or transform.
+    [[nodiscard]] virtual std::shared_ptr<GuestPageBacking> try_resident_page(
+        const ImmutableFileView&, std::uint64_t) const { return {}; }
+
     [[nodiscard]] virtual std::shared_ptr<GuestPageBacking> apply(
         FilePageCache& cache, std::shared_ptr<GuestPageBacking> source,
         std::uint64_t file_offset) const = 0;

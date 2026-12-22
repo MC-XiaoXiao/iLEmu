@@ -10,6 +10,7 @@
 #include "filesystem/hfs_metadata.hpp"
 #include "foundation/virtual_clock.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -37,6 +38,13 @@ inline constexpr std::uint32_t connection_refused = 61;
 inline constexpr std::uint32_t not_implemented = 78;
 inline constexpr std::uint32_t maximum_socket_address_size = 255;
 inline constexpr std::size_t maximum_io = 16U * 1024U * 1024U;
+
+inline std::array<std::uint32_t, 2> get_time_of_day(const VirtualClock& clock)
+{
+    const auto wall_time = clock.wall_time();
+    return { static_cast<std::uint32_t>(wall_time / 1'000'000'000ULL),
+        static_cast<std::uint32_t>((wall_time / 1'000ULL) % 1'000'000ULL) };
+}
 
 [[nodiscard]] hfs::Timestamp guest_filesystem_timestamp(
     const VirtualClock& clock);

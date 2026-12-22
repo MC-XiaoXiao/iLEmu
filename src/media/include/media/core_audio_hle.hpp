@@ -21,6 +21,7 @@
 namespace ilemu {
 
 class AudioService;
+struct AudioInputRoute;
 class AudioOutputGain;
 class AddressSpace;
 class Output;
@@ -28,9 +29,20 @@ class UserlandHleCall;
 class UserlandHleRegistry;
 
 // CoreAudio's firmware HAL remains in the guest. This adapter supplies the
-// one physical output device that an emulator has in place of iPhone hardware.
+// device clock and audio buffers for the active host routes.
 class CoreAudioHle {
 public:
+    struct CallbackThreadLayout {
+        std::uint32_t pthread_size;
+        std::uint32_t tsd_offset;
+    };
+
+    using CallbackThreadLayoutQuery =
+        std::function<std::optional<CallbackThreadLayout>()>;
+    using ScheduleChangeHandler = std::function<void()>;
+    using InputQuery =
+        std::function<AudioInputRoute(std::uint32_t channels, bool queued)>;
+
     struct ScheduledIoProc {
         std::uint32_t process_id { };
         bool native { };
@@ -39,14 +51,17 @@ public:
         std::array<std::uint32_t, 16> registers { };
         std::uint32_t cpsr { };
         std::optional<std::uint32_t> cthread_self;
+        std::uint64_t period_nanoseconds { };
         std::function<void(UserlandHleCall&)> completion;
     };
 
-    CoreAudioHle(
-        UserlandHleRegistry& registry, std::shared_ptr<AudioService> service);
+    CoreAudioHle(UserlandHleRegistry& registry,
+        std::shared_ptr<AudioService> service, CallbackThreadLayoutQuery query,
+        InputQuery input);
 
     void set_service(std::shared_ptr<AudioService> service);
     void set_output_gain(std::shared_ptr<AudioOutputGain> output_gain);
+    void set_schedule_change_handler(ScheduleChangeHandler handler);
     void reset();
     [[nodiscard]] std::optional<std::uint64_t> next_io_proc_deadline() const;
     [[nodiscard]] std::optional<ScheduledIoProc> take_due_io_proc(
@@ -58,6 +73,18 @@ public:
     [[nodiscard]] std::vector<std::size_t> take_retired_io_proc_threads();
 
 private:
+    struct IoProcRegistration;
+    using IoProcContinuation = std::function<void(UserlandHleCall&)>;
+    [[nodiscard]] bool prepare_callback_thread(
+        UserlandHleCall& call, IoProcRegistration& registration);
+    [[nodiscard]] IoProcRegistration* find_io_proc(
+        std::uint32_t process_id, bool native, std::uint32_t io_proc_id);
+    void retire_io_proc_thread(IoProcRegistration& registration);
+    void note_schedule_change() const;
+    void stop_io_proc(UserlandHleCall& call, IoProcRegistration& registration,
+        IoProcContinuation completion);
+    void dispose_native_io_proc(
+        UserlandHleCall& call, std::uint32_t io_proc_id, bool use_native_api);
     void device_property_info(UserlandHleCall& call);
     void device_property(UserlandHleCall& call);
     void device_set_property(UserlandHleCall& call);
@@ -77,10 +104,33 @@ private:
     void remove_io_proc(UserlandHleCall& call);
     void start_io(UserlandHleCall& call);
     void start_native_io(UserlandHleCall& call);
-    enum class NativeFormatQuery { OutputStream, StreamFormat, FrameCount };
-    void query_native_io_format(UserlandHleCall& call,
-        std::uint32_t io_proc_id, NativeFormatQuery query, std::uint32_t stream = 0);
-    void configure_native_io(UserlandHleCall& call, std::uint32_t io_proc_id);
+    struct IoProcLayout {
+        struct {
+            std::uint32_t channels { }, planes { }, frame_bytes { };
+            std::uint32_t address { }, capacity { };
+            PcmSampleFormat format;
+        } input;
+        std::uint32_t output_planes { 1 };
+        std::uint32_t output_samples { };
+        std::uint32_t output_capacity { };
+        std::uint32_t output_sample_bytes { };
+        std::uint32_t sample_rate { };
+        std::uint32_t channel_count { };
+        std::uint32_t buffer_frame_size { };
+        PcmSampleFormat sample_format;
+    };
+    enum class NativeFormatQuery {
+        OutputStream, OutputFormat, InputStream, InputFormat, FrameCount
+    };
+    void query_native_io_format(UserlandHleCall& call, std::uint32_t io_proc_id,
+        IoProcLayout format,
+        NativeFormatQuery query = NativeFormatQuery::OutputStream,
+        std::uint32_t stream = 0);
+    void configure_native_io(
+        UserlandHleCall& call, std::uint32_t io_proc_id, IoProcLayout format);
+    static void apply_native_io_layout(IoProcRegistration& state);
+    void finish_native_io_start(UserlandHleCall& call, std::uint32_t io_proc_id,
+        std::uint32_t result);
     void stop_io(UserlandHleCall& call);
     void complete_io_proc(UserlandHleCall& call, std::uint32_t process_id,
         bool native, std::uint32_t io_proc_id);
@@ -100,31 +150,40 @@ private:
         Output* output { };
         std::uint32_t callback_return { };
         std::uint32_t timestamp { };
+        IoProcLayout layout;
+        std::optional<IoProcLayout> pending_layout;
+        bool input_queued { };
+        std::vector<std::int16_t> input_mono;
+        std::vector<std::byte> input_buffers;
         std::uint32_t output_buffers { };
-        std::uint32_t output_samples { };
-        std::uint32_t output_sample_bytes { };
-        std::uint32_t sample_rate { 44100 };
-        std::uint32_t channel_count { 2 };
-        std::uint32_t buffer_frame_size { 1024 };
-        PcmSampleFormat sample_format;
         std::uint32_t format_query { };
         std::vector<std::byte> zero_output_samples;
         std::vector<std::byte> captured_output_samples;
         std::uint32_t stack { };
+        std::uint32_t pthread_storage { };
         std::uint32_t thread_r9 { };
         std::optional<std::uint32_t> cthread_self;
         std::uint64_t next_deadline { };
         std::uint64_t sample_time { };
         std::uint64_t callback_count { };
+        std::uint64_t missed_periods { };
+        std::uint64_t max_lateness_since_report { };
         std::uint32_t peak_since_report { };
         std::optional<std::size_t> processor;
         bool running { };
         bool in_flight { };
+        bool starting { };
+        bool disposing { };
     };
 
     UserlandHleRegistry& registry_;
     std::shared_ptr<AudioService> service_;
+    CallbackThreadLayoutQuery callback_thread_layout_;
+    InputQuery input_route_;
+    ScheduleChangeHandler schedule_change_handler_;
     std::shared_ptr<AudioOutputGain> output_gain_;
+    std::uint32_t codec_device_ { };
+    std::uint32_t fallback_output_device_ { };
     std::uint32_t buffer_frame_size_ { 1024 };
     struct StreamFormatState {
         double sample_rate { };

@@ -2,11 +2,34 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "sensor_control.hpp"
+#include "foundation/camera_input.hpp"
 #include "foundation/output.hpp"
 #include "foundation/sensor_input.hpp"
 #include <sstream>
 
 namespace ilemu::runtime_detail {
+void camera_control(CameraInput& input, std::string_view command, Output& output)
+{
+    std::istringstream parser { std::string { command } };
+    std::string operation, extra;
+    if ((parser >> operation && operation != "status") || parser >> extra) {
+        output.marker("[control] error: camera status");
+        return;
+    }
+    for (const auto facing : { CameraFacing::Back, CameraFacing::Front }) {
+        std::ostringstream line;
+        line << "[control] camera "
+             << (facing == CameraFacing::Back ? "back" : "front")
+             << " available=" << input.device(facing).available
+             << " active_streams=" << input.active_streams(facing)
+             << " published_frames=" << input.published_frames(facing)
+             << " size=" << input.last_width(facing) << 'x' << input.last_height(facing)
+             << " orientation=" << input.last_orientation(facing)
+             << " fresh=" << static_cast<bool>(input.acquire_latest(facing));
+        output.marker(line.str());
+    }
+}
+
 void sensor_control(
     SensorInput& input, std::string_view command, Output& output)
 {

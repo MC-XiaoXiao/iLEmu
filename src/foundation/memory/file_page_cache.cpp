@@ -6,9 +6,12 @@
 // and writeback identity.
 
 #include "foundation/file_page_cache.hpp"
+#include "foundation/native_canonical_storage.hpp"
+#include "foundation/open_path_cache.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
 #include "foundation/shared_file_writeback.hpp"
+#include "../native_file_visibility.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -19,7 +22,6 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
-#include <tuple>
 
 #include <fcntl.h>
 #include <signal.h>
@@ -39,6 +41,9 @@ namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
     std::atomic<std::uint64_t> global_shared_execution_generation { };
+    std::atomic<std::uint64_t> tracked_write_generation { };
+    std::mutex tracked_write_mutex;
+    std::array<std::uint64_t, 64> tracked_writes {};
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
     std::atomic<std::size_t> live_page_backings { };
 
@@ -758,8 +763,18 @@ std::shared_ptr<const ImmutableFileView> ImmutableFileView::open(
         return { };
     }
 
+#if defined(__x86_64__)
+    // Dynarmic uses locked read-modify-write instructions for ordered loads.
+    // A private view allows these loads to complete without modifying the
+    // cached file. Ordinary reads still share its clean page-cache pages.
+    constexpr int protection = PROT_READ | PROT_WRITE;
+    constexpr int flags = MAP_PRIVATE;
+#else
+    constexpr int protection = PROT_READ;
+    constexpr int flags = MAP_SHARED;
+#endif
     void* mapping = ::mmap(nullptr, static_cast<std::size_t>(byte_size),
-        PROT_READ, MAP_SHARED, descriptor, 0);
+        protection, flags, descriptor, 0);
     if (mapping == MAP_FAILED) {
         static_cast<void>(::close(descriptor));
         return { };
@@ -897,6 +912,18 @@ SharedFileIdentityResult shared_file_identity(const std::filesystem::path& path,
         path, descriptor, generation_from_stat(file_stat), generation_revision);
     static_cast<void>(::close(descriptor));
     return result;
+}
+
+std::optional<ContentIdentity> cached_file_identity(
+    const std::filesystem::path& path, const GuestFileGeneration& generation)
+{
+    const auto key = stable_path(path);
+    const std::scoped_lock lock { global_identity_mutex };
+    const auto it = global_identities.find(key);
+    if (it == global_identities.end() || it->second.generation != generation)
+        return std::nullopt;
+    touch_global_identity_locked(it);
+    return it->second.content_identity;
 }
 
 void seed_shared_file_identity(const std::filesystem::path& path,
@@ -1179,6 +1206,12 @@ ImmutableSnapshotStats immutable_snapshot_stats()
         immutable_snapshot_evictions };
 }
 
+std::string GuestFileGenerationRegistry::normalize_watch_path(
+    const std::filesystem::path& path)
+{
+    return normalize_path(path);
+}
+
 std::string GuestFileGenerationRegistry::normalize_path(
     const std::filesystem::path& path)
 {
@@ -1196,7 +1229,7 @@ std::optional<GuestFileGeneration> GuestFileGenerationRegistry::read_generation(
     return generation_from_stat(file_stat);
 }
 
-std::map<std::string, GuestFileGenerationRegistry::Entry>::iterator
+GuestFileGenerationRegistry::EntryMap::iterator
 GuestFileGenerationRegistry::ensure_entry_locked(
     const std::string& normalized_path)
 {
@@ -1211,7 +1244,7 @@ GuestFileGenerationRegistry::ensure_entry_locked(
 }
 
 void GuestFileGenerationRegistry::touch_entry_locked(
-    std::map<std::string, Entry>::iterator iterator)
+    EntryMap::iterator iterator)
 {
     entry_lru_.splice(
         entry_lru_.end(), entry_lru_, iterator->second.lru_position);
@@ -1219,11 +1252,54 @@ void GuestFileGenerationRegistry::touch_entry_locked(
 }
 
 void GuestFileGenerationRegistry::erase_entry_locked(
-    std::map<std::string, Entry>::iterator iterator)
+    EntryMap::iterator iterator)
 {
     set_snapshot_locked(iterator, { });
     entry_lru_.erase(iterator->second.lru_position);
     entries_.erase(iterator);
+}
+
+void GuestFileGenerationRegistry::set_watch_notifier(
+    std::function<void(std::uint32_t)> notify)
+{
+    std::lock_guard lock { mutex_ };
+    notify_watch_ = std::move(notify);
+}
+
+std::shared_ptr<const VnodeWatchHandle> GuestFileGenerationRegistry::acquire_watch(
+    const std::string& normalized_path, GuestFileGenerationSnapshot& initial)
+{
+    std::lock_guard lock { mutex_ };
+    if (!notify_watch_)
+        return { }; // Native polling retains the existing mutation epoch.
+    const auto it = entries_.find(normalized_path);
+    if (it == entries_.end())
+        return { };
+    auto& entry = it->second;
+    initial = entry.snapshot;
+    if (auto watch = entry.watch.lock())
+        return watch;
+    // Always leave room for an unpinned LRU victim, even with a full
+    // registry of knotes. Overflow falls back to the shared vnode epoch.
+    if (entries_.size() >= maximum_tracked_paths &&
+        std::none_of(entries_.begin(), entries_.end(), [&](const auto& other) {
+            return &other.second != &entry && other.second.watch.expired();
+        }))
+        return { };
+    auto watch = std::make_shared<VnodeWatchHandle>();
+    if (!entry.needs_reobserve)
+        watch->revision.store(entry.snapshot.revision, std::memory_order_release);
+    entry.watch = watch;
+    return watch;
+}
+
+void GuestFileGenerationRegistry::invalidate_watch_locked(Entry& entry)
+{
+    entry.needs_reobserve = true;
+    if (const auto watch = entry.watch.lock()) {
+        watch->revision.store(0, std::memory_order_release);
+        notify_watch_(watch->io_object_id);
+    }
 }
 
 void GuestFileGenerationRegistry::set_snapshot_locked(
@@ -1237,6 +1313,22 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
     };
     const auto previous = identity(iterator->second.snapshot.generation);
     const auto next = identity(snapshot.generation);
+    const auto mark_other_aliases = [&](const std::optional<VnodeIdentity>& vnode) {
+        if (!vnode)
+            return;
+        if (const auto aliases = vnode_aliases_.find(*vnode);
+            aliases != vnode_aliases_.end()) {
+            for (const auto alias : aliases->second) {
+                if (alias != iterator)
+                    invalidate_watch_locked(alias->second);
+            }
+        }
+    };
+    if (snapshot.last_mutation != GuestFileMutationKind::Observation) {
+        mark_other_aliases(previous);
+        if (next != previous)
+            mark_other_aliases(next);
+    }
     if (previous != next) {
         if (next)
             vnode_aliases_[*next].insert(iterator);
@@ -1247,11 +1339,43 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
                 vnode_aliases_.erase(*previous);
         }
     }
+    const auto watch = iterator->second.watch.lock();
+    if (watch && previous) {
+        auto& changes = watch->changes;
+        const auto& before = *iterator->second.snapshot.generation;
+        const auto kind = snapshot.last_mutation;
+        if (previous != next) {
+            auto& terminal = kind == GuestFileMutationKind::Rename
+                ? changes.renamed : changes.removed;
+            terminal = snapshot.revision;
+            // Existing observers own the frozen history. The pathname can
+            // now be reused, or evicted, independently of those observers.
+            iterator->second.watch.reset();
+        } else {
+            const auto& after = *snapshot.generation;
+            if (before.file_size != after.file_size ||
+                before.modified_seconds != after.modified_seconds ||
+                before.modified_nanoseconds != after.modified_nanoseconds ||
+                kind == GuestFileMutationKind::Write || kind == GuestFileMutationKind::Truncate ||
+                kind == GuestFileMutationKind::SharedWriteback)
+                changes.write = snapshot.revision;
+            if (after.file_size > before.file_size)
+                changes.extend = snapshot.revision;
+            if (before.changed_seconds != after.changed_seconds ||
+                before.changed_nanoseconds != after.changed_nanoseconds)
+                changes.attrib = snapshot.revision;
+        }
+    }
     iterator->second.snapshot = std::move(snapshot);
+    iterator->second.needs_reobserve = false;
+    if (watch) {
+        watch->revision.store(iterator->second.snapshot.revision, std::memory_order_release);
+        notify_watch_(watch->io_object_id);
+    }
 }
 
 void GuestFileGenerationRegistry::erase_subtree_entries_locked(
-    const std::string& normalized_path)
+    const std::string& normalized_path, GuestFileMutationKind mutation)
 {
     const std::filesystem::path subtree { normalized_path };
     for (auto iterator = entries_.begin(); iterator != entries_.end();) {
@@ -1266,7 +1390,17 @@ void GuestFileGenerationRegistry::erase_subtree_entries_locked(
             continue;
         }
         const auto path = iterator->first;
-        erase_entry_locked(iterator++);
+        if (iterator->second.watch.expired()) {
+            erase_entry_locked(iterator++);
+        } else if (mutation != GuestFileMutationKind::SubtreeCreate) {
+            // Preserve the terminal event even if a hard link to the same
+            // inode is installed at this path before the next knote probe.
+            set_snapshot_locked(iterator++, { next_revision_++, std::nullopt,
+                mutation, std::nullopt });
+        } else {
+            // Retain the handle and aliases until the new namespace is probed.
+            invalidate_watch_locked((iterator++)->second);
+        }
         invalidate_global_identity(path);
     }
 }
@@ -1274,7 +1408,11 @@ void GuestFileGenerationRegistry::erase_subtree_entries_locked(
 void GuestFileGenerationRegistry::evict_entries_locked()
 {
     while (entries_.size() > maximum_tracked_paths && !entry_lru_.empty()) {
-        erase_entry_locked(entries_.find(entry_lru_.front()));
+        const auto victim = entries_.find(entry_lru_.front());
+        if (victim->second.watch.expired())
+            erase_entry_locked(victim);
+        else
+            touch_entry_locked(victim);
     }
 }
 
@@ -1284,12 +1422,24 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record(
     GuestFileMutationKind mutation, bool force_revision,
     std::optional<ContentIdentity> content_identity)
 {
-    const auto key = normalize_path(path);
+    return record_normalized(normalize_path(path), std::move(generation),
+        mutation, force_revision, std::move(content_identity));
+}
+
+GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_normalized(
+    const std::string& key,
+    std::optional<GuestFileGeneration> generation,
+    GuestFileMutationKind mutation, bool force_revision,
+    std::optional<ContentIdentity> content_identity)
+{
     std::lock_guard lock { mutex_ };
     const auto iterator = ensure_entry_locked(key);
     auto& entry = iterator->second;
     if (!force_revision && entry.snapshot.revision != 0 &&
         entry.snapshot.generation == generation) {
+        entry.needs_reobserve = false;
+        if (const auto watch = entry.watch.lock())
+            watch->revision.store(entry.snapshot.revision, std::memory_order_release);
         return entry.snapshot;
     }
     set_snapshot_locked(iterator, { next_revision_++,
@@ -1306,6 +1456,20 @@ void GuestFileGenerationRegistry::enqueue_mutation_locked(
     if (mutation == GuestFileMutationKind::Observation)
         return;
     mutation_generation_.fetch_add(1U, std::memory_order_release);
+    std::string_view trimmed = normalized_path;
+    while (trimmed.size() > 1U && trimmed.back() == '/')
+        trimmed.remove_suffix(1U);
+    if (const auto slash = trimmed.rfind('/');
+        slash != std::string_view::npos) {
+        const std::string_view parent =
+            slash == 0U ? std::string_view { "/" } : trimmed.substr(0U, slash);
+        if (parent != normalized_path) {
+            if (const auto parent_entry = entries_.find(parent);
+                parent_entry != entries_.end()) {
+                invalidate_watch_locked(parent_entry->second);
+            }
+        }
+    }
     for (auto event = pending_mutations_.rbegin();
         event != pending_mutations_.rend(); ++event) {
         if (event->path.string() != normalized_path)
@@ -1329,6 +1493,7 @@ void GuestFileGenerationRegistry::enqueue_mutation_locked(
     pending_mutations_.push_back(
         GuestFileMutationEvent { next_mutation_sequence_++,
             std::filesystem::path { normalized_path }, mutation });
+    mutations_pending_.store(true, std::memory_order_release);
 }
 
 GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_normalized(
@@ -1409,6 +1574,47 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe(
         path, read_generation(path), GuestFileMutationKind::Observation, false);
 }
 
+GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_watch(
+    const std::string& normalized_path, const std::filesystem::path& path,
+    const VnodeWatchHandle* handle, VnodeWatchHandle::Changes& changes)
+{
+    {
+        std::lock_guard lock { mutex_ };
+        if (handle && (handle->changes.removed || handle->changes.renamed)) {
+            changes = handle->changes;
+            return { }; // Never resolve a detached watch against a replacement.
+        }
+        if (const auto iterator = entries_.find(normalized_path);
+            iterator != entries_.end() &&
+            iterator->second.snapshot.revision != 0) {
+            auto& entry = iterator->second;
+            if (const auto watch = entry.watch.lock()) {
+                if (!entry.needs_reobserve) {
+                    changes = watch->changes;
+                    return entry.snapshot;
+                }
+                // A second publisher must not be overwritten by a stale stat
+                // after it has already signalled this handle.
+                const auto generation = read_generation(path);
+                if (entry.snapshot.generation != generation) {
+                    set_snapshot_locked(iterator, { next_revision_++, generation,
+                        GuestFileMutationKind::Observation, std::nullopt });
+                    invalidate_global_identity(normalized_path);
+                } else {
+                    entry.needs_reobserve = false;
+                    watch->revision.store(entry.snapshot.revision, std::memory_order_release);
+                }
+                changes = watch->changes;
+                return entry.snapshot;
+            }
+            if (!entry.needs_reobserve)
+                return entry.snapshot;
+        }
+    }
+    return record_normalized(normalized_path, read_generation(path),
+        GuestFileMutationKind::Observation, false);
+}
+
 GuestFileGenerationSnapshot GuestFileGenerationRegistry::publish(
     const std::filesystem::path& path, GuestFileMutationKind mutation)
 {
@@ -1447,7 +1653,7 @@ void GuestFileGenerationRegistry::publish_subtree_create(
     const auto normalized = normalize_path(path);
     {
         std::lock_guard lock { mutex_ };
-        erase_subtree_entries_locked(normalized);
+        erase_subtree_entries_locked(normalized, GuestFileMutationKind::SubtreeCreate);
     }
     static_cast<void>(publish(path, GuestFileMutationKind::SubtreeCreate));
 }
@@ -1458,7 +1664,7 @@ void GuestFileGenerationRegistry::publish_subtree_remove(
     const auto normalized = normalize_path(path);
     {
         std::lock_guard lock { mutex_ };
-        erase_subtree_entries_locked(normalized);
+        erase_subtree_entries_locked(normalized, GuestFileMutationKind::SubtreeRemove);
     }
     static_cast<void>(publish(path, GuestFileMutationKind::SubtreeRemove));
 }
@@ -1467,7 +1673,19 @@ void GuestFileGenerationRegistry::publish_subtree_rename(
     const std::filesystem::path& source,
     const std::filesystem::path& destination)
 {
-    publish_subtree_remove(source);
+    const auto key = normalize_path(source);
+    bool watched;
+    {
+        std::lock_guard lock { mutex_ };
+        erase_subtree_entries_locked(key, GuestFileMutationKind::Rename);
+        // The root knote has already recorded Rename. Keep the catalog's
+        // subtree boundary without overwriting that descriptor observation.
+        watched = entries_.contains(key);
+        if (watched)
+            enqueue_mutation_locked(key, GuestFileMutationKind::SubtreeRemove);
+    }
+    if (!watched)
+        static_cast<void>(publish(source, GuestFileMutationKind::SubtreeRemove));
     publish_subtree_create(destination);
 }
 
@@ -1484,6 +1702,7 @@ std::vector<GuestFileMutationEvent> GuestFileGenerationRegistry::take_mutations(
         result.push_back(std::move(pending_mutations_.front()));
         pending_mutations_.pop_front();
     }
+    mutations_pending_.store(!pending_mutations_.empty(), std::memory_order_release);
     return result;
 }
 
@@ -1499,7 +1718,8 @@ std::optional<GuestFileGenerationSnapshot> GuestFileGenerationRegistry::current(
     const auto key = normalize_path(path);
     std::lock_guard lock { mutex_ };
     const auto entry = entries_.find(key);
-    if (entry == entries_.end())
+    if (entry == entries_.end() ||
+        (entry->second.needs_reobserve && !entry->second.watch.expired()))
         return std::nullopt;
     return entry->second.snapshot;
 }
@@ -1584,22 +1804,46 @@ bool GuestPageBacking::bind_surface_tracker(
 }
 
 GuestPageBacking::GuestPageBacking()
-    : reservation_identity_ { next_reservation_identity.fetch_add(
+    : owned_bytes_ { std::make_unique<OwnedBytes>() }
+    , bytes_ { owned_bytes_->bytes.data() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
+{
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
+}
+
+GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
+    : native_slot_ { std::move(slot) }
+    , native_bytes_ { &native_slot_->bytes() }
+    , bytes_ { native_bytes_->data() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
+{
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
+}
+
+GuestPageBacking::GuestPageBacking(BorrowedBytes source)
+    : bytes_ { source.bytes.data() }
+    , file_writeback_ { std::move(source.file) }
+    , file_offset_ { source.file_offset }
+    , file_byte_count_ { guest_memory_page_size }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
+    : owned_bytes_ { std::make_unique_for_overwrite<OwnedBytes>() }
+    , bytes_ { owned_bytes_->bytes.data() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
 {
     other.materialize();
     const std::scoped_lock lock { other.mutex_ };
-    bytes = other.bytes;
+    std::ranges::copy(other.bytes(), writable_bytes().begin());
     verified_code_range_.store(other.verified_code_range_.load(std::memory_order_acquire),
         std::memory_order_relaxed);
-    reservation_identity_.store(
-        next_reservation_identity.fetch_add(1, std::memory_order_relaxed),
-        std::memory_order_release);
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1633,6 +1877,13 @@ bool GuestPageBacking::verified_code(
 void GuestPageBacking::invalidate_verified_code() noexcept
 {
     verified_code_range_.store(0, std::memory_order_release);
+}
+
+GuestPageBytes GuestPageBacking::copy_bytes() const
+{
+    GuestPageBytes copy;
+    std::ranges::copy(bytes(), copy.begin());
+    return copy;
 }
 
 std::uint64_t GuestPageBacking::reservation_identity(
@@ -1698,6 +1949,7 @@ bool GuestPageBacking::materialize() const
         return false;
 
     const auto file = file_backing_;
+    auto& bytes = writable_bytes();
     std::fill(bytes.begin(), bytes.end(), std::byte { });
     if (file->immutable_file_view) {
         const auto snapshot =
@@ -1781,6 +2033,16 @@ std::uint64_t GuestPageBacking::shared_execution_generation() noexcept
     return global_shared_execution_generation.load(std::memory_order_acquire);
 }
 
+std::shared_ptr<const std::atomic<std::uint64_t>> GuestPageBacking::pin_shared_write_generation()
+{
+    const std::scoped_lock lock { mutex_ };
+    if (!shared_write_token_) {
+        shared_write_token_ = std::make_shared<std::atomic<std::uint64_t>>(0);
+        shared_write_token_ptr_.store(shared_write_token_.get(), std::memory_order_release);
+    }
+    return shared_write_token_;
+}
+
 void GuestPageBacking::mark_shared_write()
 {
     if (!shared_write_tracking_enabled())
@@ -1796,6 +2058,15 @@ void GuestPageBacking::publish_shared_write() noexcept
     if (shared_execution_tracking_.load(std::memory_order_acquire))
         global_shared_execution_generation.fetch_add(
             1, std::memory_order_release);
+    if (auto* token = shared_write_token_ptr_.load(std::memory_order_acquire)) {
+        token->fetch_add(1, std::memory_order_release);
+        // Publish the aggregate last. Acquiring it must also observe the
+        // individual backing token, including writes from other tasks.
+        const std::lock_guard lock { tracked_write_mutex };
+        const auto next = tracked_write_generation.load(std::memory_order_relaxed);
+        tracked_writes[next % tracked_writes.size()] = storage_identity();
+        tracked_write_generation.store(next + 1, std::memory_order_release);
+    }
 }
 
 bool GuestPageBacking::file_backed() const
@@ -1817,23 +2088,20 @@ std::optional<SharedMemoryIdentity> GuestPageBacking::shared_file_identity(
         file_offset_ + offset };
 }
 
-bool FilePageCache::Key::operator<(const Key& other) const
+std::size_t FilePageCache::KeyHash::operator()(const Key& key) const noexcept
 {
-    // Pages of one image share the pathname and complete backing identity.
-    // Compare their cheap offset first; retain every identity field for ties.
-    return std::tie(file_offset, path, generation, generation_revision,
-               content_identity, byte_count, immutable_snapshot, shared_vnode,
-               derived_immutable, immutable_data_only) <
-           std::tie(other.file_offset, other.path, other.generation,
-               other.generation_revision, other.content_identity,
-               other.byte_count, other.immutable_snapshot, other.shared_vnode,
-               other.derived_immutable, other.immutable_data_only);
-}
-
-void FilePageCache::touch_locked(std::map<Key, PageRecord>::iterator iterator)
-{
-    lru_.splice(lru_.end(), lru_, iterator->second.lru_position);
-    iterator->second.lru_position = std::prev(lru_.end());
+    // Offsets are usually page aligned. Spread their high bits across
+    // buckets even on implementations that use a power-of-two table.
+    auto hash = ContentIdentityHash {}(key.content_identity);
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= std::hash<std::uint64_t> {}(value) + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    };
+    mix(key.file_offset / guest_memory_page_size);
+    mix(key.file_offset % guest_memory_page_size);
+    mix(key.generation.inode);
+    mix(key.generation_revision);
+    mix(key.byte_count);
+    return hash;
 }
 
 void FilePageCache::touch_identity_locked(
@@ -1883,8 +2151,6 @@ void FilePageCache::evict_identity_locked()
 
 void FilePageCache::erase_path_locked(const std::string& path)
 {
-    std::erase_if(evicted_pages_,
-        [&](const auto& entry) { return entry.first.path == path; });
     if (const auto identity = identities_.find(path);
         identity != identities_.end()) {
         erase_identity_locked(identity);
@@ -1894,7 +2160,7 @@ void FilePageCache::erase_path_locked(const std::string& path)
             ++page;
             continue;
         }
-        lru_.erase(page->second.lru_position);
+        (page->second.page ? lru_ : evicted_).erase(page->second.position);
         page = pages_.erase(page);
     }
 }
@@ -1903,22 +2169,27 @@ void FilePageCache::evict_locked()
 {
     if (limits_.maximum_pages == 0U)
         return;
-    while (pages_.size() > limits_.maximum_pages && !lru_.empty()) {
-        const auto key = lru_.front();
-        lru_.pop_front();
-        const auto page = pages_.find(key);
-        if (page != pages_.end()) {
-            if (page->second.page.use_count() != 1)
-                evicted_pages_.insert_or_assign(key, page->second.page);
-            pages_.erase(page);
+    while (lru_.size() > limits_.maximum_pages) {
+        // Inspect at most two older weak entries per eviction. This keeps
+        // up with insertion without a full sweep on a page fault.
+        const auto count = std::min<std::size_t>(2, evicted_.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            auto* entry = evicted_.front();
+            if (entry->second.backing.expired()) {
+                evicted_.pop_front();
+                pages_.erase(entry->first);
+            } else {
+                evicted_.splice(evicted_.end(), evicted_, evicted_.begin());
+            }
         }
-        // Amortize the sweep over the live index size. Expired weak pointers
-        // must also be removed because make_shared retains their allocation.
-        if (++evictions_since_prune_ >=
-            std::max<std::size_t>(1024U, evicted_pages_.size())) {
-            std::erase_if(evicted_pages_,
-                [](const auto& entry) { return entry.second.expired(); });
-            evictions_since_prune_ = 0;
+
+        auto* victim = lru_.front();
+        victim->second.page.reset();
+        if (victim->second.backing.expired()) {
+            lru_.pop_front();
+            pages_.erase(victim->first);
+        } else {
+            evicted_.splice(evicted_.end(), lru_, lru_.begin());
         }
     }
 }
@@ -1936,21 +2207,23 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
                 page->shared_vnode_ && page->file_byte_count_ == key.byte_count)
                 return page;
     }
-    if (const auto cached = pages_.find(key); cached != pages_.end()) {
-        touch_locked(cached);
-        return cached->second.page;
-    }
-    const auto evicted = evicted_pages_.find(key);
-    if (evicted == evicted_pages_.end())
-        return { };
-    auto page = evicted->second.lock();
-    evicted_pages_.erase(evicted);
-    if (page) {
-        lru_.push_back(key);
-        pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    const auto cached = pages_.find(key);
+    if (cached == pages_.end())
+        return {};
+    auto& record = cached->second;
+    if (record.page) {
+        lru_.splice(lru_.end(), lru_, record.position);
+    } else {
+        record.page = record.backing.lock();
+        if (!record.page) {
+            evicted_.erase(record.position);
+            pages_.erase(cached);
+            return {};
+        }
+        lru_.splice(lru_.end(), evicted_, record.position);
         evict_locked();
     }
-    return page;
+    return record.page;
 }
 
 FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
@@ -1966,8 +2239,18 @@ FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
 void FilePageCache::insert_page_locked(const Key& key,
     std::shared_ptr<GuestPageBacking> page)
 {
-    lru_.push_back(key);
-    pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    // Both lazy faults and offloaded reads publish through this index.
+    page->reflects_file_writes_ = !key.immutable_snapshot;
+    const auto entry = pages_.try_emplace(key).first;
+    auto& record = entry->second;
+    try {
+        record.position = lru_.insert(lru_.end(), &*entry);
+    } catch (...) {
+        pages_.erase(entry);
+        throw;
+    }
+    record.page = page;
+    record.backing = page;
     if (page->reflects_file_writes()) {
         mutable_pages_.emplace(MutablePageKey { key.generation.device,
                                    key.generation.inode, key.file_offset }, page);
@@ -1982,6 +2265,37 @@ void FilePageCache::maintain_pages_locked()
     if (mutable_page_insertions_since_prune_ >= mutable_page_prune_interval_)
         prune_mutable_pages_locked();
     evict_locked();
+}
+
+std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
+    const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count)
+{
+    const auto key = file_page_key(mapping, file_offset, byte_count, false);
+    std::unique_lock cache_lock { mutex_, std::try_to_lock };
+    if (!cache_lock)
+        return {};
+    const auto entry = pages_.find(key);
+    if (entry == pages_.end() || !entry->second.page)
+        return {};
+    auto page = entry->second.page;
+    cache_lock.unlock();
+
+    // A lazy page-in is never allowed. Borrowed loader bytes are backed
+    // by a read-only mmap, so an existing cache key alone is insufficient.
+    std::unique_lock page_lock { page->mutex_, std::try_to_lock };
+    if (!page_lock || page->file_backing_)
+        return {};
+    if (page->has_immutable_bytes()) {
+#if defined(__linux__)
+        unsigned char resident = 0;
+        if (::mincore(const_cast<std::byte*>(page->bytes_), guest_memory_page_size, &resident) ||
+            !(resident & 1U))
+            return {};
+#else
+        return {};
+#endif
+    }
+    return page;
 }
 
 bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& mapping,
@@ -2014,7 +2328,8 @@ void FilePageCache::publish_pages(PreparedFilePages& prepared, bool shared_vnode
             const std::lock_guard pending_lock { vnode->writeback_mutex };
             if (const auto pending = vnode->pending_writeback_pages.find(key.file_offset);
                 pending != vnode->pending_writeback_pages.end())
-                std::copy_n(pending->second->begin(), key.byte_count, candidate->bytes.begin());
+                std::copy_n(pending->second->begin(), key.byte_count,
+                    candidate->writable_bytes().begin());
             insert_page_locked(key, candidate);
             continue;
         }
@@ -2023,10 +2338,11 @@ void FilePageCache::publish_pages(PreparedFilePages& prepared, bool shared_vnode
         if (!page->file_backing_)
             continue;
         const std::lock_guard pending_lock { vnode->writeback_mutex };
-        page->bytes = candidate->bytes;
+        page->writable_bytes() = candidate->writable_bytes();
         if (const auto pending = vnode->pending_writeback_pages.find(key.file_offset);
             pending != vnode->pending_writeback_pages.end())
-            std::copy_n(pending->second->begin(), key.byte_count, page->bytes.begin());
+            std::copy_n(pending->second->begin(), key.byte_count,
+                page->writable_bytes().begin());
         page->file_backing_.reset();
     }
     maintain_pages_locked();
@@ -2140,9 +2456,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     }
 
     const auto reusable =
-        reusable_mapping && !immutable_file_view && !immutable_snapshot &&
+        reusable_mapping && !immutable_file_view &&
                 !reusable_mapping->immutable_file_view &&
-                !reusable_mapping->immutable_snapshot &&
+                reusable_mapping->immutable_snapshot == immutable_snapshot &&
                 reusable_mapping->path == path &&
                 (!expected_generation ||
                     *expected_generation == reusable_mapping->generation) &&
@@ -2162,6 +2478,10 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         if (descriptor < 0)
             return { };
         descriptor_owner = io_state;
+    } else if (source_descriptor >= 0) {
+        // Borrow only during begin(). Pin an independent pager owner below
+        // before a cold hash can leave the dispatch thread.
+        descriptor = source_descriptor;
     } else if (!immutable_file_view) {
         descriptor = open_mapping_descriptor(path, source_descriptor);
         if (descriptor < 0)
@@ -2209,13 +2529,18 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     // avoid rebuilding the guest namespace path for every shared-cache range.
     // Ordinary mappings retain the namespace/canonical split below because
     // their path can be replaced while a descriptor remains alive.
-    const auto normalized_path =
-        immutable_file_view ? immutable_file_view->backing_path().string()
-        : reusable          ? reusable->cache_path
-                            : stable_path(path);
-    const auto namespace_key = immutable_file_view || reusable
-                                   ? std::string { }
-                                   : namespace_path(path);
+    const auto normalized_path = [&] {
+        if (immutable_file_view)
+            return immutable_file_view->backing_path().string();
+        if (reusable)
+            return reusable->cache_path;
+        if (source_descriptor >= 0) {
+            if (auto key = canonical_open_path(source_descriptor, path,
+                    generation.device, generation.inode))
+                return std::move(*key);
+        }
+        return stable_path(path);
+    }();
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry;
     std::uint64_t generation_revision = 0;
     {
@@ -2234,9 +2559,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             if (observed->generation == generation)
                 generation_revision = observed->revision;
         } else {
-            generation_revision =
-                generation_registry->observe_normalized(namespace_key, generation)
-                    .revision;
+            const auto observed = generation_registry->observe_normalized(
+                namespace_path(path), generation);
+            generation_revision = observed.revision;
         }
     }
     std::optional<ContentIdentity> content_identity;
@@ -2297,6 +2622,29 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             ++stats_.identity_hits;
         }
     }
+    bool retained_pager = false;
+    if (source_descriptor >= 0 && !immutable_file_view && !reusable) {
+        if (content_identity) {
+            const std::scoped_lock lock { global_identity_mutex };
+            const auto entry = global_identities.find(normalized_path);
+            if (entry != global_identities.end() &&
+                entry->second.generation == generation &&
+                identity_revision_matches(entry->second.generation_revision,
+                    generation_revision) &&
+                entry->second.content_identity == *content_identity)
+                descriptor_owner = entry->second.io_state.lock();
+        }
+        if (descriptor_owner) {
+            retained_pager = true;
+            descriptor = descriptor_owner->file_descriptor;
+        } else {
+            descriptor = open_mapping_descriptor(path, source_descriptor);
+            if (descriptor < 0)
+                return { };
+            descriptor_owner = std::make_shared<GuestFileIoState>();
+            descriptor_owner->file_descriptor = descriptor;
+        }
+    }
     auto preparation = std::make_shared<FileMappingPreparation>();
     const auto cached_identity = content_identity.has_value();
     preparation->requires_identity_ = !cached_identity;
@@ -2307,7 +2655,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             descriptor_owner = std::move(descriptor_owner), descriptor,
             file_stat, file_size, available, generation, modified,
             normalized_path, generation_registry, generation_revision,
-            content_identity]() mutable -> std::shared_ptr<GuestFileBacking> {
+            content_identity, retained_pager]() mutable -> std::shared_ptr<GuestFileBacking> {
         if (!content_identity) {
             const auto identity_result = shared_file_identity(
                 normalized_path, descriptor, generation, generation_revision);
@@ -2348,6 +2696,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         std::shared_ptr<GuestFileIoState> io_state;
         if (reusable) {
             io_state = reusable->io_state;
+        } else if (retained_pager) {
+            io_state = descriptor_owner;
         } else if (!immutable_file_view) {
             const std::scoped_lock lock { global_identity_mutex };
             const auto identity = global_identities.find(normalized_path);
@@ -2425,15 +2775,29 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
             return cached;
     }
 
-    auto page = std::make_shared<GuestPageBacking>();
-    page->file_backing_ = mapping;
-    page->file_writeback_ = mapping;
-    page->file_offset_ = file_offset;
-    page->file_byte_count_ = byte_count;
-    page->has_file_source_ = true;
-    page->reflects_file_writes_ = !mapping->immutable_snapshot &&
-        !mapping->immutable_file_view;
-    page->shared_vnode_ = shared_vnode;
+    std::shared_ptr<GuestPageBacking> page;
+    // A full, aligned private page can fault directly into the validated
+    // snapshot. Short pages need owned storage for their zero-filled tails.
+    if (!shared_vnode && mapping->immutable_file_view &&
+        byte_count == guest_memory_page_size &&
+        file_offset % guest_memory_page_size == 0) {
+        const auto bytes =
+            mapping->immutable_file_view->range(file_offset, byte_count);
+        if (bytes.size() == guest_memory_page_size) {
+            page = std::make_shared<GuestPageBacking>(
+                GuestPageBacking::BorrowedBytes {
+                    bytes.first<guest_memory_page_size>(), mapping, file_offset });
+        }
+    }
+    if (!page) {
+        page = std::make_shared<GuestPageBacking>();
+        page->file_backing_ = mapping;
+        page->file_writeback_ = mapping;
+        page->file_offset_ = file_offset;
+        page->file_byte_count_ = byte_count;
+        page->has_file_source_ = true;
+        page->shared_vnode_ = shared_vnode;
+    }
     {
         const std::scoped_lock lock { mutex_ };
         if (auto cached = find_page_locked(key))
@@ -2492,6 +2856,58 @@ std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int de
         file_object_insertions_since_prune_ = 0;
     }
     return identity;
+}
+
+void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
+{
+    const auto end = generation.file_size;
+    const auto first = end & ~(std::uint64_t { guest_memory_page_size } - 1U);
+    std::vector<std::shared_ptr<GuestPageBacking>> pages;
+    {
+        const std::scoped_lock lock { mutex_ };
+        // The same live vnode may have multiple pathname aliases. Also
+        // reject detached page-ins over a truncate/regrow cycle, even on
+        // hosts with coarse timestamps and no resident pages yet.
+        const auto owner = file_objects_.find(
+            { generation.device, generation.inode });
+        if (owner != file_objects_.end()) {
+            if (const auto vnode = owner->second.lock())
+                vnode->writeback_revision.fetch_add(1, std::memory_order_release);
+        }
+        auto it = mutable_pages_.lower_bound(
+            { generation.device, generation.inode, first });
+        while (it != mutable_pages_.end() &&
+            it->first.device == generation.device &&
+            it->first.inode == generation.inode) {
+            if (auto page = it->second.lock()) {
+                pages.push_back(std::move(page));
+                ++it;
+            } else {
+                it = mutable_pages_.erase(it);
+            }
+        }
+    }
+
+    for (const auto& page : pages) {
+        const auto offset = static_cast<std::uint32_t>(
+            end > page->file_offset_ ? end - page->file_offset_ : 0);
+        if (offset >= page->file_byte_count_)
+            continue;
+        auto instruction_write = page->lock_instruction_write();
+        {
+            const std::scoped_lock page_lock { page->mutex_ };
+            // Unfaulted pages will read the updated descriptor. Private
+            // copies detached on write are not in the vnode index.
+            if (page->file_backing_)
+                continue;
+            auto& bytes = page->writable_bytes();
+            std::fill(bytes.begin() + offset,
+                bytes.begin() + page->file_byte_count_, std::byte { });
+            page->file_flushed_bytes_.reset();
+        }
+        page->invalidate_reservation_identity(offset, page->file_byte_count_ - offset);
+        page->publish_shared_write();
+    }
 }
 
 std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
@@ -2562,8 +2978,8 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
             const std::scoped_lock page_lock { page->mutex_ };
             std::copy_n(
                 bytes.begin() + static_cast<std::ptrdiff_t>(source_offset),
-                count,
-                page->bytes.begin() + static_cast<std::ptrdiff_t>(page_offset));
+                count, page->writable_bytes().begin() +
+                    static_cast<std::ptrdiff_t>(page_offset));
             page->file_flushed_bytes_.reset();
         }
         page->invalidate_reservation_identity(
@@ -2635,17 +3051,36 @@ void FilePageCache::reflect_shared_vnode_truncate(int descriptor, std::uint64_t 
         const std::scoped_lock page_lock { page->mutex_ };
         if (page->file_backing_)
             continue;
-        std::fill(page->bytes.begin() + offset, page->bytes.end(), std::byte { });
+        std::fill(page->writable_bytes().begin() + offset, page->writable_bytes().end(), std::byte { });
         page->file_flushed_bytes_.reset();
         page->invalidate_reservation_identity(offset, guest_memory_page_size - offset);
         page->publish_shared_write();
     }
 }
 
+std::uint64_t native_tracked_write_generation() noexcept
+{
+    return tracked_write_generation.load(std::memory_order_acquire);
+}
+
+bool native_tracked_writes(std::uint64_t from, std::uint64_t to,
+    std::span<std::uint64_t> storage) noexcept
+{
+    if (to < from || to - from != storage.size())
+        return false;
+    const std::lock_guard lock { tracked_write_mutex };
+    const auto current = tracked_write_generation.load(std::memory_order_relaxed);
+    if (to > current || current - from > tracked_writes.size())
+        return false;
+    for (auto& id : storage)
+        id = tracked_writes[from++ % tracked_writes.size()];
+    return true;
+}
+
 std::size_t FilePageCache::page_count() const
 {
     const std::scoped_lock lock { mutex_ };
-    return pages_.size();
+    return lru_.size();
 }
 
 FilePageCacheStats FilePageCache::stats() const

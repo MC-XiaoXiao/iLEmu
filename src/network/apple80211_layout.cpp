@@ -45,6 +45,11 @@ namespace {
         {
             record_address_ = address;
             record_size_ = size;
+            // Some consumers build the record and spill the conversion
+            // results in the same stack frame. Keep actual SP addresses
+            // for matching the record, but forward local stores to loads.
+            if (registers[13].kind == Kind::Constant)
+                registers[13].kind = Kind::Stack;
             for (auto& value : registers)
                 value = normalize(value);
         }
@@ -52,7 +57,8 @@ namespace {
         std::function<void(std::uint32_t, const std::array<Value, 16>&)>
             on_return;
 
-        void read(std::uint32_t address, bool thumb, unsigned limit)
+        void read(std::uint32_t address, bool thumb, unsigned limit,
+            std::uint32_t span = 8192)
         {
             struct Path {
                 std::uint32_t pc;
@@ -95,7 +101,8 @@ namespace {
                     stack = std::move(path.stack);
                     return true;
                 };
-                if (address < begin || address - begin >= 8192 ||
+                if (address < begin || address - begin >= span ||
+                    address > UINT32_MAX - 4 ||
                     !visited.emplace(address, signature()).second ||
                     ++visits[address] > 8) {
                     if (!resume())
@@ -110,8 +117,13 @@ namespace {
                         return;
                     continue;
                 }
+                // Darwin's Thumb ioctl veneer can restore SP with SUB.W
+                // sp, r7, #0 before popping the caller's LR. Decode the
+                // full firmware arithmetic dialect for this read-only pass.
                 const auto i =
-                    thumb ? arm::decode_t32(*first, second, it)
+                    thumb ? arm::decode_t32(*first, second, it,
+                                execution::ThumbArithmeticProfile::
+                                    GeneralPurposeStackPointer)
                           : arm::decode_a32(
                                 *first | (std::uint32_t { *second } << 16));
                 using I = arm::InstructionKind;
@@ -138,8 +150,13 @@ namespace {
                         i.kind == I::Branch)
                         address = target;
                     else {
+                        auto taken_zero = zero_;
+                        if (i.kind == I::Branch && i.condition <= 1) {
+                            taken_zero = i.condition == 0;
+                            zero_ = i.condition != 0;
+                        }
                         pending.push_back(
-                            { target, next_it, zero_, registers, stack });
+                            { target, next_it, taken_zero, registers, stack });
                         address = next;
                     }
                     it = next_it;
@@ -164,17 +181,23 @@ namespace {
                     continue;
                 }
                 if (i.condition < 14 && !condition) {
-                    // Visit the path retaining current provenance first. Error
-                    // arms often clear the BSS pointer in predicated moves.
+                    // Consecutive MOVNE/ADDNE/BNE share one flag. Fork on
+                    // that flag once, not on each instruction independently.
+                    // Otherwise an impossible path can exhaust the loop
+                    // budget before the actual rate pointer is initialized.
                     const auto before = registers;
                     const auto before_stack = stack;
                     const auto before_zero = zero_;
+                    if (i.condition <= 1)
+                        zero_ = i.condition == 0;
                     visit(i, thumb);
                     pending.push_back(
                         { next, next_it, zero_, registers, stack });
                     registers = before;
                     stack = before_stack;
                     zero_ = before_zero;
+                    if (i.condition <= 1)
+                        zero_ = i.condition != 0;
                 } else {
                     visit(i, thumb);
                 }
@@ -195,7 +218,8 @@ namespace {
         }
         Value normalize(Value value) const
         {
-            if (record_size_ != 0 && value.kind == Kind::Constant &&
+            if (record_size_ != 0 &&
+                (value.kind == Kind::Constant || value.kind == Kind::Stack) &&
                 value.value >= record_address_ &&
                 value.value - record_address_ < record_size_)
                 return { Kind::Record, value.value - record_address_ };
@@ -216,12 +240,21 @@ namespace {
         {
             address = normalize(address);
             if (address.kind == Kind::Record) {
+                if (record_size_ && (width > record_size_ ||
+                                        address.value > record_size_ - width))
+                    return { };
                 record_reads.emplace(address.value, width);
                 return { Kind::Field, address.value, width };
             }
             if (address.kind == Kind::Stack) {
                 const auto found = stack.find(address.value);
-                return found == stack.end() ? Value { } : found->second;
+                if (found != stack.end())
+                    return found->second;
+                // The network converter uses an abstract stack. Only a
+                // consumer with a concrete record carries a real SP.
+                if (!record_size_)
+                    return { };
+                address.kind = Kind::Constant;
             }
             if (address.kind != Kind::Constant)
                 return { };
@@ -236,7 +269,7 @@ namespace {
         }
         std::optional<std::string> key(Value value)
         {
-            if (value.kind != Kind::Constant)
+            if (value.kind != Kind::Constant || value.value > UINT32_MAX - 15)
                 return std::nullopt;
             // Constant CFString's ARM32 bytes/length words. No ObjC runtime.
             const auto pointer = memory_.read32(value.value + 8);
@@ -288,10 +321,26 @@ namespace {
             } else if (input[0].kind == Kind::Object) {
                 result = input[0]; // retained CF object
             }
-            for (const auto r : { 0, 1, 2, 3, 12 })
+            for (const auto r : { 0U, 1U, 2U, 3U, 12U })
                 registers[r] = { };
             registers[0] = result;
             zero_.reset();
+        }
+        Value operand(const arm::Instruction& i) const
+        {
+            if (i.immediate_operand)
+                return { Kind::Constant, i.immediate };
+            auto value = registers[i.rm];
+            if (i.register_shift || i.shift != arm::ShiftKind::Lsl)
+                return { };
+            if (i.shift_amount != 0) {
+                // Indexed word arrays use both ADD + LSL and scaled LDR.
+                // Never treat an unknown index as the first element.
+                if (value.kind != Kind::Constant || i.shift_amount >= 32)
+                    return { };
+                value.value <<= i.shift_amount;
+            }
+            return value;
         }
         void visit(const arm::Instruction& i, bool thumb)
         {
@@ -304,13 +353,7 @@ namespace {
                         zero_ = is_zero(registers[i.rn]);
                     return; // comparisons have no destination
                 }
-                auto right = i.immediate_operand
-                                 ? Value { Kind::Constant, i.immediate }
-                                 : registers[i.rm];
-                if (!i.immediate_operand &&
-                    (i.register_shift || i.shift != arm::ShiftKind::Lsl ||
-                        i.shift_amount != 0))
-                    right = { };
+                const auto right = operand(i);
                 Value result;
                 if (i.opcode == 13)
                     result = right;
@@ -318,6 +361,9 @@ namespace {
                          (i.opcode == 4 || i.opcode == 2))
                     result = add(registers[i.rn],
                         i.opcode == 4 ? right.value : 0U - right.value);
+                else if (i.opcode == 4 &&
+                         registers[i.rn].kind == Kind::Constant)
+                    result = add(right, registers[i.rn].value);
                 else if (i.opcode == 15 && right.kind == Kind::Constant)
                     result = { Kind::Constant, ~right.value };
                 registers[i.rd] = result;
@@ -332,9 +378,7 @@ namespace {
                                                 (i.immediate << 16) }
                                       : Value { };
             } else if (i.kind == I::Transfer) {
-                const auto offset = i.immediate_operand
-                                        ? Value { Kind::Constant, i.immediate }
-                                        : registers[i.rm];
+                const auto offset = operand(i);
                 const auto base = registers[i.rn];
                 const auto adjusted =
                     offset.kind == Kind::Constant
@@ -385,7 +429,8 @@ namespace {
         std::uint32_t pc;
         Registers registers;
     };
-    std::vector<Consumer> consumers(AddressSpace& memory, Cpu& cpu)
+    std::vector<Consumer> consumers(AddressSpace& memory, Cpu& cpu,
+        const auto& layouts, std::uint32_t size)
     {
         Registers registers;
         for (unsigned r = 0; r < 16; ++r)
@@ -395,14 +440,19 @@ namespace {
         std::vector<Consumer> result { { cpu.registers()[14], registers } };
         // Trace only a bounded syscall veneer epilogue to restore the saved
         // registers/SP. Cancellation-aware libc ioctl has an extra frame.
-        std::set<std::uint32_t> visited { result.front().pc };
         for (std::size_t index = 0; index < result.size() && index < 3;
             ++index) {
+            // No later return site can take precedence over a known
+            // consumer on this prefix of the call chain.
+            if (layouts.contains({ result[index].pc, size }))
+                break;
             ConversionReader veneer { memory };
             veneer.registers = result[index].registers;
             veneer.on_return = [&](std::uint32_t pc,
                                    const Registers& restored) {
-                if (result.size() < 8 && visited.insert(pc).second)
+                if (result.size() < 8 &&
+                    std::ranges::none_of(result,
+                        [pc](const Consumer& item) { return item.pc == pc; }))
                     result.push_back({ pc, restored });
             };
             veneer.read(
@@ -410,19 +460,52 @@ namespace {
         }
         return result;
     }
+    // A CFArray of rates has no single source field. Match the byte count
+    // between BSSID and the SSID length, then require a typed source for
+    // each word that would be advertised by the virtual radio.
+    std::optional<Value> rate_fields(
+        const ConversionReader& converter, std::uint32_t size)
+    {
+        const auto bssid = converter.fields.at("BSSID").value;
+        const auto limit = converter.fields.at("SSID_STR").length;
+        if (bssid > size - wire::current_bssid_size || limit >= size)
+            return std::nullopt;
+        const auto count = converter.record_reads.lower_bound(
+            bssid + wire::current_bssid_size);
+        if (count == converter.record_reads.end() || count->first >= limit ||
+            count->second != 1)
+            return std::nullopt;
+        const auto first = converter.number_sources.upper_bound(count->first);
+        constexpr auto word = sizeof(std::uint32_t);
+        if (first == converter.number_sources.end() || *first >= limit ||
+            *first % word != 0 ||
+            (limit - *first) / word < wire::supported_rates_mbps.size())
+            return std::nullopt;
+        auto source = first;
+        for (std::uint32_t i = 0; i < wire::supported_rates_mbps.size(); ++i) {
+            if (source == converter.number_sources.end() ||
+                *source++ != *first + i * word)
+                return std::nullopt;
+        }
+        return Value { Kind::Field, *first, word, count->first };
+    }
+
     std::optional<Fields> network_fields(AddressSpace& memory,
-        const Consumer& consumer, std::uint32_t data_address)
+        const Consumer& consumer, std::uint32_t data_address,
+        std::uint32_t size)
     {
         std::set<std::uint32_t> visited;
         std::optional<Fields> result;
         ConversionReader caller { memory };
         caller.registers = consumer.registers;
+        // Unoptimized ARM clients spill the ioctl result and reload it
+        // before deciding whether to pass the stack-allocated BSS onward.
+        // Forward those stores in our private frame, as for signal records.
+        caller.record_range(data_address, size);
         caller.on_call = [&](std::uint32_t target, bool thumb) {
             const auto argument = std::find_if(caller.registers.begin(),
-                caller.registers.begin() + 4,
-                [data_address](const Value& value) {
-                    return value.kind == Kind::Constant &&
-                           value.value == data_address;
+                caller.registers.begin() + 4, [](const Value& value) {
+                    return value.kind == Kind::Record && value.value == 0;
                 });
             if (result || argument == caller.registers.begin() + 4 ||
                 !visited.insert(target).second)
@@ -436,7 +519,10 @@ namespace {
                 converter.fields.contains("CHANNEL") &&
                 converter.fields.contains("SSID_STR") &&
                 converter.fields.contains("BSSID")) {
-                const auto end = converter.fields.at("SSID_STR").value + 32;
+                if (const auto rates = rate_fields(converter, size))
+                    converter.fields["@RATES"] = *rates;
+                const auto end = converter.fields.at("SSID_STR").value +
+                                 wire::current_ssid_size;
                 for (const auto& [offset, width] : converter.record_reads) {
                     if (offset >= end && width == 2)
                         converter.fields["@IE_LENGTH"] = { Kind::Field, offset,
@@ -471,7 +557,7 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
     std::pair<std::uint32_t, std::uint32_t> identity { cpu.registers()[14],
         size };
     std::optional<Fields> fields;
-    const auto callers = consumers(memory, cpu);
+    const auto callers = consumers(memory, cpu, networks_, size);
     for (const auto& consumer : callers) {
         const auto cached = networks_.find({ consumer.pc, size });
         if (cached != networks_.end())
@@ -479,10 +565,7 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
     }
     for (const auto& consumer : callers) {
         identity.first = consumer.pc;
-        if (const auto cached = networks_.find(identity);
-            cached != networks_.end())
-            return cached->second;
-        fields = network_fields(memory, consumer, address);
+        fields = network_fields(memory, consumer, address, size);
         if (fields)
             break;
     }
@@ -492,7 +575,8 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
                      " size=" + std::to_string(size) + "\n");
         return std::nullopt;
     }
-    wire::NetworkRecordLayout layout { size };
+    wire::NetworkRecordLayout layout { };
+    layout.size = size;
     // Prefer the native parser's tail accesses. An initialized caller-owned
     // capacity also distinguishes packed tails in rounded request buffers.
     const auto native_length = fields->find("@IE_LENGTH");
@@ -509,7 +593,7 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
             const auto pointer =
                 memory.read32(address + layout.ie_pointer_offset);
             if (length && *length != 0 && pointer && *pointer != 0 &&
-                memory.read_bytes(*pointer, *length)) {
+                memory.accessible(*pointer, *length, MemoryPermission::Write)) {
                 if (layout.ie_length_offset != 0)
                     return std::nullopt;
                 layout.ie_length_offset = offset;
@@ -522,7 +606,8 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
     const auto scratch = memory.read32(address + layout.ie_pointer_offset);
     if (!capacity || !scratch ||
         (*capacity != 0 &&
-            (*scratch == 0 || !memory.read_bytes(*scratch, *capacity))))
+            (*scratch == 0 || !memory.accessible(*scratch, *capacity,
+                                  MemoryPermission::Write))))
         return std::nullopt;
     const auto field = [&](std::string_view name, std::uint32_t width,
                            std::uint32_t& offset) {
@@ -548,21 +633,27 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
     layout.ssid_offset = ssid.value;
     layout.ssid_length_offset = ssid.length;
     layout.bssid_offset = bssid.value;
+    std::uint32_t snr;
+    if (field("SNR", 2, snr))
+        layout.snr_offset = snr;
+    if (const auto rates = fields->find("@RATES"); rates != fields->end())
+        layout.rates =
+            wire::NetworkRecordLayout::RateSet { rates->second.length,
+                rates->second.value };
     if (!wire::make_network_record(nullptr, layout, 0, 0))
         return std::nullopt;
     output.write(
         "[wifi-layout] discovered consumer=" + std::to_string(identity.first) +
         " size=" + std::to_string(size) +
         " rssi=" + std::to_string(layout.rssi_offset) +
+        " rates=" + (layout.rates ? std::to_string(layout.rates->first) : "-") +
         " ssid=" + std::to_string(layout.ssid_offset) +
         " ie=" + std::to_string(layout.ie_length_offset) + "/" +
         std::to_string(layout.ie_pointer_offset) + "\n");
     networks_.emplace(identity, layout);
     return layout;
 }
-} // namespace ilemu
 
-namespace ilemu {
 bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
     Output& output, std::uint32_t address, std::uint32_t size,
     std::int32_t signal)
@@ -570,13 +661,12 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
     if (address == 0 || size < 16 || size > 4096 || address > UINT32_MAX - size)
         return false;
     std::lock_guard lock { mutex_ };
-    std::optional<SignalLayout> layout;
-    std::uint32_t consumer_pc = 0;
-    const auto callers = consumers(memory, cpu);
+    const SignalLayout* layout = nullptr;
+    const auto callers = consumers(memory, cpu, signals_, size);
     for (const auto& consumer : callers) {
         if (const auto found = signals_.find({ consumer.pc, size });
             found != signals_.end()) {
-            layout = found->second;
+            layout = &found->second;
             break;
         }
     }
@@ -587,11 +677,16 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
         ConversionReader reader { memory };
         reader.registers = consumer.registers;
         reader.record_range(address, size);
-        reader.read(consumer.pc & ~1U, (consumer.pc & 1U) != 0, 5000);
+        // wifid may place the scalar and array conversions in cold blocks
+        // well past the ioctl switch. Follow their direct branches while
+        // keeping the same instruction and per-address visit budgets.
+        reader.read(
+            consumer.pc & ~1U, (consumer.pc & 1U) != 0, 5000, 64 * 1024);
         SignalLayout discovered { };
         std::optional<std::uint32_t> unit;
         for (const auto& [name, field] : reader.fields) {
-            if (field.width != 4 || field.value > size - 4 ||
+            if (field.width != 4 || field.value % 4 != 0 ||
+                field.value > size - 4 ||
                 (!name.starts_with("RSSI") && !name.starts_with("NOISE")))
                 continue;
             if (name.ends_with("UNIT"))
@@ -605,8 +700,8 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
         // Recover that header read independently from the value offsets.
         const auto count = std::find_if(reader.record_reads.begin(),
             reader.record_reads.end(), [unit](const auto& field) {
-                return field.first != 0 && field.first < *unit &&
-                       field.second == 4;
+                return field.first != 0 && field.first % 4 == 0 &&
+                       field.first < *unit && field.second == 4;
             });
         if (count == reader.record_reads.end())
             continue;
@@ -615,30 +710,32 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
         // Scalar and array forms can use the same dictionary key. Retain all
         // typed record sources, including antenna samples and aggregates.
         for (const auto offset : reader.number_sources) {
-            if (offset > *unit && offset <= size - 4)
+            if (offset > *unit && offset % 4 == 0 && offset <= size - 4)
                 discovered.values.push_back(offset);
         }
         std::sort(discovered.values.begin(), discovered.values.end());
-        std::erase(discovered.values, discovered.count);
-        std::erase(discovered.values, discovered.unit);
+        std::erase_if(discovered.values,
+            [unit](std::uint32_t offset) { return offset <= *unit; });
         discovered.values.erase(
             std::unique(discovered.values.begin(), discovered.values.end()),
             discovered.values.end());
         if (discovered.values.empty())
             continue;
-        consumer_pc = consumer.pc;
-        layout = discovered;
-        signals_.emplace(identity, std::move(discovered));
+        layout = &signals_.emplace(identity, std::move(discovered)).first->second;
         output.write(
-            "[wifi-layout] signal consumer=" + std::to_string(consumer_pc) +
+            "[wifi-layout] signal consumer=" + std::to_string(consumer.pc) +
             " size=" + std::to_string(size) +
             " count=" + std::to_string(layout->count) +
             " unit=" + std::to_string(layout->unit) +
             " values=" + std::to_string(layout->values.size()) + "\n");
         break;
     }
-    if (!layout)
+    if (!layout) {
+        output.write("[wifi-layout] unresolved signal consumer=" +
+                     std::to_string(callers.back().pc) +
+                     " size=" + std::to_string(size) + "\n");
         return false;
+    }
     // Preserve firmware version/reserved words, and publish only fields whose
     // native consumers were identified, including scalar and antenna forms.
     if (!memory.write32(address + layout->count, 1) ||

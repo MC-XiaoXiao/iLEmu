@@ -15,6 +15,7 @@
 #include "kernel/kernel_iokit_audio_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/mig_wire_abi.hpp"
+#include "media/audio_input.hpp"
 #include "foundation/output.hpp"
 
 #include "../../mach/support.hpp"
@@ -155,6 +156,14 @@ namespace {
         return control == device.controls.end() ? nullptr : &*control;
     }
 
+    bool selects_microphone(const IOAudio2ControlDescription& control,
+        std::uint32_t value)
+    {
+        return std::ranges::any_of(control.items, [value](const auto& item) {
+            return item.value == value && item.built_in_microphone;
+        });
+    }
+
     bool valid_control_value(
         const IOAudio2ControlDescription& control, std::uint32_t value)
     {
@@ -184,6 +193,27 @@ namespace {
                      << (index * 8U);
         }
         return value;
+    }
+
+    void set_registry_control_value(
+        std::map<std::string, KernelSharedState::IOKitRegistryProperty>&
+            properties,
+        const IOKitAudioAbi& profile, std::uint32_t identifier,
+        KernelSharedState::IOKitRegistryProperty value)
+    {
+        for (auto& entry : properties
+                               .at(std::string { profile.registry.controls })
+                               .array_value) {
+            auto& fields = entry.dictionary_value;
+            if (read_u32(fields
+                             .at(std::string { profile.registry.control_id })
+                             .value,
+                    0) == identifier) {
+                fields[std::string { profile.registry.control_value }] =
+                    std::move(value);
+                break;
+            }
+        }
     }
 
     double read_fixed_sample_rate(
@@ -325,8 +355,21 @@ namespace {
                 boolean_property(control.read_only));
             properties.emplace(
                 profile.registry.control_variant, number_property(0));
-            properties.emplace(
-                profile.registry.control_value, number_property(control.value));
+            if (control.selected_items) {
+                std::vector<KernelSharedState::IOKitRegistryProperty>
+                    selected_items;
+                selected_items.reserve(control.selected_items->size());
+                for (const auto item : *control.selected_items) {
+                    selected_items.push_back(number_property(item));
+                }
+                properties.emplace(
+                    profile.registry.control_multi_selector, number_property(1));
+                properties.emplace(profile.registry.control_value,
+                    array_property(std::move(selected_items)));
+            } else {
+                properties.emplace(profile.registry.control_value,
+                    number_property(control.value));
+            }
             if (!selector_items.empty()) {
                 properties.emplace(profile.registry.control_selectors,
                     array_property(std::move(selector_items)));
@@ -728,7 +771,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     const ProcessContext& process, std::uint32_t connection_object,
     std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
     std::span<const std::byte> inband_input,
-    std::uint32_t scalar_output_capacity)
+    std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
 {
     // The generated IOAudio2 client reserves one scalar result slot for void
     // methods. It is a capacity, not part of a method's input contract.
@@ -762,9 +805,13 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         const auto identifier = static_cast<std::uint32_t>(scalar_input[0]);
         const auto value = static_cast<std::uint32_t>(scalar_input[1]);
         const auto* control = find_control(*device, identifier);
-        if (control == nullptr || !valid_control_value(*control, value))
+        if (control == nullptr || control->selected_items ||
+            !valid_control_value(*control, value))
             return MethodResult { iokit_abi::bad_argument, { } };
         connection.control_values[identifier] = value;
+        if (std::ranges::any_of(control->items,
+                &IOAudio2SelectorItemDescription::built_in_microphone))
+            connection.microphone_selected = selects_microphone(*control, value);
         if (control->scope == output_scope && control->element == 0U &&
             state.audio_output_gain) {
             if (control->control_class == volume_control_class &&
@@ -777,22 +824,60 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
                     device->uid, value != 0U);
             }
         }
-        for (auto& entry : properties
-                               .at(std::string { profile.registry.controls })
-                               .array_value) {
-            auto& fields = entry.dictionary_value;
-            if (read_u32(fields
-                             .at(std::string { profile.registry.control_id })
-                             .value,
-                    0) == identifier) {
-                fields[std::string { profile.registry.control_value }] =
-                    number_property(value);
-                break;
-            }
-        }
+        set_registry_control_value(
+            properties, profile, identifier, number_property(value));
         notifications.control_value_changed(identifier, value);
         return MethodResult { iokit_abi::success, { } };
     }
+
+    if (selector == profile.selectors.set_control_selected_items) {
+        // The input begins with the control ID. The reply carries only the
+        // resulting selection, in the same order as the request.
+        constexpr auto word_size = sizeof(std::uint32_t);
+        if (!scalar_input.empty() || inband_input.size() < word_size ||
+            inband_input.size() % word_size != 0) {
+            return MethodResult { iokit_abi::bad_argument, { } };
+        }
+        const auto identifier = read_u32(inband_input, 0);
+        const auto* control = find_control(*device, identifier);
+        const auto selection = inband_input.subspan(word_size);
+        if (control == nullptr || !control->selected_items ||
+            control->read_only || selection.size() > inband_output_capacity ||
+            selection.size() / word_size > control->items.size()) {
+            return MethodResult { iokit_abi::bad_argument, { } };
+        }
+        std::vector<KernelSharedState::IOKitRegistryProperty> items;
+        items.reserve(selection.size() / word_size);
+        bool microphone = false;
+        for (std::size_t offset = 0; offset < selection.size();
+             offset += word_size) {
+            const auto value = read_u32(selection, offset);
+            if (!valid_control_value(*control, value))
+                return MethodResult { iokit_abi::bad_argument, { } };
+            microphone |= selects_microphone(*control, value);
+            items.push_back(number_property(value));
+        }
+        if (std::ranges::any_of(control->items,
+                &IOAudio2SelectorItemDescription::built_in_microphone))
+            connection.microphone_selected = microphone;
+        auto output = std::vector<std::byte>(selection.begin(), selection.end());
+        set_registry_control_value(
+            properties, profile, identifier, array_property(std::move(items)));
+        // For a multi-selector notification, CoreAudio reloads the array from
+        // the registry using the control ID.
+        notifications.control_value_changed(identifier, 0);
+        return MethodResult { iokit_abi::success, { }, std::move(output) };
+    }
+
+    const auto set_sample_rate = [&](std::span<const std::byte> rate) {
+        connection.nominal_sample_rate.assign(rate.begin(), rate.end());
+        auto& property = properties[std::string { profile.registry.sample_rate }];
+        if (property.value == connection.nominal_sample_rate)
+            return;
+        property = { KernelSharedState::IOKitRegistryProperty::Kind::Number,
+            connection.nominal_sample_rate };
+        notifications.publish(0, 0x6e737274U); // nominal sample rate
+    };
 
     if (selector == profile.selectors.set_nominal_sample_rate) {
         if (!scalar_input.empty() || inband_input.size() != sizeof(std::uint64_t)) {
@@ -803,12 +888,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             sample_rate > 192'000.0) {
             return MethodResult { iokit_abi::bad_argument, { } };
         }
-        connection.nominal_sample_rate.assign(
-            inband_input.begin(), inband_input.end());
-        properties[std::string { profile.registry.sample_rate }] = {
-            KernelSharedState::IOKitRegistryProperty::Kind::Number,
-            connection.nominal_sample_rate };
-        notifications.publish(0, 0x6e737274U); // nominal sample rate
+        set_sample_rate(inband_input);
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -850,6 +930,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             break;
         }
         notifications.publish(stream_id, 0x70667420U); // physical format
+        // The physical streams share a clock. Some HALs change only the
+        // stream format and use the device rate to timestamp recordings.
+        set_sample_rate(inband_input.first(sizeof(std::uint64_t)));
 
         return MethodResult { iokit_abi::success, { } };
     }
@@ -874,6 +957,44 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     }
 
     return MethodResult { iokit_abi::unsupported, { } };
+}
+
+AudioInputRoute input_route(
+    KernelSharedState& state, const ProcessContext& process,
+    std::uint32_t input_channels, bool queued)
+{
+    AudioInputRoute result;
+    std::lock_guard lock { state.mach_mutex };
+    for (const auto& [object, connection] : state.iokit_audio_connections) {
+        const auto* device = device_for_connection_locked(state, process, object);
+        if (!device || !device->built_in_microphone)
+            continue;
+        for (const auto& stream : device->streams) {
+            if (stream.direction != IOAudio2StreamDirection::Input)
+                continue;
+            // Older HALs expose mono input by selecting the mic or by
+            // negotiating a mono physical stream on a duplex port. Their
+            // idle input buffers mirror stereo playback. An explicit stream
+            // switch takes precedence over either indication.
+            const auto state_it = connection.streams.find(stream.identifier);
+            const auto* route = state_it == connection.streams.end()
+                                    ? nullptr
+                                    : &state_it->second;
+            if (route && route->active == false) {
+                result.active = false;
+                continue;
+            }
+            if (connection.microphone_selected == false)
+                continue;
+            const bool mono = route && !route->current_format.empty() &&
+                              read_u32(route->current_format, 28) == 1;
+            const bool selected = input_channels == 1 &&
+                                  (mono || connection.microphone_selected == true);
+            if ((route && route->active == true) || queued || selected)
+                return { state.audio_input.get() };
+        }
+    }
+    return result;
 }
 
 bool matches_service(std::span<const std::byte> matching)

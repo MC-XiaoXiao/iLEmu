@@ -30,12 +30,15 @@ struct GuestDispatchObservation {
     std::optional<XnuThreadId> realtime_receiver_thread;
     std::optional<XnuThreadId> realtime_yielded_thread;
     std::optional<XnuThreadId> realtime_inflight_thread;
-    // Exact foreground receiver of a queued frame notification. Keep it
-    // separate from the compositor's own realtime dependency chain.
+    // Exact foreground frame receiver or compositor returning from a
+    // completed host operation for its current frame.
     std::optional<XnuThreadId> frame_dependency_thread;
+    std::optional<XnuThreadId> frame_continuation_thread { };
     std::optional<XnuThreadId> input_target_thread;
     std::optional<XnuThreadId> queued_input_thread;
     std::optional<XnuThreadId> ipc_dependency_thread;
+    std::optional<XnuThreadId> frame_preference_thread;
+    std::optional<XnuThreadId> deferred_thread;
     std::optional<std::uint32_t> input_receiver_process;
     std::optional<std::uint32_t> foreground_transition_process;
     std::optional<std::uint32_t> active_process;
@@ -45,6 +48,7 @@ struct GuestDispatchObservation {
     bool realtime_work_pending { };
     bool realtime_inflight { };
     bool realtime_lease_active { };
+    bool boost_ui { };
 };
 
 enum class GuestDispatchReason : std::uint8_t {
@@ -65,6 +69,8 @@ enum class GuestDispatchReason : std::uint8_t {
     ForegroundProcess,
     QueuedInput,
     IpcDependency,
+    FramePreference,
+    DeferredThread,
 };
 
 struct GuestDispatchDecision {
@@ -85,6 +91,10 @@ public:
     [[nodiscard]] GuestDispatchDecision decide(const XnuScheduler& scheduler,
         const GuestDispatchObservation& observation,
         std::optional<XnuThreadId> host_continuation = std::nullopt);
+    // Direct native execution honors Guest priority across processors and
+    // reserves a bounded FIFO grant even while semantic hints stay active.
+    [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
+        const XnuScheduler& scheduler, GuestDispatchObservation observation);
     // A decision alone is not service. Only real Guest progress by the XNU
     // queue head releases the next host-preference turn on that processor.
     void observe_execution(std::size_t processor, XnuThreadId thread,
@@ -101,7 +111,7 @@ private:
     std::vector<std::vector<PreferenceTurn>> preference_turns_;
     [[nodiscard]] GuestDispatchDecision decide_interactive_process(
         const XnuScheduler& scheduler, std::uint32_t process,
-        GuestDispatchReason reason);
+        GuestDispatchReason reason, bool boost_ui = false);
 
     static constexpr std::size_t preferred_process_burst_limit = 3U;
 
@@ -113,12 +123,18 @@ private:
     std::uint64_t observed_interaction_generation_ { };
     std::optional<std::uint32_t> input_process_;
     std::optional<std::uint32_t> preferred_process_;
-    // Only a granted role hint advances this cursor; overridden or ordinary
-    // selections retain the next foreground process's opportunity.
+    // A skipped JIT grant must not rotate the foreground cursor.
+    std::optional<XnuThreadId> foreground_grant_;
     std::optional<std::uint32_t> last_foreground_preference_;
     std::size_t preferred_process_burst_ { };
     std::size_t input_target_burst_ { };
     std::size_t frame_dependency_burst_ { };
+    std::optional<XnuThreadId> continuation_thread_;
+    std::optional<XnuThreadId> age_grant_;
+    std::size_t continuation_bypasses_ { };
+    std::size_t ui_dispatches_ { };
+    std::size_t native_bypasses_ { };
+    std::size_t native_fifo_bypasses_ { };
 };
 
 } // namespace ilemu

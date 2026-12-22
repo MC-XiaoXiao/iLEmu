@@ -6,11 +6,15 @@
 
 #include "graphics/gles_program_interface_profile.hpp"
 #include "graphics/gles_clip_position.hpp"
+#include "gles_shader_scan.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <functional>
+#include <list>
+#include <mutex>
 #include <optional>
-#include <regex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,6 +27,7 @@ namespace {
         std::string_view storage;
         std::string_view type;
         std::string_view name;
+        std::uint32_t array_size { };
     };
 
     struct LocalAssignment {
@@ -83,6 +88,7 @@ namespace {
     bool has_helper_functions(const std::vector<std::string_view>& tokens)
     {
         unsigned depth { };
+        std::size_t next_close { };
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             if (tokens[index] == "{") {
                 ++depth;
@@ -91,10 +97,11 @@ namespace {
                     --depth;
             } else if (depth == 0U && tokens[index] == "(" && index != 0U &&
                        tokens[index - 1U] != "main") {
-                auto end = index + 1U;
-                while (end < tokens.size() && tokens[end] != ")")
-                    ++end;
-                if (end + 1U < tokens.size() && tokens[end + 1U] == "{")
+                next_close = std::max(next_close, index + 1U);
+                while (next_close < tokens.size() && tokens[next_close] != ")")
+                    ++next_close;
+                if (next_close + 1U < tokens.size() &&
+                    tokens[next_close + 1U] == "{")
                     return true;
             }
         }
@@ -105,10 +112,16 @@ namespace {
         const std::vector<std::string_view>& tokens)
     {
         std::vector<Declaration> result;
+        unsigned depth = 0;
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             const auto storage = tokens[index];
-            if (storage != "attribute" && storage != "uniform" &&
-                storage != "varying") {
+            // Ignore function out parameters and local variables.
+            if (storage == "(" || storage == "{")
+                ++depth;
+            else if (depth && (storage == ")" || storage == "}"))
+                --depth;
+            if (depth || (storage != "attribute" && storage != "uniform" &&
+                             storage != "varying" && storage != "out")) {
                 continue;
             }
             auto cursor = index + 1U;
@@ -117,11 +130,20 @@ namespace {
             if (cursor >= tokens.size())
                 continue;
             const auto type = tokens[cursor++];
+            if (cursor < tokens.size() && tokens[cursor] == "{")
+                continue;
             while (cursor < tokens.size() && tokens[cursor] != ";") {
                 if (tokens[cursor] != "," && tokens[cursor] != "[" &&
                     tokens[cursor] != "]" &&
                     identifier_character(tokens[cursor].front())) {
                     result.push_back({ storage, type, tokens[cursor] });
+                    if (cursor + 3U < tokens.size() &&
+                        tokens[cursor + 1U] == "[" &&
+                        tokens[cursor + 3U] == "]") {
+                        const auto size = tokens[cursor + 2U];
+                        std::from_chars(size.data(), size.data() + size.size(),
+                            result.back().array_size);
+                    }
                     while (cursor + 1U < tokens.size() &&
                            tokens[cursor + 1U] != "," &&
                            tokens[cursor + 1U] != ";") {
@@ -216,12 +238,301 @@ namespace {
         return { };
     }
 
+    using shader::Cursor;
+
+    bool copy_directives(std::string_view source)
+    {
+        // The compositor declares these numeric constants even on unfiltered
+        // copies. Reject other directives: tokenization cannot expand macros.
+        for (auto hash = source.find('#'); hash != source.npos;
+            hash = source.find('#')) {
+            source.remove_prefix(hash + 1);
+            const auto line = source.substr(0, source.find('\n'));
+            if (line != "define NOISE_SIZE 32" &&
+                line != "define DITHER_SCALE 128.0")
+                return false;
+        }
+        return true;
+    }
+
+    bool simple_texture_vertex(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source)
+    {
+        constexpr std::string_view position[] {
+            "gl_Position", "=", "vertex_matrix", "*", "vertex_position", ";"
+        };
+        constexpr std::string_view coordinate[] {
+            "texcoord0_0", "=", "vertex_texcoord0", "*", "texmat0", ".",
+            "xy", "+", "texmat0", ".", "zw", ";"
+        };
+        if (!copy_directives(vertex_source) || has_helper_functions(vertex))
+            return false;
+        // Other outputs may be present but cannot change either input to
+        // this fragment. Only permit straight-line assignments, with no
+        // side effects in unused expressions.
+        auto it = std::ranges::find(vertex, "{");
+        if (it == vertex.end())
+            return false;
+        ++it;
+        bool has_position = false, has_coordinate = false;
+        while (it != vertex.end() && *it != "}") {
+            const auto end = std::find(it, vertex.end(), ";");
+            if (end == vertex.end())
+                return false;
+            const std::span statement { it, end + 1 };
+            if (!has_position && std::ranges::equal(statement, position))
+                has_position = true;
+            else if (!has_coordinate && std::ranges::equal(statement, coordinate))
+                has_coordinate = true;
+            else {
+                constexpr std::string_view unused[] { "color0", "color1",
+                    "texcoord1_0", "texcoord2_0", "texcoordD", "texcoordN",
+                    "normal" };
+                if (statement.size() < 4 || statement[1] != "=" ||
+                    std::ranges::find(unused, *it) == std::end(unused))
+                    return false;
+                for (auto token = it + 2; token != end; ++token) {
+                    if (*token == "=" || *token == "{" || *token == "}" ||
+                        ((*token == "+" || *token == "-") && token[1] == *token))
+                        return false;
+                }
+            }
+            it = end + 1;
+        }
+        return has_position && has_coordinate && it != vertex.end() &&
+               it + 1 == vertex.end();
+    }
+
+    // Match the complete fragment body. Replacing just a vec4 constructor
+    // would lose operations such as masking, discard or a second output.
+    bool opaque_texture_copy(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source, std::string_view fragment)
+    {
+        const auto body = fragment.find('{');
+        if (body == fragment.npos)
+            return false;
+        Cursor c { fragment.substr(body + 1) };
+        const auto texel = c.typed_name("vec4");
+        if (texel.empty() || !c.token("=") || !c.token("texture2D") ||
+            !c.token("(") || !c.token("texture0") || !c.token(",") ||
+            !c.token("texcoord0_0") || !c.token(")") || !c.token(";"))
+            return false;
+        const auto color = c.typed_name("vec4");
+        if (color.empty() || !c.token("=") || !c.token("vec4") ||
+            !c.token("(") || !c.token(texel) || !c.token(".") ||
+            !c.token("rgb") || !c.token(",") || !c.number("1") ||
+            !c.token(")") || !c.token(";") ||
+            !(c.token("gl_FragColor") || (c.take("gl_FragData") &&
+                c.token("[") && c.token("0") && c.token("]"))) ||
+            !c.token("=") || !c.token(color) || !c.token(";") || !c.token("}"))
+            return false;
+        c.spaces();
+        if (!c.rest.empty())
+            return false;
+        return copy_directives(fragment) && simple_texture_vertex(vertex, vertex_source);
+    }
+
+    void classify_texture_expression(
+        GlesProgramInterfaceProfile& profile, std::string_view fragment)
+    {
+        using Expression = GlesProgramInterfaceProfile::TextureExpression;
+        for (std::size_t unit = 0; unit < profile.sampled_textures.size(); ++unit) {
+            const auto sampler = "texture" + std::to_string(unit);
+            profile.rectangle_textures[unit] =
+                fragment.find("sampler2DRect " + sampler) != fragment.npos;
+            profile.sampled_textures[unit] = profile.rectangle_textures[unit] ||
+                fragment.find("sampler2D " + sampler) != fragment.npos;
+        }
+        const auto output = fragment.find(profile.fragment_output);
+        if (output == fragment.npos)
+            return;
+        const auto expression = fragment.substr(output);
+        const auto color = std::string { profile.color_varying };
+        Cursor rhs { expression.substr(profile.fragment_output.size()) };
+        if (rhs.token("=") && rhs.token("mix") && rhs.token("(") &&
+            rhs.token("s1") && rhs.token(",") && rhs.token("s0") &&
+            rhs.token(",") && rhs.token(color) && rhs.token(".") &&
+            rhs.token("a") && rhs.token(")") && rhs.token(";"))
+            profile.texture_expression = Expression::MixTexturesByVertexAlpha;
+        else if (expression.find("mix (s1, s0, function_arg)") != expression.npos)
+            profile.texture_expression = Expression::MixTextures;
+        else if (expression.find("mix (" + color + ", s0, function_arg)") != expression.npos)
+            profile.texture_expression = Expression::MixColor;
+        else if (expression.find(color + " * s0 * (1.0 - s1.a)") != expression.npos)
+            profile.texture_expression = Expression::InverseMask;
+        else if (expression.find(color + " * s0 * s1.a") != expression.npos)
+            profile.texture_expression = Expression::Mask;
+        else if (expression.find(color + " * s0.a") != expression.npos)
+            profile.texture_expression = Expression::Alpha;
+        else if (expression.find("= s0") != expression.npos)
+            profile.texture_expression = Expression::Replace;
+    }
+
+    bool transparent_main(std::string_view text)
+    {
+        while (true) {
+            const auto start = text.find("void");
+            if (start == text.npos)
+                return false;
+            text.remove_prefix(start + 4);
+            Cursor c { text };
+            if (!c.spaces() || !c.take("main") || !c.token("("))
+                continue;
+            c.token("void");
+            if (!c.token(")") || !c.token("{"))
+                continue;
+            const auto zero = c.typed_name("vec4");
+            if (zero.empty() || !c.token("=") || !c.token("vec4") ||
+                !c.token("(") || !c.number("0") || !c.token(")") ||
+                !c.token(";"))
+                continue;
+            if (!c.token("gl_FragColor") &&
+                !(c.take("gl_FragData") && c.token("[") && c.token("0") &&
+                    c.token("]")))
+                continue;
+            if (!c.token("="))
+                continue;
+            c.spaces();
+            const auto lhs = c.word();
+            if (lhs.empty())
+                continue;
+            if (c.token("*")) {
+                c.spaces();
+                const auto rhs = c.word();
+                if (rhs.empty() || (lhs != zero && rhs != zero))
+                    continue;
+            } else if (lhs != zero)
+                continue;
+            if (c.token(";") && c.token("}"))
+                return true;
+        }
+    }
+
+    struct LuminanceHelper {
+        std::string_view function;
+        bool inverse;
+    };
+
+    std::optional<LuminanceHelper> luminance_helper(std::string_view text)
+    {
+        while (true) {
+            const auto start = text.find("vec4");
+            if (start == text.npos)
+                return std::nullopt;
+            text.remove_prefix(start + 4);
+            Cursor c { text };
+            if (!c.spaces())
+                continue;
+            const auto function = c.word();
+            if (function.empty() || !c.token("("))
+                continue;
+            const auto src = c.typed_name("vec4");
+            if (src.empty() || !c.token(","))
+                continue;
+            const auto dst = c.typed_name("vec4");
+            if (dst.empty() || !c.token(")") || !c.token("{"))
+                continue;
+            const auto value = c.typed_name("float");
+            if (value.empty() || !c.token("="))
+                continue;
+            const bool inverse = c.number("1");
+            const auto coefficient = [&](std::string_view fraction) {
+                c.token("0");
+                return c.take(fraction);
+            };
+            const auto square = [&] {
+                return c.token("(") && c.token(value) && c.token("*") &&
+                       c.token(value) && c.token(")");
+            };
+            if ((!inverse || c.token("-")) && c.token("dot") && c.token("(") &&
+                c.token(dst) && c.take(".rgb") && c.token(",") &&
+                c.token("vec3") && c.token("(") && coefficient(".2125") &&
+                c.token(",") && coefficient(".7154") && c.token(",") &&
+                coefficient(".0721") && c.token(")") && c.token(")") &&
+                c.token(";") && c.token(src) && c.token("=") && c.token(src) &&
+                c.token("*") && square() && c.token("*") && square() &&
+                c.token(";") && c.token("return") && c.spaces() &&
+                c.take(dst) && c.token("*") && c.token("(") && c.number("1") &&
+                c.token("-") && c.token(src) && c.take(".a") && c.token(")") &&
+                c.token("+") && c.token(src) && c.token(";") && c.token("}"))
+                return LuminanceHelper { function, inverse };
+        }
+    }
+
+    // Recognize a color dodge followed by inverse-luminance source-over.
+    // Both stages must use the same unmodulated sample. Match the complete
+    // expressions so extra operations or a different fetch keep the GLSL path.
+    bool composite_fetch(std::string_view source,
+        const std::vector<std::string_view>& tokens)
+    {
+        const auto helper = luminance_helper(source);
+        if (!helper || !helper->inverse)
+            return false;
+        for (auto hash = source.find('#'); hash != source.npos;
+            hash = source.find('#')) {
+            source.remove_prefix(hash + 1);
+            const auto line = source.substr(0, source.find('\n'));
+            if (line != "extension GL_EXT_shader_framebuffer_fetch : require" &&
+                line != "define NOISE_SIZE 32" && line != "define DITHER_SCALE 128.0")
+                return false;
+        }
+        // Check the helper and its call as one token stream. Function names
+        // and local identifiers are independent of the program's identity.
+        const auto begin = std::ranges::find(tokens, helper->function);
+        if (begin == tokens.end() || begin - tokens.begin() < 2 ||
+            begin[-2] != "lowp" || begin[-1] != "vec4" ||
+            std::find(tokens.begin(), begin, "{") != begin)
+            return false;
+        const auto end = std::find(begin, tokens.end(), "}");
+        if (end == tokens.end())
+            return false;
+        static const auto pattern = tokenize(R"(
+            lowp vec4 dodge(lowp vec4 src, lowp vec4 dst) {
+                lowp vec4 outColor = dst*(1.-src.a)+src*(1.-dst.a);
+                outColor.rgb += mix(src.aaa, dst.rgb*src.a*src.a/max(src.a-src.rgb,.005),
+                    step(.005,src.a-src.rgb));
+                outColor.a += dst.a*src.a;
+                outColor.rgb = min(outColor.rgb,outColor.a);
+                return outColor;
+            }
+            lowp vec4 composite(lowp vec4 texel, lowp vec4 pixel) {
+                return lighten(texel*color_lighten,dodge(texel*color_dodge,pixel));
+            }
+            void main(void) {
+                lowp vec4 pixel = gl_LastFragData[0];
+                lowp vec4 texel = texture2D(texture0,texcoord0_0);
+                gl_FragData[0] = composite(texel,pixel);
+            }
+        )");
+        const std::span body { end + 1, tokens.end() };
+        if (body.size() != pattern.size())
+            return false;
+        constexpr std::string_view variables[] = {
+            "lighten", "dodge", "composite", "src", "dst", "outColor", "texel", "pixel"
+        };
+        std::array<std::string_view, std::size(variables)> names { helper->function };
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const auto var = std::ranges::find(variables, pattern[i]);
+            if (var == std::end(variables)) {
+                if (body[i] != pattern[i])
+                    return false;
+            } else {
+                auto& name = names[static_cast<std::size_t>(var - variables)];
+                if (name.empty())
+                    name = body[i];
+                if (name != body[i])
+                    return false;
+            }
+        }
+        return true;
+    }
+
     GlesFragmentOperation classify_fragment_operation(
         const std::vector<std::string_view>& tokens,
+        const std::vector<LocalAssignment>& assignments,
         std::string_view color_varying, std::string_view sampled,
-        const std::string& fragment)
+        std::string_view fragment)
     {
-        const auto assignments = local_vec4_assignments(tokens);
         auto source = assigned_from(tokens, assignments, color_varying);
         if (source.empty()) {
             for (const auto output : { std::string_view { "gl_FragColor" },
@@ -238,22 +549,13 @@ namespace {
         // Match the complete helper contract, including its parameters and
         // call site. Names are guest supplied; only the expression determines
         // the operation.
-        static const std::regex luminance_source_over(
-            R"((?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*\(\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+))"
-            R"(\s*,\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*\)\s*\{)"
-            R"(\s*(?:(?:lowp|mediump|highp)\s+)?float\s+(\w+)\s*=\s*(1(?:\.0*)?\s*-\s*)?dot\s*\(\s*\3\.rgb\s*,\s*vec3\s*\()"
-            R"(\s*0?\.2125\s*,\s*0?\.7154\s*,\s*0?\.0721\s*\)\s*\)\s*;\s*\2\s*=\s*\2\s*\*\s*\(\s*\4\s*\*)"
-            R"(\s*\4\s*\)\s*\*\s*\(\s*\4\s*\*\s*\4\s*\)\s*;\s*return\s+\3\s*\*\s*\(\s*1(?:\.0*)?\s*-)"
-            R"(\s*\2\.a\s*\)\s*\+\s*\2\s*;\s*\})");
-        std::smatch luminance_match;
-        if (std::regex_search(
-                fragment, luminance_match, luminance_source_over)) {
-            const auto function = luminance_match[1].str();
+        if (const auto helper = luminance_helper(fragment)) {
+            const auto function = helper->function;
             const std::array call { std::string_view { function },
                 std::string_view { "(" }, source, std::string_view { "," },
                 destination, std::string_view { ")" } };
             if (contains_sequence(tokens, call))
-                return luminance_match[5].matched
+                return helper->inverse
                            ? GlesFragmentOperation::InverseLuminanceSourceOver
                            : GlesFragmentOperation::LuminanceSourceOver;
         }
@@ -520,29 +822,216 @@ namespace {
         return GlesProgramInterfaceProfile::MatrixOrder::None;
     }
 
+    static constexpr std::pair<std::string_view, std::uint32_t> types[] {
+        { "float", 0x1406 }, { "vec2", 0x8b50 }, { "vec3", 0x8b51 },
+        { "vec4", 0x8b52 }, { "int", 0x1404 }, { "ivec2", 0x8b53 },
+        { "ivec3", 0x8b54 }, { "ivec4", 0x8b55 }, { "bool", 0x8b56 },
+        { "bvec2", 0x8b57 }, { "bvec3", 0x8b58 }, { "bvec4", 0x8b59 },
+        { "mat2", 0x8b5a }, { "mat3", 0x8b5b }, { "mat4", 0x8b5c },
+        { "sampler2D", 0x8b5e }, { "samplerCube", 0x8b60 },
+        { "sampler2DRect", 0x8b63 }, { "uint", 0x1405 }, { "uvec2", 0x8dc6 },
+        { "uvec3", 0x8dc7 }, { "uvec4", 0x8dc8 }, { "mat2x3", 0x8b65 },
+        { "mat2x4", 0x8b66 }, { "mat3x2", 0x8b67 }, { "mat3x4", 0x8b68 },
+        { "mat2x2", 0x8b5a }, { "mat3x3", 0x8b5b }, { "mat4x4", 0x8b5c },
+        { "mat4x2", 0x8b69 }, { "mat4x3", 0x8b6a }, { "sampler3D", 0x8b5f },
+        { "sampler2DArray", 0x8dc1 }, { "sampler2DShadow", 0x8b62 },
+        { "sampler2DArrayShadow", 0x8dc4 }, { "samplerCubeShadow", 0x8dc5 },
+        { "isampler2D", 0x8dca }, { "isampler3D", 0x8dcb },
+        { "isamplerCube", 0x8dcc }, { "isampler2DArray", 0x8dcf },
+        { "usampler2D", 0x8dd2 }, { "usampler3D", 0x8dd3 },
+        { "usamplerCube", 0x8dd4 }, { "usampler2DArray", 0x8dd7 }
+    };
+    using Tokens = std::vector<std::string_view>;
+
+    unsigned number(std::string_view token)
+    {
+        unsigned value = 0;
+        std::from_chars(token.data(), token.data() + token.size(), value);
+        return value;
+    }
+
+    // Single separable stages have no host executable. Reflect their std140
+    // members here. For a full program the driver's layout supersedes this.
+    void reflect_blocks(
+        GlesProgramInterfaceProfile& profile, const Tokens& tokens, bool vertex)
+    {
+        using Block = GlesProgramInterfaceProfile::UniformBlock;
+        auto& blocks = profile.uniform_blocks;
+        auto& uniforms = profile.uniform_declarations;
+        for (std::size_t i = 0; i + 2 < tokens.size(); ++i) {
+            if (tokens[i] != "uniform" || tokens[i + 2] != "{")
+                continue;
+            profile.requires_glsl_execution = true;
+            const auto name = tokens[i + 1];
+            auto end = i + 3;
+            while (end < tokens.size() && tokens[end] != "}")
+                ++end;
+            if (end + 1 >= tokens.size())
+                break;
+            const auto found = std::ranges::find(blocks, name, &Block::name);
+            if (found != blocks.end()) {
+                (vertex ? found->vertex : found->fragment) = true;
+                i = end;
+                continue;
+            }
+            const bool instance = tokens[end + 1] != ";";
+            Block block;
+            block.name = name;
+            (vertex ? block.vertex : block.fragment) = true;
+            bool row_major = false;
+            for (auto j = i; j && tokens[j - 1] != ";" && tokens[j - 1] != "}";
+                --j)
+                if (tokens[j - 1] == "row_major")
+                    row_major = true;
+            auto cursor = i + 3;
+            while (cursor < end) {
+                bool row = row_major;
+                if (tokens[cursor] == "layout") {
+                    while (cursor < end && tokens[cursor] != ")") {
+                        if (tokens[cursor] == "row_major")
+                            row = true;
+                        if (tokens[cursor] == "column_major")
+                            row = false;
+                        ++cursor;
+                    }
+                    ++cursor;
+                }
+                if (cursor < end && precision(tokens[cursor]))
+                    ++cursor;
+                if (cursor >= end)
+                    break;
+                const auto type = tokens[cursor++];
+                const auto entry = std::ranges::find(types, type,
+                    &std::pair<std::string_view, std::uint32_t>::first);
+                if (entry == std::end(types))
+                    break;
+                const bool matrix = type.starts_with("mat");
+                const auto columns =
+                    matrix ? static_cast<unsigned>(type[3] - '0') : 1U;
+                const auto rows =
+                    matrix || type.find("vec") != std::string_view::npos
+                        ? static_cast<unsigned>(type.back() - '0')
+                        : 1U;
+                while (cursor < end && tokens[cursor] != ";") {
+                    std::string member = instance ? block.name + "." : "";
+                    member += tokens[cursor++];
+                    const bool array = cursor + 2 < end &&
+                                       tokens[cursor] == "[" &&
+                                       tokens[cursor + 2] == "]";
+                    const auto count = array ? number(tokens[cursor + 1]) : 1U;
+                    if (!count || count > gles_abi::uniform_block_bytes / 4)
+                        break;
+                    if (array) {
+                        member += "[0]";
+                        cursor += 3;
+                    }
+                    const auto alignment =
+                        matrix || array || rows >= 3 ? 16U : rows * 4;
+                    const auto bytes =
+                        matrix ? 16U * (row ? rows : columns) : rows * 4;
+                    const auto stride = array ? (bytes + 15U) & ~15U : 0U;
+                    const auto offset =
+                        (block.data_size + alignment - 1) & ~(alignment - 1);
+                    block.indices.push_back(
+                        static_cast<unsigned>(uniforms.size()));
+                    uniforms.push_back({ std::move(member), entry->second,
+                        count, static_cast<unsigned>(blocks.size()), offset,
+                        stride, matrix ? 16U : 0U, matrix && row });
+                    block.data_size = offset + (array ? stride * count : bytes);
+                    if (cursor >= end || tokens[cursor] != ",")
+                        break;
+                    ++cursor;
+                }
+                ++cursor;
+            }
+            block.data_size = (block.data_size + 15U) & ~15U;
+            blocks.push_back(std::move(block));
+            i = end;
+        }
+    }
 } // namespace
 
-GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
+std::vector<std::pair<std::string, std::int32_t>>
+GlesProgramInterfaceProfile::fragment_outputs(std::string_view source)
+{
+    const auto tokens = tokenize(source);
+    std::vector<std::pair<std::string, std::int32_t>> outputs;
+    int depth = 0;
+    unsigned location = 0;
+    for (std::size_t i = 0; i + 2 < tokens.size(); ++i) {
+        if (tokens[i] == "{" || tokens[i] == "(")
+            ++depth;
+        if (tokens[i] == "}" || tokens[i] == ")")
+            --depth;
+        if (depth || tokens[i] != "out")
+            continue;
+        for (auto j = i; j && tokens[j - 1] != ";" && tokens[j - 1] != "}"; --j)
+            if (tokens[j - 1] == "location" && j + 1 < i && tokens[j] == "=")
+                location = number(tokens[j + 1]);
+        auto cursor = i + (precision(tokens[i + 1]) ? 3U : 2U);
+        while (cursor < tokens.size()) {
+            const std::string name { tokens[cursor++] };
+            if (cursor + 2 < tokens.size() && tokens[cursor] == "[") {
+                const auto count = std::min(
+                    number(tokens[cursor + 1]), gles_abi::draw_buffer_count);
+                outputs.emplace_back(name, static_cast<int>(location));
+                for (auto j = 0U; j < count; ++j)
+                    outputs.emplace_back(name + "[" + std::to_string(j) + "]",
+                        static_cast<int>(location++));
+                cursor += 3;
+            } else
+                outputs.emplace_back(name, static_cast<int>(location++));
+            if (cursor >= tokens.size() || tokens[cursor++] != ",")
+                break;
+        }
+    }
+    return outputs;
+}
+
+static GlesProgramInterfaceProfile analyze_interface(
     std::string_view vertex, std::string_view fragment)
 {
+    using MatrixOrder = GlesProgramInterfaceProfile::MatrixOrder;
     GlesProgramInterfaceProfile result;
-    result.filter = GlesFilterProfile::from_sources(vertex, fragment);
-    // A constant zero source is used for empty compositor content. Preserve
-    // its transparent output even when the vertex color is opaque. Restrict
-    // the contract to a complete main body, so later writes cannot invalidate
-    // the constant expression.
-    const auto uncommented = std::regex_replace(
-        std::string { fragment }, std::regex(R"(/\*[\s\S]*?\*/|//[^\n]*)"), "");
-    const std::regex transparent_main(
-        R"(void\s+main\s*\(\s*(?:void)?\s*\)\s*\{\s*(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*=)"
-        R"(\s*vec4\s*\(\s*0(?:\.0*)?\s*\)\s*;\s*(?:gl_FragColor|gl_FragData\s*\[\s*0\s*\])\s*=\s*(?:\w+)"
-        R"(\s*\*\s*\1|\1\s*\*\s*\w+|\1)\s*;\s*\})");
-    result.transparent_output =
-        std::regex_search(uncommented, transparent_main);
+    const auto uncommented = shader::strip_comments(fragment);
+    result.filter = shader::analyze_filter(vertex, uncommented);
+    result.transparent_output = transparent_main(uncommented);
     const auto vertex_tokens = tokenize(vertex);
     const auto fragment_tokens = tokenize(fragment);
+    result.opaque_texture_copy = opaque_texture_copy(vertex_tokens, vertex, uncommented);
     const auto vertex_declarations = declarations(vertex_tokens);
     const auto fragment_declarations = declarations(fragment_tokens);
+    // The compositor adapter bypasses host linking. Retain the same typed
+    // declarations for uniform queries and sampler validation on this path.
+    for (const auto* stage : { &vertex_declarations, &fragment_declarations }) {
+        for (const auto& declaration : *stage) {
+            const bool output = stage == &vertex_declarations &&
+                (declaration.storage == "out" || declaration.storage == "varying");
+            if (!output && declaration.storage != "uniform")
+                continue;
+            const auto type = std::ranges::find(types, declaration.type,
+                &std::pair<std::string_view, std::uint32_t>::first);
+            if (output) {
+                if (type != std::end(types))
+                    result.vertex_outputs.push_back({ std::string { declaration.name },
+                        type->second, std::max(1U, declaration.array_size) });
+                continue;
+            }
+            if (type == std::end(types)) {
+                result.requires_glsl_execution = true;
+                continue;
+            }
+            auto name = std::string { declaration.name };
+            if (declaration.array_size)
+                name += "[0]";
+            if (std::ranges::find(result.uniform_declarations, name,
+                    &GlesProgramInterfaceProfile::Variable::name) == result.uniform_declarations.end())
+                result.uniform_declarations.push_back({ std::move(name),
+                    type->second, std::max(1U, declaration.array_size) });
+        }
+    }
+    reflect_blocks(result, vertex_tokens, true);
+    reflect_blocks(result, fragment_tokens, false);
     const auto attributes = names(vertex_declarations, "attribute");
     if (const auto position =
             find_position_attribute(vertex_tokens, attributes)) {
@@ -575,6 +1064,7 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     }
     if (fragment.find("gl_FragData[0]") != std::string_view::npos)
         result.fragment_output = "gl_FragData[0]";
+    classify_texture_expression(result, uncommented);
 
     const auto vertex_vec4_uniforms =
         names(vertex_declarations, "uniform", "vec4");
@@ -660,7 +1150,7 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
             if (const auto sampled = projective_sample_result(
                     fragment_tokens, sampler, varying)) {
                 result.fragment_operation =
-                    classify_fragment_operation(fragment_tokens,
+                    classify_fragment_operation(fragment_tokens, assignments,
                         result.color_varying, *sampled, uncommented);
             }
             break;
@@ -670,11 +1160,17 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     const std::array<std::string_view, 4> fetched_pixel { "gl_LastFragData",
         "[", "0", "]" };
     if (contains_sequence(fragment_tokens, fetched_pixel)) {
-        const auto assignments = local_vec4_assignments(fragment_tokens);
         const auto sampled =
             assigned_from(fragment_tokens, assignments, "gl_LastFragData");
-        result.fragment_operation = classify_fragment_operation(
-            fragment_tokens, result.color_varying, sampled, uncommented);
+        result.fragment_operation = classify_fragment_operation(fragment_tokens,
+            assignments, result.color_varying, sampled, uncommented);
+        if (result.fragment_operation == GlesFragmentOperation::TextureEnvironment &&
+            simple_texture_vertex(vertex_tokens, vertex) &&
+            composite_fetch(uncommented, fragment_tokens)) {
+            result.fragment_operation = GlesFragmentOperation::ColorDodgeThenInverseLuminance;
+            // Link on the host for reflection and for unsupported draw state.
+            result.requires_glsl_execution = true;
+        }
         result.framebuffer_fetch = result.fragment_operation !=
                                    GlesFragmentOperation::TextureEnvironment;
         // An unrecognized destination expression still reads the framebuffer.
@@ -911,6 +1407,58 @@ std::optional<GlesClipPositionAttribute> gles_clip_position_attribute(std::strin
             return std::nullopt;
     }
     return GlesClipPositionAttribute { name, xy_only, matrix_position };
+}
+
+std::shared_ptr<const GlesProgramInterfaceProfile> shader::cached_profile(
+    std::string_view vertex, std::string_view fragment)
+{
+    using Profile = const GlesProgramInterfaceProfile;
+    if (vertex.size() > max_source_bytes ||
+        fragment.size() > max_source_bytes - vertex.size())
+        return std::make_shared<Profile>(analyze_interface(vertex, fragment));
+
+    // Own just one copy of each source pair. A hit also reuses the nested
+    // filter. Program bindings and mutable link state never enter the cache.
+    struct Entry {
+        std::size_t hash;
+        std::string vertex, fragment;
+        std::shared_ptr<Profile> profile;
+    };
+    static std::mutex mutex;
+    static std::list<Entry> entries;
+    const auto hash = std::hash<std::string_view> { }(vertex) * 31U +
+                      std::hash<std::string_view> { }(fragment);
+    const auto lookup_locked = [&]() -> std::shared_ptr<Profile> {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->hash == hash && it->vertex == vertex &&
+                it->fragment == fragment) {
+                entries.splice(entries.begin(), entries, it);
+                return it->profile;
+            }
+        }
+        return { };
+    };
+    {
+        std::lock_guard lock { mutex };
+        if (auto hit = lookup_locked())
+            return hit;
+    }
+    auto profile =
+        std::make_shared<Profile>(analyze_interface(vertex, fragment));
+    std::lock_guard lock { mutex };
+    if (auto hit = lookup_locked())
+        return hit;
+    entries.push_front(
+        { hash, std::string(vertex), std::string(fragment), profile });
+    if (entries.size() > cache_capacity)
+        entries.pop_back();
+    return profile;
+}
+
+GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
+    std::string_view vertex, std::string_view fragment)
+{
+    return *shader::cached_profile(vertex, fragment);
 }
 
 } // namespace ilemu

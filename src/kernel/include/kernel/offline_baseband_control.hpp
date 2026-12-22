@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -16,9 +18,9 @@
 
 namespace ilemu::bsd::baseband_device {
 
-// Minimal command plane retained by an Offline serial-multiplexer endpoint.
-// It acknowledges complete AT command lines without inventing radio state or
-// unsolicited modem traffic.
+inline constexpr std::uint32_t offline_mux_channel_capacity = 16;
+
+// Local AT and basic CMUX control for an offline serial endpoint.
 class OfflineControlPlane {
 public:
     [[nodiscard]] std::vector<std::byte> consume(
@@ -27,7 +29,24 @@ public:
     void reset(std::uint32_t channel);
 
 private:
-    std::map<std::uint32_t, std::string> lines_;
+    struct AtLine {
+        std::string consume(std::uint8_t character);
+        std::string text;
+        bool invalid {};
+    };
+
+    void consume_mux_byte(std::uint8_t byte, std::vector<std::byte>& response);
+    void reply_to_frame(unsigned header_size, std::vector<std::byte>& response);
+    void reply_to_mux_control(std::span<const std::uint8_t> payload,
+        std::vector<std::byte>& response);
+    void close_mux();
+
+    std::map<std::uint32_t, AtLine> lines_;
+    std::array<AtLine, offline_mux_channel_capacity + 1> mux_lines_;
+    std::bitset<offline_mux_channel_capacity + 1> open_channels_;
+    std::vector<std::uint8_t> frame_;
+    bool mux_enabled_ {};
+    bool have_flag_ {};
 };
 
 } // namespace ilemu::bsd::baseband_device

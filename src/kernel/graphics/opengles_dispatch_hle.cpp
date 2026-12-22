@@ -69,11 +69,30 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
             }
             const auto handle = found->second.host_context;
             release_shared(found->second.shared);
-            owner_.contexts_.erase(handle);
+            owner_.destroy_context(call, handle);
             std::erase_if(owner_.eagl_contexts_,
                 [&](const auto& entry) { return entry.second == handle; });
             contexts_.erase(found);
             call.set_return(0U);
+        });
+    registry.register_function(
+        engine_image, "_gliPresentViewES", [this](UserlandHleCall& call) {
+            if (contexts_.contains(call.argument(0)))
+                call.set_return(0U);
+            else
+                call.resume_original_persistently();
+        });
+    registry.register_function(
+        engine_image, "_gliDeleteObject", [this](UserlandHleCall& call) {
+            const auto name = call.argument(0);
+            if (name == 0U)
+                return;
+            if (owner_.programs_.is_program(name))
+                owner_.delete_program(call);
+            else if (owner_.programs_.is_shader(name))
+                owner_.programs_.delete_shader(name);
+            else
+                owner_.set_gl_error(call, gles_abi::invalid_value);
         });
     registry.register_function(
         engine_image, "_gliNoop", [this](UserlandHleCall& call) {
@@ -88,15 +107,40 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.resume_original_persistently();
                 return;
             }
+            const auto parameter = call.argument(1);
+            // The queue and block are opaque arguments, not integer pointers.
+            if (parameter == 611U) {
+                found->second.fence_queue = call.argument(2);
+                call.set_return(0U);
+                return;
+            }
+            if (parameter == 612U) {
+                // Never promise a callback the host cannot deliver.
+                call.set_return(bad_attribute);
+                return;
+            }
+            if (parameter == 705U) {
+                std::array<std::uint32_t, 3> notification { };
+                call.set_return(call.memory().copy_out(call.argument(2),
+                    std::as_writable_bytes(std::span { notification }))
+                    ? 0U : bad_address);
+                return;
+            }
             const auto value = call.memory().read32(call.argument(2));
             if (!value) {
                 call.set_return(bad_address);
                 return;
             }
-            const auto parameter = call.argument(1);
             // Driver scheduling/storage hints selected by native EAGL. Host
             // command submission and surface ownership implement these roles.
             switch (parameter) {
+            case 313U:
+                call.set_return(*value == 0U ? 0U : 10019U);
+                return;
+            case 1962U:
+                found->second.profiler_storage = *value;
+                call.set_return(0U);
+                return;
             case 321U:
                 // IOAccelContextSetBackgroundRendering: clearing the flag
                 // restores the entitlement's permission, as the user client
@@ -139,6 +183,14 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.set_return(set_surface_parameter(call,
                     found->second.host_context, parameter, call.argument(2)));
                 return;
+            case 322U:
+            case 607U:
+            case 610U:
+            case 978U:
+            case 993U:
+            case 1501U:
+            case 1702U:
+            case 1706U:
             case 701U: // client linked-OS compatibility hint
             case eagl_gli::shared_es3_objects:
             case 0x3a0U:
@@ -168,16 +220,45 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.resume_original_persistently();
                 return;
             }
-            const auto value = found->second.parameters.find(parameter);
-            if (value != found->second.parameters.end()) {
-                call.set_return(call.write32(call.argument(2), value->second)
-                                    ? 0U
-                                    : bad_address);
-                return;
+            std::uint32_t value { };
+            switch (parameter) {
+            case 313U: // Single-threaded only.
+                break;
+            case 321U:
+                value = owner_.contexts_.at(found->second.host_context)
+                            .background_rendering ? 1U : 0U;
+                break;
+            case 608U:
+                value = owner_.contexts_.at(found->second.host_context).gpu_priority;
+                break;
+            case 611U: {
+                // Unlike SET, GET takes an in/out program query.
+                const auto name = call.memory().read32(call.argument(2));
+                if (!name) {
+                    call.set_return(bad_address);
+                    return;
+                }
+                const auto* program = owner_.programs_.program(*name);
+                if (!program || !program->linked) {
+                    call.set_return(program ? 10007U : bad_value);
+                    return;
+                }
+                break;
             }
-            call.output().write("[gles] unsupported GLI integer query=" +
-                                std::to_string(parameter) + "\n");
-            call.set_return(bad_attribute);
+            case 1962U:
+                value = found->second.profiler_storage;
+                break;
+            default: {
+                const auto entry = found->second.parameters.find(parameter);
+                if (entry == found->second.parameters.end()) {
+                    call.set_return(bad_attribute);
+                    return;
+                }
+                value = entry->second;
+                break;
+            }
+            }
+            call.set_return(call.write32(call.argument(2), value) ? 0U : bad_address);
         });
     registry.register_function(
         shared_image, "_gfxCreateSharedState", [this](UserlandHleCall& call) {
@@ -273,15 +354,16 @@ std::optional<std::uint32_t> OpenGlesDispatchHle::context_for_object(
 
 bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
 {
+    if (!profile_ || !owner_.retire_guest_frontend(call))
+        return false;
     if (!dispatch_.empty())
         return true;
-    if (!profile_)
-        return false;
     const auto unsupported = call.callable_handler(engine_image, "_gliNoop", 1U);
     if (!unsupported)
         return false;
     std::vector<std::uint32_t> table(
         profile_->dispatch_bytes() / 4U, *unsupported);
+    std::vector<std::string> slot_symbols(table.size());
     constexpr std::array<std::string_view, 9> required_functions {
         "_glGetError", "_glGetString", "_glBindTexture", "_glDrawArrays",
         "_glDrawElements", "_glClear", "_glViewport", "_glFlush", "_glFinish"
@@ -296,10 +378,17 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
             code ? profile_->dispatch_slot(*code) : std::nullopt;
         if (!slot)
             continue;
-        const auto alias = call.callable_alias(symbol, 1U);
+        auto& previous = slot_symbols[*slot];
+        const bool shared_delete =
+            (previous == "_glDeleteShader" && symbol == "_glDeleteProgram") ||
+            (previous == "_glDeleteProgram" && symbol == "_glDeleteShader");
+        const auto alias = shared_delete
+            ? call.callable_handler(engine_image, "_gliDeleteObject", 1U)
+            : call.callable_alias(symbol, 1U);
         if (!alias)
             return false;
         table[*slot] = *alias;
+        previous = symbol;
         const auto required = std::find(
             required_functions.begin(), required_functions.end(), symbol);
         if (required != required_functions.end())
@@ -313,6 +402,7 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
     call.output().write("[gles] context-first dispatch functions=" +
                         std::to_string(resolved) + "\n");
     dispatch_ = std::move(table);
+    owner_.eagl_context_abi_ = EaglContextAbi::FirmwareMacroDispatch;
     return true;
 }
 
@@ -449,6 +539,12 @@ void OpenGlesDispatchHle::create_context(
     if (pixel_format_ == 0U || format == 0U ||
         format > std::numeric_limits<std::uint32_t>::max() - 4U ||
         call.memory().read32(format + 4U) != host_renderer_id) {
+        // The firmware factory can install its own table before returning.
+        // Its mere presence in the cache does not imply this call occurs.
+        if (!owner_.retire_guest_frontend(call)) {
+            call.set_return(bad_renderer);
+            return;
+        }
         call.resume_original_persistently();
         return;
     }
@@ -500,7 +596,15 @@ void OpenGlesDispatchHle::create_context(
         shared_references_.emplace(shared, 0U);
     }
     const auto host_context = owner_.next_context_++;
-    owner_.contexts_.emplace(host_context, owner_.default_context_state(*api));
+    auto state = owner_.default_context_state(*api);
+    for (const auto& [other_handle, other] : contexts_) {
+        static_cast<void>(other_handle);
+        if (other.shared == shared) {
+            state.sharegroup = owner_.contexts_.at(other.host_context).sharegroup;
+            break;
+        }
+    }
+    owner_.contexts_.emplace(host_context, std::move(state));
     contexts_.emplace(handle, Context { host_context, shared, { } });
     ++shared_references_[shared];
     call.output().write(
@@ -532,28 +636,47 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
             values, std::as_writable_bytes(std::span { words }.first(count))))
         return bad_address;
     const auto target = words[attach ? 1U : 0U];
+    auto image_format = gles_abi::bgra_apple;
     if (attach) {
         const auto backing = owner_.surface_store_->find(words[0]);
-        if (!backing || words[3] == 0U || words[4] == 0U ||
-            words[3] != backing->width || words[4] != backing->height ||
-            words[7] != 0U || words[8] != 0U)
+        if (!backing || words[3] == 0U || words[4] == 0U || words[8] != 0U)
+            return bad_value;
+        const auto plane = words[7];
+        if (surface_is_nv12(backing->pixel_format)) {
+            if (target == gles_abi::renderbuffer || plane > 1U)
+                return bad_value;
+            const auto format = words[5];
+            constexpr auto red = 0x1903U, rg = 0x8227U;
+            if (format == gles_abi::luminance || format == red ||
+                format == gles_abi::luminance_alpha || format == rg) {
+                const auto is_chroma =
+                    format == gles_abi::luminance_alpha || format == rg;
+                if (words[6] != gles_abi::unsigned_byte ||
+                    is_chroma != (plane == 1U))
+                    return bad_value;
+                image_format = format;
+            } else if (plane != 0U) {
+                return bad_value;
+            }
+        } else if (plane != 0U) {
+            return bad_value;
+        }
+        if (words[3] != (backing->width >> plane) ||
+            words[4] != (backing->height >> plane))
             return bad_value;
     }
     auto& context = found->second;
-    auto& unit = context.texture_units[context.active_texture_unit];
     std::uint32_t texture { };
-    if (target == gles_abi::texture_2d)
-        texture = unit.bound_texture_2d;
-    else if (target == gles_abi::texture_rectangle_apple)
-        texture = unit.bound_texture_rectangle;
+    if (target == gles_abi::texture_2d || target == gles_abi::texture_rectangle_apple)
+        texture = owner_.active_texture(context, target);
     else if (target == gles_abi::renderbuffer) {
         if (attach && owner_.ensure_renderbuffer_storage(context,
                           context.bound_renderbuffer, words[3], words[4],
                           words[2]) != gles_abi::no_error)
             return bad_value;
         const auto buffer =
-            context.renderbuffers.find(context.bound_renderbuffer);
-        if (buffer != context.renderbuffers.end())
+            context.sharegroup->renderbuffers.find(context.bound_renderbuffer);
+        if (buffer != context.sharegroup->renderbuffers.end())
             texture = buffer->second.color_texture;
     }
     if (texture == 0U)
@@ -561,8 +684,9 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
     if (attach) {
         // IOSurface image descriptor: ID, target, internal format, width,
         // height, external format, type, plane and storage flags.
-        const auto error = owner_.resources_.import_surface_texture(
-            call.memory(), texture, *owner_.surface_store_, words[0], true);
+        const auto error =
+            owner_.resources_.import_surface_texture(call.memory(), texture,
+                *owner_.surface_store_, words[0], true, image_format);
         if (error != gles_abi::no_error)
             return bad_value;
         context.guest_capabilities =

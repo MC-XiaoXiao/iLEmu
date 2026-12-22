@@ -152,7 +152,7 @@ void FrameFilePresenter::present(const DisplayFrame& frame)
     if (!enabled())
         return;
     DisplayFrame materialized = frame;
-    auto expected = static_cast<std::size_t>(frame.width) * frame.height;
+    const auto expected = static_cast<std::size_t>(frame.width) * frame.height;
     if (materialized.pixels.size() != expected && materialized.read_pixels) {
         materialized.pixels = materialized.read_pixels();
     }
@@ -162,18 +162,16 @@ void FrameFilePresenter::present(const DisplayFrame& frame)
     }
     apply_display_backlight(materialized.pixels, materialized.backlight_level);
     if (materialized.orientation != DisplayOrientation::Portrait) {
-        const auto oriented =
+        auto oriented =
             orient_display_pixels({ materialized.width, materialized.height },
                 materialized.pixels, materialized.orientation);
         if (oriented.empty())
             return;
         if (is_landscape(materialized.orientation))
             std::swap(materialized.width, materialized.height);
-        materialized.pixels = oriented;
+        materialized.pixels = std::move(oriented);
         materialized.host_surface.reset();
         materialized.read_pixels = { };
-        expected =
-            static_cast<std::size_t>(materialized.width) * materialized.height;
     }
     const std::scoped_lock lock { mutex_ };
     auto temporary = path_;

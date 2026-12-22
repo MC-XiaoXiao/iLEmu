@@ -13,7 +13,6 @@
 #include <new>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include "graphics/gles_abi.hpp"
@@ -154,8 +153,6 @@ std::optional<GlesPrimitiveBatch> GlesPrimitiveAssembler::assemble(
     try {
         expanded.reserve(segment_count * 6U);
     } catch (const std::bad_alloc&) {
-        return std::nullopt;
-    } catch (const std::length_error&) {
         return std::nullopt;
     }
 

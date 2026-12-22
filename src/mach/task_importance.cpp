@@ -77,6 +77,19 @@ void TaskImportance::set_live_donor_active(bool active)
     recompute();
 }
 
+void TaskImportance::inherit_traits_from(const TaskImportance& parent)
+{
+    std::lock_guard lock { mutex_ };
+    // XNU task_importance_init_from_parent inherits marked traits, never the
+    // parent's asserted/boosted state. Task creation may already have marked
+    // an interactive child of an adaptive parent as a donor.
+    traits_.donor = traits_.donor || parent.traits_.donor;
+    traits_.live_donor = traits_.live_donor || parent.traits_.live_donor;
+    traits_.denap_receiver = traits_.denap_receiver || parent.traits_.denap_receiver;
+    traits_.receiver = false;
+    recompute();
+}
+
 void TaskImportance::retire()
 {
     std::lock_guard lock { mutex_ };
@@ -130,7 +143,11 @@ void TaskImportance::recompute()
 {
     const bool boosted = !retired_ && assertions_ != 0 &&
                          (traits_.receiver || traits_.denap_receiver);
-    boosted_.store(boosted, std::memory_order_relaxed);
+    if (boosted != this->boosted()) {
+        boosted_.store(boosted, std::memory_order_relaxed);
+        if (boost_dirty_)
+            boost_dirty_->store(true, std::memory_order_release);
+    }
     publish(!retired_ && (traits_.donor || (traits_.receiver && boosted)));
 }
 

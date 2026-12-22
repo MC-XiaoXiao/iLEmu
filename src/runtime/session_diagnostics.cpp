@@ -18,6 +18,7 @@
 #include "graphics/display_presenter.hpp"
 #include "kernel/process_snapshot.hpp"
 #include "process.hpp"
+#include "foundation/execution_memory.hpp"
 
 namespace ilemu::runtime_detail {
 namespace {
@@ -109,6 +110,12 @@ void SessionDiagnostics::processes(std::string_view filter) const
               << " signal=" << process.termination_signal
               << " name=" << std::quoted(process.command)
               << " path=" << std::quoted(process.executable_path);
+        if (!process.exited) {
+            if (const auto* runtime = find_runtime(process.pid)) {
+                if (const auto pid = ExecutionMemory::native_runner_pid(*runtime->memory))
+                    reply << " host-pid=" << *pid;
+            }
+        }
     }
     reply << "\n[control] processes matches=" << matched;
     output_.marker(reply.str());

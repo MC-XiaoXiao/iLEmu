@@ -51,12 +51,7 @@ void CompatibilityKernel::persist_hfs_metadata(
                 ++attribute;
         }
     }
-    if (const auto current = hfs_metadata_.query(
-            metadata.host_path, true, false, metadata.host_descriptor)) {
-        const auto change_time = update.change_time;
-        update.observe(*current);
-        update.change_time = change_time;
-    }
+    hfs_metadata_.observe_persisted(metadata, update);
 }
 
 bool CompatibilityKernel::dispatch_bsd_filesystem_persistence(

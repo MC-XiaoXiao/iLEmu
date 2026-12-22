@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <shared_mutex>
@@ -35,6 +37,15 @@ public:
         std::size_t processor_id, Dynarmic::VAddr address) noexcept;
 
 private:
+    // Writers serialize on mutex_. A reader pins the pointer until the
+    // AddressSpace call returns, even when unbind races cluster teardown.
+    struct Slot {
+        static constexpr unsigned closed = 1U << 31;
+        mutable std::atomic<unsigned> state { closed };
+        AddressSpace* memory { };
+    };
+    std::array<Slot, 256> slots_;
+
     struct Binding {
         std::size_t begin { };
         std::size_t end { };

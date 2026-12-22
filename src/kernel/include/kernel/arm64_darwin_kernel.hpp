@@ -78,17 +78,14 @@ public:
     Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         std::filesystem::path rootfs,
         std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
-        const DeviceModel& device, const hfs::VolumeLayout* volumes = nullptr);
+        const DeviceModel& device, const hfs::VolumeLayout* volumes = nullptr,
+        HostNetworkPolicy network_policy = HostNetworkPolicy::Isolated);
     ~Arm64DarwinKernel();
     Arm64DarwinKernel(const Arm64DarwinKernel&) = delete;
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;
 
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate);
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate, Arm64FileSync* file_sync);
-    void set_host_network_policy(HostNetworkPolicy policy)
-    {
-        network_policy_ = policy;
-    }
     void select_thread(std::uint32_t slot) noexcept;
     [[nodiscard]] std::optional<Arm64ThreadStart>
     take_started_thread() noexcept;
@@ -571,7 +568,7 @@ private:
     xnu::ipc::MachNamespaceTable& namespace_;
     Arm64SignalState signals_;
     std::map<int, OpenFile> files_;
-    HostNetworkPolicy network_policy_ { HostNetworkPolicy::Isolated };
+    const HostNetworkPolicy network_policy_;
     std::map<int, OpenSocket> sockets_;
     std::map<int, std::shared_ptr<Kqueue>> kqueues_;
     struct KeventWait {

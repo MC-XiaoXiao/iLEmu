@@ -24,6 +24,7 @@
 
 #include "foundation/address_space.hpp"
 #include "execution/arm_state.hpp"
+#include "execution/cooperation.hpp"
 #include "execution/factory.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/guest_exclusive_address_resolver.hpp"
@@ -154,6 +155,7 @@ struct JitPrecompileMemoryStats {
 
 class JitTranslationProfile;
 class JitArtifactStore;
+struct SharedImmutableCodeCache;
 class JitTieredExecution;
 enum class JitArtifactRetention : std::uint8_t;
 
@@ -185,6 +187,7 @@ struct CpuRunResult {
     std::optional<CpuException> architectural_exception;
     bool backend_switch { };
     std::optional<FilePageFault> file_page_fault;
+    std::uint64_t low_address_assisted_instructions { };
 };
 
 enum class SvcDispatchMode : std::uint8_t {
@@ -207,6 +210,7 @@ public:
     Cpu(std::size_t processor_id, AddressSpace& memory,
         Dynarmic::ExclusiveMonitor& monitor);
     ~Cpu();
+    [[nodiscard]] ArmArchitectureVersion architecture() const noexcept;
     Cpu(const Cpu&) = delete;
     Cpu& operator=(const Cpu&) = delete;
 
@@ -219,6 +223,13 @@ public:
     CpuRunResult run_cooperatively(std::uint64_t ticks,
         std::chrono::nanoseconds host_slice_budget,
         std::size_t execution_slot = 0);
+    // Only for a singleton on the frontend control owner, with neither
+    // coordinator completion nor parallel commit signals installed.
+    struct SerialInput {
+        const execution::GuestCooperationSignal* signal;
+        std::uint64_t observed;
+    };
+    inline static thread_local const SerialInput* serial_input { };
     CpuRunResult step(std::size_t execution_slot = 0);
     void reset();
     void clear_cache();
@@ -241,6 +252,9 @@ public:
     // Record and request an XNU AST/preemption boundary. This remains
     // separate from host cooperative yielding and deferred SVC halts.
     void request_guest_preemption();
+    // An immediate SVC on an independent backend can end its host execution
+    // window without changing the Guest thread's halt or wait state.
+    void request_host_checkpoint() noexcept;
     [[nodiscard]] Dynarmic::HaltReason consume_requested_halt_reason();
 
     [[nodiscard]] std::size_t processor_id() const { return processor_id_; }
@@ -263,6 +277,15 @@ public:
     void restore_thread_state(CpuThreadState state);
     void set_svc_handler(SvcHandler handler);
     void set_svc_dispatch_mode(SvcDispatchMode mode);
+    // Valid only inside the immediate SVC callback. Charge completions
+    // before the next kernel entry, including on a fault or preemption.
+    [[nodiscard]] bool accepts_svc_offers() const { return svc_offer_ != nullptr; }
+    void offer_register_calls(execution::RegisterCallBatch& calls,
+        std::function<void(std::uint32_t)> replay);
+    void offer_svc_results(execution::SvcBatch::Results results,
+        std::function<void(std::uint32_t)> charge);
+    void offer_svc_copyout(std::uint32_t value,
+        std::function<void(std::uint32_t)> charge);
     void set_parallel_memory_allowed(bool enabled) { parallel_memory_allowed_ = enabled; }
     void set_memory_write_watchpoint(
         std::uint32_t address, MemoryWriteHandler handler);
@@ -278,6 +301,7 @@ public:
     void clear_exclusive_state(std::size_t execution_slot = 0);
 
 private:
+    friend class GuestExecutionCoordinator;
     friend class CpuCluster;
     friend class JitExecutor;
     friend class JitCallbacks;
@@ -288,8 +312,16 @@ private:
     std::size_t processor_id_ { };
     std::shared_ptr<CpuExecutionPool> execution_pool_;
     CpuThreadState state_;
+    std::uint64_t independent_thread_incarnation_ { };
+    // Execution binding only: ARM local exclusive state is not saved in the
+    // thread register context and cannot follow a thread between native slots.
+    std::optional<std::size_t> last_native_execution_slot_;
+    std::optional<std::size_t> last_scheduled_processor_;
+    std::uint64_t execution_incarnation_ { };
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
+    struct SvcOffer;
+    SvcOffer* svc_offer_ { };
     SvcHandler svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };
@@ -354,6 +386,7 @@ public:
     }
     [[nodiscard]] std::optional<std::size_t> add_cpu();
     void set_process_id(std::uint32_t process_id);
+    void set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache);
     void set_jit_code_cache_size(std::size_t bytes);
     void set_tiered_execution(std::shared_ptr<JitTieredExecution> service);
     // Select an independent backend before the first Guest run. Slots retain
@@ -370,14 +403,19 @@ public:
     void set_jit_work_signal(
         std::shared_ptr<JitWorkObservationSignal> signal);
     [[nodiscard]] std::uint64_t jit_code_cache_bytes();
+    [[nodiscard]] std::uint64_t jit_recycled_code_bytes() const;
     // Diagnostic copy only; does not construct an executor or a JIT.
     [[nodiscard]] CpuNativeCodeSnapshot native_code_ranges(
         std::size_t maximum_ranges) const;
     void clear_cache();
-    // Reclaim one cold segment from a shared native-code slab. Backends that
-    // do not expose segmented storage fall back to their normal full clear.
-    // Call only at a Guest-idle boundary after precompilation is quiesced.
-    void recycle_cache();
+    // Detach cold native storage without changing saved guest state. Call at
+    // a completed scheduler batch after this cluster's profile workers exit.
+    // The returned shared slab can be destroyed off the scheduler thread.
+    [[nodiscard]] std::shared_ptr<Dynarmic::A32::NativeCodeSlab>
+    retire_jit_code_cache();
+    [[nodiscard]] std::size_t reclaimable_jit_code_segment_bytes() const;
+    // Reclaim an occupied non-current segment at a completed scheduler batch.
+    [[nodiscard]] std::size_t reclaim_jit_code_segment();
     void invalidate_cache_range(std::uint32_t address, std::size_t length);
     void set_translation_profile(std::shared_ptr<JitTranslationProfile> profile,
         JitPrecompilePhase phase = JitPrecompilePhase::Opportunistic,

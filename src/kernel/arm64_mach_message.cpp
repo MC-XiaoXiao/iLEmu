@@ -779,10 +779,12 @@ namespace {
         std::uint32_t name, std::uint32_t options, std::uint32_t sequence,
         std::uint64_t context, DarwinVersion version)
     {
+        std::vector<std::byte> storage(
+            mach_ipc::receive_buffer_size(message.bytes.size(), options, version));
         auto received = mach_ipc::prepare_received_message(
-            message, name, options, sequence, context, version);
+            message, storage, name, options, sequence, context, version);
         return received ? make_user_wire(
-                              message, std::move(received->bytes), received->message_size)
+                              message, std::move(storage), received->message_size)
                         : std::nullopt;
     }
 

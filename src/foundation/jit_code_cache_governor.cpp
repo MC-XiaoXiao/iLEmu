@@ -54,11 +54,10 @@ std::size_t JitCodeCacheGovernor::recommended_total_budget(
 
 JitCodeCacheReservation::JitCodeCacheReservation(JitCodeCacheGovernor& governor,
     std::size_t shared_slab_bytes, std::size_t mapped_bytes,
-    std::size_t retention_floor, JitCodeCacheClass cache_class) noexcept
+    JitCodeCacheClass cache_class) noexcept
     : governor_ { &governor }
     , shared_slab_bytes_ { shared_slab_bytes }
     , mapped_bytes_ { mapped_bytes }
-    , retention_floor_ { retention_floor }
     , cache_class_ { cache_class }
 {
 }
@@ -76,33 +75,33 @@ JitCodeCacheGovernor::JitCodeCacheGovernor(
                 ? execution::NativeCacheLayout::Storage::Shared
                 : execution::NativeCacheLayout::Storage::Local,
               JitBackendCapabilities::minimum_native_cache_bytes },
-          minimum_demand_working_set_bytes)
+          minimum_demand_working_set_bytes, default_sizing)
 {
 }
 
 JitCodeCacheGovernor::JitCodeCacheGovernor(std::size_t runtime_cap,
-    std::size_t total_budget, execution::NativeCacheLayout layout) noexcept
+    std::size_t total_budget, execution::NativeCacheLayout layout, Sizing sizing) noexcept
     : JitCodeCacheGovernor(
-          runtime_cap, total_budget, layout, layout.minimum_bytes)
+          runtime_cap, total_budget, layout, layout.minimum_bytes, sizing)
 {
 }
 
 JitCodeCacheGovernor::JitCodeCacheGovernor(std::size_t runtime_cap,
     std::size_t total_budget, execution::NativeCacheLayout layout,
-    std::size_t working_set_floor) noexcept
-    : layout_ { layout }
-    , retention_floor_ {
-        layout.storage == execution::NativeCacheLayout::Storage::None
-            ? 0U : std::max(working_set_floor, layout.minimum_bytes) }
+    std::size_t working_set_floor, Sizing sizing) noexcept
+    : sizing_ { sizing }
+    , layout_ { layout }
     , shared_slab_cap_ {
         layout.storage == execution::NativeCacheLayout::Storage::None
             ? 0U : std::max(runtime_cap, layout.minimum_bytes) }
-    , total_budget_ { std::max(total_budget, retention_floor_) }
+    , total_budget_ { layout.storage == execution::NativeCacheLayout::Storage::None
+              ? total_budget
+              : std::max({ total_budget, working_set_floor, layout.minimum_bytes }) }
 {
 }
 
 std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
-    std::size_t processor_count, JitCodeCacheClass cache_class)
+    std::size_t processor_count, JitCodeCacheClass cache_class, JitSlabSize size)
 {
     if (processor_count == 0U)
         return { };
@@ -112,40 +111,50 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
     const auto mapping_count = layout_.mapping_count(processor_count);
     const auto emitter_bytes = mapping_count == 0 ? 0U
         : std::max(shared_slab_cap_ / mapping_count, layout_.minimum_bytes);
-    const auto mapped_bytes = saturating_multiply(emitter_bytes, mapping_count);
+    const auto capacity = shared_capacity(size).value_or(emitter_bytes);
+    const auto mapped_bytes = saturating_multiply(capacity, mapping_count);
     auto reservation = std::shared_ptr<JitCodeCacheReservation> {
-        new JitCodeCacheReservation { *this, emitter_bytes, mapped_bytes,
-            std::max(retention_floor_, saturating_multiply(layout_.minimum_bytes,
-                mapping_count)), cache_class }
+        new JitCodeCacheReservation { *this, capacity, mapped_bytes, cache_class }
     };
     mapped_bytes_total_ = saturating_add(mapped_bytes_total_, mapped_bytes);
     return reservation;
 }
 
-std::size_t JitCodeCacheGovernor::retention_target_for_locked(
-    JitCodeCacheClass cache_class, std::size_t capacity,
-    std::size_t floor) const noexcept
+std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve_immutable(
+    std::size_t capacity)
 {
-    auto target = capacity;
-    if (cache_class == JitCodeCacheClass::Background) {
-        target = std::max(floor,
-            std::min(capacity / 4U, maximum_background_retention_bytes));
-    }
-    if (pressure_limited_ && cache_class != JitCodeCacheClass::BootCritical) {
-        target = std::max(floor, target / 2U);
-    }
-    return std::min(target, capacity);
+    std::lock_guard lock { mutex_ };
+    auto reservation = std::shared_ptr<JitCodeCacheReservation> {
+        new JitCodeCacheReservation { *this, capacity, capacity, JitCodeCacheClass::BootCritical }
+    };
+    mapped_bytes_total_ = saturating_add(mapped_bytes_total_, capacity);
+    return reservation;
+}
+
+std::optional<std::size_t> JitCodeCacheGovernor::shared_capacity(
+    JitSlabSize size) const noexcept
+{
+    if (layout_.storage != execution::NativeCacheLayout::Storage::Shared)
+        return std::nullopt;
+    if (sizing_ == Sizing::Uniform)
+        return shared_slab_cap_;
+    if (size == JitSlabSize::Standard)
+        return std::min(shared_slab_cap_, std::max(layout_.minimum_bytes,
+            32U * bytes_per_mebibyte));
+    return std::max(shared_slab_cap_, minimum_demand_working_set_bytes);
 }
 
 std::optional<std::size_t> JitCodeCacheGovernor::reclassify(
     JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
-    bool slab_can_resize) noexcept
+    std::optional<JitSlabSize> resize) noexcept
 {
     std::lock_guard lock { mutex_ };
-    static_cast<void>(slab_can_resize);
     reservation.cache_class_ = cache_class;
-    // Mapping capacity is a backend/host property, not a lifecycle quota.
-    // Returning it lets a not-yet-created emitter apply the same invariant.
+    if (const auto capacity = resize ? shared_capacity(*resize) : std::nullopt) {
+        mapped_bytes_total_ = saturating_add(mapped_bytes_total_ - reservation.mapped_bytes_,
+            *capacity);
+        reservation.mapped_bytes_ = reservation.shared_slab_bytes_ = *capacity;
+    }
     return reservation.shared_slab_bytes_;
 }
 
@@ -182,27 +191,9 @@ bool JitCodeCacheGovernor::pressure_limited() const noexcept
     return pressure_limited_;
 }
 
-std::size_t JitCodeCacheGovernor::shared_slab_cap(
-    JitCodeCacheClass cache_class) const noexcept
+std::size_t JitCodeCacheGovernor::shared_slab_cap() const noexcept
 {
-    static_cast<void>(cache_class);
     return shared_slab_cap_;
-}
-
-std::size_t JitCodeCacheGovernor::retention_target(
-    JitCodeCacheClass cache_class) const noexcept
-{
-    std::lock_guard lock { mutex_ };
-    return retention_target_for_locked(
-        cache_class, shared_slab_cap_, retention_floor_);
-}
-
-std::size_t JitCodeCacheGovernor::retention_target(
-    const JitCodeCacheReservation& reservation) const noexcept
-{
-    std::lock_guard lock { mutex_ };
-    return retention_target_for_locked(reservation.cache_class_,
-        reservation.mapped_bytes_, reservation.retention_floor_);
 }
 
 std::size_t JitCodeCacheGovernor::reclaimable_bytes(
@@ -211,24 +202,14 @@ std::size_t JitCodeCacheGovernor::reclaimable_bytes(
     std::lock_guard lock { mutex_ };
     if (!pressure_limited_ && actual_bytes_total_ <= total_budget_)
         return 0U;
-    if (reservation.cache_class_ == JitCodeCacheClass::BootCritical)
+    if (reservation.cache_class_ != JitCodeCacheClass::Background)
         return 0U;
-    const auto target = retention_target_for_locked(reservation.cache_class_,
-        reservation.mapped_bytes_, reservation.retention_floor_);
-    return reservation.actual_bytes_ > target
-               ? static_cast<std::size_t>(reservation.actual_bytes_ - target)
-               : 0U;
+    return static_cast<std::size_t>(reservation.actual_bytes_);
 }
 
 std::size_t JitCodeCacheGovernor::total_budget() const noexcept
 {
     return total_budget_;
-}
-
-std::size_t JitCodeCacheGovernor::total_mapped() const noexcept
-{
-    std::lock_guard lock { mutex_ };
-    return mapped_bytes_total_;
 }
 
 std::size_t JitCodeCacheGovernor::total_actual() const noexcept

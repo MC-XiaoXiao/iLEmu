@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -24,7 +25,8 @@ public:
     void attach(VkSwapchainKHR swapchain, VkSwapchainCreateFlagsKHR flags);
     void detach();
     [[nodiscard]] VkResult present(VkQueue queue, const VkPresentInfoKHR& info,
-        std::chrono::nanoseconds period);
+        std::chrono::nanoseconds period, std::mutex& queue_mutex,
+        std::chrono::steady_clock::time_point* submitted_at);
 
 private:
 #if defined(VK_EXT_present_timing)

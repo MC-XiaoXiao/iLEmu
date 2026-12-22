@@ -13,7 +13,7 @@ namespace ilemu {
 
 void CompatibilityKernel::collect_host_socket_requests(std::uint32_t fd,
     std::uint8_t events, HostSocketRequests& requests,
-    std::set<std::uint32_t>& visited) const
+    VisitedDescriptors& visited) const
 {
     if (const auto socket = host_sockets_.find(fd); socket != host_sockets_.end()) {
         auto& request = requests[fd];
@@ -43,7 +43,7 @@ CompatibilityKernel::HostSocketRequests CompatibilityKernel::host_readiness_requ
     const std::array<std::uint32_t, 16>& registers, std::uint32_t number) const
 {
     HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
+    VisitedDescriptors visited;
     const auto add = [&](std::uint32_t fd, std::uint8_t events) {
         collect_host_socket_requests(fd, events, requests, visited);
     };
@@ -122,9 +122,12 @@ void CompatibilityKernel::update_host_socket_watches(std::size_t processor,
         return;
     }
     std::vector<HostSocketWatch> watches;
-    for (const auto& [fd, request] : requests)
-        watches.push_back({ fd, request.first, request.second,
-            request.first->observe(request.second) });
+    for (const auto& [fd, request] : requests) {
+        auto subscription = request.first->observe(request.second);
+        if (auto signal = poll_gate_.signal())
+            subscription->set_commit_wake([signal] { signal->notify(); });
+        watches.push_back({ fd, request.first, request.second, std::move(subscription) });
+    }
     host_socket_watches_.insert_or_assign(processor, std::move(watches));
 }
 
@@ -134,7 +137,7 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         (host_sockets_.empty() && !host_socket_watches_.contains(processor)))
         return;
     HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
+    VisitedDescriptors visited;
     const auto add = [&](std::uint32_t fd, std::uint8_t events) {
         collect_host_socket_requests(fd, events, requests, visited);
     };
@@ -219,6 +222,8 @@ std::optional<bool> CompatibilityKernel::deliver_host_readiness(Cpu& cpu)
         return false;
     const auto invocation = pending->second;
     pending_host_readiness_.erase(pending);
+    // Redispatch can replace this snapshot with a different pending wait.
+    pending_io_poll_cache_.erase(processor);
     cpu.registers() = invocation.registers;
     cpu.clear_halt();
     process_.waiting_for_events = false;
@@ -238,6 +243,7 @@ std::optional<bool> CompatibilityKernel::deliver_host_readiness(Cpu& cpu)
     // without changing the processor's membership in the pending wait set.
     note_timer_deadline_transition();
     ++pending_event_topology_generation_;
+    invalidate_event_poll();
     return !has_pending_event_locked(processor);
 }
 

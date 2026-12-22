@@ -10,20 +10,17 @@ internal class FirmwareImporter(context: Context) {
     private val context = context.applicationContext
     private val repository = ContainerRepository(context)
 
-    fun importLocal(container: Container, source: File) {
-        require(source.isDirectory) { "请选择已准备的固件目录" }
-        installPrepared(container) { target -> PosixFiles.copy(source, target) }
-    }
-
-    fun importTree(container: Container, uri: Uri) {
+    fun importTree(container: Container, uri: Uri, progress: (String, Int?) -> Unit = { _, _ -> }) {
         val source = DocumentFile.fromTreeUri(context, uri) ?: error("固件目录不可用")
         val storage = ContainerStorage(context)
         if (storage.snapshot(source) != null) {
+            progress("恢复容器快照", null)
             installPrepared(container) { storage.restore(source, it) }
             return
         }
         val root = findRoot(source)
         if (root != null) {
+            progress("复制运行固件", null)
             installPrepared(container) { target -> copy(root, target, 0) }
             return
         }
@@ -34,7 +31,11 @@ internal class FirmwareImporter(context: Context) {
         val preparation = FirmwarePreparation(context)
         val image = descend(directory, preparation.rootImage(manifest, entry.device).split('/'))
             ?: error("目录缺少 plist 指定的系统镜像")
-        preparation.prepareImage(entry, manifest, image.length(), { context.contentResolver.openInputStream(image.uri)!! })
+        preparation.prepareImage(entry, manifest, image.length(), { context.contentResolver.openInputStream(image.uri)!! }, progress = progress) {
+            preparation.installLogo(entry, manifest, { prefix ->
+                descend(directory, prefix.trimEnd('/').split('/'))?.listFiles().orEmpty().map { prefix + it.name }
+            }) { path -> descend(directory, path.split('/'))?.let { context.contentResolver.openInputStream(it.uri) } }
+        }
     }
 
     fun identity(uri: Uri): FirmwareIdentity {
@@ -49,7 +50,7 @@ internal class FirmwareImporter(context: Context) {
         return FirmwareMetadata.inspect(context.contentResolver.openInputStream(plist.uri)!!)
     }
 
-    fun installPrepared(container: Container, populate: (File) -> Unit) {
+    fun installPrepared(container: Container, onValidated: () -> Unit = {}, populate: (File) -> Unit) {
         check(!container.legacy) { "已有固件保持原位；请新建容器后导入" }
         val home = repository.home(container).apply { mkdirs() }
         val target = File(home, "rootfs")
@@ -63,6 +64,7 @@ internal class FirmwareImporter(context: Context) {
             require(identity.accepts(container.device)) { "固件目标设备与容器不符" }
             require(File(stage, "usr/lib/dyld").isFile && File(stage, "System/Library/LaunchDaemons").isDirectory) { "目录不是完整可运行的固件" }
             if (container.version.isNotEmpty()) require(container.version == identity.version && container.build == identity.build) { "导入的固件版本与所选版本不符" }
+            onValidated()
             check(stage.renameTo(target)) { "无法完成固件导入" }
             val updated = container.copy(version = identity.version, build = identity.build, ready = true, error = "")
             // Commit the list entry only when the directory and chosen storage are complete.
@@ -70,7 +72,10 @@ internal class FirmwareImporter(context: Context) {
                 ContainerStorage(context).checkpoint(updated)
                 repository.save(updated)
             } catch (error: Exception) { PosixFiles.delete(target); throw error }
-        } finally { PosixFiles.delete(stage) }
+        } finally {
+            if (!target.exists()) ContainerLogo(home).firmware.delete()
+            PosixFiles.delete(stage)
+        }
     }
 
     private fun descend(root: DocumentFile, parts: List<String>): DocumentFile? {

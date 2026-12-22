@@ -42,6 +42,7 @@ struct IOAudio2StreamDescription {
 struct IOAudio2SelectorItemDescription {
     std::uint32_t value;
     std::string_view name;
+    bool built_in_microphone { };
 };
 
 struct IOAudio2ControlRangeDescription {
@@ -61,6 +62,8 @@ struct IOAudio2ControlDescription {
     bool read_only;
     std::optional<IOAudio2ControlRangeDescription> range;
     std::span<const IOAudio2SelectorItemDescription> items;
+    // Engaged for multi-select controls, including an empty selection.
+    std::optional<std::span<const std::uint32_t>> selected_items { };
 };
 
 struct IOAudio2DeviceDescription {
@@ -74,6 +77,7 @@ struct IOAudio2DeviceDescription {
     std::uint32_t io_buffer_frame_size;
     std::span<const IOAudio2StreamDescription> streams;
     std::span<const IOAudio2ControlDescription> controls;
+    bool built_in_microphone { };
 };
 
 // A device catalog models hardware endpoints. Firmware-facing ABI details

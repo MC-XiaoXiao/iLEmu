@@ -4,6 +4,8 @@
 #include "foundation/address_space.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include <array>
+#include <bit>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -171,6 +173,17 @@ public:
         template <typename T>
         std::optional<T> fetch(std::uint32_t address) const noexcept
         {
+            // Most fetches stay on the prepared entry page. A fixed-size
+            // copy also covers a halfword-aligned Thumb-2 instruction.
+            if constexpr (std::endian::native == std::endian::little) {
+                const auto offset = address - pages_[0].base;
+                if (count_ && offset <= AddressSpace::page_size - sizeof(T) &&
+                    !pages_[0].bytes.empty()) {
+                    T value;
+                    std::memcpy(&value, pages_[0].bytes.data() + offset, sizeof(value));
+                    return value;
+                }
+            }
             if (std::uint64_t { address } + sizeof(T) >
                 (std::uint64_t { 1 } << 32U))
                 return { };
@@ -197,20 +210,33 @@ public:
                 (!thumb_ || address != pc_ + 2U || size != 2U))
                 throw std::logic_error(
                     "fetch preparation outside entry instruction");
-            TaskVmEvents::Scope actor { owner_.memory_.task_vm_events() };
-            if (!owner_.memory_.prepare_file_access(address, size, MemoryPermission::Execute))
-                return execution::MemoryFault { address, 5 };
-            if (!owner_.memory_.prepare_instruction_fetch(address, size))
-                return owner_.fault(address, size, MemoryPermission::Execute);
             const auto base = execution_page_base(address);
-            for (unsigned i = 0; i < count_; ++i)
-                if (pages_[i].base == base)
-                    return { };
+            const bool within_page = address - base <= AddressSpace::page_size - size;
+            // A resident backing plus an installed execute translation is
+            // already prepared. A wide Thumb fetch still prepares a second
+            // page independently, including its fault address and VM charge.
+            std::optional<AddressSpace::InstructionPageView> view;
+            if (within_page) {
+                for (unsigned i = 0; i < count_; ++i)
+                    if (pages_[i].base == base)
+                        return {};
+                view = owner_.memory_.instruction_page_view(address);
+            }
+            if (!view || !view->backing) {
+                TaskVmEvents::Scope actor { owner_.memory_.task_vm_events() };
+                if (!owner_.memory_.prepare_file_access(address, size, MemoryPermission::Execute))
+                    return execution::MemoryFault { address, 5 };
+                if (!owner_.memory_.prepare_instruction_fetch(address, size))
+                    return owner_.fault(address, size, MemoryPermission::Execute);
+                for (unsigned i = 0; i < count_; ++i)
+                    if (pages_[i].base == base)
+                        return {};
+                view = owner_.memory_.instruction_page_view(address);
+                if (!view)
+                    return owner_.fault(address, size, MemoryPermission::Execute);
+            }
             if (count_ == pages_.size())
                 throw std::logic_error("instruction lease exceeds two pages");
-            auto view = owner_.memory_.instruction_page_view(address);
-            if (!view)
-                return owner_.fault(address, size, MemoryPermission::Execute);
             auto& page = pages_[count_];
             page.base = base;
             page.backing = std::move(view->backing);

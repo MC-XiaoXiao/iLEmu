@@ -29,7 +29,9 @@ struct Arm64WifiScanResults {
 
 std::shared_ptr<WifiState> kernel_network::create_arm64_wifi_radio(HostNetworkPolicy policy)
 {
-    auto radio = policy == HostNetworkPolicy::Isolated
+    if (policy == HostNetworkPolicy::Disabled)
+        return nullptr;
+    auto radio = !uses_host_sockets(policy)
         ? std::make_shared<WifiState>(std::vector<VirtualAccessPoint> { })
         : std::make_shared<WifiState>();
     // New Wi-Fi hardware starts ready to discover networks. The guest owns
@@ -378,14 +380,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
             return ReturnValue::failure(error::bad_address);
         if (!valid_scan(filter))
             return ReturnValue::failure(error::invalid_argument);
-        auto access_points = network_policy_ == HostNetworkPolicy::Isolated
-                                 ? std::vector<VirtualAccessPoint> { }
-                                 : radio.scan();
-        std::erase_if(access_points, [&](const auto& ap) {
-            return ap.ssid.empty() || ap.ssid.size() > ssid_capacity ||
-                   ap.security != WifiSecurity::Open ||
-                   !matches_scan(ap, filter);
-        });
+        std::vector<VirtualAccessPoint> access_points;
+        if (uses_host_sockets(network_policy_)) {
+            for (std::size_t i = 0; auto ap = radio.scan_result(i); ++i) {
+                if (!ap->ssid.empty() && ap->ssid.size() <= ssid_capacity &&
+                    ap->security == WifiSecurity::Open && matches_scan(*ap, filter))
+                    access_points.push_back(std::move(*ap));
+            }
+        }
         state.arm64_wifi_scan_results = std::make_shared<Arm64WifiScanResults>(
             Arm64WifiScanResults { pid(), std::move(access_points) });
         state.arm64_wifi_scan_deadline = event_deadline(state);
@@ -397,7 +399,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
         const auto& results = state.arm64_wifi_scan_results;
         if (!results || results->owner != pid() ||
             results->next == results->access_points.size() ||
-            network_policy_ == HostNetworkPolicy::Isolated)
+            !uses_host_sockets(network_policy_))
             return ReturnValue::failure(error::io);
         const auto& ap = results->access_points[results->next];
         const auto result = write_bss_record(ap);
@@ -406,7 +408,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
         return result;
     }
     case wifi::command_associate: {
-        if (network_policy_ == HostNetworkPolicy::Isolated)
+        if (!uses_host_sockets(network_policy_))
             return ReturnValue::failure(error::no_such_device_or_address);
         if (state.arm64_wifi_association_deadline)
             return ReturnValue::failure(error::device_busy);
@@ -435,15 +437,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
             !memory_.copy_out(data + wifi::association_bssid_offset, bssid))
             return ReturnValue::failure(error::bad_address);
         const std::string_view name { ssid.data(), *ssid_length };
-        const auto points = radio.scan();
-        const auto selected =
-            std::ranges::find(points, name, &VirtualAccessPoint::ssid);
-        if (selected == points.end() ||
-            (!wildcard_bssid(bssid) && bssid != selected->bssid))
+        const bool wildcard = wildcard_bssid(bssid);
+        std::optional<VirtualAccessPoint> selected;
+        for (std::size_t i = 0; auto ap = radio.scan_result(i); ++i) {
+            if (ap->ssid == name && (wildcard || ap->bssid == bssid)) {
+                selected = std::move(ap);
+                break;
+            }
+        }
+        if (!selected)
             return ReturnValue::failure(error::no_such_device_or_address);
         if (selected->security != WifiSecurity::Open)
             return ReturnValue::failure(error::not_supported);
-        if (!radio.associate(name))
+        if (!radio.associate(name, selected->bssid))
             return ReturnValue::failure(network_down);
         kernel_network::sync_arm64_wifi_link_locked(state, network_policy_);
         state.arm64_wifi_association_deadline = event_deadline(state);

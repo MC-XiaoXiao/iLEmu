@@ -8,8 +8,11 @@
 namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
-    return pending_program_target_.has_value() || program_flush_failed_ ||
-           pending_frame_draw_ || (sync_lease_ && !sync_lease_->consumed);
+    return (guest_ && guest_->mapping.valid()) ||
+           !retired_guest_programs_.empty() ||
+           pending_program_target_.has_value() || program_flush_failed_ ||
+           !pending_frame_draws_.empty() ||
+           (sync_lease_ && !sync_lease_->consumed);
 }
 
 void OpenGlesHle::prepare_fork(UserlandHleCall& call,
@@ -17,8 +20,14 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
 {
     bool prepared = false;
     try {
+        const Handler retry = [this, completion](UserlandHleCall& resumed) {
+            prepare_fork(resumed, completion);
+        };
+        const bool drained = drain_guest_records(call.memory(), &call, { &retry, false });
+        if (call.has_pending_completion())
+            return;
         service_graphics_completions();
-        if (program_flush_failed_) {
+        if (!drained || program_flush_failed_) {
             prepared = false;
         } else if (sync_lease_ && !sync_lease_->consumed) {
             const auto lease = sync_lease_;
@@ -26,13 +35,20 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 },
-                lease->result ? lease->result->sequence() : 0);
+                lease->result ? lease->result->ticket() : HostCompletionTicket { });
+            return;
+        } else if (!retired_guest_programs_.empty()) {
+            erase_host_programs(call,
+                std::exchange(retired_guest_programs_, { }),
+                [this, completion](UserlandHleCall& resumed) {
+                    prepare_fork(resumed, completion);
+                });
             return;
         } else if (const auto dependency = frame_draw_dependency()) {
             call.suspend_for_host([dependency] { return dependency->ready(); },
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
-                }, dependency->sequence());
+                }, dependency->ticket());
             return;
         } else if (pending_program_target_) {
             await_program_flush(

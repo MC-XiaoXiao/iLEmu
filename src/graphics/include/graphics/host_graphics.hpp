@@ -77,14 +77,18 @@ enum class HostRotation : std::uint8_t {
     Clockwise90,
     Rotate180,
     Clockwise270,
+    FlipVertical,
 };
 
+struct CameraScanout;
 class GlesWorkCompletion;
 class HostSurface;
 
 class HostSurfacePresentationLease {
 public:
     ~HostSurfacePresentationLease();
+    // Set only during preparation, before handing this lease to the panel.
+    std::shared_ptr<const CameraScanout> camera;
 
 private:
     friend std::shared_ptr<HostSurfacePresentationLease>
@@ -126,6 +130,19 @@ public:
 
     private:
         friend class HostSurface;
+        friend class SurfaceStore;
+        // Publish while the mapping still excludes other writers. A caller
+        // recording a matching guest image must use this exact generation.
+        [[nodiscard]] std::uint64_t commit_write()
+        {
+            if (write_) {
+                write_ = false;
+                surface_->mark_cpu_write_locked(damage_);
+            }
+            return generation();
+        }
+        void cancel_unmodified_write() { write_ = false; }
+
         CpuMapping(HostSurface& surface, bool write);
 
         HostSurface* surface_ { };
@@ -149,10 +166,12 @@ public:
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> reader() const;
     void record_read(std::shared_ptr<const GlesWorkCompletion> completion);
     // Queue admission only: no GPU/guest work while this short lock is held.
-    // A previous failed write quarantines the image; a pending write retries.
+    // A previous failed write quarantines the image. Only an exact FIFO
+    // successor can be admitted while its predecessor is pending.
     [[nodiscard]] bool begin_write(
         std::shared_ptr<const GlesWorkCompletion> completion,
-        std::shared_ptr<const GlesWorkCompletion>& previous);
+        std::shared_ptr<const GlesWorkCompletion>& previous,
+        const std::shared_ptr<const GlesWorkCompletion>& predecessor = { });
     void abandon_write(const std::shared_ptr<const GlesWorkCompletion>& completion,
         std::shared_ptr<const GlesWorkCompletion> previous);
     // A queued reader ignores writers admitted after its own FIFO position.
@@ -168,6 +187,10 @@ public:
     [[nodiscard]] std::uint64_t gpu_generation() const;
     [[nodiscard]] std::uint64_t pixel_generation() const;
     [[nodiscard]] bool presentation_leased() const;
+    // Published by the render FIFO only after a successful shared-target
+    // flush. Any later writer revokes the region before it can be reused.
+    void set_camera_scanout(std::shared_ptr<const CameraScanout> camera);
+    [[nodiscard]] std::shared_ptr<const CameraScanout> camera_scanout() const;
     void mark_scanout_presentation();
     [[nodiscard]] std::uint64_t scanout_presentation_sequence() const;
     [[nodiscard]] CpuMapping map_cpu(
@@ -225,6 +248,11 @@ private:
 
     [[nodiscard]] const DisplayFrame& current_cpu_frame_locked() const;
     [[nodiscard]] DisplayFrame& mutable_cpu_frame_locked();
+    [[nodiscard]] std::size_t pixel_count() const
+    {
+        return static_cast<std::size_t>(descriptor_.width) * descriptor_.height;
+    }
+    void ensure_cpu_pixels_locked();
     void mark_cpu_write_locked(
         std::optional<HostRectangle> damage = std::nullopt);
     void record_damage_locked(
@@ -241,6 +269,7 @@ private:
     std::shared_ptr<RetainedCpuPublication> retained_cpu_frame_;
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
+    std::shared_ptr<const CameraScanout> camera_scanout_;
     std::uint64_t next_generation_ { 1 };
     std::uint64_t cpu_generation_ { 1 };
     std::uint64_t gpu_generation_ { };
@@ -258,6 +287,13 @@ make_host_surface_presentation_lease(std::shared_ptr<HostSurface> surface,
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
+    // A null source denotes a rectangular fill. Only thread-independent
+    // encoders with a ready slot and bounded setup work may opt in.
+    [[nodiscard]] virtual bool can_assist_draw(
+        const HostSurface*, const HostSurface&, HostCompositeMode, bool /*ordered_quad*/) const
+    {
+        return false;
+    }
     [[nodiscard]] virtual bool fill(
         const std::shared_ptr<HostSurface>& destination,
         HostRectangle rectangle, std::uint32_t argb,
@@ -310,6 +346,10 @@ public:
         PerfSubmitReason reason = PerfSubmitReason::Other) = 0;
     [[nodiscard]] virtual bool finish(
         PerfSubmitReason reason = PerfSubmitReason::Other) = 0;
+    // Succeed only after observing the same completion as finish(), without
+    // recording commands or waiting on an unfinished submission. A decline
+    // leaves the full finish operation with the FIFO worker.
+    [[nodiscard]] virtual bool try_finish() { return false; }
 };
 
 struct HostNativeImage {

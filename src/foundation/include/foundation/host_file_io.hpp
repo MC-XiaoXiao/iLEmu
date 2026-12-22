@@ -42,12 +42,14 @@ private:
 // slot until kernel commit. Reuse mandatory maintenance work admission.
 class HostFileIo {
 public:
+    explicit HostFileIo(std::function<void()> completion_wake = { });
     ~HostFileIo();
     [[nodiscard]] std::shared_ptr<HostFileIoRequest> submit(int descriptor,
         std::uint64_t offset, std::vector<std::byte> bytes, bool write,
         bool append);
 
 private:
+    std::function<void()> completion_wake_;
     HostResourceController worker_;
 };
 } // namespace ilemu

@@ -16,6 +16,12 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
         for (auto& [context_name, context] : contexts_) {
             static_cast<void>(context_name);
             for (auto& unit : context.texture_units) {
+                if (unit.bound_texture_3d == name)
+                    unit.bound_texture_3d = 0;
+                if (unit.bound_texture_array == name)
+                    unit.bound_texture_array = 0;
+                if (unit.bound_texture_cube == name)
+                    unit.bound_texture_cube = 0;
                 if (unit.bound_texture_2d == name)
                     unit.bound_texture_2d = 0;
                 if (unit.bound_texture_rectangle == name)
@@ -23,8 +29,13 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
             }
             for (auto& [framebuffer_name, framebuffer] : context.framebuffers) {
                 static_cast<void>(framebuffer_name);
-                if (framebuffer.color_texture == name)
-                    framebuffer.color_texture = 0;
+                if (framebuffer.depth_texture.texture == name)
+                    framebuffer.depth_texture = { };
+                if (framebuffer.stencil_texture.texture == name)
+                    framebuffer.stencil_texture = { };
+                for (auto& color : framebuffer.color_attachments)
+                    if (color.texture == name)
+                        color = { };
             }
         }
     }
@@ -59,13 +70,44 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
                 set_gl_error(call, gles_abi::invalid_value);
                 break;
             }
-            resources_.erase_buffer(*name);
+            resources_.erase_buffer(call.memory(), *name);
             for (auto& [context_name, context] : contexts_) {
                 static_cast<void>(context_name);
+                context.object_labels.erase({ 0x9151U, *name });
+                std::erase_if(
+                    context.additional_buffers, [&](const auto& binding) {
+                        return binding.second == *name;
+                    });
+                const auto clear_indexed = [&](auto& bindings) {
+                    for (auto& binding : bindings)
+                        if (binding.buffer == *name)
+                            binding = { };
+                };
+                clear_indexed(context.uniform_buffers);
+                clear_indexed(context.default_feedback.buffers);
+                for (auto& [id, feedback] : context.feedback_objects) {
+                    static_cast<void>(id);
+                    if (feedback)
+                        clear_indexed(feedback->buffers);
+                }
                 if (context.bound_array_buffer == *name)
                     context.bound_array_buffer = 0;
-                if (context.bound_element_array_buffer == *name)
-                    context.bound_element_array_buffer = 0;
+                const auto clear_element_binding =
+                    [&](ContextState::VertexArrayState& state) {
+                        for (auto& [location, array] : state.generic_arrays) {
+                            static_cast<void>(location);
+                            if (array.buffer == *name)
+                                array.buffer = 0;
+                        }
+                        if (state.bound_element_array_buffer == *name)
+                            state.bound_element_array_buffer = 0;
+                    };
+                clear_element_binding(context.default_vertex_array);
+                for (auto& [array_name, state] : context.vertex_array_objects) {
+                    static_cast<void>(array_name);
+                    if (state)
+                        clear_element_binding(*state);
+                }
             }
         }
         return;
@@ -85,7 +127,16 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
             set_gl_error(call, gles_abi::invalid_value);
             break;
         }
-        commit_texture_deletion(std::span { &*name, std::size_t { 1 } });
+        if (const auto found = texture_names_.find(*name);
+            found != texture_names_.end()) {
+            for (auto& [id, context] : contexts_) {
+                static_cast<void>(id);
+                context.object_labels.erase({ 0x1702U, *name });
+            }
+            commit_texture_deletion(
+                std::span { &found->second, std::size_t { 1 } });
+            texture_names_.erase(found);
+        }
     }
 }
 

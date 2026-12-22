@@ -147,7 +147,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;
@@ -207,7 +208,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;
@@ -294,11 +296,21 @@ public:
 
     [[nodiscard]] static ParseStats parse_stats() noexcept;
 
-    // Returns one immutable parsed Mach-O view per logical image and guest
-    // architecture. The returned object is shared by all registries/processes
-    // that use this cache generation.
+    enum class ImageRetention { Generation, Caller };
+
+    // Reuses an immutable Mach-O view already held by this generation. Plan
+    // builders can retain new views only while extracting their metadata.
     [[nodiscard]] std::shared_ptr<const MachOImage> parse_image(
-        std::uint32_t image_index, ArmArchitectureVersion architecture) const;
+        std::uint32_t image_index, ArmArchitectureVersion architecture,
+        ImageRetention retention = ImageRetention::Generation) const;
+    struct InstallationImage {
+        std::uint32_t index;
+        std::uint64_t header_offset;
+        std::string path;
+    };
+    using InstallationImages = std::vector<InstallationImage>;
+    [[nodiscard]] std::shared_ptr<const InstallationImages> installation_images(
+        std::uint32_t file_index, std::uint64_t file_offset, std::uint64_t size) const;
     [[nodiscard]] std::shared_ptr<const MachOImage64> parse_arm64_image(
         std::uint32_t image_index) const;
     [[nodiscard]] std::vector<std::uint32_t> images_intersecting_file_range(
@@ -307,6 +319,9 @@ public:
 
     [[nodiscard]] DyldCacheFileView main_cache() const;
     [[nodiscard]] DyldCacheFileRange files() const noexcept;
+    // Resolve only views already supplied by a live parsed generation.
+    [[nodiscard]] static std::shared_ptr<const DyldSharedCache>
+    generation_for_view(const ImmutableFileView& view);
     // Return the retained immutable, demand-paged backing for one cache file.
     // Shared-region mappings use this to avoid reopening and revalidating the
     // same cache member once per mapping entry during process startup.
@@ -349,7 +364,6 @@ private:
         std::uint32_t file_index { };
     };
 
-    DyldCacheFile main_cache_;
     std::vector<DyldCacheFile> files_;
     std::vector<DyldCacheImage> images_;
     ContentIdentity generation_identity_;

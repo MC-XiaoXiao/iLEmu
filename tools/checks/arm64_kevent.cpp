@@ -493,7 +493,7 @@ void check_mach(Fixture& f)
         "park on an empty port set");
     const auto sources = f.kernel.wait_sources();
     const auto before = f.shared->mach_queue_generation_snapshot();
-    require(sources.ports.any() && !sources.changed(true, true, true,
+    require(!sources.ports.none() && !sources.changed(true, true, true,
         f.shared->mach_queue_generation, before), "skip unchanged Mach-only waiter");
     f.expect_empty(fd, true);
     {

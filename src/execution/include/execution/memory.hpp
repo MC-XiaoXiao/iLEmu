@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace ilemu::execution {
 enum class AccessSize : std::uint32_t { Byte = 1, Half = 2, Word = 4 };
@@ -65,6 +67,13 @@ public:
         return { };
     }
     virtual DirectMemory direct_memory() { return { }; }
+    // Optional, while holding an instruction lease. Commit all bytes of a
+    // private data store without changing mappings, faulting or calling an
+    // observer. A refusal has no side effects and needs checked access.
+    virtual bool try_write_leased(std::uint32_t, std::span<const std::byte>)
+    {
+        return false;
+    }
     virtual std::unique_ptr<ExclusiveMonitor> create_exclusive_monitor()
     {
         return { };

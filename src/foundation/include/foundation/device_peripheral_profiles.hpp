@@ -31,13 +31,37 @@ struct BasebandProfile {
     bool device_available { true };
 };
 
+enum class CameraIspGeneration : std::uint8_t { None, H1, H2, H3, H4 };
+enum class CameraSensorPair : std::uint8_t { Imx145Ov7739, Imx149Ov9760 };
+
+struct CameraHardwareProfile {
+    CameraIspGeneration isp_generation { CameraIspGeneration::None };
+    CameraSensorPair sensors { CameraSensorPair::Imx145Ov7739 };
+    std::string_view iokit_service_class { };
+    bool back_present { };
+    bool front_present { };
+    std::uint16_t back_sensor_orientation_degrees { 90 };
+    std::uint16_t front_sensor_orientation_degrees { 270 };
+    std::uint32_t max_still_width { };
+    std::uint32_t max_still_height { };
+};
+
 enum class AudioHardwareProfile : std::uint8_t {
     CodecBaseband,
+    // The original phone records through the modem's duplex audio port.
+    BasebandMicrophone,
     CodecBasebandVoiceRouting,
     // Speaker-protection hardware exposes a separate Speaker endpoint in
     // addition to the codec/baseband/voice routing graph.
     CodecBasebandVoiceRoutingSpeakerProtection,
+    // No built-in microphone, and no external headset is attached.
+    CodecPlaybackOnly,
 };
+
+[[nodiscard]] constexpr bool has_builtin_microphone(AudioHardwareProfile profile)
+{
+    return profile != AudioHardwareProfile::CodecPlaybackOnly;
+}
 
 // A physical ambient-light controller is discovered by early ThermalMonitor
 // builds through the IOKit registry. Keep the service and calibration values in

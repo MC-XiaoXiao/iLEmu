@@ -44,6 +44,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -156,7 +157,8 @@ CompatibilityKernel::display_vsync_callback_processor()
         shared_state_->iokit_display_vsync) {
         static_cast<void>(connection_object);
         if (!registration.enabled || registration.owner_pid != process_.pid ||
-            !registration.last_callback_processor) {
+            registration.callback_sequence >= registration.receiver_sequence ||
+            !shared_state_->display_callback_current_locked(registration)) {
             continue;
         }
         // Prefer the registration whose receive is currently pending. Multiple
@@ -182,30 +184,23 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     DisplayVSyncSchedulingSnapshot snapshot;
     std::optional<std::size_t> blocked_dependency;
-    std::optional<std::size_t> delivered_receiver;
-    std::optional<std::size_t> unread_receiver;
+    const KernelSharedState::IOKitDisplayVSync* delivered = nullptr;
+    const KernelSharedState::IOKitDisplayVSync* unread = nullptr;
     bool preferred_callback = false;
-    // Discover callback ownership before resolving queues. A settled display
-    // needs no callback receiver lookup; its previous callback remains merely
-    // historical metadata.
     for (const auto& [connection_object, registration] :
         shared_state_->iokit_display_vsync) {
-        static_cast<void>(connection_object);
         if (!registration.enabled || registration.owner_pid != process_.pid)
             continue;
-        snapshot.callback_pending = snapshot.callback_pending ||
+        const auto callback_pending =
             registration.callback_sequence < registration.receiver_sequence;
-        if (!snapshot.inflight_callback && registration.last_callback_processor &&
-            registration.swap_sequence < registration.callback_sequence) {
-            snapshot.inflight_callback = std::pair {
-                static_cast<std::size_t>(*registration.last_callback_processor),
-                registration.callback_sequence };
+        snapshot.callback_pending = snapshot.callback_pending || callback_pending;
+        const bool current = shared_state_->display_callback_current_locked(registration);
+        if (current && registration.swap_sequence < registration.callback_sequence) {
+            snapshot.inflight.push_back({ *registration.last_callback_processor,
+                registration.callback_sequence, registration.registration_generation,
+                connection_object, registration.callback_thread_object,
+                registration.callback_image_epoch, registration.callback_started });
         }
-    }
-    for (const auto& [connection_object, registration] :
-        shared_state_->iokit_display_vsync) {
-        if (!registration.enabled || registration.owner_pid != process_.pid)
-            continue;
         const auto awaiting_callback =
             registration.callback_sequence < registration.sequence;
         // Each receiver lookup walks the compound Mach wait queue. Resolve it
@@ -213,12 +208,12 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
         // independent first-match and fallback ordering.
         const auto receiver =
             (awaiting_callback && !blocked_dependency) ||
-                    (snapshot.callback_pending &&
-                        registration.last_callback_processor && !preferred_callback)
+                    (callback_pending &&
+                        current && !preferred_callback)
                 ? preferred_pending_mach_receiver_locked(
                       registration.notification_port)
                 : std::nullopt;
-        if (snapshot.callback_pending && registration.last_callback_processor) {
+        if (callback_pending && current) {
             if (!snapshot.callback || (receiver && !preferred_callback))
                 snapshot.callback = *registration.last_callback_processor;
             if (receiver)
@@ -230,21 +225,15 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
             blocked_dependency = receiver;
             continue;
         }
-        if (!delivered_receiver && registration.last_receiver_processor &&
-            registration.receiver_sequence > registration.callback_sequence)
-            delivered_receiver = *registration.last_receiver_processor;
-        if (!unread_receiver && registration.last_receiver_processor &&
-            registration.last_receiver_thread_object != 0U &&
-            registration.sequence > registration.receiver_sequence) {
-            const auto task =
-                shared_state_->task_thread_port_objects.find(process_.pid);
-            if (task == shared_state_->task_thread_port_objects.end())
-                continue;
-            const auto thread =
-                task->second.find(*registration.last_receiver_processor);
-            if (thread == task->second.end() ||
-                thread->second != registration.last_receiver_thread_object)
-                continue;
+        // A copied-out callback can outlive its receiver just as an unread
+        // notification can. A recycled slot is not the original dependency.
+        if (!registration.last_receiver_processor || !registration.last_receiver_thread_object ||
+            shared_state_->display_thread_object_locked(process_.pid, *registration.last_receiver_processor) !=
+                registration.last_receiver_thread_object)
+            continue;
+        if (!delivered && registration.receiver_sequence > registration.callback_sequence)
+            delivered = &registration;
+        if (!unread && registration.sequence > registration.receiver_sequence) {
             const auto queue =
                 shared_state_->mach_queues.find(registration.notification_port);
             if (queue != shared_state_->mach_queues.end() &&
@@ -257,12 +246,25 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
                                message.display_vsync_sequence ==
                                    registration.sequence;
                     }))
-                unread_receiver = *registration.last_receiver_processor;
+                unread = &registration;
         }
     }
-    snapshot.dependency = blocked_dependency ? blocked_dependency
-                          : delivered_receiver ? delivered_receiver
-                                               : unread_receiver;
+    if (blocked_dependency) {
+        snapshot.dependency = blocked_dependency;
+    } else if (delivered) {
+        snapshot.dependency = delivered->last_receiver_processor;
+        // A receiver awakened by copyout can overtake an earlier queue
+        // entry on another connection. Compare only the current messages
+        // on the same panel edge. Sequence numbers are per registration.
+        if (unread && delivered->sequence == delivered->receiver_sequence &&
+            unread->callback_sequence == unread->receiver_sequence &&
+            delivered->next_deadline &&
+            delivered->next_deadline == unread->next_deadline &&
+            unread->notification_queued_at < delivered->notification_queued_at)
+            snapshot.preceding_receiver = unread->last_receiver_processor;
+    } else if (unread) {
+        snapshot.dependency = unread->last_receiver_processor;
+    }
     return snapshot;
 }
 
@@ -277,11 +279,21 @@ std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
 std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
     KernelSharedState& state, std::uint32_t sender)
 {
-    std::vector<std::uint32_t> dependencies;
+    std::vector<std::uint32_t> result;
+    mach_ipc_dependency_providers_locked(state, sender, result);
+    return result;
+}
+
+void mach_ipc_dependency_providers_locked(KernelSharedState& state,
+    std::uint32_t sender, std::vector<std::uint32_t>& dependencies)
+{
+    dependencies.clear();
+    if (!state.queued_mach_dependencies.has_sender(sender))
+        return;
     const auto client = state.processes.find(sender);
     if (client == state.processes.end() || client->second.exited) {
         state.queued_mach_dependencies.erase_sender(sender);
-        return dependencies;
+        return;
     }
     const auto background = [](const ProcessExecutionPolicy& policy) {
         const auto qos = policy.qos_policy();
@@ -290,38 +302,49 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
     };
     if (client->second.pid_suspended || client->second.signal_stopped ||
         background(*client->second.execution_policy))
-        return dependencies;
+        return;
 
-    const auto provider = [&](std::uint32_t object) -> std::optional<std::uint32_t> {
+    const auto client_importance = client->second.execution_policy->importance();
+    const auto provider = [&](std::uint32_t object,
+                              const xnu::ipc::PortObject& initial_port)
+        -> std::pair<std::uint32_t, decltype(state.processes)::const_iterator> {
         std::array<std::uint32_t, 32> visited { };
         std::size_t count = 0;
+        const xnu::ipc::PortObject* port_ptr = &initial_port;
+        std::optional<xnu::ipc::PortObject> hop_port;
         while (object != 0U && count < visited.size()) {
             const auto prefix = std::span { visited }.first(count);
             if (std::find(prefix.begin(), prefix.end(), object) != prefix.end())
-                return std::nullopt;
+                return { 0U, state.processes.end() };
             visited[count++] = object;
-            const auto port = state.mach_port_objects.lookup(object);
-            if (!port)
-                return std::nullopt;
-            if (port->transit_destination != 0U) {
-                object = port->transit_destination;
+            if (!port_ptr) {
+                hop_port = state.mach_port_objects.lookup(object);
+                if (!hop_port)
+                    return { 0U, state.processes.end() };
+                port_ptr = &*hop_port;
+            }
+            if (port_ptr->transit_destination != 0U) {
+                object = port_ptr->transit_destination;
+                port_ptr = nullptr;
                 continue;
             }
-            auto receiver = port->receive_owner;
-            if (port->temporary_owner) {
+            auto receiver = port_ptr->receive_owner;
+            if (port_ptr->temporary_owner) {
                 const auto binding = state.mach_importance_watch_tasks.find(object);
                 if (binding == state.mach_importance_watch_tasks.end())
-                    return std::nullopt;
+                    return { 0U, state.processes.end() };
                 receiver = binding->second;
             }
+            if (receiver == 0U)
+                return { 0U, state.processes.end() };
             const auto task = state.processes.find(receiver);
-            if (receiver == 0U || task == state.processes.end() ||
+            if (task == state.processes.end() ||
                 task->second.execution_policy->importance() !=
-                    port->importance->receiver_task())
-                return std::nullopt;
-            return receiver;
+                    port_ptr->importance->receiver_task())
+                return { 0U, state.processes.end() };
+            return { receiver, task };
         }
-        return std::nullopt;
+        return { 0U, state.processes.end() };
     };
     try {
         state.queued_mach_dependencies.visit(sender,
@@ -329,37 +352,45 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
                 const auto destination = state.mach_port_objects.lookup(entry.destination);
                 const auto reply = entry.reply != 0U
                     ? state.mach_port_objects.lookup(entry.reply) : std::nullopt;
-                if (entry.sender_task.lock() != client->second.execution_policy->importance() ||
+                if (entry.sender_task.lock() != client_importance ||
                     !destination || importance.target() != destination->importance ||
                     (entry.reply != 0U &&
                         (!reply || entry.reply_port.lock() != reply->importance)))
                     return false;
                 if (!importance.donating() || (reply && reply->receive_owner != sender))
                     return true;
-                const auto target = provider(entry.destination);
-                if (!target)
-                    return true;
-                const auto server = state.processes.find(*target);
-                if (server == state.processes.end() || server->second.exited ||
-                    server->second.pid_suspended || server->second.signal_stopped ||
+                const auto [target, server] = provider(entry.destination, *destination);
+                if (target == 0U || server == state.processes.end() ||
+                    server->second.exited || server->second.pid_suspended ||
+                    server->second.signal_stopped ||
                     background(*server->second.execution_policy))
                     return true;
-                if (std::find(dependencies.begin(), dependencies.end(), *target) ==
+                if (std::find(dependencies.begin(), dependencies.end(), target) ==
                     dependencies.end())
-                    dependencies.push_back(*target);
+                    dependencies.push_back(target);
                 return true;
             });
     } catch (const std::bad_alloc&) {
         dependencies.clear();
     }
-    return dependencies;
 }
 
 std::vector<std::uint32_t> CompatibilityKernel::queued_mach_dependency_providers()
 {
-    std::lock_guard kernel_lock { mutex_ };
+    std::vector<std::uint32_t> result;
+    queued_mach_dependency_providers(result);
+    return result;
+}
+
+void CompatibilityKernel::queued_mach_dependency_providers(
+    std::vector<std::uint32_t>& providers)
+{
+    if (!shared_state_->queued_mach_dependencies.may_have_sender(process_.pid)) {
+        providers.clear();
+        return;
+    }
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return mach_ipc_dependency_providers_locked(*shared_state_, process_.pid);
+    mach_ipc_dependency_providers_locked(*shared_state_, process_.pid, providers);
 }
 
 bool CompatibilityKernel::mach_receive_poll_required_locked(
@@ -392,6 +423,35 @@ bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
     return deliver_pending_mach_locked(cpu, waking_blocked_receiver);
 }
 
+void CompatibilityKernel::PendingMachReceives::insert_or_assign(
+    const PendingMachReceive& receive)
+{
+    const auto slot = receive.processor;
+    const auto object = receive.receive_object.value();
+    const auto [it, inserted] = receives_.try_emplace(slot, receive);
+    try {
+        by_object_.emplace(object, slot);
+    } catch (...) {
+        if (inserted)
+            receives_.erase(it);
+        throw;
+    }
+    if (!inserted) {
+        const auto previous = *it->second.receive_object;
+        if (previous != object)
+            by_object_.erase({ previous, slot });
+        it->second = receive;
+    }
+}
+
+void CompatibilityKernel::PendingMachReceives::erase(Receives::iterator it)
+{
+    if (it == receives_.end())
+        return;
+    by_object_.erase({ *it->second.receive_object, it->first });
+    receives_.erase(it);
+}
+
 std::optional<std::size_t>
 CompatibilityKernel::preferred_pending_mach_receiver_locked(
     std::uint32_t queued_port, bool include_completed)
@@ -417,45 +477,27 @@ CompatibilityKernel::preferred_pending_mach_receiver_locked(
     // the port walks those elements recursively and wakes the first receiver.
     // Reconstruct that choice here so host CPU polling order cannot redirect a
     // shared-port message to a later port set.
-    const auto eligible = [&](const PendingMachReceive& pending) {
-        const auto* ticket = shared_state_->mach_receive_waiters.find(pending.wait_queue_sequence);
-        return include_completed || !ticket ||
-               ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting;
+    const auto visit = [&](std::uint32_t object, bool is_set, std::uint64_t link_sequence) {
+        pending_mach_receives_.visit(object, [&](const PendingMachReceive& pending) {
+            if (pending.receive_is_port_set != is_set)
+                return;
+            if (!include_completed) {
+                const auto* ticket = shared_state_->mach_receive_waiters.find(
+                    pending.wait_queue_sequence);
+                if (ticket && ticket->state != KernelSharedState::MachReceiveWaiters::State::Waiting)
+                    return;
+            }
+            if (pending_mach_receive_is_usable_locked(*shared_state_, process_.pid, pending))
+                consider({ is_set ? link_sequence : pending.wait_queue_sequence,
+                    pending.wait_queue_sequence, pending.processor });
+        });
     };
-    for (auto& [processor, pending] : pending_mach_receives_) {
-        if (eligible(pending) && !pending.receive_is_port_set &&
-            pending.receive_object == queued_port &&
-            pending_mach_receive_is_usable_locked(
-                *shared_state_, process_.pid, pending)) {
-            consider(Candidate { pending.wait_queue_sequence,
-                pending.wait_queue_sequence, processor });
-        }
-    }
-
-    if (const auto links =
-            shared_state_->mach_port_set_links_by_member.find(queued_port);
+    visit(queued_port, false, 0);
+    if (const auto links = shared_state_->mach_port_set_links_by_member.find(queued_port);
         links != shared_state_->mach_port_set_links_by_member.end()) {
         for (const auto& link : links->second) {
-            std::optional<Candidate> set_receiver;
-            for (const auto& [processor, pending] : pending_mach_receives_) {
-                if (!eligible(pending) || !pending.receive_is_port_set || !pending.receive_object ||
-                    *pending.receive_object != link.set_object) {
-                    continue;
-                }
-                if (!pending_mach_receive_is_usable_locked(
-                        *shared_state_, process_.pid, pending)) {
-                    continue;
-                }
-                const Candidate candidate { link.wait_queue_sequence,
-                    pending.wait_queue_sequence, processor };
-                if (!set_receiver || candidate.receiver_sequence <
-                                         set_receiver->receiver_sequence) {
-                    set_receiver = candidate;
-                }
-            }
-            if (set_receiver) {
-                consider(*set_receiver);
-            }
+            if (!selected || link.wait_queue_sequence <= selected->port_queue_sequence)
+                visit(link.set_object, true, link.wait_queue_sequence);
         }
     }
     if (!selected)
@@ -535,17 +577,23 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             return false;
         }
         has_visible_message = true;
-        const auto receiver =
-            preferred_pending_mach_receiver_locked(candidate_port, false);
-        if (queued_receiver ? (!receiver || *receiver != receive.processor)
-                            : receiver.has_value())
-            return false;
+        // A sole direct waiter has already passed the ownership and ticket
+        // checks above. Competing waiters still require compound FIFO order.
+        if (!pending_mach_receives_.empty() &&
+            !(queued_receiver && !receive.receive_is_port_set &&
+                candidate_port == receive.receive_object && pending_mach_receives_.size() == 1U)) {
+            const auto receiver =
+                preferred_pending_mach_receiver_locked(candidate_port, false);
+            if (queued_receiver ? (!receiver || *receiver != receive.processor)
+                                : receiver.has_value())
+                return false;
+        }
         queued_port = candidate_port;
         queue = candidate;
         return true;
     };
 
-    if (!delivery && !select_queue(queued_port)) {
+    if (!delivery && !select_queue(queued_port) && receive.receive_is_port_set) {
         const auto port_set_object = queued_port;
         if (const auto port_set =
                 shared_state_->mach_port_set_preposts.find(port_set_object);
@@ -608,8 +656,19 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         shared_state_->mach_port_objects.sequence_number(queued_port)
             .value_or(0);
     const auto context = shared_state_->mach_port_contexts.find(queued_port);
+    // Keep the queued representation intact for LARGE retries, descriptor
+    // translation and input observers. Only the copyout scratch is transient.
+    std::array<std::byte, 256> local;
+    std::span<std::byte> storage = local;
+    std::unique_ptr<std::byte[]> large;
+    const auto size = mach_ipc::receive_buffer_size(
+        pending_message.bytes.size(), receive.options, shared_state_->darwin_version);
+    if (size > local.size()) {
+        large = std::make_unique_for_overwrite<std::byte[]>(size);
+        storage = { large.get(), size };
+    }
     auto received = mach_ipc::prepare_received_message(pending_message,
-        queued_port, receive.options, sequence_number,
+        storage, queued_port, receive.options, sequence_number,
         context != shared_state_->mach_port_contexts.end() ? context->second
                                                            : 0U,
         shared_state_->darwin_version);
@@ -1025,6 +1084,10 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     const auto delivered_input_sequence =
         pending_message.graphics_input_sequence;
     const auto delivered_input_kind = pending_message.graphics_input_kind;
+    const bool forwarded_touch = waking_blocked_receiver &&
+        delivered_graphics_event_type &&
+        graphics_services_input::forwarded_touch_locked(
+            *shared_state_, pending_message, queued_port, process_.pid);
     const auto delivered_destination_send_object =
         pending_message.destination_send_object;
     const auto delivered_destination_send_once_object =
@@ -1116,7 +1179,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                 static_cast<std::uint32_t>(receive.processor), entered_at);
             if (waking_blocked_receiver) {
                 last_delivered_graphics_inputs_[receive.processor] =
-                    delivered_input_sequence;
+                    GraphicsInputWake { delivered_input_sequence };
             } else {
                 // The receive found a message while this thread was already
                 // executing. It has no later Waiting -> Runnable transition;
@@ -1130,6 +1193,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                     static_cast<std::uint32_t>(receive.processor), entered_at);
             }
         }
+        if (forwarded_touch)
+            last_delivered_graphics_inputs_[receive.processor] = GraphicsInputWake {};
         if (delivered_graphics_event_type) {
             const auto pending_before = shared_state_->pending_application_launch_touch_sequence;
             const auto foreground_before = shared_state_->foreground_application_attempt_process_id;

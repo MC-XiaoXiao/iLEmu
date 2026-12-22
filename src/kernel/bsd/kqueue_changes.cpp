@@ -13,8 +13,10 @@ namespace ilemu {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
+    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+        ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
+    }
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;
@@ -71,22 +73,28 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             const auto descriptor = virtual_descriptors_.find(
                 static_cast<std::uint32_t>(ident));
             if (descriptor != virtual_descriptors_.end() &&
-                descriptor->second == "nexus")
+                (descriptor->second == "nexus" ||
+                    descriptor->second == "fsevents-device"))
                 return darwin::error::not_supported;
         }
-        KeventRegistration registration {
-            ident,
-            signed_filter,
-            flags,
-            filter_flags,
-            data,
-            user_data,
-        };
+        KeventRegistration registration { };
+        registration.ident = ident;
+        registration.filter = signed_filter;
+        registration.flags = flags;
+        registration.filter_flags = filter_flags;
+        registration.data = data;
+        registration.user_data = user_data;
         registration.qos = value.qos;
         registration.extension = value.extension;
         if (found != queue->second.end()) {
             registration.deferred_delete = found->deferred_delete;
             registration.workqueue_servicer = found->workqueue_servicer;
+        }
+        if (poll_gate_.attached() && signed_filter == darwin::kqueue::filter_signal) {
+            if (!ident || ident >= darwin::signal::count)
+                return bsd_support::invalid_argument;
+            registration.data = found == queue->second.end() ? 0 : found->data;
+            registration.flags |= darwin::kqueue::event_clear;
         }
         if (signed_filter == darwin::kqueue::filter_timer) {
             registration.timer = KeventTimer::create(data, filter_flags,
@@ -106,6 +114,14 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         else if ((flags & darwin::kqueue::event_enable) != 0U)
             registration.enabled = true;
         if (signed_filter == darwin::kqueue::filter_vnode) {
+            if (const auto stream = fsevent_descriptors_.find(
+                    static_cast<std::uint32_t>(ident));
+                stream != fsevent_descriptors_.end()) {
+                registration.clear_source_generation =
+                    found != queue->second.end()
+                    ? found->clear_source_generation
+                    : stream->second->state().write_generation;
+            }
             if (found != queue->second.end()) {
                 registration.vnode_watch = found->vnode_watch;
             } else if (const auto file = file_descriptors_.find(

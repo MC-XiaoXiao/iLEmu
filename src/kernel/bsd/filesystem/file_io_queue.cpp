@@ -33,9 +33,33 @@ std::shared_ptr<FileIoOperation> FileIoQueue::front() const
 {
     return operations_.empty() ? nullptr : operations_.front();
 }
+std::shared_ptr<FileIoOperation> FileIoQueue::completed(
+    std::uint32_t owner) const
+{
+    if (operations_.empty())
+        return nullptr;
+    const auto& operation = operations_.front();
+    if ((!operation->abandoned && operation->owner != owner) ||
+        !operation->ready()) {
+        return nullptr;
+    }
+    return operation;
+}
 std::shared_ptr<FileIoOperation> FileIoQueue::admission() const
 {
     return admissions_.empty() ? nullptr : admissions_.front();
+}
+std::shared_ptr<FileIoOperation> FileIoQueue::admissible(
+    std::uint32_t owner) const
+{
+    if (admissions_.empty())
+        return nullptr;
+    const auto& waiting = admissions_.front();
+    if (!waiting->abandoned &&
+        (waiting->owner != owner || !admits(waiting->size))) {
+        return nullptr;
+    }
+    return waiting;
 }
 void FileIoQueue::pop()
 {
@@ -59,12 +83,13 @@ void FileIoQueue::start()
         if (!metadata_worker_)
             metadata_worker_ = std::make_unique<HostResourceController>();
         operation.host_work = metadata_worker_->submit(
-            HostWorkKind::Maintenance, std::nullopt, operation.host_call);
+            HostWorkKind::Maintenance, std::nullopt, operation.host_call,
+            std::chrono::nanoseconds::zero(), completion_wake_);
         if (!operation.host_work)
             operation.error = darwin::error::io;
     } else if (operation.kind == FileIoOperation::Kind::Synchronize) {
         if (!synchronizer_)
-            synchronizer_ = std::make_unique<HostFileSynchronizer>();
+            synchronizer_ = std::make_unique<HostFileSynchronizer>(completion_wake_);
         operation.sync_request = synchronizer_->synchronize(
             operation.description->host_descriptor());
     } else {
@@ -73,7 +98,7 @@ void FileIoQueue::start()
                 operation.mapping_identity->writeback_revision.load(
                     std::memory_order_acquire);
         if (!io_)
-            io_ = std::make_unique<HostFileIo>();
+            io_ = std::make_unique<HostFileIo>(completion_wake_);
         const auto position = operation.position.value_or(operation.cursor);
         if (operation.admit_write) {
             operation.error = operation.admit_write(position, operation.input.size());

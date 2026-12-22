@@ -403,11 +403,6 @@ namespace {
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
-        // Install the radio with this session's network policy before the
-        // first process is allowed to discover its hardware.
-        if (device_.identity.board_config == "N51AP")
-            shared_->arm64_wifi_state =
-                kernel_network::create_arm64_wifi_radio(options_.network);
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
@@ -455,7 +450,7 @@ namespace {
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
             execution_frequency_);
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
-            output, options.rootfs, shared_, ProcessContext { }, device_);
+            output, options.rootfs, shared_, ProcessContext { }, device_, nullptr, options_.network);
         configure_kernel(*process);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
@@ -811,7 +806,6 @@ namespace {
         if (realtime_pacer_)
             process.cpu.set_counter_source([this] { return counter_ticks(); });
         auto& kernel = *process.kernel;
-        kernel.set_host_network_policy(options_.network);
         kernel.attach_scheduler(scheduler_);
         kernel.set_thread_state_query([&process](std::uint32_t slot) {
             return process.threads.saved_state(slot);
@@ -875,7 +869,7 @@ namespace {
             if (control)
                 control->wake_event_wait();
         };
-        if (options_.network != HostNetworkPolicy::Isolated)
+        if (uses_host_sockets(options_.network))
             HostSocketEvents::instance().set_wake(wake_frontend);
         if (display_presenter_ || control_)
             file_sync_.set_wake(wake_frontend);
@@ -1760,7 +1754,7 @@ namespace {
                     HostSocketEvents::instance().set_wake({ });
                 set_gles_completion_wake({ });
             }
-        } completion_wake { options_.network != HostNetworkPolicy::Isolated, file_sync_ };
+        } completion_wake { uses_host_sockets(options_.network), file_sync_ };
         register_host_io_wake();
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };

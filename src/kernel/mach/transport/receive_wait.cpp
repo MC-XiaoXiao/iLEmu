@@ -27,21 +27,19 @@ KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destinatio
     return selected;
 }
 
-bool KernelSharedState::handoff_mach_message_locked(
+std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message)
 {
     if (mach_receive_waiters.empty())
-        return false;
+        return std::nullopt;
     const auto queue = mach_queues.find(destination);
     // An older queued message must win over a newly arriving one.
     if (queue != mach_queues.end() && !queue->second.empty())
-        return false;
-    if (!assign_mach_message_to_waiter_locked(destination, message))
-        return false;
-    // Direct delivery releases the slot now, even when the receiver is
-    // suspended. Existing sender reservations and notifications share it.
-    note_mach_message_dequeued_locked(destination);
-    return true;
+        return std::nullopt;
+    const auto receiver = assign_mach_message_to_waiter_locked(destination, message);
+    if (receiver)
+        note_mach_message_dequeued_locked(destination);
+    return receiver;
 }
 
 void KernelSharedState::handoff_queued_mach_messages_locked(
@@ -62,14 +60,14 @@ void KernelSharedState::handoff_queued_mach_messages_locked(
     }
 }
 
-bool KernelSharedState::assign_mach_message_to_waiter_locked(
+std::optional<XnuThreadId> KernelSharedState::assign_mach_message_to_waiter_locked(
     std::uint32_t destination, MachMessage& message)
 {
     using State = MachReceiveWaiters::State;
     for (;;) {
         auto* selected = preferred_mach_receive_waiter_locked(destination);
         if (!selected)
-            return false;
+            return std::nullopt;
         const auto& receive = selected->receive;
         const auto object = *receive.receive_object;
         const auto right = receive.receive_is_port_set
@@ -111,7 +109,9 @@ bool KernelSharedState::assign_mach_message_to_waiter_locked(
         selected->message.emplace(std::move(message));
         mach_receive_waiters.complete(*selected, State::MessageReady);
         mach_queue_generation.note_enqueue(object);
-        return true;
+        const auto receiver = XnuThreadId { selected->task,
+            static_cast<std::uint32_t>(receive.processor) };
+        return receiver;
     }
 }
 

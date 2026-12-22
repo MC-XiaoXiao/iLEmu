@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include "foundation/camera_input.hpp"
+#include <optional>
+
 namespace ilemu {
 
 class UserlandHleRegistry;
@@ -17,7 +20,9 @@ class UserlandHleRegistry;
 // empty-route result and leaves all other media logic in the guest.
 class CoreMediaHle {
 public:
-    explicit CoreMediaHle(UserlandHleRegistry& registry);
+    using CameraSource = std::function<std::optional<CameraPreview>(
+        std::uint32_t, unsigned, unsigned)>;
+    explicit CoreMediaHle(UserlandHleRegistry& registry, CameraSource = { });
 
 private:
     static void copy_device_route_for_audio_category(

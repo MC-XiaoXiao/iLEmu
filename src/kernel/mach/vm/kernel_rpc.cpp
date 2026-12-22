@@ -31,26 +31,7 @@ bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
     // ARM32 libsystem exports both 64-bit mach_vm_* and pointer-sized
     // vm_* direct traps. Keep their fast paths in one handler;
     // the MIG entry points remain the fallback when the target is not valid.
-    if (trap != 10U && trap != 11U && trap != 12U && trap != 13U &&
-        trap != 14U && trap != 15U)
-        return false;
-
     auto& registers = cpu.registers();
-    const bool wide_table =
-        (shared_state_->darwin_version >= DarwinGeneration::Ios7);
-    if (wide_table && (trap == 11U || trap == 13U)) {
-        // The wide-only trap table (xnu-2422+) removed vm_allocate and
-        // vm_deallocate: those slots are kern_invalid, which answers
-        // KERN_INVALID_ARGUMENT. No firmware libsystem traps here.
-        registers[0] = 4; // KERN_INVALID_ARGUMENT
-        return true;
-    }
-    if (wide_table && trap == 15U) {
-        // Slot 15 became _kernelrpc_mach_vm_map_trap. Let libsystem's native
-        // slow path use the complete MIG mapping implementation.
-        registers[0] = darwin::mach_message::send_invalid_destination;
-        return true;
-    }
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto target = target_task_for_port(

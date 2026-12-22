@@ -8,6 +8,7 @@
 #pragma once
 
 #include "foundation/host_memory.hpp"
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <optional>
@@ -20,9 +21,30 @@ struct JitCodeCacheBudget {
     bool explicit_override { };
 };
 
+class JitCacheActivity {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    void note_execution(Clock::time_point now) noexcept;
+    void note_full_retirement(Clock::time_point now) noexcept;
+    [[nodiscard]] Clock::duration idle_for(Clock::time_point now) const noexcept;
+    [[nodiscard]] std::optional<Clock::time_point> suspended_retirement_deadline(
+        bool suspended) const noexcept;
+    [[nodiscard]] bool suspended_retirement_due(
+        Clock::time_point now, bool suspended) const noexcept;
+    [[nodiscard]] bool full_retirement_due(Clock::time_point now) const noexcept;
+
+private:
+    static constexpr Clock::duration initial_grace = std::chrono::seconds{2};
+    static constexpr Clock::duration maximum_grace = std::chrono::seconds{30};
+    std::optional<Clock::time_point> last_execution_;
+    std::optional<Clock::time_point> last_full_retirement_;
+    Clock::duration grace_ { initial_grace };
+};
+
 [[nodiscard]] JitCodeCacheBudget jit_code_cache_budget(
     std::optional<std::size_t> configured,
-    const HostMemoryBudgetSnapshot& memory);
+    const HostMemoryBudgetSnapshot& memory, std::uint64_t guest_ram_bytes);
 [[nodiscard]] std::filesystem::path nearest_existing_filesystem_path(
     const std::filesystem::path& path);
 [[nodiscard]] std::size_t adaptive_jit_code_cache_size(

@@ -8,7 +8,8 @@ namespace ilemu {
 
 std::optional<CompatibilityKernel::KeventSourceState>
 CompatibilityKernel::kevent_source_state(
-    const KeventRegistration& registration) const
+    const KeventRegistration& registration,
+    std::optional<std::uint64_t> guest_now) const
 {
     using namespace darwin::kqueue;
     switch (registration.filter) {
@@ -38,6 +39,20 @@ CompatibilityKernel::kevent_source_state(
         return state;
     }
     case filter_vnode: {
+        if (const auto stream = fsevent_descriptors_.find(
+                static_cast<std::uint32_t>(registration.ident));
+            stream != fsevent_descriptors_.end()) {
+            const auto source = stream->second->state();
+            const auto flags = source.write_generation !=
+                    registration.clear_source_generation
+                ? registration.filter_flags & vnode_note_write : 0U;
+            return KeventSourceState {
+                .ready = flags != 0U,
+                .filter_flags = flags,
+                .available = 0U,
+                .generation = source.write_generation,
+            };
+        }
         const auto flags = registration.vnode_watch
             ? registration.vnode_watch->pending(
                   *shared_state_->guest_file_generation_registry) &
@@ -49,11 +64,20 @@ CompatibilityKernel::kevent_source_state(
             .available = 0U,
         };
     }
-    case filter_timer:
+    case filter_signal:
+        if (poll_gate_.attached())
+            return KeventSourceState { .ready = registration.data > 0,
+                .available = static_cast<std::uint32_t>(registration.data) };
+        return KeventSourceState { };
+    case filter_timer: {
+        const auto deadline = registration.timer
+            ? registration.timer->deadline() : std::nullopt;
         return KeventSourceState {
-            .ready = registration.timer &&
-                registration.timer->expirations(shared_state_->clock.now()) != 0,
+            .ready = deadline &&
+                (guest_now ? *guest_now : shared_state_->clock.now()) >=
+                    *deadline,
         };
+    }
     case filter_user:
         return KeventSourceState {
             .ready = registration.user_triggered,
@@ -61,6 +85,16 @@ CompatibilityKernel::kevent_source_state(
             .available = static_cast<std::uint32_t>(registration.data),
         };
     case filter_read:
+        if (const auto stream = fsevent_descriptors_.find(
+                static_cast<std::uint32_t>(registration.ident));
+            stream != fsevent_descriptors_.end()) {
+            const auto source = stream->second->state();
+            return KeventSourceState {
+                .ready = source.pending != 0U,
+                .available = source.pending,
+                .generation = source.generation,
+            };
+        }
         if (const auto policy = network_policy_descriptors_.find(
                 static_cast<std::uint32_t>(registration.ident));
             policy != network_policy_descriptors_.end()) {

@@ -29,7 +29,9 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
             ? processor_run_queues_.at(*record.info.bound_processor)
             : processor_set_run_queue_;
     auto& queue = run_queue.queues[static_cast<std::size_t>(priority)];
-    record.enqueue_sequence = next_enqueue_sequence_++;
+    // Cancellation restores the original FIFO/deadline key and runnable age.
+    if (position != QueuePosition::Restore)
+        record.enqueue_sequence = next_enqueue_sequence_++;
     // Priority aging can move a queued thread without executing it. Preserve
     // its true runnable age until a new runnable generation begins.
     if (record.runnable_enqueue_sequence == 0U)
@@ -47,15 +49,31 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
         }
         record.realtime_queue_key = realtime_key;
         queue.push_back(&record);
+    } else if (position == QueuePosition::Restore) {
+        auto it = queue.begin();
+        if (record.front_continuation) {
+            while (it != queue.end() && it->front_continuation &&
+                it->enqueue_sequence > record.enqueue_sequence) {
+                ++it;
+            }
+        } else {
+            while (it != queue.end() &&
+                (it->front_continuation ||
+                    it->enqueue_sequence < record.enqueue_sequence)) {
+                ++it;
+            }
+        }
+        queue.insert(it, &record);
     } else {
-        queue.insert(position == QueuePosition::Front ? queue.begin() : queue.end(),
+        queue.insert(position == QueuePosition::Back ? queue.end() : queue.begin(),
             &record);
     }
     record.queued = true;
     record.queued_priority = priority;
-    record.front_continuation = position == QueuePosition::Front;
+    if (position != QueuePosition::Restore)
+        record.front_continuation = position == QueuePosition::Front;
     record.queued_processor = record.info.bound_processor;
-    if (dispatch_diagnostics_enabled_ &&
+    if (position != QueuePosition::Restore && dispatch_diagnostics_enabled_ &&
         record.enqueued_at == std::chrono::steady_clock::time_point { }) {
         record.enqueued_at = std::chrono::steady_clock::now();
     }
@@ -108,16 +126,8 @@ bool XnuScheduler::candidate_is_better(
 
 XnuScheduler::RunQueue* XnuScheduler::selected_run_queue(std::size_t processor)
 {
-    if (processor >= processor_run_queues_.size())
-        return nullptr;
-    auto& local_run_queue = processor_run_queues_[processor];
-    const auto local = candidate_for_queue(local_run_queue, true);
-    const auto global = candidate_for_queue(processor_set_run_queue_, false);
-    if (!local)
-        return global ? &processor_set_run_queue_ : nullptr;
-    if (!global || candidate_is_better(*local, *global))
-        return &local_run_queue;
-    return &processor_set_run_queue_;
+    return const_cast<RunQueue*>(
+        std::as_const(*this).selected_run_queue(processor));
 }
 
 const XnuScheduler::RunQueue* XnuScheduler::selected_run_queue(
@@ -180,6 +190,17 @@ std::optional<XnuThreadId> XnuScheduler::peek_next_for_processor(
     if (selected_queue == nullptr)
         return std::nullopt;
     return peek_highest(*selected_queue).id;
+}
+
+std::optional<XnuThreadId> XnuScheduler::peek_next_for_any_processor() const
+{
+    auto best = candidate_for_queue(processor_set_run_queue_, false);
+    for (const auto& queue : processor_run_queues_) {
+        const auto local = candidate_for_queue(queue, true);
+        if (local && (!best || candidate_is_better(*local, *best)))
+            best = local;
+    }
+    return best ? std::optional { best->thread } : std::nullopt;
 }
 
 void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)

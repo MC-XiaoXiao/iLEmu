@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <string_view>
 
 namespace ilemu {
@@ -41,6 +42,40 @@ inline constexpr std::array<std::string_view, 3> application_path_prefixes {
     const auto bundle = path.find(".app/");
     return bundle != std::string_view::npos && bundle + 5U < path.size() &&
            path.find('/', bundle + 5U) == std::string_view::npos;
+}
+
+[[nodiscard]] constexpr bool is_container_uuid(std::string_view value)
+{
+    if (value.size() != 36U)
+        return false;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        const auto character = value[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (character != '-')
+                return false;
+        } else if (std::string_view { "0123456789abcdefABCDEF" }.find(
+                       character) == std::string_view::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// MobileContainerManager separates installed bundles and writable data
+// starting with iOS 8. A group directory is not an application's home.
+[[nodiscard]] constexpr bool is_application_data_container(std::string_view path)
+{
+    if (path.starts_with("/private/"))
+        path.remove_prefix(std::string_view { "/private" }.size());
+    constexpr std::string_view roots[] {
+        "/var/mobile/Containers/Data/Application/",
+        "/var/mobile/Containers/Data/PluginKitPlugin/"
+    };
+    for (const auto root : roots) {
+        if (path.starts_with(root))
+            return is_container_uuid(path.substr(root.size()));
+    }
+    return false;
 }
 
 // The setup assistant is a system-owned display client during foreground

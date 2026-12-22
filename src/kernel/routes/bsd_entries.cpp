@@ -56,6 +56,7 @@ void bind_bsd_entries(Table& table, DarwinVersion version)
     add(492, "microstackshot", Handler::BsdProcess);
     add(515, "ulock_wait", Handler::BsdUlock);
     add(516, "ulock_wake", Handler::BsdUlock);
+    add(222, "getdirentriesattr", Handler::BsdDirectoryAttributes);
     add(461, "getattrlistbulk", Handler::BsdDirectoryAttributes,
         Contract::LaterEpoch, (version >= DarwinGeneration::Ios7));
     add(463, "openat", Handler::BsdFilesystem, Contract::LaterEpoch,
@@ -346,6 +347,8 @@ void bind_bsd_entries(Table& table, DarwinVersion version)
         (version >= DarwinGeneration::IphoneOs3));
     add(312, "psynch_cvclrprepost", Handler::BsdPsynch, Contract::Psynch,
         (version >= DarwinGeneration::IphoneOs3));
+    add(437, "shared_region_slide_np", Handler::BsdSharedRegion,
+        Contract::SharedRegionSlide);
     add(438, "shared_region_map_and_slide_np", Handler::BsdSharedRegion,
         Contract::SharedRegionSlide, (version >= DarwinGeneration::Ios5));
     add(darwin::syscall::aio_synchronize, "aio_synchronize", Handler::BsdAio);

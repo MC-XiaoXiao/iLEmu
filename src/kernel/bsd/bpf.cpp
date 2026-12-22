@@ -121,14 +121,19 @@ namespace {
 
 } // namespace
 
-bool CompatibilityKernel::bpf_descriptor_readable(std::uint32_t fd) const
+bool CompatibilityKernel::bpf_descriptor_readable(std::uint32_t fd,
+    std::uint64_t* read_generation) const
 {
     const auto descriptor = bpf_descriptors_.find(fd);
     if (descriptor == bpf_descriptors_.end() || !descriptor->second) {
         return false;
     }
     const std::lock_guard capture_lock { descriptor->second->capture_mutex };
-    return !descriptor->second->capture_queue.empty();
+    if (descriptor->second->capture_queue.empty())
+        return false;
+    if (read_generation)
+        *read_generation = descriptor->second->capture_generation;
+    return true;
 }
 
 bool CompatibilityKernel::receive_bpf_bytes(
@@ -331,6 +336,9 @@ bool CompatibilityKernel::write_bpf_bytes(
             } else {
                 capture_state.capture_queue.push_back(
                     darwin::bpf::CapturePacket { timestamp, std::move(reply) });
+                if (capture_state.capture_queue.size() == 1U)
+                    ++capture_state.capture_generation;
+                shared_state_->note_io_event_transition();
             }
         }
     }

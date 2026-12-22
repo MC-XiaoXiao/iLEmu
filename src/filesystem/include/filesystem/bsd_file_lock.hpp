@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -105,12 +106,31 @@ public:
     std::shared_ptr<SemaphoreState> posix_semaphore;
     // ARM64 registration and mmap access hold KernelSharedState's VFS lock.
     std::shared_ptr<const GuestVerifiedCodeFile> verified_code;
+    [[nodiscard]] std::uint32_t device_number() const { return device_number_; }
+    [[nodiscard]] std::uint32_t filesystem_type() const { return filesystem_type_; }
+    void set_volume_identity(std::uint32_t device, std::uint32_t type)
+    {
+        device_number_ = device;
+        filesystem_type_ = type;
+    }
+    [[nodiscard]] bool written() const { return written_; }
+    void mark_written() { written_ = true; }
+    void set_close_owner(std::uint32_t pid) { close_owner_ = pid; }
+    void set_final_close_handler(std::function<void(int, std::uint32_t)> handler)
+    {
+        final_close_handler_ = std::move(handler);
+    }
 
 private:
     std::uint64_t identifier_ { };
     std::uint32_t permanent_file_id_ { };
     int host_descriptor_ { -1 };
     bool regular_file_ { false };
+    std::uint32_t device_number_ {};
+    std::uint32_t filesystem_type_ {};
+    bool written_ {};
+    std::uint32_t close_owner_ {};
+    std::function<void(int, std::uint32_t)> final_close_handler_;
     std::weak_ptr<AdvisoryFileLockRegistry> lock_registry_;
     std::shared_ptr<FseventWatch> fsevent_watch_;
 };
@@ -121,11 +141,22 @@ public:
     [[nodiscard]] std::shared_ptr<RegularFileOpenDescription> open(
         std::uint32_t permanent_file_id, int host_descriptor);
 
+    // Called under the registry lock, including on final description release.
+    void set_change_notifier(std::function<void(std::uint32_t)> notify)
+    {
+        std::lock_guard lock { mutex_ };
+        notify_ = std::move(notify);
+    }
+
     // Returns false only when another open description owns an incompatible
     // lock.  Conversion of a description's own lock is atomic.
     [[nodiscard]] bool try_acquire(
         const RegularFileOpenDescription& description, AdvisoryLockKind kind);
     void release(const RegularFileOpenDescription& description);
+    // close(2) drops process locks even if another fd retains the fileglob.
+    // A final I/O reference drops only flock and open-description locks.
+    [[nodiscard]] bool has_locks_for_close(const RegularFileOpenDescription& description,
+        std::optional<std::uint32_t> closing_pid = std::nullopt) const;
 
     [[nodiscard]] std::optional<RecordLockConflict> record_conflict(
         std::uint32_t permanent_file_id, RecordLockOwner owner,
@@ -147,6 +178,7 @@ private:
     };
 
     mutable std::mutex mutex_;
+    std::function<void(std::uint32_t)> notify_;
     std::uint64_t next_description_identifier_ { 1 };
     std::map<std::uint32_t, FileLock> locks_;
     std::map<std::uint32_t, std::vector<OwnedRecordLock>> record_locks_;

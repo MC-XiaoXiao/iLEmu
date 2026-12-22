@@ -12,6 +12,10 @@
 
 namespace ilemu {
 
+// The physical ringer position uses the HID Telephony Ring usage.
+inline constexpr std::uint32_t ringer_switch_hid_usage_page = 0x0bU;
+inline constexpr std::uint32_t ringer_switch_hid_usage = 0x2eU;
+
 // Darwin clients observe the physical ringer/silent switch through this
 // notification key. The device model owns the value; audio policy remains in
 // the guest firmware.

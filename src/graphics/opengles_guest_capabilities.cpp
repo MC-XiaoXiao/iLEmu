@@ -21,6 +21,8 @@ namespace {
     constexpr std::string_view sgx535_version {
         "OpenGL ES-CM 1.1 IMGSGX535-31.4"
     };
+    // Use the extension's minimum guest limit independently of the host GPU.
+    constexpr std::uint32_t texture_anisotropy_limit = 2;
 
     constexpr OpenGlesGuestCapabilities legacy_mbx_lite {
         "mbx-lite-legacy",
@@ -56,12 +58,12 @@ namespace {
         "GL_APPLE_core_surface_texture GL_APPLE_texture_rectangle",
         2048,
         2048,
+        2,
+        texture_anisotropy_limit,
     };
 
-    // The 7A341 SGX535 driver exposes both ES 1.1 and ES 2.0 strings. The HLE
-    // implements the fixed-function ES 1.1 ABI today, so keep the ES 2.0 shader
-    // capability private until that ABI is implemented instead of advertising a
-    // path that would fail after context creation.
+    // The profile supplies the ES 1 version. ES 2 contexts select their
+    // programmable version and extensions at query time.
     constexpr OpenGlesGuestCapabilities sgx535 {
         "sgx535-fixed-function",
         common_vendor,
@@ -69,7 +71,8 @@ namespace {
         sgx535_version,
         "GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias "
         "GL_IMG_read_format GL_IMG_texture_compression_pvrtc "
-        "GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract "
+        "GL_APPLE_texture_format_BGRA8888 GL_IMG_texture_format_BGRA8888 "
+        "GL_OES_blend_subtract "
         "GL_OES_compressed_paletted_texture GL_OES_depth24 "
         "GL_OES_draw_texture GL_OES_framebuffer_object GL_OES_mapbuffer "
         "GL_OES_matrix_palette GL_OES_point_size_array GL_OES_point_sprite "
@@ -78,6 +81,8 @@ namespace {
         "GL_APPLE_core_surface_texture GL_APPLE_texture_rectangle",
         2048,
         2048,
+        2,
+        texture_anisotropy_limit,
     };
 
     constexpr OpenGlesGuestCapabilities sgx535_framebuffer_objects {
@@ -88,6 +93,8 @@ namespace {
         sgx535.extensions,
         sgx535.maximum_texture_dimension,
         sgx535.maximum_viewport_dimension,
+        sgx535.texture_units,
+        sgx535.maximum_texture_anisotropy,
     };
 
     // Share the implemented SGX fixed-function contract; hardware identity
@@ -168,9 +175,40 @@ GlesClientBitmapProfile open_gles_client_bitmap_profile(
 std::string open_gles_extensions(
     OpenGlesGuestCapabilitySet kind, std::uint32_t client_api)
 {
+    if (client_api >= 3U)
+        return "GL_APPLE_copy_texture_levels GL_APPLE_rgb_422 GL_APPLE_sync "
+               "GL_APPLE_texture_format_BGRA8888 GL_APPLE_texture_max_level "
+               "GL_EXT_color_buffer_half_float GL_EXT_debug_label "
+               "GL_EXT_debug_marker GL_EXT_discard_framebuffer "
+               "GL_EXT_instanced_arrays GL_EXT_map_buffer_range "
+               "GL_EXT_occlusion_query_boolean GL_EXT_separate_shader_objects "
+               "GL_EXT_shader_framebuffer_fetch GL_EXT_texture_filter_anisotropic "
+               "GL_EXT_texture_storage GL_IMG_read_format "
+               "GL_IMG_texture_compression_pvrtc";
+    if (client_api == 2U)
+        return "GL_APPLE_framebuffer_multisample GL_APPLE_texture_format_BGRA8888 "
+               "GL_APPLE_sync GL_APPLE_copy_texture_levels "
+               "GL_EXT_discard_framebuffer GL_EXT_map_buffer_range "
+               "GL_EXT_texture_storage GL_EXT_occlusion_query_boolean "
+               "GL_EXT_instanced_arrays GL_EXT_separate_shader_objects "
+               "GL_EXT_debug_label GL_EXT_debug_marker "
+               "GL_EXT_shader_framebuffer_fetch GL_EXT_texture_filter_anisotropic "
+               "GL_EXT_texture_lod_bias GL_OES_vertex_array_object "
+               "GL_OES_mapbuffer GL_OES_depth24 GL_OES_rgb8_rgba8 "
+               "GL_OES_element_index_uint GL_OES_packed_depth_stencil "
+               "GL_OES_texture_mirrored_repeat GL_IMG_texture_compression_pvrtc "
+               "GL_IMG_read_format";
+
     std::string result { open_gles_guest_capabilities(kind).extensions };
-    if (client_api >= 2U)
-        result += " GL_EXT_shader_framebuffer_fetch";
+    if (kind == OpenGlesGuestCapabilitySet::Sgx535 ||
+        kind == OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects ||
+        kind == OpenGlesGuestCapabilitySet::Sgx543)
+        result += " GL_APPLE_framebuffer_multisample";
+    if (kind == OpenGlesGuestCapabilitySet::Sgx543)
+        result += " GL_OES_vertex_array_object";
+    result += " GL_EXT_debug_label GL_EXT_debug_marker";
+    if (kind != OpenGlesGuestCapabilitySet::MbxLiteLegacy)
+        result += " GL_EXT_discard_framebuffer";
     return result;
 }
 

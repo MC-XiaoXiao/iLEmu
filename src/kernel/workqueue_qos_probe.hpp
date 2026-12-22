@@ -6,10 +6,10 @@
 
 #include "kernel/darwin_kqueue_abi.hpp"
 #include <algorithm>
-#include <boost/container/small_vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace ilemu {
 
@@ -17,6 +17,11 @@ namespace ilemu {
 // This state lasts for one workqueue request; delivery still uses one bucket.
 class WorkqueueQosProbe {
 public:
+    explicit WorkqueueQosProbe(std::vector<std::uint32_t>& buckets)
+        : buckets_(buckets)
+    {
+        buckets_.clear();
+    }
     void add_bucket(std::uint32_t bucket) { buckets_.push_back(bucket); }
     [[nodiscard]] bool empty() const { return buckets_.empty(); }
 
@@ -45,7 +50,7 @@ public:
     }
 
 private:
-    boost::container::small_vector<std::uint32_t, 8> buckets_;
+    std::vector<std::uint32_t>& buckets_;
     std::optional<std::size_t> ready_rank_;
 };
 

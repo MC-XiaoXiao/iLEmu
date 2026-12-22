@@ -37,13 +37,24 @@ std::uint32_t Mbx2dHle::allocate_client_surface(
 }
 
 std::optional<Mbx2dHle::ResolvedSurface> Mbx2dHle::resolve_source(
-    UserlandHleCall& call, const std::optional<Binding>& binding)
+    UserlandHleCall& call, const std::optional<Binding>& binding, bool exact_copy)
 {
     auto resolved = resolve(binding);
     if (!resolved || !binding || !resolved->backing ||
         resolved->core_surface_id != 0 || resolved->framebuffer ||
-        resolved->backing->pixel_format != surface_pixel_format_bgra ||
+        (resolved->backing->pixel_format != surface_pixel_format_bgra &&
+            !(exact_copy &&
+                resolved->backing->pixel_format == surface_pixel_format_rgb555)) ||
         !host_graphics_->accelerated()) {
+        return resolved;
+    }
+
+    // Expanding a packed client image needs a full ARGB snapshot. Keep
+    // large allocations on the bounded region path used for CPU draws.
+    constexpr auto snapshot_limit = 64U * 1024U * 1024U;
+    if (resolved->backing->pixel_format == surface_pixel_format_rgb555 &&
+        static_cast<std::uint64_t>(resolved->width) * resolved->height >
+            snapshot_limit / sizeof(std::uint32_t)) {
         return resolved;
     }
 
@@ -52,7 +63,7 @@ std::optional<Mbx2dHle::ResolvedSurface> Mbx2dHle::resolve_source(
         return resolved;
     auto& client = found->second;
     const HostSurfaceDescriptor descriptor { resolved->width, resolved->height,
-        resolved->backing->bytes_per_row, surface_pixel_format_bgra,
+        resolved->backing->bytes_per_row, resolved->backing->pixel_format,
         PerfSurfaceKind::Unknown };
     if (client.client_host_source) {
         const auto current = client.client_host_source->descriptor();

@@ -27,6 +27,7 @@ namespace {
     struct ScreenVertex {
         float x { };
         float y { };
+        float depth { };
         float inverse_w { 1.0F };
         std::array<float, 4> color { };
         std::array<std::array<float, 2>, gles_abi::texture_unit_count>
@@ -46,6 +47,29 @@ namespace {
         const auto dx = orientation * (b.x - a.x);
         const auto dy = orientation * (b.y - a.y);
         return dy > 0.0F || (dy == 0.0F && dx < 0.0F);
+    }
+
+    bool comparison_passes(
+        std::uint32_t function, float fragment, float reference)
+    {
+        switch (function) {
+        case gles_abi::less:
+            return fragment < reference;
+        case gles_abi::equal:
+            return fragment == reference;
+        case gles_abi::less_or_equal:
+            return fragment <= reference;
+        case gles_abi::greater:
+            return fragment > reference;
+        case gles_abi::not_equal:
+            return fragment != reference;
+        case gles_abi::greater_or_equal:
+            return fragment >= reference;
+        case gles_abi::always:
+            return true;
+        default:
+            return false;
+        }
     }
 
     std::uint32_t modulate(
@@ -141,17 +165,36 @@ namespace {
     }
 
     std::uint32_t apply_texture_environment(
-        const GlesTextureEnvironment& environment, std::uint32_t sampled,
+        const GlesRasterTextureUnit& unit, std::uint32_t sampled,
         std::uint32_t primary_pixel, std::uint32_t previous_pixel)
     {
-        const auto texture = unpack_color(sampled);
+        const auto& environment = unit.environment;
+        auto texture = unpack_color(sampled);
         const auto primary = unpack_color(primary_pixel);
         const auto previous = unpack_color(previous_pixel);
         const auto constant = environment.color;
+        if (unit.base_format == gles_abi::alpha) {
+            if (environment.mode != gles_abi::combine) {
+                if (environment.mode == gles_abi::decal)
+                    return previous_pixel;
+                const auto alpha = environment.mode == gles_abi::replace
+                                       ? texture[3]
+                                       : previous[3] * texture[3];
+                return pack_color(
+                    { previous[0], previous[1], previous[2], alpha });
+            }
+            texture[0] = texture[1] = texture[2] = 0.0F;
+        }
+        const auto has_alpha = unit.base_format != gles_abi::rgb &&
+                               unit.base_format != gles_abi::luminance;
+        if (!has_alpha)
+            texture[3] = 1.0F;
         Color result = previous;
         switch (environment.mode) {
         case gles_abi::replace:
             result = texture;
+            if (!has_alpha)
+                result[3] = previous[3];
             break;
         case gles_abi::modulate:
             for (std::size_t component = 0; component < result.size();
@@ -230,40 +273,103 @@ namespace {
         return pack_color(result);
     }
 
-    std::uint32_t source_over(std::uint32_t source, std::uint32_t destination)
+    std::optional<Color> blend_factor(std::uint32_t factor, const Color& source,
+        const Color& destination, const Color& constant)
     {
-        const auto source_alpha = (source >> 24U) & 0xffU;
-        const auto inverse = 255U - source_alpha;
-        const auto blend_channel = [&](std::uint32_t shift) {
-            const auto source_channel = (source >> shift) & 0xffU;
-            const auto destination_channel = (destination >> shift) & 0xffU;
-            return (source_channel * source_alpha +
-                       destination_channel * inverse + 127U) /
-                   255U;
+        const auto broadcast = [](float value) {
+            return Color { value, value, value, value };
         };
-        const auto destination_alpha = (destination >> 24U) & 0xffU;
-        const auto alpha = std::min(
-            255U, source_alpha + (destination_alpha * inverse + 127U) / 255U);
-        return (alpha << 24U) | (blend_channel(16U) << 16U) |
-               (blend_channel(8U) << 8U) | blend_channel(0U);
+        const auto inverse = [](Color color) {
+            for (auto& channel : color)
+                channel = 1.0F - channel;
+            return color;
+        };
+        switch (factor) {
+        case gles_abi::zero:
+            return Color { };
+        case gles_abi::one:
+            return broadcast(1.0F);
+        case gles_abi::source_color:
+            return source;
+        case gles_abi::one_minus_source_color:
+            return inverse(source);
+        case gles_abi::source_alpha:
+            return broadcast(source[3]);
+        case gles_abi::one_minus_source_alpha:
+            return broadcast(1.0F - source[3]);
+        case gles_abi::destination_alpha:
+            return broadcast(destination[3]);
+        case gles_abi::one_minus_destination_alpha:
+            return broadcast(1.0F - destination[3]);
+        case gles_abi::destination_color:
+            return destination;
+        case gles_abi::one_minus_destination_color:
+            return inverse(destination);
+        case 0x8001U:
+            return constant;
+        case 0x8002U:
+            return inverse(constant);
+        case 0x8003U:
+            return broadcast(constant[3]);
+        case 0x8004U:
+            return broadcast(1.0F - constant[3]);
+        case gles_abi::source_alpha_saturate: {
+            const auto rgb = std::min(source[3], 1.0F - destination[3]);
+            return Color { rgb, rgb, rgb, 1.0F };
+        }
+        default:
+            return std::nullopt;
+        }
     }
 
-    std::uint32_t premultiplied_source_over(
-        std::uint32_t source, std::uint32_t destination)
+    std::uint32_t blend_pixel(const GlesRasterState& state,
+        std::uint32_t source_pixel, std::uint32_t destination_pixel)
     {
-        const auto source_alpha = (source >> 24U) & 0xffU;
-        const auto inverse = 255U - source_alpha;
-        const auto blend_channel = [&](std::uint32_t shift) {
-            return std::min(
-                255U, ((source >> shift) & 0xffU) +
-                          ((((destination >> shift) & 0xffU) * inverse + 127U) /
-                              255U));
-        };
-        const auto destination_alpha = (destination >> 24U) & 0xffU;
-        const auto alpha = std::min(
-            255U, source_alpha + (destination_alpha * inverse + 127U) / 255U);
-        return (alpha << 24U) | (blend_channel(16U) << 16U) |
-               (blend_channel(8U) << 8U) | blend_channel(0U);
+        const auto source = unpack_color(source_pixel);
+        const auto destination = unpack_color(destination_pixel);
+        auto source_factor = blend_factor(
+            state.blend_source, source, destination, state.blend_color);
+        auto destination_factor = blend_factor(
+            state.blend_destination, source, destination, state.blend_color);
+        if (!source_factor || !destination_factor)
+            return source_pixel;
+        // Composited premultiplied targets retain coverage when drawing
+        // straight-alpha source-over content into their backing image.
+        if (state.blend_alpha) {
+            const auto src = blend_factor((*state.blend_alpha)[0], source,
+                destination, state.blend_color);
+            const auto dst = blend_factor((*state.blend_alpha)[1], source,
+                destination, state.blend_color);
+            if (!src || !dst)
+                return source_pixel;
+            (*source_factor)[3] = (*src)[3];
+            (*destination_factor)[3] = (*dst)[3];
+        } else if (state.render_target_premultiplied &&
+                   state.blend_equation_rgb == gles_abi::func_add &&
+                   state.blend_equation_alpha == gles_abi::func_add &&
+                   state.blend_source == gles_abi::source_alpha &&
+                   state.blend_destination == gles_abi::one_minus_source_alpha)
+            (*source_factor)[3] = 1.0F;
+        Color result;
+        for (std::size_t channel = 0; channel < result.size(); ++channel) {
+            const auto equation = channel == 3U ? state.blend_equation_alpha
+                                                : state.blend_equation_rgb;
+            const auto src = source[channel] * (*source_factor)[channel];
+            const auto dst =
+                destination[channel] * (*destination_factor)[channel];
+            switch (equation) {
+            case gles_abi::func_subtract:
+                result[channel] = src - dst;
+                break;
+            case gles_abi::func_reverse_subtract:
+                result[channel] = dst - src;
+                break;
+            default:
+                result[channel] = src + dst;
+                break;
+            }
+        }
+        return pack_color(result);
     }
 
     std::uint32_t apply_color_mask(std::uint32_t source,
@@ -281,29 +387,46 @@ namespace {
         return result;
     }
 
-    std::uint32_t apply_fragment_operation(GlesFragmentOperation operation,
+    Color color_dodge(const Color& source, const Color& destination)
+    {
+        Color result { };
+        for (std::size_t component = 0; component < 3U; ++component) {
+            const auto denominator = source[3] - source[component];
+            const auto blend = denominator >= 0.005F
+                                   ? destination[component] * source[3] *
+                                         source[3] /
+                                         std::max(denominator, 0.005F)
+                                   : source[3];
+            result[component] =
+                destination[component] * (1.0F - source[3]) +
+                source[component] * (1.0F - destination[3]) + blend;
+        }
+        result[3] = destination[3] * (1.0F - source[3]) +
+                    source[3] * (1.0F - destination[3]) +
+                    destination[3] * source[3];
+        for (std::size_t component = 0; component < 3U; ++component)
+            result[component] = std::min(result[component], result[3]);
+        return result;
+    }
+
+    std::uint32_t apply_fragment_operation(const GlesRasterState& state,
         std::uint32_t source_pixel, std::uint32_t destination_pixel)
     {
-        const auto source = unpack_color(source_pixel);
-        const auto destination = unpack_color(destination_pixel);
+        auto operation = state.fragment_operation;
+        auto source = unpack_color(source_pixel);
+        auto destination = unpack_color(destination_pixel);
+        if (operation == GlesFragmentOperation::ColorDodgeThenInverseLuminance) {
+            Color tinted;
+            for (std::size_t i = 0; i < 4; ++i) {
+                tinted[i] = source[i] * state.texture_units[0].environment.color[i];
+                source[i] *= state.texture_units[1].environment.color[i];
+            }
+            destination = color_dodge(tinted, destination);
+            operation = GlesFragmentOperation::InverseLuminanceSourceOver;
+        }
         Color result { };
         if (operation == GlesFragmentOperation::ColorDodge) {
-            for (std::size_t component = 0; component < 3U; ++component) {
-                const auto denominator = source[3] - source[component];
-                const auto blend = denominator >= 0.005F
-                                       ? destination[component] * source[3] *
-                                             source[3] /
-                                             std::max(denominator, 0.005F)
-                                       : source[3];
-                result[component] =
-                    destination[component] * (1.0F - source[3]) +
-                    source[component] * (1.0F - destination[3]) + blend;
-            }
-            result[3] = destination[3] * (1.0F - source[3]) +
-                        source[3] * (1.0F - destination[3]) +
-                        destination[3] * source[3];
-            for (std::size_t component = 0; component < 3U; ++component)
-                result[component] = std::min(result[component], result[3]);
+            result = color_dodge(source, destination);
         } else if (operation == GlesFragmentOperation::ColorBurn) {
             result[3] = destination[3] * (1.0F - source[3]) +
                         source[3] * (1.0F - destination[3]) +
@@ -453,7 +576,7 @@ namespace {
         if (!std::isfinite(s) || !std::isfinite(t))
             return 0xffffffffU;
         const auto sampling = GlesSamplerState::from_parameters(
-            texture->parameters, unit.rectangle);
+            *texture, unit.rectangle);
         const auto coordinate = [](float value, std::uint32_t dimension,
                                     std::uint32_t wrap, bool rectangle) {
             if (rectangle)
@@ -521,15 +644,68 @@ namespace {
         return pack_color(result);
     }
 
+    bool stencil_passes(const GlesRasterState& state, bool front,
+        bool depth_pass, std::uint8_t& stored)
+    {
+        const auto reference = static_cast<std::uint32_t>(
+            front ? state.stencil_ref_front : state.stencil_ref_back);
+        const auto mask = front ? state.stencil_value_mask_front
+                                : state.stencil_value_mask_back;
+        const auto write_mask = front ? state.stencil_writemask_front
+                                      : state.stencil_writemask_back;
+        const auto pass = comparison_passes(
+            front ? state.stencil_func_front : state.stencil_func_back,
+            static_cast<float>(reference & mask),
+            static_cast<float>(stored & mask));
+        const auto op =
+            !pass ? (front ? state.stencil_fail_front : state.stencil_fail_back)
+            : !depth_pass
+                ? (front ? state.stencil_zfail_front : state.stencil_zfail_back)
+                : (front ? state.stencil_zpass_front
+                         : state.stencil_zpass_back);
+        std::uint32_t value = stored;
+        switch (op) {
+        case gles_abi::zero:
+            value = 0;
+            break;
+        case 0x1e01U:
+            value = reference;
+            break;
+        case 0x1e02U:
+            value = std::min(255U, value + 1U);
+            break;
+        case 0x1e03U:
+            value = value ? value - 1U : 0U;
+            break;
+        case 0x150aU:
+            value = ~value;
+            break;
+        case 0x8507U:
+            ++value;
+            break;
+        case 0x8508U:
+            --value;
+            break;
+        default:
+            break;
+        }
+        stored = static_cast<std::uint8_t>(
+            (stored & ~write_mask) | (value & write_mask));
+        return pass;
+    }
+
     void draw_triangle(DisplayFrame& frame,
         const std::array<ScreenVertex, 3>& triangle,
-        const GlesRasterState& state,
+        const GlesRasterState& state, std::span<float> depth_buffer,
+        std::span<std::uint8_t> stencil_buffer, bool front_only,
         const DisplayFrame* render_target_snapshot)
     {
         const auto area =
             edge(triangle[0], triangle[1], triangle[2].x, triangle[2].y);
         if (std::abs(area) < 1.0e-6F)
             return;
+        const auto alpha_reference =
+            std::round(state.alpha_test.reference * 255.0F);
         const auto facing_area =
             state.render_target_inverted_vertical ? -area : area;
         const auto front_facing =
@@ -637,6 +813,32 @@ namespace {
                                        triangle[2].inverse_w * w2;
                 if (!std::isfinite(inverse_w) || std::abs(inverse_w) <= 1.0e-6F)
                     continue;
+                float depth { };
+                float* stored_depth = nullptr;
+                bool depth_pass = true;
+                if (!depth_buffer.empty()) {
+                    // Interpolate normalized depth in screen space. Clip before
+                    // mapping it into a possibly reversed or collapsed range.
+                    const auto base = triangle[2].depth;
+                    depth = base + (triangle[0].depth - base) * w0 +
+                            (triangle[1].depth - base) * w1;
+                    if (!(depth >= 0.0F && depth <= 1.0F))
+                        continue;
+                    depth = std::lerp(
+                        state.depth.range_near, state.depth.range_far, depth);
+                    // The color target may be inverted independently of the
+                    // bound depth attachment's guest-coordinate storage.
+                    const auto guest_y = state.render_target_inverted_vertical
+                        ? static_cast<std::uint32_t>(y)
+                        : frame.height - 1U - static_cast<std::uint32_t>(y);
+                    stored_depth = &depth_buffer[
+                        static_cast<std::size_t>(guest_y) * frame.width +
+                        static_cast<std::size_t>(x)];
+                    depth_pass = comparison_passes(
+                        state.depth.function, depth, *stored_depth);
+                    if (!depth_pass && stencil_buffer.empty())
+                        continue;
+                }
                 std::array<float, 4> color { };
                 for (std::size_t component = 0; component < color.size();
                     ++component) {
@@ -650,6 +852,8 @@ namespace {
                 }
                 const auto primary = modulate(0xffffffffU, color);
                 auto pixel = primary;
+                const auto offset = static_cast<std::size_t>(y) * frame.width +
+                                    static_cast<std::size_t>(x);
                 std::optional<std::uint32_t> operation_destination;
                 for (std::size_t unit_index = 0;
                     unit_index < state.texture_units.size(); ++unit_index) {
@@ -657,10 +861,7 @@ namespace {
                     if (!unit.enabled)
                         continue;
                     if (unit.framebuffer_fetch) {
-                        operation_destination =
-                            frame.pixels[static_cast<std::size_t>(y) *
-                                             frame.width +
-                                         x];
+                        operation_destination = frame.pixels[offset];
                         continue;
                     }
                     float texture_s { };
@@ -789,13 +990,33 @@ namespace {
                         operation_destination = sampled;
                     } else {
                         pixel = apply_texture_environment(
-                            unit.environment, sampled, primary, pixel);
+                            unit, sampled, primary, pixel);
                     }
                 }
                 if (operation_destination) {
-                    pixel = apply_fragment_operation(state.fragment_operation,
+                    pixel = apply_fragment_operation(state,
                         pixel, *operation_destination);
                 }
+                if (state.alpha_test.function != gles_abi::always &&
+                    !comparison_passes(state.alpha_test.function,
+                        static_cast<float>(pixel >> 24U), alpha_reference))
+                    continue;
+                if (!stencil_buffer.empty()) {
+                    const auto guest_row =
+                        state.render_target_inverted_vertical
+                            ? static_cast<std::uint32_t>(y)
+                            : frame.height - 1U - static_cast<std::uint32_t>(y);
+                    auto& stencil =
+                        stencil_buffer[static_cast<std::size_t>(guest_row) *
+                                           frame.width +
+                                       static_cast<std::uint32_t>(x)];
+                    if (!stencil_passes(state, front_only || front_facing,
+                            depth_pass, stencil) ||
+                        !depth_pass)
+                        continue;
+                }
+                if (stored_depth && state.depth.write)
+                    *stored_depth = depth;
                 // Blending already applies the source representation selected
                 // by its factors. Only a direct replacement needs conversion
                 // to the premultiplied render-target representation.
@@ -805,39 +1026,8 @@ namespace {
                     }) && state.filter.operation ==
                         GlesFilterProfile::Operation::None)
                     pixel = premultiply_argb(pixel);
-                const auto offset = static_cast<std::size_t>(y) * frame.width +
-                                    static_cast<std::size_t>(x);
-                if (state.blend_enabled &&
-                    state.blend_source == gles_abi::source_alpha &&
-                    state.blend_destination ==
-                        gles_abi::one_minus_source_alpha) {
-                    pixel = source_over(pixel, frame.pixels[offset]);
-                } else if (state.blend_enabled &&
-                           state.blend_source == gles_abi::one &&
-                           state.blend_destination ==
-                               gles_abi::one_minus_source_alpha) {
-                    pixel =
-                        premultiplied_source_over(pixel, frame.pixels[offset]);
-                } else if (state.blend_enabled &&
-                           state.blend_source == gles_abi::one &&
-                           state.blend_destination ==
-                               gles_abi::one_minus_source_color) {
-                    const auto source = unpack_color(pixel);
-                    const auto destination = unpack_color(frame.pixels[offset]);
-                    Color blended;
-                    for (std::size_t component = 0; component < 4U; ++component)
-                        blended[component] = source[component] +
-                            destination[component] * (1.0F - source[component]);
-                    pixel = pack_color(blended);
-                } else if (state.blend_enabled &&
-                           state.blend_source == gles_abi::zero &&
-                           state.blend_destination == gles_abi::source_alpha) {
-                    const auto source_alpha = unpack_color(pixel)[3];
-                    auto destination = unpack_color(frame.pixels[offset]);
-                    for (auto& component : destination)
-                        component *= source_alpha;
-                    pixel = pack_color(destination);
-                }
+                if (state.blend_enabled)
+                    pixel = blend_pixel(state, pixel, frame.pixels[offset]);
                 frame.pixels[offset] = apply_color_mask(
                     pixel, frame.pixels[offset], state.color_mask);
             }
@@ -894,7 +1084,8 @@ void clear_gles_frame(DisplayFrame& frame, std::uint32_t color,
 
 bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
     std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-    const GlesRasterState& state)
+    const GlesRasterState& state, std::span<float> depth_buffer,
+    std::span<std::uint8_t> stencil_buffer)
 {
     if (state.viewport_width == 0 || state.viewport_height == 0) {
         return false;
@@ -904,6 +1095,14 @@ bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
             static_cast<std::size_t>(frame.width) * frame.height) {
         return false;
     }
+    if (!state.stencil_test || !state.stencil_identity)
+        stencil_buffer = { };
+    else if (stencil_buffer.size() != frame.pixels.size())
+        return false;
+    if (!state.depth.attachment || !state.depth.test)
+        depth_buffer = { };
+    else if (depth_buffer.size() != frame.pixels.size())
+        return false;
     const auto primitive =
         GlesPrimitiveAssembler::assemble(vertices, mode, state);
     if (!primitive)
@@ -927,6 +1126,7 @@ bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
         const auto inverse_w = 1.0F / vertex.position[3];
         const auto ndc_x = vertex.position[0] * inverse_w;
         const auto ndc_y = vertex.position[1] * inverse_w;
+        const auto depth = vertex.position[2] * inverse_w * 0.5F + 0.5F;
         const auto window_x =
             static_cast<float>(state.viewport_x) +
             (ndc_x * 0.5F + 0.5F) * static_cast<float>(state.viewport_width);
@@ -936,11 +1136,12 @@ bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
         const auto host_y = state.render_target_inverted_vertical
                                 ? window_y
                                 : static_cast<float>(frame.height) - window_y;
-        screen.push_back(ScreenVertex { window_x, host_y, inverse_w,
+        screen.push_back(ScreenVertex { window_x, host_y, depth, inverse_w,
             vertex.color, vertex.texture, vertex.projected_texture });
     }
     const auto emit = [&](std::size_t a, std::size_t b, std::size_t c) {
         draw_triangle(frame, { screen[a], screen[b], screen[c] }, raster_state,
+            depth_buffer, stencil_buffer, primitive->ignores_culling(),
             render_target_snapshot ? &*render_target_snapshot : nullptr);
     };
     if (primitive->mode() == gles_abi::triangles) {

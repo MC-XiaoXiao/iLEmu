@@ -304,7 +304,8 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
 Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
     std::filesystem::path rootfs,
     std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
-    const DeviceModel& device, const hfs::VolumeLayout* volumes)
+    const DeviceModel& device, const hfs::VolumeLayout* volumes,
+    HostNetworkPolicy network_policy)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::filesystem::canonical(std::move(rootfs)) }
@@ -316,6 +317,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
     , shared_state_ { std::move(shared_state) }
     , process_ { std::make_unique<ProcessContext>(std::move(process)) }
     , namespace_ { shared_state_->mach_namespaces }
+    , network_policy_ { network_policy }
 {
     std::lock_guard lock { shared_state_->mach_mutex };
     if (shared_state_->device_product_type.empty()) {
@@ -334,11 +336,13 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_.processor.model);
         kernel_iokit::publish_firmware_device_tree_locked(*shared_state_, rootfs_);
-        // The N51 exposes the shared virtual en0 even with host sockets isolated.
-        shared_state_->wifi_service_available = device_.identity.board_config == "N51AP";
-        if (shared_state_->wifi_service_available && !shared_state_->arm64_wifi_state)
+        if (device_.identity.board_config == "N51AP") {
             shared_state_->arm64_wifi_state =
-                kernel_network::create_arm64_wifi_radio(HostNetworkPolicy::Isolated);
+                kernel_network::create_arm64_wifi_radio(network_policy_);
+            shared_state_->wifi_service_available = shared_state_->arm64_wifi_state != nullptr;
+        }
+        if (network_policy_ == HostNetworkPolicy::Disabled)
+            shared_state_->network_interfaces.erase("en0");
     }
     // XNU initializes the parentless task's itk_bootstrap with IP_NULL.
     // launchd publishes the bootstrap send right its children inherit.
@@ -828,7 +832,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             const auto found =
                 shared_state_->unix_socket_nodes.find(host_path.generic_string());
             if (found != shared_state_->unix_socket_nodes.end())
-                socket_node = found->second;
+                socket_node.emplace(found->second);
         }
         if (socket_node) {
             status.st_mode = S_IFSOCK | socket_node->mode();

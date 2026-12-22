@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "event_poll_index.hpp"
+#include "native_process_runtime.hpp"
+#include "guest_host_continuation.hpp"
+#include "foundation/cpu.hpp"
+#include "foundation/output.hpp"
+#include "kernel/darwin_abi.hpp"
+#include "kernel/kernel.hpp"
+#include "mach/xnu_scheduler.hpp"
+
+#include <cassert>
+#include <fcntl.h>
+#include <sstream>
+#include <thread>
+
+using namespace ilemu;
+
+static void check_reservation(Output& output, CompatibilityKernel& kernel)
+{
+    runtime_detail::NativeProcessRuntime native(output, 1);
+    XnuScheduler scheduler;
+    const XnuThreadId id { 1, 0 };
+    assert(scheduler.register_thread(id));
+    const auto quantum = scheduler.info(id)->remaining_quantum;
+    for (int retry = 0; retry < 2; ++retry) {
+        const auto slice = scheduler.reserve_native_slice(0, id);
+        assert(slice && scheduler.native_slice_pending(*slice));
+        assert(native.defer_for_panel(scheduler, *slice, true));
+        assert(!scheduler.activate_native_slice(*slice));
+        assert(!scheduler.complete_slice(id, 0, XnuSliceCompletion::Continue));
+        assert(scheduler.info(id)->remaining_quantum == quantum);
+        assert(scheduler.peek_next_for_processor(0) == id);
+    }
+    const auto next = scheduler.reserve_native_slice(0, id);
+    assert(next && !native.defer_for_panel(scheduler, *next, true));
+    assert(scheduler.activate_native_slice(*next));
+    GuestDispatchObservation hint {};
+    hint.input_target_thread = id;
+    GuestHostContinuation continuation(kernel, scheduler, id, false);
+    continuation.peer_runnable = [&] { return native.has_runnable_peer(scheduler, hint); };
+    assert(!continuation.peer_runnable());
+    const XnuThreadId peer { 1, 1 };
+    assert(scheduler.register_thread(peer));
+    assert(!continuation.peer_runnable());
+    hint.realtime_receiver_thread = peer;
+    hint.realtime_notification_pending = true;
+    assert(continuation.peer_runnable());
+    hint.realtime_notification_pending = false;
+    assert(!continuation.peer_runnable());
+    hint.input_target_thread = peer;
+    assert(continuation.peer_runnable());
+    hint.input_target_thread.reset();
+    hint.ipc_dependency_thread = peer;
+    assert(continuation.peer_runnable());
+    assert(continuation.eligible());
+    assert(continuation.peer_deadline_);
+    continuation.peer_deadline_ = std::chrono::steady_clock::now();
+    assert(!continuation.eligible());
+    assert(scheduler.suspend_thread(peer));
+    assert(!continuation.peer_runnable());
+    execution::GuestCooperationSignal input;
+    const Cpu::SerialInput sample { &input, input.generation() };
+    Cpu::serial_input = &sample;
+    assert(continuation.eligible());
+    input.notify();
+    assert(!continuation.eligible());
+    Cpu::serial_input = nullptr;
+    assert(scheduler.complete_slice(id, 1, XnuSliceCompletion::Continue));
+    assert(scheduler.info(id)->remaining_quantum == quantum - 1);
+}
+
+int main()
+{
+    using Gate = EventPollGate;
+    using Policy = UserlandHleRegistry::RoutinePolicy;
+    std::ostringstream log;
+    Output output(log);
+    auto memory = std::make_unique<AddressSpace>();
+    Dynarmic::ExclusiveMonitor monitor { 1 };
+    Cpu cpu(0, *memory, monitor);
+    auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
+        std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
+        LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
+    check_reservation(output, *kernel);
+    auto& state = *kernel->shared_state_;
+    auto dirty = std::make_shared<Gate::DirtySet>();
+    kernel->set_native_thread_execution(true);
+    kernel->attach_event_poll_signal(dirty);
+    constexpr std::size_t slot = 67;
+    kernel->set_event_poll_slot(slot);
+    assert(kernel->userland_hle_.routine_policy() == Policy::PreferFirmware);
+    assert(!kernel->opengles_hle_.jit_draws_);
+    runtime_detail::EventPollIndex index;
+    auto epoch = kernel->poll_epoch();
+    const auto drain = [&] {
+        const auto next = kernel->poll_epoch();
+        index.begin(*dirty, false, next.io != epoch.io, next.hid != epoch.hid,
+            next.file != epoch.file, next.vnode != epoch.vnode,
+            next.process != epoch.process, next.fsevents != epoch.fsevents);
+        epoch = next;
+        return index.next();
+    };
+    const auto empty = Gate::DirtySet::capacity;
+    auto& gate = kernel->poll_gate_;
+    // Force a producer between the beginning and CAS of a negative observation.
+    gate.begin();
+    std::thread([&] { kernel->invalidate_event_poll(); }).join();
+    gate.publish(Gate::never, Gate::no_probe, 0);
+    assert(gate.due(0, 0) && gate.interested(Gate::File));
+    assert(drain() == slot && drain() == empty);
+
+    // A stale shared snapshot must be replaced even on a local cache hit.
+    auto shared = kernel->shared_timer_deadline_snapshot();
+    state.note_kernel_event_transition();
+    const auto now = kernel->current_absolute_time();
+    state.process_interval_timers[kernel->process().pid].deadline = now + 1000;
+    kernel->note_local_device_timer_transition();
+    assert(kernel->service_sibling_devices_if_due(now, shared) == now + 1000);
+    assert(shared.generation == state.kernel_event_generation_snapshot());
+    state.process_interval_timers.clear();
+    kernel->note_local_device_timer_transition();
+    assert(!kernel->service_sibling_devices_if_due(now, shared));
+    assert(drain() == slot);
+
+    kernel->hid_event_system_hle_.begin_interactive(0);
+    assert(dirty->interactive_callbacks == 1);
+    kernel->hid_event_system_hle_.finish_interactive(0);
+    assert(dirty->interactive_callbacks == 0);
+    gate.note_wait();
+    assert(dirty->waits_pending.exchange(false));
+
+    auto pair = std::make_shared<SocketPairLifetime>(
+        darwin::socket::stream, state.io_object_generation);
+    IoObjectGeneration::Mask objects;
+    IoObjectGeneration::add_dependency(objects, pair->io_object_id);
+    state.io_object_generation->subscribe(kernel->io_subscription_, objects);
+    {
+        SocketPairOpenDescription endpoint(pair, 0);
+        assert(drain() == empty);
+    }
+    assert(drain() == slot);
+
+    std::vector<std::size_t> candidates;
+    const auto poll = [&] {
+        kernel->pending_event_poll_candidates(candidates,
+            CompatibilityKernel::PollMode::Indexed, false);
+        index.record(slot, gate);
+    };
+    constexpr unsigned port = 73;
+    PendingMachReceive receive {};
+    receive.receive_object = port;
+    receive.observed_queue_generation = state.mach_receive_generation_snapshot(port);
+    kernel->pending_mach_receives_.insert_or_assign(receive);
+    kernel->refresh_pending_event_processor_locked(0);
+    assert(drain() == slot);
+    poll();
+    assert(candidates.empty() && drain() == empty);
+    state.mach_queue_generation.note_enqueue(port);
+    assert(drain() == slot);
+    poll();
+    assert(candidates.size() == 1 && candidates.front() == 0);
+    kernel->pending_mach_receives_.clear();
+    kernel->refresh_pending_event_processor_locked(0);
+
+    // A finished head owned by another process keeps our AIO queued without
+    // starting a host worker. The owner must still subscribe to file wakes.
+    auto head = std::make_shared<FileIoOperation>();
+    head->owner = kernel->process().pid + 1;
+    head->error = darwin::error::io;
+    auto& queue = state.file_io;
+    bool woke = false;
+    kernel->set_host_file_completion_wake([&] { woke = true; }, true);
+    queue.push(head);
+    constexpr unsigned fd = 9, address = 0x1234;
+    const auto host_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(host_fd >= 0);
+    kernel->file_descriptors_[fd] = "/dev/null";
+    auto description = state.advisory_file_locks->open(1, host_fd);
+    kernel->regular_file_open_descriptions_[fd] = description;
+    auto op = std::make_shared<FileIoOperation>();
+    op->owner = kernel->process().pid;
+    op->description = description;
+    op->description_identifier = description->identifier();
+    op->synchronous = false;
+    kernel->aio_completions_[address] = { fd, op };
+    queue.push(op);
+    poll();
+    assert(gate.interested(Gate::File));
+    drain();
+    assert(drain() == empty);
+    queue.completion_wake()();
+    assert(woke && kernel->poll_epoch().file == epoch.file + 1);
+    assert(kernel->poll_epoch().io == epoch.io && drain() == slot);
+    kernel->pending_aio_suspends_[0].operations.push_back(op);
+    const auto timeout = kernel->current_absolute_time() + 100;
+    kernel->pending_aio_suspends_[0].deadline = timeout;
+    kernel->note_timer_deadline_transition();
+    assert(kernel->timer_deadline_snapshot({ 1, std::nullopt }).deadline == timeout);
+    assert(kernel->pending_io_mach_observation_current_locked(0, 0, nullptr));
+    assert(!kernel->deliver_pending_aio_suspend(cpu));
+    cpu.registers()[0] = fd;
+    cpu.registers()[1] = address;
+    kernel->dispatch_bsd_aio(cpu, darwin::syscall::aio_cancel);
+    assert(op->committed && kernel->poll_epoch().file == epoch.file + 1);
+    assert(kernel->poll_epoch().io == epoch.io && drain() == slot);
+    assert(kernel->deliver_pending_aio_suspend(cpu));
+    queue.pop();
+    head->owner = kernel->process().pid;
+    queue.push(head);
+    kernel->service_file_io();
+    assert(head->committed && kernel->poll_epoch().file == epoch.file + 1);
+    assert(drain() == slot);
+
+    // A separate negative process knote must wake even without descriptor interest.
+    Gate watcher;
+    watcher.begin();
+    watcher.publish(Gate::never, Gate::no_probe, Gate::Process);
+    index.record(1, watcher);
+    kernel->exit_process(0);
+    assert(kernel->poll_epoch().process == epoch.process + 1);
+    assert(drain() == 1 && index.next() == slot);
+}

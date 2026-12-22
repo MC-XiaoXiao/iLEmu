@@ -19,6 +19,7 @@
 #include "foundation/scene_coordinator.hpp"
 #include "foundation/userland_hle.hpp"
 #include "kernel/graphics_services_input_abi.hpp"
+#include "kernel/graphics_services_keyboard.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "mach/mig_wire_abi.hpp"
@@ -83,6 +84,18 @@ namespace {
         return KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
     }
 
+    HidEventQueue::KeyboardInput hid_button(
+        const SystemButtonInput& input, bool native_queues)
+    {
+        // The session callback translates Telephony/Hold to the built-in
+        // Sleep/Wake button and Consumer/Power to a silent keyboard lock.
+        // Native event queues expect Consumer/Power for the physical button.
+        if (input.button == SystemButton::Lock && !native_queues)
+            return { 0x0bU, 0x23U, input.phase == SystemButtonPhase::Down };
+
+        return hid_button_input(input);
+    }
+
     void clear_springboard_enqueued_gesture_locked(KernelSharedState& state)
     {
         state.springboard_enqueued_active_touch_begin_sequence = 0U;
@@ -97,11 +110,13 @@ namespace {
         std::uint32_t destination, std::uint64_t timestamp,
         std::uint32_t event_type, std::uint64_t input_sequence,
         KernelSharedState::MachMessage::GraphicsInputKind input_kind,
-        KernelSharedState::GraphicsInputAbi abi)
+        KernelSharedState::GraphicsInputAbi abi,
+        std::span<const std::byte> event_info = { })
     {
         const auto& profile = GraphicsServicesInputAbi::for_abi(abi);
         const auto simple_event_message_size =
-            darwin::mig_wire::message_header_size + profile.event_record_size;
+            darwin::mig_wire::message_header_size + profile.event_record_size +
+            event_info.size();
         KernelSharedState::MachMessage message;
         message.bytes.resize(simple_event_message_size, std::byte { 0 });
         message.destination = destination;
@@ -123,6 +138,12 @@ namespace {
             static_cast<std::uint32_t>(timestamp));
         write_word(message.bytes, record + profile.record_timestamp_offset + 4,
             static_cast<std::uint32_t>(timestamp >> 32U));
+        write_word(message.bytes, record + profile.record_info_size_offset,
+            static_cast<std::uint32_t>(event_info.size()));
+        for (std::size_t index = 0; index < event_info.size(); ++index) {
+            message.bytes[record + profile.event_record_size + index] =
+                event_info[index];
+        }
         return message;
     }
 
@@ -161,9 +182,41 @@ namespace {
     {
         const auto abi =
             graphics_input_abi_for_object_locked(state, destination);
+        const auto& profile = GraphicsServicesInputAbi::for_abi(abi);
+        std::array<std::byte, sizeof(std::uint64_t)> idle_duration { };
+        const auto event_info_size =
+            event_type == profile.idle_duration_reset_event_type
+                ? std::min(profile.idle_duration_reset_info_size,
+                      idle_duration.size())
+                : 0U;
+        const auto event_info = std::span<const std::byte> {
+            idle_duration.data(), event_info_size };
         state.enqueue_mach_message_locked(destination,
             make_simple_event_message(destination, state.clock.now(),
-                event_type, input_sequence, input_kind, abi));
+                event_type, input_sequence, input_kind, abi, event_info));
+    }
+
+    void queue_text_idle_reset_locked(
+        KernelSharedState& state, std::uint64_t input_sequence)
+    {
+        const auto service = state.bootstrap_service_objects.find(
+            std::string { system_event_service });
+        const auto destination =
+            service == state.bootstrap_service_objects.end() ? 0U
+                                                             : service->second;
+        const auto abi = system_graphics_input_abi_locked(state, destination);
+        const auto event_type = GraphicsServicesInputAbi::for_abi(abi)
+                                    .idle_duration_reset_event_type;
+        constexpr auto input_kind =
+            KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
+        if (service == state.bootstrap_service_objects.end()) {
+            state.pending_graphics_system_events.push_back(
+                KernelSharedState::PendingGraphicsSystemEvent {
+                    event_type, input_sequence, input_kind });
+            return;
+        }
+        queue_simple_event_locked(
+            state, service->second, event_type, input_sequence, input_kind);
     }
 
     bool object_owned_by_process_locked(const KernelSharedState& state,
@@ -261,6 +314,41 @@ namespace {
             return std::nullopt;
         state.application_event_objects_by_process[process_id] = *candidate;
         return *candidate;
+    }
+
+    std::optional<std::uint32_t> text_event_object_locked(
+        KernelSharedState& state, SceneCoordinator* scenes)
+    {
+        if (springboard_alert_owns_input_locked(state) ||
+            state.active_application_event_object == 0U ||
+            state.application_touch_suspended) {
+            return std::nullopt;
+        }
+        const auto port = state.mach_port_objects.lookup(
+            state.active_application_event_object);
+        if (!port)
+            return std::nullopt;
+        const auto process = state.processes.find(port->receive_owner);
+        if (process == state.processes.end() || process->second.exited ||
+            !is_application_executable_path(process->second.executable_path)) {
+            state.active_application_event_object = 0U;
+            state.application_touch_suspended = false;
+            return std::nullopt;
+        }
+        if (scenes) {
+            const auto scene = scenes->client_scene(port->receive_owner);
+            // Some early firmware flattens the App into a SpringBoard-owned
+            // presentation without publishing a ClientScene for the App. The
+            // active event port and foreground route above are still
+            // authoritative in that case. An explicitly published non-active
+            // scene remains a hard rejection so a stale route cannot cross a
+            // lifecycle boundary.
+            if (scene && scene->state != ClientSceneState::Active)
+                return std::nullopt;
+        }
+        state.application_event_objects_by_process[port->receive_owner] =
+            state.active_application_event_object;
+        return state.active_application_event_object;
     }
 
     std::uint64_t allocate_application_launch_token_locked(
@@ -1343,7 +1431,6 @@ void record_springboard_lock_state(KernelSharedState& state, bool active)
     std::lock_guard lock { state.mach_mutex };
     state.springboard_lock_screen_active = active;
     if (!active) {
-        const auto period = iokit_abi::display_vsync::period_absolute_time;
         const auto now = state.clock.now();
         for (auto& [connection_object, registration] :
             state.iokit_display_vsync) {
@@ -1360,7 +1447,7 @@ void record_springboard_lock_state(KernelSharedState& state, bool active)
             registration.enabled = true;
             if (!registration.next_deadline ||
                 *registration.next_deadline <= now) {
-                registration.next_deadline = now - now % period + period;
+                registration.next_deadline = state.next_panel_pulse(now);
             }
             kernel_iokit::display::index_vsync_deadline_locked(
                 state, connection_object);
@@ -1436,6 +1523,48 @@ std::optional<std::uint32_t> event_type(std::span<const std::byte> message)
     return read_word(message, event_type_offset);
 }
 
+bool forwarded_touch_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& message,
+    std::uint32_t destination, std::uint32_t receiver)
+{
+    constexpr std::uint32_t hand_event = 3001;
+    if (!destination || destination != state.active_application_event_object ||
+        state.application_touch_suspended || !message.sender_pid ||
+        message.sender_pid == receiver || message.graphics_input_sequence != 0U ||
+        event_type(message.bytes) != hand_event)
+        return false;
+
+    const auto route = state.application_event_objects_by_process.find(receiver);
+    const auto service = state.bootstrap_service_objects.find(
+        std::string { system_event_service });
+    if (route == state.application_event_objects_by_process.end() ||
+        route->second != destination ||
+        service == state.bootstrap_service_objects.end() ||
+        !object_owned_by_process_locked(state, destination, receiver) ||
+        !object_owned_by_process_locked(state, service->second, message.sender_pid))
+        return false;
+
+    const auto sender = state.processes.find(message.sender_pid);
+    const auto application = state.processes.find(receiver);
+    if (sender == state.processes.end() || sender->second.exited ||
+        application == state.processes.end() || application->second.exited)
+        return false;
+
+    // The hand record must contain at least one complete path. The receiver's
+    // detected ABI determines the sizes of all three variable wire layouts.
+    constexpr auto header = darwin::mig_wire::message_header_size;
+    const auto& abi = GraphicsServicesInputAbi::for_abi(
+        application->second.graphics_input_abi);
+    const auto base = header + abi.event_record_size;
+    if (!abi.path_info_size ||
+        message.bytes.size() < base + abi.hand_info_size + abi.path_info_size ||
+        read_word(message.bytes, darwin::mig_wire::header_size_offset) != message.bytes.size())
+        return false;
+    const auto info_size = message.bytes.size() - base;
+    return info_size == read_word(message.bytes, header + abi.record_info_size_offset) &&
+           (info_size - abi.hand_info_size) % abi.path_info_size == 0;
+}
+
 void record_bootstrap_lookup_locked(KernelSharedState& state,
     std::uint32_t reply_object, std::string_view service_name,
     std::uint32_t requester_process_id)
@@ -1477,6 +1606,8 @@ void record_bootstrap_registration_locked(
     ++generation;
     if (generation == 0U)
         generation = 1U;
+    if (state.io_object_generation)
+        state.note_io_event_transition();
 }
 
 ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
@@ -1623,6 +1754,63 @@ ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
         service_name };
 }
 
+bool enqueue_text(
+    KernelSharedState& state, std::string_view utf8, SceneCoordinator* scenes)
+{
+    std::lock_guard lock { state.mach_mutex };
+    // Legacy applications expose a direct event port. Otherwise the native
+    // event server owns frontmost routing (including alerts and lock policy).
+    const auto text_object = text_event_object_locked(state, scenes);
+    const auto system = state.bootstrap_service_objects.find(
+        std::string { system_event_service });
+    const auto workspace =
+        state.bootstrap_service_objects.find("PurpleWorkspacePort");
+    const auto native_workspace = !text_object &&
+        system == state.bootstrap_service_objects.end() &&
+        workspace != state.bootstrap_service_objects.end();
+    const auto destination = text_object ? *text_object
+        : system != state.bootstrap_service_objects.end() ? system->second
+        : native_workspace ? workspace->second : 0U;
+    if (destination == 0U)
+        return false;
+    const auto port = state.mach_port_objects.lookup(destination);
+    if (!port)
+        return false;
+    const auto process = state.processes.find(port->receive_owner);
+    if (process == state.processes.end() || process->second.exited)
+        return false;
+    const auto keyboard_profile = process->second.keyboard_wire_profile;
+    const auto payloads =
+        GraphicsServicesKeyboard::encode(utf8, keyboard_profile);
+    if (!payloads)
+        return false;
+    const auto abi = keyboard_profile == KeyboardWireProfile::ScalarCompact
+                         ? KernelSharedState::GraphicsInputAbi::Darwin9_0
+                         : KernelSharedState::GraphicsInputAbi::Darwin11_0;
+    const auto sequence = state.allocate_physical_input_sequence_locked();
+    // This is committed text, not a held hardware key. UIKit's synthetic
+    // character path consumes both phases, so a release would type it twice.
+    for (const auto& payload : *payloads) {
+        state.enqueue_mach_message_locked(destination,
+            make_simple_event_message(destination, state.clock.now(),
+                10U | (!text_object ? 0x20000U : 0U), sequence,
+                KernelSharedState::MachMessage::GraphicsInputKind::None, abi,
+                payload));
+    }
+    if (native_workspace) {
+        state.enqueue_mach_message_locked(destination,
+            make_simple_event_message(destination, state.clock.now(),
+                GraphicsServicesInputAbi::for_abi(abi)
+                    .idle_duration_reset_event_type,
+                sequence,
+                KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem,
+                abi));
+    } else {
+        queue_text_idle_reset_locked(state, sequence);
+    }
+    return true;
+}
+
 EnqueueResult enqueue_system_button(KernelSharedState& state,
     const SystemButtonInput& input, std::uint64_t* input_sequence)
 {
@@ -1644,8 +1832,8 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     // Native event-system clients own hardware controls even when firmware
     // also publishes the legacy GraphicsServices port.
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
-        state.hid_event_queue.enqueue({ hid_button_input(input),
-            state.clock.now(), 1U, { }, sequence })) {
+        state.hid_event_queue.enqueue({ hid_button(input, native_controls),
+            state.clock.now(), sequence })) {
         state.note_io_event_transition();
         return EnqueueResult::Queued;
     }
@@ -1670,31 +1858,6 @@ void record_lock_wake_request(KernelSharedState& state)
     if (state.springboard_lock_screen_active == false)
         return;
     state.springboard_unlock_touch_pending = true;
-}
-
-EnqueueResult enqueue_ringer_switch_change(
-    KernelSharedState& state, bool active)
-{
-    std::lock_guard lock { state.mach_mutex };
-    const auto input_sequence = state.allocate_physical_input_sequence_locked();
-    constexpr auto input_kind =
-        KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
-    const auto service = state.bootstrap_service_objects.find(
-        std::string { system_event_service });
-    const auto destination =
-        service == state.bootstrap_service_objects.end() ? 0U : service->second;
-    const auto& profile = GraphicsServicesInputAbi::for_abi(
-        system_graphics_input_abi_locked(state, destination));
-    const auto event_type = profile.ringer_switch_type(active);
-    if (service == state.bootstrap_service_objects.end()) {
-        state.pending_graphics_system_events.push_back(
-            KernelSharedState::PendingGraphicsSystemEvent {
-                event_type, input_sequence, input_kind });
-        return EnqueueResult::Deferred;
-    }
-    queue_simple_event_locked(
-        state, service->second, event_type, input_sequence, input_kind);
-    return EnqueueResult::Queued;
 }
 
 namespace {
@@ -1982,10 +2145,8 @@ namespace {
             std::find(process->second.arguments.begin(),
                 process->second.arguments.end(),
                 "--suspended") != process->second.arguments.end();
-        const auto timing_client =
-            process_has_display_timing_client_locked(state, process_id);
-        const auto resolved = resolve_flattened_display_scene_locked(
-            state, process_id, *attempt, requests_userspace_prewarm, scenes);
+        static_cast<void>(resolve_flattened_display_scene_locked(
+            state, process_id, *attempt, requests_userspace_prewarm, scenes));
         const auto resumes_locked_scene =
             attempt->phase ==
                 KernelSharedState::ApplicationLaunchPhase::Suspended &&

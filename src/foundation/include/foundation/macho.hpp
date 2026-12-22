@@ -60,6 +60,12 @@ struct MachSegment {
     std::vector<MachSection> sections;
 };
 
+struct MachEncryptionInfo {
+    std::uint32_t file_offset { };
+    std::uint32_t file_size { };
+    std::uint32_t crypt_id { };
+};
+
 struct MachDylibVersion {
     std::uint32_t current { };
     std::uint32_t compatibility { };
@@ -254,6 +260,12 @@ public:
     {
         return segments_;
     }
+    [[nodiscard]] const std::vector<MachEncryptionInfo>& encryption_info() const
+    {
+        return encryption_info_;
+    }
+    [[nodiscard]] const MachEncryptionInfo* encrypted_range() const;
+    void require_supported_encryption() const;
     [[nodiscard]] const std::vector<MachDylib>& dylibs() const
     {
         return dylibs_;
@@ -332,7 +344,7 @@ private:
     [[nodiscard]] std::span<const std::byte> byte_span() const noexcept;
 
     std::filesystem::path path_;
-    // Parsing owns one immutable byte snapshot. File-backed executable pages
+    // Parsing owns one immutable byte snapshot. File-backed read-only pages
     // share it so delayed faults cannot observe later in-place host writes.
     std::shared_ptr<const std::vector<std::byte>> bytes_;
     // Shared-cache images prefer a content-addressed, read-only mmap. Keeping
@@ -344,6 +356,7 @@ private:
     std::uint32_t file_type_ { };
     std::uint32_t flags_ { };
     std::uint32_t command_count_ { };
+    std::uint32_t load_slide_ { };
     ContentIdentity content_identity_;
     // The parser and the later lazy file-backed mapping must agree on the
     // opened vnode/file generation. If it changed, map_into copies this
@@ -352,6 +365,7 @@ private:
     std::optional<std::array<std::byte, 16>> uuid_;
     bool fat_container_ { };
     std::vector<MachSegment> segments_;
+    std::vector<MachEncryptionInfo> encryption_info_;
     std::vector<MachDylib> dylibs_;
     std::vector<MachSymbol> symbols_;
     std::vector<MachSymbolFileLocation> symbol_file_locations_;

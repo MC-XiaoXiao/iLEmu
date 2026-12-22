@@ -18,17 +18,16 @@ std::shared_ptr<GuestPageBacking> FilePageCache::intern_immutable_page(
         true, false, true };
     const std::scoped_lock lock { mutex_ };
     if (auto cached = find_page_locked(key)) {
-        if (std::equal(bytes.begin(), bytes.end(), cached->bytes.begin()))
+        if (std::equal(bytes.begin(), bytes.end(), cached->bytes().begin()))
             return cached;
         // A digest collision must never substitute different guest bytes.
         auto uncached = std::make_shared<GuestPageBacking>();
-        std::copy(bytes.begin(), bytes.end(), uncached->bytes.begin());
+        std::copy(bytes.begin(), bytes.end(), uncached->writable_bytes().begin());
         return uncached;
     }
     auto page = std::make_shared<GuestPageBacking>();
-    std::copy(bytes.begin(), bytes.end(), page->bytes.begin());
-    lru_.push_back(key);
-    pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
+    std::copy(bytes.begin(), bytes.end(), page->writable_bytes().begin());
+    insert_page_locked(key, page);
     evict_locked();
     return page;
 }
@@ -55,6 +54,7 @@ bool AddressSpace::copy_in_immutable_page(std::uint32_t address,
         return false;
     if (!page.backing)
         record_resident_page_locked();
+    note_canonical_page_change_locked(address);
     page.backing = std::move(backing);
     page.file_cached = true;
     page.copy_on_write_possible = true;

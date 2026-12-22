@@ -26,6 +26,7 @@ struct FileIoOperation {
     std::uint64_t writeback_revision { };
     std::optional<std::uint64_t> position;
     bool append { false };
+    bool read_only_host_call { false };
     std::uint32_t address { };
     std::vector<GuestReadVector> vectors;
     std::vector<std::byte> input;
@@ -56,15 +57,50 @@ struct FileIoOperation {
 // FIFO commit also orders append EOF selection and shared dup/fork cursors.
 class FileIoQueue {
 public:
+    // Bind before the first submission. Worker callbacks publish readiness and
+    // a host wake; the serial owner still performs every FIFO commit.
+    void set_completion_wake(std::function<void()> wake, bool reliable)
+    {
+        reliable_completion_wake_ = reliable && static_cast<bool>(wake);
+        completion_wake_ = std::move(wake);
+    }
+    [[nodiscard]] const std::function<void()>& completion_wake() const
+    {
+        return completion_wake_;
+    }
+    [[nodiscard]] bool requires_host_poll() const
+    {
+        return !reliable_completion_wake_ ||
+               (shared_file_writer_ && shared_file_writer_->pending());
+    }
     [[nodiscard]] bool admits(std::size_t size) const;
     void push(std::shared_ptr<FileIoOperation> operation);
     // Serialized callers can separate the FIFO mutation from worker start.
     void stage(std::shared_ptr<FileIoOperation> operation);
     void retire_front();
     [[nodiscard]] std::shared_ptr<FileIoOperation> front() const;
+    [[nodiscard]] std::shared_ptr<FileIoOperation> completed(
+        std::uint32_t owner) const;
     [[nodiscard]] bool empty() const
     {
         return operations_.empty() && admissions_.empty();
+    }
+    [[nodiscard]] bool abandoned_head() const
+    {
+        return (!operations_.empty() && operations_.front()->abandoned) ||
+               (!admissions_.empty() && admissions_.front()->abandoned);
+    }
+    // An admission, inline failure or start deferred by writeback may have
+    // no worker wake left. Do not sleep behind a negative poll in that case.
+    [[nodiscard]] bool needs_service(std::uint32_t owner) const
+    {
+        if (admissible(owner))
+            return true;
+        if (operations_.empty())
+            return false;
+        const auto& head = *operations_.front();
+        return (head.abandoned || head.owner == owner) &&
+            (head.ready() || (!head.request && !head.sync_request && !head.host_work));
     }
     [[nodiscard]] bool can_submit(std::size_t size) const
     {
@@ -75,6 +111,8 @@ public:
         admissions_.push_back(std::move(operation));
     }
     [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
+    [[nodiscard]] std::shared_ptr<FileIoOperation> admissible(
+        std::uint32_t owner) const;
     void retire_admission() { admissions_.pop_front(); }
     // Admissions carry no issued host work and can be freed on image exit.
     void prune_abandoned_admissions()
@@ -109,6 +147,8 @@ public:
 
 private:
     void start();
+    std::function<void()> completion_wake_;
+    bool reliable_completion_wake_ { };
     static constexpr std::size_t maximum_operations = 64;
     static constexpr std::size_t maximum_bytes = 64U * 1024U * 1024U;
     std::size_t bytes_ { };

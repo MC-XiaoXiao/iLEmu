@@ -25,7 +25,11 @@ namespace ilemu::hfs {
 
 inline constexpr std::string_view resource_sidecar_suffix { ".ilemu-rsrc" };
 inline constexpr std::uint32_t allocation_block_size = 4096;
-inline constexpr std::uint32_t filesystem_identifier = 1;
+// dev_t uses the same virtual disk major as /dev/disk0sN. A mounted HFS
+// filesystem's fsid is { device_number, filesystem_type } on both ARM ABIs.
+inline constexpr std::uint32_t disk_device_major = 14;
+inline constexpr std::uint32_t filesystem_identifier =
+    (disk_device_major << 24U) | 1U;
 
 namespace attribute {
     inline constexpr std::uint32_t common_name = 0x00000001U;
@@ -87,6 +91,7 @@ namespace attribute {
     inline constexpr std::uint32_t file_total_size = 0x00000002U;
     inline constexpr std::uint32_t file_allocation_size = 0x00000004U;
     inline constexpr std::uint32_t file_io_block_size = 0x00000008U;
+    inline constexpr std::uint32_t file_clump_size = 0x00000010U;
     inline constexpr std::uint32_t file_device_type = 0x00000020U;
     inline constexpr std::uint32_t file_data_length = 0x00000200U;
     inline constexpr std::uint32_t file_data_allocation_size = 0x00000400U;
@@ -121,6 +126,8 @@ struct Metadata {
     // external atomic save may copy a CNID xattr onto a different host inode.
     HostIdentity host_identity { };
     std::filesystem::path host_path;
+    std::uint32_t device_number { filesystem_identifier };
+    std::uint32_t filesystem_type { 17 };
     int host_descriptor { -1 }; // Borrowed for the duration of a VFS operation.
     Timestamp host_modification_time;
     Timestamp host_change_time;
@@ -194,6 +201,7 @@ struct VolumeMetadata {
     std::string name { "Heavenly1A543a.UserBundle" };
     std::string mount_point { "/" };
     std::string mounted_device { "/dev/disk0s1" };
+    std::uint32_t device_number { filesystem_identifier };
     std::uint32_t filesystem_type { 17 };
     std::uint32_t signature { 0x4858 }; // kHFSXSigWord, "HX"
     std::uint32_t version { 5 };
@@ -213,6 +221,13 @@ struct VolumeMetadata {
     std::array<std::byte, 16> uuid { };
 };
 
+enum class MetadataQueryFields : std::uint8_t {
+    All,
+    Stat,
+    // Host timestamps and vnode identity only. Keep catalog publication.
+    Identity,
+};
+
 class MetadataProvider {
 public:
     explicit MetadataProvider(std::filesystem::path root);
@@ -220,16 +235,25 @@ public:
     [[nodiscard]] std::optional<std::filesystem::path> path_for_catalog_id(
         std::uint64_t object_id) const;
 
+    // An attribute request limits collection to values its encoder consumes.
+    // Vnode identity, catalog publication and host timestamps stay complete.
     [[nodiscard]] std::optional<Metadata> query(
         const std::filesystem::path& path, bool follow_symlink,
         bool include_directory_entry_count = true,
-        int host_descriptor = -1) const;
+        int host_descriptor = -1,
+        MetadataQueryFields fields = MetadataQueryFields::All,
+        const AttributeRequest* attributes = nullptr) const;
     [[nodiscard]] std::optional<DirectoryEntryMetadata> query_directory_entry(
         const std::filesystem::path& path, bool follow_symlink) const;
     [[nodiscard]] static bool valid_request(const AttributeRequest& request);
     [[nodiscard]] static std::vector<std::byte> pack_attributes(
         const Metadata& metadata, const AttributeRequest& request,
         std::string_view guest_path = { });
+    [[nodiscard]] static bool valid_directory_request(const AttributeRequest& request);
+    [[nodiscard]] static std::size_t directory_entry_budget(
+        const AttributeRequest& request);
+    [[nodiscard]] static std::vector<std::byte> pack_directory_entry(
+        const Metadata& metadata, const AttributeRequest& request);
     [[nodiscard]] static bool valid_bulk_request(
         const AttributeRequest& request);
     [[nodiscard]] static std::vector<std::byte> pack_returned_attributes(
@@ -250,6 +274,8 @@ public:
     // Persist only guest attributes, never host ownership or permission bits.
     [[nodiscard]] static bool persist_override(
         const Metadata& metadata, MetadataOverride& update);
+    void observe_persisted(
+        const Metadata& metadata, MetadataOverride& update) const;
     [[nodiscard]] static bool persist_named_attribute(const Metadata& metadata,
         std::string_view name,
         const std::optional<std::vector<std::byte>>& value);

@@ -27,19 +27,43 @@ ExecutionMemory::ExecutionMemory(AddressSpace& memory, const ArmCpuModel& model,
 {
 }
 ExecutionMemory::~ExecutionMemory() = default;
+std::optional<std::uint32_t> ExecutionMemory::native_runner_pid(const AddressSpace& memory)
+{
+    const auto lock = memory.read_lock();
+    const auto& session = memory.native_memory_session_;
+    return session ? session->host_process_id() : std::nullopt;
+}
+
+std::unique_ptr<execution::NativeMemoryLease>
+ExecutionMemory::acquire_native_memory()
+{
+    impl_->require_checked();
+    if (impl_->write_observer_)
+        throw std::runtime_error("native A32 cannot report individual write watchpoints");
+    return impl_->memory_.acquire_native_memory(impl_->last_fault_);
+}
+std::unique_ptr<execution::NativeSoftwareAssistLease>
+ExecutionMemory::acquire_native_software_assist()
+{
+    impl_->require_checked();
+    return impl_->memory_.acquire_native_software_assist();
+}
+std::shared_ptr<const execution::CodeIdentity>
+ExecutionMemory::instruction_model_identity() const noexcept
+{
+    return impl_->model_.compilation_identity();
+}
 execution::ThumbArithmeticProfile
 ExecutionMemory::thumb_arithmetic_profile() const noexcept
 {
-    return impl_->model_.unpredictable_instruction_policy() ==
-                   ArmUnpredictableInstructionPolicy::CortexA8
+    return permits_thumb_stack_pointer(impl_->model_.unpredictable_instruction_policy())
                ? execution::ThumbArithmeticProfile::GeneralPurposeStackPointer
                : execution::ThumbArithmeticProfile::Architectural;
 }
 execution::ThumbMemoryProfile
 ExecutionMemory::thumb_memory_profile() const noexcept
 {
-    return impl_->model_.unpredictable_instruction_policy() ==
-                   ArmUnpredictableInstructionPolicy::CortexA8
+    return permits_thumb_stack_pointer(impl_->model_.unpredictable_instruction_policy())
                ? execution::ThumbMemoryProfile::StackPointerIndex
                : execution::ThumbMemoryProfile::Architectural;
 }
@@ -148,6 +172,12 @@ execution::DirectMemory ExecutionMemory::direct_memory()
         impl_->write_observer_ ? nullptr : impl_->memory_.jit_write_page_table(),
         impl_->policy_.permits_unaligned ? 1U : 0U,
         impl_->policy_.pc_store_offset };
+}
+bool ExecutionMemory::try_write_leased(
+    std::uint32_t address, std::span<const std::byte> bytes)
+{
+    return impl_->active_ && !impl_->write_observer_ &&
+           impl_->memory_.try_write_leased_locked(address, bytes);
 }
 execution::MemoryRead ExecutionMemory::read(
     std::uint32_t address, execution::AccessSize size)

@@ -52,6 +52,7 @@ add_library(ilemu_kernel STATIC
     iokit.cpp
     iokit/diagnostic_data.cpp
     vnode_watch.cpp
+    fsevents.cpp
     kevent_timer.cpp
     network.cpp)
 target_sources(ilemu_kernel PRIVATE
@@ -102,6 +103,8 @@ add_library(iLEmu::kernel ALIAS ilemu_kernel)
 ilemu_configure_module(ilemu_kernel)
 
 add_library(ilemu_kernel_graphics STATIC
+    graphics/core_graphics_resample_hle.cpp
+    graphics/vimage_tent_hle.cpp
     graphics/core_surface_hle.cpp
     graphics/core_surface_sync.cpp
     graphics/core_surface_import.cpp
@@ -111,6 +114,8 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/guest_drawable_geometry.cpp
     graphics/guest_eagl_window.cpp
     graphics/mbx2d_hle.cpp
+    graphics/mbx_guest.cpp
+    graphics/gles_guest.cpp
     graphics/mbx3d_quad_hle.cpp
     graphics/mbx_client_surface.cpp
     graphics/mbx_cpu_draw.cpp
@@ -123,8 +128,16 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/mobile_framebuffer_sync.cpp
     graphics/mobile_framebuffer_devices.cpp
     graphics/opengles_hle.cpp
+    graphics/opengles_es1_extra.cpp
+    graphics/opengles_queries.cpp
+    graphics/opengles_lighting.cpp
+    graphics/opengles_vertex_arrays.cpp
     graphics/opengles_dispatch_hle.cpp
     graphics/opengles_programmable.cpp
+    graphics/opengles_es2_extra.cpp
+    graphics/opengles_es3_core.cpp
+    graphics/opengles_es3_textures_uniforms.cpp
+    graphics/opengles_es3_sync_tf_queries.cpp
     graphics/opengles_sync.cpp
     graphics/opengles_fork.cpp
     graphics/opengles_texture_target.cpp
@@ -138,9 +151,37 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/opengles_framebuffers.cpp
     graphics/opengles_display_publication.cpp
     graphics/opengles_program_queries.cpp
+    graphics/opengles_ext_sso_debug.cpp
     graphics/mbx_connect_hle.cpp)
 add_library(iLEmu::kernel_graphics ALIAS ilemu_kernel_graphics)
 ilemu_configure_module(ilemu_kernel_graphics)
+if(ANDROID)
+    # Build the guest text separately from the Android host target. The
+    # assembler resolves all local offsets, so no guest linker is required.
+    function(ilemu_embed_arm_guest target source)
+        get_filename_component(name "${source}" NAME_WE)
+        set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+        add_custom_command(OUTPUT "${guest}.inc"
+            BYPRODUCTS "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
+                "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${guest}.o"
+            COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text
+                "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
+                "-DOUTPUT=${guest}.inc" -P "${embed}"
+            DEPENDS "${source}" "${embed}" VERBATIM)
+        target_sources(${target} PRIVATE "${guest}.inc")
+    endfunction()
+    ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_sensor_report.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_acceleration.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
+    target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 
 add_library(ilemu_kernel_bsd_baseband_device STATIC
     bsd/device/baseband/device.cpp
@@ -233,6 +274,7 @@ target_link_libraries(ilemu_kernel_bsd_filesystem_timestamps PRIVATE
 
 add_library(ilemu_kernel_bsd_control STATIC
     bsd/network/control/control.cpp
+    bsd/network/control/source.cpp
     bsd/network/control/statistics.cpp
     bsd/network/control/syscalls.cpp)
 add_library(iLEmu::kernel_bsd_control ALIAS
@@ -319,6 +361,7 @@ target_sources(ilemu_kernel PRIVATE
     bsd/dispatch_table.cpp
     bsd/coalition.cpp
     bsd/network_policy.cpp
+    bsd/fsevents.cpp
     bsd/network/nexus_control.cpp
     bsd/network/nexus_options.cpp
     bsd/network/nexus_registry.cpp
@@ -347,6 +390,7 @@ target_sources(ilemu_kernel PRIVATE
     bsd/vm/mapping.cpp
     bsd/bpf.cpp
     bsd/socket.cpp
+    bsd/network/interface.cpp
     bsd/network/process_sockets.cpp
     bsd/events.cpp
     bsd/select.cpp
@@ -396,6 +440,8 @@ target_link_libraries(ilemu_kernel_iokit_baseband PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_iokit_camera STATIC
+    iokit/camera/h3.cpp
+    iokit/camera/isp.cpp
     iokit/camera/service.cpp)
 add_library(iLEmu::kernel_iokit_camera ALIAS
     ilemu_kernel_iokit_camera)
@@ -569,7 +615,8 @@ target_link_libraries(ilemu_kernel_mach_vm PRIVATE
 
 add_library(ilemu_kernel_mach_input STATIC
     mach/input/graphics_services.cpp
-    mach/input/graphics_services_input_abi.cpp)
+    mach/input/graphics_services_input_abi.cpp
+    mach/input/graphics_services_keyboard.cpp)
 add_library(iLEmu::kernel_mach_input ALIAS ilemu_kernel_mach_input)
 ilemu_configure_module(ilemu_kernel_mach_input)
 target_link_libraries(ilemu_kernel_mach_input PUBLIC

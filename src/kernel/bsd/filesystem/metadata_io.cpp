@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "../support.hpp"
 #include "kernel/kernel.hpp"
+#include "mounted_volume.hpp"
+#include "fsevent_info.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
 #include <chrono>
@@ -61,7 +63,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             output->line(message.str());
         }
     };
-    if (number == 220U) {
+    if (number == 220U) { // getattrlist
+        operation->read_only_host_call = true;
         const auto bitmap_count = memory_.read16(registers[1]);
         if (!bitmap_count || *bitmap_count != 5U) {
             bsd_error(cpu, bitmap_count ? bsd_support::invalid_argument : bsd_support::bad_address);
@@ -87,42 +90,57 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
         }
         const auto options = registers[4];
         const auto follow = (options & 1U) == 0U;
-        const auto volume = hfs_volumes_.for_guest_path(*path);
-        const auto mount_root = hfs_volumes_.is_mount_root(*path);
         operation->host_call = [work, root, directory, path = *path, provider,
                                   follow, request] {
             work->started_ns = steady_nanoseconds();
             work->path = bsd_support::resolve_guest_path(root, directory, path, follow);
             work->metadata = provider.query(work->path, follow,
-                (request.directory & hfs::attribute::directory_entry_count) != 0U);
+                (request.directory & hfs::attribute::directory_entry_count) != 0U,
+                -1, hfs::MetadataQueryFields::All, &request);
             work->error = work->metadata ? 0U : 2U;
             work->elapsed_ns = steady_nanoseconds() - work->started_ns;
         };
-        operation->host_complete = [work, state, root, request, options, volume,
-                                      mount_root, address = registers[2], capacity = registers[3], report](
+        operation->host_complete = [work, state, root, request, options,
+                                      volumes = hfs_volumes_.snapshot(),
+                                      address = registers[2], capacity = registers[3], report](
                                       FileIoOperation& result, AddressSpace* memory) {
             report();
             result.error = work->error;
             if (result.error || !memory)
                 return true;
             auto metadata = *work->metadata;
+            const hfs::VolumeMetadata* selected_volume = nullptr;
             {
                 const std::lock_guard lock { state->filesystem_mutex };
+                selected_volume = &kernel_bsd::mounted_volume_for_host_path(
+                    volumes, root, state->mounts, work->path);
+                kernel_bsd::set_volume_identity(metadata, *selected_volume);
                 const auto update = state->hfs_metadata_overrides.find(metadata.host_identity);
                 if (update != state->hfs_metadata_overrides.end())
                     hfs::MetadataProvider::apply_override(metadata, update->second);
             }
-            if (request.volume != 0U && !mount_root) {
+            const auto& volume = *selected_volume;
+            const auto guest = (std::filesystem::path { "/" } /
+                work->path.lexically_relative(root)).lexically_normal().generic_string();
+            const auto mount_root = std::ranges::find_if(state->mounts,
+                [&](const auto& mount) { return mount.path == guest; });
+            if (request.volume != 0U && mount_root == state->mounts.end()) {
                 result.error = bsd_support::invalid_argument;
                 return true;
             }
-            const auto guest = (std::filesystem::path { "/" } /
-                work->path.lexically_relative(root)).lexically_normal().generic_string();
-            auto bytes = request.volume != 0U
-                ? hfs::MetadataProvider::pack_volume_attributes(metadata, volume, request)
-                : (request.common & hfs::attribute::common_returned_attributes) != 0U
+            std::vector<std::byte> bytes;
+            if (request.volume != 0U) {
+                auto mounted_volume = volumes.for_guest_path(volume.mount_point);
+                mounted_volume.mount_point = mount_root->path;
+                if (!mount_root->source.empty())
+                    mounted_volume.mounted_device = mount_root->source;
+                bytes = hfs::MetadataProvider::pack_volume_attributes(
+                    metadata, mounted_volume, request);
+            } else {
+                bytes = (request.common & hfs::attribute::common_returned_attributes) != 0U
                     ? hfs::MetadataProvider::pack_returned_attributes(metadata, request, guest, (options & 8U) != 0U)
                     : hfs::MetadataProvider::pack_attributes(metadata, request, guest);
+            }
             const auto full_size = static_cast<std::uint32_t>(bytes.size());
             if (bytes.size() > capacity)
                 bytes.resize(capacity);
@@ -141,22 +159,49 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
     } else {
         const auto mode = registers[number == 475U ? 2U : 1U] & ~process_.file_creation_mask;
         operation->host_call = [work, root, directory, path = *path, provider, state,
-                                  volumes = hfs_volumes_.snapshot(), mode, uid = process_.effective_uid,
+                                  volumes = hfs_volumes_.snapshot(), mounts = state->mounts,
+                                  mode, uid = process_.effective_uid,
                                   gid = process_.effective_gid]() mutable {
             work->started_ns = steady_nanoseconds();
-            work->path = bsd_support::resolve_guest_path(root, directory, path, true);
+            // CREATE looks up the leaf itself, including a dangling symlink;
+            // only parent symlinks are followed for mkdir.
+            work->path = bsd_support::resolve_guest_path(root, directory, path, false);
             const auto execute = [&] {
+                if (path.empty()) {
+                    work->error = darwin::error::no_entry;
+                    return;
+                }
                 std::error_code error;
-                if (std::filesystem::exists(work->path, error)) {
+                const auto existing = std::filesystem::symlink_status(work->path, error);
+                if (std::filesystem::exists(existing)) {
                     work->error = 17U;
                     return;
                 }
-                error.clear();
-                if (!std::filesystem::is_directory(work->path.parent_path(), error)) {
-                    work->error = 2U;
+                if (error && error != std::errc::no_such_file_or_directory) {
+                    work->error = bsd_support::darwin_filesystem_error(error);
                     return;
                 }
-                const auto volume = volumes.for_host_path(work->path);
+                error.clear();
+                const auto parent = work->path.parent_path();
+                const auto parent_status = std::filesystem::status(parent, error);
+                if (error) {
+                    work->error = bsd_support::darwin_filesystem_error(error);
+                    return;
+                }
+                if (!std::filesystem::is_directory(parent_status)) {
+                    work->error = std::filesystem::exists(parent_status) ? 20U : 2U;
+                    return;
+                }
+                // XNU finishes name lookup (and EEXIST/ENOENT/ENOTDIR) before
+                // authorizing creation on the resolved parent's mounted volume.
+                // Check before quota accounting or any host namespace mutation.
+                const auto& volume = kernel_bsd::mounted_volume_for_host_path(
+                    volumes, root, mounts, parent);
+                const auto* mount = kernel_bsd::mounted_entry_for_host_path(root, mounts, parent);
+                if (((mount ? mount->flags : volume.mount_flags) & 1U) != 0U) {
+                    work->error = 30U; // EROFS
+                    return;
+                }
                 const auto now = static_cast<std::uint32_t>(state->clock.now() / 1'000'000'000U);
                 const auto quota_error = volumes.quotas.change(volume.mount_point,
                     uid, gid, 0, 1, uid == 0U, now);
@@ -167,11 +212,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
                 error.clear();
                 if (!std::filesystem::create_directory(work->path, error)) {
                     static_cast<void>(volumes.quotas.change(volume.mount_point, uid, gid, 0, -1, true, now));
-                    work->error = error == std::errc::permission_denied ? 13U : 5U;
+                    work->error = error ? bsd_support::darwin_filesystem_error(error)
+                                       : 17U; // A creator won the lookup/create race.
                     return;
                 }
                 work->created = true;
-                work->metadata = provider.query(work->path, true, false);
+                work->metadata = provider.query(work->path, true, false, -1,
+                    hfs::MetadataQueryFields::Stat);
                 if (!work->metadata)
                     return;
                 auto& update = work->update;
@@ -185,25 +232,32 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
                 update.change_time = timestamp;
                 if ((volume.mount_flags & 1U) == 0U &&
                     hfs::MetadataProvider::persist_override(*work->metadata, update)) {
-                    if (const auto current = provider.query(work->path, true, false)) {
-                        const auto change = update.change_time;
-                        update.observe(*current);
-                        update.change_time = change;
-                    }
+                    provider.observe_persisted(*work->metadata, update);
                 }
                 work->error = 0;
             };
             execute();
             work->elapsed_ns = steady_nanoseconds() - work->started_ns;
         };
-        operation->host_complete = [work, state, report](FileIoOperation& result, AddressSpace*) {
+        operation->host_complete = [work, state, report, root,
+                                      volumes = hfs_volumes_.snapshot()](
+                                      FileIoOperation& result, AddressSpace*) {
             report();
+            std::optional<FseventFileInfo> event_info;
             if (work->metadata) {
                 const std::lock_guard lock { state->filesystem_mutex };
+                kernel_bsd::set_volume_identity(*work->metadata,
+                    kernel_bsd::mounted_volume_for_host_path(
+                        volumes, root, state->mounts, work->path));
                 state->hfs_metadata_overrides[work->metadata->host_identity] = work->update;
+                event_info = make_fsevent_file_info(*work->metadata, &work->update);
             }
-            if (work->created)
+            if (work->created) {
                 state->guest_file_generation_registry->publish_subtree_create(work->path);
+                publish_fsevent_record(*state, root,
+                    FseventType::CreateDirectory, result.owner, work->path,
+                    {}, event_info);
+            }
             result.error = work->error;
             result.result = 0;
             return true;

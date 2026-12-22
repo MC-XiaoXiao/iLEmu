@@ -6,7 +6,6 @@ import java.io.ByteArrayOutputStream
 
 internal object PosixFiles {
     fun delete(file: File) = FirmwareFiles.remove(file.path)
-    fun copy(source: File, target: File) = FirmwareFiles.copy(source.path, target.path)
     fun readLimited(input: InputStream, limit: Int): ByteArray = input.use {
         val output = ByteArrayOutputStream()
         val bytes = ByteArray(8192)

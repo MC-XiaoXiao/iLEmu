@@ -13,6 +13,21 @@ if(TARGET iLEmu::ffmpeg)
         ILEMU_HAS_FFMPEG=1)
 endif()
 
+add_library(ilemu_host_video STATIC video/ffmpeg_video_decoder.cpp)
+add_library(iLEmu::host_video ALIAS ilemu_host_video)
+if(ANDROID)
+    target_sources(ilemu_host_video PRIVATE video/android_video_encoder.cpp)
+    target_link_libraries(ilemu_host_video PRIVATE mediandk)
+else()
+    target_sources(ilemu_host_video PRIVATE video/ffmpeg_video_encoder.cpp)
+endif()
+ilemu_configure_module(ilemu_host_video)
+target_link_libraries(ilemu_host_video PUBLIC iLEmu::media)
+if(TARGET iLEmu::ffmpeg AND TARGET iLEmu::swscale)
+    target_link_libraries(ilemu_host_video PRIVATE iLEmu::ffmpeg iLEmu::swscale)
+    target_compile_definitions(ilemu_host_video PRIVATE ILEMU_HAS_FFMPEG=1)
+endif()
+
 add_library(ilemu_host_graphics STATIC
     graphics/native_gles.cpp)
 add_library(iLEmu::host_graphics ALIAS ilemu_host_graphics)
@@ -49,10 +64,16 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
         "${ILEMU_VULKAN_SHADER_DIR}/gles.vert.inc")
     set(ILEMU_VULKAN_FRAGMENT_SHADER
         "${ILEMU_VULKAN_SHADER_DIR}/gles.frag.inc")
+    set(ILEMU_VULKAN_FETCH_SHADER
+        "${ILEMU_VULKAN_SHADER_DIR}/gles_fetch.frag.inc")
+    set(ILEMU_VULKAN_COPY_SHADER
+        "${ILEMU_VULKAN_SHADER_DIR}/host_copy.frag.inc")
     add_custom_command(
         OUTPUT
+            "${ILEMU_VULKAN_COPY_SHADER}"
             "${ILEMU_VULKAN_VERTEX_SHADER}"
             "${ILEMU_VULKAN_FRAGMENT_SHADER}"
+            "${ILEMU_VULKAN_FETCH_SHADER}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
             "${ILEMU_VULKAN_SHADER_DIR}"
         COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
@@ -63,13 +84,24 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
             -fshader-stage=frag
             -o "${ILEMU_VULKAN_FRAGMENT_SHADER}"
             "${CMAKE_CURRENT_SOURCE_DIR}/graphics/shaders/gles.frag"
+        COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
+            -fshader-stage=frag -DILEMU_INPUT_ATTACHMENT=1
+            -o "${ILEMU_VULKAN_FETCH_SHADER}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/graphics/shaders/gles.frag"
+        COMMAND "${Vulkan_GLSLC_EXECUTABLE}" -O -mfmt=c
+            -fshader-stage=frag
+            -o "${ILEMU_VULKAN_COPY_SHADER}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/graphics/shaders/host_copy.frag"
         DEPENDS
+            graphics/shaders/host_copy.frag
             graphics/shaders/gles.vert
             graphics/shaders/gles.frag
         VERBATIM)
     add_custom_target(ilemu_vulkan_shaders DEPENDS
+        "${ILEMU_VULKAN_COPY_SHADER}"
         "${ILEMU_VULKAN_VERTEX_SHADER}"
-        "${ILEMU_VULKAN_FRAGMENT_SHADER}")
+        "${ILEMU_VULKAN_FRAGMENT_SHADER}"
+        "${ILEMU_VULKAN_FETCH_SHADER}")
     target_sources(ilemu_host_graphics PRIVATE
         graphics/vulkan_gles_renderer.cpp
         graphics/vulkan_present_timing.cpp
@@ -101,6 +133,7 @@ add_library(ilemu_host INTERFACE)
 add_library(iLEmu::host ALIAS ilemu_host)
 target_link_libraries(ilemu_host INTERFACE
     iLEmu::host_audio
+    iLEmu::host_video
     iLEmu::host_graphics
     iLEmu::host_system)
 

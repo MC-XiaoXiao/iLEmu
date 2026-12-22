@@ -36,11 +36,4 @@ void bind_bsd_contract_entries(Table& table, DarwinVersion version)
     bind_region(299, "shared_region_map_file_np", "psynch_rw_downgrade");
     bind_region(300, "shared_region_make_private_np", "psynch_rw_upgrade");
 }
-Table build_bsd_contracts(DarwinVersion version)
-{
-    Table table;
-    bind_bsd_contract_entries(table, version);
-    table.validate();
-    return table;
-}
 }

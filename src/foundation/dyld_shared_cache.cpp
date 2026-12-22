@@ -32,6 +32,14 @@ namespace ilemu {
 
 struct DyldSharedCache::ImageStore {
     std::mutex mutex;
+    // Retain each declared mapping and one partial slice per member.
+    // Arbitrary mmap calls cannot evict the shared-region descriptors or
+    // accumulate an unbounded number of overlapping image lists.
+    struct Slice {
+        std::uint64_t offset, size;
+        std::shared_ptr<const InstallationImages> images;
+    };
+    std::map<std::pair<std::uint32_t, std::size_t>, Slice> slices;
     std::map<std::pair<std::uint32_t, std::uint8_t>,
         std::shared_ptr<const MachOImage>>
         images;
@@ -1576,7 +1584,6 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
     if (!header_input)
         return { };
     DyldSharedCache result;
-    result.main_cache_ = main->file;
     result.files_.push_back(main->file);
 
     const auto read_optional_u32 = [&](std::size_t offset) {
@@ -1673,7 +1680,6 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
         if (!file.immutable_file_view)
             return { };
     }
-    result.main_cache_ = result.files_.front();
 
     std::uint32_t image_offset = 0;
     std::uint32_t image_count = 0;
@@ -1842,6 +1848,22 @@ DyldSharedCache::ParseStats DyldSharedCache::parse_stats() noexcept
         file_view_hits, image_builds, image_hits };
 }
 
+std::shared_ptr<const DyldSharedCache>
+DyldSharedCache::generation_for_view(const ImmutableFileView& view)
+{
+    std::lock_guard lock { generation_cache_mutex };
+    for (const auto& [key, entry] : generation_cache) {
+        auto cache = entry.generation.lock();
+        if (!cache || !cache->file_view_store_)
+            continue;
+        std::lock_guard views { cache->file_view_store_->mutex };
+        for (const auto& [index, member] : cache->file_view_store_->views)
+            if (member.get() == &view)
+                return cache;
+    }
+    return {};
+}
+
 std::shared_ptr<const ImmutableFileView>
 DyldSharedCache::immutable_file_view_at(std::size_t index) const
 {
@@ -1915,7 +1937,8 @@ std::optional<std::string> DyldSharedCache::read_vm_c_string(
 }
 
 std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
-    std::uint32_t image_index, ArmArchitectureVersion architecture) const
+    std::uint32_t image_index, ArmArchitectureVersion architecture,
+    ImageRetention retention) const
 {
     if (image_store_ == nullptr || image_index >= images().size())
         return { };
@@ -1961,7 +1984,8 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
                 source.content_identity, ImmutableSnapshotKind::RuntimeHot,
                 header->file_offset, source.immutable_snapshot,
                 source.file_generation, source.immutable_file_view));
-        image_store_->images.emplace(key, parsed);
+        if (retention == ImageRetention::Generation)
+            image_store_->images.emplace(key, parsed);
         ++image_builds;
         return parsed;
     } catch (const std::exception&) {
@@ -2009,6 +2033,39 @@ std::shared_ptr<const MachOImage64> DyldSharedCache::parse_arm64_image(
         }
     }
     return { };
+}
+
+std::shared_ptr<const DyldSharedCache::InstallationImages>
+DyldSharedCache::installation_images(std::uint32_t file_index,
+    std::uint64_t file_offset, std::uint64_t size) const
+{
+    if (file_index >= files().size() || !size || add_overflows(file_offset, size))
+        return std::make_shared<const InstallationImages>();
+    const auto mappings = files()[file_index].mappings;
+    const auto match = std::find_if(mappings.begin(), mappings.end(), [&](const auto& mapping) {
+        return mapping.file_offset == file_offset && mapping.size == size;
+    });
+    const auto slot = static_cast<std::size_t>(std::distance(mappings.begin(), match));
+    std::lock_guard lock { image_store_->mutex };
+    auto& slice = image_store_->slices[{ file_index, slot }];
+    if (slice.images && slice.offset == file_offset && slice.size == size)
+        return slice.images;
+    const auto indices = images_intersecting_file_range(file_index, file_offset, size);
+    auto result = std::make_shared<InstallationImages>();
+    result->reserve(indices.size());
+    for (const auto index : indices) {
+        if (index >= images().size())
+            continue;
+        const auto image = images()[index];
+        for (const auto& range : image.executable_ranges) {
+            if (range.address == image.unslid_load_address && range.file_index == file_index) {
+                result->push_back({ image.index, range.file_offset, std::string { image.path } });
+                break;
+            }
+        }
+    }
+    slice = { file_offset, size, result };
+    return result;
 }
 
 std::vector<std::uint32_t> DyldSharedCache::images_intersecting_file_range(

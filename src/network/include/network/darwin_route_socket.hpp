@@ -14,12 +14,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace ilemu::darwin::network {
+struct InterfaceSnapshot;
+}
 
 namespace ilemu::darwin::route {
 
@@ -51,11 +56,13 @@ inline constexpr std::uint32_t flag_done = 0x00000040U;
 inline constexpr std::uint32_t flag_cloning = 0x00000100U;
 inline constexpr std::uint32_t flag_static = 0x00000800U;
 inline constexpr std::uint32_t flag_local = 0x00200000U;
+inline constexpr std::uint32_t flag_interface_scope = 0x01000000U;
 
 inline constexpr std::uint32_t address_destination = 0x01U;
 inline constexpr std::uint32_t address_gateway = 0x02U;
 inline constexpr std::uint32_t address_netmask = 0x04U;
 inline constexpr std::uint32_t address_interface = 0x10U;
+inline constexpr std::uint32_t address_interface_address = 0x20U;
 
 inline constexpr std::size_t header_flags_offset = 8;
 inline constexpr std::size_t header_addresses_offset = 12;
@@ -136,7 +143,8 @@ struct InterfaceRouteUpdate {
 
 [[nodiscard]] std::vector<std::byte> make_entry_message(const Entry& entry,
     std::uint32_t sender_pid, std::uint32_t sequence, bool mark_done,
-    bool include_interface, std::uint8_t message_type = message_get);
+    const network::InterfaceSnapshot* interface,
+    std::uint8_t message_type = message_get);
 [[nodiscard]] std::vector<std::byte> make_table_dump(
     std::span<const Entry> entries, std::uint32_t address_family = 0,
     std::uint32_t required_flags = 0, std::uint8_t message_type = message_get);
@@ -144,7 +152,10 @@ struct InterfaceRouteUpdate {
 class Table {
 public:
     [[nodiscard]] ApplyResult apply(std::uint8_t command, Entry entry);
-    [[nodiscard]] std::optional<Entry> lookup(const Entry& query) const;
+    // Apply policy constraints before choosing the longest prefix. The
+    // predicate runs under the table lock and must use snapshot data only.
+    [[nodiscard]] std::optional<Entry> lookup(const Entry& query,
+        const std::function<bool(const Entry&)>& eligible = { }) const;
     [[nodiscard]] std::optional<Entry> lookup_bound_interface(
         const Entry& query) const;
     [[nodiscard]] InterfaceRouteUpdate replace_interface_routes(

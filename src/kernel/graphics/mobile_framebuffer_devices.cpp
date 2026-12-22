@@ -30,6 +30,20 @@ void MobileFramebufferHle::register_device_functions(
     constexpr std::string_view image {
         "/IOMobileFramebuffer.framework/IOMobileFramebuffer"
     };
+    // The framebuffer model provides a built-in panel and wired outputs only.
+    // Report no wireless display before QuartzCore starts its media service.
+    registry.register_function("/QuartzCore.framework/QuartzCore",
+        "__ZN2CA12WindowServer17H4WirelessDisplay4openEv",
+        [](UserlandHleCall& call) { call.set_return(0); },
+        UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals);
+    // The emulated wired framebuffer has no retail-demo DisplayPort transport.
+    // Report that physical capability at the controller boundary instead of
+    // changing the writable Lockdown demo preference. Native isTethered keeps
+    // its AppleTetheredDevice fallback and owns the resulting state changes.
+    registry.register_objc_instance_method("/usr/libexec/backboardd",
+        "BKTetherController", "usesDisplayPortTethering",
+        "-[BKTetherController usesDisplayPortTethering]",
+        [](UserlandHleCall& call) { call.set_return(0); });
     // Keep CFRuntime allocation, notification setup and device opening native.
     // Observe the returned handle instead of relying on a firmware's private
     // object layout. Each successful open also replaces any recycled handle.

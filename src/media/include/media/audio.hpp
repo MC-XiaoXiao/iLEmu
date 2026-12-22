@@ -48,6 +48,9 @@ enum class AudioStopMode {
 class AudioSink {
 public:
     virtual ~AudioSink() = default;
+    // A guest output stream has started. A backend may begin opening its
+    // device, but playback still starts with the first real buffer.
+    virtual void prepare_output() { }
     [[nodiscard]] virtual bool play(const AudioBuffer& buffer) = 0;
     // Reports whether the host backend still owns samples that have not reached
     // the output device. Guest service state uses this completion boundary to
@@ -97,6 +100,7 @@ public:
     explicit AudioService(std::filesystem::path rootfs);
 
     void set_sink(std::shared_ptr<AudioSink> sink);
+    void prepare_output();
     void set_decoder(std::shared_ptr<AudioDecoder> decoder);
     void set_output_gain(std::shared_ptr<AudioOutputGain> output_gain);
     [[nodiscard]] AudioPlayResult play_audio_file(

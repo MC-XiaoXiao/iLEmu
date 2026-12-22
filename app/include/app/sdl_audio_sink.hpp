@@ -14,6 +14,9 @@
 
 namespace ilemu {
 
+class AudioInput;
+[[nodiscard]] std::shared_ptr<AudioInput> sdl_microphone();
+
 class SdlAudioSink final : public AudioSink {
 public:
     SdlAudioSink();
@@ -23,6 +26,7 @@ public:
     SdlAudioSink& operator=(const SdlAudioSink&) = delete;
 
     [[nodiscard]] static bool available();
+    void prepare_output() override;
     [[nodiscard]] bool play(const AudioBuffer& buffer) override;
     [[nodiscard]] bool has_pending_audio() const override;
     void set_gain(float gain) override;

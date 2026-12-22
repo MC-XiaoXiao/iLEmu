@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "network/darwin_network_abi.hpp"
@@ -14,6 +16,7 @@
 
 namespace ilemu {
 enum class HostNetworkPolicy : std::uint8_t;
+class AddressSpace;
 }
 
 namespace ilemu::kernel_network {
@@ -54,5 +57,15 @@ void deliver_due_arm64_wifi_scan(KernelSharedState&, std::uint64_t now);
 void cancel_arm64_wifi_requests_locked(KernelSharedState&);
 // The caller holds socket_mutex while applying a radio state transition.
 void sync_arm64_wifi_link_locked(KernelSharedState&, HostNetworkPolicy);
+// Both SIOCGIFFUNCTIONALTYPE and NECP describe the same physical link.
+[[nodiscard]] std::uint32_t functional_type(
+    const KernelSharedState::NetworkInterface& interface);
+
+// Called with network_mutex held. Operations that change addresses, routes
+// or link state stay with the event dispatcher so it can publish changes
+// after dropping the lock.
+[[nodiscard]] std::optional<std::uint32_t> interface_ioctl(
+    AddressSpace& memory, KernelSharedState::NetworkInterface& interface,
+    std::uint32_t command, std::uint32_t request, bool ipv6, bool privileged);
 
 } // namespace ilemu::kernel_network

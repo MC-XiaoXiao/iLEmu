@@ -8,6 +8,7 @@
 #pragma once
 
 #include <memory>
+#include <functional>
 #include <string>
 
 #include "foundation/host_memory.hpp"
@@ -15,9 +16,11 @@
 namespace ilemu {
 
 class AudioDecoder;
+class AudioInput;
 class AudioSink;
 class ControlChannel;
 class DisplayPresenter;
+class CameraInput;
 class SensorInput;
 struct DeviceModel;
 
@@ -40,11 +43,19 @@ public:
     [[nodiscard]] virtual std::unique_ptr<ControlChannel> create_control(
         const DeviceModel& device) = 0;
     [[nodiscard]] virtual SessionAudio create_audio() = 0;
+    [[nodiscard]] virtual std::shared_ptr<AudioInput> microphone() { return {}; }
+    [[nodiscard]] virtual std::shared_ptr<CameraInput> camera() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<SensorInput> sensors() { return {}; }
     [[nodiscard]] virtual HostMemorySnapshot memory_snapshot() const = 0;
     [[nodiscard]] virtual HostMemoryBudgetSnapshot
     memory_budget_snapshot() const = 0;
     [[nodiscard]] virtual std::uint64_t thread_cpu_time_nanoseconds() const = 0;
+    // A frontend may retain its event owner while one stable Guest owner runs
+    // this loop. A true callback argument permits singleton execution there.
+    // Only JIT sessions use live commands to interrupt running Guest slices.
+    virtual void run_guest_control(bool /* jit_control_input */,
+        const std::function<void(bool)>& control)
+    { control(false); }
 };
 
 } // namespace ilemu

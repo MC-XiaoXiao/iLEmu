@@ -222,16 +222,19 @@ int main()
     // A hot background worker may already exist when launchd execs a new
     // image. Clearing an explicit request cannot raise a background daemon.
     const auto& policy = shared->processes.at(pid).execution_policy;
-    policy->set_spawn_policy(DarwinProcessType::BackgroundDaemon, XnuQosTier::Unspecified);
+    policy->set_spawn_policy(
+        DarwinProcessType::BackgroundDaemon, XnuQosTier::Unspecified, shared->darwin_version);
     assert(kernel.task_backgrounded());
     assert(call(set_priority, { 4, pid, 0 }) == 0);
     assert(scheduler.info({ pid, 0 })->effective_base_priority == 4);
     assert(scheduler.info({ pid, ordinary->slot })->effective_base_priority == 4);
-    policy->set_spawn_policy(DarwinProcessType::InteractiveDaemon, XnuQosTier::Unspecified);
+    policy->set_spawn_policy(
+        DarwinProcessType::InteractiveDaemon, XnuQosTier::Unspecified, shared->darwin_version);
     assert(!kernel.task_backgrounded());
     assert(call(set_priority, { 4, pid, 0 }) == 0);
     assert(scheduler.info({ pid, ordinary->slot })->effective_base_priority == 42);
-    policy->set_spawn_policy(DarwinProcessType::AdaptiveDaemon, XnuQosTier::Unspecified);
+    policy->set_spawn_policy(
+        DarwinProcessType::AdaptiveDaemon, XnuQosTier::Unspecified, shared->darwin_version);
     const auto expect_adaptive_priority = [&](int expected) {
         static_cast<void>(kernel.collect_ready_threads(0));
         assert(scheduler.info({ pid, ordinary->slot })->effective_base_priority == expected);

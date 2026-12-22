@@ -87,6 +87,16 @@ enum class PerfSubmitReason : std::uint8_t {
 inline constexpr auto perf_submit_reason_count =
     static_cast<std::size_t>(PerfSubmitReason::Count);
 
+// The first four values partition actual GlesSync queue submissions.
+// Elisions and cache hits never contribute to the submission total.
+enum class PerfGlesSync : std::uint8_t {
+    Flush, Finish, TargetExport, TargetImport,
+    CleanElided, CoveredElided, TargetReused, DeferredClear, ClearElidedExport,
+    ResidentSample, ResidentPublishEvict, Count
+};
+inline constexpr auto perf_gles_sync_count =
+    static_cast<std::size_t>(PerfGlesSync::Count);
+
 // Temporary per-frame HLE work probe. Remove after the cold unlock stall is
 // localized.
 enum class PerfDiagnosticGraphicsHleKind : std::uint8_t {
@@ -157,6 +167,8 @@ enum class PerfLatencyKind : std::uint8_t {
     RuntimeDeviceService,
     KernelEventPoll,
     KernelEventDelivery,
+    KernelTaskLockWait,
+    KernelTaskLockHeld,
     RuntimePacing,
     RuntimeLifecycle,
     RuntimeDispatch,
@@ -282,6 +294,8 @@ struct PerformanceSnapshot {
     std::uint64_t jit_recycled_descriptors { };
     std::uint64_t jit_recycled_code_bytes { };
     std::uint64_t jit_full_generation_clears { };
+    std::uint64_t jit_empty_range_invalidations { };
+    std::uint64_t jit_avoided_executor_halts { };
     std::uint64_t jit_fast_link_hits { };
     std::uint64_t jit_fast_link_misses { };
     std::uint64_t jit_stable_table_probes { };
@@ -323,6 +337,7 @@ struct PerformanceSnapshot {
     std::uint64_t draws { };
     std::uint64_t submits { };
     std::array<std::uint64_t, perf_submit_reason_count> submit_reasons { };
+    std::array<std::uint64_t, perf_gles_sync_count> gles_sync { };
     std::uint64_t fence_waits { };
     std::uint64_t fence_wait_nanoseconds { };
     std::uint64_t upload_bytes { };
@@ -482,7 +497,9 @@ public:
         std::uint64_t invalidated_descriptors, std::uint64_t retired_code_bytes,
         std::uint64_t segment_recycles, std::uint64_t recycled_descriptors,
         std::uint64_t recycled_code_bytes,
-        std::uint64_t full_generation_clears);
+        std::uint64_t full_generation_clears,
+        std::uint64_t empty_range_invalidations = 0,
+        std::uint64_t avoided_executor_halts = 0);
     void record_jit_executor_memory_usage(std::uint64_t slab_id,
         std::uint32_t process_id, std::uint32_t slot,
         std::uint64_t current_bytes);
@@ -494,11 +511,6 @@ public:
     void record_jit_dispatch(std::uint64_t fast_link_hits,
         std::uint64_t fast_link_misses, std::uint64_t stable_table_probes,
         std::uint64_t stable_table_collisions, std::uint64_t rsb_hits,
-        std::uint64_t rsb_misses);
-    // Compatibility overload for callers built against the former mixed
-    // dispatch counter API. It does not affect the new separate counters.
-    void record_jit_dispatch(std::uint64_t stable_link_hits,
-        std::uint64_t stable_link_misses, std::uint64_t rsb_hits,
         std::uint64_t rsb_misses);
     void record_jit_host_yield(std::uint64_t checks, bool yielded);
     void record_jit_host_slice_budget(std::uint64_t nanoseconds);
@@ -516,11 +528,12 @@ public:
     void record_scheduler_quantum_expiry();
     void record_translation_block();
     void record_cpu_execution(std::uint64_t ticks);
-    void record_svc();
+    void record_svc(std::uint32_t count = 1);
     void record_page_miss();
     void record_page_fault();
     void record_draw();
     void record_submit(PerfSubmitReason reason = PerfSubmitReason::Other);
+    void record_gles_sync(PerfGlesSync reason);
     void record_fence_wait(std::uint64_t nanoseconds);
     void record_upload(std::uint64_t bytes,
         PerfSurfaceKind surface = PerfSurfaceKind::Unknown);
@@ -555,8 +568,6 @@ public:
         std::uint32_t thread,
         std::chrono::steady_clock::time_point executed_at =
             std::chrono::steady_clock::now());
-    // Temporary frame-hitch timeline probes. Remove these together with the
-    // ordered display diagnostics once the exit/unlock stall is localized.
     void record_diagnostic_display_dequeue(std::uint64_t frame_sequence,
         std::chrono::steady_clock::time_point dequeued_at);
     void record_diagnostic_native_queue(std::uint64_t frame_sequence,
@@ -569,7 +580,6 @@ public:
     void record_display_vsync_budget(
         std::uint64_t original_ticks, std::uint64_t limited_ticks);
     void record_display_queue_depth(std::uint64_t depth);
-    void record_display_queue_wait(std::uint64_t nanoseconds, bool timed_out);
     void record_sdl_idle_wait();
     void record_native_present_attempt();
     void record_native_present_mailbox_coalesced();
@@ -694,6 +704,8 @@ private:
     std::atomic<std::uint64_t> jit_recycled_descriptors_ { };
     std::atomic<std::uint64_t> jit_recycled_code_bytes_ { };
     std::atomic<std::uint64_t> jit_full_generation_clears_ { };
+    std::atomic<std::uint64_t> jit_empty_range_invalidations_ { };
+    std::atomic<std::uint64_t> jit_avoided_executor_halts_ { };
     std::atomic<std::uint64_t> jit_fast_link_hits_ { };
     std::atomic<std::uint64_t> jit_fast_link_misses_ { };
     std::atomic<std::uint64_t> jit_stable_table_probes_ { };
@@ -732,6 +744,7 @@ private:
     std::atomic<std::uint64_t> submits_ { };
     std::array<std::atomic<std::uint64_t>, perf_submit_reason_count>
         submit_reasons_ { };
+    std::array<std::atomic<std::uint64_t>, perf_gles_sync_count> gles_sync_ { };
     std::atomic<std::uint64_t> fence_waits_ { };
     std::atomic<std::uint64_t> fence_wait_nanoseconds_ { };
     std::atomic<std::uint64_t> upload_bytes_ { };
@@ -792,7 +805,6 @@ private:
         vsync_timelines_;
     std::mutex present_timeline_mutex_;
     std::atomic<bool> display_window_active_ { false };
-    mutable std::mutex display_window_mutex_;
     PerformanceSnapshot display_window_snapshot_;
     std::array<DisplayWindowLatencyHistogram, perf_latency_kind_count>
         display_window_latencies_ { };
@@ -811,6 +823,8 @@ private:
         std::uint64_t recycled_descriptors { };
         std::uint64_t recycled_code_bytes { };
         std::uint64_t full_generation_clears { };
+        std::uint64_t empty_range_invalidations { };
+        std::uint64_t avoided_executor_halts { };
     };
     mutable std::mutex jit_memory_mutex_;
     std::map<std::uint64_t, SharedSlabUsage> jit_shared_slabs_;

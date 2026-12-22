@@ -14,6 +14,7 @@
 #include "../mach/vm/protect.hpp"
 #include "vm/protection.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
+#include "filesystem/fsevent_info.hpp"
 
 #include "kernel/baseband_device.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -144,6 +145,33 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         const auto virtual_descriptor = virtual_descriptors_.find(fd);
+        if (const auto subscription = fsevent_descriptors_.find(fd);
+            subscription != fsevent_descriptors_.end()) {
+            auto read = subscription->second->begin_read();
+            if (!read) {
+                bsd_error(cpu, bsd_support::would_block);
+                return;
+            }
+            if (read_fsevents(cpu, read, registers[1],
+                    static_cast<std::uint32_t>(size), vectors))
+                return;
+            // fmod_watch sleeps even with FNONBLOCK; FIONBIO is a no-op in
+            // XNU's fseventsf_ioctl. Keep the real blocking device contract.
+            record_bsd_sleep();
+            pending_socket_reads_[cpu.processor_id()] = PendingSocketRead {fd,
+                registers[1], static_cast<std::uint32_t>(size), {},
+                cpu.processor_id(), {}, std::move(vectors), std::move(read)};
+            process_.waiting_for_events = true;
+            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            return;
+        }
+        if (virtual_descriptor != virtual_descriptors_.end() &&
+            virtual_descriptor->second == "fsevents-device") {
+            bsd_error(cpu, (file_status_flags_[fd] &
+                darwin::open_flag::access_mode) == darwin::open_flag::write_only
+                ? darwin::error::bad_file_descriptor : darwin::error::io);
+            return;
+        }
         if (virtual_descriptor != virtual_descriptors_.end() &&
             virtual_descriptor->second == "nexus") {
             bsd_error(cpu, darwin::error::no_such_device_or_address);
@@ -158,7 +186,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_success(cpu, 0);
                 return;
             }
-            if (auto bytes = offline_serial_state_.read(size); !bytes.empty()) {
+            if (auto bytes = shared_state_->offline_serial->read(size); !bytes.empty()) {
                 if (!target.copy(memory_, bytes)) {
                     bsd_error(cpu, bsd_support::bad_address);
                 } else {
@@ -170,7 +198,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, bsd_support::would_block);
                 return;
             }
-            const auto attributes = offline_serial_state_.attributes();
+            const auto attributes = shared_state_->offline_serial->attributes();
             const auto timeout =
                 attributes
                     .control_characters[darwin::tty::timeout_deciseconds_index];
@@ -307,6 +335,17 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         if (const auto duplicate = duplicated_descriptors_.find(fd);
             duplicate != duplicated_descriptors_.end()) {
             fd = duplicate->second;
+        }
+        if (const auto descriptor = virtual_descriptors_.find(fd);
+            descriptor != virtual_descriptors_.end() &&
+            (descriptor->second == "fsevents-device" ||
+                descriptor->second == "fsevents-stream")) {
+            bsd_error(cpu, (file_status_flags_[fd] &
+                darwin::open_flag::access_mode) == darwin::open_flag::read_only
+                ? darwin::error::bad_file_descriptor
+                : descriptor->second == "fsevents-stream"
+                ? darwin::error::io : darwin::error::not_supported);
+            return;
         }
         if (const auto descriptor = virtual_descriptors_.find(fd);
             descriptor != virtual_descriptors_.end() &&
@@ -483,14 +522,21 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 }
             }
 
-            const auto include_interface =
-                (parsed.message->addresses &
-                    darwin::route::address_interface) != 0;
+            // XNU returns both RTAX_IFP and RTAX_IFA when either is
+            // requested. Use the selected route's interface, not the
+            // (usually empty) sockaddr_dl in the reachability query.
+            constexpr auto interface_fields =
+                darwin::route::address_interface |
+                darwin::route::address_interface_address;
+            const auto interface =
+                queried_entry && (parsed.message->addresses & interface_fields)
+                    ? network_interface_snapshot(queried_entry->interface_name)
+                    : std::nullopt;
             auto response =
                 queried_entry
                     ? darwin::route::make_entry_message(*queried_entry,
                           process_.pid, parsed.message->sequence, true,
-                          include_interface)
+                          interface ? &*interface : nullptr)
                     : darwin::route::make_response(*bytes, process_.pid,
                           route_error, entry->interface_index);
             if (parsed.message->type == darwin::route::message_get_silent &&
@@ -517,7 +563,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                         ? std::string { }
                         : " if=" + entry->interface_name) +
                 " error=" + std::to_string(route_error) + "\n");
-            if (route_error != 0) {
+            // rtsock.c queues silent lookup errors in rtm_errno. The
+            // write itself succeeded once the reply reached this socket.
+            if (route_error != 0 && !silent) {
                 bsd_error(cpu, route_error);
             } else {
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
@@ -556,6 +604,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (sent != bsd::VirtualUdpStatus::Success) {
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
             } else {
+                shared_state_->note_io_event_transition();
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             }
             return;
@@ -595,7 +644,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
-            shared_state_->note_io_event_transition();
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
@@ -638,7 +687,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            const auto written = offline_serial_state_.write(*bytes);
+            const auto written = shared_state_->offline_serial->write(*bytes);
+            if (shared_state_->offline_serial->pending_bytes() != 0)
+                shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
@@ -682,8 +733,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::io);
                 return;
             }
-            if (endpoint->pending_receive_bytes() != 0U)
-                shared_state_->note_io_event_transition();
+            // An offline response may have a future ready time. Readers in
+            // other tasks must re-arm their deadline even before it matures.
+            shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
@@ -796,13 +848,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 listener != unix_listener_states_.end()) {
                 unix_listener_states_[allocated] = listener->second;
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[allocated] = filter->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[allocated] = socket->second;
             }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[allocated] = cursor->second;
+            if (const auto stream = wifi_driver_event_streams_.find(source);
+                stream != wifi_driver_event_streams_.end()) {
+                wifi_driver_event_streams_[allocated] = stream->second;
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
@@ -816,6 +868,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 policy != network_policy_descriptors_.end()) {
                 network_policy_descriptors_[allocated] = policy->second;
             }
+            if (const auto stream = fsevent_descriptors_.find(source);
+                stream != fsevent_descriptors_.end())
+                fsevent_descriptors_[allocated] = stream->second;
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[allocated] = nexus->second;
@@ -825,6 +880,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                                       : source;
             duplicated_descriptors_.emplace(allocated, original);
         }
+        if (const auto reset = bluetooth_reset_open_descriptions_.find(source);
+            reset != bluetooth_reset_open_descriptions_.end())
+            bluetooth_reset_open_descriptions_[allocated] = reset->second;
         if (const auto baseband = baseband_open_description(source)) {
             // A dup retains the same open description. Keep a direct descriptor
             // entry as well so poll/select and later descriptor passing do not
@@ -866,7 +924,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         file_status_flags_[*write_fd] = darwin::open_flag::write_only;
         descriptor_flags_[*write_fd] = 0;
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = shared_state_->make_socket_pair_endpoints(pair);
+        auto endpoints = make_socket_pair_endpoints(pair, darwin::socket::stream,
+            shared_state_->io_object_generation);
         socket_pair_endpoints_[*read_fd] = std::move(endpoints.first);
         socket_pair_endpoints_[*write_fd] = std::move(endpoints.second);
         output_.write("[network] pipe pid=" + std::to_string(process_.pid) +
@@ -1038,13 +1097,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 listener != unix_listener_states_.end()) {
                 unix_listener_states_[destination] = listener->second;
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[destination] = filter->second;
-            }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[destination] = cursor->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[destination] = socket->second;
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
@@ -1058,6 +1113,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 policy != network_policy_descriptors_.end()) {
                 network_policy_descriptors_[destination] = policy->second;
             }
+            if (const auto stream = fsevent_descriptors_.find(source);
+                stream != fsevent_descriptors_.end())
+                fsevent_descriptors_[destination] = stream->second;
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[destination] = nexus->second;
@@ -1072,6 +1130,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                     ? duplicated_descriptors_.at(source)
                     : source;
         }
+        if (const auto reset = bluetooth_reset_open_descriptions_.find(source);
+            reset != bluetooth_reset_open_descriptions_.end())
+            bluetooth_reset_open_descriptions_[destination] = reset->second;
         if (const auto baseband = baseband_open_description(source)) {
             baseband_open_descriptions_[destination] = baseband;
             virtual_descriptors_[destination] =
@@ -1169,8 +1230,71 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             bsd_success(cpu, 0);
             return;
+        case darwin::fcntl_command::set_no_sigpipe:
+        case darwin::fcntl_command::get_no_sigpipe: {
+            if (shared_state_->darwin_version < DarwinGeneration::Ios5) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
+            // The flag follows the open description through dup and fileports.
+            // On a socket XNU aliases these commands to SO_NOSIGPIPE.
+            const auto duplicate = duplicated_descriptors_.find(fd);
+            const auto target = duplicate == duplicated_descriptors_.end()
+                                    ? fd
+                                    : duplicate->second;
+            const bool set =
+                registers[1] == darwin::fcntl_command::set_no_sigpipe;
+            const bool enabled = registers[2] != 0;
+            if (const auto socket = socket_options_.find(target);
+                socket != socket_options_.end()) {
+                constexpr auto level = darwin::socket::option_level;
+                constexpr auto option = darwin::socket::option_no_sigpipe;
+                if (set) {
+                    SocketOptions::Value value(sizeof(std::uint32_t));
+                    value.front() = enabled ? std::byte { 1 } : std::byte { 0 };
+                    socket->second->update(level, option, std::move(value),
+                        [](const auto&) { return 0U; });
+                }
+                bsd_success(
+                    cpu, !set && socket->second->enabled(level, option));
+            } else if (set) {
+                const auto defaults = virtual_descriptors_.contains(target)
+                                          ? darwin::open_flag::read_write
+                                          : darwin::open_flag::read_only;
+                auto flags =
+                    file_status_flags_.try_emplace(target, defaults).first;
+                flags->second.set_no_sigpipe(enabled);
+                bsd_success(cpu, 0);
+            } else {
+                const auto flags = file_status_flags_.find(target);
+                bsd_success(cpu, flags != file_status_flags_.end() &&
+                                     flags->second.no_sigpipe());
+            }
+            return;
+        }
+        case darwin::fcntl_command::get_protection_class_ios4:
         case darwin::fcntl_command::get_protection_class:
         case darwin::fcntl_command::set_protection_class: {
+            // Generation 8 spans both command layouts. Its coarse kernel
+            // identity reports Darwin 11 even for 4.2, so resolve this wire-ID
+            // collision from the retained firmware build (4.3 starts at 8F).
+            const auto& build =
+                shared_state_->darwin_kernel_identity.build_version;
+            const auto train = build.find_first_not_of("0123456789");
+            const auto legacy =
+                shared_state_->darwin_version == DarwinGeneration::Ios4 &&
+                train != std::string::npos && build[train] >= 'A' &&
+                build[train] < 'F';
+            const auto get_command = legacy
+                ? darwin::fcntl_command::get_protection_class_ios4
+                : darwin::fcntl_command::get_protection_class;
+            const auto set_command = legacy
+                ? darwin::fcntl_command::set_protection_class_ios4
+                : darwin::fcntl_command::set_protection_class;
+            if (registers[1] != get_command && registers[1] != set_command) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
             const auto file = file_descriptors_.find(fd);
             if (file == file_descriptors_.end()) {
                 bsd_error(cpu, darwin::error::bad_file_descriptor);
@@ -1183,7 +1307,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::no_entry);
                 return;
             }
-            if (registers[1] == darwin::fcntl_command::set_protection_class) {
+            if (registers[1] == set_command) {
                 const auto requested = registers[2];
                 // The data volume stores the class as vnode metadata; its
                 // bytes remain unencrypted in the host-backed VFS.
@@ -1212,6 +1336,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 update.data_protection_class =
                     requested == UINT32_MAX ? 0U : requested;
                 persist_hfs_metadata(*metadata, update);
+                publish_fsevent(FseventType::StatChanged, file->second, {},
+                    make_fsevent_file_info(*metadata, &update));
                 bsd_success(cpu, 0);
                 return;
             }

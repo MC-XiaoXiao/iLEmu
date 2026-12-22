@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -22,8 +24,11 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+#include <tsl/robin_map.h>
 
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
@@ -39,6 +44,9 @@ class Block;
 
 namespace ilemu {
 
+class JitNativeCache;
+struct SharedImmutableCodeCache;
+
 enum class JitHostIsa : std::uint8_t {
     Unknown,
     X86_64,
@@ -46,6 +54,7 @@ enum class JitHostIsa : std::uint8_t {
 };
 
 enum class JitArtifactRetention : std::uint8_t {
+    Background,
     Normal,
     BootWorkingSet,
 };
@@ -70,27 +79,37 @@ inline constexpr auto jit_artifact_validation_rejection_count =
 struct JitArtifactKey {
     PortableExecutableIdentity content_identity;
     PortableLayoutIdentity layout_identity;
-    std::uint32_t guest_pc { };
-    bool thumb { };
     // Dynarmic's complete block location. guest_pc/thumb remain as readable
     // fields for diagnostics, but this value is the cache identity for all
     // CPSR/FPSCR/IT/single-step state that affects translation.
     std::uint64_t location_descriptor { };
-    ArmArchitectureVersion architecture { ArmArchitectureVersion::Armv6K };
-    ArmCpuModelKind cpu_model { ArmCpuModelKind::Arm1176JzfS };
+    std::uint64_t dynarmic_build_fingerprint { };
+    std::uint64_t codegen_options { };
+    std::uint64_t host_feature_mask { };
+    std::uint32_t guest_pc { };
     std::uint32_t timing_model_version { };
     std::uint32_t guest_ticks_per_second { };
     std::uint32_t image_slide { };
     std::uint32_t hle_abi_version { };
     std::uint32_t backend_abi_version { };
-    std::uint64_t dynarmic_build_fingerprint { };
-    std::uint64_t codegen_options { };
-    JitHostIsa host_isa { JitHostIsa::Unknown };
-    std::uint64_t host_feature_mask { };
     std::uint32_t artifact_format_version { };
+    ArmArchitectureVersion architecture { ArmArchitectureVersion::Armv6K };
+    ArmCpuModelKind cpu_model { ArmCpuModelKind::Arm1176JzfS };
+    JitHostIsa host_isa { JitHostIsa::Unknown };
+    bool thumb { };
 
-    friend bool operator==(
-        const JitArtifactKey&, const JitArtifactKey&) = default;
+    friend constexpr bool operator==(
+        const JitArtifactKey& left, const JitArtifactKey& right) noexcept
+    {
+        // The in-memory key has no padding. Disk records encode each field
+        // separately and retain their own field order.
+        static_assert(std::has_unique_object_representations_v<JitArtifactKey>);
+        if (std::is_constant_evaluated()) {
+            using Bytes = std::array<std::byte, sizeof(JitArtifactKey)>;
+            return std::bit_cast<Bytes>(left) == std::bit_cast<Bytes>(right);
+        }
+        return std::memcmp(&left, &right, sizeof(left)) == 0;
+    }
 };
 
 struct JitArtifactKeyHash {
@@ -120,19 +139,26 @@ struct JitArtifactData {
     std::vector<std::uint64_t> relocation_targets;
     std::vector<std::uint64_t> exit_locations;
     std::uint32_t instruction_count { };
+    // Native-only, one complete primary page with both identities equal to
+    // the key. No dependency vector or persistent-format field is needed.
+    bool implicit_native_page_dependency { };
     // Translation timing is advisory metadata. It is useful for deciding
     // whether an entry was produced by a real translation rather than a
     // speculative profile hint, but it does not participate in executable
     // artifact identity.
     std::uint64_t translation_nanoseconds { };
     // Every executable page observed by Dynarmic while translating the block.
-    // Empty dependencies are not importable by the CPU integration.
+    // Empty explicit dependencies require the native-only implicit-page flag.
     std::vector<JitCodeDependency> code_dependencies;
     // Read-only values folded by Dynarmic's constant-memory pass.
     std::vector<JitConstantDependency> constant_dependencies;
     // Process-local reuse only. Native-only entries are budgeted by this store
     // but never enter writeback, journals, or snapshots.
     std::shared_ptr<const Dynarmic::A32::NativeCodeTemplate> native_template;
+    [[nodiscard]] std::size_t code_dependency_count() const noexcept
+    {
+        return code_dependencies.size() + (implicit_native_page_dependency ? 1U : 0U);
+    }
     [[nodiscard]] bool native_only() const noexcept
     {
         return native_template != nullptr && normalized_ir.empty();
@@ -162,6 +188,12 @@ struct JitArtifactLimits {
     // back into an unbounded payload load.
     std::size_t startup_prefetch_entries { 256U };
     std::size_t startup_prefetch_bytes { 8U * 1024U * 1024U };
+    // Retain evicted Android native templates for other VMs in this boot
+    // and later sessions in the same process. A zero host budget disables it.
+    std::size_t native_session_bytes { };
+
+    // Apply after opening the pack so disk and group budgets stay independent.
+    void bound_native_residency(std::size_t indexed_records) noexcept;
 };
 
 struct JitArtifactStoreStats {
@@ -207,6 +239,7 @@ struct JitArtifactStoreStats {
     std::uint64_t probe_table_entries { };
     std::uint64_t probe_table_peak_entries { };
     std::uint64_t memory_published_lookups { };
+    std::uint64_t native_pack_lookups { };
     std::uint64_t disk_demand_lookups { };
     std::uint64_t disk_prefetched_lookups { };
     std::uint64_t load_cost_nanoseconds { };
@@ -296,11 +329,6 @@ public:
         next_attempt_generation_ = 0U;
     }
 
-    [[nodiscard]] std::uint8_t retry_count() const noexcept
-    {
-        return retry_count_;
-    }
-
 private:
     std::uint64_t next_attempt_generation_ { };
     std::uint8_t retry_count_ { };
@@ -315,6 +343,7 @@ enum class JitArtifactLookupProvenance : std::uint8_t {
     MemoryPublished,
     DiskDemand,
     DiskPrefetched,
+    NativePack,
 };
 
 struct JitArtifactLookupToken {
@@ -328,6 +357,8 @@ struct JitArtifactLookup {
     };
     std::shared_ptr<JitArtifactLookupToken> token;
     bool transient_failure { };
+    // Successful pack lookup deliberately left out of the resident LRU.
+    bool transient_native_pack { };
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -376,9 +407,21 @@ struct JitArtifactCompactionResult {
     std::uint64_t records_before_cancel { };
 };
 
+#if defined(__ANDROID__)
+class JitNativeSessionPool;
+#endif
+
 class JitArtifactStore {
 public:
     using CancellationCheck = std::function<bool()>;
+
+    // A successful foreground session reservation permits optional retention.
+    // Suspension is O(1); reclaim runs on a host worker and destroys stale
+    // payloads outside the store/registry locks. Late reclaim cannot affect a
+    // newly reserved session.
+    static void begin_native_session_retention() noexcept;
+    static void suspend_native_session_retention() noexcept;
+    static void reclaim_native_session_retention() noexcept;
 
     explicit JitArtifactStore(std::filesystem::path persistence_path = { },
         JitArtifactLimits limits = { });
@@ -394,7 +437,8 @@ public:
     // completed. Independent lookups retain their own accounting state.
     [[nodiscard]] JitArtifactLookup lookup(const JitArtifactKey& key,
         JitArtifactRetention retention, bool allow_disk_payload,
-        const std::shared_ptr<JitArtifactLookupToken>& receipt) const;
+        const std::shared_ptr<JitArtifactLookupToken>& receipt,
+        bool admit_native_pack_to_resident = true) const;
     // Guest execution only submits and polls this bounded queue. The existing
     // low-priority persistence worker performs payload I/O and IR
     // deserialization, then publishes a one-shot prepared block for a later
@@ -411,6 +455,10 @@ public:
     void record_validation_success() const noexcept;
     void record_staged(const JitArtifactLookup& lookup) const noexcept;
     void record_native_imported(const JitArtifactLookup& lookup) const noexcept;
+    // A successful native-template lookup is paired with completion even when
+    // import fails. Account for validation and its outcome under one lock.
+    void record_native_template_completed(const JitArtifactLookup& lookup,
+        bool imported, bool newly_emitted, bool immutable_resident = false) const noexcept;
     void record_already_present(const JitArtifactLookup& lookup) const noexcept;
     void record_demand_native_emitted() const noexcept;
     void record_demand_emit_failed() const noexcept;
@@ -436,6 +484,13 @@ public:
         JitArtifactRetention retention = JitArtifactRetention::Normal);
     // Constant-time catalog presence, including disk-only and queued entries.
     [[nodiscard]] bool empty() const;
+    // Conservative, lock-free admission hint for portable demand preparation.
+    // Once a portable payload or disk record is available, keep this true for
+    // the store's lifetime; eviction may cause a harmless later lookup miss.
+    [[nodiscard]] bool has_portable_artifacts() const noexcept
+    {
+        return portable_artifacts_available_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] JitArtifactStoreStats stats() const;
     // Changes whenever a new artifact becomes available to runtime lookups.
@@ -447,7 +502,19 @@ public:
     // Pressure reclamation removes only non-boot artifacts that have no
     // external users. It never changes artifact validity or Guest execution;
     // later runtime lookup simply falls back to the disk record or demand JIT.
-    std::size_t trim_resident_bytes(std::size_t target_bytes) noexcept;
+    struct PressureTrim {
+        std::optional<std::size_t> target;
+        std::size_t probes_left { };
+        std::size_t reclaimed { };
+    };
+    // One bounded slice. Return true once the target or one LRU pass is complete.
+    // The yield predicate runs under the store lock and must not reenter it.
+    bool trim_resident_bytes(PressureTrim& trim, const CancellationCheck& yield);
+    // Let queued writes drain. Cancellation and I/O errors remain terminal.
+    void set_writeback_pressure(bool pressured) noexcept
+    {
+        writeback_pressure_.store(pressured, std::memory_order_relaxed);
+    }
     // Stops optional background persistence and releases queued artifacts.
     // Guest execution and resident-cache lookups remain available.
     void cancel_writeback() noexcept;
@@ -483,10 +550,11 @@ private:
         std::uint64_t translation_nanoseconds { };
         bool boot_working_set { };
     };
+    class ResidentKey;
     struct ArtifactRecord {
         std::shared_ptr<const BlockArtifact> artifact;
         std::size_t resident_bytes { };
-        std::list<const JitArtifactKey*>::iterator lru_position;
+        std::list<ResidentKey>::iterator lru_position;
         bool loaded_from_disk { };
         bool startup_prefetched { };
         bool startup_prefetch_used { };
@@ -528,12 +596,18 @@ private:
         std::uint64_t mutation_generation { };
     };
     // Published artifacts own immutable keys. Keep their full hash with the
-    // borrowed pointer for resident-table growth.
+    // borrowed pointer so probes can reject collisions and reuse the hash
+    // when a new key is inserted.
     class ResidentKey {
     public:
         explicit ResidentKey(const JitArtifactKey* key) noexcept
+            : ResidentKey { key, JitArtifactKeyHash { }(*key) }
+        {
+        }
+
+        ResidentKey(const JitArtifactKey* key, std::size_t hash) noexcept
             : key_ { key }
-            , hash_ { JitArtifactKeyHash { }(*key) }
+            , hash_ { hash }
         {
         }
 
@@ -567,10 +641,22 @@ private:
     };
     struct JitArtifactKeyPointerEqual {
         using is_transparent = void;
+        [[nodiscard]] bool operator()(const JitArtifactKey& left,
+            const JitArtifactKey& right) const noexcept
+        {
+            return left == right;
+        }
+        [[nodiscard]] bool operator()(const ResidentKey& left,
+            const ResidentKey& right) const noexcept
+        {
+            return left.hash() == right.hash() && (*this)(
+                static_cast<const JitArtifactKey*>(left),
+                static_cast<const JitArtifactKey*>(right));
+        }
         [[nodiscard]] bool operator()(const JitArtifactKey* left,
             const JitArtifactKey* right) const noexcept
         {
-            return *left == *right;
+            return left == right || *left == *right;
         }
         [[nodiscard]] bool operator()(const JitArtifactKey* left,
             const JitArtifactKey& right) const noexcept
@@ -583,10 +669,10 @@ private:
             return left == *right;
         }
     };
-    using ArtifactMap = std::unordered_map<ResidentKey,
+    using ArtifactMap = tsl::robin_map<ResidentKey,
         ArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using DiskArtifactMap = std::unordered_map<JitArtifactKey,
-        DiskArtifactRecord, JitArtifactKeyHash>;
+        DiskArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using PendingWritebackMap =
         std::unordered_map<const JitArtifactKey*, PendingWriteback,
             JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
@@ -599,32 +685,51 @@ private:
     };
 
     void touch_locked(ArtifactMap::iterator iterator) const;
+    void erase_resident_locked(ArtifactMap::iterator iterator) const;
+    void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
     void note_artifact_consumed_locked(
         const JitArtifactLookup& lookup) const noexcept;
+    void record_native_imported_locked(
+        const JitArtifactLookup& lookup) const noexcept;
     void mark_hotset_dirty_locked() const noexcept;
     [[nodiscard]] std::optional<HotsetSnapshot> hotset_snapshot_locked() const;
     [[nodiscard]] ArtifactMap::iterator promote_retention_locked(
-        const JitArtifactKey& key, JitArtifactRetention retention) const;
+        const ResidentKey& resident_key, JitArtifactRetention retention) const;
     void promote_resident_retention_locked(
         ArtifactMap::iterator iterator) const;
     void evict_until_fit_locked(std::size_t required_bytes) const;
     // Callers hold mutex_ and have already ruled out a resident entry.
-    ArtifactMap::iterator insert_absent_locked(std::shared_ptr<const BlockArtifact> artifact,
-        std::size_t serialized_bytes, bool loaded_from_disk = false,
-        bool startup_prefetched = false,
-        JitArtifactRetention retention = JitArtifactRetention::Normal) const;
-    [[nodiscard]] bool enqueue_writeback_locked(
+    ArtifactMap::iterator insert_absent_locked(
+        std::shared_ptr<const BlockArtifact> artifact, std::size_t key_hash,
+        std::size_t serialized_bytes,
+        DiskArtifactMap::const_iterator disk, bool loaded_from_disk,
+        bool startup_prefetched, JitArtifactRetention retention) const;
+    // Publication has established that writeback is enabled and the key is new.
+    [[nodiscard]] bool enqueue_absent_writeback_locked(
         const std::shared_ptr<const BlockArtifact>& artifact,
         std::size_t serialized_bytes, JitArtifactRetention retention) const;
     void retire_writeback_locked(const JitArtifactKey& key) const;
     void writeback_loop();
     void perform_background_prepare(
         JitArtifactKey key, JitArtifactRetention retention) noexcept;
+    [[nodiscard]] bool queue_background_prepare_locked(
+        const JitArtifactKey& key, JitArtifactRetention retention) const;
+    void merge_disk_record_locked(
+        const JitArtifactKey& key, DiskArtifactRecord record) const;
+    [[nodiscard]] bool sync_writer_generation(const std::filesystem::path& path,
+        std::optional<std::uint64_t> generation, bool allow_missing) const;
+    [[nodiscard]] AppendResult append_journal(
+        const std::filesystem::path& path, const std::filesystem::path& append_path,
+        std::uint64_t base_size, std::uint64_t configured_limit,
+        std::uint64_t journal_size,
+        const std::vector<std::shared_ptr<const BlockArtifact>>& artifacts,
+        const std::atomic<bool>* cancel) const;
     [[nodiscard]] bool append_writeback_batch(
         const std::vector<std::shared_ptr<const BlockArtifact>>& batch)
         const noexcept;
+    [[nodiscard]] bool prepare_portable_persistence() const noexcept;
     [[nodiscard]] bool load_coordinated(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] AppendResult append_new_artifacts(
@@ -641,8 +746,11 @@ private:
     // Pointer-keyed resident and pending metadata is anchored by the immutable
     // artifact shared_ptr in each value. Their order lists borrow the same key.
     mutable ArtifactMap artifacts_;
-    mutable std::list<const JitArtifactKey*> lru_;
-    mutable std::list<const JitArtifactKey*>::iterator boot_lru_begin_;
+#if defined(__ANDROID__)
+    std::shared_ptr<JitNativeSessionPool> native_session_pool_;
+#endif
+    mutable std::list<ResidentKey> lru_;
+    mutable std::list<ResidentKey>::iterator boot_lru_begin_;
     mutable PendingWritebackMap pending_writebacks_;
     mutable std::list<const JitArtifactKey*> writeback_order_;
     mutable DiskReadFlightMap disk_read_flights_;
@@ -675,6 +783,7 @@ private:
     mutable std::mutex persistence_mutex_;
     mutable std::condition_variable writeback_condition_;
     mutable bool writeback_stopping_ { };
+    std::atomic<bool> writeback_pressure_ { };
     mutable bool writeback_disabled_ { };
     mutable bool background_worker_started_ { };
     mutable std::atomic<bool> writeback_cancel_requested_ { };
@@ -685,6 +794,10 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
+    mutable std::atomic<bool> portable_artifacts_available_ { };
+    std::shared_ptr<JitNativeCache> native_persistent_cache_;
+    std::filesystem::path native_cache_namespace_;
+    mutable std::optional<std::shared_ptr<void>> native_portable_reservation_;
 };
 
 // Per-process mutable execution state. CPU registers, AddressSpace and HLE
@@ -692,6 +805,7 @@ private:
 // supplies context identity and writable link cells for immutable artifacts.
 class ExecutionContext {
 public:
+    std::shared_ptr<SharedImmutableCodeCache> immutable_code_cache;
     ExecutionContext();
     explicit ExecutionContext(std::uint32_t process_id);
     ~ExecutionContext();
@@ -715,11 +829,15 @@ public:
     [[nodiscard]] std::size_t create_link_cell();
     void link(std::size_t cell, std::uint64_t target_token);
     void unlink(std::size_t cell);
-    [[nodiscard]] std::uint64_t linked_target(std::size_t cell) const;
     [[nodiscard]] std::atomic<std::uint64_t>* link_cell_address(
         std::size_t cell) const;
     [[nodiscard]] Dynarmic::A32::NativeCodeSlab*
     native_code_slab() const noexcept;
+    // Swap storage at a stopped execution boundary after all compiler
+    // workers have finished and the old executors have detached.
+    [[nodiscard]] std::shared_ptr<Dynarmic::A32::NativeCodeSlab>
+    replace_native_code_slab(
+        std::shared_ptr<Dynarmic::A32::NativeCodeSlab> replacement);
 
     // Guest address-space changes are published once per process context. The
     // slab owns the actual generation transition; this epoch lets each
@@ -752,6 +870,8 @@ public:
     }
 
 private:
+    std::uint64_t advance_cache_clear_epoch() noexcept;
+
     struct LinkCell {
         std::atomic<std::uint64_t> target_token { };
     };

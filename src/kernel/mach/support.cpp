@@ -23,6 +23,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_iokit.hpp"
+#include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/kernel_network.hpp"
@@ -131,10 +132,14 @@ namespace mach_support {
             // than querying every page. The existing interval map includes
             // nonresident and no-access mappings as occupied address space.
             const auto region = memory.mapping_region_at_or_after(*candidate);
-            if (!region || static_cast<std::uint64_t>(*candidate) + size <=
-                               region->address)
+            if (region && static_cast<std::uint64_t>(*candidate) + size >
+                              region->address) {
+                candidate = align_candidate(region->end);
+            } else if (const auto end = memory.native_host_load_end(*candidate, size)) {
+                candidate = align_candidate(*end);
+            } else {
                 return candidate;
-            candidate = align_candidate(region->end);
+            }
         }
         return std::nullopt;
     }
@@ -419,16 +424,13 @@ namespace mach_support {
         const KernelSharedState& state, std::uint32_t object)
     {
         const auto inflight = state.mach_inflight_send_rights.find(object);
-        const auto has_inflight =
-            inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0;
+        // A queued message, kernel hold or live task capability suffices.
+        if (inflight != state.mach_inflight_send_rights.end() && inflight->second)
+            return true;
         const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        const auto has_kernel_hold =
-            kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0;
-        return state.mach_namespaces.right_reference_count(
-                   object, xnu::ipc::Right::Send) != 0 ||
-               has_inflight || has_kernel_hold;
+        if (kernel_hold != state.mach_kernel_send_rights.end() && kernel_hold->second)
+            return true;
+        return state.mach_namespaces.has_send_rights(object);
     }
 
     bool enqueue_no_senders_notification_locked(
@@ -588,8 +590,8 @@ namespace mach_support {
         // A receive may be asleep on this object without any queued message.
         // Make the scheduler revisit its cached namespace capability on the
         // next poll.
-        state.note_mach_queue_topology_change_locked(object);
         state.mach_send_waiters.destroy(object, state.clock.now());
+        state.note_mach_queue_topology_change_locked(object);
         state.mach_send_possible_armed_destinations.erase(object);
         struct RemovalGuard {
             KernelSharedState& state;
@@ -715,6 +717,8 @@ namespace mach_support {
                 memory == state.arm64_task_address_spaces.end() ? nullptr : memory->second,
                 pid, object);
         }
+        if (state.iokit_camera_accelerator_connections.contains(object))
+            kernel_iokit::camera::close_connection_locked(state, object);
         state.iokit_connections.erase(object);
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);
@@ -746,18 +750,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_memory_entries.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         // Erase the backing entry before queue teardown (see the recursion
@@ -772,18 +765,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_fileports.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         state.mach_fileports.erase(object);
@@ -794,18 +776,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t object)
     {
         if (!state.mach_vouchers.contains(object) ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         state.mach_vouchers.erase(object);
@@ -963,6 +934,7 @@ namespace mach_support {
             release_kernel_send_right_locked(state, object);
         state.task_thread_port_objects.erase_task(pid);
         state.queued_mach_dependencies.erase_sender(pid);
+        state.erase_foreground_ipc_boost_locked(pid);
         std::erase_if(state.mach_importance_watch_tasks,
             [pid](const auto& entry) { return entry.second == pid; });
         std::erase_if(state.task_port_pids,
@@ -1076,18 +1048,7 @@ namespace mach_support {
             state.iokit_connections.contains(object) ||
             state.iokit_interest_notifications.contains(object);
         if (!transient_iokit_object ||
-            state.mach_namespaces.right_reference_count(
-                object, xnu::ipc::Right::Send) != 0) {
-            return;
-        }
-        const auto inflight = state.mach_inflight_send_rights.find(object);
-        if (inflight != state.mach_inflight_send_rights.end() &&
-            inflight->second != 0) {
-            return;
-        }
-        const auto kernel_hold = state.mach_kernel_send_rights.find(object);
-        if (kernel_hold != state.mach_kernel_send_rights.end() &&
-            kernel_hold->second != 0) {
+            port_has_send_rights_locked(state, object)) {
             return;
         }
         // These objects model kernel-owned IOKit ports. Their receive right is

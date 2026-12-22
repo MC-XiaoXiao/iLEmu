@@ -270,9 +270,9 @@ std::uint32_t ensure_hid_service_locked(KernelSharedState& state)
     std::map<std::string, Property> properties;
     properties.emplace("HIDServiceSupport",
         Property { Property::Kind::Boolean, { std::byte { 1 } } });
-    if (supports_builtin_hid_service(state))
-        properties.emplace("Built-In",
-            Property { Property::Kind::Boolean, { std::byte { 1 } } });
+    // AutoBrightness selects its primary sensor by this CFBoolean property.
+    properties.emplace("Built-In",
+        Property { Property::Kind::Boolean, { std::byte { 1 } } });
     // The sensor reports calibrated lux; firmware's adaptive plugin consumes
     // that format instead of the legacy raw photodiode channels.
     properties.emplace("UseAABPlugin",
@@ -296,7 +296,9 @@ std::uint32_t ensure_hid_service_locked(KernelSharedState& state)
             std::string { hid_event_service_class },
             { std::string { io_service_class } }, std::move(properties),
             "IOService:/AmbientLightSensor", state.iokit_registry_root_object,
-            KernelSharedState::IOKitUserClientKind::AmbientLightHid });
+            supports_builtin_hid_service(state)
+                ? KernelSharedState::IOKitUserClientKind::AmbientLightHid
+                : KernelSharedState::IOKitUserClientKind::HidEventService });
     return object;
 }
 

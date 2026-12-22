@@ -50,6 +50,10 @@ void HostFileIoRequest::execute(bool write, bool append)
         bytes_.resize(static_cast<std::size_t>(result));
     ready_.store(true, std::memory_order_release);
 }
+HostFileIo::HostFileIo(std::function<void()> completion_wake)
+    : completion_wake_ { std::move(completion_wake) }
+{
+}
 HostFileIo::~HostFileIo() { worker_.wait_idle(); }
 std::shared_ptr<HostFileIoRequest> HostFileIo::submit(int descriptor,
     std::uint64_t offset, std::vector<std::byte> bytes, bool write, bool append)
@@ -59,7 +63,8 @@ std::shared_ptr<HostFileIoRequest> HostFileIo::submit(int descriptor,
     if (!request->ready()) {
         const auto task =
             worker_.submit(HostWorkKind::Maintenance, std::nullopt,
-                [request, write, append] { request->execute(write, append); });
+                [request, write, append] { request->execute(write, append); },
+                std::chrono::nanoseconds::zero(), completion_wake_);
         if (!task) {
             request->error_ = EIO;
             request->ready_.store(true, std::memory_order_release);

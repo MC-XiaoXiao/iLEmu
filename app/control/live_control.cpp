@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -229,14 +230,24 @@ void LiveControl::wait_for(std::chrono::nanoseconds timeout)
     if (closed_ || timeout <= std::chrono::nanoseconds::zero())
         return;
     const auto nanoseconds = timeout.count();
+    pollfd descriptors[] { { descriptor_, POLLIN | POLLHUP, 0 },
+        { wake_read_, POLLIN, 0 } };
+#if defined(__linux__)
+    // File I/O and realtime pacing can request a sub-millisecond deadline.
+    // Keep that precision instead of extending every such wait to a full ms.
+    const timespec poll_timeout {
+        static_cast<time_t>(nanoseconds / 1'000'000'000),
+        static_cast<long>(nanoseconds % 1'000'000'000)
+    };
+    while (::ppoll(descriptors, 2, &poll_timeout, nullptr) < 0 && errno == EINTR) { }
+#else
     const auto whole_milliseconds = nanoseconds / 1'000'000;
     const auto milliseconds =
         whole_milliseconds + (nanoseconds % 1'000'000 != 0 ? 1 : 0);
     const auto poll_timeout =
         milliseconds >= INT_MAX ? INT_MAX : static_cast<int>(milliseconds);
-    pollfd descriptors[] { { descriptor_, POLLIN | POLLHUP, 0 },
-        { wake_read_, POLLIN, 0 } };
     while (::poll(descriptors, 2, poll_timeout) < 0 && errno == EINTR) { }
+#endif
     if ((descriptors[1].revents & POLLIN) != 0) {
         char bytes[128];
         while (::read(wake_read_, bytes, sizeof(bytes)) > 0) { }
@@ -245,6 +256,15 @@ void LiveControl::wait_for(std::chrono::nanoseconds timeout)
 
 std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
 {
+    if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+    // Preserve leading/trailing spaces in committed text. The first space
+    // after the command is the delimiter; everything after it is payload.
+    if (line.starts_with("text ")) {
+        auto command = simple_command(LiveControlCommandKind::Text);
+        command.message = line.substr(5);
+        return { std::move(command) };
+    }
     line = trim(std::move(line));
     if (line.empty() || line.front() == '#')
         return { };
@@ -252,9 +272,26 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
     std::istringstream parser { line };
     std::string operation;
     parser >> operation;
-    if (operation == "sensor") {
-        auto command = simple_command(LiveControlCommandKind::Sensor);
+    if (operation == "sensor" || operation == "camera") {
+        auto command = simple_command(operation == "camera"
+            ? LiveControlCommandKind::Camera : LiveControlCommandKind::Sensor);
         std::getline(parser, command.message);
+        return { std::move(command) };
+    }
+    if (operation == "key") {
+        std::string key, trailing;
+        parser >> key;
+        if (parser >> trailing)
+            return { error_command("key requires backspace, return or tab") };
+        auto command = simple_command(LiveControlCommandKind::Text);
+        if (key == "backspace")
+            command.message = "\b";
+        else if (key == "return")
+            command.message = "\n";
+        else if (key == "tab")
+            command.message = "\t";
+        else
+            return { error_command("key requires backspace, return or tab") };
         return { std::move(command) };
     }
     if (operation == "quit")
@@ -560,17 +597,21 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
     const auto phase = parse_phase(phase_name);
     float x = 0.0F;
     float y = 0.0F;
-    std::string trailing;
-    if (!phase || !(parser >> x >> y) || (parser >> trailing) ||
-        !valid_touch_position(x, y, geometry_)) {
+    if (!phase || !(parser >> x >> y) || !valid_touch_position(x, y, geometry_)) {
         return { error_command(
-            "expected touch <down|move|up|cancel> x y inside " +
+            "expected touch <down|move|up|cancel> x y [contact-id] inside " +
             std::to_string(geometry_.width) + "x" +
             std::to_string(geometry_.height)) };
     }
     LiveControlCommand command;
     command.kind = LiveControlCommandKind::Touch;
     command.touch = TouchInput { *phase, x, y };
+    parser >> std::ws;
+    if (!parser.eof()) {
+        if (parser.peek() == '-' || !(parser >> command.touch.contact_id) ||
+            !(parser >> std::ws).eof())
+            return { error_command("expected one unsigned touch contact ID") };
+    }
     return { std::move(command) };
 }
 

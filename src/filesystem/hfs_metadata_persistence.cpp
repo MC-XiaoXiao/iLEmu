@@ -98,6 +98,19 @@ bool MetadataProvider::persist_override(
     return true;
 }
 
+void MetadataProvider::observe_persisted(
+    const Metadata& metadata, MetadataOverride& update) const
+{
+    // Attribute writes change host ctime. Observe it after the last write
+    // while preserving the guest change time that the host cannot store.
+    if (const auto current = query(metadata.host_path, true, false,
+            metadata.host_descriptor, MetadataQueryFields::Identity)) {
+        const auto change_time = update.change_time;
+        update.observe(*current);
+        update.change_time = change_time;
+    }
+}
+
 bool MetadataProvider::persist_named_attribute(const Metadata& metadata,
     std::string_view name, const std::optional<std::vector<std::byte>>& value)
 {

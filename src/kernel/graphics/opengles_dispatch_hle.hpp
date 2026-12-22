@@ -41,6 +41,8 @@ private:
         std::uint32_t host_context { };
         std::uint32_t shared { };
         std::map<std::uint32_t, std::uint32_t> parameters;
+        std::uint32_t profiler_storage { };
+        std::uint32_t fence_queue { };
     };
     void choose_pixel_format(UserlandHleCall& call);
     void create_context(UserlandHleCall& call, bool shared_is_context);

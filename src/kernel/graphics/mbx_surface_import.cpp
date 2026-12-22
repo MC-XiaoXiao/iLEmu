@@ -8,7 +8,7 @@
 #include "graphics/display.hpp"
 #include "surface_guest_import.hpp"
 
-#include <stdexcept>
+#include <new>
 #include <utility>
 
 namespace ilemu {
@@ -63,7 +63,7 @@ try {
     lease->owner = call.cpu().processor_id();
     sync_lease_ = lease;
     await_flush_surfaces(call, std::move(lease), std::move(plan));
-} catch (...) {
+} catch (const std::bad_alloc&) {
     call.set_return(mbx2d_abi::failure);
 }
 
@@ -71,13 +71,13 @@ void Mbx2dHle::await_flush_surfaces(UserlandHleCall& call,
     std::shared_ptr<GraphicsCallLease> lease, std::shared_ptr<FlushPlan> plan)
 try {
     if (plan->owner != renderer_owner_ || lease->cancelled || lease->consumed)
-        throw std::runtime_error { "stale MBX import" };
+        return fail_import(call, lease);
     if (!plan->prepared) {
         const auto bytes =
             static_cast<std::size_t>(plan->count) * sizeof(std::uint32_t);
         if (!plan->mapping.valid() ||
             !call.memory().accessible(plan->array, bytes, MemoryPermission::Read))
-            throw std::runtime_error { "MBX surface list was replaced" };
+            return fail_import(call, lease);
         const auto metadata_bytes =
             static_cast<std::size_t>(plan->count) * sizeof(FlushPlan::Entry);
         plan->credit = reserve_gles_host_preparation(metadata_bytes);
@@ -99,14 +99,14 @@ try {
             const auto handle = call.memory().read32(address);
             const auto found = handle ? surfaces_.find(*handle) : surfaces_.end();
             if (found == surfaces_.end())
-                throw std::runtime_error { "missing MBX list surface" };
+                return fail_import(call, lease);
             FlushPlan::Entry entry;
             entry.handle = *handle;
             entry.id = found->second.core_surface_id;
             if (entry.id != 0) {
                 const auto backing = surface_store_->find(entry.id);
                 if (!backing)
-                    throw std::runtime_error { "missing MBX list backing" };
+                    return fail_import(call, lease);
                 entry.base = backing->base;
                 entry.size = backing->allocation_size;
                 entry.publication = backing->provenance.publication_sequence;
@@ -125,12 +125,12 @@ try {
         const auto& entry = plan->entries[plan->next];
         const auto found = surfaces_.find(entry.handle);
         if (found == surfaces_.end())
-            throw std::runtime_error { "missing MBX import surface" };
+            return fail_import(call, lease);
         if (found->second.client_backing)
             found->second.client_host_source_dirty = true;
         const auto id = found->second.core_surface_id;
         if (id != entry.id)
-            throw std::runtime_error { "MBX import handle was replaced" };
+            return fail_import(call, lease);
         if (id == 0) {
             ++plan->next;
             continue;
@@ -142,11 +142,11 @@ try {
             surface_store_->host_surface(id) != entry.surface ||
             !call.memory().accessible(
                 entry.base, entry.size, MemoryPermission::Read))
-            throw std::runtime_error { "MBX import backing was replaced" };
+            return fail_import(call, lease);
         const auto imported =
             surface_store_->try_synchronize_from_guest(call.memory(), id);
         if (imported == SurfaceStore::CpuImportResult::Failed)
-            throw std::runtime_error { "MBX surface import failed" };
+            return fail_import(call, lease);
         if (imported == SurfaceStore::CpuImportResult::Completed) {
             ++plan->next;
             continue;
@@ -165,7 +165,7 @@ try {
                         [this, lease, plan](UserlandHleCall& ready) {
                             await_flush_surfaces(ready, lease, plan);
                         });
-                } catch (...) {
+                } catch (const std::bad_alloc&) {
                     fail_import(resumed, lease);
                 }
             },
@@ -175,7 +175,7 @@ try {
     lease->consume();
     // Unified-memory visibility only: no encoder finish or scanout is added.
     call.set_return(mbx2d_abi::success);
-} catch (...) {
+} catch (const std::bad_alloc&) {
     fail_import(call, lease);
 }
 void Mbx2dHle::import_source(UserlandHleCall& call, bool context_api,
@@ -248,7 +248,7 @@ try {
                     if (capture_pixels) {
                         if (pixels.size() !=
                             static_cast<std::uint64_t>(source.width) * source.height)
-                            throw std::runtime_error { "invalid MBX source image" };
+                            return fail_import(resumed, lease);
                         source.cpu_frame = std::make_shared<DisplayFrame>(
                             DisplayFrame { source.width, source.height, 0,
                                 std::move(pixels) });
@@ -256,7 +256,7 @@ try {
                     continuation(resumed, source, destination);
                     if (owns_lease || !resumed.has_pending_completion())
                         lease->consume();
-                } catch (...) {
+                } catch (const std::bad_alloc&) {
                     fail_import(resumed, lease);
                 }
             };
@@ -278,10 +278,10 @@ try {
                 },
                 lease);
         }
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         fail_import(call, lease);
     }
-} catch (...) {
+} catch (const std::bad_alloc&) {
     call.set_return(mbx2d_abi::failure);
 }
 

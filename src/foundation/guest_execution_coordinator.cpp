@@ -10,12 +10,13 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#include <vector>
 
 namespace ilemu {
 
@@ -33,6 +34,8 @@ struct GuestExecutionCoordinator::Impl {
     struct Channel {
         std::condition_variable work_available;
         std::thread worker;
+        // Indexed by scheduled processor, independent of the worker carrying it.
+        std::uint64_t last_owner { };
         GuestExecutionRequest* request { };
         State state { State::Idle };
     };
@@ -43,10 +46,12 @@ struct GuestExecutionCoordinator::Impl {
 
     std::mutex mutex;
     std::condition_variable completion_available;
-    std::vector<Channel> channels;
+    // Parked workers retain references across additions at the back.
+    std::deque<Channel> channels;
     std::size_t outstanding { };
     bool stopping { };
     CpuTimeSource cpu_time_source;
+    execution::GuestCooperationSignal commit_signal;
 };
 
 GuestExecutionCoordinator::GuestExecutionCoordinator(std::size_t worker_count,
@@ -71,6 +76,28 @@ GuestExecutionCoordinator::~GuestExecutionCoordinator()
     stop();
 }
 
+std::size_t GuestExecutionCoordinator::ensure_channels(std::size_t requested)
+{
+    std::lock_guard lock { impl_->mutex };
+    if (impl_->stopping || impl_->outstanding)
+        throw std::logic_error { "cannot grow active guest execution channels" };
+    auto& channels = impl_->channels;
+    while (channels.size() < requested) {
+        const auto index = channels.size();
+        try {
+            auto& channel = channels.emplace_back();
+            channel.worker = std::thread([this, index] { worker_loop(index); });
+        } catch (const std::exception&) {
+            // Allocation or thread creation can fail under resource pressure.
+            // No request has been published, and earlier workers stay valid.
+            if (channels.size() > index)
+                channels.pop_back();
+            break;
+        }
+    }
+    return channels.size();
+}
+
 void GuestExecutionCoordinator::stop() noexcept
 {
     {
@@ -87,28 +114,39 @@ void GuestExecutionCoordinator::stop() noexcept
 void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
 {
     std::lock_guard lock { impl_->mutex };
-    if (!request.cpu || request.execution_slot >= impl_->channels.size())
+    const auto channel_index = request.channel();
+    if (!request.cpu || channel_index >= impl_->channels.size() ||
+        request.scheduled_processor.value_or(0) >= impl_->channels.size())
         throw std::invalid_argument { "guest request requires a CPU and valid channel" };
     if (impl_->stopping)
         throw std::logic_error { "guest execution channels are stopping" };
-    auto& channel = impl_->channels[request.execution_slot];
+    auto& channel = impl_->channels[channel_index];
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
     for (const auto& other : impl_->channels)
-        if (other.request && other.request->cpu == request.cpu)
+        if (other.request && (other.request->cpu == request.cpu ||
+                (other.request->cpu->execution_pool_ == request.cpu->execution_pool_ &&
+                    other.request->execution_slot == request.execution_slot) ||
+                (request.scheduled_processor &&
+                    request.scheduled_processor == other.request->scheduled_processor)))
             throw std::logic_error { "guest CPU already has an outstanding request" };
     publish_locked(request);
 }
 
-void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request)
+void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
+    execution::GuestCooperationSignal* commit_signal,
+    std::uint64_t commit_generation, bool control_owner)
 {
-    auto& channel = impl_->channels[request.execution_slot];
+    auto& channel = impl_->channels[request.channel()];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
+    request.commit_signal = commit_signal;
+    request.commit_generation = commit_generation;
     channel.request = &request;
-    channel.state = Impl::State::Submitted;
+    channel.state = control_owner ? Impl::State::Running : Impl::State::Submitted;
     ++impl_->outstanding;
-    channel.work_available.notify_one();
+    if (!control_owner)
+        channel.work_available.notify_one();
 }
 
 GuestExecutionRequest* GuestExecutionCoordinator::wait()
@@ -152,32 +190,74 @@ void GuestExecutionCoordinator::notify_host_completion() noexcept
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     const std::function<void()>& service_host)
 {
-    {
-        std::lock_guard lock { impl_->mutex };
-        if (impl_->outstanding != 0U)
-            throw std::logic_error { "guest execution windows cannot overlap" };
-        if (impl_->stopping)
-            throw std::logic_error { "guest execution channels are stopping" };
-        // Validate before dispatch so a malformed window cannot partially execute.
-        for (std::size_t i = 0; i < requests.size(); ++i) {
-            if (!requests[i] || !requests[i]->cpu ||
-                requests[i]->execution_slot >= impl_->channels.size())
-                throw std::invalid_argument { "invalid guest execution request" };
-            for (std::size_t j = 0; j < i; ++j)
-                if (requests[i]->cpu == requests[j]->cpu ||
-                    requests[i]->execution_slot == requests[j]->execution_slot)
-                    throw std::invalid_argument { "duplicate guest execution channel or CPU" };
-        }
-        if (requests.empty())
-            return;
-        for (auto* request : requests)
-            publish_locked(*request);
+    run_window(requests, service_host, false);
+}
+
+void GuestExecutionCoordinator::run_with_control_lane(
+    std::span<GuestExecutionRequest*> requests,
+    const std::function<void()>& service_host)
+{
+    run_window(requests, service_host, true);
+}
+
+void GuestExecutionCoordinator::run_window(
+    std::span<GuestExecutionRequest*> requests,
+    const std::function<void()>& service_host, bool use_control_lane)
+{
+    std::unique_lock lock { impl_->mutex };
+    if (impl_->outstanding != 0U)
+        throw std::logic_error { "guest execution windows cannot overlap" };
+    if (impl_->stopping)
+        throw std::logic_error { "guest execution channels are stopping" };
+    // Validate before dispatch so a malformed window cannot partially execute.
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (!requests[i] || !requests[i]->cpu)
+            throw std::invalid_argument { "invalid guest execution request" };
+        const auto channel = requests[i]->channel();
+        if (channel >= impl_->channels.size() ||
+            requests[i]->scheduled_processor.value_or(0) >= impl_->channels.size())
+            throw std::invalid_argument { "invalid guest execution channel" };
+        for (std::size_t j = 0; j < i; ++j)
+            if (requests[i]->cpu == requests[j]->cpu ||
+                channel == requests[j]->channel() ||
+                (requests[i]->scheduled_processor &&
+                    requests[i]->scheduled_processor == requests[j]->scheduled_processor) ||
+                (requests[i]->cpu->execution_pool_ == requests[j]->cpu->execution_pool_ &&
+                    requests[i]->execution_slot == requests[j]->execution_slot))
+                throw std::invalid_argument { "duplicate guest execution channel, processor, CPU or pool slot" };
     }
+    if (requests.empty())
+        return;
+    auto next_host_service =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    // Capture once before any worker can run. A late-starting lane must
+    // still observe an SVC completed by an earlier lane in this window.
+    auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
+    const auto commit_generation = impl_->commit_signal.generation();
+    // Preserve scheduler order and every physical slot. Only the carrier of
+    // the first selected lane changes; its worker stays idle for this window.
+    auto* control_request = use_control_lane && requests.size() > 1U
+        ? requests.front() : nullptr;
+    for (auto* request : requests)
+        publish_locked(*request, commit_signal, commit_generation,
+            request == control_request);
+
     try {
-        for (;;) {
-            std::unique_lock lock { impl_->mutex };
-            if (impl_->outstanding == 0U)
-                break;
+        if (control_request) {
+            std::exception_ptr execution_error;
+            lock.unlock();
+            try {
+                execute_on_channel(*control_request);
+            } catch (...) {
+                execution_error = std::current_exception();
+            }
+            lock.lock();
+            impl_->channels[control_request->channel()].state =
+                Impl::State::Completed;
+            if (execution_error)
+                std::rethrow_exception(execution_error);
+        }
+        while (impl_->outstanding != 0U) {
             const auto completed = [this] {
                 return std::any_of(impl_->channels.begin(), impl_->channels.end(),
                     [](const auto& channel) {
@@ -185,8 +265,8 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                     });
             };
             if (service_host)
-                impl_->completion_available.wait_for(
-                    lock, std::chrono::milliseconds { 1 }, completed);
+                impl_->completion_available.wait_until(
+                    lock, next_host_service, completed);
             else
                 impl_->completion_available.wait(lock, completed);
             for (auto& channel : impl_->channels) {
@@ -196,56 +276,200 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                     --impl_->outstanding;
                 }
             }
-            const bool pending = impl_->outstanding != 0U;
-            lock.unlock();
-            if (pending && service_host)
+            if (service_host && std::chrono::steady_clock::now() >= next_host_service) {
+                lock.unlock();
                 service_host();
+                next_host_service = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds { 1 };
+                lock.lock();
+            }
         }
     } catch (...) {
+        if (lock.owns_lock())
+            lock.unlock();
         while (wait()) { }
         throw;
     }
 }
 
+void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& request,
+    const std::function<void()>& service_host)
+{
+    const auto host_service_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    {
+        std::lock_guard lock { impl_->mutex };
+        if (impl_->outstanding != 0U || impl_->stopping ||
+            !request.cpu || request.channel() >= impl_->channels.size() ||
+            request.scheduled_processor.value_or(0) >= impl_->channels.size())
+            throw std::logic_error { "invalid control-owner execution window" };
+        auto& channel = impl_->channels[request.channel()];
+        if (channel.state != Impl::State::Idle)
+            throw std::logic_error { "control-owner execution channel is occupied" };
+        request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
+        request.completion_generation = polled_completion_generation_;
+        request.commit_signal = nullptr;
+        request.commit_generation = impl_->commit_signal.generation();
+        channel.request = &request;
+        channel.state = Impl::State::Running;
+        ++impl_->outstanding;
+    }
+    const auto release = [&] {
+        std::lock_guard lock { impl_->mutex };
+        auto& channel = impl_->channels[request.channel()];
+        channel.request = nullptr;
+        channel.state = Impl::State::Idle;
+        --impl_->outstanding;
+    };
+    try {
+        execute_on_channel(request);
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    // Frontend collection continues independently during execute(). Deliver its
+    // retained commands on the same overdue final boundary as run(singleton).
+    if (service_host && std::chrono::steady_clock::now() >= host_service_deadline)
+        service_host();
+}
+
+void GuestExecutionCoordinator::execute_on_channel(GuestExecutionRequest& request)
+{
+    struct ChannelScope {
+        bool previous { std::exchange(execution_channel_active, true) };
+        ~ChannelScope() { execution_channel_active = previous; }
+    } scope;
+    const auto cpu_started = impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
+    if (auto* timing = request.native_dispatch ? request.native_dispatch->timing : nullptr) {
+        timing->pc = request.cpu->registers()[15];
+        const auto begin = std::chrono::steady_clock::now();
+        execute_bound(request, request.scheduled_processor
+            ? &impl_->channels[*request.scheduled_processor].last_owner : nullptr);
+        timing->wall = std::chrono::steady_clock::now() - begin;
+    } else {
+        execute_bound(request, request.scheduled_processor
+            ? &impl_->channels[*request.scheduled_processor].last_owner : nullptr);
+    }
+    if (!request.tick_budget_only && request.yield_peers_on_completion)
+        request.completed_at = std::chrono::steady_clock::now();
+    if (!request.tick_budget_only && request.commit_signal &&
+        (request.result.svc || request.yield_peers_on_completion))
+        request.commit_signal->notify();
+    if (impl_->cpu_time_source && !request.skipped_before_entry)
+        request.cpu_time_ns = impl_->cpu_time_source() - cpu_started;
+}
+
 void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
+{
+    execute_bound(request, nullptr);
+}
+
+void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
+    std::uint64_t* processor_owner) noexcept
 {
     request.result = { };
     request.error = nullptr;
     request.cpu_time_ns = 0;
+    request.skipped_before_entry = false;
     try {
         const execution::GuestCooperationScope cooperation {
-            request.cooperation_signal, request.completion_generation };
+            request.tick_budget_only ? nullptr : request.cooperation_signal, request.completion_generation,
+            request.tick_budget_only ? nullptr : request.commit_signal, request.commit_generation };
+        using Clock = std::chrono::steady_clock;
+        if (!request.tick_budget_only && request.absolute_deadline) {
+            request.host_deadline = std::min(request.host_deadline, *request.absolute_deadline);
+            if (Clock::now() >= request.host_deadline || execution::GuestCooperationScope::requested()) {
+                request.skipped_before_entry = true;
+                request.result.host_yielded = true;
+                return;
+            }
+        }
+        std::optional<execution::NativeDispatchScope> native;
+        if (request.native_dispatch)
+            native.emplace(*request.native_dispatch);
         std::optional<AddressSpace::ExclusiveAccess> access;
         if (request.exclusive_memory)
             access.emplace(*request.exclusive_memory);
-        if (request.single_step) {
+        // Acquiring the VM can itself consume the rest of the peer window.
+        if (!request.tick_budget_only && request.absolute_deadline) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                request.host_deadline - Clock::now());
+            if (remaining <= std::chrono::nanoseconds::zero() ||
+                execution::GuestCooperationScope::requested()) {
+                request.skipped_before_entry = true;
+                request.result.host_yielded = true;
+                return;
+            }
+            request.host_slice_budget = std::min(request.host_slice_budget, remaining);
+        }
+        const auto enter = [&] {
+            if (request.on_serial_entry)
+                request.on_serial_entry();
+            // A skipped carrier never switches the processor's ARM exclusive
+            // monitor. Invalidate on a real A -> B -> A switch across pools.
+            if (processor_owner) {
+                auto& cpu = *request.cpu;
+                if (cpu.last_scheduled_processor_ != request.scheduled_processor ||
+                    *processor_owner != cpu.execution_incarnation_)
+                    cpu.last_native_execution_slot_.reset();
+                cpu.last_scheduled_processor_ = request.scheduled_processor;
+                *processor_owner = cpu.execution_incarnation_;
+            }
+        };
+        if (request.single_step || request.tick_budget_only) {
+            enter();
+            request.result = request.single_step || request.progress_step
+                ? request.cpu->step(request.execution_slot)
+                : request.cpu->run(request.tick_budget, request.execution_slot);
+            return;
+        }
+        const auto entered = std::chrono::steady_clock::now();
+        auto deadline = std::min(request.host_deadline, entered + request.host_slice_budget);
+        if (request.new_host_turn)
+            request.host_deadline = deadline;
+        // A recovery step has no cooperative timer. Admit one instruction
+        // only if the external deadlines still allow execution at entry.
+        if (request.progress_step && deadline > entered) {
+            enter();
             request.result = request.cpu->step(request.execution_slot);
             return;
         }
-        const auto deadline = std::min(request.host_deadline,
-            std::chrono::steady_clock::now() + request.host_slice_budget);
+        bool entered_cpu = false;
         for (;;) {
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 deadline - std::chrono::steady_clock::now());
-            if (remaining <= std::chrono::nanoseconds::zero()) {
+            if (remaining <= std::chrono::nanoseconds::zero() ||
+                (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
+                request.skipped_before_entry = !entered_cpu && !request.native_dispatch;
                 request.result.host_yielded = true;
                 break;
             }
+            if (!entered_cpu)
+                enter();
+            entered_cpu = true;
             auto part = request.cpu->run_cooperatively(
                 request.tick_budget - request.result.ticks_consumed,
-                remaining, request.execution_slot);
+                std::min(remaining, request.host_slice_budget), request.execution_slot);
             const auto backend_switch = part.backend_switch;
             accumulate_cpu_run(request.result, std::move(part));
             request.result.backend_switch = backend_switch;
             if (!request.continuation || request.cooperation_signal ||
+                request.commit_signal ||
                 (request.result.file_page_fault && !request.exclusive_memory) ||
                 request.result.reason != Dynarmic::HaltReason::UserDefined5 ||
                 request.result.host_yielded || request.result.fault ||
                 request.result.architectural_exception ||
                 !request.result.exception.empty() || request.result.debug_breakpoint ||
-                request.result.ticks_consumed >= request.tick_budget ||
-                !request.continuation->resume(*request.cpu, request.result, deadline))
+                request.result.ticks_consumed >= request.tick_budget)
                 break;
+            if (request.continue_until_host_deadline && !request.result.file_page_fault)
+                deadline = request.host_deadline;
+            if (!request.continuation->resume(*request.cpu, request.result, deadline))
+                break;
+            // A resumed completion can deliver a signal or change credentials.
+            if (request.native_dispatch)
+                request.native_dispatch->entry.view.reset();
             // The core consumed this implementation boundary. Its Guest
             // ticks remain in result, while the next run supplies the stop.
             request.result.reason = {};
@@ -260,8 +484,8 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
 {
     // Each slot has a stable host worker and memory view; host affinity remains
     // the OS scheduler's responsibility and is not part of Guest CPU identity.
-    auto& channel = impl_->channels[index];
     std::unique_lock lock { impl_->mutex };
+    auto& channel = impl_->channels[index];
     for (;;) {
         channel.work_available.wait(lock, [this, &channel] {
             return impl_->stopping || channel.state == Impl::State::Submitted;
@@ -271,13 +495,9 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state = Impl::State::Running;
         auto* request = channel.request;
         lock.unlock();
-        execution_channel_active = true;
-        const auto cpu_started =
-            impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
-        execute(*request);
-        if (impl_->cpu_time_source)
-            request->cpu_time_ns = impl_->cpu_time_source() - cpu_started;
-        execution_channel_active = false;
+        // The same scope/accounting wrapper is used by the independent
+        // control owner for singleton requests.
+        execute_on_channel(*request);
         lock.lock();
         channel.state = Impl::State::Completed;
         impl_->completion_available.notify_one();

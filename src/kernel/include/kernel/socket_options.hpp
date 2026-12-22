@@ -26,7 +26,28 @@ namespace ilemu {
 // Per-socket locking keeps unrelated sockets independent across processes.
 class SocketOptions {
 public:
+    // Published before descriptor installation. dup/fork/SCM_RIGHTS retain
+    // the same Unix socket identity even before bind or after unlink.
+    std::uint32_t unix_io_object_id { };
     using Value = std::vector<std::byte>;
+
+    // Apple80211 enumerates results on the requesting datagram socket.
+    // Serialize copyout with reset and other readers of a dup/fork alias.
+    void reset_wifi_scan()
+    {
+        std::lock_guard lock { mutex_ };
+        wifi_scan_position_ = 0;
+    }
+
+    template <typename CopyResult>
+    [[nodiscard]] std::uint32_t next_wifi_result(CopyResult&& copy)
+    {
+        std::lock_guard lock { mutex_ };
+        const auto error = copy(wifi_scan_position_);
+        if (!error)
+            ++wifi_scan_position_;
+        return error;
+    }
 
     // sooptcopyin rejects short fixed values before touching user memory
     // and ignores bytes beyond the native scalar or linger structure.
@@ -253,6 +274,7 @@ private:
     static constexpr std::uint32_t defunct_bit = 1U << 31U;
     std::atomic<std::uint32_t> terminal_state_ { 0 };
     mutable std::mutex mutex_;
+    std::size_t wifi_scan_position_ { };
     std::map<std::pair<std::uint32_t, std::uint32_t>, Value> values_;
 };
 

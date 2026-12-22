@@ -3,6 +3,81 @@
 #include <stdexcept>
 
 namespace ilemu {
+std::optional<std::uint32_t> AddressSpace::ImmutableExecutablePage::read32(
+    const AddressSpace& memory, std::uint32_t address) const noexcept
+{
+    if (address < base || address - base > page_size - sizeof(std::uint32_t) ||
+        memory.executable_content_generation() != generation ||
+        backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    const auto offset = address - base;
+    std::uint32_t value = 0;
+    for (unsigned byte = 0; byte < sizeof(value); ++byte)
+        value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    if (memory.executable_content_generation() != generation)
+        return std::nullopt;
+    return value;
+}
+
+std::optional<ExecutableBackingIdentity>
+AddressSpace::ImmutableExecutablePage::backing_identity(
+    const AddressSpace& memory, std::uint32_t address, std::size_t size) const noexcept
+{
+    // This identity covers the whole resident page. The same mapping/content
+    // stamp that protects instruction reads also revokes its RX/COW eligibility.
+    if (instruction_overlay || size == 0 || size > page_size || address < base ||
+        address - base > page_size - size ||
+        memory.executable_content_generation() != generation ||
+        backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    if (!identity) {
+        try {
+            // Instruction-only users pay no identity-query cost when pinning.
+            // Collect the complete checked identity only on the first artifact
+            // query, while the pinned snapshot's generation still matches.
+            const auto current = memory.executable_backing_identity(
+                base, page_size, ExecutableBackingResidency::Resident);
+            if (!current || memory.executable_content_generation() != generation ||
+                backing->shared_write_tracking_enabled())
+                return std::nullopt;
+            identity = current;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    return identity;
+}
+
+std::optional<AddressSpace::ImmutableExecutablePage>
+AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
+{
+    const auto base = address & ~(page_size - 1U);
+    auto lock = metadata_lock();
+    if (!range_accessible_locked(base, page_size,
+            MemoryPermission::Read | MemoryPermission::Execute) ||
+        range_accessible_locked(base, page_size, MemoryPermission::Write))
+        return std::nullopt;
+    const auto* page = find_page_locked(base);
+    if (!page || !page->backing || page->shared_writable ||
+        page->backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    if (page->instructions) {
+        // Instruction overlays are immutable snapshots, separate from the
+        // data backing. Keep the snapshot alive until this view is revoked.
+        return ImmutableExecutablePage { page->backing, page->instructions,
+            std::span<const std::byte> { *page->instructions }, base,
+            executable_content_generation(), {} };
+    }
+    const auto* mapping = find_file_mapping_locked(base);
+    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
+        !page->file_cached || !page->backing->has_immutable_bytes())
+        return std::nullopt;
+    // Borrowed snapshot bytes have no writable storage. Shared imports reject
+    // them and private writes detach; ordinary vnode pages remain checked.
+    return ImmutableExecutablePage { page->backing, {}, page->backing->bytes(),
+        base, executable_content_generation(), {} };
+}
+
 std::optional<AddressSpace::InstructionPageView>
 AddressSpace::instruction_page_view(std::uint32_t address)
 {
@@ -24,7 +99,7 @@ AddressSpace::instruction_page_view(std::uint32_t address)
     }
     return InstructionPageView { page->backing,
         page->instructions ? std::span<const std::byte> { *page->instructions }
-                           : std::span<const std::byte> { page->backing->bytes },
+                           : std::span<const std::byte> { page->backing->bytes() },
         page->write_generation };
 }
 }

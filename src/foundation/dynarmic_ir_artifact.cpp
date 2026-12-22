@@ -1753,9 +1753,4 @@ std::optional<Dynarmic::IR::Block> deserialize_dynarmic_ir(
     return block;
 }
 
-bool validate_dynarmic_ir(std::span<const std::byte> bytes)
-{
-    return deserialize_dynarmic_ir(bytes).has_value();
-}
-
 } // namespace ilemu

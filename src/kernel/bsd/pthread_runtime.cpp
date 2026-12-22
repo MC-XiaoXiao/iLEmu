@@ -80,6 +80,46 @@ bool CompatibilityKernel::apply_workqueue_qos_policy(
     std::uint32_t processor, const DarwinWorkqueueItem& item)
 {
     const auto& contract = shared_state_->pthread_contract;
+    const auto legacy_daemon =
+        process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon;
+    if (legacy_daemon || shared_state_->darwin_version == DarwinGeneration::Ios7) {
+        // Darwin 13 still requests the legacy high/default/low/background
+        // buckets. Apply their precedence before entering the worker upcall.
+        static constexpr std::array<std::int32_t, 4> importance {
+            2, 0, -2, INT32_MIN };
+        if (item.priority >= importance.size())
+            return false;
+        const auto previous = pthread_runtime_.worker(processor);
+        if (previous && previous->priority == item.priority)
+            return true;
+        if (legacy_daemon) {
+            // A self-backgrounded Apple daemon saves the requested precedence
+            // until it restores itself.
+            if (!legacy_daemon_thread_policy_handler_)
+                return false;
+            if (legacy_daemon_thread_policy_handler_(processor,
+                    LegacyDaemonThreadAction::SaveImportance, importance[item.priority]))
+                return true;
+            if (item.priority == 3U &&
+                !legacy_daemon_thread_policy_handler_(processor,
+                    LegacyDaemonThreadAction::Background, 0))
+                return false;
+        }
+        // All four legacy buckets use timeshare. Darwin 13 caches the
+        // workqueue mode on first assignment, then updates only precedence.
+        if (legacy_daemon || !previous) {
+            const std::array<std::uint32_t, 1> extended { 1U };
+            if (!thread_policy_handler_ ||
+                !thread_policy_handler_(process_.pid, processor,
+                    darwin::mach::thread_policy::extended_policy, extended))
+                return false;
+        }
+        const std::array<std::uint32_t, 1> precedence {
+            static_cast<std::uint32_t>(importance[item.priority]) };
+        return thread_policy_handler_ &&
+            thread_policy_handler_(process_.pid, processor,
+                darwin::mach::thread_policy::precedence_policy, precedence);
+    }
     if (!contract.supports_bsdthread_ctl || item.event_manager ||
         item.delivery == DarwinWorkqueueDelivery::WorkItem)
         return true;
@@ -175,15 +215,17 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
             workqueue_kevent_processors_[next_item->kevent_qos_bucket].insert(
                 idle_worker->processor);
-        output_.write(
-            "[pthread] workqueue reuse pid=" + std::to_string(process_.pid) +
-            " slot=" + std::to_string(idle_worker->processor) +
-            " port=" + std::to_string(idle_worker->port_name) +
-            " item=" + std::to_string(next_item->address) +
-            " priority=" + std::to_string(next_item->priority) +
-            " class=" + std::to_string(next_item->thread_class) +
-            " delivery=" + std::to_string(
-                static_cast<unsigned>(next_item->delivery)) + "\n");
+        if (output_.enabled("[pthread]")) {
+            output_.write(
+                "[pthread] workqueue reuse pid=" + std::to_string(process_.pid) +
+                " slot=" + std::to_string(idle_worker->processor) +
+                " port=" + std::to_string(idle_worker->port_name) +
+                " item=" + std::to_string(next_item->address) +
+                " priority=" + std::to_string(next_item->priority) +
+                " class=" + std::to_string(next_item->thread_class) +
+                " delivery=" + std::to_string(
+                    static_cast<unsigned>(next_item->delivery)) + "\n");
+        }
         if (requesting_cpu && wake_result.preemption_needed &&
             scheduler_preemption_query_ &&
             scheduler_preemption_query_(requesting_cpu->processor_id())) {
@@ -520,13 +562,18 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             const std::array<std::uint32_t, 1> precedence {
                 static_cast<std::uint32_t>(
                     priority - xnu::scheduler::default_base_priority) };
-            scheduling_applied = thread_policy_handler_ &&
+            // Preserve the 2050 bsdthread_create argument as written: its
+            // saved-importance call precedes the BASEPRI_DEFAULT subtraction.
+            const auto saved = legacy_daemon_thread_policy_handler_ &&
+                legacy_daemon_thread_policy_handler_(created->processor,
+                    LegacyDaemonThreadAction::SaveImportance, priority);
+            scheduling_applied = saved || (thread_policy_handler_ &&
                 thread_policy_handler_(process_.pid,
                     static_cast<std::uint32_t>(created->processor),
                     extended_policy, extended) &&
                 thread_policy_handler_(process_.pid,
                     static_cast<std::uint32_t>(created->processor),
-                    precedence_policy, precedence);
+                    precedence_policy, precedence));
             output_.write("[process] pthread-scheduling pid=" +
                 std::to_string(process_.pid) + " cpu=" +
                 std::to_string(created->processor) + " policy=" +
@@ -710,7 +757,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                 0U;
             if (priority >= pthread_runtime_.workqueue_priority_count() ||
                 !pthread_runtime_.enqueue_workitem(DarwinWorkqueueItem {
-                    item_address, priority, affinity, overcommit })) {
+                    .address = item_address, .priority = priority, .affinity = affinity,
+                    .overcommit = overcommit, .kevent_qos_override = std::nullopt })) {
                 bsd_error(cpu,
                     priority >= pthread_runtime_.workqueue_priority_count()
                         ? bsd_support::invalid_argument
@@ -807,7 +855,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                         ++errors;
                     }
                 }
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
                 if (errors != 0U) {
                     bsd_success(cpu, errors);
                     return true;
@@ -876,9 +924,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             }
             pthread_runtime_.park_worker(processor);
             process_.waiting_for_events = true;
-            output_.write(
-                "[pthread] workqueue park pid=" + std::to_string(process_.pid) +
-                " slot=" + std::to_string(processor) + "\n");
+            if (output_.enabled("[pthread]")) {
+                output_.write(
+                    "[pthread] workqueue park pid=" + std::to_string(process_.pid) +
+                    " slot=" + std::to_string(processor) + "\n");
+            }
             cpu.halt(Dynarmic::HaltReason::UserDefined5);
             return true;
         }

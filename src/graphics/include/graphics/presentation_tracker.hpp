@@ -74,7 +74,6 @@ public:
         std::vector<PresentationLayer> layers,
         std::optional<ClientScene> logical_client_scene = std::nullopt);
     [[nodiscard]] std::optional<PresentationFrame> latest() const;
-    [[nodiscard]] std::vector<PresentationScene> latest_scenes() const;
     [[nodiscard]] std::optional<PresentationScene> latest_scene(
         std::uint32_t producer_process_id) const;
     [[nodiscard]] bool has_presented_frame() const;

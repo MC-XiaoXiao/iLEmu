@@ -2,19 +2,30 @@ package com.xxiao.ilemu.containers
 
 import android.content.Context
 import android.util.AtomicFile
+import com.xxiao.ilemu.firmware.DownloadState
 import com.xxiao.ilemu.firmware.FirmwareMetadata
+import com.xxiao.ilemu.replaceCommitted
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import java.io.File
+import java.util.Collections
 
 internal class ContainerRepository(context: Context) {
     private val context = context.applicationContext
-    private val index = AtomicFile(File(context.filesDir, "containers.json"))
-    private val directory = File(context.filesDir, "containers").apply { mkdirs() }
+    private val index by lazy { AtomicFile(File(this.context.filesDir, "containers.json")) }
+    private val directory by lazy { File(this.context.filesDir, "containers") }
 
-    fun list(): List<Container> = synchronized(lock) {
-        if (!index.baseFile.exists()) return@synchronized emptyList()
+    // The application and its download service share one process and one index.
+    // Readers keep the previous immutable snapshot until the atomic write commits.
+    fun list(): List<Container> = snapshot.value ?: synchronized(lock) {
+        snapshot.value ?: load().also { snapshot.value = it }
+    }
+
+    private fun load(): List<Container> {
+        if (!index.baseFile.exists() && !File(index.baseFile.path + ".bak").exists()) return emptyList()
         val array = JSONArray(index.openRead().use { it.readBytes().toString(Charsets.UTF_8) })
-        List(array.length()) { Container.fromJson(array.getJSONObject(it)) }
+        return Collections.unmodifiableList(List(array.length()) { Container.fromJson(array.getJSONObject(it)) })
     }
 
     fun get(id: String): Container = list().firstOrNull { it.id == id } ?: error("容器不存在")
@@ -32,18 +43,27 @@ internal class ContainerRepository(context: Context) {
         save(change(get(id)))
     }
 
+    fun prepareSession(id: String) = synchronized(lock) {
+        val current = get(id)
+        val dirty = current.storageTree.isNotEmpty()
+        if (current.dirty == dirty && current.error.isEmpty()) current
+        else current.copy(dirty = dirty, error = "").also { save(it) }
+    }
+
     fun removeOwned(id: String) {
         val container = get(id)
         // A migrated rootfs remains owned by the user; remove only its list entry.
         if (!container.legacy) PosixFiles.delete(home(container))
-        PosixFiles.delete(File(context.cacheDir, "containers/$id"))
+        PosixFiles.delete(ownedCache(id))
         synchronized(lock) { write(list().filterNot { it.id == id }) }
+        DownloadState.forget(id)
     }
 
     fun home(container: Container) = File(directory, container.id)
     fun rootfs(container: Container) = if (container.legacy) File(context.filesDir, "rootfs") else File(home(container), "rootfs")
+    fun ownedCache(id: String) = File(context.cacheDir, "containers/$id")
     fun cache(container: Container) = if (container.legacy) File(context.cacheDir, "emulator")
-        else File(context.cacheDir, "containers/${container.id}")
+        else ownedCache(container.id)
 
     fun migrateLegacy() = synchronized(lock) {
         val preferences = context.getSharedPreferences("containers", Context.MODE_PRIVATE)
@@ -60,15 +80,16 @@ internal class ContainerRepository(context: Context) {
     }
 
     private fun write(entries: List<Container>) {
-        val output = index.startWrite()
-        try {
-            output.write(JSONArray().also { array -> entries.forEach { array.put(it.json()) } }.toString().toByteArray())
-            index.finishWrite(output)
-        } catch (error: Exception) {
-            index.failWrite(output)
-            throw error
-        }
+        val next = Collections.unmodifiableList(entries.toList())
+        val json = JSONArray().also { array -> next.forEach { array.put(it.json()) } }
+        index.baseFile.replaceCommitted(json.toString().toByteArray())
+        snapshot.value = next
     }
 
-    companion object { private val lock = Any() }
+    companion object {
+        private val lock = Any()
+        private val snapshot = MutableStateFlow<List<Container>?>(null)
+        val containers = snapshot.asStateFlow()
+        fun cached(id: String): Container? = snapshot.value?.firstOrNull { it.id == id }
+    }
 }

@@ -18,6 +18,7 @@
 
 #include "graphics/host_graphics.hpp"
 #include "graphics/framebuffer_composition.hpp"
+#include "kernel/graphics_call_lease.hpp"
 
 namespace ilemu {
 
@@ -31,7 +32,6 @@ class SurfaceTransportLease;
 class UserlandHleCall;
 class UserlandHleRegistry;
 class SurfaceStore;
-struct GraphicsCallLease;
 
 class MobileFramebufferHle {
 public:
@@ -41,6 +41,10 @@ public:
         std::shared_ptr<PresentationTracker> presentations = { });
 
     void reset();
+    [[nodiscard]] bool needs_completion_poll() const noexcept
+    {
+        return sync_lease_ && sync_lease_->cancelled;
+    }
     void service_graphics_completions();
     void cancel_pending_work();
     void retire_thread(std::size_t processor);
@@ -62,6 +66,7 @@ public:
 private:
     enum class SubmissionResult : std::uint8_t {
         Failed,
+        Retained,
         Submitted,
         Pending,
     };
@@ -81,7 +86,9 @@ private:
     void await_software_layers(UserlandHleCall& call,
         std::shared_ptr<SoftwareSubmission> pending);
     void finish_swap(UserlandHleCall& call,
-        const std::shared_ptr<GraphicsCallLease>& lease, bool succeeded);
+        const std::shared_ptr<GraphicsCallLease>& lease, SubmissionResult result);
+    [[nodiscard]] static bool has_visible_content(
+        const std::vector<std::uint32_t>& pixels);
     [[nodiscard]] std::optional<std::uint32_t> record_presentation(
         UserlandHleCall& call);
     [[nodiscard]] bool display_write_allowed(UserlandHleCall& call) const;

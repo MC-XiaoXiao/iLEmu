@@ -31,9 +31,11 @@ namespace ilemu::runtime_detail {
 // it; a completed refresh replaces its contents only at the runtime poll point.
 class SessionCatalog {
 public:
+    enum class Population { FullTree, OnDemand };
+
     SessionCatalog(std::filesystem::path rootfs,
         ArmArchitectureVersion architecture, std::string manifest,
-        Output& output);
+        Output& output, Population population = Population::FullTree);
     SessionCatalog(const SessionCatalog&) = delete;
     SessionCatalog& operator=(const SessionCatalog&) = delete;
     [[nodiscard]] bool available() const { return loaded_; }
@@ -54,6 +56,9 @@ private:
     Output& output_;
     ExecutableCatalog entries_;
     bool loaded_ { };
+    // Runtime discovery is partial. Only a loaded manifest or a completed full
+    // scan may be published for later catalog/preparation consumers.
+    bool manifest_complete_ { };
 };
 
 // Bounded file observation and asynchronous catalog refresh. Worker captures
@@ -66,8 +71,9 @@ public:
     CatalogMaintenance(const CatalogMaintenance&) = delete;
     CatalogMaintenance& operator=(const CatalogMaintenance&) = delete;
 
-    void poll(CompatibilityKernel& kernel, bool refresh_when_idle,
-        bool allow_schedule = true);
+    enum class PollMode { Boundary, Quiet, Interactive, Drain };
+    void poll(CompatibilityKernel& kernel, bool idle,
+        PollMode mode = PollMode::Boundary);
     void publish_stable(CompatibilityKernel& kernel);
     void report_watch_stats() const;
     void report_refresh_stats() const;
@@ -93,8 +99,7 @@ private:
         std::optional<ExecutableCatalogKnownIdentity> known_identity =
             std::nullopt);
     void accept_completion();
-    [[nodiscard]] bool collect_mutations(
-        CompatibilityKernel& kernel, bool refresh_when_idle);
+    [[nodiscard]] bool collect_mutations(CompatibilityKernel& kernel);
     void schedule();
 
     SessionCatalog& catalog_;
@@ -106,6 +111,8 @@ private:
     HostFileWatcher watcher_;
     bool registration_reported_ { };
     bool refresh_pending_ { };
+    bool structural_pending_ { };
+    std::optional<HostResourceController::Clock::time_point> refresh_deadline_;
     std::set<std::filesystem::path> refresh_paths_;
     std::map<std::filesystem::path, ExecutableCatalogKnownIdentity>
         refresh_identities_;

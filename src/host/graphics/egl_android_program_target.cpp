@@ -3,11 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "egl_android_program_target.hpp"
 #include "graphics/display.hpp"
+#include "program_target_fence.hpp"
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 
 namespace ilemu {
 namespace {
@@ -15,10 +15,39 @@ namespace {
     {
         return reinterpret_cast<Function>(eglGetProcAddress(name));
     }
-    void check(EGLBoolean succeeded, const char* operation)
+
+    int export_fence(EGLDisplay display)
     {
-        if (!succeeded)
-            throw std::runtime_error { operation };
+        const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        const auto duplicate = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
+            "eglDupNativeFenceFDANDROID");
+        const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+        if (!create_sync || !duplicate || !destroy_sync)
+            return -1;
+        const auto sync = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+        if (sync == EGL_NO_SYNC_KHR)
+            return -1;
+        glFlush();
+        const int fd = duplicate(display, sync);
+        destroy_sync(display, sync);
+        return fd;
+    }
+
+    bool queue_wait(EGLDisplay display, ProgramTargetFence& fence)
+    {
+        const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        const auto wait_sync = proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
+        const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+        if (!create_sync || !wait_sync || !destroy_sync)
+            return false;
+        // EGL consumes the fd at invocation, including a failed import.
+        const EGLint attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence.take(), EGL_NONE };
+        const auto sync = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+        if (sync == EGL_NO_SYNC_KHR)
+            return false;
+        const auto waited = wait_sync(display, sync, 0);
+        destroy_sync(display, sync);
+        return waited == EGL_TRUE;
     }
 }
 
@@ -30,11 +59,27 @@ bool EglAndroidProgramTarget::supported(EGLDisplay display)
     const auto gl_extensions = std::string { " " } + (gl ? gl : "") + " ";
     for (const auto* extension : { " EGL_ANDROID_image_native_buffer ",
              " EGL_ANDROID_get_native_client_buffer ",
-             " EGL_ANDROID_native_fence_sync ", " EGL_KHR_image_base ",
-             " EGL_KHR_wait_sync " })
+             " EGL_KHR_image_base ", " EGL_KHR_wait_sync " })
         if (egl_extensions.find(extension) == std::string::npos)
             return false;
-    return gl_extensions.find(" GL_OES_EGL_image ") != std::string::npos;
+    for (const auto* name : { "eglGetNativeClientBufferANDROID", "eglCreateImageKHR",
+             "eglDestroyImageKHR", "glEGLImageTargetTexture2DOES", "eglCreateSyncKHR",
+             "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID" })
+        if (!eglGetProcAddress(name))
+            return false;
+    if (gl_extensions.find(" GL_OES_EGL_image ") == std::string::npos)
+        return false;
+    if (egl_extensions.find(" EGL_ANDROID_native_fence_sync ") != std::string::npos)
+        return true;
+
+    // Some Android EGL implementations omit the token even though the
+    // platform supplies native fences. A proc address alone can be a stub.
+    // Verify both directions once on the new worker context before sharing.
+    ProgramTargetFence fence { export_fence(display) };
+    const bool supported = fence.get() >= 0 && queue_wait(display, fence);
+    if (!supported)
+        static_cast<void>(eglGetError());
+    return supported;
 }
 
 class EglAndroidProgramTarget::Image final {
@@ -75,24 +120,9 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     auto& native = static_cast<AndroidProgramTarget&>(*input_);
     image_ = std::make_shared<Image>(
         display_, std::move(display_owner), native.buffer());
-    const auto fd = native.take_ready_fd();
-    if (fd >= 0) {
-        const EGLint sync_attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
-            fd, EGL_NONE };
-        const auto create_sync =
-            proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-        const auto sync = create_sync(
-            display_, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attributes);
-        if (sync == EGL_NO_SYNC_KHR) {
-            close(fd);
-            throw std::runtime_error { "import shader input fence" };
-        }
-        const auto wait_sync =
-            proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
-        const auto waited = wait_sync(display_, sync, 0);
-        proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
-        check(waited, "queue shader input GPU wait");
-    }
+    ProgramTargetFence fence { native.take_ready_fd() };
+    if (fence.get() >= 0 && !queue_wait(display_, fence))
+        throw std::runtime_error { "queue shader input GPU wait" };
     proc<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
         "glEGLImageTargetTexture2DOES")(GL_TEXTURE_2D, image_->get());
     if (glGetError() != GL_NO_ERROR)
@@ -104,19 +134,11 @@ EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 
 bool EglAndroidProgramTarget::publish(DisplayFrame& frame)
 {
-    const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-    const auto sync =
-        create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
-    if (sync == EGL_NO_SYNC_KHR)
-        return false;
-    glFlush();
-    const auto fd = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
-        "eglDupNativeFenceFDANDROID")(display_, sync);
-    proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
-    if (fd < 0)
+    ProgramTargetFence fence { export_fence(display_) };
+    if (fence.get() < 0)
         return false;
     auto& target = static_cast<AndroidProgramTarget&>(*input_);
-    if (!target.publish(fd))
+    if (!target.publish(fence.take()))
         return false;
     frame.pixels.clear();
     frame.host_surface = target.surface();

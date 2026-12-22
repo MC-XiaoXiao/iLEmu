@@ -20,14 +20,16 @@ struct Arm64WaitSources {
 
     explicit operator bool() const
     {
-        return host || guest_io || notifications || vnode || mach_send || ports.any();
+        return host || guest_io || notifications || vnode || mach_send || !ports.none();
     }
 
     bool is_subset_of(const Arm64WaitSources& other) const
     {
+        auto combined = other.ports;
+        combined.merge(ports);
         return (!host || other.host) && (!guest_io || other.guest_io) &&
             (!notifications || other.notifications) && (!vnode || other.vnode) &&
-            (!mach_send || other.mach_send) && (ports & ~other.ports).none();
+            (!mach_send || other.mach_send) && combined == other.ports;
     }
 
     bool changed(bool probe_host, bool io_changed, bool notes_changed,
@@ -36,7 +38,7 @@ struct Arm64WaitSources {
         return (host && probe_host) || (guest_io && io_changed) ||
             (notifications && notes_changed) || (vnode && files_changed) ||
             (queues.snapshot() != observed && (mach_send ||
-                (ports.any() && queues.changed_since(observed, ports, 256))));
+                (!ports.none() && queues.changed_since(observed, ports, 256))));
     }
 };
 

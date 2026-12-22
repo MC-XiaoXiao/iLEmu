@@ -342,7 +342,10 @@ bool FirmwarePreparer::save_state()
         const auto checksum = sha256(payload);
         payload.insert(
             payload.end(), checksum.digest.begin(), checksum.digest.end());
-        std::filesystem::create_directories(host_cache_);
+        std::error_code error;
+        std::filesystem::create_directories(host_cache_, error);
+        if (error)
+            return false;
         const auto temporary = host_cache_ / "firmware-prepare-state.bin.tmp";
         const auto target = host_cache_ / "firmware-prepare-state.bin";
         {
@@ -356,7 +359,6 @@ bool FirmwarePreparer::save_state()
             if (!output)
                 return false;
         }
-        std::error_code error;
         std::filesystem::rename(temporary, target, error);
         if (error) {
             std::error_code cleanup;
@@ -707,8 +709,6 @@ FirmwarePrepareStats FirmwarePreparer::run()
             }
             if (save_state())
                 ++stats.state_writes;
-        } catch (const std::exception&) {
-            ++stats.preparation_failures;
         } catch (...) {
             ++stats.preparation_failures;
         }

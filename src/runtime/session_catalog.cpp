@@ -19,17 +19,27 @@
 namespace ilemu::runtime_detail {
 
 SessionCatalog::SessionCatalog(std::filesystem::path rootfs,
-    ArmArchitectureVersion architecture, std::string manifest, Output& output)
+    ArmArchitectureVersion architecture, std::string manifest, Output& output,
+    Population population)
     : rootfs_ { std::move(rootfs) }
     , manifest_ { std::move(manifest) }
     , output_ { output }
 {
     loaded_ = entries_.load(manifest_);
+    manifest_complete_ = loaded_;
     std::string catalog_source = loaded_ ? "manifest" : "fallback";
+    if (!loaded_ && population == Population::OnDemand) {
+        // Ordinary demand execution registers the images it actually loads.
+        // Catalog and firmware preparation commands still build a full tree;
+        // do not put their optional scan on the path to the first guest run.
+        loaded_ = true;
+        catalog_source = "on-demand";
+    }
     if (!loaded_) {
         try {
             const auto summary = entries_.register_tree(rootfs_, architecture);
             loaded_ = true;
+            manifest_complete_ = true;
             catalog_source = "startup-scan";
             const auto manifest_saved = entries_.save(manifest_);
             output_.line(
@@ -54,7 +64,7 @@ SessionCatalog::SessionCatalog(std::filesystem::path rootfs,
 
 void SessionCatalog::save() const
 {
-    if (loaded_ && !entries_.save(manifest_))
+    if (loaded_ && manifest_complete_ && !entries_.save(manifest_))
         output_.line("[catalog] manifest-save=failed");
 }
 
@@ -115,9 +125,11 @@ void CatalogMaintenance::accept_completion()
                    catalog_completion->base_revision) {
             ++stale_;
             requeue_completion_paths();
-            std::error_code remove_error;
-            std::filesystem::remove(
-                catalog_completion->staged_manifest, remove_error);
+            if (!catalog_completion->staged_manifest.empty()) {
+                std::error_code remove_error;
+                std::filesystem::remove(
+                    catalog_completion->staged_manifest, remove_error);
+            }
         } else if (catalog_completion->catalog->revision() !=
                    catalog_completion->base_revision) {
             // Data-file and directory events still need inspection, but only
@@ -136,7 +148,7 @@ void CatalogMaintenance::accept_completion()
                         catalog_completion->staged_manifest, remove_error);
                 }
             }
-            if (!manifest_published) {
+            if (catalog_.manifest_complete_ && !manifest_published) {
                 output_.line("[catalog] mutation-refresh manifest-save=failed");
             }
             output_.line(
@@ -154,12 +166,17 @@ void CatalogMaintenance::accept_completion()
 }
 
 bool CatalogMaintenance::collect_mutations(
-    CompatibilityKernel& kernel, bool refresh_when_idle)
+    CompatibilityKernel& kernel)
 {
     constexpr std::size_t maximum_mutations_per_poll = 128;
     watcher_.poll();
-    const auto host_changes = watcher_.publish_stable(host_resources_,
-        *kernel.guest_file_generation_registry(), 64, refresh_when_idle);
+    const bool host_pending = !kernel.event_poll_gate().attached() || watcher_.publication_pending();
+    if (!host_pending && !kernel.guest_file_mutations_pending())
+        return false;
+    const auto host_changes = host_pending
+        ? watcher_.publish_stable(host_resources_,
+              *kernel.guest_file_generation_registry(), 64, true)
+        : HostFileWatchDrain { };
     for (const auto& path : host_changes.changed_paths) {
         if (const auto known = host_changes.stable_identities.find(path);
             known != host_changes.stable_identities.end()) {
@@ -272,9 +289,10 @@ void CatalogMaintenance::schedule()
         std::make_shared<ExecutableCatalog>(catalog_.entries_);
     const auto base_revision = catalog_.entries_.revision();
     const auto sequence = ++sequence_;
-    const auto staged_manifest = std::filesystem::path {
-        catalog_.manifest_ + ".refresh-" + std::to_string(sequence)
-    };
+    const auto staged_manifest = catalog_.manifest_complete_
+        ? std::filesystem::path {
+              catalog_.manifest_ + ".refresh-" + std::to_string(sequence) }
+        : std::filesystem::path { };
     task_ = host_resources_.submit(
         HostWorkKind::Maintenance, std::nullopt,
         [state = state_, catalog = std::move(catalog_snapshot),
@@ -290,7 +308,8 @@ void CatalogMaintenance::schedule()
             try {
                 completion.summary = completion.catalog->refresh_paths(
                     root, completion.paths, architecture, *known_identities);
-                if (completion.catalog->revision() != base_revision) {
+                if (!staged_manifest.empty() &&
+                    completion.catalog->revision() != base_revision) {
                     completion.manifest_staged =
                         completion.catalog->save(staged_manifest);
                 }
@@ -304,6 +323,8 @@ void CatalogMaintenance::schedule()
         },
         std::chrono::milliseconds { 50 });
     if (task_) {
+        refresh_deadline_.reset();
+        structural_pending_ = false;
         ++scheduled_;
     } else {
         ++rejected_;
@@ -322,23 +343,33 @@ void CatalogMaintenance::schedule()
 }
 
 void CatalogMaintenance::poll(
-    CompatibilityKernel& kernel, bool refresh_when_idle, bool allow_schedule)
+    CompatibilityKernel& kernel, bool idle, PollMode mode)
 {
-    if (refresh_when_idle && kernel.display_submitted_frames() != 0U) {
-        watcher_.advance_registration(256);
+    if (task_ || !kernel.event_poll_gate().attached())
+        accept_completion();
+    if (mode == PollMode::Drain)
+        return;
+    structural_pending_ |= collect_mutations(kernel);
+    const bool jit = kernel.event_poll_gate().attached();
+    if ((jit || mode != PollMode::Boundary) && watcher_.registration_pending()) {
+        if (jit && mode != PollMode::Quiet)
+            watcher_.advance_active_registration(HostResourceController::Clock::now());
+        else
+            watcher_.advance_registration(16, std::chrono::microseconds { 100 });
         if (!registration_reported_ && !watcher_.registration_pending()) {
             output_.line("[host-watch] registration=complete watches=" +
                          std::to_string(watcher_.watch_count()));
             registration_reported_ = true;
         }
     }
-    accept_completion();
-    if (!allow_schedule)
+    if (!refresh_pending_ || refresh_paths_.empty())
         return;
-    const auto structural_boundary =
-        collect_mutations(kernel, refresh_when_idle);
-    if (!refresh_pending_ || refresh_paths_.empty() ||
-        (!refresh_when_idle && !structural_boundary))
+    const auto now = HostResourceController::Clock::now();
+    if (!refresh_deadline_)
+        refresh_deadline_ = now + std::chrono::seconds { 5 };
+    // New display submissions and mutations never extend this deadline.
+    if (now < *refresh_deadline_ &&
+        (mode == PollMode::Interactive || (!idle && !structural_pending_)))
         return;
     schedule();
 }

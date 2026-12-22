@@ -44,10 +44,6 @@ inline constexpr std::string_view spi_mux_directory_name { "mux.spi-baseband" };
 inline constexpr std::string_view h5_mux_directory_name { "mux.h5.baseband" };
 inline constexpr std::string_view descriptor_kind { "baseband" };
 inline constexpr unsigned device_minor = 3;
-// Offline devices with a fixed endpoint retain the finite logical channel
-// table expected by stock CommCenter. These channels are not backed by a
-// modem and never synthesize receive data.
-inline constexpr std::uint32_t offline_mux_channel_capacity = 16;
 // Keep the firmware's modem setup asynchronous even when no physical or
 // replay peer is attached. A real multiplexed serial modem cannot complete an
 // arbitrary number of commands in the same scheduler turn.
@@ -79,6 +75,8 @@ struct OpenDescription {
 
     [[nodiscard]] std::vector<std::byte> receive(std::size_t maximum) const;
     [[nodiscard]] std::size_t pending_receive_bytes() const;
+    [[nodiscard]] std::chrono::steady_clock::time_point next_receive_deadline(
+        bool respect_minimum = true) const;
     [[nodiscard]] bool receive_eof() const;
     [[nodiscard]] std::size_t write(std::span<const std::byte> bytes) const;
     [[nodiscard]] bool writable() const;
@@ -183,6 +181,8 @@ public:
     // serialized. Returning false makes that write fail instead of reporting a
     // partial fixed-node write.
     void set_transmit_sink(TransmitSink sink);
+    // Runs under the device lock. The notifier only advances an atomic epoch.
+    void set_sink_error_notifier(std::function<void()> notify);
     [[nodiscard]] bool transmit_sink_failed() const;
 
 private:
@@ -242,6 +242,8 @@ private:
     std::map<std::uint32_t, ChannelState> channels_;
     bool receive_eof_ { };
     std::vector<std::byte> transmitted_;
+    void set_sink_error_locked(bool failed);
+    std::function<void()> notify_sink_error_;
     TransmitSink transmit_sink_;
     bool transmit_capture_enabled_ { };
     bool transmit_sink_failed_ { };

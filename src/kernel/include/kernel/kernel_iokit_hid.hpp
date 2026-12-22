@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -42,6 +43,8 @@ namespace kernel_iokit::hid {
     // The caller holds KernelSharedState::mach_mutex.
     [[nodiscard]] std::uint32_t ensure_service_locked(
         KernelSharedState& state, std::uint32_t parent_object);
+    [[nodiscard]] std::uint32_t ensure_button_service_locked(
+        KernelSharedState& state, std::uint32_t parent_object);
 
     [[nodiscard]] std::optional<MethodResult> dispatch_connect_method(
         KernelSharedState& state, const ProcessContext& process,
@@ -74,6 +77,10 @@ namespace kernel_iokit::hid {
         std::uint64_t timestamp,
         const std::function<AddressSpace64*(std::uint32_t)>& resolve_memory);
     void retire_arm64_input(KernelSharedState& state, std::uint32_t pid);
+
+    using LegacyAmbientReport = std::array<std::byte, 60>;
+    [[nodiscard]] LegacyAmbientReport legacy_ambient_light_report(
+        std::uint64_t timestamp, std::uint32_t lux);
 
     void close_connection(AddressSpace& memory, KernelSharedState& state,
         std::uint32_t connection_object);
