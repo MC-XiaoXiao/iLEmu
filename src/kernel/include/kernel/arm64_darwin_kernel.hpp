@@ -124,7 +124,12 @@ public:
     [[nodiscard]] Arm64WaitSources wait_sources() const;
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
-        std::uint64_t now, bool sources_only = false);
+        std::uint64_t now, Arm64WakeMask mask = Arm64WakeMask::All);
+    [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
+        std::uint64_t now, bool sources_only)
+    {
+        return collect_ready_threads(now, sources_only ? Arm64WakeMask::Sources : Arm64WakeMask::All);
+    }
     [[nodiscard]] bool has_pending_host_socket_io() const;
     void inherit_signals_for_image(const Arm64DarwinKernel& caller,
         bool replace, const Arm64SpawnAttributes& attributes);
@@ -442,7 +447,7 @@ private:
         SelectInterest interest, std::uint64_t now, std::uint32_t frequency);
     void collect_direct_waits_locked(std::uint64_t now,
         std::vector<Arm64ThreadWake>& ready);
-    void collect_ready_kevents_locked(std::uint64_t now,
+    void collect_ready_kevents_locked(std::uint64_t now, Arm64WakeMask mask,
         std::vector<Arm64ThreadWake>& ready);
     [[nodiscard]] std::optional<std::uint64_t> next_kevent_deadline() const;
     void forget_kevent_descriptor(int fd);

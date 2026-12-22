@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -142,7 +143,7 @@ public:
         if (ticks == 0)
             return result_;
 
-        const Cpu64Memory::Slice slice { cpu_memory_ };
+        const Cpu64Memory::Slice slice { cpu_memory_, Cpu64Memory::Execution::Serial };
         invalidate_changed_code();
 
         if (state.pc % instruction_size != 0) {
@@ -246,14 +247,19 @@ public:
             return false;
         fetch_overrides_.insert_or_assign(
             address, FetchOverride { *original, instruction });
+        override_pages_.set(override_bucket(address));
         jit_.InvalidateCacheRange(address, instruction_size);
         return true;
     }
 
     void remove_instruction_fetch_override(std::uint64_t address)
     {
-        if (fetch_overrides_.erase(address) != 0)
+        if (fetch_overrides_.erase(address) != 0) {
+            override_pages_.reset();
+            for (const auto& [pc, _] : fetch_overrides_)
+                override_pages_.set(override_bucket(pc));
             jit_.InvalidateCacheRange(address, instruction_size);
+        }
     }
 
     void set_instruction_fetch_bypass(std::optional<std::uint64_t> address)
@@ -309,7 +315,7 @@ private:
         const auto word = cpu_memory_.read_code(address);
         if (!word)
             return std::nullopt;
-        if (!fetch_overrides_.empty() && active_fetch_bypass_ != address) {
+        if (override_pages_[override_bucket(address)] && active_fetch_bypass_ != address) {
             const auto found = fetch_overrides_.find(address);
             if (found != fetch_overrides_.end() && found->second.original == *word)
                 return found->second.instruction;
@@ -582,6 +588,11 @@ private:
         std::uint32_t original;
         std::uint32_t instruction;
     };
+    std::bitset<4096> override_pages_;
+    static std::size_t override_bucket(std::uint64_t address)
+    {
+        return (address / AddressSpace64::page_size) % 4096;
+    }
     std::map<std::uint64_t, FetchOverride> fetch_overrides_;
     std::optional<std::uint64_t> next_fetch_bypass_;
     std::optional<std::uint64_t> active_fetch_bypass_;

@@ -316,7 +316,7 @@ namespace {
         void wake_threads(bool coalesce = false,
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
-            std::uint64_t timestamp, bool sources_only);
+            std::uint64_t timestamp, Arm64WakeMask mask);
         void wake_file_sync();
         bool poll_host_graphics(std::uint32_t pid, Arm64Process& process);
         void clear_cpu_limits(std::uint32_t pid);
@@ -382,7 +382,8 @@ namespace {
         // Retain a task until its ticket completes, even if its thread exits.
         std::vector<std::uint32_t> gles_waiting_tasks_;
         std::shared_ptr<PendingTaskWakes> pending_task_wakes_;
-        std::vector<std::uint32_t> ready_tasks_;
+        std::vector<std::uint32_t> targeted_tasks_;
+        std::vector<Arm64WaitIndex::Wake> ready_tasks_;
         std::optional<RealtimePacer> realtime_pacer_;
     };
 
@@ -656,9 +657,11 @@ namespace {
         ready_tasks_.clear();
         if (has_pending_task_wakes()) {
             const std::lock_guard lock { shared_->mach_mutex };
-            scan_all |= pending_task_wakes_->take(ready_tasks_);
+            targeted_tasks_.clear();
+            scan_all |= pending_task_wakes_->take(targeted_tasks_);
+            for (const auto pid : targeted_tasks_)
+                ready_tasks_.push_back({ pid, Arm64WakeMask::All });
         }
-        const bool sources_only = ready_tasks_.empty() && !preferred && !due;
         // Sample before visiting any task. A wake can publish a message for
         // an earlier PID, which must remain visible to the following batch.
         if (realtime_pacer_ && (scan_all || periodic || !coalesce ||
@@ -684,22 +687,27 @@ namespace {
         if (scan_all) {
             next_wait_refresh_ = now + std::chrono::milliseconds { 64 };
             for (auto& [pid, process] : processes_)
-                wake_process(pid, *process, timestamp, false);
+                wake_process(pid, *process, timestamp, Arm64WakeMask::All);
         } else if (due || preferred || !ready_tasks_.empty()) {
             if (due) {
                 for (auto pid : waits_.deadlines.keys_due(timestamp))
-                    ready_tasks_.push_back(pid);
+                    ready_tasks_.push_back({ pid, Arm64WakeMask::Deadline });
             }
             if (preferred)
-                ready_tasks_.push_back(preferred->process);
-            if (ready_tasks_.size() > 1) {
-                std::ranges::sort(ready_tasks_);
-                const auto duplicate = std::ranges::unique(ready_tasks_);
-                ready_tasks_.erase(duplicate.begin(), duplicate.end());
+                ready_tasks_.push_back({ preferred->process, Arm64WakeMask::All });
+            // Preserve PID order and fold all reasons before any callback.
+            if (ready_tasks_.size() == 2) {
+                if (ready_tasks_[1].pid < ready_tasks_[0].pid)
+                    std::swap(ready_tasks_[0], ready_tasks_[1]);
+            } else if (ready_tasks_.size() > 2) {
+                std::ranges::sort(ready_tasks_, {}, &Arm64WaitIndex::Wake::pid);
             }
-            for (const auto task : ready_tasks_) {
+            for (std::size_t i = 0; i < ready_tasks_.size();) {
+                auto [task, mask] = ready_tasks_[i++];
+                while (i < ready_tasks_.size() && ready_tasks_[i].pid == task)
+                    mask = mask | ready_tasks_[i++].mask;
                 if (const auto process = processes_.find(task); process != processes_.end())
-                    wake_process(task, *process->second, timestamp, sources_only);
+                    wake_process(task, *process->second, timestamp, mask);
             }
         }
         // A slice or a probe can install the first host wait while a slower
@@ -734,13 +742,13 @@ namespace {
     }
 
     void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
-        std::uint64_t timestamp, bool sources_only)
+        std::uint64_t timestamp, Arm64WakeMask mask)
     {
         const Arm64PollSample sample { &Arm64PerfStats::waiter_collection };
         if (!realtime_pacer_ && process.gles.has_pending_host_call() &&
             !poll_host_graphics(pid, process))
             std::erase(gles_waiting_tasks_, pid);
-        for (const auto& wake : process.kernel->collect_ready_threads(timestamp, sources_only)) {
+        for (const auto& wake : process.kernel->collect_ready_threads(timestamp, mask)) {
             const XnuThreadId thread { pid, wake.slot };
             if (!scheduler_.contains(thread))
                 continue;

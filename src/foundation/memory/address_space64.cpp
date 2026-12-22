@@ -1062,27 +1062,40 @@ AddressSpace64::ResidentPages AddressSpace64::resident_page_categories(
     std::span<const AddressSpace64* const> spaces)
 {
     enum : std::uint8_t { file_backed = 1, purgeable = 2 };
+    ResidentPages result {};
     std::unordered_map<const GuestPageBacking*, std::uint8_t> pages;
+    std::unordered_set<const MappingState*> visited;
     for (const auto* space : spaces) {
         const auto lock = space->lock_mappings();
         const auto shared_lock = space->lock_shared_pages();
-        const auto collect = [&](std::uint64_t address, const Page& page) {
+        // Vfork and repeated inputs can refer to the same map. SharedPages
+        // can also be visible through multiple maps with a single page owner.
+        if (!visited.insert(space->mappings_.get()).second)
+            continue;
+        const bool has_purgable = space->mappings_->map.has_purgable_regions();
+        const auto collect = [&](std::uint64_t address, const Page& page, bool local) {
+            if (local && page.backing.use_count() == 1) {
+                ++result.total;
+                result.file_backed += page.file_cached || page.backing->file_backed();
+                result.purgeable += has_purgable && space->volatile_mapping_at_locked(address);
+                return;
+            }
             auto& flags = pages[page.backing.get()];
             if (page.file_cached || page.backing->file_backed())
                 flags |= file_backed;
-            if ((flags & purgeable) == 0 && space->volatile_mapping_at_locked(address))
+            if (has_purgable && (flags & purgeable) == 0 && space->volatile_mapping_at_locked(address))
                 flags |= purgeable;
         };
         for (const auto& [address, page] : space->mappings_->pages)
-            collect(address, page);
+            collect(address, page, true);
         for (const auto& [start, mapping] : space->mappings_->shared_mappings) {
             const auto& resident = mapping.backing->resident;
             const auto end = resident.lower_bound(mapping.end);
             for (auto page = resident.lower_bound(start); page != end; ++page)
-                collect(page->first, page->second);
+                collect(page->first, page->second, false);
         }
     }
-    ResidentPages result { .total = pages.size() };
+    result.total += pages.size();
     for (const auto& [_, flags] : pages) {
         result.file_backed += (flags & file_backed) != 0;
         result.purgeable += (flags & purgeable) != 0;
@@ -1381,7 +1394,8 @@ AddressSpace64::Page* AddressSpace64::allocate_page_locked(
     const bool purgable = region && region->address <= base && region->purgable;
     // The purge tracker retains a weak reference, so keep that reference's
     // control block apart from an anonymous page's resident storage.
-    auto backing = purgable ? std::shared_ptr<GuestPageBacking>(new GuestPageBacking)
+    auto backing = purgable ? std::shared_ptr<GuestPageBacking>(new GuestPageBacking(
+                                  GuestPageBacking::InitialTracking::SharedWrites))
                             : std::make_shared<GuestPageBacking>();
     if (purgable) {
         region->purgable->track_page(backing);
@@ -1437,6 +1451,8 @@ bool AddressSpace64::read_page_locked(const Page* page,
         const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
         if (surface_access && !*surface_access)
             return false;
+        // A purge can promote a weak page reference without taking this
+        // map's lock. Even a sole owner needs synchronization outside a slice.
         const auto lock = page->may_have_external_writers()
                               ? page->backing->lock_instruction_read()
                               : std::shared_lock<std::shared_mutex> { };

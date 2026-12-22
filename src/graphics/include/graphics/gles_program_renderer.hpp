@@ -33,6 +33,8 @@ struct GlesDeferredTexture {
 };
 
 struct GlesProgramDraw : GlesFragmentState {
+    // Deferred color-only command. Scissor is in GL coordinates.
+    std::optional<std::uint32_t> clear_argb;
     struct DeferredSample {
         std::size_t unit;
         GlesSamplerState sampler;

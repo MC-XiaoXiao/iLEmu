@@ -27,6 +27,12 @@ inline void wait_for_lazy_ticket(const GlesWorkResult& ticket)
     }
 }
 
+inline std::mutex& lazy_drain_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
 inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& worker,
     GlesRenderTargetKey key, const SurfaceStore::SharedPages& shared,
     std::uint32_t width, std::uint32_t height,
@@ -35,8 +41,7 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
 {
     // Multiple workers may be pending, but the FIFO reserves one emergency
     // readback/discard slot. Release its result before admitting another.
-    static std::mutex drain_mutex;
-    const std::lock_guard lock(drain_mutex);
+    const std::lock_guard lock(lazy_drain_mutex());
     if (published_sequence)
         *published_sequence = 0;
     wait_for_lazy_ticket(*receipt.ticket->completion);

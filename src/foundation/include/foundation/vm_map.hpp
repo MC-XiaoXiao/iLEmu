@@ -82,7 +82,8 @@ public:
         Address address) const;
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
-    void clear() { regions_.clear(); invalidate_cache(); }
+    bool has_purgable_regions() const { return purgable_regions_ != 0; }
+    void clear() { regions_.clear(); purgable_regions_ = 0; invalidate_cache(); }
 
 private:
     struct Region {
@@ -106,12 +107,30 @@ private:
     };
     void cache_summary(const RegionSummary& summary) const noexcept
     {
-        summary_cache_[next_summary_cache_++ % summary_cache_.size()] =
+        recent_summary_ = next_summary_cache_++ % summary_cache_.size();
+        summary_cache_[recent_summary_] =
             SummaryCacheSlot { summary, true };
     }
 
     std::map<Address, Region> regions_;
-    mutable std::array<SummaryCacheSlot, 8> summary_cache_ { };
+    std::size_t purgable_regions_ {};
+    [[nodiscard]] const RegionSummary* cached_summary(Address address) const noexcept
+    {
+        const auto contains = [address](const auto& slot) {
+            return slot.valid && address >= slot.summary.address && address < slot.summary.end;
+        };
+        if (contains(summary_cache_[recent_summary_]))
+            return &summary_cache_[recent_summary_].summary;
+        for (std::size_t i = 0; i < summary_cache_.size(); ++i) {
+            if (contains(summary_cache_[i])) {
+                recent_summary_ = i;
+                return &summary_cache_[i].summary;
+            }
+        }
+        return nullptr;
+    }
+    mutable std::size_t recent_summary_ {};
+    mutable std::array<SummaryCacheSlot, 32> summary_cache_ { };
     mutable std::size_t next_summary_cache_ { };
 };
 

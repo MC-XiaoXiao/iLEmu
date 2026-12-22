@@ -72,9 +72,9 @@ public:
         [[nodiscard]] bool inherits_pending() const noexcept { return inherited_; }
         // Preallocate the callback before enqueueing externally visible GPU
         // work. Abandon the reservation only if the submission failed.
-        void accept(Drain drain)
+        void accept(Drain drain, std::optional<Key> replacement = {})
         {
-            std::exchange(gate_, nullptr)->accept_enqueue(std::move(drain));
+            std::exchange(gate_, nullptr)->accept_enqueue(std::move(drain), replacement);
         }
 
     private:
@@ -146,11 +146,15 @@ public:
 private:
     enum class State { Clean, Enqueuing, Pending, Draining, Failed };
 
-    void accept_enqueue(Drain drain)
+    void accept_enqueue(Drain drain, std::optional<Key> replacement)
     {
         Drain retired;
         {
             const std::lock_guard lock(mutex_);
+            // A full overwrite may transfer ownership while the previous
+            // key is reserved. Aborted submissions keep the old key and drain.
+            if (replacement)
+                key_ = *replacement;
             retired = std::move(pending_);
             if (drain) {
                 pending_ = std::move(drain);

@@ -1691,6 +1691,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (std::ranges::all_of(
                     context.color_mask, [](bool bit) { return bit; })) {
                 if (target->iosurface) {
+                    if (defer_clear(context, thread, display, target, area))
+                        return;
                     if (!target->ensure_publication_target())
                         return set_error(context, out_of_memory);
                     const auto& shared = *target->iosurface;

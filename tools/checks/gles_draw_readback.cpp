@@ -1544,6 +1544,53 @@ struct Arm64HostGlesSamplingCheck {
             // Quantize the half-texel blend to avoid driver-specific rounding of 127.5.
             link(21, "uniform sampler2D t; void main(){"
                 "gl_FragColor=step(vec4(.25),texture2D(t,vec2(1.,.5)));}");
+            destination = &display;
+            group.worker = producer;
+            color = source = shared;
+            const auto before_clear = tracker->generation();
+            clear();
+            require(pending() && tracker->generation() == before_clear &&
+                    !shared->storage->target && shared->storage->resident_draw_sequence,
+                "full clear did not stay on the GPU");
+            verify(shared, blue);
+            require(!pending(), "CPU observation did not publish the clear");
+            for (bool inverted : { false, true }) {
+                orient(inverted);
+                const auto before = tracker->generation();
+                clear();
+                context.scissor = true;
+                context.scissor_rectangle = { 0, 0, 1, 1 };
+                context.color = 0xbf8040ffU;
+                cpu.x[1] = color_buffer_bit;
+                issue(Gl::Clear);
+                context.scissor = false;
+                require(pending() && tracker->generation() == before,
+                    "scissored clear drained the full clear");
+                std::vector<std::uint32_t> pixels(4, blue);
+                pixels[inverted ? 0 : 2] = context.color;
+                require(SurfaceStore::read_shared_argb(a) == pixels,
+                    "scissored clear lost orientation, channels or untouched pixels");
+            }
+            orient(false);
+            clear();
+            const auto before_sample = tracker->generation();
+            sample(b, worker);
+            verify(b, red);
+            require(pending() && tracker->generation() == before_sample,
+                "cross-context clear sampling drained the producer");
+            render(18);
+            sample(b, worker);
+            verify(b, blue);
+            require(pending() && tracker->generation() == before_sample,
+                "clear then draw lost deferred sampling");
+            destination = &display;
+            color = source = shared;
+            group.worker = worker;
+            clear();
+            require(pending() && tracker->generation() == before_sample,
+                "worker handoff scattered the superseded draw");
+            verify(shared, blue);
+
             auto view = make(14);
             for (bool inverted : { false, true }) {
                 source = shared;
@@ -1793,8 +1840,8 @@ struct Arm64HostGlesSamplingCheck {
             verify(blue, red);
             color = shared;
             clear();
-            require(tracker->generation() == *generation + 2,
-                "shared clear failed to publish the pending draw first");
+            require(tracker->generation() == generation,
+                "shared clear unnecessarily published the pending draw");
             draw(18);
             cpu.x[1] = cpu.x[2] = 0;
             cpu.x[3] = cpu.x[4] = 1;
@@ -1802,7 +1849,7 @@ struct Arm64HostGlesSamplingCheck {
             cpu.x[6] = unsigned_byte;
             cpu.x[7] = base + 128;
             issue(Gl::ReadPixels);
-            require(tracker->generation() == *generation + 3 &&
+            require(tracker->generation() == *generation + 1 &&
                 memory.read32(base + 128) == 0xff0000ff, "read did not publish red pixels");
         }
         std::cout << "Private Vulkan/EGL sampling, feedback and scoped barriers passed\n";

@@ -235,6 +235,8 @@ private:
         std::uint32_t width, std::uint32_t height) const;
     [[nodiscard]] bool sync_gles(
         AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    bool defer_clear(Context&, std::uint32_t thread, Arm64DisplayResources&,
+        const std::shared_ptr<Storage>&, HostRectangle);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     void delete_unused_program(Sharegroup&, std::uint32_t name,

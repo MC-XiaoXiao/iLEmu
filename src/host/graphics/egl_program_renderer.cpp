@@ -397,9 +397,6 @@ namespace {
 
         void load()
         {
-            const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-            if (!version || !std::string_view(version).starts_with("OpenGL ES 3."))
-                return;
             fence = reinterpret_cast<decltype(fence)>(eglGetProcAddress("glFenceSync"));
             wait = reinterpret_cast<decltype(wait)>(eglGetProcAddress("glWaitSync"));
             release = reinterpret_cast<decltype(release)>(eglGetProcAddress("glDeleteSync"));
@@ -639,13 +636,22 @@ namespace {
                     throw std::runtime_error {
                         "cannot bind host GLES context"
                     };
-                sampling_.load();
                 const auto* version =
                     reinterpret_cast<const char*>(glGetString(GL_VERSION));
                 if (version &&
                     std::string_view { version }.starts_with("OpenGL ES 3.")) {
                     host_es_major_version_ = 3;
-                    es3_.load();
+                    // EGL proc addresses are context independent. Keep the
+                    // version gate per context, including for sampler/sync APIs.
+                    static const auto functions = [] {
+                        Es3Functions api;
+                        SamplingApi sampling;
+                        api.load();
+                        sampling.load();
+                        return std::pair { api, sampling };
+                    }();
+                    es3_ = functions.first;
+                    sampling_ = functions.second;
                 }
                 GLint attributes { };
                 glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &attributes);
@@ -1069,7 +1075,9 @@ namespace {
                 return false;
             collect_exports();
             const auto program = programs_.find(draw.program);
-            if (program == programs_.end() || !draw.state ||
+            const bool is_clear = deferred && draw.clear_argb.has_value();
+            const bool full_clear = is_clear && !state.scissor_enabled;
+            if ((!is_clear && (program == programs_.end() || !draw.state)) ||
                 (!frame.pixels.empty() &&
                     frame.pixels.size() !=
                         static_cast<std::size_t>(frame.width) * frame.height))
@@ -1080,10 +1088,10 @@ namespace {
                     frame.height > std::uint32_t(std::numeric_limits<GLsizei>::max()) ||
                     draw.depth_test || draw.stencil_attachment || draw.primary_slot ||
                     !draw.color_outputs.empty() || !draw.indices_u32.empty() ||
-                    draw.instance_count != 1 || !program->second.deferred_cpu_compatible ||
+                    draw.instance_count != 1 || (!is_clear && !program->second.deferred_cpu_compatible) ||
                     (state.scissor_enabled && (state.scissor_box[2] < 0 || state.scissor_box[3] < 0)))
                     return false;
-                if (frame.pixels.empty()) {
+                if (frame.pixels.empty() && !full_clear) {
                     // A version-only hint cannot bootstrap an EGL attachment.
                     // Reject before allocating, trimming or mutating the target.
                     const auto target = targets_.find(key);
@@ -1092,7 +1100,8 @@ namespace {
                         target->second.width != frame.width || target->second.height != frame.height ||
                         target->second.inverted_vertical != state.render_target_inverted_vertical ||
                         target->second.cpu_frame_sequence != previous_sequence ||
-                        target->second.depth_generation != draw.depth_generation)
+                        (!is_clear && target->second.depth_generation != draw.depth_generation &&
+                            target->second.depth_generation != std::numeric_limits<std::uint64_t>::max()))
                         return false;
                 }
                 if (deferred_cpu_) {
@@ -1102,7 +1111,8 @@ namespace {
                         target->second.cpu_frame_sequence != previous_sequence || target->second.shared_target ||
                         target->second.width != frame.width || target->second.height != frame.height ||
                         target->second.inverted_vertical != state.render_target_inverted_vertical ||
-                        target->second.depth_generation != draw.depth_generation)
+                        (!is_clear && target->second.depth_generation != draw.depth_generation &&
+                            target->second.depth_generation != std::numeric_limits<std::uint64_t>::max()))
                         return false;
                 }
                 // From here onward the driver may have touched the target.
@@ -1124,7 +1134,7 @@ namespace {
             } mutation { deferred_cpu_ ? &*deferred_cpu_ : nullptr, deferred,
                 failed_cpu_draw_, { key, sequence } };
             while (glGetError() != GL_NO_ERROR) { }
-            if (frame.pixels.empty() && !input && !targets_.contains(key))
+            if (!full_clear && frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
             DrawBindings bindings { es3_, draw, attribute_count_ };
             auto& target = targets_[key];
@@ -1224,7 +1234,7 @@ namespace {
                 target.shared_target = std::make_unique<EglFdProgramTarget>(
                     target.color, std::move(input));
 #endif
-            } else if (!frame.pixels.empty() && target.shared_target) {
+            } else if ((full_clear || !frame.pixels.empty()) && target.shared_target) {
                 const bool immutable =
                     target.shared_target->immutable_storage();
                 target.shared_target.reset();
@@ -1250,6 +1260,51 @@ namespace {
                 target.native_argb_readback =
                     std::endian::native == std::endian::little &&
                     read_format == GL_BGRA_EXT && read_type == GL_UNSIGNED_BYTE;
+            }
+            const auto complete = [&] {
+                // Drivers without release control previously submitted every
+                // call. Keep their GPU fed without detaching the worker context.
+                if (dedicated_thread_ && flush_on_release_ &&
+                    ++draws_since_flush_ == maximum_draws_per_submission) {
+                    glFlush();
+                    draws_since_flush_ = 0;
+                }
+                target.cpu_frame_sequence = sequence;
+                trim_caches(key);
+                if (deferred) {
+                    auto box = state.scissor_enabled ? state.scissor_box :
+                        std::array<std::int32_t, 4> { 0, 0,
+                            static_cast<std::int32_t>(frame.width), static_cast<std::int32_t>(frame.height) };
+                    if (target.color_write_bounds)
+                        box = intersect_color_bounds(box, *target.color_write_bounds);
+                    const auto area = clipped_read_area(box, frame.width, frame.height);
+                    if (!deferred_cpu_) {
+                        deferred_cpu_.emplace(DeferredCpuBatch { key, sequence, area });
+                    } else {
+                        deferred_cpu_->area = unite_read_areas(deferred_cpu_->area, area);
+                        deferred_cpu_->sequence = sequence;
+                    }
+                    *deferred = GlesDeferredDrawStatus::Drawn;
+                }
+            };
+            if (is_clear) {
+                const auto argb = *draw.clear_argb;
+                const auto channel = [argb](unsigned shift) {
+                    return static_cast<float>((argb >> shift) & 255U) / 255.0F;
+                };
+                glDisable(GL_DITHER);
+                set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
+                if (state.scissor_enabled) {
+                    const auto& box = state.scissor_box;
+                    glScissor(box[0], box[1], box[2], box[3]);
+                }
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(channel(16), channel(8), channel(0), channel(24));
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (glGetError() != GL_NO_ERROR)
+                    return false;
+                complete();
+                return true;
             }
             if (!resident && !frame.pixels.empty()) {
                 const auto* pixels =
@@ -1619,14 +1674,6 @@ namespace {
                         *output.frame, output.inverted_vertical, false))
                     return false;
             }
-            // Drivers without release control previously submitted every
-            // call. Keep their GPU fed without detaching the worker context.
-            if (dedicated_thread_ && flush_on_release_ &&
-                ++draws_since_flush_ == maximum_draws_per_submission) {
-                glFlush();
-                draws_since_flush_ = 0;
-            }
-            target.cpu_frame_sequence = sequence;
             if (sequence && !input && (!frame.pixels.empty() || deferred) &&
                 program->second.clip_position && program->second.fetch_sampler < 0) {
                 // color_bounds uses the logical extent, vertices and shader
@@ -1634,22 +1681,7 @@ namespace {
                 target.color_write_bounds = color_bounds(draw, mode, state,
                     *program->second.clip_position, frame, viewport_limit_, projection);
             }
-            trim_caches(key);
-            if (deferred) {
-                auto box = state.scissor_enabled ? state.scissor_box :
-                    std::array<std::int32_t, 4> { 0, 0,
-                        static_cast<std::int32_t>(frame.width), static_cast<std::int32_t>(frame.height) };
-                if (target.color_write_bounds)
-                    box = intersect_color_bounds(box, *target.color_write_bounds);
-                const auto area = clipped_read_area(box, frame.width, frame.height);
-                if (!deferred_cpu_) {
-                    deferred_cpu_.emplace(DeferredCpuBatch { key, sequence, area });
-                } else {
-                    deferred_cpu_->area = unite_read_areas(deferred_cpu_->area, area);
-                    deferred_cpu_->sequence = sequence;
-                }
-                *deferred = GlesDeferredDrawStatus::Drawn;
-            }
+            complete();
             return true;
         }
         bool readback_deferred_cpu(DisplayFrame& frame, GlesRenderTargetKey key,

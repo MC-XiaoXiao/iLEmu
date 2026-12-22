@@ -45,6 +45,7 @@ void BasicVmMap<Address>::split_at(std::uint64_t point)
     const auto previous = containing->second;
     containing->second.end = point;
     regions_.emplace(static_cast<Address>(point), previous);
+    purgable_regions_ += bool(previous.purgable);
 }
 
 template <typename Address>
@@ -65,6 +66,7 @@ void BasicVmMap<Address>::coalesce(Address start, std::uint64_t end)
             current->second.inheritance == next->second.inheritance &&
             current->second.purgable == next->second.purgable) {
             current->second.end = next->second.end;
+            purgable_regions_ -= bool(next->second.purgable);
             regions_.erase(next);
         } else {
             current = next;
@@ -94,6 +96,7 @@ void BasicVmMap<Address>::map_or(
             regions_.emplace_hint(region, static_cast<Address>(cursor),
                 Region { gap_end, permissions, attributes.inheritance,
                     attributes.maximum_permissions, purgable });
+            purgable_regions_ += bool(purgable);
             cursor = gap_end;
             continue;
         }
@@ -115,6 +118,7 @@ void BasicVmMap<Address>::unmap(Address start, std::uint64_t end)
     split_at(end);
     auto region = regions_.lower_bound(start);
     while (region != regions_.end() && region->first < end) {
+        purgable_regions_ -= bool(region->second.purgable);
         region = regions_.erase(region);
     }
 }
@@ -188,8 +192,10 @@ template <typename Address>
 void BasicVmMap<Address>::clear_purgable_for_copy(Address start)
 {
     invalidate_cache();
-    if (const auto region = regions_.find(start); region != regions_.end())
+    if (const auto region = regions_.find(start); region != regions_.end()) {
+        purgable_regions_ -= bool(region->second.purgable);
         region->second.purgable.reset();
+    }
 }
 
 template <typename Address>
@@ -198,10 +204,8 @@ bool BasicVmMap<Address>::accessible(
 {
     if (!valid_range(start, end))
         return false;
-    for (const auto& slot : summary_cache_) {
-        if (slot.valid && start >= slot.summary.address && end <= slot.summary.end)
-            return has_permission(slot.summary.permissions, access);
-    }
+    if (const auto* summary = cached_summary(start); summary && end <= summary->end)
+        return has_permission(summary->permissions, access);
     auto after = regions_.upper_bound(start);
     if (after == regions_.begin())
         return false;
@@ -231,10 +235,8 @@ bool BasicVmMap<Address>::overlaps(
 {
     if (!valid_range(start, end))
         return false;
-    for (const auto& slot : summary_cache_) {
-        if (slot.valid && start >= slot.summary.address && end <= slot.summary.end)
-            return access == MemoryPermission::None || has_permission(slot.summary.permissions, access);
-    }
+    if (const auto* summary = cached_summary(start); summary && end <= summary->end)
+        return access == MemoryPermission::None || has_permission(summary->permissions, access);
     auto region = regions_.lower_bound(start);
     if (region != regions_.begin()) {
         const auto previous = std::prev(region);
@@ -274,10 +276,8 @@ template <typename Address>
 std::optional<typename BasicVmMap<Address>::RegionSummary>
 BasicVmMap<Address>::region_summary_at(Address address) const
 {
-    for (const auto& slot : summary_cache_) {
-        if (slot.valid && address >= slot.summary.address && address < slot.summary.end)
-            return slot.summary;
-    }
+    if (const auto* summary = cached_summary(address))
+        return *summary;
     auto region = regions_.upper_bound(address);
     if (region == regions_.begin())
         return std::nullopt;

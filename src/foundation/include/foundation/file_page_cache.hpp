@@ -452,6 +452,8 @@ private:
 
 public:
     GuestPageBacking();
+    enum class InitialTracking { SharedWrites };
+    explicit GuestPageBacking(InitialTracking);
     explicit GuestPageBacking(std::shared_ptr<NativeCanonicalSlot>);
     explicit GuestPageBacking(BorrowedBytes source);
     ~GuestPageBacking();

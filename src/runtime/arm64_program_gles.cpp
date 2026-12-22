@@ -1000,6 +1000,7 @@ struct Arm64HostGles::LazySharedBatch {
     std::optional<std::uint64_t> cpu_generation;
     std::uint64_t last_used {}; // Protected by the stream mutex.
     std::atomic<std::uint64_t> last_sequence {};
+    std::weak_ptr<LazyDrawReceipt> last_receipt; // Protected by the stream mutex.
     std::atomic<bool> published {};
     std::atomic<bool> cleanup_failed {}, publication_failed {};
 };
@@ -1051,6 +1052,156 @@ struct Arm64HostGles::LazySharedStream {
             if (!oldest)
                 return false; // Use ordinary output if all candidates are inputs.
             drain(lock, std::move(oldest));
+        }
+        return true;
+    }
+    // False means FIFO backpressure. A null receipt on success leaves the
+    // caller free to take its synchronized CPU fallback.
+    bool submit(Sharegroup& group, Context& context, const std::shared_ptr<Storage>& target,
+        const GlesProgramDraw& draw, const GlesRasterState& raster,
+        const std::shared_ptr<const DisplayFrame>& lazy_baseline,
+        std::shared_ptr<LazySharedBatch>& lazy_batch, SurfacePublicationGate* gate,
+        GuestSurfaceWriteTracker* tracker, std::optional<std::uint64_t> surface_generation,
+        std::uint64_t lazy_previous, const std::shared_ptr<std::atomic<std::uint32_t>>& seed,
+        const std::shared_ptr<GlesProgramWorker::PreparedDraw>& prepared,
+        std::shared_ptr<LazyDrawReceipt>& receipt)
+    {
+        auto next = std::make_shared<LazyDrawReceipt>();
+        next->seed = seed;
+        // A regular resident sequence can be used to skip upload,
+        // but only an inherited draw belongs to the deferred ROI.
+        next->prior_sequence = lazy_batch ? lazy_previous : 0;
+        std::unique_lock lock(mutex);
+        if ((lazy_batch || make_room(lock, group.worker.get(), draw)) &&
+            current(group.worker.get()) == lazy_batch) {
+            using Gate = SurfacePublicationGate;
+            auto batch = lazy_batch;
+            if (!batch) {
+                batch = std::make_shared<LazySharedBatch>(target, group.worker,
+                    &context, lazy_baseline, gate);
+                batch->cpu_generation = surface_generation;
+            }
+            const auto width = target->width;
+            const auto height = target->height;
+            const auto key = target->key;
+            Gate::Drain drain = [next, weak_batch = std::weak_ptr(batch), key, width, height]
+                (const Gate::Publication& authority) {
+                    const auto active = weak_batch.lock();
+                    if (!active)
+                        return false;
+                    bool ok = false;
+                    bool cleanup_failed = false;
+                    std::uint64_t published_sequence = 0;
+                    const auto& shared = *active->storage->iosurface;
+                    try {
+                        const Arm64Timer sync { Arm64Phase::Readback, true };
+                        ok = drain_lazy_shared_draw(*next, *active->worker_owner, key,
+                            shared, width, height, authority, &cleanup_failed,
+                            &published_sequence);
+                    } catch (...) {
+                        // The gate fails closed for every observer.
+                    }
+                    if (ok && published_sequence) {
+                        try {
+                            auto* backing_tracker = SurfaceStore::shared_page_tracker(shared);
+                            if (backing_tracker &&
+                                SurfaceStore::shared_page_publication_gate(shared) == active->gate) {
+                                // The draining gate still excludes every tracked CPU observer.
+                                // Record the post-scatter version before it becomes visible.
+                                const auto generation = backing_tracker->generation();
+                                if (generation) {
+                                    lazy_shared_resident::hints().remember(
+                                        { active->storage, active->worker_owner, active->context,
+                                            active->gate, backing_tracker->publication(),
+                                            active->inverted }, *generation, published_sequence);
+                                }
+                            }
+                        } catch (...) {
+                            // An unavailable optional hint cannot fail a real publication.
+                        }
+                    }
+                    active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
+                    active->publication_failed.store(!ok, std::memory_order_release);
+                    active->published.store(ok, std::memory_order_release);
+                    return ok;
+                };
+            const Gate::Key owner { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(&context) };
+            auto previous = owner;
+            std::shared_ptr<LazySharedBatch> replaced;
+            // Transfer only an exact, full-surface overwrite. A different
+            // pitch, extent or subview needs the old contents published.
+            if (draw.clear_argb && !raster.scissor_enabled && !lazy_batch) {
+                for (const auto& [worker, other] : active) {
+                    if (!other || other->gate != gate || other->published.load() ||
+                        worker == group.worker.get() || other->storage->width != width ||
+                        other->storage->height != height ||
+                        !SurfaceStore::same_argb_backing(*target->iosurface, *other->storage->iosurface))
+                        continue;
+                    // A rejected draw may still refer to an earlier sequence.
+                    // Let its original drain resolve that case, or any failure.
+                    const auto prior = other->last_receipt.lock();
+                    if (!prior || !prior->ticket->completion->ready() ||
+                        prior->settle() != GlesDeferredDrawStatus::Drawn)
+                        return true;
+                    replaced = other;
+                    const auto old = other->storage->key;
+                    previous = { old.owner, old.surface, reinterpret_cast<std::uintptr_t>(other->context) };
+                    break;
+                }
+            }
+            auto reservation = gate->try_begin_draw(previous,
+                [&] { return tracker && tracker->usable() &&
+                    surface_generation == tracker->generation(); });
+            if (reservation &&
+                reservation.inherits_pending() == bool(lazy_batch || replaced)) {
+                auto& slot = active[group.worker.get()];
+                next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared);
+                if (!next->ticket) {
+                    if (!slot)
+                        active.erase(group.worker.get());
+                    return false;
+                }
+                if (replaced) {
+                    // Keep the old drain installed until the replacement has
+                    // actually succeeded. On rejection abort the reservation
+                    // and let the ordinary clear observe the original pixels.
+                    wait_for_lazy_ticket(*next->ticket->completion);
+                    const auto status = next->settle();
+                    if (status != GlesDeferredDrawStatus::Drawn) {
+                        active.erase(group.worker.get());
+                        if (status == GlesDeferredDrawStatus::Failed) {
+                            const std::lock_guard serialize(lazy_drain_mutex());
+                            auto discard = group.worker->enqueue_discard_deferred_cpu(
+                                key, next->ticket->completion->sequence());
+                            if (discard)
+                                wait_for_lazy_ticket(*discard);
+                            set_error(context, invalid_operation);
+                        }
+                        return true;
+                    }
+                }
+                // Never lease the previous attachment while a newer
+                // accepted command is still waiting on the FIFO.
+                batch->last_receipt = next;
+                batch->last_sequence.store(next->ticket->completion->sequence());
+                batch->last_used = ++sequence;
+                slot = batch;
+                lazy_batch = std::move(batch);
+                reservation.accept(std::move(drain), owner);
+                if (replaced) {
+                    active.erase(replaced->worker_owner.get());
+                    // The new key and callback are already authoritative.
+                    // Retire the old FBO without ever scattering its pixels.
+                    const std::lock_guard serialize(lazy_drain_mutex());
+                    auto discard = replaced->worker_owner->enqueue_discard_deferred_cpu(
+                        replaced->storage->key, replaced->last_sequence.load());
+                    if (discard)
+                        wait_for_lazy_ticket(*discard);
+                    if (!discard || !discard->succeeded())
+                        set_error(context, invalid_operation);
+                }
+                receipt = std::move(next);
+            }
         }
         return true;
     }
@@ -1139,6 +1290,76 @@ Arm64HostGles::~Arm64HostGles()
     }
 }
 
+bool Arm64HostGles::defer_clear(Context& context, std::uint32_t thread,
+    Arm64DisplayResources& display, const std::shared_ptr<Storage>& target, HostRectangle area)
+{
+    auto& group = sharegroups_.at(context.sharegroup);
+    if (!group.worker || !group.worker->supports_deferred_cpu_draws())
+        return false;
+    const auto& shared = *target->iosurface;
+    auto* gate = SurfaceStore::shared_page_publication_gate(shared);
+    auto* tracker = SurfaceStore::shared_page_tracker(shared);
+    if (!gate || !tracker || !tracker->usable() || target->width != shared.mapping.metadata.width ||
+        target->height != shared.mapping.metadata.height)
+        return false;
+    auto seed = display.deferred_surface_seed(shared);
+    const auto generation = tracker->generation();
+    if (!seed || !generation)
+        return false;
+    const bool full = area == HostRectangle { 0, 0, target->width, target->height };
+    auto& stream = lazy_shared_stream();
+    std::shared_ptr<LazySharedBatch> batch;
+    {
+        std::unique_lock lock(stream.mutex);
+        batch = stream.current(group.worker.get());
+        if (batch && batch->published.load()) {
+            stream.active.erase(group.worker.get());
+            batch.reset();
+        }
+        // The worker owns a single pending attachment. Clearing an unrelated
+        // FBO must not publish that attachment (it may be the next sampler).
+        if (batch && (batch->storage != target || batch->context != &context))
+            return false;
+    }
+    if (!full && !batch)
+        return false;
+
+    GlesProgramDraw draw;
+    draw.clear_argb = context.color;
+    GlesRasterState raster;
+    raster.render_target_inverted_vertical = target->inverted_vertical;
+    raster.scissor_enabled = !full;
+    // clip_scissor returned host rows. EGL and its deferred ROI use GL rows.
+    if (!target->inverted_vertical)
+        area.y = static_cast<std::int32_t>(target->height - area.height) - area.y;
+    raster.scissor_box = { area.x, area.y, static_cast<std::int32_t>(area.width),
+        static_cast<std::int32_t>(area.height) };
+    const auto previous = batch ? batch->last_sequence.load() : 0;
+    auto baseline = std::make_shared<DisplayFrame>(DisplayFrame { target->width, target->height, 0, {} });
+    auto prepared = group.worker->prepare_cpu_draw(baseline, target->key, draw, 0, raster,
+        thread, display.surface_store(), previous);
+    std::shared_ptr<LazyDrawReceipt> receipt;
+    if (!prepared || !stream.submit(group, context, target, draw, raster, baseline, batch,
+            gate, tracker, generation, previous, seed, prepared, receipt) || !receipt)
+        return false;
+
+    wait_for_program(thread, context, [receipt, &context, target] {
+        if (!receipt->ticket->completion->ready())
+            return false;
+        if (receipt->settle() != GlesDeferredDrawStatus::Drawn) {
+            static_cast<void>(publish_context(context));
+            set_error(context, invalid_operation);
+        } else {
+            target->resident_cpu_frame.reset();
+            target->resident_surface_generation.reset();
+            target->resident_page_generations.clear();
+            target->resident_draw_sequence = receipt->ticket->completion->sequence();
+        }
+        return true;
+    });
+    return true;
+}
+
 void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     Context& context, std::uint32_t thread, Arm64DisplayResources& display,
     const std::shared_ptr<Storage>& target, bool indexed)
@@ -1168,17 +1389,22 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     draw.dither_enabled = context.dither_enabled;
     draw.vertex_count = count;
     draw.state = program;
-    std::vector<std::uint16_t> source_vertices;
+    // Only the packed output crosses the FIFO. The decoding buffers never
+    // escape this serial staging pass.
+    thread_local std::vector<std::uint16_t> source_vertices;
+    source_vertices.clear();
     if (indexed) {
         const auto index_size = index_type == unsigned_short ? 2U : 1U;
-        std::vector<std::uint8_t> elements(std::size_t { count } * index_size);
+        thread_local std::vector<std::uint8_t> elements;
+        elements.resize(std::size_t { count } * index_size);
         if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
             return set_error(context, invalid_operation);
         const auto namespace_size = 1U << (8U * index_size);
         // Searching a short list of packed vertices avoids filling the
         // 256 KiB lookup table for small unsigned-short index batches.
         const auto linear_limit = index_size == 2U ? 64U : 16U;
-        std::vector<std::uint32_t> packed_indices;
+        thread_local std::vector<std::uint32_t> packed_indices;
+        packed_indices.clear();
         if (count > linear_limit)
             packed_indices.assign(namespace_size, UINT32_MAX);
         source_vertices.reserve(std::min(count, namespace_size));
@@ -1515,89 +1741,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         return false;
                 }
                 if (group.worker->inputs_ready(prepared)) {
-                    auto next = std::make_shared<Receipt>();
-                    next->seed = seed;
-                    // A regular resident sequence can be used to skip upload,
-                    // but only an inherited draw belongs to the deferred ROI.
-                    next->prior_sequence = lazy_batch ? lazy_previous : 0;
-                    auto& stream = lazy_shared_stream();
-                    std::unique_lock lock(stream.mutex);
-                    if ((lazy_batch || stream.make_room(lock, group.worker.get(), draw)) &&
-                        stream.current(group.worker.get()) == lazy_batch) {
-                        using Gate = SurfacePublicationGate;
-                        auto batch = lazy_batch;
-                        if (!batch) {
-                            batch = std::make_shared<LazySharedBatch>(target, group.worker,
-                                &context, lazy_baseline, gate);
-                            batch->cpu_generation = surface_generation;
-                        }
-                        const auto width = target->width;
-                        const auto height = target->height;
-                        const auto key = target->key;
-                        Gate::Drain drain = [next, weak_batch = std::weak_ptr(batch), key, width, height]
-                            (const Gate::Publication& authority) {
-                                const auto active = weak_batch.lock();
-                                if (!active)
-                                    return false;
-                                bool ok = false;
-                                bool cleanup_failed = false;
-                                std::uint64_t published_sequence = 0;
-                                const auto& shared = *active->storage->iosurface;
-                                try {
-                                    const Arm64Timer sync { Arm64Phase::Readback, true };
-                                    ok = drain_lazy_shared_draw(*next, *active->worker_owner, key,
-                                        shared, width, height, authority, &cleanup_failed,
-                                        &published_sequence);
-                                } catch (...) {
-                                    // The gate fails closed for every observer.
-                                }
-                                if (ok && published_sequence) {
-                                    try {
-                                        auto* backing_tracker = SurfaceStore::shared_page_tracker(shared);
-                                        if (backing_tracker &&
-                                            SurfaceStore::shared_page_publication_gate(shared) == active->gate) {
-                                            // The draining gate still excludes every tracked CPU observer.
-                                            // Record the post-scatter version before it becomes visible.
-                                            const auto generation = backing_tracker->generation();
-                                            if (generation) {
-                                                lazy_shared_resident::hints().remember(
-                                                    { active->storage, active->worker_owner, active->context,
-                                                        active->gate, backing_tracker->publication(),
-                                                        active->inverted }, *generation, published_sequence);
-                                            }
-                                        }
-                                    } catch (...) {
-                                        // An unavailable optional hint cannot fail a real publication.
-                                    }
-                                }
-                                active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
-                                active->publication_failed.store(!ok, std::memory_order_release);
-                                active->published.store(ok, std::memory_order_release);
-                                return ok;
-                            };
-                        auto reservation = gate->try_begin_draw(
-                            { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(&context) },
-                            [&] { return tracker && tracker->usable() &&
-                                surface_generation == tracker->generation(); });
-                        if (reservation &&
-                            reservation.inherits_pending() == static_cast<bool>(lazy_batch)) {
-                            auto& slot = stream.active[group.worker.get()];
-                            next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared);
-                            if (!next->ticket) {
-                                if (!slot)
-                                    stream.active.erase(group.worker.get());
-                                return false;
-                            }
-                            // Never lease the previous attachment while a newer
-                            // accepted command is still waiting on the FIFO.
-                            batch->last_sequence.store(next->ticket->completion->sequence());
-                            batch->last_used = ++stream.sequence;
-                            slot = batch;
-                            lazy_batch = std::move(batch);
-                            reservation.accept(std::move(drain));
-                            receipt = std::move(next);
-                        }
-                    }
+                    if (!lazy_shared_stream().submit(group, context, target, draw, raster,
+                            lazy_baseline, lazy_batch, gate, tracker, surface_generation,
+                            lazy_previous, seed, prepared, receipt))
+                        return false;
                 }
             }
             if (receipt) {

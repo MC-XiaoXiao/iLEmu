@@ -56,6 +56,7 @@ void Cpu64Memory::begin_slice()
 
 void Cpu64Memory::clear()
 {
+    serial_ = false;
     cached_read_pages_.reset();
     if (!tables_)
         return;
@@ -70,15 +71,23 @@ void Cpu64Memory::clear()
 
 void Cpu64Memory::publish_page(std::size_t index,
     const AddressSpace64::Page& page, MemoryPermission permissions,
-    bool written, bool purgable)
+    bool written, bool purgable, bool shared)
 {
     auto& tables = *tables_;
+    // The session serializes guest writers for this slice. Host GPU
+    // publication still needs the gate on every access.
+    if (page.backing->surface_publication_gate())
+        return;
+    const bool local = !shared && !page.may_have_external_writers() &&
+        !page.backing->shared_write_tracking_enabled();
+    if (!serial_ && (!local || purgable))
+        return;
     auto& reads = tables.reads;
     auto& writes = tables.writes;
     const bool readable = has_permission(permissions, MemoryPermission::Read);
     // The checked store already detached COW and revoked verified bytes.
-    const bool writable = written && has_permission(permissions, MemoryPermission::Write) &&
-        !purgable && !page.file_cached &&
+    const bool writable = written && !shared && has_permission(permissions, MemoryPermission::Write) &&
+        !page.file_cached && (purgable ? !page.backing->file_backed() : local) &&
         page.backing.use_count() == 1 &&
         !has_permission(permissions, MemoryPermission::Execute);
     if (!readable && !writable)
@@ -111,16 +120,16 @@ void Cpu64Memory::publish_page(std::size_t index,
     };
     if (readable) {
         constexpr std::size_t retained_limit = 32768;
-        // Callers only pass untracked local pages. Immutable file backings
-        // and private pages must detach before a different mapping can write.
-        const bool retain = !purgable &&
+        const bool retain = local && !purgable &&
             tables.retained_reads.size() < retained_limit &&
             (page.file_cached || page.backing.use_count() == 1);
         publish(reads, retain ? tables.retained_reads : tables.transient_reads);
     }
     if (writable) {
         constexpr std::size_t retained_limit = 16384;
-        const bool retain = tables.retained_writes.size() < retained_limit;
+        // The first checked store marks a refill. ARM64 STXR compares
+        // actual bytes, independently of the backing reservation identity.
+        const bool retain = !purgable && tables.retained_writes.size() < retained_limit;
         publish(writes, retain ? tables.retained_writes : tables.transient_writes);
     }
 }
@@ -130,22 +139,22 @@ void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
     if (!tables_ || size == 0)
         return;
     constexpr auto page_size = AddressSpace64::page_size;
+    const auto shared_lock = memory_.lock_shared_pages();
     // A split store can detach either previously readable page.
     for (auto index = address / page_size;
         index < pages && index <= (address + size - 1) / page_size; ++index) {
         const auto base = index * page_size;
-        const auto& pages_map = memory_.mappings_->pages;
-        const auto it = memory_.mappings_->local_page_lower_bound(base);
+        auto* shared = memory_.shared_pages_locked(base);
+        const auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
+        const auto it = shared ? shared->lower_bound(base)
+                               : memory_.mappings_->local_page_lower_bound(base);
         if (it == pages_map.end() || it->first != base)
             continue;
         const auto& page = it->second;
-        if (page.may_have_external_writers() ||
-            page.backing->shared_write_tracking_enabled())
-            continue;
         const auto region = memory_.mappings_->map.region_summary_at(base);
         if (!region || region->address > base || region->end - base < page_size)
             continue;
-        publish_page(index, page, region->permissions, written, bool(region->purgable));
+        publish_page(index, page, region->permissions, written, region->purgable, shared != nullptr);
     }
 }
 
@@ -233,18 +242,25 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     auto* shared = memory_.shared_pages_locked(base);
     auto& resident = shared ? shared->resident : memory_.mappings_->pages;
     const auto* page = memory_.find_or_fault_page_locked(base, resident);
-    if (!AddressSpace64::read_page_locked(page, offset, bytes))
+    if (serial_ && region->purgable && !shared && page && !page->file_cached &&
+        page->backing.use_count() == 1 && !page->backing->file_backed() &&
+        !page->backing->surface_publication_gate()) {
+        // Purge control cannot run inside serial guest execution. Other
+        // callers of read_page_locked still need the physical read lock.
+        std::memcpy(bytes.data(), page->backing->bytes.data() + offset, bytes.size());
+    } else if (!AddressSpace64::read_page_locked(page, offset, bytes)) {
         return false;
-    if (!page || shared)
+    }
+    if (!page)
         return true;
-
-    // The slice's mapping lock keeps local map nodes and permissions stable.
-    read_pages_[cache_index] = { index, page };
-    cached_read_pages_.set(cache_index);
-    if (tables_ && index < pages && !page->may_have_external_writers() &&
-        !page->backing->shared_write_tracking_enabled())
+    if (!shared) {
+        // Only local map nodes are pinned by the slice's mapping lock.
+        read_pages_[cache_index] = { index, page };
+        cached_read_pages_.set(cache_index);
+    }
+    if (tables_ && index < pages)
         publish_page(static_cast<std::size_t>(index), *page, region->permissions,
-            false, bool(region->purgable));
+            false, region->purgable, shared != nullptr);
     return true;
 }
 
@@ -289,10 +305,9 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     }
     if ((shared && shared->executable) || has_permission(region->permissions, MemoryPermission::Execute))
         memory_.finish_write_locked(address, address + bytes.size(), shared && shared->executable);
-    if (!shared && tables_ && index < pages && !page->may_have_external_writers() &&
-        !page->backing->shared_write_tracking_enabled())
+    if (tables_ && index < pages)
         publish_page(static_cast<std::size_t>(index), *page, region->permissions,
-            true, region->purgable);
+            true, region->purgable, shared != nullptr);
     return true;
 }
 

@@ -816,13 +816,15 @@ namespace {
             add(1, buffer.data.size());
             add(1, buffer.block.size());
         }
-        for (const auto& [location, uniform] : draw.state->uniforms) {
-            static_cast<void>(location);
-            add(sizeof(uniform) + 4 * sizeof(void*));
-            add(1, uniform.name.size());
-            add(sizeof(float), uniform.values.size());
-            add(sizeof(std::int32_t), uniform.integers.size());
-            add(sizeof(std::uint32_t), uniform.unsigned_values.size());
+        if (draw.state) {
+            for (const auto& [location, uniform] : draw.state->uniforms) {
+                static_cast<void>(location);
+                add(sizeof(uniform) + 4 * sizeof(void*));
+                add(1, uniform.name.size());
+                add(sizeof(float), uniform.values.size());
+                add(sizeof(std::int32_t), uniform.integers.size());
+                add(sizeof(std::uint32_t), uniform.unsigned_values.size());
+            }
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
@@ -864,7 +866,8 @@ namespace {
         }
         // Preparation has consumed attributes/link metadata. Execution uses
         // only uniform values; never copy declarations or guest object stores.
-        packet->program.uniforms = draw.state->uniforms;
+        if (draw.state)
+            packet->program.uniforms = draw.state->uniforms;
         packet->draw.state = &packet->program;
         packet->raster = raster;
         if (raster.resources)
@@ -1431,7 +1434,7 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     std::vector<std::uint32_t>* owned_pixels, std::uint64_t previous_sequence,
     std::shared_ptr<const DisplayFrame> retained_frame)
 {
-    if (!draw.state)
+    if (!draw.state && !draw.clear_argb)
         throw std::invalid_argument { "GLES draw has no uniform state" };
     bytes = payload_bytes(frame, draw, raster, read_target);
     auto credit = state_->executor->reserve_preparation(bytes);

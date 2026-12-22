@@ -12,7 +12,7 @@
 namespace ilemu {
 
 // Dynarmic can address private pages directly while a slice owns the map.
-// Shared and device pages keep their synchronized access and dirty tracking.
+// Only serial guest execution may bypass callbacks for non-surface aliases.
 class Cpu64Memory {
 public:
     static constexpr unsigned address_bits = 33;
@@ -24,12 +24,14 @@ public:
 #endif
     explicit Cpu64Memory(AddressSpace64& memory);
 
+    enum class Execution { Concurrent, Serial };
     class Slice {
     public:
-        explicit Slice(Cpu64Memory& owner)
+        explicit Slice(Cpu64Memory& owner, Execution execution = Execution::Concurrent)
             : owner_(owner)
             , lock_(owner.memory_.lock_mappings())
         {
+            owner_.serial_ = execution == Execution::Serial;
             owner_.begin_slice();
         }
         ~Slice()
@@ -112,11 +114,12 @@ private:
     [[nodiscard]] bool write_single_page(std::uint64_t address,
         std::span<const std::byte> bytes);
     void publish_page(std::size_t index, const AddressSpace64::Page& page,
-        MemoryPermission permissions, bool written, bool purgable);
+        MemoryPermission permissions, bool written, bool purgable, bool shared);
     void publish(std::uint64_t address, std::size_t size, bool written);
     void begin_slice();
     void clear();
     AddressSpace64& memory_;
+    bool serial_ {};
     std::weak_ptr<AddressSpace64::MappingState> read_mapping_;
     std::uint64_t read_page_table_generation_ {};
     std::uint64_t write_page_table_generation_ {};

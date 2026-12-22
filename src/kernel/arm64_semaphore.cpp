@@ -393,7 +393,7 @@ std::optional<std::uint64_t> Arm64DarwinKernel::compute_wait_deadline() const
 }
 
 std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
-    std::uint64_t now, bool sources_only)
+    std::uint64_t now, Arm64WakeMask mask)
 {
     const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::vector<Arm64ThreadWake> ready;
@@ -407,23 +407,32 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
                 policy.darwin_backgrounded() || !policy.importance()->boosted());
         }
     }
-    // An indexed I/O probe has neither a direct completion nor a due
-    // deadline. A granted Mach send can transition straight into receive.
-    if (!sources_only)
+    using M = Arm64WakeMask;
+    const bool direct = intersects(mask, M::Direct | M::Deadline);
+    if (direct)
         collect_direct_waits_locked(now, ready);
-    if (!sources_only || !mach_send_waits_.empty())
+    // A granted send may transition straight into receive.
+    if (direct || (intersects(mask, M::Mach) && !mach_send_waits_.empty()))
         collect_ready_mach_messages_locked(now, ready);
-    collect_ready_kevents_locked(now, ready);
-    collect_ready_fsevents(ready);
-    collect_ready_socket_reads(ready);
-    collect_ready_socket_connects(ready);
-    collect_ready_socket_messages(ready);
-    collect_ready_socket_accepts(ready);
-    collect_ready_file_locks(ready);
-    collect_ready_child_waits_locked(ready);
-    if (!sources_only)
+    // Select and nested queues can depend on any indexed source.
+    if (mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty()))
+        collect_ready_kevents_locked(now, mask, ready);
+    if (intersects(mask, M::Io))
+        collect_ready_fsevents(ready);
+    if (intersects(mask, M::Io | M::Host))
+        collect_ready_socket_reads(ready);
+    if (intersects(mask, M::Host))
+        collect_ready_socket_connects(ready);
+    if (intersects(mask, M::Io)) {
+        collect_ready_socket_messages(ready);
+        collect_ready_socket_accepts(ready);
+        collect_ready_file_locks(ready);
+        collect_ready_child_waits_locked(ready);
+    }
+    if (direct)
         collect_ready_psynch_waits(now, ready);
-    collect_ready_signal_suspends(ready);
+    if (intersects(mask, M::Io))
+        collect_ready_signal_suspends(ready);
     return ready;
 }
 

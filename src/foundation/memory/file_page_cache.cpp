@@ -1812,6 +1812,12 @@ GuestPageBacking::GuestPageBacking()
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
+GuestPageBacking::GuestPageBacking(InitialTracking) : GuestPageBacking()
+{
+    // No CPU table can yet contain this backing.
+    shared_write_tracking_.store(true, std::memory_order_relaxed);
+}
+
 GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
     : native_slot_ { std::move(slot) }
     , native_bytes_ { &native_slot_->bytes() }
