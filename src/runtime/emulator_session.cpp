@@ -3610,8 +3610,9 @@ void EmulatorSession::run()
         const auto now = std::chrono::steady_clock::now();
         touch_deadline = input.host_sample_time.value_or(now) + std::chrono::milliseconds { 6 };
         if (input.host_sample_time && now > *input.host_sample_time)
-            frame_work.touch_delay_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                now - *input.host_sample_time).count();
+            frame_work.touch_delay_us += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    now - *input.host_sample_time).count());
         ++frame_work.touch_samples;
         const auto timestamp = realtime_pacer && input.host_sample_time
             ? std::optional { realtime_pacer->device_time_at(
@@ -4956,9 +4957,12 @@ void EmulatorSession::run()
                 if (const auto end = NativeProcessRuntime::shared_pulse_deadline(
                         panel, tick.pending_pulse, frame_now)) {
                     prefer(pid, tick.preceding_receiver);
-                    prefer(pid, tick.dependency);
+                    // After Mach copyout the receiver may already be doing
+                    // unrelated work. Prefer the live callback for this edge
+                    // when runnable, retaining the receiver as its fallback.
                     if (tick.callback_pending)
                         prefer(pid, tick.callback);
+                    prefer(pid, tick.dependency);
                     if (frame_preference)
                         client_deadline = end;
                 }

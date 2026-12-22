@@ -9,7 +9,8 @@
 #include "foundation/host_resource_controller.hpp"
 
 #include <condition_variable>
-#include <deque>
+#include <chrono>
+#include <utility>
 #include <stdexcept>
 #include <string>
 
@@ -64,11 +65,6 @@ namespace {
 // Keep disk writes outside the executor and outside the producer mutex. The
 // existing mandatory host-work lane preserves FIFO and drains before close.
 struct Output::FileSink {
-    struct Record {
-        std::string text;
-        bool flush;
-    };
-
     explicit FileSink(const std::filesystem::path& path)
         : stream { path, std::ios::binary | std::ios::trunc }
     {
@@ -93,47 +89,54 @@ struct Output::FileSink {
                    (pending_bytes <= maximum_pending_bytes &&
                        size <= maximum_pending_bytes - pending_bytes);
         });
-        auto& record = records.emplace_back(std::string { text }, flush);
+        const bool was_ready = flush_requested || pending.size() >= batch_bytes;
+        pending.append(text);
         if (newline)
-            record.text.push_back('\n');
+            pending.push_back('\n');
         pending_bytes += size;
+        flush_requested |= flush;
         if (!scheduled) {
             scheduled = true;
             static_cast<void>(worker.submit(HostWorkKind::Maintenance,
                 std::nullopt, [this] { drain(); }));
+        } else if (!was_ready && (flush_requested || pending.size() >= batch_bytes)) {
+            ready.notify_one();
         }
     }
 
     void drain()
     {
-        for (;;) {
-            Record record;
-            {
-                std::lock_guard lock { mutex };
-                if (records.empty()) {
-                    scheduled = false;
-                    return;
-                }
-                record = std::move(records.front());
-                records.pop_front();
-            }
-            stream.write(record.text.data(),
-                static_cast<std::streamsize>(record.text.size()));
-            if (record.flush)
+        std::unique_lock lock { mutex };
+        do {
+            // Coalesce verbose bursts without delaying markers or waiting
+            // for another producer to make sparse diagnostics visible.
+            ready.wait_for(lock, std::chrono::milliseconds { 4 }, [&] {
+                return flush_requested || pending.size() >= batch_bytes;
+            });
+            writing.swap(pending);
+            const bool flush = std::exchange(flush_requested, false);
+            lock.unlock();
+            stream.write(writing.data(), static_cast<std::streamsize>(writing.size()));
+            if (flush)
                 stream.flush();
-            {
-                std::lock_guard lock { mutex };
-                pending_bytes -= record.text.size();
-            }
+            lock.lock();
+            pending_bytes -= writing.size();
+            writing.clear();
+            if (writing.capacity() > 4 * batch_bytes)
+                std::string {}.swap(writing);
             space.notify_all();
-        }
+        } while (!pending.empty() || flush_requested);
+        scheduled = false;
     }
 
+    static constexpr std::size_t batch_bytes = 32U * 1024U;
     static constexpr std::size_t maximum_pending_bytes = 4U * 1024U * 1024U;
     std::ofstream stream;
     std::mutex mutex;
     std::condition_variable space;
-    std::deque<Record> records;
+    std::condition_variable ready;
+    std::string pending, writing;
+    bool flush_requested {};
     std::size_t pending_bytes { };
     bool scheduled { };
     HostResourceController worker;

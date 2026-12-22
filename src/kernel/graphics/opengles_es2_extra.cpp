@@ -283,7 +283,7 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
     } else if (vector && !call.live->uniform_payload().empty()) {
         ++frame_work.uniforms;
         words = call.live->uniform_payload();
-        if (count != 1 || transpose || words.size() != components)
+        if (count > (matrix ? 1U : 4U) || transpose || words.size() != count * components)
             return set_gl_error(call.processor, gl::invalid_value);
     } else if (vector) {
         const auto address = call.argument(input);

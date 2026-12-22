@@ -38,8 +38,12 @@
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(32)
 #define ILEMU_A32_RECORD_WORDS 21U
-static inline unsigned ilemu_a32_payload_words(unsigned code)
+/* Codes 9..12 opt into counted vectors. Old runners reject them before
+ * retiring the SVC. Old hosts continue to offer single vectors (4..7). */
+static inline unsigned ilemu_a32_payload_words(unsigned code, uint32_t count)
 {
+    if (code >= 9)
+        return code <= 12 && count - 1U < 4U ? (code - 8U) * count : 0U;
     return code == 8 ? 16 : code >= 4 ? code - 3 : code;
 }
 #define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)
@@ -62,7 +66,7 @@ static inline void ilemu_a32_require_r0(uint32_t *words, uint32_t r0)
 }
 
 /* ARM AL SVC always has condition 0xe. XOR the condition nibble
- * with a capture code (0..3 stack words, 4..7 float vectors, 8 mat4). Legacy runners cannot match these
+ * with a capture code (0..3 stack words, 4..7 float vectors, 8 mat4, 9..12 counted float vectors). Legacy runners cannot match these
  * offers. The instruction fetched from guest memory remains unchanged. */
 static inline unsigned ilemu_a32_stack_words(uint32_t offered)
 {

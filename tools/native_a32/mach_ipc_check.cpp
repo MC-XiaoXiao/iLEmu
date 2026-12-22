@@ -19,6 +19,24 @@ int main()
     using namespace darwin::mach_message;
     using namespace darwin::mig_wire;
     using namespace xnu::ipc;
+    {
+        MachNamespaceTable names;
+        constexpr auto name = first_dynamic_name;
+        assert(names.install(1, name, 41, type_mask(Right::PortSet)));
+        assert(names.resolve(1, name) == 41);
+        for (unsigned task = 2; task < 2048; ++task)
+            names.create_task(task);
+        assert(names.name_for(1, 41, Right::PortSet) == name);
+        assert(!names.resolve(1, name + 1));
+        assert(names.rename(1, name, name + 1));
+        assert(!names.resolve(1, name) && names.resolve(1, name + 1) == 41);
+        assert(names.install(65, name, 42, type_mask(Right::Receive)));
+        assert(names.resolve(65, name) == 42 && !names.resolve(1, name));
+        names.destroy_task(1);
+        assert(!names.resolve(1, name + 1));
+        assert(names.allocate(1, 43, type_mask(Right::Receive)) == name);
+        assert(names.resolve(1, name) == 43);
+    }
     auto memory = std::make_unique<AddressSpace>();
     Output output(std::cout);
     output.set_verbose(false);
@@ -179,6 +197,15 @@ int main()
     assert(state.create_mach_port_set_locked(set));
     receive_name = *state.mach_namespaces.allocate(pid, set, type_mask(Right::PortSet));
     assert(state.insert_mach_port_set_member_locked(set, object));
+    KeventRegistration watch { .ident = receive_name, .filter = darwin::kqueue::filter_mach_port };
+    assert(!kernel->ready_mach_kevent_name(watch));
+    assert(kernel->mach_kevent_observation_current(watch));
+    put({ disposition_copy_send, 24, dest, 0, 0, id });
+    assert(call(base, option_send, 24) == 0);
+    assert(!kernel->mach_kevent_observation_current(watch));
+    assert(kernel->ready_mach_kevent_name(watch) == dest);
+    assert(call(base, option_receive | option_receive_timeout, 0) == 0);
+    assert(!kernel->ready_mach_kevent_name(watch));
     put({ disposition_copy_send, 300, dest, 0, 0, id });
     assert(memory->write32(base + 296, id));
     assert(call(base, both | (trailer_audit << trailer_elements_shift), 300, 352) == 0);

@@ -1932,6 +1932,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     if (queue == kqueues_.end())
         return std::nullopt;
     std::uint32_t written = 0;
+    std::size_t port_index = 0;
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
         MachMessageQos message_qos;
@@ -1943,9 +1944,17 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->filter == darwin::kqueue::filter_mach_port &&
             (registration->filter_flags &
                 darwin::mach_message::option_receive) != 0U;
-        if (qos_readiness)
-            ready_mach_name =
-                ready_mach_kevent_name(*registration, &message_qos);
+        if (qos_readiness) {
+            if (qos_probe && port_index < qos_probe->ports.size() &&
+                qos_probe->ports[port_index].index ==
+                    static_cast<std::size_t>(registration - queue->second.begin())) {
+                const auto& port = qos_probe->ports[port_index++];
+                ready_mach_name = port.name;
+                message_qos = port.qos;
+            } else {
+                ready_mach_name = ready_mach_kevent_name(*registration, &message_qos);
+            }
+        }
         const auto bucket =
             (qos_probe || required_qos_bucket)
                 ? workqueue_kevent_qos(*registration,
@@ -2002,8 +2011,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
-        auto source_state =
-            kevent_source_state(*registration).value_or(KeventSourceState { });
+        auto source_state = registration->filter == darwin::kqueue::filter_mach_port ||
+                registration->filter == darwin::kqueue::filter_write
+            ? KeventSourceState {}
+            : kevent_source_state(*registration).value_or(KeventSourceState {});
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
         auto result_flags = source_state.result_flags;
@@ -2028,6 +2039,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (registration->filter == darwin::kqueue::filter_mach_port) {
             if (!qos_readiness)
                 ready_mach_name = ready_mach_kevent_name(*registration);
+            // Mach readiness is level-triggered even with EV_CLEAR. A
+            // zero-capacity probe has no copyout or socket state to inspect.
+            if (!event_count && ready_mach_name) {
+                if (!qos_probe || qos_probe->record_ready(*qos_rank))
+                    return 1U;
+                ++registration;
+                continue;
+            }
             if (ready_mach_name)
                 available = *ready_mach_name;
         }

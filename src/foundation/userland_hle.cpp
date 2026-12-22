@@ -854,6 +854,7 @@ std::optional<std::uint32_t> UserlandHleCall::callable_entry(
         if (registry_.owns_trampoline(alias->second))
             return alias->second;
         registry_.dispatch_cache_ = {};
+        registry_.register_calls_image_.clear();
         registry_.installed_calls_.erase(alias->second);
         registry_.callable_aliases_.erase(alias);
     }
@@ -863,7 +864,7 @@ std::optional<std::uint32_t> UserlandHleCall::callable_entry(
         registry_.persistent_trampoline_cursor_, 0x61000000U, instruction);
     if (!address)
         return std::nullopt;
-    registry_.register_calls_image_.clear();
+    // A newly allocated alias cannot replace a learned ARM entry.
     registry_.installed_calls_.emplace(*address,
         UserlandHleRegistry::InstalledCall { id,
             std::string { symbol }, false, { }, prefix_arguments });
@@ -2795,7 +2796,11 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                         callable_aliases_.erase(alias);
                 }
             }
-            register_calls_image_.clear();
+            if (!register_calls_image_.empty() &&
+                std::ranges::any_of(register_calls_.entries, [&](const auto& site) {
+                    return site.address == pending.address;
+                }))
+                register_calls_image_.clear();
             installed_calls_.insert_or_assign(
                 pending.address, std::move(*pending.installed_call));
             ++patched;
@@ -3093,7 +3098,8 @@ execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
                     abi == StateAbi::Words5 ? 5U : abi == StateAbi::Words4 ? 4U : 0U;
                 stack.front() = static_cast<unsigned char>(arity ? arity - 4U + required_r0.has_value() : 0U);
                 if (abi >= StateAbi::Vector1)
-                    stack.front() = 4U + static_cast<unsigned>(abi) - static_cast<unsigned>(StateAbi::Vector1);
+                    stack.front() = abi == StateAbi::Matrix4 ? 8U :
+                        9U + static_cast<unsigned>(abi) - static_cast<unsigned>(StateAbi::Vector1);
                 entries.front() = { entry,
                     arm_svc_opcode | userland_hle_svc_namespace | registration.id };
             }
@@ -3127,8 +3133,14 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
             call.prefix_arguments_[0] = logged.arguments[0];
         }
         const auto capture = register_calls_.stack_words[logged.index];
-        if (capture >= 4)
-            call.uniform_payload_ = { logged.arguments + 4, capture == 8 ? 16U : capture - 3U };
+        if (capture >= 4) {
+            const auto vectors = logged.arguments[prefix ? 2 : 1];
+            if (capture >= 9 && (capture > 12 || vectors - 1U >= 4U))
+                throw std::logic_error { "invalid register-only vector count" };
+            const auto words = capture >= 9 ? (capture - 8U) * vectors
+                : capture == 8 ? 16U : capture - 3U;
+            call.uniform_payload_ = { logged.arguments + 4, words };
+        }
         std::copy_n(logged.arguments + call.prefix_argument_count_,
             4U + (capture < 4 ? capture : 0U) - call.prefix_argument_count_,
             call.saved_arguments_.emplace().begin());

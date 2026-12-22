@@ -59,6 +59,7 @@ internal object NativeBridge {
         ContainerTasks.reclaimNativeSessionMemory()
     }
 
+    external fun notifyKeyInput()
     external fun observePanel(enabled: Boolean)
     external fun submitAndroidTouchBatch(sdlActivity: Class<*>, samples: IntArray,
         times: LongArray, count: Int)

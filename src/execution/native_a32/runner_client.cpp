@@ -1162,7 +1162,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
         for (unsigned i = 0; i < batch->entries.size(); ++i) {
-            if (batch->stack_words[i] > 8)
+            if (batch->stack_words[i] > 12)
                 throw std::invalid_argument("invalid register bridge capture code");
             command_body.previous_pages[2 * i + 1] ^= std::uint32_t(batch->stack_words[i]) << 28;
         }
@@ -1315,7 +1315,11 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                 (batch->required_r0 && (index + 1 == batch->entries.size() ||
                     records[1] != *batch->required_r0)))
                 protocol_error("unknown register call");
-            const auto stride = 5U + ilemu_a32_payload_words(batch->stack_words[index]);
+            const auto code = batch->stack_words[index];
+            const auto payload = ilemu_a32_payload_words(code, records[batch->required_r0 ? 3 : 2]);
+            if (code >= 9 && !payload)
+                protocol_error("invalid uniform vector count");
+            const auto stride = 5U + payload;
             if (records.size() < stride)
                 protocol_error("truncated register arguments");
             batch->calls[i].index = index;

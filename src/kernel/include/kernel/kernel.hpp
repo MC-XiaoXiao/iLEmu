@@ -1234,10 +1234,16 @@ private:
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
     using VisitedDescriptors = boost::container::flat_set<std::uint32_t>;
     HostSocketRequests workqueue_socket_requests_;
-    VisitedDescriptors workqueue_visited_, workqueue_observed_buckets_;
+    VisitedDescriptors workqueue_visited_;
     std::vector<std::uint32_t> workqueue_qos_buckets_;
-    boost::container::flat_map<std::uint32_t, std::optional<std::int32_t>>
-        workqueue_overrides_;
+    // Close, dup, transfer and BSD dispatch advance the descriptor epoch.
+    struct DescriptorInterest {
+        std::uint64_t generation {};
+        std::uint32_t fd {};
+        std::uint8_t sources {};
+        IoObjectGeneration::Mask objects;
+    };
+    mutable std::array<DescriptorInterest, 4> descriptor_interests_ {};
     void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
         HostSocketRequests& requests, VisitedDescriptors& visited) const;
     [[nodiscard]] HostSocketRequests host_readiness_requests(

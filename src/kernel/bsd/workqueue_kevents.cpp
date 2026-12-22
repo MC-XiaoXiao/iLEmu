@@ -450,10 +450,13 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                   workqueue_mach_subscription_, cached->generation)
             : shared_state_->mach_queue_generation.changed_since(
                   cached->generation, cached->dependencies, cached->mach_count));
-    auto& observed_buckets = workqueue_observed_buckets_;
-    auto& overrides = workqueue_overrides_;
-    observed_buckets.clear();
-    overrides.clear();
+    struct Bucket {
+        std::uint32_t id;
+        std::optional<std::int32_t> priority;
+        bool ready {};
+    };
+    // Preserve first-seen order and support noncanonical guest QoS masks.
+    boost::container::small_vector<Bucket, 8> buckets;
     WorkqueueQosProbe qos_probe { workqueue_qos_buckets_ };
     for (const auto& registration : registrations) {
         MachMessageQos message_qos;
@@ -472,8 +475,11 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                 darwin::mach_message::option_receive) != 0U &&
             (registration.empty_mach_queue_generation == 0U ||
                 !mach_kevent_observation_current(registration))) {
-            mach_ready =
-                ready_mach_kevent_name(registration, &message_qos).has_value();
+            const auto name = ready_mach_kevent_name(registration, &message_qos);
+            mach_ready = name.has_value();
+            if (name && registration.enabled)
+                qos_probe.ports.push_back({ static_cast<std::size_t>(
+                    &registration - registrations.data()), *name, message_qos });
         }
         const auto qos = workqueue_kevent_qos(
             registration, mach_ready ? message_qos : MachMessageQos { });
@@ -481,19 +487,24 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             !boost_workqueue_qos(
                 *registration.workqueue_servicer, qos.override_priority))
             return false;
-        if (registration.enabled && mach_ready)
-            overrides[qos.bucket] =
-                std::max(overrides[qos.bucket], qos.override_priority);
-        const auto bucket = qos.bucket;
-        if (!observed_buckets.insert(bucket).second)
-            continue;
-        if (workqueue_kevent_bucket_active(bucket))
-            continue;
-        qos_probe.add_bucket(bucket);
+        auto it = std::find_if(buckets.begin(), buckets.end(),
+            [&](const Bucket& item) { return item.id == qos.bucket; });
+        if (it == buckets.end()) {
+            buckets.push_back({ qos.bucket, std::nullopt });
+            it = buckets.end() - 1;
+            if (!workqueue_kevent_bucket_active(qos.bucket))
+                qos_probe.add_bucket(qos.bucket);
+        }
+        if (registration.enabled && mach_ready) {
+            it->ready = true;
+            it->priority = std::max(it->priority, qos.override_priority);
+        }
     }
     // The bucket's current servicer also protects ready knotes it has not
     // taken yet. An override need not belong to the knote being processed.
-    for (const auto& [bucket, priority] : overrides) {
+    for (const auto& [bucket, priority, ready] : buckets) {
+        if (!ready)
+            continue;
         if (const auto assigned = workqueue_kevent_processors_.find(bucket);
             assigned != workqueue_kevent_processors_.end()) {
             for (const auto processor : assigned->second)
@@ -535,6 +546,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     const auto workqueue_class = class_for_kevent_qos(
         shared_state_->pthread_contract, qos_bucket);
 
+    const auto selected = std::find_if(buckets.begin(), buckets.end(),
+        [&](const Bucket& item) { return item.id == qos_bucket; });
     const DarwinWorkqueueItem request {
         .address = 0U,
         .priority = workqueue_class.priority,
@@ -544,7 +557,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         .thread_class = workqueue_class.thread_class,
         .event_manager = event_manager,
         .kevent_qos_bucket = qos_bucket,
-        .kevent_qos_override = overrides[qos_bucket],
+        .kevent_qos_override = selected->priority,
     };
     if (!pthread_runtime_.enqueue_workitem(request))
         return false;

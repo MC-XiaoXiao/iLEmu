@@ -608,7 +608,9 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
             const unsigned code = ilemu_a32_stack_words(run_request.inline_data.entries[2 * record[0] + 1]);
             __builtin_memcpy_inline(tail + bytes, record, 20);
             bytes += 20;
-            for (unsigned j = 0; j < ilemu_a32_payload_words(code); ++j) {
+            const bool prefix = run_request.inline_data.entries[2 * record[0]] & ILEMU_A32_REGISTER_REQUIRE_R0;
+            const unsigned payload = ilemu_a32_payload_words(code, record[prefix ? 3 : 2]);
+            for (unsigned j = 0; j < payload; ++j) {
                 __builtin_memcpy_inline(tail + bytes, record + 5 + j, 4);
                 bytes += 4;
             }
@@ -968,21 +970,24 @@ static bool record_register_call(mcontext_t *context)
             continue;
         const unsigned words = ilemu_a32_stack_words(run_request.inline_data.entries[2 * k + 1]);
         uint32_t *stack = &register_calls[n][5];
+        unsigned payload = words;
         if (words >= 4) {
             const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
             const bool matrix = words == 8;
-            if (words > 8 || (prefix ? context->arm_r2 : context->arm_r1) != 1 ||
+            const uint32_t count = prefix ? context->arm_r2 : context->arm_r1;
+            payload = ilemu_a32_payload_words(words, count);
+            if (!payload || (words <= 8 && count != 1) ||
                 (matrix && (prefix ? context->arm_r3 : context->arm_r2)))
                 return false;
             uint32_t address = prefix || matrix ? context->arm_r3 : context->arm_r2;
             if (prefix && matrix && !snapshot_words(&address, context->arm_sp, 1))
                 return false;
-            if (!snapshot_words(stack, address, matrix ? 16 : words - 3))
+            if (!snapshot_words(stack, address, payload))
                 return false;
         } else if (words && !snapshot_words(stack, context->arm_sp, words)) {
             return false;
         }
-        record_words += 5 + ilemu_a32_payload_words(words);
+        record_words += 5 + payload;
         register_calls[n][0] = k;
         __builtin_memcpy_inline(&register_calls[n][1], &context->arm_r0, 16);
         context->arm_pc = lr & ~1U;

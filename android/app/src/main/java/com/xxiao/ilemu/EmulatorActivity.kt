@@ -624,7 +624,9 @@ class EmulatorActivity : SDLActivity() {
             }
             return true
         }
-        return super.dispatchKeyEvent(event)
+        val handled = super.dispatchKeyEvent(event)
+        if (handled && NativeBridge.isRunning()) NativeBridge.notifyKeyInput()
+        return handled
     }
 
     override fun finish() {

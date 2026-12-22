@@ -13,6 +13,8 @@ namespace ilemu {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
+    // A nested queue can affect any cached parent, including via dup.
+    ++host_poll_descriptor_generation_;
     if (queue_fd == darwin::kqueue::workqueue_descriptor) {
         ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();

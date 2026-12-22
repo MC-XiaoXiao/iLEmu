@@ -5,6 +5,8 @@
 #pragma once
 
 #include "kernel/darwin_kqueue_abi.hpp"
+#include "kernel/mach_message_qos.hpp"
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,14 @@ public:
     {
         buckets_.clear();
     }
+    // Request-local snapshots are only used for the zero-capacity QoS
+    // decision. Actual delivery always checks the live queue under mach_mutex.
+    struct ReadyPort {
+        std::size_t index;
+        std::uint32_t name;
+        MachMessageQos qos;
+    };
+    boost::container::small_vector<ReadyPort, 4> ports;
     void add_bucket(std::uint32_t bucket) { buckets_.push_back(bucket); }
     [[nodiscard]] bool empty() const { return buckets_.empty(); }
 

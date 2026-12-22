@@ -2725,8 +2725,9 @@ void CompatibilityKernel::poll_candidates_locked(
         (!workqueue || workqueue->local_generation != workqueue_observation_generation_) &&
         kqueues_.contains(darwin::kqueue::workqueue_descriptor);
     if (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due || rebuild_workqueue ||
-        pending_event_poll_mach_generation_ != mach_generation ||
-        pending_event_poll_io_generation_ != io_generation) {
+        pending_event_poll_io_generation_ != io_generation ||
+        (pending_event_poll_mach_generation_ != mach_generation &&
+            (!indexed || !workqueue_poll_clean_locked()))) {
         const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
         const auto io_changed =
             pending_event_poll_io_generation_ != io_generation;
@@ -3320,6 +3321,14 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     IoObjectGeneration::Mask& objects) const
 {
     using namespace darwin::kqueue;
+    auto& slot = descriptor_interests_[fd % descriptor_interests_.size()];
+    if (slot.generation == host_poll_descriptor_generation_ && slot.fd == fd) {
+        objects.merge(slot.objects);
+        return slot.sources;
+    }
+    // Accumulate only this root's dependencies, even for select/poll callers
+    // which already have dependencies from earlier descriptors.
+    IoObjectGeneration::Mask dependencies;
     // Only computed when installing a negative observation. Visit nested
     // queues iteratively so cyclic descriptor graphs cannot grow the stack.
     DescriptorPollVisited visited;
@@ -3331,12 +3340,12 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
         const auto queue = kqueues_.find(current);
         if (queue == kqueues_.end()) {
             if (const auto object = socket_io_object_locked(current)) {
-                IoObjectGeneration::add_dependency(objects, object);
+                IoObjectGeneration::add_dependency(dependencies, object);
                 // A pre-connect alias shares terminal state, but not the pair.
                 if (const auto options = socket_options_.find(current);
                     options != socket_options_.end() && options->second->unix_io_object_id &&
                     options->second->unix_io_object_id != object)
-                    IoObjectGeneration::add_dependency(objects, options->second->unix_io_object_id);
+                    IoObjectGeneration::add_dependency(dependencies, options->second->unix_io_object_id);
             } else if (fsevent_descriptors_.contains(current))
                 interest |= EventPollGate::Fsevents;
             else if (const auto dup = duplicated_descriptors_.find(current);
@@ -3362,7 +3371,7 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
                 if (fsevent_descriptors_.contains(ident))
                     interest |= EventPollGate::Fsevents;
                 else if (event.vnode_watch && event.vnode_watch->io_object_id())
-                    IoObjectGeneration::add_dependency(objects, event.vnode_watch->io_object_id());
+                    IoObjectGeneration::add_dependency(dependencies, event.vnode_watch->io_object_id());
                 else
                     interest |= EventPollGate::Vnode;
                 break;
@@ -3379,6 +3388,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
             }
         }
     }
+    objects.merge(dependencies);
+    slot = { host_poll_descriptor_generation_, fd, interest, dependencies };
     return interest;
 }
 

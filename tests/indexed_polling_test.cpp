@@ -6,6 +6,7 @@
 #include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_wire.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "runtime/live_touch_scheduler.hpp"
 #include "mach/xnu_scheduler.hpp"
@@ -14,6 +15,8 @@
 #include <fcntl.h>
 #include <sstream>
 #include <thread>
+#include <semaphore>
+#include "runtime/host_event_owner.hpp"
 
 using namespace ilemu;
 
@@ -72,6 +75,162 @@ static void check_reservation(Output& output, CompatibilityKernel& kernel)
     Cpu::serial_input = nullptr;
     assert(scheduler.complete_slice(id, 1, XnuSliceCompletion::Continue));
     assert(scheduler.info(id)->remaining_quantum == quantum - 1);
+}
+
+static void check_native_owner()
+{
+    using namespace std::chrono_literals;
+    struct Window final : DisplayPresenter {
+        std::atomic<bool> contact {};
+        std::optional<VulkanPresenterConfiguration> vulkan_presenter_configuration() const override { return {}; }
+        void set_host_graphics(std::shared_ptr<HostGraphicsDevice>) override {}
+        void present(DisplayFrame) override {}
+        void flush_presentation() override {}
+        bool has_pending_presentation() override { return false; }
+        std::uint64_t presented_frames() const override { return 0; }
+        bool poll_events() override { return true; }
+        bool wait_for_event(std::chrono::nanoseconds) override { return true; }
+        std::vector<TouchInput> take_touch_events() override
+        {
+            if (contact.exchange(false))
+                return { TouchInput { TouchPhase::Down } };
+            return {};
+        }
+        std::vector<SystemButtonInput> take_button_events() override { return {}; }
+        std::vector<RingerSwitchInput> take_ringer_switch_events() override { return {}; }
+    };
+    struct Channel final : ControlChannel {
+        std::binary_semaphore armed { 0 }, resume { 0 };
+        std::atomic<bool> notified {}, command {};
+        bool closed() const override { return false; }
+        bool supports_completion_wake() const noexcept override { return true; }
+        void wake_event_wait() noexcept override { notified = true; }
+        void wait_for(std::chrono::nanoseconds) override
+        {
+            if (first) {
+                first = false;
+                armed.release();
+                assert(resume.try_acquire_for(3s));
+                assert(notified);
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        std::vector<LiveControlCommand> poll() override
+        {
+            if (command.exchange(false))
+                return { LiveControlCommand {} };
+            return {};
+        }
+        bool first = true;
+    };
+    HostEventOwner owner;
+    auto window = std::make_unique<Window>();
+    auto channel = std::make_unique<Channel>();
+    auto* source = window.get();
+    auto* fifo = channel.get();
+    auto display = owner.wrap_display(std::move(window));
+    auto control = owner.wrap_control(std::move(channel));
+    owner.run_guest_control([&](bool independent) {
+        assert(independent && fifo->armed.try_acquire_for(3s));
+        // Admission between arming the native wait and entering the OS.
+        source->contact = true;
+        fifo->command = true;
+        owner.notify_display_input();
+        owner.notify_control_input();
+        fifo->resume.release();
+        display->flush_presentation();
+        // Synchronize after the collection following the wake.
+        display->flush_presentation();
+        assert(display->take_touch_events().size() == 1);
+        assert(control->poll().size() == 1);
+        assert(display->take_touch_events().empty() && control->poll().empty());
+    }, [] { return false; }, false);
+}
+
+static void check_runnable_indices()
+{
+    XnuScheduler scheduler;
+    const XnuThreadId a { 7, 0 }, b { 7, 1 }, c { 8, 0 };
+    for (auto id : { a, b, c })
+        assert(scheduler.register_thread(id, 30));
+    assert(scheduler.highest_priority_runnable_thread(7) == a);
+    assert(scheduler.highest_priority_runnable_thread(7, a) == b);
+    assert(!scheduler.highest_priority_runnable_thread(8, c));
+    assert(scheduler.set_base_priority(b, 50));
+    assert(scheduler.highest_priority_runnable_thread(7) == b);
+    assert(scheduler.oldest_runnable_thread_except() == a);
+    assert(scheduler.oldest_runnable_thread_except(a) == b);
+    assert(scheduler.set_realtime(a, 400000, 40000, 180000, true));
+    assert(scheduler.set_realtime(b, 400000, 40000, 120000, true));
+    assert(scheduler.highest_priority_runnable_thread(7) == b);
+    assert(scheduler.set_realtime(a, 400000, 40000, 120000, true));
+    assert(scheduler.highest_priority_runnable_thread(7) == b);
+    assert(scheduler.set_realtime(a, 400000, 40000, 80000, true));
+    assert(scheduler.highest_priority_runnable_thread(7) == a);
+    const auto slice = scheduler.reserve_slice(0, a);
+    assert(slice && scheduler.oldest_runnable_thread_except() == b);
+    assert(scheduler.cancel_reserved_slice(*slice));
+    assert(scheduler.oldest_runnable_thread_except() == a);
+    const auto next = scheduler.reserve_native_slice(0, a);
+    assert(next && scheduler.activate_native_slice(*next));
+    assert(scheduler.complete_slice(a, 1, XnuSliceCompletion::Yield));
+    assert(scheduler.oldest_runnable_thread_except() == b);
+    assert(scheduler.oldest_runnable_thread_except(b) == c);
+    assert(scheduler.remove_process(7) == 2);
+    assert(!scheduler.highest_priority_runnable_thread(7));
+    assert(!scheduler.oldest_runnable_thread_except(c));
+    assert(scheduler.register_thread(a));
+    assert(scheduler.highest_priority_runnable_thread(7) == a);
+}
+
+static void check_descriptor_interest(CompatibilityKernel& kernel)
+{
+    using namespace darwin::kqueue;
+    const auto root = workqueue_descriptor;
+    kernel.kqueues_[root].push_back({ .ident = 72, .filter = filter_read });
+    kernel.duplicated_descriptors_[72] = 73;
+    kernel.kqueues_[73].push_back({ .ident = root, .filter = filter_read });
+    const auto interest = [&] {
+        IoObjectGeneration::Mask mask;
+        return kernel.descriptor_interest_locked(root, mask);
+    };
+    assert(!interest() && !interest());
+    assert(kernel.apply_kevent_change(73, { 12, filter_process, event_add }) == 0);
+    assert(interest() == EventPollGate::Process);
+    assert(kernel.apply_kevent_change(73, { 12, filter_process, event_disable }) == 0);
+    assert(!interest());
+    assert(kernel.apply_kevent_change(73, { 12, filter_process, event_enable }) == 0);
+    assert(interest() == EventPollGate::Process);
+    assert(kernel.release_file_descriptor(72));
+    assert(!interest());
+    // Rebuild an empty workqueue, then race its retained subscription.
+    // Only the watched receive object should dirty this negative observation.
+    auto& state = *kernel.shared_state_;
+    auto& queue = kernel.kqueues_.at(root);
+    const auto port = state.allocate_mach_object();
+    const auto name = state.mach_namespaces.allocate(kernel.process().pid, port,
+        xnu::ipc::type_mask(xnu::ipc::Right::Receive));
+    assert(name);
+    queue.push_back({ .ident = *name, .filter = filter_mach_port });
+    assert(!kernel.ready_mach_kevent_name(queue.back()));
+    std::optional<std::uint64_t> now;
+    assert(!kernel.workqueue_kevent_poll_required(queue, now, 0, false));
+    const auto generation = state.mach_queue_generation_snapshot();
+    auto dirty = [&] { return state.mach_queue_generation.dirty_since(
+        kernel.workqueue_mach_subscription_, generation); };
+    assert(!dirty());
+    state.mach_queues[port].emplace_back();
+    state.mach_queue_generation.note_enqueue(port);
+    assert(dirty() && kernel.workqueue_kevent_poll_required(queue, now, 0, false));
+    assert(kernel.ready_mach_kevent_name(queue.back()) == name);
+    state.mach_queues.erase(port);
+    assert(!kernel.ready_mach_kevent_name(queue.back()));
+    assert(!kernel.workqueue_kevent_poll_required(queue, now, 0, false));
+    kernel.workqueue_mach_poll_cache_.reset();
+    state.mach_queue_generation.update_subscription(kernel.workqueue_mach_subscription_, {});
+    kernel.kqueues_.erase(root);
+    kernel.kqueues_.erase(73);
 }
 
 static void check_native_ui_fairness()
@@ -156,6 +315,8 @@ static void check_shared_pulse(CompatibilityKernel& kernel)
 
 int main()
 {
+    check_native_owner();
+    check_runnable_indices();
     check_native_ui_fairness();
     using Gate = EventPollGate;
     using Policy = UserlandHleRegistry::RoutinePolicy;
@@ -167,6 +328,7 @@ int main()
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
+    check_descriptor_interest(*kernel);
     check_reservation(output, *kernel);
     check_shared_pulse(*kernel);
     auto& state = *kernel->shared_state_;

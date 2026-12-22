@@ -152,6 +152,26 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     registry.replay_register_calls(cpu, 1, batch.capacity);
     assert(seen.size() == before + 32 && batch.stack_words[0] == 8);
     assert(batch.entries[0].address == pc && cpu.registers() == registers);
+    UserlandHleCall alias { registry, cpu, memory, output, 1, "_other" };
+    assert(alias.callable_entry(matrix.id, "_other", 0));
+    assert(registry.register_calls_image_ == "/test" && batch.entries[0].address == pc);
+    for (unsigned width = 1; width <= 4; ++width) {
+        const auto symbol = "_glUniform" + std::to_string(width) + "fv";
+        registry.register_state_function("/test", symbol, [width](UserlandHleCall& call) {
+            assert(call.uniform_payload().size() == width * call.argument(1));
+            assert(call.uniform_payload().back() == 123);
+        }, static_cast<Registry::StateAbi>(static_cast<unsigned>(Registry::StateAbi::Vector1) + width - 1));
+        const auto& entry = registry.registrations_.back();
+        const unsigned site = 0x20000 + 4U * entry.id;
+        registry.installed_calls_[site] = { entry.id, symbol, false, {}, 1 };
+        assert(registry.register_calls(entry, site, context));
+        assert(batch.stack_words[0] == 8 + width);
+        for (unsigned count = 1; count <= 4; ++count) {
+            batch.calls[0] = { 0, { context, 3, count, 0 } };
+            batch.calls[0].arguments[3 + count * width] = 123;
+            registry.replay_register_calls(cpu, 1, 1);
+        }
+    }
     registry.reset_mappings();
     assert(registry.register_calls_image_.empty());
     assert(!registry.register_calls(registry.registrations_.back(), 0, context));

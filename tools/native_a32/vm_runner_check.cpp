@@ -498,6 +498,23 @@ int main(int argc, char** argv)
         assert(run().exception_pc == base && !calls.completed);
         caller.registers[3] = data + page;
         assert(run().exception_pc == base && !calls.completed);
+        for (unsigned width = 1; width <= 4; ++width) {
+            calls.stack_words[3] = 8 + width;
+            caller.registers[3] = data;
+            for (unsigned count = 0; count <= 5; ++count) {
+                caller.registers[2] = count;
+                if (!count || count > 4) {
+                    assert(run().exception_pc == base && !calls.completed);
+                    continue;
+                }
+                assert(run().exception_pc == base + 16 && calls.completed == 2);
+                assert(!std::memcmp(calls.calls[0].arguments + 4, args.data(), width * count * 4));
+            }
+            caller.registers[2] = 4;
+            caller.registers[3] = data + page - 4;
+            assert(run().exception_pc == base && !calls.completed);
+        }
+        caller.registers[2] = 1;
         calls.stack_words[3] = 8;
         caller.registers[3] = 0;
         std::memcpy(args.data(), &data, 4);

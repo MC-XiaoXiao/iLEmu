@@ -462,6 +462,22 @@ private:
     };
 
     static constexpr std::size_t no_usage_index = static_cast<std::size_t>(-1);
+    struct Links {
+        ThreadRecord* prev {};
+        ThreadRecord* next {};
+    };
+    // The usual enqueue appends in age order. Restore and reprioritization
+    // can insert into the interior without disturbing the dispatch queues.
+    struct RunnableOrder {
+        ThreadRecord* first {};
+        ThreadRecord* last {};
+        template<Links ThreadRecord::*links, class Before>
+        void insert(ThreadRecord& record, Before before);
+        template<Links ThreadRecord::*links>
+        void erase(ThreadRecord& record);
+        std::optional<XnuThreadId> head(Links ThreadRecord::*links,
+            std::optional<XnuThreadId> excluded) const;
+    };
     struct ThreadRecord : mcl::intrusive_list_node<ThreadRecord> {
         XnuThreadSchedulingInfo info;
         std::int32_t importance { };
@@ -503,6 +519,10 @@ private:
         XnuThreadId id;
         std::size_t usage_index { no_usage_index };
         RealtimeQueue::node_type realtime_node;
+        Links age, rank;
+        RunnableOrder* task_order {};
+        void index_rank();
+        void refresh_rank();
     };
 
     enum class QueuePosition { Front, Back, Restore };
@@ -578,6 +598,8 @@ private:
     // Only records with nonzero decaying usage need periodic housekeeping.
     // unordered_map rehashing preserves the addresses of its elements.
     std::vector<ThreadRecord*> usage_records_;
+    RunnableOrder age_order_;
+    std::unordered_map<std::uint32_t, RunnableOrder> task_orders_;
     std::size_t runnable_count_ { };
     std::size_t waiting_count_ { };
     std::size_t host_await_count_ { };
