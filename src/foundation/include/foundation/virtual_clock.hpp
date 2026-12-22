@@ -63,6 +63,8 @@ public:
     [[nodiscard]] std::optional<execution::ClockOrigin> counter_origin() const;
     [[nodiscard]] std::optional<execution::ClockOrigin> wall_time_origin() const;
     [[nodiscard]] std::uint64_t now() const;
+    // Apply the same monotonic floor to a caller-sampled counter.
+    [[nodiscard]] std::uint64_t observe_counter(std::uint64_t sampled) const;
     [[nodiscard]] std::uint64_t wall_time() const;
     // Calendar time at monotonic zero; follows RTC adjustments atomically.
     [[nodiscard]] std::uint64_t boot_time() const;

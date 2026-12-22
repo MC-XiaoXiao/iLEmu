@@ -1,11 +1,45 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "cpu64_memory.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
 
 namespace ilemu {
+namespace {
+    constexpr std::size_t read_limit = 32768;
+    constexpr std::size_t write_limit = 16384;
+
+    void publish_entry(JitPageTableStorage& table, std::size_t index, std::uint8_t* entry,
+        std::vector<std::size_t>& retained, std::vector<std::size_t>& transient,
+        bool& dirty, std::size_t limit, bool retain)
+    {
+        if (!table.entries()[index]) {
+            if (retain && retained.size() >= limit && dirty) {
+                std::erase_if(retained, [&](auto i) { return !table.entries()[i]; });
+                // An invalidated slot may already have been republished.
+                std::ranges::sort(retained);
+                retained.erase(std::unique(retained.begin(), retained.end()), retained.end());
+                dirty = false;
+            }
+            try {
+                (retain && retained.size() < limit ? retained : transient).push_back(index);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
+        }
+        table.set_entry(index, entry);
+    }
+
+    std::uint8_t* host_address(std::uint8_t* entry, std::uint64_t address)
+    {
+        if constexpr (Cpu64Memory::absolute_offset_page_table)
+            return reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(entry) + address);
+        return entry + address % AddressSpace64::page_size;
+    }
+}
+
 
 Cpu64Memory::Cpu64Memory(AddressSpace64& memory)
     : memory_(memory)
@@ -26,24 +60,68 @@ void Cpu64Memory::begin_slice()
     const auto write_generation = mapping->write_page_table_generation;
     const auto shared_epoch = GuestPageBacking::shared_write_tracking_epoch();
     const auto exec_generation = memory_.executable_generation_locked();
-    const bool invalidate_both = !same_mapping || shared_write_tracking_epoch_ != shared_epoch;
-    if (invalidate_both || read_page_table_generation_ != read_generation) {
-        if (tables_) {
-            auto& tables = *tables_;
-            for (const auto index : tables.retained_reads)
-                tables.reads.set_entry(index, nullptr);
-            tables.retained_reads.clear();
+    const auto purgable_epoch = VmPurgableObject::discard_epoch();
+    const bool invalidate_both = !same_mapping || shared_write_tracking_epoch_ != shared_epoch ||
+        (retained_purgable_ && (!serial_ || purgable_discard_epoch_ != purgable_epoch));
+    if (invalidate_both)
+        retained_purgable_ = false;
+    auto invalidate_table = [&](bool read, std::uint64_t previous, std::uint64_t current) {
+        if (!invalidate_both && previous == current)
+            return;
+        if (!tables_) {
+            if (read)
+                code_pages_.fill({});
+            return;
         }
-        code_pages_.fill({});
-    }
-    if (invalidate_both || write_page_table_generation_ != write_generation) {
-        if (tables_) {
-            auto& tables = *tables_;
-            for (const auto index : tables.retained_writes)
-                tables.writes.set_entry(index, nullptr);
-            tables.retained_writes.clear();
+
+        auto& tables = *tables_;
+        const auto count = read ? mapping->read_pte_count : mapping->write_pte_count;
+        const auto head = read ? mapping->read_pte_head : mapping->write_pte_head;
+        const auto& ring = read ? mapping->read_pte_invalidations : mapping->write_pte_invalidations;
+        const auto delta = current - previous;
+        const auto change_at = [&](std::size_t n) -> const auto& {
+            return ring[(head + ring.size() - delta + n) % ring.size()];
+        };
+        constexpr auto page_size = AddressSpace64::page_size;
+        std::size_t affected = 0;
+        bool incremental = !invalidate_both && delta <= count;
+        if (incremental) {
+            for (std::uint64_t n = 0; n < delta; ++n) {
+                const auto& change = change_at(n);
+                if (change.generation != previous + n + 1 || change.end <= change.start) {
+                    incremental = false;
+                    break;
+                }
+                affected += (change.end - 1) / page_size - change.start / page_size + 1;
+                if (affected > 256) {
+                    incremental = false;
+                    break;
+                }
+            }
         }
-    }
+        if (incremental) {
+            for (std::uint64_t n = 0; n < delta; ++n) {
+                const auto& change = change_at(n);
+                for (auto page = change.start / page_size; page <= (change.end - 1) / page_size; ++page) {
+                    if (page < pages) {
+                        (read ? tables.reads : tables.writes).set_entry(page, nullptr);
+                        (read ? tables.compact_reads : tables.compact_writes) = true;
+                    }
+                    auto& code = code_pages_[page % code_pages_.size()];
+                    if (read && code.base == page * page_size)
+                        code = {};
+                }
+            }
+        } else {
+            auto& retained = read ? tables.retained_reads : tables.retained_writes;
+            auto& table = read ? tables.reads : tables.writes;
+            for (const auto index : retained) table.set_entry(index, nullptr);
+            retained.clear();
+            if (read) code_pages_.fill({});
+        }
+    };
+    invalidate_table(true, read_page_table_generation_, read_generation);
+    invalidate_table(false, write_page_table_generation_, write_generation);
     if (code_generation_ != exec_generation) {
         code_pages_.fill({});
         code_generation_ = exec_generation;
@@ -52,6 +130,7 @@ void Cpu64Memory::begin_slice()
     read_page_table_generation_ = read_generation;
     write_page_table_generation_ = write_generation;
     shared_write_tracking_epoch_ = shared_epoch;
+    purgable_discard_epoch_ = purgable_epoch;
 }
 
 void Cpu64Memory::clear()
@@ -76,12 +155,20 @@ void Cpu64Memory::publish_page(std::size_t index,
     auto& tables = *tables_;
     // The session serializes guest writers for this slice. Host GPU
     // publication still needs the gate on every access.
-    if (page.backing->surface_publication_gate())
+    if (page.backing->surface_publication_gate()) {
+        if (index < pages) {
+            tables_->reads.set_entry(index, nullptr);
+            tables_->writes.set_entry(index, nullptr);
+        }
         return;
+    }
     const bool local = !shared && !page.may_have_external_writers() &&
         !page.backing->shared_write_tracking_enabled();
-    if (!serial_ && (!local || purgable))
+    if (!serial_ && (!local || purgable)) {
+        tables.reads.set_entry(index, nullptr);
+        tables.writes.set_entry(index, nullptr);
         return;
+    }
     auto& reads = tables.reads;
     auto& writes = tables.writes;
     const bool readable = has_permission(permissions, MemoryPermission::Read);
@@ -90,8 +177,11 @@ void Cpu64Memory::publish_page(std::size_t index,
         !page.file_cached && (purgable ? !page.backing->file_backed() : local) &&
         page.backing.use_count() == 1 &&
         !has_permission(permissions, MemoryPermission::Execute);
-    if (!readable && !writable)
+    if (!readable && !writable) {
+        tables.reads.set_entry(index, nullptr);
+        tables.writes.set_entry(index, nullptr);
         return;
+    }
 
     auto* entry = reinterpret_cast<std::uint8_t*>(page.backing->bytes.data());
     if constexpr (absolute_offset_page_table) {
@@ -107,31 +197,23 @@ void Cpu64Memory::publish_page(std::size_t index,
         entry = reinterpret_cast<std::uint8_t*>(bias);
     }
 
-    const auto publish = [index, entry](auto& table, auto& published) {
-        // Updating a non-null entry preserves its original retirement list.
-        if (!table.entries()[index]) {
-            try {
-                published.push_back(index);
-            } catch (const std::bad_alloc&) {
-                return;
-            }
-        }
-        table.set_entry(index, entry);
-    };
-    if (readable) {
-        constexpr std::size_t retained_limit = 32768;
-        const bool retain = local && !purgable &&
-            tables.retained_reads.size() < retained_limit &&
-            (page.file_cached || page.backing.use_count() == 1);
-        publish(reads, retain ? tables.retained_reads : tables.transient_reads);
-    }
-    if (writable) {
-        constexpr std::size_t retained_limit = 16384;
-        // The first checked store marks a refill. ARM64 STXR compares
-        // actual bytes, independently of the backing reservation identity.
-        const bool retain = !purgable && tables.retained_writes.size() < retained_limit;
-        publish(writes, retain ? tables.retained_writes : tables.transient_writes);
-    }
+    // Purgable objects enable write tracking even for a single private owner.
+    const bool private_purgable = serial_ && purgable && !shared && !page.file_cached &&
+        !page.backing->file_backed() && page.backing.use_count() == 1;
+    retained_purgable_ |= private_purgable;
+    // A first write can replace a transient purgable zero page. Promote
+    // its slot so clear() does not remove the new private backing.
+    if (private_purgable && written && reads.entries()[index] != entry &&
+        std::erase(tables.transient_reads, index))
+        reads.set_entry(index, nullptr);
+    if (readable)
+        publish_entry(reads, index, entry, tables.retained_reads, tables.transient_reads,
+            tables.compact_reads, read_limit, (local && !purgable) || private_purgable);
+    else
+        reads.set_entry(index, nullptr);
+    if (writable)
+        publish_entry(writes, index, entry, tables.retained_writes, tables.transient_writes,
+            tables.compact_writes, write_limit, !purgable || private_purgable);
 }
 
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
@@ -223,6 +305,13 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     constexpr auto page_size = AddressSpace64::page_size;
     const auto index = address / page_size;
     const auto offset = static_cast<std::uint32_t>(address % page_size);
+    if (tables_ && index < pages) {
+        if (auto* entry = static_cast<std::uint8_t*>(tables_->reads.entries()[index])) {
+            auto* source = host_address(entry, address);
+            std::memcpy(bytes.data(), source, bytes.size());
+            return true;
+        }
+    }
     const auto cache_index = static_cast<std::size_t>(index % read_cache_size);
     const auto& cached = read_pages_[cache_index];
     if (cached_read_pages_[cache_index] && cached.index == index) {
@@ -241,6 +330,7 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     const auto shared_lock = memory_.lock_shared_pages();
     auto* shared = memory_.shared_pages_locked(base);
     auto& resident = shared ? shared->resident : memory_.mappings_->pages;
+    const auto before = memory_.mappings_->read_page_table_generation;
     const auto* page = memory_.find_or_fault_page_locked(base, resident);
     if (serial_ && region->purgable && !shared && page && !page->file_cached &&
         page->backing.use_count() == 1 && !page->backing->file_backed() &&
@@ -251,8 +341,20 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     } else if (!AddressSpace64::read_page_locked(page, offset, bytes)) {
         return false;
     }
-    if (!page)
+    if (!page) {
+        // File growth can make a beyond-EOF hole readable without remapping.
+        if (tables_ && index < pages && serial_ && !shared &&
+            memory_.mappings_->file_mapping_at(base) == memory_.mappings_->files.end()) {
+            alignas(4096) static const std::array<std::byte, page_size> zero_page {};
+            const auto bias = reinterpret_cast<std::uintptr_t>(zero_page.data()) -
+                (absolute_offset_page_table ? base : 0);
+            if (bias)
+                publish_entry(tables_->reads, index, reinterpret_cast<std::uint8_t*>(bias),
+                    tables_->retained_reads, tables_->transient_reads, tables_->compact_reads,
+                    read_limit, !region->purgable);
+        }
         return true;
+    }
     if (!shared) {
         // Only local map nodes are pinned by the slice's mapping lock.
         read_pages_[cache_index] = { index, page };
@@ -261,6 +363,15 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     if (tables_ && index < pages)
         publish_page(static_cast<std::size_t>(index), *page, region->permissions,
             false, region->purgable, shared != nullptr);
+    // A file fault records a read invalidation for other CPU views. This
+    // view just published the new backing, so consume only its own change.
+    if (before == read_page_table_generation_ &&
+        memory_.mappings_->read_page_table_generation == before + 1) {
+        auto& code = code_pages_[index % code_pages_.size()];
+        if (code.base == base)
+            code = {};
+        read_page_table_generation_ = before + 1;
+    }
     return true;
 }
 
@@ -291,6 +402,7 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     const auto shared_lock = memory_.lock_shared_pages();
     auto* shared = memory_.shared_pages_locked(base);
     auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
+    const auto before = memory_.mappings_->read_page_table_generation;
     bool faulted = false;
     auto* page = memory_.find_or_fault_page_locked(base, pages_map, &faulted);
     if (!memory_.write_page_locked(address, bytes, pages_map, page, faulted, true))
@@ -305,6 +417,13 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     }
     if ((shared && shared->executable) || has_permission(region->permissions, MemoryPermission::Execute))
         memory_.finish_write_locked(address, address + bytes.size(), shared && shared->executable);
+    // Only acknowledge this store's invalidation if no earlier operation
+    // has pending changes. The store republishes its own page below.
+    if (read_page_table_generation_ == before && before != memory_.mappings_->read_page_table_generation) {
+        code_pages_[index % code_pages_.size()] = {};
+        read_page_table_generation_ = memory_.mappings_->read_page_table_generation;
+        write_page_table_generation_ = memory_.mappings_->write_page_table_generation;
+    }
     if (tables_ && index < pages)
         publish_page(static_cast<std::size_t>(index), *page, region->permissions,
             true, region->purgable, shared != nullptr);
@@ -314,6 +433,19 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
 bool Cpu64Memory::write_exclusive(std::uint64_t address,
     std::span<const std::byte> expected, std::span<const std::byte> bytes)
 {
+    constexpr auto page_size = AddressSpace64::page_size;
+    const auto index = address / page_size;
+    const auto offset = address % page_size;
+    if (serial_ && tables_ && index < pages && !bytes.empty() &&
+        bytes.size() == expected.size() && bytes.size() <= page_size - offset) {
+        if (auto* entry = tables_->writes.entries()[index]) {
+            auto* target = host_address(entry, address);
+            if (std::memcmp(target, expected.data(), bytes.size()) != 0)
+                return false;
+            std::memcpy(target, bytes.data(), bytes.size());
+            return true;
+        }
+    }
     if (!memory_.compare_exchange_locked(address, expected, bytes))
         return false;
     publish(address, bytes.size(), true);

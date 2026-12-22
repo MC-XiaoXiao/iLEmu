@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "../src/foundation/cpu64_memory.hpp"
+#include "../src/runtime/arm64_wait_index.hpp"
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+#include <unistd.h>
+
+#include <cassert>
+#include <cstring>
+#include <cpuid.h>
+
+namespace {
+using namespace ilemu;
+using namespace Dynarmic::A64;
+constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+constexpr auto page = AddressSpace64::page_size;
+constexpr auto data = 16 * page;
+constexpr auto pc = 32 * page;
+constexpr auto serial = Cpu64Memory::Execution::Serial;
+
+template<class T>
+auto bytes(const T& value)
+{
+    return std::as_bytes(std::span { &value, 1 });
+}
+
+struct Probe final : UserCallbacks {
+    AddressSpace64 space;
+    Cpu64Memory memory { space };
+    std::array<std::uint32_t, 44> code {};
+    unsigned reads {}, writes {};
+    Jit* jit {};
+    bool abort_read {}, abort_write {};
+
+    Probe()
+    {
+        assert(space.map(data, page, rw));
+        assert(memory.read_table() && memory.write_table());
+        // One instruction and a branch per block. Stop on the cycle budget
+        // so the reservation survives between independently dispatched blocks.
+        code.fill(0x14000001);
+        for (unsigned i = 0; i < 10; ++i) {
+            const auto order = (i & 1) << 15;
+            const auto width = (i / 2) << 30;
+            code[i * 4] = (i >= 8 ? 0xc87f0c22 : 0x085f7c22 | width) | order;
+            code[i * 4 + 2] = (i >= 8 ? 0xc82418e5 : 0x08047ce5 | width) | order;
+        }
+        code[40] = 0xd5033f5f; // clrex
+        code[42] = 0xc8007c21; // stxr w0, x1, [x1]
+    }
+
+    std::uint64_t CanUseSharedDomain(VAddr) const override { return 1; }
+    std::optional<std::uint32_t> MemoryReadCode(VAddr address) override
+    {
+        return code.at((address - pc) / 4);
+    }
+    template<class T> T load(VAddr address)
+    {
+        ++reads;
+        if (abort_read) {
+            jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            return {};
+        }
+        T result;
+        assert(memory.read(address, std::as_writable_bytes(std::span { &result, 1 }), MemoryPermission::Read));
+        return result;
+    }
+#define ACCESS(N, T) \
+    T MemoryRead##N(VAddr a) override { return load<T>(a); } \
+    void MemoryWrite##N(VAddr, T) override { std::abort(); } \
+    bool MemoryWriteExclusive##N(VAddr a, T v, T old) override \
+    { \
+        ++writes; \
+        if (abort_write) { \
+            jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); \
+            return false; \
+        } \
+        return memory.write_exclusive(a, bytes(old), bytes(v)); \
+    }
+    ACCESS(8, std::uint8_t)
+    ACCESS(16, std::uint16_t)
+    ACCESS(32, std::uint32_t)
+    ACCESS(64, std::uint64_t)
+    ACCESS(128, Vector)
+#undef ACCESS
+    void InterpreterFallback(VAddr, std::size_t) override { std::abort(); }
+    void ExceptionRaised(VAddr, Exception) override { std::abort(); }
+    void CallSVC(std::uint32_t) override { std::abort(); }
+    void AddTicks(std::uint64_t) override {}
+    std::uint64_t GetTicksRemaining() override { return 2; }
+    std::uint64_t GetCNTPCT() override { return 0; }
+};
+
+UserConfig probe_config(Probe& p, std::shared_ptr<SharedImmutableCodeSlab> slab)
+{
+    UserConfig config {};
+    config.callbacks = &p;
+    config.shared_slab = slab;
+    config.inline_page_table_exclusives = config.absolute_offset_page_table = true;
+    config.check_halt_on_memory_access = true;
+    config.page_table_address_space_bits = Cpu64Memory::address_bits;
+    config.page_table = p.memory.write_table();
+    config.read_page_table = p.memory.read_table();
+    config.code_cache_size = 16 * 1024 * 1024;
+    return config;
+}
+
+void monitored(std::shared_ptr<SharedImmutableCodeSlab> slab)
+{
+    Probe p;
+    Dynarmic::ExclusiveMonitor monitor { 2 };
+    auto config = probe_config(p, slab);
+    config.global_monitor = &monitor;
+    Jit jit(config);
+    Cpu64Memory::Slice slice(p.memory, serial);
+    assert(p.memory.write(data, bytes(3ULL)));
+    jit.SetRegister(1, data);
+    jit.SetRegister(7, data);
+    jit.SetRegister(5, 4);
+    jit.SetPC(pc + 24 * 4);
+    assert(jit.Run() == Dynarmic::HaltReason {} && p.reads == 1);
+    // A successful store by processor 1 invalidates processor 0's
+    // reservation even if the bytes compare equal.
+    monitor.ReadAndMark<std::uint64_t>(1, data, [] { return 3ULL; });
+    assert(monitor.DoExclusiveOperation<std::uint64_t>(1, data, [](auto old) { return old == 3; }));
+    jit.SetPC(pc + 26 * 4);
+    assert(jit.Run() == Dynarmic::HaltReason {});
+    assert(jit.GetRegister(4) == 1 && !p.writes);
+}
+
+void single_processor_guards()
+{
+    Probe p;
+    Cpu64Memory::Slice slice(p.memory, serial);
+    assert(p.memory.write(data, bytes(3ULL)));
+    for (bool resolver : { false, true }) {
+        Dynarmic::ExclusiveMonitor monitor { 1 };
+        auto config = probe_config(p, {});
+        config.global_monitor = &monitor;
+        const bool active = false;
+        if (resolver)
+            monitor.SetAddressResolver([](void*, std::size_t, VAddr addr) noexcept { return addr; }, nullptr);
+        else
+            config.memory_execution_scope_active = &active;
+        Jit jit(config);
+        jit.SetRegister(1, data);
+        jit.SetPC(pc + 24 * 4);
+        p.reads = 0;
+        assert(jit.Run() == Dynarmic::HaltReason {} && p.reads == 1);
+    }
+}
+
+void exclusives(std::shared_ptr<SharedImmutableCodeSlab> slab)
+{
+    Probe p;
+    Jit jit(probe_config(p, slab));
+    p.jit = &jit;
+    auto run = [&](unsigned word) {
+        jit.SetPC(pc + 4 * word);
+        const auto reason = jit.Run();
+        assert(reason == ((p.abort_read || p.abort_write) ? Dynarmic::HaltReason::MemoryAbort : Dynarmic::HaltReason {}));
+    };
+#ifdef DYNARMIC_ENABLE_CPU_FEATURE_DETECTION
+    unsigned eax, ebx, ecx, edx;
+    const bool cx16 = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_CMPXCHG16B);
+#else
+    constexpr bool cx16 = false;
+#endif
+    constexpr Vector old { 0x123456789abcdef0, 0xfedcba9876543210 };
+    constexpr Vector next { 0x102030405060708, 0xaabbccdd11223344 };
+    jit.SetRegister(5, next[0]);
+    jit.SetRegister(6, next[1]);
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto size = 1U << (i / 2);
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            const auto address = data + (mode == 3 ? 1 : 0);
+            assert(p.space.write(address, bytes(old)));
+            auto child = mode == 1 ? p.space.clone() : nullptr;
+            Cpu64Memory::Slice slice(p.memory, serial);
+            if (child) {
+                assert(p.load<Vector>(address) == old);
+                assert(!p.memory.write_table()[data / page]);
+            } else {
+                assert(p.memory.write(address, bytes(old)));
+            }
+            if (mode == 2)
+                p.memory.read_table()[data / page] = nullptr;
+            p.reads = p.writes = 0;
+            jit.SetRegister(1, address);
+            jit.SetRegister(7, address);
+            run(i * 4);
+            assert(jit.GetRegister(2) == (old[0] & (~0ULL >> (64 - 8 * std::min(size, 8U)))));
+            if (size == 16)
+                assert(jit.GetRegister(3) == old[1]);
+            run(i * 4 + 2);
+            assert(jit.GetRegister(4) == 0);
+            const bool unaligned = mode == 3 && size > 1;
+            assert(p.reads == (mode == 2 || unaligned));
+            assert(p.writes == (mode == 1 || unaligned || (size == 16 && !cx16)));
+            const auto result = p.load<Vector>(address);
+            assert(std::memcmp(&result, &next, size) == 0);
+            if (child) {
+                assert(child->read64(address) == old[0]);
+                assert(p.memory.write_table()[data / page]);
+                p.reads = p.writes = 0;
+                run(i * 4);
+                run(i * 4 + 2);
+                assert(!jit.GetRegister(4) && !p.reads && (!p.writes || size == 16));
+            }
+        }
+    }
+    Cpu64Memory::Slice slice(p.memory, serial);
+    jit.SetRegister(1, data);
+    jit.SetRegister(7, data);
+    for (bool slow : { false, true }) {
+        assert(p.memory.write(data, bytes(old)));
+        run(24);
+        if (slow)
+            p.memory.write_table()[data / page] = nullptr;
+        p.writes = 0;
+        run(42);
+        assert(jit.GetRegister(0) == 0 && p.writes == slow);
+        assert(p.load<std::uint64_t>(data) == data);
+    }
+    // Both PTEs point one byte into a real page. The guest address is
+    // aligned, but CMPXCHG16B on this host address would fault.
+    assert(p.memory.write(data + 1, bytes(old)));
+    auto& read = p.memory.read_table()[data / page];
+    auto& write = p.memory.write_table()[data / page];
+    auto* original = write;
+    assert(original && original == read);
+    read = write = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(original) + 1);
+    p.writes = 0;
+    run(32);
+    run(34);
+    assert(p.writes == 1 && jit.GetRegister(4) == 0);
+    read = write = original;
+    assert(p.load<Vector>(data + 1) == next);
+
+    // Out-of-range addresses must reach the callback without indexing
+    // the table, and a faulting store must consume the reservation.
+    jit.SetRegister(1, data + (1ULL << Cpu64Memory::address_bits));
+    p.abort_read = true;
+    run(24);
+    p.abort_read = false;
+    jit.SetRegister(1, data);
+    run(24);
+    p.memory.write_table()[data / page] = nullptr;
+    p.abort_write = true;
+    run(26);
+    p.abort_write = false;
+    run(26);
+    assert(jit.GetRegister(4) == 1);
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        assert(p.memory.write(data, bytes(old)));
+        run(24);
+        switch (mode) {
+        case 0: jit.SetRegister(7, data + 8); break;
+        case 1: run(40); break;
+        case 2: jit.ClearExclusiveState(); break;
+        case 3: assert(p.memory.write(data + 3, bytes(std::byte { 42 }))); break;
+        case 4:
+            p.memory.read_table()[data / page] = nullptr;
+            p.abort_read = true;
+            run(24);
+            p.abort_read = false;
+            break;
+        }
+        run(26);
+        assert(jit.GetRegister(4) == 1);
+        jit.SetRegister(7, data);
+        run(26);
+        assert(jit.GetRegister(4) == 1);
+    }
+}
+
+void shared_file_growth()
+{
+    char path[] = "/tmp/ilemu-wave6c-XXXXXX";
+    const int fd = ::mkstemp(path);
+    assert(fd >= 0 && ::ftruncate(fd, 1) == 0);
+    AddressSpace64 space;
+    Cpu64Memory mem(space);
+    assert(space.map_file(data, AddressSpace64::user_page_size, rw, path, 0,
+        AddressSpace64::MappingMode::Exclusive, fd, {}, {},
+        std::make_shared<GuestFileGenerationRegistry>()));
+    assert(::unlink(path) == 0);
+    std::array<std::byte, 1> buffer {};
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(mem.read(data + page, buffer, MemoryPermission::Read));
+        assert(buffer[0] == std::byte {} && !mem.read_table()[data / page + 1]);
+    }
+    assert(::pwrite(fd, "X", 1, page) == 1);
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(mem.read(data + page, buffer, MemoryPermission::Read));
+        assert(buffer[0] == std::byte { 'X' });
+    }
+    assert(::close(fd) == 0);
+}
+
+void retention()
+{
+    AddressSpace64 space;
+    Cpu64Memory mem(space);
+    assert(space.map(data, 4 * page, rw));
+    constexpr auto idx = data / page;
+    auto read = [&](std::uint64_t addr) {
+        std::uint64_t value;
+        assert(mem.read(addr, std::as_writable_bytes(std::span { &value, 1 }), MemoryPermission::Read));
+        return value;
+    };
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(read(data) == 0 && mem.read_table()[idx] && !mem.write_table()[idx]);
+        assert(mem.write(data, bytes(31ULL)) && read(data) == 31);
+        assert(read(data + page) == 0 && read(data + page * 2) == 0);
+    }
+    assert(space.write64(data + page, 44));
+    assert(space.unmap(data + page * 2, page));
+    auto child = space.clone();
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(mem.read_table()[idx] && !mem.write_table()[idx]);
+        assert(!mem.read_table()[idx + 1] && !mem.read_table()[idx + 2]);
+        assert(read(data + page) == 44 && read(data) == 31);
+    }
+    assert(space.write64(data, 55));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(!mem.read_table()[idx] && mem.read_table()[idx + 1]);
+        assert(read(data) == 55);
+    }
+    assert(child->read64(data) == 31);
+    for (unsigned i = 0; i < 70; ++i)
+        assert(space.protect(data, page, MemoryPermission::None));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(!mem.read_table()[idx] && !mem.read_table()[idx + 1]);
+        assert(read(data + page) == 44);
+    }
+    assert(space.protect(data, page, rw));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(mem.read_table()[idx + 1] && read(data) == 55);
+    }
+    assert(space.protect(data, page, MemoryPermission::None));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(!mem.read_table()[idx] && mem.read_table()[idx + 1]);
+    }
+    auto object = std::make_shared<VmPurgableObject>();
+    assert(space.map(data, page, rw, AddressSpace64::MappingMode::Replace, {}, object));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(read(data) == 0);
+        assert(mem.write(data, bytes(77ULL)));
+    }
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(mem.read_table()[idx] && mem.write_table()[idx]);
+    }
+    using namespace vm_purgable;
+    assert(object->control(set_state, empty));
+    {
+        Cpu64Memory::Slice slice(mem, serial);
+        assert(!mem.read_table()[idx] && !mem.write_table()[idx]);
+        assert(read(data) == 0 && !mem.write_table()[idx]);
+        assert(mem.write(data, bytes(99ULL)));
+    }
+    assert(object->control(set_state, volatile_memory) == empty);
+    assert(object->control(get_state, 0) == volatile_memory);
+}
+
+void wakes()
+{
+    using Index = runtime_detail::Arm64WaitIndex;
+    using M = Arm64WakeMask;
+    Arm64WaitSources::Generation queues;
+    Index index;
+    Arm64WaitSources a, b;
+    a.guest_io = a.host = true;
+    queues.add_dependency(a.ports, 1);
+    queues.add_dependency(b.ports, 2);
+    std::vector<Index::Wake> batch;
+    auto collect = [&](std::uint64_t io = 1, bool host = false) {
+        batch.clear();
+        index.collect({ io, queues.snapshot() }, queues, host, batch);
+    };
+    index.update(11, a, {});
+    index.update(22, b, {});
+    collect();
+    assert(batch.size() == 2);
+    queues.note_enqueue(1);
+    collect(2, true);
+    assert(batch.size() == 1 && batch[0].pid == 11 && batch[0].mask == (M::Mach | M::Io | M::Host));
+    index.update(11, {}, {});
+    queues.note_enqueue(1);
+    collect(2);
+    assert(batch.empty());
+    index.update(11, b, {});
+    collect(2);
+    queues.note_enqueue(1);
+    collect(2);
+    assert(batch.empty());
+    queues.note_enqueue(2);
+    collect(2);
+    assert(batch.size() == 2);
+    queues.note_topology_change();
+    collect(2);
+    assert(batch.size() == 2);
+    for (int i = 0; i < 257; ++i)
+        queues.note_enqueue(1);
+    collect(2);
+    assert(batch.size() == 2);
+
+    // Reuse scratch slots across a large batch, a smaller batch, and a
+    // differently ordered batch with overlapping categories.
+    for (unsigned pid = 100; pid < 356; ++pid)
+        index.update(pid, a, {});
+    collect(2);
+    assert(batch.size() == 256);
+    queues.note_enqueue(2);
+    collect(2);
+    assert(batch.size() == 2);
+    queues.note_enqueue(1);
+    collect(3, true);
+    assert(batch.size() == 256);
+    for (unsigned i = 0; i < batch.size(); ++i)
+        assert(batch[i].pid == 100 + i && batch[i].mask == (M::Mach | M::Io | M::Host));
+}
+} // namespace
+
+int main()
+{
+    wakes();
+    retention();
+    shared_file_growth();
+    monitored({});
+    single_processor_guards();
+    exclusives({});
+    auto slab = std::make_shared<SharedImmutableCodeSlab>();
+    assert(slab->RegisterDomain(1, pc, pc + page));
+    exclusives(slab);
+    const auto cold = slab->GetStats();
+    assert(cold.blocks_emitted >= 21);
+    exclusives(slab);
+    assert(slab->GetStats().hits > cold.hits);
+    monitored(slab); // Must reject the warmed inline code shape.
+    auto filtered = std::make_shared<SharedImmutableCodeSlab>();
+    assert(filtered->RegisterDomain(1, pc, pc + page));
+    monitored(filtered);
+    assert(filtered->GetStats().blocks_emitted >= 2);
+}

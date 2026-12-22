@@ -81,10 +81,14 @@ std::optional<execution::ClockOrigin> VirtualClock::wall_time_origin() const
 
 std::uint64_t VirtualClock::now() const
 {
-    auto current = now_.load(std::memory_order_relaxed);
     if (!counter_source_)
-        return current;
-    const auto sampled = counter_source_();
+        return now_.load(std::memory_order_relaxed);
+    return observe_counter(counter_source_());
+}
+
+std::uint64_t VirtualClock::observe_counter(std::uint64_t sampled) const
+{
+    auto current = now_.load(std::memory_order_relaxed);
     while (current < sampled &&
            !now_.compare_exchange_weak(current, sampled, std::memory_order_relaxed)) { }
     return std::max(current, sampled);

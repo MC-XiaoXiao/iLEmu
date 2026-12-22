@@ -192,6 +192,38 @@ public:
         return latest;
     }
 
+    [[nodiscard]] bool collect_changed_buckets_since(
+        std::uint64_t observed, std::array<std::uint16_t, 256>& buckets,
+        std::size_t& count) const noexcept
+    {
+        count = 0;
+        const auto current = snapshot();
+        if (current == observed)
+            return true;
+        if (current < observed || topology_.load(std::memory_order_acquire) > observed)
+            return false;
+        const auto distance = current - observed;
+        if (distance > std::min(journal_size, buckets.size()))
+            return false;
+        for (std::uint64_t offset = 1; offset <= distance; ++offset) {
+            const auto sequence = observed + offset;
+            const auto record = changes_[sequence % journal_size].load(std::memory_order_acquire);
+            if ((record & ~std::uint64_t { bucket_count - 1 }) !=
+                    (sequence << bucket_bits))
+                return false;
+            const auto changed = static_cast<std::uint16_t>(record & (bucket_count - 1));
+            bool seen = false;
+            for (std::size_t i = 0; i < count; ++i)
+                seen |= buckets[i] == changed;
+            if (!seen) {
+                if (count == buckets.size())
+                    return false;
+                buckets[count++] = changed;
+            }
+        }
+        return true;
+    }
+
     static void add_dependency(DependencyMask& mask, std::uint32_t object)
     {
         mask.set(bucket(object));

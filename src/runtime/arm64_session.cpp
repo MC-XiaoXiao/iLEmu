@@ -298,7 +298,7 @@ namespace {
 
     private:
         void execute_slice(const XnuScheduledSlice& slice,
-            std::uint64_t origin, Arm64RunProgress& progress);
+            std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start);
         void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
         void release_vfork_caller(Arm64Process& child);
         void retire_exited_process(std::uint32_t pid, Arm64Process& process);
@@ -314,7 +314,8 @@ namespace {
         void synchronize_realtime_scheduler(std::uint64_t now);
         bool service_next_idle_deadline();
         [[nodiscard]] bool has_pending_task_wakes() const;
-        void wake_threads(bool coalesce = false,
+        void wake_threads(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+            bool coalesce = false,
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
             std::uint64_t timestamp, Arm64WakeMask mask);
@@ -330,7 +331,7 @@ namespace {
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
         void press(SystemButton button);
-        std::vector<LiveControlCommand> poll_input();
+        std::vector<LiveControlCommand> poll_input(std::chrono::steady_clock::time_point now);
         void control_command(const LiveControlCommand& command);
         bool wait_for_host_input(
             std::optional<std::uint64_t> guest_deadline = std::nullopt);
@@ -578,11 +579,13 @@ namespace {
             pending_task_wakes_->pending.load(std::memory_order_acquire);
     }
 
-    void Arm64Session::wake_threads(bool coalesce,
+    void Arm64Session::wake_threads(std::chrono::steady_clock::time_point now, bool coalesce,
         std::optional<XnuThreadId> preferred)
     {
         const Arm64Timer poll { Arm64Phase::Poll };
-        const auto device_now = shared_->clock.now();
+        const auto device_now = realtime_pacer_
+            ? shared_->clock.observe_counter(realtime_pacer_->device_time_at(now))
+            : shared_->clock.now();
         const auto scheduler_now = realtime_pacer_
             ? VirtualClock::scale_ticks(device_now, nanoseconds_per_second, execution_frequency_)
             : execution_clock_;
@@ -600,7 +603,6 @@ namespace {
         }
         if (file_sync_.pending())
             wake_file_sync();
-        const auto now = std::chrono::steady_clock::now();
         const bool periodic = !next_wait_poll_ || now >= *next_wait_poll_;
         const auto timestamp = realtime_pacer_
             ? VirtualClock::scale_ticks(device_now, nanoseconds_per_second, counter_frequency)
@@ -1037,11 +1039,10 @@ namespace {
         }
     }
 
-    std::vector<LiveControlCommand> Arm64Session::poll_input()
+    std::vector<LiveControlCommand> Arm64Session::poll_input(std::chrono::steady_clock::time_point now)
     {
         bool control_only = false;
         if (realtime_pacer_) {
-            const auto now = std::chrono::steady_clock::now();
             const bool busy = scheduler_.runnable_count() != 0;
             control_only = busy && now < next_input_ &&
                 touch_scheduler_.next_deadline().value_or(next_input_) > now &&
@@ -1088,11 +1089,14 @@ namespace {
         const auto graphics_epoch = gles_completion_generation();
         const bool graphics_wait = scheduler_.host_await_count() != 0;
         const auto file_epoch = file_sync_.generation();
-        if (graphics_wait || file_sync_.pending()) {
-            wake_threads();
+        const auto now = std::chrono::steady_clock::now();
+        const bool probe = graphics_wait || file_sync_.pending();
+        if (probe) {
+            wake_threads(now);
             if (scheduler_.runnable_count() || has_pending_task_wakes())
                 return true;
         }
+        const auto wait_start = probe ? std::chrono::steady_clock::now() : now;
         const bool file_wait = file_sync_.pending();
         if (!guest_deadline && !control_open && !display_presenter_ &&
             touch_scheduler_.empty() && button_scheduler_.empty() &&
@@ -1101,7 +1105,6 @@ namespace {
                 return entry.second->kernel->has_pending_host_socket_io();
             }))
             return false;
-        const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
         if (realtime_pacer_) {
             deadline = std::min(deadline, next_wait_refresh_);
@@ -1114,13 +1117,15 @@ namespace {
             deadline = std::min(deadline, *button);
         auto duration =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::max(
-                deadline - now, std::chrono::steady_clock::duration::zero()));
+                deadline - wait_start, std::chrono::steady_clock::duration::zero()));
         if (realtime_pacer_ && guest_deadline) {
             const auto device_deadline = VirtualClock::scale_ticks(
                 *guest_deadline, execution_frequency_, nanoseconds_per_second,
                 true);
             duration = std::min(duration,
-                realtime_pacer_->delay_until(device_deadline));
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::max(
+                    realtime_pacer_->host_deadline_for(device_deadline) - wait_start,
+                    std::chrono::steady_clock::duration::zero())));
         }
         if (arm64_perf) {
             arm64_perf->graphics_waits += graphics_wait;
@@ -1167,10 +1172,11 @@ namespace {
                 std::this_thread::sleep_for(duration);
             }
         }
+        const auto now_after_wait = std::chrono::steady_clock::now();
         if (!realtime_pacer_) {
             const auto elapsed =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - now)
+                    now_after_wait - wait_start)
                     .count();
             const auto numerator = static_cast<__uint128_t>(elapsed) *
                 execution_frequency_ + host_idle_fraction_;
@@ -1180,7 +1186,7 @@ namespace {
             advance_device_time(execution_clock_ + static_cast<std::uint64_t>(
                 std::min<__uint128_t>(ticks, UINT64_MAX - execution_clock_)));
         }
-        wake_threads();
+        wake_threads(now_after_wait);
         return true;
     }
 
@@ -1488,7 +1494,7 @@ namespace {
     }
 
     void Arm64Session::execute_slice(const XnuScheduledSlice& slice,
-        std::uint64_t origin, Arm64RunProgress& progress)
+        std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start)
     {
         const auto [pid, slot] = slice.thread;
         auto& process = *processes_.at(pid);
@@ -1527,7 +1533,7 @@ namespace {
         auto local_deadline = std::chrono::steady_clock::time_point {};
         if (allow_local) {
             local_deadline = std::min({ *next_wait_poll_, next_input_, next_control_, next_device_,
-                std::chrono::steady_clock::now() + slice_local_window });
+                round_start + slice_local_window });
             if (const auto touch = touch_scheduler_.next_deadline())
                 local_deadline = std::min(local_deadline, *touch);
             if (const auto button = button_scheduler_.next_deadline())
@@ -1755,7 +1761,7 @@ namespace {
             if (pid != initial_pid)
                 progress.active = nullptr;
         }
-        wake_threads(true, progress.preferred);
+        wake_threads(std::chrono::steady_clock::now(), true, progress.preferred);
     }
 
     void Arm64Session::run()
@@ -1787,7 +1793,9 @@ namespace {
         while (should_run()) {
             // A command can start or destroy the window. Keep all timing
             // scopes outside the control handler's lifetime.
-            for (const auto& command : poll_input()) {
+            const auto round_start = realtime_pacer_ ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point {};
+            for (const auto& command : poll_input(round_start)) {
                 control_command(command);
                 if (control_quit_)
                     break;
@@ -1824,7 +1832,7 @@ namespace {
                         continue;
                     }
                 }
-                execute_slice(slice, origin, progress);
+                execute_slice(slice, origin, progress, round_start);
             }
         }
 

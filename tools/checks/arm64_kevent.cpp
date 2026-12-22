@@ -305,6 +305,27 @@ void check_local_socket(Fixture& f)
     f.add(queue, { receiver, filter_read, event_add | event_clear });
     f.expect_empty(queue);
 
+    // Traffic on a second pair changes the global generation and keeps the
+    // scan non-empty while the first registration remains idle.
+    f.call(darwin::syscall::socket_pair, std::array<std::uint64_t, 4> {
+        socket::local, socket::stream, 0, pipe_bytes });
+    const auto other_sender = f.memory.read32(pipe_bytes).value();
+    const auto other_receiver = f.memory.read32(pipe_bytes + 4).value();
+    f.add(queue, { other_receiver, filter_read, event_add });
+    for (unsigned i = 0; i < 3; ++i) {
+        require(f.call(4, std::array<std::uint64_t, 3> { other_sender, pipe_bytes, 1 }) == 1,
+            "write to unrelated socket");
+        require(f.kevent(queue, {}, 4) == 1 && f.event().ident == other_receiver,
+            "only the unrelated socket should be ready");
+    }
+    require(f.call(4, std::array<std::uint64_t, 3> { sender, pipe_bytes, 1 }) == 1,
+        "write to cached empty local socket");
+    require(f.kevent(queue, {}, 4) == 2, "peer write invalidates a cached non-empty scan");
+    f.call(6, std::array<std::uint64_t, 1> { other_receiver });
+    f.call(6, std::array<std::uint64_t, 1> { other_sender });
+    require(f.call(3, std::array<std::uint64_t, 3> { receiver, pipe_bytes, 1 }) == 1,
+        "drain first peer write");
+    f.expect_empty(queue);
     require(f.call(4, std::array<std::uint64_t, 3> { sender, pipe_bytes, 1 }) == 1,
         "write to cached empty local socket");
     require(f.kevent(queue, {}, 1) == 1 && f.event().data == 1,

@@ -49,6 +49,7 @@ struct Arm64DarwinKernel::Kqueue {
         std::optional<Activation> activation;
         std::uint32_t empty_socket_pid {};
         std::uint64_t empty_socket_generation {};
+        const NetworkSocket* empty_socket {};
     };
     struct NegativeScan {
         using Generation = xnu::ipc::ReceiveQueueGeneration;
@@ -720,15 +721,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 source_generation = child->activation_generation;
                 break;
             }
-            // A Mach, timer or vnode change can invalidate the whole scan
-            // without changing an empty guest socket. Close/rebind removes
-            // the registration. Never cache a ready (including EV_CLEAR) level.
-            if (note->empty_socket_pid == task && task &&
-                note->empty_socket_generation == shared_state_->guest_io_event_generation_snapshot()) {
-                tracks_guest_io = true;
-                break;
-            }
-            note->empty_socket_pid = 0;
             const auto fd = static_cast<int>(ident);
             const auto file = files_.find(fd);
             if (file != files_.end()) {
@@ -759,6 +751,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 }
             } else if (const auto socket = sockets_.find(fd); socket != sockets_.end()) {
                 const auto& description = *socket->second.socket;
+                // Sample before the probe. A concurrent transition must
+                // invalidate even a negative result in a non-empty scan.
+                const bool guest = socket_readiness_uses_guest_io(description);
+                const auto generation = description.system_events
+                    ? shared_state_->guest_io_event_generation_snapshot()
+                    : description.io_generation();
+                if (task && note->empty_socket_pid == task && note->empty_socket == &description &&
+                    generation && note->empty_socket_generation == generation) {
+                    tracks_guest_io = true;
+                    break;
+                }
+                note->empty_socket_pid = 0;
                 if (const auto available = socket_kevent_ready(
                         description, note->filter == filter_read)) {
                     event.data = available->data;
@@ -767,12 +771,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     source_generation = available->generation;
                     ready = true;
                 } else {
-                    tracks_guest_io = socket_readiness_uses_guest_io(description);
-                    if (tracks_guest_io && observe) {
-                        // Snapshot precedes the probe, so a concurrent enqueue
-                        // can never be mistaken for part of the empty result.
+                    tracks_guest_io = guest;
+                    if (guest && generation) {
                         note->empty_socket_pid = task;
-                        note->empty_socket_generation = negative.guest_io_generation;
+                        note->empty_socket = &description;
+                        note->empty_socket_generation = generation;
                     }
                 }
             } else if (note->filter == filter_write) {

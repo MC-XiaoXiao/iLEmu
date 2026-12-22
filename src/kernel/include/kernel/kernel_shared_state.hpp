@@ -505,6 +505,7 @@ struct SocketPairLifetime {
     const std::uint32_t io_object_id { io_events ? allocate_io_object_id() : 0U };
     const std::shared_ptr<std::atomic_uint64_t> io_generation;
 
+    std::atomic_uint64_t readiness_generation { 1 };
     std::array<std::atomic_bool, 2> read_open { true, true };
     std::array<std::atomic_bool, 2> write_open { true, true };
     std::array<std::atomic_uint32_t, 2> last_pid { 0U, 0U };
@@ -530,6 +531,7 @@ struct SocketPairOpenDescription {
             return;
         lifetime->read_open[side].store(false, std::memory_order_release);
         lifetime->write_open[side].store(false, std::memory_order_release);
+        ++lifetime->readiness_generation;
         // The last reference may live in SCM_RIGHTS or a pending accept.
         if (lifetime->io_events)
             lifetime->io_events->note_enqueue(lifetime->io_object_id);
@@ -603,6 +605,7 @@ struct SocketPairEndpoint {
         if (description && description->lifetime) {
             description->lifetime->write_open[side].store(
                 false, std::memory_order_release);
+            ++description->lifetime->readiness_generation;
         }
     }
 };
@@ -848,6 +851,7 @@ struct KernelSharedState {
         std::vector<std::byte> address { };
         std::size_t queue_limit { 128 };
         std::uint64_t connection_generation { };
+        std::shared_ptr<std::atomic_uint64_t> readiness_generation { std::make_shared<std::atomic_uint64_t>(1) };
     };
     struct DescriptorTransfer {
         enum class Kind : std::uint8_t { File, Virtual };
@@ -2834,6 +2838,7 @@ inline void SocketPairEndpoint::shutdown_read() const
         description->lifetime->read_open[side].store(
             false, std::memory_order_release);
         receive_queue().flush();
+        ++description->lifetime->readiness_generation;
     }
 }
 

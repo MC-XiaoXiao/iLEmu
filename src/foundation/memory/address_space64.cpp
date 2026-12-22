@@ -159,6 +159,7 @@ bool VmPurgableObject::discard_contents_locked()
             entry = pages_.erase(entry);
         }
     }
+    discard_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = vm_purgable::empty;
     return true;
 }
@@ -578,9 +579,9 @@ bool AddressSpace64::protect(std::uint64_t address, std::uint64_t size,
         start, *end, permissions, set_maximum, copy);
     if (result.error == VmMap64::ProtectionError::None) {
         revoke_immutable_code_locked(start, *end);
-        ++mappings_->write_page_table_generation;
+        mappings_->invalidate_write_pte_range(start, *end);
         if (!has_permission(permissions, MemoryPermission::Read))
-            ++mappings_->read_page_table_generation;
+            mappings_->invalidate_read_pte_range(start, *end);
     }
     if (result.error == VmMap64::ProtectionError::None && !set_maximum &&
         has_permission(permissions, MemoryPermission::Execute)) {
@@ -640,8 +641,8 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
     child->mappings_->files = mappings_->files;
     child->mappings_->immutable_code_regions = mappings_->immutable_code_regions;
     child->mappings_->pages = mappings_->pages;
-    ++mappings_->write_page_table_generation;
-    ++child->mappings_->write_page_table_generation;
+    mappings_->invalidate_write_pte_all();
+    child->mappings_->invalidate_write_pte_all();
     child->verified_execution_required_ = verified_execution_required_;
     auto parent_shared = mappings_->shared_mappings;
     SurfaceCpuAccessSet surface_access;
@@ -746,7 +747,7 @@ std::unique_ptr<AddressSpace64> AddressSpace64::borrow_for_vfork()
     const auto lock = lock_mappings();
     if (!mappings_->vfork_mutex)
         mappings_->vfork_mutex = std::make_unique<std::mutex>();
-    ++mappings_->write_page_table_generation;
+    mappings_->invalidate_write_pte_all();
     child->mappings_ = mappings_;
     child->image_generation_ = image_generation_;
     child->verified_execution_required_ = verified_execution_required_;
@@ -784,8 +785,8 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
                    : page->backing);
         exported.push_back(page);
     }
-    ++mappings_->read_page_table_generation;
-    ++mappings_->write_page_table_generation;
+    mappings_->invalidate_read_pte_range(address, *end);
+    mappings_->invalidate_write_pte_range(address, *end);
     revoke_immutable_code_locked(address, *end);
     auto base = address;
     for (std::size_t index = 0; index < result.size(); ++index) {
@@ -913,8 +914,8 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
         }
     }
     mappings_->pages.merge(pages);
-    ++mappings_->write_page_table_generation;
-    ++mappings_->read_page_table_generation;
+    mappings_->invalidate_write_pte_range(*address, *end);
+    mappings_->invalidate_read_pte_range(*address, *end);
     return address;
 }
 
@@ -1202,7 +1203,7 @@ bool AddressSpace64::mark_verified_code(std::uint64_t address, std::uint64_t siz
     if (!accessible_locked(address, size, MemoryPermission::None))
         return false;
     const auto shared_lock = lock_shared_pages();
-    ++mappings_->write_page_table_generation;
+    mappings_->invalidate_write_pte_range(address, address + size);
     while (size != 0) {
         const auto count = page_chunk(address, size);
         auto* page = find_or_fault_page_locked(page_base(address));
@@ -1254,7 +1255,7 @@ std::shared_ptr<VmPurgableObject> AddressSpace64::purgable_object_in_range(
 void AddressSpace64::purge_volatile_objects()
 {
     const auto lock = lock_mappings();
-    ++mappings_->write_page_table_generation;
+    mappings_->invalidate_write_pte_all();
     for (auto region = mappings_->map.region_at_or_after(0); region;
         region = mappings_->map.region_at_or_after(region->end)) {
         if (region->purgable)
@@ -1321,9 +1322,10 @@ void AddressSpace64::MappingState::erase_local_pages(
 {
     const auto first = pages.lower_bound(start);
     const auto last = pages.lower_bound(end);
+    // A retained zero page has no resident node.
+    invalidate_read_pte_range(start, end);
     if (first != last) {
-        ++read_page_table_generation;
-        ++write_page_table_generation;
+        invalidate_write_pte_range(start, end);
         unsigned erased = 0;
         for (auto it = first; it != last; ++it) {
             if (++erased > 64) {
@@ -1340,8 +1342,8 @@ void AddressSpace64::MappingState::erase_local_pages(
 
 void AddressSpace64::MappingState::clear_local_pages()
 {
-    ++read_page_table_generation;
-    ++write_page_table_generation;
+    invalidate_read_pte_all();
+    invalidate_write_pte_all();
     recent_pages.fill({});
     pages.clear();
 }
@@ -1362,11 +1364,8 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
                               : shared_pages_locked(base)->lower_bound(base);
     if (resident != pages.end() && resident->first == base)
         return &resident->second;
-    const auto after = mappings_->files.upper_bound(base);
-    if (after == mappings_->files.begin())
-        return nullptr;
-    const auto mapping = std::prev(after);
-    if (base >= mapping->second.end)
+    const auto mapping = mappings_->file_mapping_at(base);
+    if (mapping == mappings_->files.end())
         return nullptr;
 
     const auto& file = mapping->second.backing;
@@ -1413,6 +1412,7 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     }
     const auto entry = pages.emplace_hint(resident, base,
         Page { std::move(backing), !shared, shared });
+    mappings_->invalidate_read_pte_range(base, base + page_size);
     if (&pages == &mappings_->pages)
         mappings_->recent_page(base) = { base, entry };
     else
@@ -1427,11 +1427,11 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     return &entry->second;
 }
 
-void AddressSpace64::detach_page(Page& page, bool faulted)
+void AddressSpace64::detach_page(std::uint64_t base, Page& page, bool faulted)
 {
     page.backing = std::make_shared<GuestPageBacking>(*page.backing);
-    ++mappings_->read_page_table_generation;
-    ++mappings_->write_page_table_generation;
+    mappings_->invalidate_read_pte_range(base, base + page_size);
+    mappings_->invalidate_write_pte_range(base, base + page_size);
     page.file_cached = false;
     if (auto* events = TaskVmEvents::current()) {
         if (!faulted)
@@ -1465,8 +1465,11 @@ AddressSpace64::Page* AddressSpace64::allocate_page_locked(
         mappings_->recent_page(base) = { base, entry };
     else
         shared_pages_locked(base)->recent_page(base) = { base, entry };
-    if (inserted)
+    if (inserted) {
+        mappings_->invalidate_read_pte_range(base, base + page_size);
+        mappings_->invalidate_write_pte_range(base, base + page_size);
         record_vm_fault();
+    }
     return &entry->second;
 }
 
@@ -1488,7 +1491,7 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
                (!page->shared_writable && page->backing.use_count() > 1)) {
         // Resolve COW before naming an object, so writes continue to address
         // the same synchronization queue.
-        detach_page(*page, faulted);
+        detach_page(base, *page, faulted);
     }
     const auto offset = static_cast<std::uint32_t>(address - base);
     if (const auto file = page->backing->shared_file_identity(offset))
@@ -1557,7 +1560,7 @@ void AddressSpace64::mutate_page_locked(std::uint64_t address, std::size_t count
         page = allocate_page_locked(page_base(address), pages);
     } else if (page->file_cached ||
                (!page->shared_writable && page->backing.use_count() > 1)) {
-        detach_page(*page, faulted);
+        detach_page(page_base(address), *page, faulted);
     }
     auto& backing = *page->backing;
     const auto lock = backing.lock_instruction_write(

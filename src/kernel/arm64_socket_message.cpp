@@ -345,6 +345,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
             throw;
         }
         endpoint.note_sender(process_->pid);
+        ++endpoint.description->lifetime->readiness_generation;
         shared_state_->note_io_event_transition();
     }
     output_.write("[network] arm64 sendmsg pid=" + std::to_string(process_->pid) +
@@ -393,6 +394,7 @@ Arm64DarwinKernel::receive_socket_message_locked(NetworkSocket& socket,
         });
     if (!received.ready)
         return std::nullopt;
+    ++endpoint.description->lifetime->readiness_generation;
     if (received.error != 0)
         return ReturnValue::failure(received.error);
 

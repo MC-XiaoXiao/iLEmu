@@ -541,8 +541,11 @@ bool CompatibilityKernel::receive_socket_message(
                     return import_descriptor(transfer);
                 });
         });
-    if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-        shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+    if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+        ++endpoint->second.description->lifetime->readiness_generation;
+        if (poll_gate_.attached())
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+    }
     if (!received.ready)
         return false;
     if (received.error != 0) {
@@ -773,8 +776,11 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                         return import_descriptor(transfer);
                     });
             });
-        if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+        if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+            ++endpoint->second.description->lifetime->readiness_generation;
+            if (poll_gate_.attached())
+                shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+        }
     }
     if (!received.ready)
         return false;
@@ -929,6 +935,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     if (!accepted_fd) {
         if (shared_state_->darwin_version >= DarwinGeneration::Ios6) {
             listener->second->pending_endpoints.pop_front();
+            ++*listener->second->readiness_generation;
             shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         }
         bsd_error(cpu, 24); // EMFILE
@@ -937,6 +944,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     auto accepted =
         std::move(listener->second->pending_endpoints.front());
     listener->second->pending_endpoints.pop_front();
+    ++*listener->second->readiness_generation;
     if (poll_gate_.attached()) {
         shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         shared_state_->note_io_object_transition(accepted.endpoint.io_object_id());

@@ -3,6 +3,7 @@
 
 #include "foundation/address_space64.hpp"
 #include "foundation/jit_page_table.hpp"
+#include "foundation/vm_purgable.hpp"
 
 #include <array>
 #include <bitset>
@@ -61,6 +62,11 @@ public:
         std::uint64_t address, std::span<const std::byte> bytes);
     [[nodiscard]] bool writable(std::uint64_t address, std::size_t size) const
     {
+        const auto index = address / AddressSpace64::page_size;
+        if (tables_ && index < pages && size &&
+            size <= AddressSpace64::page_size - address % AddressSpace64::page_size &&
+            tables_->writes.entries()[index])
+            return true;
         return memory_.accessible_locked(
             address, size, MemoryPermission::Write);
     }
@@ -100,6 +106,7 @@ private:
         }
         JitPageTableStorage reads { pages };
         JitPageTableStorage writes { pages };
+        bool compact_reads {}, compact_writes {};
         std::vector<std::size_t> transient_reads;
         std::vector<std::size_t> retained_reads;
         std::vector<std::size_t> transient_writes;
@@ -125,10 +132,12 @@ private:
     void clear();
     AddressSpace64& memory_;
     bool serial_ {};
+    bool retained_purgable_ {};
     std::weak_ptr<AddressSpace64::MappingState> read_mapping_;
     std::uint64_t read_page_table_generation_ {};
     std::uint64_t write_page_table_generation_ {};
     std::uint64_t shared_write_tracking_epoch_ {};
+    std::uint64_t purgable_discard_epoch_ {};
     std::optional<PageTables> tables_;
     std::uint64_t code_generation_ {};
     std::array<CodePage, 64> code_pages_ {};

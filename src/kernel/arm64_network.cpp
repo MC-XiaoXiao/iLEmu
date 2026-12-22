@@ -481,8 +481,10 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
         const auto count = std::min(wait.length, packet.size());
         if (!memory_.copy_to_user(wait.address, std::span(packet).first(count)))
             return ReturnValue::failure(error::bad_address);
-        if (!wait.peek)
+        if (!wait.peek) {
             socket.local_datagrams.pop_front();
+            ++endpoint.description->lifetime->readiness_generation;
+        }
         return copy_source(count, unnamed_unix_peer);
     }
 
@@ -506,6 +508,7 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
         [](const auto&) { return 0U; });
     if (!result.ready)
         return std::nullopt;
+    ++endpoint.description->lifetime->readiness_generation;
     if (result.error != 0)
         return ReturnValue::failure(result.error);
     return copy_source(result.transferred, { });
@@ -649,6 +652,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
         queue->bytes.insert(queue->bytes.end(), bytes.begin(), bytes.end());
     }
     endpoint.note_sender(process_->pid);
+    ++endpoint.description->lifetime->readiness_generation;
     shared_state_->note_io_event_transition();
     return { .first = count };
 }
@@ -920,6 +924,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
         listener->options->accepted_snapshot(shared_state_->darwin_version),
         socket.local_address, socket.local_guest_path });
     ++listener->connection_generation;
+    ++*listener->readiness_generation;
     socket.local_endpoint.emplace(std::move(endpoints.first));
     socket.peer_address = std::move(peer);
     socket.peer_guest_path = std::move(canonical);
@@ -943,6 +948,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::listen_local_socket(
         backlog <= 0 || backlog > maximum_listen_backlog
             ? maximum_listen_backlog : backlog);
     listener->owner_pid = process_->pid;
+    ++*listener->readiness_generation;
     listener->credentials.emplace(process_->effective_uid, process_->effective_gid);
     shared_state_->note_io_event_transition();
     return { };
@@ -995,6 +1001,7 @@ Arm64DarwinKernel::complete_local_accept_locked(const SocketAcceptWait& wait)
 
     auto connection = std::move(listener->pending_endpoints.front());
     listener->pending_endpoints.pop_front();
+    ++*listener->readiness_generation;
     shared_state_->note_io_event_transition();
     std::optional<std::string_view> peer_path;
     if (connection.peer_guest_path)

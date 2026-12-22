@@ -34,6 +34,20 @@ struct Arm64SocketDescription {
     std::weak_ptr<Arm64SocketDescription> datagram_peer;
     std::deque<std::vector<std::byte>> local_datagrams;
     std::uint64_t datagram_generation { };
+    // A peer may enqueue before accept, or close via the last SCM_RIGHTS
+    // reference. Both endpoints therefore observe the pair lifetime.
+    [[nodiscard]] std::uint64_t io_generation() const
+    {
+        if (local_endpoint)
+            return local_endpoint->description->lifetime->readiness_generation.load(std::memory_order_acquire);
+        // A bound but non-listening socket may subsequently connect.
+        // Keep the two counters distinct even when both start at one.
+        if (unix_listener)
+            return unix_listener->readiness_generation->load(std::memory_order_acquire) |
+                (std::uint64_t { 1 } << 63);
+        return 0;
+    }
+
     std::shared_ptr<SocketOptions> options { std::make_shared<SocketOptions>() };
     std::shared_ptr<KernelSharedState::UnixListener> unix_listener;
     std::vector<std::byte> local_address;

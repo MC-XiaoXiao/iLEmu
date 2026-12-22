@@ -355,6 +355,7 @@ private:
         config.read_page_table = cpu_memory_.read_table();
         config.absolute_offset_page_table = Cpu64Memory::absolute_offset_page_table
             && config.page_table && config.read_page_table;
+        config.inline_page_table_exclusives = config.absolute_offset_page_table;
         config.page_table_address_space_bits = Cpu64Memory::address_bits;
         config.silently_mirror_page_table = false;
         // Unaligned ordered accesses can fault in host instructions even

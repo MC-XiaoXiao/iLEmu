@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,10 @@ namespace vm_purgable {
 
 class VmPurgableObject {
 public:
+    static std::uint64_t discard_epoch() noexcept
+    {
+        return discard_epoch_.load(std::memory_order_acquire);
+    }
     void track_page(const std::shared_ptr<GuestPageBacking>& page);
     [[nodiscard]] std::optional<std::uint32_t> control(
         std::uint32_t command, std::uint32_t argument);
@@ -43,5 +48,6 @@ private:
     std::map<std::weak_ptr<GuestPageBacking>, std::uint64_t, std::owner_less<>> pages_;
     std::uint32_t state_ { vm_purgable::nonvolatile };
     bool discard_when_volatile_ { };
+    inline static std::atomic<std::uint64_t> discard_epoch_ { 1 };
 };
 } // namespace ilemu

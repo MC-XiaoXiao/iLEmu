@@ -8,6 +8,7 @@
 #include "foundation/task_vm_events.hpp"
 #include "foundation/vm_map.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -265,6 +266,13 @@ private:
             std::uint64_t end, bool synchronous) const;
         VmMap64 map;
         std::map<std::uint64_t, FileMapping> files;
+        [[nodiscard]] auto file_mapping_at(std::uint64_t base) const
+        {
+            auto it = files.upper_bound(base);
+            if (it == files.begin() || base >= (--it)->second.end)
+                return files.end();
+            return it;
+        }
         mutable PageMap pages;
 
         // Cache exact resident tree nodes. The mapping lock owns both the
@@ -277,6 +285,23 @@ private:
         std::uint64_t read_page_table_generation {};
         // Advance whenever a private writable page can cease to be directly writable.
         std::uint64_t write_page_table_generation {};
+        struct PteInvalidation { std::uint64_t generation {}, start {}, end {}; };
+        std::array<PteInvalidation, change_capacity> read_pte_invalidations {}, write_pte_invalidations {};
+        std::size_t read_pte_head {}, read_pte_count {}, write_pte_head {}, write_pte_count {};
+        void invalidate_read_pte_range(std::uint64_t start, std::uint64_t end) noexcept {
+            ++read_page_table_generation;
+            read_pte_invalidations[read_pte_head] = { read_page_table_generation, start, end };
+            read_pte_head = (read_pte_head + 1) % change_capacity;
+            read_pte_count = std::min(read_pte_count + 1, change_capacity);
+        }
+        void invalidate_write_pte_range(std::uint64_t start, std::uint64_t end) noexcept {
+            ++write_page_table_generation;
+            write_pte_invalidations[write_pte_head] = { write_page_table_generation, start, end };
+            write_pte_head = (write_pte_head + 1) % change_capacity;
+            write_pte_count = std::min(write_pte_count + 1, change_capacity);
+        }
+        void invalidate_read_pte_all() noexcept { invalidate_read_pte_range(0, 0); }
+        void invalidate_write_pte_all() noexcept { invalidate_write_pte_range(0, 0); }
         [[nodiscard]] PageMap::iterator local_page_lower_bound(std::uint64_t base) const;
         void erase_local_pages(std::uint64_t start, std::uint64_t end);
         void clear_local_pages();
@@ -323,7 +348,7 @@ private:
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr) const;
-    void detach_page(Page& page, bool faulted);
+    void detach_page(std::uint64_t base, Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
