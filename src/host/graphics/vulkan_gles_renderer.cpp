@@ -605,9 +605,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::optional<HostRectangle>* readback_damage, ReadbackStamp* stamp,
             HostSurface* source, HostSurface::CpuSnapshot* snapshot,
             PerfCpuMapReason reason);
-        bool draw_batch(DisplayFrame& frame, GlesRenderTargetKey target,
-            std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-            const GlesRasterState& state, bool blend_to_premultiplied = false);
         class Encoder;
         struct Buffer {
             VkDevice device { };
@@ -850,6 +847,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             DisplayFrame cpu_frame;
             std::vector<HostRectangle> cpu_damage;
         };
+
+        struct PreparedTarget {
+            HostSurface& surface;
+            SurfacePreparation preparation;
+        };
+
+        bool draw_batch(DisplayFrame& frame, GlesRenderTargetKey target,
+            std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
+            const GlesRasterState& state, bool blend_to_premultiplied = false,
+            std::optional<PreparedTarget> prepared = std::nullopt);
 
         struct CachedTexture {
             Image image;
@@ -5389,34 +5396,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                       : gles_abi::one_minus_source_alpha;
         state.blend_color = { global, global, global, global };
 
-        const auto [cpu_generation, gpu_generation] = destination.generations();
-        DisplayFrame cpu_frame;
-        {
-            const auto mapping =
-                destination.map_cpu(false, PerfCpuMapReason::HostUpload);
-            cpu_frame = mapping.frame();
-        }
-        auto cpu_damage = cpu_generation > gpu_generation
-                              ? destination.cpu_damage_rectangles()
-                              : std::vector<HostRectangle> { };
-        try {
-            std::lock_guard lock { mutex_ };
-            if (!prepare_host_surface(destination, cpu_frame, cpu_generation,
-                    gpu_generation, std::move(cpu_damage))
-                    .valid) {
-                return false;
-            }
-        } catch (...) {
-            last_failure_reason_.store(
-                PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
-            std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
-            discard_commands();
-            return false;
-        }
-        if (!draw_batch(cpu_frame, destination.key(), vertices,
-                gles_abi::triangles, state,
-                mode == HostCompositeMode::SourceOver)) {
+        auto preparation = capture_surface_preparation(destination);
+        const auto cpu_generation = preparation.cpu_generation;
+        DisplayFrame frame { descriptor.width, descriptor.height, 0, { } };
+        if (!draw_batch(frame, destination.key(), vertices, gles_abi::triangles,
+                state, mode == HostCompositeMode::SourceOver,
+                PreparedTarget { destination, std::move(preparation) })) {
             return false;
         }
         destination.mark_gpu_synchronized(cpu_generation);
@@ -6382,15 +6367,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     bool VulkanGlesRenderer::draw_batch(DisplayFrame& frame,
         GlesRenderTargetKey target, std::span<const GlesRasterVertex> vertices,
         std::uint32_t mode, const GlesRasterState& state,
-        bool blend_to_premultiplied)
+        bool blend_to_premultiplied, std::optional<PreparedTarget> prepared)
     {
         // CPU readback takes HostSurface before the renderer mutex.  Resolve
         // the inverse dependency here before serializing Vulkan state so
         // texture selection cannot deadlock a concurrent readback.
-        std::optional<SurfacePreparation> target_surface_preparation;
-        if (frame.host_surface && frame.host_surface->key() == target) {
-            target_surface_preparation =
-                capture_surface_preparation(*frame.host_surface);
+        if (!prepared && frame.host_surface && frame.host_surface->key() == target) {
+            prepared.emplace(*frame.host_surface,
+                capture_surface_preparation(*frame.host_surface));
         }
         std::array<std::shared_ptr<HostSurface>, gles_abi::texture_unit_count>
             gpu_newer_host_surfaces { };
@@ -6423,7 +6407,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             frame.pixels.size() ==
             static_cast<std::size_t>(frame.width) * frame.height;
         if (frame.width == 0 || frame.height == 0 ||
-            (!target_surface_preparation && !cpu_frame_valid) ||
+            (!prepared && !cpu_frame_valid) ||
             state.viewport_width == 0 || state.viewport_height == 0) {
             last_failure_reason_.store(
                 PerfFallbackReason::InvalidTarget, std::memory_order_relaxed);
@@ -6614,14 +6598,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 clear_pipeline = pipeline(clear_key);
             }
             auto& gpu_target =
-                target_surface_preparation
-                    ? prepare_host_surface(*frame.host_surface,
-                          target_surface_preparation->cpu_frame,
-                          target_surface_preparation->cpu_generation,
-                          target_surface_preparation->gpu_generation,
-                          std::move(target_surface_preparation->cpu_damage))
+                prepared
+                    ? prepare_host_surface(prepared->surface,
+                          prepared->preparation.cpu_frame,
+                          prepared->preparation.cpu_generation,
+                          prepared->preparation.gpu_generation,
+                          std::move(prepared->preparation.cpu_damage))
                     : ensure_target(target, frame.width, frame.height);
-            if (target_surface_preparation && !gpu_target.valid) {
+            if (prepared && !gpu_target.valid) {
                 last_failure_reason_.store(PerfFallbackReason::InvalidTarget,
                     std::memory_order_relaxed);
                 return false;

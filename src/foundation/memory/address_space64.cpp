@@ -1305,9 +1305,18 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 
     const auto& file = mapping->second.backing;
     const auto offset = mapping->second.file_offset + (base - mapping->first);
-    if (offset >= file->end_offset)
+    // A shared mapping can fault a previously empty page after growth.
+    // Private and verified mappings retain their original snapshot extent.
+    auto end_offset = file->end_offset;
+    if (mapping->second.shared_vnode && offset >= end_offset) {
+        const auto current = file_descriptor_generation(file->io_state->file_descriptor);
+        if (!current)
+            return nullptr;
+        end_offset = current->file_size;
+    }
+    if (offset >= end_offset)
         return nullptr;
-    const auto size = std::min(page_size, file->end_offset - offset);
+    const auto size = std::min(page_size, end_offset - offset);
     auto backing = file_cache()->load_page(file, offset, static_cast<std::uint32_t>(size),
         mapping->second.shared_vnode);
     const bool page_in = backing->materialize();

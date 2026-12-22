@@ -1169,6 +1169,34 @@ void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& wo
     verify(0xff0000ffU, true);
 }
 
+void check_gpu_triangle_fill(GlesRenderer& renderer)
+{
+    auto surface = renderer.create_surface({ allocate_gles_renderer_owner(), 1 },
+        { .width = 2, .height = 2 });
+    auto encoder = renderer.create_command_encoder();
+    constexpr HostRectangle full { 0, 0, 2, 2 };
+    constexpr HostRectangle left { 0, 0, 1, 2 };
+    constexpr std::array triangle { HostPoint { 0, 0 }, HostPoint { 6, 0 }, HostPoint { 0, 6 } };
+    constexpr auto blue = 0xff0000ffU, red = 0xffff0000U;
+    require(surface && encoder && encoder->fill(surface, full, blue) &&
+        surface->generations().gpu_newer(), "seed GPU-only triangle target");
+    const auto before = surface->generations();
+    auto& counters = performance_counters();
+    const bool enabled = counters.enabled();
+    counters.reset(true);
+    require(encoder->fill_triangles(surface, triangle, left, red, HostCompositeMode::Copy, 255),
+        "encode clipped GPU triangle");
+    const auto reads = counters.snapshot().cpu_map_reads;
+    counters.reset(enabled);
+    const auto after = surface->generations();
+    require(!reads && after.cpu == before.cpu && after.gpu > before.gpu,
+        "GPU triangle fill mapped CPU pixels or failed to publish its generation");
+    DisplayFrame output;
+    require(encoder->finish() && renderer.read_surface(*surface, output) &&
+        output.pixels == std::vector<std::uint32_t> { red, blue, red, blue },
+        "triangle fill lost its scissor or the previous GPU contents");
+}
+
 void check_sampling_egl(const std::shared_ptr<GlesProgramWorker>& worker, bool vulkan);
 
 void check_resident_egl(bool vulkan)
@@ -1269,6 +1297,7 @@ struct Arm64HostGlesSamplingCheck {
             gles.renderer_ = shared_gles_renderer();
             require(gles.renderer_ && worker->shares_target_with(*gles.renderer_),
                 "private sampler requires matching Vulkan and EGL devices");
+            check_gpu_triangle_fill(*gles.renderer_);
         } else {
             gles.renderer_ = std::make_shared<FixedRenderer>(true);
         }

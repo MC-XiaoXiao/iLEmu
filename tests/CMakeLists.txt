@@ -30,6 +30,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
         iLEmu::host_firmware iLEmu::foundation LibArchive::LibArchive)
     add_test(NAME firmware.mapping COMMAND firmware_mapping_test)
 
+    add_executable(shared_vnode_test shared_vnode_test.cpp)
+    target_compile_options(shared_vnode_test PRIVATE -UNDEBUG)
+    target_link_libraries(shared_vnode_test PRIVATE iLEmu::foundation)
+    add_test(NAME memory.shared_vnode COMMAND shared_vnode_test)
+
     add_executable(indexed_polling_test indexed_polling_test.cpp)
     target_compile_options(indexed_polling_test PRIVATE -UNDEBUG -fno-access-control)
     target_include_directories(indexed_polling_test PRIVATE ../src/runtime)

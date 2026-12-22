@@ -845,6 +845,8 @@ private:
     friend class PreparedFilePages;
     [[nodiscard]] std::vector<std::shared_ptr<GuestPageBacking>>
         shared_vnode_pages(int file_descriptor, std::uint64_t first_offset);
+    static void resize_shared_page_locked(GuestPageBacking& page,
+        std::uint64_t size, int growth_descriptor = -1);
     void publish_pages(PreparedFilePages& prepared, bool shared_vnode);
     [[nodiscard]] std::shared_ptr<FileMappingPreparation> prepare_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,
