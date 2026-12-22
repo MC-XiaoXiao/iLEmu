@@ -19,10 +19,12 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 
 namespace ilemu {
 class AddressSpace64;
+class Cpu64;
 class Arm64DisplayResources;
 struct KernelSharedState;
 class GlesDepth24Attachment;
@@ -32,6 +34,9 @@ class Output;
 struct Arm64State;
 
 namespace runtime_detail {
+
+[[nodiscard]] bool install_gles_overrides(Cpu64&, std::span<const std::uint64_t> entries,
+    std::uint32_t trap);
 
 class Arm64HostGles {
 public:
@@ -66,7 +71,7 @@ public:
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
-        Output*);
+        Output*, Cpu64* cpu = nullptr);
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
         std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources&,
         bool gpu_denied = false, KernelSharedState* = nullptr);
@@ -78,7 +83,9 @@ public:
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
     [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
-    [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
+    [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts(Cpu64* cpu = nullptr) const;
+    [[nodiscard]] std::uint64_t gateway() const { return gateway_; }
+    void remove_overrides(Cpu64&) const;
 
 private:
     friend struct Arm64HostGlesSamplingCheck;

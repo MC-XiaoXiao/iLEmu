@@ -231,9 +231,10 @@ namespace {
     struct Arm64Process {
         Arm64Process(XnuScheduler& scheduler, std::uint32_t pid,
             std::unique_ptr<AddressSpace64> address_space,
-            const Arm64State& state, std::uint32_t execution_frequency)
+            const Arm64State& state, std::uint32_t execution_frequency,
+            const std::shared_ptr<SharedA64CodeCache>& cache)
             : memory { std::move(address_space) }
-            , cpu { *memory, counter_frequency, execution_frequency }
+            , cpu { *memory, counter_frequency, execution_frequency, cache }
             , threads { scheduler, pid, state }
         {
         }
@@ -361,6 +362,7 @@ namespace {
             execution_frequency_ / xnu::scheduler::scheduler_ticks_per_second,
             device_.processor.topology.logical_cpu_count, execution_frequency_,
             arm64_minimum_user_base_priority };
+        std::shared_ptr<SharedA64CodeCache> code_cache_ = std::make_shared<SharedA64CodeCache>();
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
         Arm64FileSync file_sync_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
@@ -449,7 +451,7 @@ namespace {
         initialize_arm64_commpage(*memory, device_);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
-            execution_frequency_);
+            execution_frequency_, code_cache_);
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
             output, options.rootfs, shared_, ProcessContext { }, device_, nullptr, options_.network);
         configure_kernel(*process);
@@ -523,7 +525,7 @@ namespace {
         }
         if (gles_functions_)
             process.gles.install(*process.memory, *gles_functions_, slide,
-                use_host_gles_, &output_);
+                use_host_gles_, &output_, &process.cpu);
     }
 
     void Arm64Session::install_public_api(
@@ -980,8 +982,14 @@ namespace {
         case LiveControlCommandKind::Status: {
             const auto frames = shared_->arm64_display->display().presented_frames();
             const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started_;
+            const auto shared = code_cache_->stats();
             std::ostringstream status;
             status << "[control] arm64 processes=" << processes_.size() << " frames=" << frames
+                   << " shared_hits=" << shared.hits << " shared_misses=" << shared.misses
+                   << " shared_domains=" << shared.domains_registered
+                   << " shared_mib=" << std::fixed << std::setprecision(2)
+                   << static_cast<double>(shared.bytes_emitted) / (1024 * 1024)
+                   << " shared_clears=" << shared.clears
                    << " presented_frames=" << frames << " elapsed_s=" << std::fixed
                    << std::setprecision(3) << elapsed.count() << " perf_active=" << perf_.has_value();
             output_.marker(status.str());
@@ -1289,7 +1297,7 @@ namespace {
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
                 scheduler_, pid, std::move(memory), initial_state(mapped),
-                execution_frequency_);
+                execution_frequency_, code_cache_);
             if (request.start_suspended)
                 scheduler_.suspend_process(pid);
             auto& child = *entry->second;
@@ -1346,7 +1354,7 @@ namespace {
                                 : parent.memory->clone();
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
-                scheduler_, pid, std::move(memory), state, execution_frequency_);
+                scheduler_, pid, std::move(memory), state, execution_frequency_, code_cache_);
             auto& child = *entry->second;
             auto inherited = parent.kernel->fork_process(*child.memory, pid, kind);
             if (inherited.error != 0) {
@@ -1356,7 +1364,7 @@ namespace {
             child.kernel = std::move(inherited.kernel);
             child.dyld_image_info = parent.dyld_image_info;
             child.gles = parent.gles;
-            child.gles.inherit_call(caller.thread);
+            child.gles.inherit_call(caller.thread, &child.cpu, vfork ? nullptr : child.memory.get());
             if (parent.public_api) {
                 child.public_api = std::make_unique<UserlandHleRegistry64>(
                     *child.memory, child.cpu, pid);
@@ -1455,9 +1463,9 @@ namespace {
         parent.public_api.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
+        parent.gles.reset(parent.cpu);
         parent.memory->replace_contents(*memory);
         std::erase(gles_waiting_tasks_, caller.process);
-        parent.gles = { };
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
         parent.kernel->finish_exec(request);

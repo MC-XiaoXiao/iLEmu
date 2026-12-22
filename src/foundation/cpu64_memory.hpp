@@ -70,6 +70,11 @@ public:
     {
         return memory_.executable_generation_locked();
     }
+    // The caller owns the mapping lock through Slice.
+    [[nodiscard]] const auto& immutable_code_regions() const
+    {
+        return memory_.mappings_->immutable_code_regions;
+    }
     void sync_code_pages(std::uint64_t generation)
     {
         if (code_generation_ != generation) {

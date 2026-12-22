@@ -94,13 +94,13 @@ std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
 
 void Arm64GlesBridge::install(
     AddressSpace64& memory, const Functions& functions, std::uint32_t slide,
-    bool use_host_contexts, Output* output)
+    bool use_host_contexts, Output* output, Cpu64* cpu)
 {
     if (gateway_ != 0 || host_ || functions.slots.size() != gl_count)
         return;
     if (use_host_contexts) {
         auto host = std::make_shared<Arm64HostGles>();
-        if (host->install(memory, functions, slide, output))
+        if (host->install(memory, functions, slide, output, cpu))
             host_ = std::move(host);
         return;
     }
@@ -136,17 +136,21 @@ void Arm64GlesBridge::install(
             return;
         }
     }
-    std::size_t installed = 0;
-    for (const auto entry : entries) {
-        if (!memory.copy_in(entry, std::as_bytes(std::span { &trap, 1 }))) {
-            for (std::size_t i = 0; i < installed; ++i)
-                static_cast<void>(memory.copy_in(entries[i],
-                    std::as_bytes(std::span { &native_prologue, 1 })));
-            static_cast<void>(
-                memory.unmap(*page, AddressSpace64::user_page_size));
+    if (cpu) {
+        if (!install_gles_overrides(*cpu, entries, trap)) {
+            static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
             return;
         }
-        ++installed;
+    } else {
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (!memory.copy_in(entries[i], std::as_bytes(std::span { &trap, 1 }))) {
+                for (std::size_t previous = 0; previous < i; ++previous)
+                    static_cast<void>(memory.copy_in(entries[previous],
+                        std::as_bytes(std::span { &native_prologue, 1 })));
+                static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
+                return;
+            }
+        }
     }
     gateway_ = *page;
     native_entries_ = entries;
@@ -400,10 +404,35 @@ std::vector<std::uint32_t> Arm64GlesBridge::complete_host_calls()
     return host_ ? host_->complete_host_calls() : std::vector<std::uint32_t> { };
 }
 
-void Arm64GlesBridge::inherit_call(std::uint32_t caller)
+void Arm64GlesBridge::reset(Cpu64& cpu)
 {
+    if (host_)
+        host_->remove_overrides(cpu);
+    else if (gateway_) {
+        for (const auto entry : native_entries_)
+            cpu.remove_instruction_fetch_override(entry);
+    }
+    *this = {};
+}
+
+void Arm64GlesBridge::inherit_call(std::uint32_t caller, Cpu64* cpu,
+    AddressSpace64* private_memory)
+{
+    // install_gles_overrides rolls back the entries it installed on failure.
+    const auto discard = [&](std::uint64_t gateway) {
+        if (private_memory && gateway)
+            static_cast<void>(private_memory->unmap(gateway, AddressSpace64::user_page_size));
+        *this = {};
+    };
     if (host_) {
-        host_ = host_->fork_without_contexts();
+        const auto gateway = host_->gateway();
+        host_ = host_->fork_without_contexts(cpu);
+        if (!host_)
+            discard(gateway);
+        return;
+    }
+    if (cpu && gateway_ && !install_gles_overrides(*cpu, native_entries_, trap)) {
+        discard(gateway_);
         return;
     }
     auto call = calls_.extract(caller);

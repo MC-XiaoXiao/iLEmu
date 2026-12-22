@@ -12,6 +12,7 @@
 
 namespace ilemu {
 class AddressSpace64;
+class Cpu64;
 class Arm64DisplayResources;
 class Output;
 struct Arm64State;
@@ -29,10 +30,12 @@ namespace runtime_detail {
         [[nodiscard]] static std::optional<Functions> resolve(
             const DyldSharedCache&, bool use_host_contexts = false);
         void install(AddressSpace64&, const Functions&, std::uint32_t slide,
-            bool use_host_contexts = false, Output* output = nullptr);
+            bool use_host_contexts = false, Output* output = nullptr, Cpu64* cpu = nullptr);
         void flush_shared_publications() const;
         void forget_thread(std::uint32_t slot);
-        void inherit_call(std::uint32_t caller);
+        // A vfork child borrows the parent's map and must not free its gateway.
+        void inherit_call(std::uint32_t caller, Cpu64* cpu, AddressSpace64* private_memory);
+        void reset(Cpu64&);
         [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
         [[nodiscard]] bool has_pending_host_call() const;
         [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();

@@ -15,6 +15,25 @@
 namespace ilemu {
 
 class AddressSpace64;
+
+class SharedA64CodeCache {
+public:
+    struct Stats {
+        std::uint64_t hits, misses, blocks_emitted, bytes_emitted;
+        std::uint64_t domains_registered, excluded_pcs, clears;
+    };
+
+    explicit SharedA64CodeCache(std::size_t capacity = 384 * 1024 * 1024);
+    ~SharedA64CodeCache();
+    [[nodiscard]] Stats stats() const;
+    void exclude_address(std::uint64_t pc);
+
+private:
+    friend class Cpu64;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // The N51 A7 architecture counter has a fixed 24 MHz clock.
 inline constexpr std::uint32_t arm64_counter_frequency = 24'000'000;
 
@@ -61,9 +80,11 @@ struct Cpu64RunResult {
 class Cpu64 {
 public:
     explicit Cpu64(AddressSpace64& memory,
-        std::uint32_t counter_frequency = arm64_counter_frequency);
+        std::uint32_t counter_frequency = arm64_counter_frequency,
+        std::shared_ptr<SharedA64CodeCache> shared_code_cache = nullptr);
     Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
-        std::uint32_t execution_frequency);
+        std::uint32_t execution_frequency,
+        std::shared_ptr<SharedA64CodeCache> shared_code_cache = nullptr);
     ~Cpu64();
     Cpu64(const Cpu64&) = delete;
     Cpu64& operator=(const Cpu64&) = delete;

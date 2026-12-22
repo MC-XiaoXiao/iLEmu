@@ -175,7 +175,7 @@ namespace {
                     MemoryPermission::Execute) && segment.file_offset < verified_file_size) {
                 const auto verified = std::min(segment.file_size,
                     verified_file_size - segment.file_offset);
-                if (!memory.mark_verified_code(address, verified))
+                if (!memory.mark_verified_code(address, verified, segment.file_offset))
                     throw std::runtime_error { "cannot record authenticated ARM64 code" };
             }
         }

@@ -431,6 +431,15 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
         track_shared_execution();
     if (file) {
         const auto offset = file->first_offset;
+        if (!shared_vnode && permissions == (MemoryPermission::Read | MemoryPermission::Execute)
+            && verified && verified->view && offset >= verified->start && offset < verified->end) {
+            // The VM mapping can include unsigned padding. Only complete
+            // instructions within the authenticated prefix are shareable.
+            const auto length = std::min(end - start, verified->end - offset) & ~std::uint64_t { 3 };
+            if (length != 0)
+                mappings_->immutable_code_regions.push_back(
+                    { start, start + length, offset, verified->view->content_identity() });
+        }
         mappings_->files.emplace(
             start, FileMapping { end, offset, std::move(file), std::move(verified), shared_vnode });
     }
@@ -468,12 +477,29 @@ bool AddressSpace64::unmap(std::uint64_t address, std::uint64_t size)
     return true;
 }
 
+std::vector<AddressSpace64::ImmutableCodeRegion> AddressSpace64::immutable_code_regions() const
+{
+    const auto lock = lock_mappings();
+    return mappings_->immutable_code_regions;
+}
+
+void AddressSpace64::revoke_immutable_code_locked(std::uint64_t start, std::uint64_t end)
+{
+    // A link from any other page could enter this range. Retire the whole
+    // domain, even for permission changes which leave the X bit unchanged.
+    if (std::erase_if(mappings_->immutable_code_regions, [&](const auto& region) {
+            return start < region.end && region.start < end;
+        }))
+        invalidate_executable();
+}
+
 bool AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
 {
     preserve_resident_peak_locked();
     static_cast<void>(mappings_->sync_shared_files(start, end, false));
     const bool was_executable =
         mappings_->map.overlaps(start, end, MemoryPermission::Execute);
+    revoke_immutable_code_locked(start, end);
     mappings_->map.unmap(start, end);
     unmap_file_locked(start, end);
     unmap_shared_locked(start, end);
@@ -551,6 +577,7 @@ bool AddressSpace64::protect(std::uint64_t address, std::uint64_t size,
     const auto result = mappings_->map.protect(
         start, *end, permissions, set_maximum, copy);
     if (result.error == VmMap64::ProtectionError::None) {
+        revoke_immutable_code_locked(start, *end);
         ++mappings_->write_page_table_generation;
         if (!has_permission(permissions, MemoryPermission::Read))
             ++mappings_->read_page_table_generation;
@@ -611,6 +638,7 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
     const auto shared_lock = lock_shared_pages();
     child->mappings_->map = mappings_->map;
     child->mappings_->files = mappings_->files;
+    child->mappings_->immutable_code_regions = mappings_->immutable_code_regions;
     child->mappings_->pages = mappings_->pages;
     ++mappings_->write_page_table_generation;
     ++child->mappings_->write_page_table_generation;
@@ -647,6 +675,8 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
             if (region->inheritance == VmInheritance::Share) {
                 track_shared_execution();
                 child->track_shared_execution();
+                revoke_immutable_code_locked(region->address, region->end);
+                child->revoke_immutable_code_locked(region->address, region->end);
             } else if (child->overlaps_shared_file(region->address, region->end)) {
                 child->track_shared_execution();
             }
@@ -756,6 +786,7 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
     }
     ++mappings_->read_page_table_generation;
     ++mappings_->write_page_table_generation;
+    revoke_immutable_code_locked(address, *end);
     auto base = address;
     for (std::size_t index = 0; index < result.size(); ++index) {
         auto& backing = result[index];
@@ -893,6 +924,7 @@ void AddressSpace64::clear()
     preserve_resident_peak_locked();
     mappings_->map.clear();
     mappings_->files.clear();
+    mappings_->immutable_code_regions.clear();
     mappings_->clear_local_pages();
     mappings_->recent_shared = {};
     mappings_->shared_mappings.clear();
@@ -918,6 +950,10 @@ void AddressSpace64::replace_contents(AddressSpace64& prepared)
     // old combined generation, even after many unrelated shared writes.
     const auto previous = std::max(executable_generation_locked(),
         prepared.executable_generation_locked());
+    // The incoming image carries its own verified regions. Drop the old
+    // image's registrations unless a vfork parent still owns that map.
+    if (mappings_.unique())
+        mappings_->immutable_code_regions.clear();
     mappings_.swap(prepared.mappings_);
     image_generation_ = next_executable_generation(previous);
     prepared.image_generation_ = image_generation_;
@@ -1158,8 +1194,10 @@ bool AddressSpace64::verified_code_locked(
     return true;
 }
 
-bool AddressSpace64::mark_verified_code(std::uint64_t address, std::uint64_t size)
+bool AddressSpace64::mark_verified_code(std::uint64_t address, std::uint64_t size,
+    std::optional<std::uint64_t> image_file_offset)
 {
+    const auto start = address;
     const auto lock = lock_mappings();
     if (!accessible_locked(address, size, MemoryPermission::None))
         return false;
@@ -1175,6 +1213,21 @@ bool AddressSpace64::mark_verified_code(std::uint64_t address, std::uint64_t siz
             offset + static_cast<std::uint32_t>(count));
         address += count;
         size -= count;
+    }
+    // The Mach-O loader copies authenticated segments into private anonymous
+    // pages. Identify the actual verified bytes, excluding padding and BSS.
+    if (image_file_offset && start < address && ((start | address) & 3) == 0) {
+        const auto region = mappings_->map.region_summary_at(start);
+        if (region && region->end >= address && !region->purgable &&
+            region->permissions == (MemoryPermission::Read | MemoryPermission::Execute)) {
+            std::vector<std::byte> bytes(address - start);
+            if (!read_locked(start, bytes, true))
+                return false;
+            revoke_immutable_code_locked(start, address);
+            mappings_->immutable_code_regions.push_back(
+                { start, address, *image_file_offset, sha256(bytes) });
+            invalidate_executable(ExecutableRange { start, address });
+        }
     }
     return true;
 }
@@ -1512,6 +1565,8 @@ void AddressSpace64::mutate_page_locked(std::uint64_t address, std::size_t count
     const GuestSurfaceWriteTracker::Write surface_write {
         page->shared_writable && lock_backings ? backing.surface_tracker() : nullptr };
     const auto offset = static_cast<std::uint32_t>(address & page_mask);
+    if (!mappings_->immutable_code_regions.empty())
+        revoke_immutable_code_locked(page_base(address), page_base(address) + page_size);
     backing.invalidate_verified_code();
     write(backing.bytes.data() + offset);
     if (page->shared_writable) {

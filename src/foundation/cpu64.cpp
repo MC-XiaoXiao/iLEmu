@@ -11,6 +11,7 @@
 #include <bitset>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -81,12 +82,60 @@ namespace {
 
 } // namespace
 
+struct SharedA64CodeCache::Impl {
+    explicit Impl(std::size_t capacity)
+        : slab { std::make_shared<Dynarmic::A64::SharedImmutableCodeSlab>(capacity) }
+    {
+    }
+
+    std::uint64_t register_domain(const AddressSpace64::ImmutableCodeRegion& region)
+    {
+        const std::lock_guard lock { mutex };
+        const auto found = domains.find(region.start);
+        if (found != domains.end()) {
+            const auto& [original, id] = found->second;
+            return original.end == region.end && original.file_offset == region.file_offset
+                    && original.content_identity == region.content_identity
+                ? id : 0;
+        }
+        const auto id = domains.size() + 1;
+        if (!slab->RegisterDomain(id, region.start, region.end))
+            return 0;
+        domains.emplace(region.start, std::pair { region, id });
+        return id;
+    }
+
+    std::mutex mutex;
+    std::map<std::uint64_t, std::pair<AddressSpace64::ImmutableCodeRegion, std::uint64_t>> domains;
+    std::shared_ptr<Dynarmic::A64::SharedImmutableCodeSlab> slab;
+};
+
+SharedA64CodeCache::SharedA64CodeCache(std::size_t capacity)
+    : impl_ { std::make_unique<Impl>(capacity) }
+{
+}
+
+SharedA64CodeCache::~SharedA64CodeCache() = default;
+
+SharedA64CodeCache::Stats SharedA64CodeCache::stats() const
+{
+    const auto s = impl_->slab->GetStats();
+    return { s.hits, s.misses, s.blocks_emitted, s.bytes_emitted,
+        s.domains_registered, s.exclusions, s.clears };
+}
+
+void SharedA64CodeCache::exclude_address(std::uint64_t pc)
+{
+    impl_->slab->ExcludeAddress(pc);
+}
+
 class Cpu64::Impl final : public Dynarmic::A64::UserCallbacks {
 public:
     Impl(AddressSpace64& memory, std::uint32_t counter_frequency,
-        std::uint32_t execution_frequency)
+        std::uint32_t execution_frequency, std::shared_ptr<SharedA64CodeCache> cache)
         : memory_ { memory }
         , cpu_memory_ { memory }
+        , cache_ { std::move(cache) }
         , counter_frequency_ { counter_frequency }
         , execution_frequency_ { execution_frequency }
         , executable_generation_ { memory.executable_generation() }
@@ -145,6 +194,16 @@ public:
 
         const Cpu64Memory::Slice slice { cpu_memory_, Cpu64Memory::Execution::Serial };
         invalidate_changed_code();
+        if (cache_ && domains_generation_ != executable_generation_) {
+            // Registration can take the slab lock. Refresh outside native
+            // execution, including after writes that halted the last run.
+            domains_.clear();
+            for (const auto& region : cpu_memory_.immutable_code_regions()) {
+                if (auto id = cache_->impl_->register_domain(region))
+                    domains_.push_back({ region.start, region.end, id });
+            }
+            domains_generation_ = executable_generation_;
+        }
 
         if (state.pc % instruction_size != 0) {
             result_.fault = Cpu64MemoryFault { state.pc, instruction_size,
@@ -245,6 +304,8 @@ public:
             memory_.read32(address, MemoryPermission::Execute);
         if (!original)
             return false;
+        if (cache_)
+            cache_->exclude_address(address);
         fetch_overrides_.insert_or_assign(
             address, FetchOverride { *original, instruction });
         override_pages_.set(override_bucket(address));
@@ -306,8 +367,21 @@ private:
         config.optimizations &= ~Dynarmic::OptimizationFlag::MiscIROpt;
         // Growing tasks otherwise repeatedly evict their entire translations
         // while loading frameworks and composing the SpringBoard interface.
-        config.code_cache_size = 64 * 1024 * 1024;
+        config.code_cache_size = (cache_ ? 32 : 64) * 1024 * 1024;
+        if (cache_)
+            config.shared_slab = cache_->impl_->slab;
         return config;
+    }
+
+    std::uint64_t CanUseSharedDomain(VAddr pc) const override
+    {
+        if (domains_generation_ == executable_generation_) {
+            for (const auto& domain : domains_) {
+                if (domain.start <= pc && pc < domain.end)
+                    return domain.id;
+            }
+        }
+        return 0;
     }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr address) override
@@ -584,6 +658,12 @@ private:
 
     AddressSpace64& memory_;
     Cpu64Memory cpu_memory_;
+    std::shared_ptr<SharedA64CodeCache> cache_;
+    struct Domain {
+        std::uint64_t start, end, id;
+    };
+    std::vector<Domain> domains_;
+    std::uint64_t domains_generation_ { };
     struct FetchOverride {
         std::uint32_t original;
         std::uint32_t instruction;
@@ -609,15 +689,16 @@ private:
     Dynarmic::A64::Jit jit_;
 };
 
-Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency)
-    : Cpu64(memory, counter_frequency, counter_frequency)
+Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
+    std::shared_ptr<SharedA64CodeCache> cache)
+    : Cpu64(memory, counter_frequency, counter_frequency, std::move(cache))
 {
 }
 
 Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
-    std::uint32_t execution_frequency)
+    std::uint32_t execution_frequency, std::shared_ptr<SharedA64CodeCache> cache)
     : impl_ { std::make_unique<Impl>(
-          memory, counter_frequency, execution_frequency) }
+          memory, counter_frequency, execution_frequency, std::move(cache)) }
 {
 }
 

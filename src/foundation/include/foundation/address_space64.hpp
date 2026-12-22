@@ -23,6 +23,12 @@ public:
     static constexpr std::uint64_t user_page_size = 0x4000;
     static constexpr std::uint64_t user_address_end = 0x1'a000'0000;
     using MappingRegion = VmMap64::MappingRegion;
+    struct ImmutableCodeRegion {
+        std::uint64_t start, end, file_offset;
+        ContentIdentity content_identity;
+    };
+    [[nodiscard]] std::vector<ImmutableCodeRegion> immutable_code_regions() const;
+
     enum class MappingMode { Exclusive, Replace };
 
     // Map, unmap, and protect round the interval out to whole guest pages.
@@ -136,7 +142,8 @@ public:
     void require_verified_execution(bool required);
     [[nodiscard]] bool requires_verified_execution() const;
     [[nodiscard]] bool verified_code(std::uint64_t address, std::size_t size) const;
-    [[nodiscard]] bool mark_verified_code(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool mark_verified_code(std::uint64_t address, std::uint64_t size,
+        std::optional<std::uint64_t> image_file_offset = std::nullopt);
 
     // Bulk operations preflight all user permissions and surface gates before writing.
     struct BulkFrame {
@@ -189,6 +196,7 @@ public:
 
 private:
     friend class Cpu64Memory;
+    void revoke_immutable_code_locked(std::uint64_t start, std::uint64_t end);
     friend struct AddressSpace64CacheCheck;
 
     struct ExecutableRange {
@@ -252,6 +260,7 @@ private:
 
     struct MappingState {
         ~MappingState();
+        std::vector<ImmutableCodeRegion> immutable_code_regions;
         [[nodiscard]] bool sync_shared_files(std::uint64_t start,
             std::uint64_t end, bool synchronous) const;
         VmMap64 map;

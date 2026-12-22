@@ -161,8 +161,23 @@ Arm64HostGles::Storage::~Storage()
         static_cast<void>(renderer->release(std::span { &key, 1 }));
 }
 
+// The anonymous gateway is inherited with the address space. Native entry
+// traps belong to a CPU and must be installed again after fork.
+bool install_gles_overrides(Cpu64& cpu, std::span<const std::uint64_t> entries,
+    std::uint32_t instruction)
+{
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!cpu.set_instruction_fetch_override(entries[i], instruction)) {
+            for (const auto entry : entries.first(i))
+                cpu.remove_instruction_fetch_override(entry);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
-    std::uint32_t slide, Output* output)
+    std::uint32_t slide, Output* output, Cpu64* cpu)
 {
     if (!functions.host || functions.host->slots.size() != fixed_gl_count)
         return false;
@@ -228,16 +243,24 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
         static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
         return false;
     }
-    for (std::size_t i = 0; i < addresses.size(); ++i) {
-        if (!memory.copy_in(addresses[i] + slide, std::as_bytes(std::span { &trap, 1 }))) {
-            for (std::size_t previous = 0; previous < i; ++previous) {
-                static_cast<void>(memory.copy_in(addresses[previous] + slide,
-                    std::as_bytes(std::span { &originals[previous], 1 })));
-            }
+    for (std::size_t i = 0; i < addresses.size(); ++i)
+        entries_[i] = addresses[i] + slide;
+    if (cpu) {
+        if (!install_gles_overrides(*cpu, entries_, trap)) {
             static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
             return false;
         }
-        entries_[i] = addresses[i] + slide;
+    } else {
+        // Standalone users without an instruction-fetch interface.
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (!memory.copy_in(entries_[i], std::as_bytes(std::span { &trap, 1 }))) {
+                for (std::size_t previous = 0; previous < i; ++previous)
+                    static_cast<void>(memory.copy_in(entries_[previous],
+                        std::as_bytes(std::span { &originals[previous], 1 })));
+                static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
+                return false;
+            }
+        }
     }
     gateway_ = *page;
     output_ = output;
@@ -257,7 +280,7 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     return true;
 }
 
-std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
+std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts(Cpu64* cpu) const
 {
     auto child = std::make_shared<Arm64HostGles>();
     child->entries_ = entries_;
@@ -267,7 +290,17 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
     child->gateway_ = gateway_;
     child->string_addresses_ = string_addresses_;
     child->output_ = output_;
+    if (cpu && gateway_ && !install_gles_overrides(*cpu, entries_, trap))
+        return {};
     return child;
+}
+
+void Arm64HostGles::remove_overrides(Cpu64& cpu) const
+{
+    if (gateway_) {
+        for (const auto entry : entries_)
+            cpu.remove_instruction_fetch_override(entry);
+    }
 }
 
 bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
