@@ -135,7 +135,7 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     }, Registry::StateAbi::Matrix4);
     const auto& matrix = registry.registrations_.back();
     const unsigned pc = 0x20000 + 4U * matrix.id;
-    registry.installed_calls_[pc] = { matrix.id, matrix.symbol, false, {}, 1 };
+    registry.installed_calls_[pc] = { matrix.id, std::string { matrix.symbol }, false, {}, 1 };
     assert(registry.register_calls(matrix, pc, context));
     assert(batch.stack_words[0] == 8);
     batch.calls[0] = { 0, { context, 3, 1, 0, 77 } };
@@ -582,6 +582,15 @@ int main(int argc, char** argv)
     const auto method = std::ranges::find(registry.registrations_, setter,
         &UserlandHleRegistry::Registration::symbol);
     assert(method != registry.registrations_.end());
+    {
+        UserlandHleRegistry peer(*memory, output);
+        peer.register_function(std::string { method->image_suffix }, setter,
+            [](UserlandHleCall&) {});
+        const auto& copy = peer.registrations_.front();
+        assert(copy.symbol.data() == method->symbol.data());
+        assert(copy.image_suffix.data() == method->image_suffix.data());
+        assert(&copy.handler != &method->handler);
+    }
     hle.eagl_contexts_[{ 1, 100 }] = 1;
     const auto bind = [&] {
         cpu.registers()[2] = 100;

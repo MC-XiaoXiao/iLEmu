@@ -16,8 +16,8 @@ namespace ilemu::execution::native_a32 {
 
 class DataAliasBacking;
 
-// The address-space lease supplies a pin only for unmodified immutable
-// mappings. Writable mirrors need a separate pre-store image for merging.
+// Private RW pages publish whole pages. Shared and COW pages need
+// a pre-store image for merging. Executable pages must remain readable.
 class MirrorImage {
 public:
     using View = std::span<const std::byte, native_page_size>;
@@ -25,11 +25,20 @@ public:
     explicit MirrorImage(NativePage&& page) { reset(std::move(page)); }
     MirrorImage(MirrorImage&&) noexcept = default;
     MirrorImage(const MirrorImage& other)
-        : owned_(std::make_unique<NativePageBytes>(other.copy())) {}
+    {
+        if (other.retained())
+            owned_ = std::make_unique<NativePageBytes>(other.copy());
+    }
+
+    bool retained() const noexcept { return owned_ || pinned_; }
 
     void reset(NativePage&& page)
     {
-        if (page.immutable_image) {
+        if (page.private_write_safe && !page.shared_storage &&
+            page.permissions == (unsigned(NativeAccess::Read) | unsigned(NativeAccess::Write))) {
+            owned_.reset();
+            pinned_.reset();
+        } else if (page.immutable_image) {
             pinned_ = std::move(page.immutable_image);
             owned_.reset();
         } else {
@@ -40,8 +49,10 @@ public:
         }
     }
 
-    View view() const noexcept
+    View view() const
     {
+        if (!retained())
+            throw std::logic_error("native-a32 private mirror has no merge baseline");
         return pinned_ ? View { pinned_.get(), native_page_size } : View { *owned_ };
     }
 
@@ -73,9 +84,9 @@ struct MirrorPage : NativePageState {
     explicit MirrorPage(NativePage&& page, std::shared_ptr<DataAliasBacking> backing = {})
         : NativePageState(std::move(page)), bytes(std::move(page)), alias(std::move(backing)) {}
 
-    NativePage snapshot() const
+    NativePage snapshot(const NativePageBytes& staged) const
     {
-        return { *this, bytes.copy(), {} };
+        return { *this, staged, {} };
     }
 
     MirrorImage bytes;

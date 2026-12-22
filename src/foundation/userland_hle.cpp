@@ -1034,11 +1034,36 @@ void UserlandHleCall::resume_original_persistently(Continuation continuation)
     original_continuation_ = std::move(continuation);
 }
 
+struct UserlandHleRegistry::RegistrationNames {
+    static std::shared_ptr<RegistrationNames> acquire()
+    {
+        static std::mutex mutex;
+        static std::weak_ptr<RegistrationNames> current;
+        std::lock_guard lock { mutex };
+        auto names = current.lock();
+        if (!names) {
+            names = std::make_shared<RegistrationNames>();
+            current = names;
+        }
+        return names;
+    }
+
+    std::string_view intern(std::string name)
+    {
+        std::lock_guard lock { mutex };
+        return *names.insert(std::move(name)).first;
+    }
+
+    std::mutex mutex;
+    std::unordered_set<std::string> names;
+};
+
 UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output,
     RoutinePolicy routine_policy)
     : memory_ { memory }
     , output_ { output }
     , routine_policy_ { routine_policy }
+    , registration_names_ { RegistrationNames::acquire() }
 {
 }
 
@@ -1069,7 +1094,8 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
     }
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
-            std::move(image_suffix), std::move(symbol), false, std::nullopt,
+            registration_names_->intern(std::move(image_suffix)),
+            registration_names_->intern(std::move(symbol)), false, std::nullopt,
             std::nullopt, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
@@ -1189,7 +1215,8 @@ void UserlandHleRegistry::register_prefix(
     }
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
-            std::move(image_suffix), std::move(symbol_prefix), true,
+            registration_names_->intern(std::move(image_suffix)),
+            registration_names_->intern(std::move(symbol_prefix)), true,
             std::nullopt, std::nullopt, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
@@ -1251,7 +1278,8 @@ void UserlandHleRegistry::register_objc_instance_method(
     }
     registrations_.push_back(Registration {
         static_cast<std::uint16_t>(registrations_.size() + 1U),
-        std::move(image_suffix), std::move(diagnostic_name), false,
+        registration_names_->intern(std::move(image_suffix)),
+        registration_names_->intern(std::move(diagnostic_name)), false,
         std::nullopt, std::pair { std::move(class_name), std::move(selector) },
         false, std::move(handler) });
     ++registration_generation_;
@@ -1281,7 +1309,8 @@ void UserlandHleRegistry::register_objc_class_method(std::string image_suffix,
     }
     registrations_.push_back(Registration {
         static_cast<std::uint16_t>(registrations_.size() + 1U),
-        std::move(image_suffix), std::move(diagnostic_name), false,
+        registration_names_->intern(std::move(image_suffix)),
+        registration_names_->intern(std::move(diagnostic_name)), false,
         std::nullopt, std::pair { std::move(class_name), std::move(selector) },
         true, std::move(handler) });
     ++registration_generation_;
@@ -1308,7 +1337,8 @@ void UserlandHleRegistry::register_address(std::string image_suffix,
     }
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
-            std::move(image_suffix), std::move(diagnostic_name), false,
+            registration_names_->intern(std::move(image_suffix)),
+            registration_names_->intern(std::move(diagnostic_name)), false,
             virtual_address, std::nullopt, false, std::move(handler),
             SymbolLookup::Image, EntryPatch::Memory, RoutineKind::Bridge, { },
             std::move(matches_image) });
@@ -1380,7 +1410,7 @@ const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
 UserlandHleRegistry::HleRuleKey UserlandHleRegistry::rule_key(
     const Registration& registration) const
 {
-    return HleRuleKey { registration.image_suffix, registration.symbol,
+    return HleRuleKey { std::string { registration.image_suffix }, std::string { registration.symbol },
         registration.prefix, registration.virtual_address,
         registration.objc_instance_method, registration.objc_class_method,
         false };
@@ -2041,7 +2071,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                                                 preferred_address, architecture)
                                           : sizeof(std::uint32_t);
             add_patch(image, file_offset, patch_size, thumb,
-                registration.symbol, rule_key(registration), false,
+                std::string { registration.symbol }, rule_key(registration), false,
                 extents.allows_eight_bytes(preferred_address));
         }
 
@@ -2076,7 +2106,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                                                 preferred_address, architecture)
                                           : sizeof(std::uint32_t);
             add_patch(image, file_offset, patch_size, thumb,
-                registration.symbol, rule_key(registration), false,
+                std::string { registration.symbol }, rule_key(registration), false,
                 extents.allows_eight_bytes(preferred_address));
         }
     }
@@ -2433,7 +2463,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
         }
         queue_patch(address, instruction,
             InstalledCall { registration.id, std::string { symbol }, thumb, std::move(*original), 0, 0, {}, patchable_8 },
-            publish ? std::optional { std::pair { registration.symbol, address } } : std::nullopt);
+            publish ? std::optional { std::pair { std::string { registration.symbol }, address } } : std::nullopt);
     };
     const auto instruction_site_matches = [&](const Registration& registration,
                                               std::uint32_t address,
@@ -2973,7 +3003,7 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
 
     // Prefix registrations still need the mapping's concrete symbol. ARM
     // traps may also encode a valid ID without an installed entry.
-    const auto symbol = std::string_view { mapped ? installed->second.symbol : registration->symbol };
+    const auto symbol = std::string_view { mapped ? std::string_view { installed->second.symbol } : registration->symbol };
     const auto prefix = hit ? slot.prefix_arguments
                             : mapped ? installed->second.prefix_arguments : std::uint8_t {};
     const bool exact_id = hit || (mapped && installed->second.id == id);

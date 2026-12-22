@@ -10,6 +10,7 @@
 #include "foundation/file_page_transform.hpp"
 #include "../../src/kernel/bsd/vm/shared_region_slide_v2.hpp"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <cassert>
 #include <chrono>
@@ -364,6 +365,19 @@ int main()
         lease.reset();
         assert(vm->unmap(base, 6 * page));
     }
+    {
+        constexpr auto chunk = AddressSpace::page_lookup_chunk_size * page;
+        const auto boundary = (base + chunk) & ~(chunk - 1U);
+        assert(vm->map_anonymous(boundary - page, 2 * page, rw, anywhere));
+        assert(vm->write8(boundary - 1, 23) && vm->write8(boundary, 42));
+        auto forked = vm->clone();
+        assert(vm->unmap(boundary - page, page));
+        assert(!vm->read8(boundary - 1) && vm->read8(boundary) == 42);
+        assert(vm->write8(boundary, 57));
+        assert(forked->read8(boundary - 1) == 23 && forked->read8(boundary) == 42);
+        assert(vm->unmap(boundary, page));
+        std::cout << "PASS sparse lookup boundary, unmap and fork\n";
+    }
     constexpr unsigned sparse = 16 * 1024 * 1024;
     for (unsigned i = 0; i < 32; ++i) {
         assert(vm->map_anonymous(base, sparse, rw, anywhere));
@@ -373,7 +387,13 @@ int main()
             auto lease = bridge.acquire_native_memory();
             for (auto address : { base, base + page }) {
                 assert(!fresh.load(*lease, address, NativeAccess::Write));
-                assert(fresh.pages_.at(address).bytes.front() == std::byte{});
+                assert(!fresh.pages_.at(address).bytes.retained());
+                auto update = lease->refresh_page(address)->bytes;
+                assert(update.front() == std::byte{});
+                update.front() = std::byte { 73 };
+                fresh.commit_page(*lease, address, update);
+                assert(!fresh.pages_.at(address).dirty);
+                assert(lease->refresh_page(address)->bytes == update);
             }
             assert(fresh.canonical_pages_.empty());
         }
@@ -393,6 +413,60 @@ int main()
         constexpr auto ro = code + 0x100000;
         auto generation = file_descriptor_generation(fd);
         assert(generation);
+        {
+            AddressSpace mapped;
+            auto snapshot = std::make_shared<const std::vector<std::byte>>(data);
+            assert(mapped.map_file(code, file_size, rw, file, 0, *generation, sha256(data), snapshot));
+            assert(mapped.read8(code) == 42);
+            assert(mapped.find_page_locked(code)->backing->bytes().data() == snapshot->data());
+            assert(mapped.read8(code + file_size - 1) == 42);
+            const auto tail = mapped.find_page_locked(code + 2 * page)->backing->bytes();
+            assert(tail[16] == std::byte { 42 } && tail[17] == std::byte {});
+            auto forked = mapped.clone();
+            const std::byte changed { 18 };
+            assert(mapped.copy_in(code, { &changed, 1 }));
+            assert(mapped.read8(code) == 18 && forked->read8(code) == 42);
+            assert(snapshot->front() == std::byte { 42 });
+            assert(mapped.read8(code + page) == 42);
+            assert(pwrite(fd, &changed, 1, page) == 1);
+            assert(mapped.file_page_cache()->reflect_descriptor_write(fd, page, { &changed, 1 }) == 0);
+            assert(mapped.read8(code + page) == 42 && forked->read8(code + page) == 42);
+            assert(pwrite(fd, data.data(), 1, page) == 1);
+            generation = file_descriptor_generation(fd);
+            assert(generation);
+            std::cout << "PASS immutable snapshot borrowing, short tail, descriptor mutation and fork COW\n";
+        }
+        {
+            const auto identity = sha256(data);
+            auto view = ImmutableFileView::snapshot(*generation, identity, data);
+            assert(view && view->read_only_descriptor() < 0);
+            assert(ImmutableFileView::snapshot(*generation, identity) == view);
+            AddressSpace mapped;
+            assert(mapped.map_file(code, file_size, rw, file, 0, *generation, identity, {}, view));
+            ExecutionMemory mapped_bridge(mapped, default_arm_cpu_model());
+            {
+                auto lease = mapped_bridge.acquire_native_memory();
+                assert(!lease->immutable_extent(code, NativeAccess::Read, page));
+            }
+            assert(sha256(view->bytes()) == identity);
+            assert(ftruncate(fd, 0) == 0);
+#if defined(__linux__)
+            assert(::madvise(const_cast<std::byte*>(view->bytes().data()),
+                view->bytes().size(), MADV_DONTNEED) == 0);
+            assert(sha256(view->bytes()) == identity);
+#endif
+            const auto truncated = file_descriptor_generation(fd);
+            assert(truncated && !ImmutableFileView::snapshot(*truncated, identity));
+            assert(!mapped.map_file(ro, file_size, rw, file, 0, *generation, identity, {}, view));
+            assert(mapped.read8(code + page) == 42 && view->bytes().back() == std::byte { 42 });
+            auto forked = mapped.clone();
+            assert(mapped.write8(code + page, 12));
+            assert(forked->read8(code + page) == 42 && mapped.read8(code + page) == 12);
+            assert(pwrite(fd, data.data(), data.size(), 0) == ssize_t(data.size()));
+            generation = file_descriptor_generation(fd);
+            assert(generation);
+            std::cout << "PASS descriptorless mmap, refault, truncation, generation, fork and no runner export\n";
+        }
         auto view = ImmutableFileView::open(file, *generation, sha256(data), file_size);
         assert(view);
         AddressSpace first, second;
@@ -462,7 +536,7 @@ int main()
             assert(a.pages_.at(slid).dirty);
             assert(a.extent_at(slid + page) && a.extent_at(slid + page)->offset_pages == 1);
             assert(a.extent_at(slid + page)->bytes.get()[1] == std::byte { 0x2a });
-            auto bytes = a.pages_.at(slid).bytes.copy();
+            auto bytes = lease->refresh_page(slid)->bytes;
             bytes[1] = std::byte { 17 };
             a.commit_page(*lease, slid, bytes);
             a.dirty_pages_.clear();
@@ -487,7 +561,7 @@ int main()
             assert(!a.load(*lease, ro, NativeAccess::Write));
             assert(a.permits(ro, NativeAccess::Write));
             assert(a.permit_write(ro, WriteGuard::Writable));
-            auto update = a.pages_.at(ro).bytes.copy();
+            auto update = lease->refresh_page(ro)->bytes;
             update.front() = std::byte { 99 };
             a.commit_page(*lease, ro, update);
             a.dirty_pages_.clear();
@@ -502,7 +576,7 @@ int main()
             assert(b.refresh(*lease, proceed) == StopReason::None);
             assert(!b.permits(code, NativeAccess::Execute) && b.extents_.empty());
             assert(!b.load(*lease, code, NativeAccess::Read));
-            assert(b.pages_.at(code).bytes.front() == std::byte {});
+            assert(lease->refresh_page(code)->bytes.front() == std::byte {});
             assert(!b.load(*lease, ro, NativeAccess::Read));
             assert(b.reset_for_exec() && b.extents_.empty());
         }
@@ -636,9 +710,30 @@ int main()
         for (auto addr : { alias, alias + page }) {
             auto result = lease->snapshot_page(addr, NativeAccess::Read);
             assert(result.page && result.page->shared_storage);
+            assert(!lease->commit_private_page(addr, result.page->bytes));
+            assert(MirrorPage(std::move(*result.page)).bytes.retained());
         }
         assert(!lease->read_ahead_page(alias, alias + page, ILEMU_A32_READ, true));
     }
+    assert(vm->protect(alias, 2 * page, rw));
+    {
+        auto lease = bridge.acquire_native_memory();
+        auto first = lease->snapshot_page(alias, NativeAccess::Write);
+        auto second = lease->snapshot_page(alias + page, NativeAccess::Write);
+        assert(first.page && second.page && first.page->shared_storage &&
+            first.page->shared_storage == second.page->shared_storage);
+        assert(!lease->commit_private_page(alias, first.page->bytes));
+        const auto original = first.page->bytes;
+        auto concurrent = original;
+        concurrent[1] = std::byte { 74 };
+        assert(lease->commit_dirty_page(alias + page, original, concurrent));
+        auto incoming = original;
+        incoming.front() = std::byte { 57 };
+        assert(lease->commit_dirty_aliases(std::array { alias, alias + page }, original, incoming));
+    }
+    for (auto addr : { alias, alias + page })
+        assert(vm->read8(addr) == 57 && vm->read8(addr + 1) == 74);
+    std::cout << "PASS shared RW alias three-way merge and private publication rejection\n";
     auto child = vm->clone();
     {
         auto lease = bridge.acquire_native_memory();
@@ -647,6 +742,8 @@ int main()
         assert(!repair.range && !repair.command.operation);
         assert(session.permits(base + page, NativeAccess::Write));
         const auto& original = session.pages_.at(base + page).bytes;
+        assert(original.retained());
+        assert(!lease->commit_private_page(base + page, original.copy()));
         auto incoming = original;
         incoming[0] = std::byte{91};
         assert(lease->commit_dirty_page(base + page, original, incoming));

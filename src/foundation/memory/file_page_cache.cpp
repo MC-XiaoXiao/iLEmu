@@ -392,8 +392,11 @@ namespace {
         std::list<ImmutableSnapshotKey>::iterator lru_position;
     };
 
+    // The LRU owns only a short reparse window. Keep a weak index for
+    // snapshots still held by mappings, even if larger than the budget.
+    std::map<ImmutableSnapshotKey, std::weak_ptr<const std::vector<std::byte>>> live_snapshots;
     constexpr std::uint64_t maximum_immutable_snapshot_bytes =
-        std::uint64_t { 256 } * 1024U * 1024U;
+        std::uint64_t { 16 } * 1024U * 1024U;
     constexpr std::uint64_t minimum_immutable_snapshot_bytes =
         std::uint64_t { 8 } * 1024U * 1024U;
     constexpr std::uint64_t immutable_snapshot_budget_divisor = 32U;
@@ -715,6 +718,61 @@ std::span<const std::byte> ImmutableFileView::range(
     }
     return bytes().subspan(
         static_cast<std::size_t>(offset), static_cast<std::size_t>(size));
+}
+
+std::shared_ptr<const ImmutableFileView> ImmutableFileView::snapshot(
+    const GuestFileGeneration& generation, const ContentIdentity& identity,
+    std::span<const std::byte> bytes)
+{
+    // Do not mmap the guest inode. MAP_PRIVATE does not protect clean
+    // pages against descriptor writes or truncation of the source.
+    using Key = std::pair<GuestFileGeneration, ContentIdentity>;
+    static std::mutex mutex;
+    static std::map<Key, std::weak_ptr<const ImmutableFileView>> views;
+    const Key key { generation, identity };
+    {
+        std::lock_guard lock { mutex };
+        if (const auto it = views.find(key); it != views.end()) {
+            if (auto view = it->second.lock())
+                return view;
+            views.erase(it);
+        }
+    }
+    if (bytes.empty() || bytes.size() != generation.file_size)
+        return {};
+
+    std::error_code error;
+    auto root = std::filesystem::temp_directory_path(error);
+    if (error)
+        return {};
+    auto path = (root / "ilemu-snapshot-XXXXXX").string();
+    const int fd = ::mkostemp(path.data(), O_CLOEXEC);
+    if (fd < 0)
+        return {};
+    if (::unlink(path.c_str()) != 0 || !write_all(fd, bytes.data(), bytes.size())) {
+        ::close(fd);
+        return {};
+    }
+#if defined(__x86_64__)
+    // As in open(), ordered JIT loads can use locked RMW instructions.
+    constexpr int protection = PROT_READ | PROT_WRITE;
+#else
+    constexpr int protection = PROT_READ;
+#endif
+    auto* mapping = ::mmap(nullptr, bytes.size(), protection, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapping == MAP_FAILED)
+        return {};
+    auto view = std::shared_ptr<const ImmutableFileView> { new ImmutableFileView(
+        -1, mapping, bytes.size(), {}, {}, generation, identity) };
+    std::lock_guard lock { mutex };
+    if (views.size() >= maximum_immutable_snapshot_entries)
+        std::erase_if(views, [](const auto& entry) { return entry.second.expired(); });
+    auto& slot = views[key];
+    if (auto existing = slot.lock())
+        return existing;
+    slot = view;
+    return view;
 }
 
 std::shared_ptr<const ImmutableFileView> ImmutableFileView::open(
@@ -1122,6 +1180,21 @@ std::shared_ptr<const std::vector<std::byte>> share_immutable_snapshot(
         return existing->second.snapshot;
     }
 
+    static std::size_t publications_since_prune = 0;
+    if (++publications_since_prune >= std::max(maximum_immutable_snapshot_entries, live_snapshots.size())) {
+        std::erase_if(live_snapshots, [](const auto& entry) { return entry.second.expired(); });
+        publications_since_prune = 0;
+    }
+    auto& live = live_snapshots[key];
+    if (auto existing = live.lock()) {
+        ++immutable_snapshot_hits;
+        return existing;
+    }
+    live = snapshot;
+    if (byte_size > (is_catalog_scan(key) ? limits.catalog_scan_bytes : limits.bytes)) {
+        ++immutable_snapshot_evictions;
+        return snapshot;
+    }
     immutable_snapshot_lru.push_back(key);
     const auto lru_position = std::prev(immutable_snapshot_lru.end());
     immutable_snapshots.emplace(
@@ -1179,8 +1252,17 @@ std::shared_ptr<const std::vector<std::byte>> find_immutable_snapshot(
         layout_tag, kind };
     std::lock_guard lock { immutable_snapshot_mutex };
     const auto existing = immutable_snapshots.find(key);
-    if (existing == immutable_snapshots.end())
-        return { };
+    if (existing == immutable_snapshots.end()) {
+        const auto live = live_snapshots.find(key);
+        if (live == live_snapshots.end())
+            return {};
+        auto snapshot = live->second.lock();
+        if (snapshot)
+            ++immutable_snapshot_hits;
+        else
+            live_snapshots.erase(live);
+        return snapshot;
+    }
     ++immutable_snapshot_hits;
     immutable_snapshot_lru.splice(immutable_snapshot_lru.end(),
         immutable_snapshot_lru, existing->second.lru_position);
@@ -2171,12 +2253,12 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     auto page = entry->second.page;
     cache_lock.unlock();
 
-    // A lazy page-in is never allowed. Borrowed loader bytes are backed
-    // by a read-only mmap, so an existing cache key alone is insufficient.
+    // A mapped file can require a lazy page-in. Heap snapshots, like
+    // owned cache pages, were already populated by the loader.
     std::unique_lock page_lock { page->mutex_, std::try_to_lock };
     if (!page_lock || page->file_backing_)
         return {};
-    if (page->has_immutable_bytes()) {
+    if (page->has_immutable_bytes() && !page->file_writeback_->immutable_snapshot) {
 #if defined(__linux__)
         unsigned char resident = 0;
         if (::mincore(const_cast<std::byte*>(page->bytes_), guest_memory_page_size, &resident) ||
@@ -2343,9 +2425,14 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         return { };
     }
 
+    // Descriptorless snapshots still follow ordinary VFS generation,
+    // pathname and vnode checks, including replacement before mapping.
+    std::shared_ptr<const ImmutableFileView> snapshot_view;
+    if (immutable_file_view && immutable_file_view->read_only_descriptor() < 0)
+        snapshot_view = std::move(immutable_file_view);
     const auto reusable =
         reusable_mapping && !immutable_file_view &&
-                !reusable_mapping->immutable_file_view &&
+                reusable_mapping->immutable_file_view == snapshot_view &&
                 reusable_mapping->immutable_snapshot == immutable_snapshot &&
                 reusable_mapping->path == path &&
                 (!expected_generation ||
@@ -2397,6 +2484,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (reusable && generation != reusable->generation) {
         return { };
     }
+    if (snapshot_view && (snapshot_view->generation() != generation ||
+            !expected_content_identity || snapshot_view->content_identity() != *expected_content_identity))
+        return {};
     if (immutable_snapshot && immutable_snapshot->size() != file_size) {
         return { };
     }
@@ -2478,7 +2568,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             }
         }
     }
-    if (!content_identity && expected_content_identity && immutable_snapshot) {
+    if (!content_identity && expected_content_identity && (immutable_snapshot || snapshot_view)) {
         // MachOImage has already read and generation-validated this immutable
         // snapshot. Reuse its identity directly so mapping the parsed image
         // does not hash the same bytes a second time.
@@ -2541,6 +2631,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         [this, path, file_offset, size, expected_content_identity,
             immutable_snapshot = std::move(immutable_snapshot),
             immutable_file_view = std::move(immutable_file_view), reusable,
+            snapshot_view = std::move(snapshot_view),
             descriptor_owner = std::move(descriptor_owner), descriptor,
             file_stat, file_size, available, generation, modified,
             normalized_path, generation_registry, generation_revision,
@@ -2617,7 +2708,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         mapping->generation_revision = generation_revision;
         mapping->content_identity = *content_identity;
         mapping->immutable_snapshot = std::move(immutable_snapshot);
-        mapping->immutable_file_view = std::move(immutable_file_view);
+        mapping->immutable_file_view = snapshot_view ? std::move(snapshot_view)
+                                                     : std::move(immutable_file_view);
         mapping->generation_registry = generation_registry;
         mapping->io_state = std::move(io_state);
         if (mapping->io_state->file_descriptor >= 0) {
@@ -2655,11 +2747,18 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     std::shared_ptr<GuestPageBacking> page;
     // A full, aligned private page can fault directly into the validated
     // snapshot. Short pages need owned storage for their zero-filled tails.
-    if (!shared_vnode && mapping->immutable_file_view &&
-        byte_count == guest_memory_page_size &&
+    if (!shared_vnode && byte_count == guest_memory_page_size &&
         file_offset % guest_memory_page_size == 0) {
-        const auto bytes =
-            mapping->immutable_file_view->range(file_offset, byte_count);
+        std::span<const std::byte> bytes;
+        if (mapping->immutable_file_view) {
+            bytes = mapping->immutable_file_view->range(file_offset, byte_count);
+        } else if (const auto& snapshot = mapping->immutable_snapshot;
+                   snapshot && file_offset <= snapshot->size() &&
+                   snapshot->size() - file_offset >= byte_count) {
+            // The backing pins the loader's immutable generation. Never
+            // borrow a live descriptor, a shared vnode or a partial tail.
+            bytes = std::span(*snapshot).subspan(static_cast<std::size_t>(file_offset), byte_count);
+        }
         if (bytes.size() == guest_memory_page_size) {
             page = std::make_shared<GuestPageBacking>(
                 GuestPageBacking::BorrowedBytes {

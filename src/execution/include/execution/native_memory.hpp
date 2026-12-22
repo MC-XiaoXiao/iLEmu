@@ -236,6 +236,9 @@ public:
     // publication in (from, to]. An incomplete history requires a full scan.
     virtual bool tracked_writes(std::uint64_t, std::uint64_t,
         std::span<std::uint64_t>) const noexcept { return false; }
+    // A private_write_safe mirror needs no merge baseline. Revalidate
+    // exclusivity before accepting a full-page replacement.
+    virtual bool commit_private_page(std::uint32_t, const NativePageBytes&) { return false; }
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,

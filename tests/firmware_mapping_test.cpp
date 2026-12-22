@@ -79,6 +79,17 @@ static void check_identity(const std::filesystem::path& root)
     const auto second = MachOImage::parse(path);
     assert(second.content_identity() == first.content_identity());
     assert(immutable_snapshot_stats().hits > hits);
+    // Eviction releases only the cache reference. An active mapping can
+    // still deduplicate the old generation without retaining a descriptor.
+    const auto budget = immutable_snapshot_stats().budget_bytes;
+    auto large = std::make_shared<std::vector<std::byte>>(budget + 1, std::byte { 7 });
+    const auto identity = sha256(*large);
+    const auto generation = *first.file_generation();
+    assert(share_immutable_snapshot(generation, identity, large) == large);
+    assert(immutable_snapshot_stats().bytes <= budget);
+    assert(find_immutable_snapshot(generation, identity, large->size()) == large);
+    large.reset();
+    assert(!find_immutable_snapshot(generation, identity, budget + 1));
     header.back() = 1;
     write_image(root / "replacement");
     std::filesystem::last_write_time(root / "replacement",
@@ -87,6 +98,16 @@ static void check_identity(const std::filesystem::path& root)
     const auto replaced = MachOImage::parse(path);
     assert(replaced.content_identity() != first.content_identity());
     assert(replaced.content_identity() == sha256(std::as_bytes(std::span(header))));
+
+    std::filesystem::resize_file(path, 256 * 1024);
+    const auto mapped = MachOImage::parse(path);
+    auto view = ImmutableFileView::snapshot(*mapped.file_generation(), mapped.content_identity());
+    assert(view && view->read_only_descriptor() == -1);
+    const auto again = MachOImage::parse(path);
+    assert(ImmutableFileView::snapshot(*again.file_generation(), again.content_identity()) == view);
+    write_image(path);
+    assert(view->bytes().size() == 256 * 1024 && view->bytes().back() == std::byte {});
+    assert(MachOImage::parse(path).content_identity() != mapped.content_identity());
 }
 
 int main()

@@ -693,7 +693,7 @@ public:
                     complete();
                     throw;
                 }
-                repair.mapping = pages_.at(base).snapshot();
+                repair.mapping = pages_.at(base).snapshot(read_ahead_.front().bytes);
                 for (unsigned i = 0; i < count; ++i) {
                     const auto page = pages_.find(base + i * ILEMU_A32_PAGE_SIZE);
                     erase_shared_page(page);
@@ -741,7 +741,8 @@ public:
             const auto page = pages_.emplace(base, MirrorPage { std::move(*repair.mapping) }).first;
             update_shared_page(page);
             if (repair.command.operation == ILEMU_A32_REPAIR_MAP_DATA)
-                repair.command.data = page->second.bytes.view();
+                // Moving the state and pin leaves the staged byte array intact.
+                repair.command.data = repair.mapping->bytes;
         }
         // Include both first-store mappings and protection grants in the
         // inline request. An outer refusal confirms that neither ran.
@@ -794,7 +795,8 @@ public:
         const auto page = pages_.find(base);
         const auto offset = pc - base;
         const auto bytes = extent_code(base);
-        if ((!bytes && (page == pages_.end() || page->second.dirty)) || offset > native_page_size - 4)
+        if ((!bytes && (page == pages_.end() || page->second.dirty ||
+                !page->second.bytes.retained())) || offset > native_page_size - 4)
             return true;
         const auto opcode = arm_word(bytes ? *bytes : page->second.bytes.view(), offset);
         return thumb ? ilemu_a32_thumb_store_exclusive(static_cast<std::uint16_t>(opcode),
@@ -1324,9 +1326,14 @@ private:
     void commit_page(NativeMemoryLease& memory, std::uint32_t base, const NativePageBytes& bytes)
     {
         auto& page = pages_.at(base);
-        if (!memory.commit_dirty_page(base, page.bytes.writable(), bytes))
-            throw std::runtime_error("native-a32 could not publish guest memory writes");
-        page.bytes.writable() = bytes;
+        if (!page.bytes.retained()) {
+            if (!page.private_write_safe || !memory.commit_private_page(base, bytes))
+                throw std::runtime_error("native-a32 lost private write eligibility");
+        } else {
+            if (!memory.commit_dirty_page(base, page.bytes.writable(), bytes))
+                throw std::runtime_error("native-a32 could not publish guest memory writes");
+            page.bytes.writable() = bytes;
+        }
         page.dirty = false;
     }
 
@@ -1796,7 +1803,8 @@ private:
                 runner.push(base, updated.bytes);
                 alias->image = updated.bytes;
             }
-        } else if (!old.alias && !std::ranges::equal(updated.bytes, old.bytes.view())) {
+        } else if (!old.alias && (!old.bytes.retained() ||
+                       !std::ranges::equal(updated.bytes, old.bytes.view()))) {
             runner.push(base, updated.bytes);
         }
         if (old.shared_storage != updated.shared_storage ||

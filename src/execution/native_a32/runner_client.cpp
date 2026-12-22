@@ -277,7 +277,7 @@ public:
 
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
-    void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
+    void receive_batch(std::vector<std::byte>& buffer, std::span<const std::byte>& received,
         Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample)
     {
         auto& reply = frames_->reply;
@@ -290,8 +290,10 @@ public:
         if (!length)
             return;
         if (length < sizeof(IlemuA32Header) ||
-            length > sizeof(frames_->reply_bytes) || length > buffer.size())
+            length > sizeof(frames_->reply_bytes) || length > ILEMU_A32_SLOT_BYTES)
             protocol_error("returned an invalid shared batch length");
+        if (buffer.size() < length)
+            buffer.resize(length);
         std::memcpy(buffer.data(), frames_->reply_bytes, length);
         for (std::size_t offset = 0; offset != length;) {
             IlemuA32Header header;
@@ -308,7 +310,7 @@ public:
         }
         if (expected_replies)
             protocol_error("returned an incomplete shared batch");
-        received = buffer.first(length);
+        received = std::span(buffer).first(length);
     }
 
 private:
@@ -1349,7 +1351,11 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         if (inline_count != previous_count + outcome.dirty_count)
             protocol_error("returned an invalid inline dirty page count");
 
-        auto pages = std::span(inline_pages_).first(inline_count);
+        if (inline_count > inline_capacity_) {
+            inline_pages_ = std::make_unique_for_overwrite<InlinePage[]>(inline_count);
+            inline_capacity_ = inline_count;
+        }
+        auto pages = std::span(inline_pages_.get(), inline_count);
         receive_bytes(std::as_writable_bytes(pages), deadline);
         for (std::size_t i = 0; i < inline_count; ++i) {
             const auto expected = i < previous_count ? inline_request->previous_pages[i]
@@ -1476,7 +1482,10 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
         // Once the frame length is known, read larger remaining bodies
         // straight into the caller's buffer. Keep read-ahead for short
         // headers/bodies and for multiple small pipelined replies.
-        const bool direct = bytes.size() >= receive_buffer_.size();
+        constexpr std::size_t stream_window = ILEMU_A32_PAGE_SIZE + sizeof(IlemuA32Header);
+        const bool direct = bytes.size() >= stream_window;
+        if (!direct && receive_buffer_.size() < stream_window)
+            receive_buffer_.resize(stream_window);
         const auto destination = direct ? bytes : std::span(receive_buffer_);
         const auto count = read_response(destination, deadline);
         if (count > 0) {

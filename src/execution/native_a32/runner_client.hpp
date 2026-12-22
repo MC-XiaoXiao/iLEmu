@@ -268,8 +268,11 @@ private:
     bool run_repair_supported_ = false;
     bool inline_page_supported_ = false;
     std::size_t inline_batch_limit_ = 0;
-    std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES_V2> inline_pages_;
-    std::array<std::byte, ILEMU_A32_SLOT_BYTES> receive_buffer_;
+    // RunOutcome borrows these pages until the next run. Allocate only
+    // the high-water mark actually returned by this runner.
+    std::unique_ptr<InlinePage[]> inline_pages_;
+    std::size_t inline_capacity_ = 0;
+    std::vector<std::byte> receive_buffer_;
     std::span<const std::byte> received_;
 };
 

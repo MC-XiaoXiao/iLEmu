@@ -719,7 +719,9 @@ private:
         std::uint32_t read_flag {};
         std::vector<std::uint32_t> read_pages {};
     };
-    static constexpr std::size_t page_lookup_chunk_size = 1024;
+    // Sparse tasks often touch only a few pages in a 4 MiB region.
+    // Keep O(1) lookup but allocate the pointer table in 1 MiB regions.
+    static constexpr std::size_t page_lookup_chunk_size = 256;
     static constexpr std::size_t page_lookup_chunk_count =
         page_count / page_lookup_chunk_size;
     static constexpr std::size_t page_permission_chunk_size = 4096;

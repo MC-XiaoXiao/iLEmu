@@ -22,6 +22,8 @@ int main(int argc, char** argv)
     auto scope = ExchangeScope::enter(1);
     RunnerSession session(argv[1]);
     auto& runner = session.runner;
+    static_assert(sizeof(RunnerClient) < ILEMU_A32_SLOT_BYTES);
+    assert(!runner.inline_pages_ && !runner.inline_capacity_);
     constexpr unsigned page = ILEMU_A32_PAGE_SIZE;
     const auto base = session.find_anywhere_range(low_address_limit, 9 * page, 0xfffff000).value();
     assert(session.clear_ranges_.size() == 1);
@@ -254,6 +256,7 @@ int main(int argc, char** argv)
         const auto first = runner.run(caller, 100, publish, nullptr, &batch);
         assert(first.result.exception_pc == base + 12 && first.result.state.regs[0] == 42);
         assert(batch.completed == 1 && first.dirty_count == 1 && first.inline_pages.size() == 1);
+        assert(runner.inline_capacity_ == 1 && first.inline_pages.data() == runner.inline_pages_.get());
         assert(first.inline_pages[0].bytes[0] == std::byte{0xab});
         RegisterCallBatch calls;
         calls.entries[2] = { base + 4, svc };

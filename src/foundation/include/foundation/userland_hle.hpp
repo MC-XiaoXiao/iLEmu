@@ -440,8 +440,8 @@ private:
 
     struct Registration {
         std::uint16_t id { };
-        std::string image_suffix;
-        std::string symbol;
+        std::string_view image_suffix;
+        std::string_view symbol;
         bool prefix { };
         std::optional<std::uint32_t> virtual_address;
         std::optional<std::pair<std::string, std::string>> objc_instance_method;
@@ -644,7 +644,7 @@ private:
         const Registration& registration, std::uint32_t entry,
         std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
-    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
+    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>, std::less<>>
         call_gates_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
@@ -677,6 +677,9 @@ private:
     AddressSpace& memory_;
     Output& output_;
     const RoutinePolicy routine_policy_;
+    // Only registration names are shared. Handlers capture per-task state.
+    struct RegistrationNames;
+    std::shared_ptr<RegistrationNames> registration_names_;
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;

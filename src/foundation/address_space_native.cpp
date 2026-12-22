@@ -205,7 +205,7 @@ public:
             file->needs_copy || !file->backing || file->backing->immutable_snapshot)
             return {};
         const auto& view = file->backing->immutable_file_view;
-        if (!view || file->file_offset % page_size)
+        if (!view || view->read_only_descriptor() < 0 || file->file_offset % page_size)
             return {};
         const auto start = std::prev(memory_.file_mappings_.upper_bound(base))->first;
         const auto flags = memory_.page_permission_locked(base / page_size);
@@ -624,6 +624,17 @@ public:
             else
                 arena->reclaim();
         }
+    }
+
+    bool commit_private_page(std::uint32_t base,
+        const execution::NativePageBytes& incoming) override
+    {
+        const auto* page = memory_.find_page_locked(base);
+        if (!page || !private_write_safe(*page, translated_permissions(base, page)))
+            return false;
+        // The lease keeps the mapping private through publication. The
+        // full-page branch never consults the merge baseline.
+        return commit_dirty_page(base, incoming, incoming);
     }
 
     bool commit_dirty_page(std::uint32_t base,

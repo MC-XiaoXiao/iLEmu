@@ -86,6 +86,12 @@ public:
         const GuestFileGeneration& generation,
         const ContentIdentity& content_identity, std::uint64_t byte_size);
 
+    // Standalone loader snapshots have no exportable descriptor. Passing
+    // an empty span probes the live index without reading the file again.
+    [[nodiscard]] static std::shared_ptr<const ImmutableFileView> snapshot(
+        const GuestFileGeneration& generation, const ContentIdentity& identity,
+        std::span<const std::byte> bytes = {});
+
     [[nodiscard]] int read_only_descriptor() const noexcept { return file_descriptor_; }
     [[nodiscard]] std::uint64_t size() const noexcept { return byte_size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
