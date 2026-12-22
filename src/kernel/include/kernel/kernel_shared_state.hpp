@@ -102,6 +102,7 @@
 #include "kernel/nexus_registry.hpp"
 #include "kernel/diagnostic_snapshot.hpp"
 #include "kernel/vnode_watch.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "mach/mach_namespace.hpp"
 #include "mach/mach_port_object.hpp"
 #include "mach/receive_queue_generation.hpp"
@@ -133,7 +134,6 @@ class HostFileMappingPreparer;
 class Arm64DisplayResources;
 class HostSocket;
 struct Arm64SocketDescription;
-class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
 class WifiState;
@@ -2397,6 +2397,14 @@ struct KernelSharedState {
     // Retain compact per-PID generations so an exec/exit between kevent
     // registration and the next scheduler poll cannot be lost.
     std::unordered_map<std::uint32_t, ProcessKeventState> process_kevent_states;
+    std::atomic<std::uint64_t> process_kevent_generation { 1 };
+
+    void note_process_kevent_change_locked()
+    {
+        process_kevent_generation.fetch_add(1, std::memory_order_release);
+        if (kevent_notifications)
+            kevent_notifications->note_process_change();
+    }
     std::shared_ptr<KeventNotifications> kevent_notifications;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()

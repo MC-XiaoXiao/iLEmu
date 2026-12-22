@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
 #include <pthread.h>
 #endif
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -489,7 +489,7 @@ namespace {
         };
         void run()
         {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
             pthread_setname_np(pthread_self(), "ilemu-gles");
 #endif
             // Driver/display initialization can take several display periods.

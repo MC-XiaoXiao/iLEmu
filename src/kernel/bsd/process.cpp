@@ -194,12 +194,11 @@ void CompatibilityKernel::exit_process(
             shared_state_->sandbox_extensions->exit_process(process_.pid);
         auto& events = shared_state_->process_kevent_states[process_.pid];
         ++events.exit_generation;
-        if (const auto& notifications = shared_state_->kevent_notifications)
-            notifications->note_process_change();
         if (events.exit_generation == 0U)
             events.exit_generation = 1U;
         events.wait_status =
             signal != 0U ? signal & 0x7fU : (status & 0xffU) << 8U;
+        shared_state_->note_process_kevent_change_locked();
         shared_state_->mark_foreground_transition_cancelled_for_process_locked(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);

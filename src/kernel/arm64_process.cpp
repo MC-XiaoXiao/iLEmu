@@ -409,8 +409,7 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
         result.kernel->update_process_image(request);
         const std::lock_guard lock { shared_state_->mach_mutex };
         ++shared_state_->process_kevent_states[process_->pid].fork_generation;
-        if (const auto& notifications = shared_state_->kevent_notifications)
-            notifications->note_process_change();
+        shared_state_->note_process_kevent_change_locked();
         if (prepared.descriptors->watchports)
             prepared.descriptors->watchports->apply_locked(child_pid);
     }
@@ -536,8 +535,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     record.code_signing_flags = parent.code_signing_flags;
     record.code_signing_identity = std::move(parent.code_signing_identity);
     ++shared_state_->process_kevent_states[process_->pid].fork_generation;
-    if (const auto& notifications = shared_state_->kevent_notifications)
-        notifications->note_process_change();
+    shared_state_->note_process_kevent_change_locked();
     return result;
 }
 
@@ -686,11 +684,10 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     auto& events = shared_state_->process_kevent_states[process_->pid];
     if (++events.exit_generation == 0)
         events.exit_generation = 1;
-    if (const auto& notifications = shared_state_->kevent_notifications)
-        notifications->note_process_change();
     events.wait_status = record.termination_signal
         ? record.termination_signal & 0x7fU
         : record.exit_status << 8U;
+    shared_state_->note_process_kevent_change_locked();
     if (shared_state_->sandbox_extensions)
         shared_state_->sandbox_extensions->exit_process(process_->pid);
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
@@ -734,8 +731,7 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.has_executed = true;
     record.suppress_child_exit_signal = signals_.suppress_child_exit_signal();
     ++shared_state_->process_kevent_states[process_->pid].exec_generation;
-    if (const auto& notifications = shared_state_->kevent_notifications)
-        notifications->note_process_change();
+    shared_state_->note_process_kevent_change_locked();
 }
 
 } // namespace ilemu

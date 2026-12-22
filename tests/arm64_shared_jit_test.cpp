@@ -7,6 +7,9 @@
 #include "foundation/cpu64.hpp"
 
 #include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/backend/x64/a64_emit_x64.h>
+#include <dynarmic/backend/x64/block_of_code.h>
+#include <dynarmic/ir/basic_block.h>
 
 #include <array>
 #include <atomic>
@@ -102,6 +105,43 @@ void run(Cpu64& cpu, std::uint64_t pc, unsigned svc)
     assert(!result.fault && !result.exception && result.svc == svc);
 }
 
+// A64 guest branches currently translate to LinkBlock. Exercise the fast
+// terminal directly so it cannot silently regress to a C++ lookup per jump.
+void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
+{
+    using namespace Dynarmic;
+    using namespace Dynarmic::Backend::X64;
+    struct Lookup {
+        CodePtr exit {};
+        unsigned calls {};
+    } lookup;
+    A64JitState state {};
+    RunCodeCallbacks hooks {
+        std::make_unique<ArgCallback>(+[](Lookup* l) {
+            ++l->calls;
+            return l->exit;
+        }, reinterpret_cast<std::uintptr_t>(&lookup)),
+        std::make_unique<SimpleCallback>(+[](std::uint64_t) {}),
+        std::make_unique<SimpleCallback>(+[]() -> std::uint64_t { return 100; }), true
+    };
+    BlockOfCode code(std::move(hooks), JitStateInfo { state }, 16 * 1024 * 1024,
+        [](BlockOfCode&) {});
+    A64::UserConfig config {};
+    config.callbacks = &callbacks;
+    auto emitter = std::make_unique<A64EmitX64>(code, config, nullptr);
+    emitter->can_link = [](std::uint64_t) { return false; };
+    lookup.exit = code.GetForceReturnFromRunCodeAddress();
+    IR::Block block { IR::LocationDescriptor { app } };
+    block.SetEndLocation(IR::LocationDescriptor { app + 4 });
+    block.SetTerminal(IR::Term::LinkBlockFast { IR::LocationDescriptor { base } });
+    const auto entry = emitter->Emit(block).entrypoint;
+    for (unsigned i = 0; i < 8; ++i) {
+        state.pc = app;
+        static_cast<void>(code.RunCode(&state, entry));
+        assert(state.pc == base && lookup.calls == 1);
+    }
+}
+
 void check_dispatch_and_reentry()
 {
     using namespace Dynarmic::A64;
@@ -112,14 +152,19 @@ void check_dispatch_and_reentry()
         Jit* nested {};
         bool shared = true;
         unsigned last_svc {};
+        std::uint64_t ticks = 100;
         std::uint32_t instruction = svc7;
 
         std::uint64_t CanUseSharedDomain(VAddr pc) const override
         {
-            return pc >= base + page ? 2 : shared ? 1 : 0;
+            return pc < base ? 0 : pc >= base + page ? 2 : shared ? 1 : 0;
         }
         std::optional<std::uint32_t> MemoryReadCode(VAddr pc) override
         {
+            if (pc == base - 4)
+                return 0x94000011; // bl base + 64, returning to shared code at base
+            if (pc == base + 64)
+                return 0xd65f03c0; // ret
             if (pc == base)
                 return 0xd61f0140; // br x10
             if (pc == target)
@@ -160,9 +205,59 @@ void check_dispatch_and_reentry()
         void InterpreterFallback(VAddr, std::size_t) override { std::abort(); }
         void ExceptionRaised(VAddr, Exception) override { std::abort(); }
         void AddTicks(std::uint64_t) override {}
-        std::uint64_t GetTicksRemaining() override { return 100; }
+        std::uint64_t GetTicksRemaining() override { return ticks; }
         std::uint64_t GetCNTPCT() override { return 0; }
     } outer, inner;
+    check_fast_terminal(outer);
+    for (bool cycles : { true, false }) {
+        Probe probe;
+        probe.slab = std::make_shared<SharedImmutableCodeSlab>();
+        assert(probe.slab->RegisterDomain(1, base, base + page));
+        UserConfig options {};
+        options.callbacks = &probe;
+        options.shared_slab = probe.slab;
+        options.enable_cycle_counting = cycles;
+        Jit machine(options);
+        probe.jit = &machine;
+        machine.SetRegister(10, target);
+        const auto enter = [&](VAddr start, unsigned expected) {
+            machine.SetPC(start);
+            probe.last_svc = 0;
+            static_cast<void>(machine.Run());
+            assert(probe.last_svc == expected);
+        };
+        if (cycles) {
+            probe.ticks = 1;
+            enter(base - 4, 0);
+            assert(machine.GetPC() == base + 64 && probe.slab->GetStats().blocks_emitted == 0);
+            probe.ticks = 100;
+        }
+        enter(target, 7);   // cold Run entry populates fast dispatch (e.g. post-SVC)
+        const auto warm_target = probe.slab->GetStats();
+        for (unsigned i = 0; i < 64; ++i)
+            enter(target, 7);
+        assert(probe.slab->GetStats().hits == warm_target.hits);
+        enter(base - 4, 7);
+        const auto warm = probe.slab->GetStats();
+        assert(warm.blocks_emitted == 3);
+        for (unsigned i = 0; i < 64; ++i) {
+            enter(base - 4, 7); // private BL, shared RET, cross-domain RSB
+            enter(target, 7);   // Run entry after an RSB miss
+        }
+        assert(probe.slab->GetStats().hits == warm.hits);
+        probe.instruction = svc8;
+        if (cycles) {
+            probe.slab->ExcludeAddress(target + 4);
+        } else {
+            probe.shared = false;
+            machine.InvalidateCacheRange(target + 4, 4);
+        }
+        enter(target, 8);
+        probe.shared = false;
+        probe.instruction = svc7;
+        machine.InvalidateCacheRange(target + 4, 4);
+        enter(base - 4, 7);
+    }
     auto slab = std::make_shared<SharedImmutableCodeSlab>();
     assert(slab->RegisterDomain(1, base, base + page));
     outer.slab = inner.slab = slab;
@@ -412,16 +507,17 @@ int main()
     a.state().x[10] = base + 33 * 4;
     run(a, base + 52 * 4, 7);
     run(b, base + 52 * 4, 7); // prime indirect dispatch
-    // A bypass invalidates a private PC twice. The unrelated indirect target
-    // must stay hot, so only the entry block should need a slab lookup.
+    // A bypass invalidates a private PC twice. Both the entry block and the
+    // unrelated indirect target stay hot in fast dispatch; invalidating only
+    // the indirect target should trigger a single slab lookup.
     b.set_instruction_fetch_bypass(base + 44 * 4);
     run(b, base + 44 * 4, 7);
     const auto hits = cache->stats().hits;
     run(b, base + 52 * 4, 7);
-    assert(cache->stats().hits == hits + 1);
+    assert(cache->stats().hits == hits);
     b.invalidate_cache_range(base + 33 * 4, 4);
     run(b, base + 52 * 4, 7);
-    assert(cache->stats().hits == hits + 3);
+    assert(cache->stats().hits == hits + 1);
     assert(b.set_instruction_fetch_override(base + 33 * 4, svc9));
     run(b, base + 52 * 4, 9);
     run(b, base + 32 * 4, 9);
@@ -459,7 +555,11 @@ int main()
     exercise(b, second, 2, 22);
     assert(cache->stats().hits == detached.hits);
     exercise(a, first, 1, 11);
-    assert(cache->stats().hits > detached.hits && cache->stats().domains_registered == 1);
+    assert(cache->stats().hits == detached.hits);
+    a.invalidate_cache_range(base, 4);
+    exercise(a, first, 1, 11);
+    assert(cache->stats().hits > detached.hits && cache->stats().misses == detached.misses &&
+        cache->stats().domains_registered == 1);
 
     // A direct branch across registered domains must recheck the caller's
     // mappings. Use the copied, verified Mach-O segment path for the target.

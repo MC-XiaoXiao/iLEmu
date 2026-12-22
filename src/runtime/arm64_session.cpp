@@ -1559,8 +1559,9 @@ namespace {
                     has_pending_task_wakes() || host_.stop_requested() ||
                     (!gles_waiting_tasks_.empty() &&
                         gles_completion_generation() != observed_gles_completion_) ||
-                    std::chrono::steady_clock::now() >= local_deadline ||
-                    scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)
+                    ((local_calls & 15U) == 15U &&
+                        (std::chrono::steady_clock::now() >= local_deadline ||
+                            scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)))
                     return false;
                 if (svc == 0x80U) {
                     // Direct register/time queries only. workq_kernreturn

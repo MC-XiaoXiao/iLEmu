@@ -75,6 +75,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND UNIX)
     ilemu_configure_target(arm64_shared_jit_test)
     target_compile_options(arm64_shared_jit_test PRIVATE -UNDEBUG)
     target_include_directories(arm64_shared_jit_test PRIVATE ../src/runtime)
+    target_include_directories(arm64_shared_jit_test SYSTEM PRIVATE
+        $<TARGET_PROPERTY:dynarmic,INCLUDE_DIRECTORIES>)
     target_link_libraries(arm64_shared_jit_test PRIVATE iLEmu::runtime iLEmu::kernel)
     add_test(NAME arm64.shared_jit COMMAND arm64_shared_jit_test)
     add_executable(arm64_wave6c_test arm64_wave6c_test.cpp)

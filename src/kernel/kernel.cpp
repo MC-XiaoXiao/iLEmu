@@ -1779,10 +1779,9 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         std::lock_guard lock { shared_state_->mach_mutex };
         auto& events = shared_state_->process_kevent_states[process_.pid];
         ++events.exec_generation;
-        if (const auto& notifications = shared_state_->kevent_notifications)
-            notifications->note_process_change();
         if (events.exec_generation == 0U)
             events.exec_generation = 1U;
+        shared_state_->note_process_kevent_change_locked();
     }
     if (poll_gate_.attached())
         shared_state_->note_process_event_transition();

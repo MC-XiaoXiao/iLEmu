@@ -432,8 +432,27 @@ void wakes()
 }
 } // namespace
 
+static void check_vm_summary()
+{
+    VmMap64 map;
+    map.map_or(data, data + 2 * page, rw);
+    assert(!map.accessible(data, data, rw));
+    assert(map.accessible(data, data + 2 * page, rw));
+    assert(map.accessible(data + 8, data + page + 8, MemoryPermission::Write));
+    assert(map.protect(data + page, data + 2 * page, MemoryPermission::Read).error ==
+        VmMap64::ProtectionError::None);
+    assert(!map.accessible(data + page, data + page + 8, MemoryPermission::Write));
+    assert(map.accessible(data, data + 2 * page, MemoryPermission::Read));
+    assert(!map.accessible(data, data + 2 * page, MemoryPermission::Write));
+    assert(map.accessible(data, data + page, rw));
+    map.unmap(data, data + page);
+    assert(!map.accessible(data, data + 8, MemoryPermission::Read));
+    assert(map.accessible(data + page, data + 2 * page, MemoryPermission::Read));
+}
+
 int main()
 {
+    check_vm_summary();
     wakes();
     retention();
     shared_file_growth();

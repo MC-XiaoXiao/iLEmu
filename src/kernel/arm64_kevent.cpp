@@ -47,6 +47,9 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint32_t mach_receive_object { };
         std::shared_ptr<Kqueue> watched_queue;
         std::optional<Activation> activation;
+        std::uint64_t clean_process_generation {};
+        std::uint64_t clean_vnode_generation {};
+        std::uint64_t empty_mach_global_generation {};
         std::uint32_t empty_socket_pid {};
         std::uint64_t empty_socket_generation {};
         const NetworkSocket* empty_socket {};
@@ -69,7 +72,7 @@ struct Arm64DarwinKernel::Kqueue {
         std::vector<std::size_t> dynamic_notes;
 
         bool current(const KernelSharedState& shared, std::uint32_t task,
-            std::uint64_t now_ns)
+            std::uint64_t now_ns, std::uint64_t global_mach_gen)
         {
             if (!valid || pid != task ||
                 (timer_deadline && now_ns >= *timer_deadline) ||
@@ -80,16 +83,16 @@ struct Arm64DarwinKernel::Kqueue {
                 (tracks_notifications && (!shared.kevent_notifications ||
                     notification_generation != shared.kevent_notifications->generation())))
                 return false;
-            if (tracks_mach) {
+            if (tracks_mach && mach_generation != global_mach_gen) {
                 if (shared.mach_queue_generation.changed_since(
                         mach_generation, mach_dependencies, 32))
                     return false;
-                mach_generation = shared.mach_queue_generation_snapshot();
+                mach_generation = global_mach_gen;
             }
             return true;
         }
 
-        void begin(const KernelSharedState& shared, std::uint32_t task)
+        void begin(const KernelSharedState& shared, std::uint32_t task, std::uint64_t global_mach_gen)
         {
             valid = false;
             tracks_mach = false;
@@ -98,7 +101,7 @@ struct Arm64DarwinKernel::Kqueue {
             file_generation = shared.guest_file_generation_registry->mutation_generation();
             tracks_guest_io = false;
             pid = task;
-            mach_generation = shared.mach_queue_generation_snapshot();
+            mach_generation = global_mach_gen;
             guest_io_generation = shared.guest_io_event_generation_snapshot();
             notification_generation = shared.kevent_notifications
                 ? shared.kevent_notifications->generation() : 0;
@@ -575,16 +578,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             now_ns = convert_time(now, frequency, nanoseconds_per_second);
         return *now_ns;
     };
+    const auto global_mach_gen = shared_state_->mach_queue_generation_snapshot();
     auto& negative = queue.negative;
     bool reuse = negative.has_cacheable_notes && negative.current(
-        *shared_state_, task, negative.timer_deadline ? timer_now() : 0);
+        *shared_state_, task, negative.timer_deadline ? timer_now() : 0, global_mach_gen);
     if (reuse && negative.dynamic_notes.empty())
         return ReturnValue { .first = 0 };
     bool observe = negative.has_cacheable_notes && !reuse;
     if (observe) {
         invalidate_wait_summary();
-        negative.begin(*shared_state_, task);
+        negative.begin(*shared_state_, task, global_mach_gen);
     }
+    const auto proc_gen = shared_state_->process_kevent_generation.load(std::memory_order_acquire);
+    const auto vnode_gen = observe ? negative.file_generation
+        : shared_state_->guest_file_generation_registry->mutation_generation();
     auto cursor = negative.dynamic_notes.cbegin();
     const auto next_dynamic = [&] {
         return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
@@ -621,9 +628,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         case filter_mach_port: {
             if (note->empty_mach_queue_pid == task &&
                 note->empty_mach_queue_object != 0 &&
-                note->empty_mach_queue_generation ==
-                    shared_state_->mach_receive_generation_snapshot(
-                        note->empty_mach_queue_object)) {
+                (note->empty_mach_global_generation == global_mach_gen ||
+                    note->empty_mach_queue_generation ==
+                        shared_state_->mach_receive_generation_snapshot(
+                            note->empty_mach_queue_object))) {
+                note->empty_mach_global_generation = global_mach_gen;
                 empty_mach_object = note->empty_mach_queue_object;
                 break;
             }
@@ -646,13 +655,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 empty_mach_object = *object;
                 note->empty_mach_queue_pid = task;
                 note->empty_mach_queue_generation = source_generation;
+                note->empty_mach_global_generation = global_mach_gen;
             }
             break;
         }
         case filter_process: {
-            const auto state = shared_state_->process_kevent_states.find(ident);
-            if (state == shared_state_->process_kevent_states.end())
+            if (note->clean_process_generation == proc_gen)
                 break;
+            const auto state = shared_state_->process_kevent_states.find(ident);
+            if (state == shared_state_->process_kevent_states.end()) {
+                note->clean_process_generation = proc_gen;
+                break;
+            }
             const auto& process = state->second;
             if (process.exec_generation != note->process_exec_generation &&
                 (note->filter_flags & process_note_exec) != 0) {
@@ -675,6 +689,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     event.data = process.wait_status;
             }
             ready = event.filter_flags != 0;
+            if (!ready)
+                note->clean_process_generation = proc_gen;
             break;
         }
         case filter_signal:
@@ -686,12 +702,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             ready = event.filter_flags != 0;
             break;
         case filter_vnode:
-            if (note->vnode_watch) {
+            if (note->clean_vnode_generation != vnode_gen && note->vnode_watch) {
                 event.filter_flags =
                     note->vnode_watch->pending(
                         *shared_state_->guest_file_generation_registry) &
                     note->filter_flags;
                 ready = event.filter_flags != 0;
+                if (!ready)
+                    note->clean_vnode_generation = vnode_gen;
             }
             break;
         case filter_timer:

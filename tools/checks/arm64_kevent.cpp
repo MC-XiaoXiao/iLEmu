@@ -294,6 +294,33 @@ void check_native_fd(Fixture& f, const std::filesystem::path& volume)
     std::filesystem::remove(path);
 }
 
+void check_vnode(Fixture& f, const std::filesystem::path& volume)
+{
+    constexpr char filename[] = "/vnode";
+    const auto path = volume / "vnode";
+    std::ofstream { path } << "initial";
+    require(f.memory.copy_in(filename_bytes, std::as_bytes(std::span { filename })),
+        "write vnode pathname");
+    const auto fd = f.call(5, std::array<std::uint64_t, 3> { filename_bytes, 0, 0 });
+    const auto queue = f.queue();
+    // A level-triggered predecessor prevents reuse of the whole empty scan.
+    f.add(queue, { 1, filter_user, event_add, user_note_trigger });
+    f.add(queue, { fd, filter_vnode, event_add | event_clear, vnode_note_write | vnode_note_extend });
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned repeat = 0; repeat < 4; ++repeat)
+            require(f.kevent(queue, {}, 2) == 1 && f.event().filter == filter_user,
+                "idle vnode in non-empty scan");
+        std::ofstream { path, std::ios::app } << "x";
+        static_cast<void>(f.shared->guest_file_generation_registry->publish(
+            path, GuestFileMutationKind::Write));
+        require(f.kevent(queue, {}, 2) == 2 && f.event(1).ident == fd &&
+            (f.event(1).filter_flags & vnode_note_extend), "vnode growth invalidates clean note");
+    }
+    f.call(6, std::array { fd });
+    f.call(6, std::array { queue });
+    std::filesystem::remove(path);
+}
+
 void check_local_socket(Fixture& f)
 {
     namespace socket = darwin::socket;
@@ -312,6 +339,9 @@ void check_local_socket(Fixture& f)
     const auto other_sender = f.memory.read32(pipe_bytes).value();
     const auto other_receiver = f.memory.read32(pipe_bytes + 4).value();
     f.add(queue, { other_receiver, filter_read, event_add });
+    // Register the empty peer after the ready one so observe is already false.
+    f.add(queue, { receiver, filter_read, event_delete });
+    f.add(queue, { receiver, filter_read, event_add | event_clear });
     for (unsigned i = 0; i < 3; ++i) {
         require(f.call(4, std::array<std::uint64_t, 3> { other_sender, pipe_bytes, 1 }) == 1,
             "write to unrelated socket");
@@ -320,7 +350,8 @@ void check_local_socket(Fixture& f)
     }
     require(f.call(4, std::array<std::uint64_t, 3> { sender, pipe_bytes, 1 }) == 1,
         "write to cached empty local socket");
-    require(f.kevent(queue, {}, 4) == 2, "peer write invalidates a cached non-empty scan");
+    require(f.kevent(queue, {}, 4) == 2 && f.event(1).ident == receiver,
+        "peer write invalidates a cached non-empty scan");
     f.call(6, std::array<std::uint64_t, 1> { other_receiver });
     f.call(6, std::array<std::uint64_t, 1> { other_sender });
     require(f.call(3, std::array<std::uint64_t, 3> { receiver, pipe_bytes, 1 }) == 1,
@@ -475,27 +506,48 @@ void check_process(Fixture& f)
     auto child = f.kernel.fork_process(child_memory, 120, Arm64ForkKind::Fork);
     require(child.kernel != nullptr, "create watched process");
     const auto queue = f.queue();
-    f.add(queue, { 120, filter_process, event_add,
-        process_note_exec | process_note_fork | process_note_exit | process_note_exit_status });
-    f.expect_empty(queue);
+    const KeventValue watch { 120, filter_process, event_add,
+        process_note_exec | process_note_fork | process_note_exit | process_note_exit_status };
+    f.add(queue, watch);
+    const auto busy = f.queue();
+    f.add(busy, { 1, filter_user, event_add, user_note_trigger });
+    f.add(busy, watch);
+    const auto idle = [&] {
+        f.expect_empty(queue);
+        for (unsigned i = 0; i < 4; ++i)
+            require(f.kevent(busy, {}, 2) == 1 && f.event().filter == filter_user,
+                "clean process note in non-empty scan");
+    };
+    idle();
+    auto generation = f.shared->process_kevent_generation.load();
+    const auto changed = [&](std::uint32_t expected) {
+        const auto next = f.shared->process_kevent_generation.load();
+        require(next != generation, "process transition must invalidate clean notes");
+        generation = next;
+        require(f.kevent(busy, {}, 2) == 2 && f.event(1).ident == 120 &&
+            (f.event(1).filter_flags & expected), "process change in non-empty scan");
+    };
     auto grandchild = child.kernel->fork_process(grandchild_memory, 121, Arm64ForkKind::Fork);
     require(grandchild.kernel != nullptr, "fork watched child");
+    changed(process_note_fork);
     require(f.kevent(queue, {}, 1) == 1 && f.event().filter_flags == process_note_fork,
         "tracked fork invalidates empty snapshot");
-    f.expect_empty(queue);
+    idle();
     Arm64ProcessRequest exec {};
     exec.image.path = "/synthetic";
     exec.replace = true;
     require(child.kernel->prepare_exec(exec) == 0, "prepare synthetic exec bookkeeping");
     child.kernel->finish_exec(exec);
+    changed(process_note_exec);
     require(f.kevent(queue, {}, 1) == 1 && f.event().filter_flags == process_note_exec,
         "tracked exec invalidates empty snapshot");
-    f.expect_empty(queue);
+    idle();
     child.kernel->terminate_process(17);
     child.kernel->finalize_exit({});
+    changed(process_note_exit);
     require(f.kevent(queue, {}, 1) == 1 && (f.event().filter_flags & process_note_exit) != 0 &&
         f.event().data == 17 << 8, "tracked exit publishes status");
-    f.expect_empty(queue);
+    idle();
 }
 
 void check_mach(Fixture& f)
@@ -588,6 +640,7 @@ int main()
     check_wait_deadlines(fixture);
     check_mixed(fixture);
     check_native_fd(fixture, volume);
+    check_vnode(fixture, volume);
     check_local_socket(fixture);
     check_local_listener(fixture);
     check_system_events(fixture);

@@ -1298,6 +1298,7 @@ void GuestFileGenerationRegistry::invalidate_watch_locked(Entry& entry)
     entry.needs_reobserve = true;
     if (const auto watch = entry.watch.lock()) {
         watch->revision.store(0, std::memory_order_release);
+        mutation_generation_.fetch_add(1U, std::memory_order_release);
         notify_watch_(watch->io_object_id);
     }
 }
@@ -1370,6 +1371,7 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
     iterator->second.needs_reobserve = false;
     if (watch) {
         watch->revision.store(iterator->second.snapshot.revision, std::memory_order_release);
+        mutation_generation_.fetch_add(1U, std::memory_order_release);
         notify_watch_(watch->io_object_id);
     }
 }

@@ -238,10 +238,11 @@ private:
     struct SharedPages {
         // Fork-family lock protects these nodes. Unmapping drops an interval,
         // never a resident node. Both arrays and nodes die with this backing.
-        std::array<RecentPage, 128> recent_pages {};
+        std::array<RecentPage, 1024> recent_pages {};
         RecentPage& recent_page(std::uint64_t base)
         {
-            return recent_pages[(base / page_size) % recent_pages.size()];
+            const auto page = base / page_size;
+            return recent_pages[(page ^ (page >> 10)) & (recent_pages.size() - 1)];
         }
         PageMap::iterator lower_bound(std::uint64_t base);
         PageMap resident;
@@ -277,7 +278,7 @@ private:
 
         // Cache exact resident tree nodes. The mapping lock owns both the
         // iterator lifetime and the cache, including across vfork facades.
-        mutable std::array<RecentPage, 4096> recent_pages {};
+        mutable std::array<RecentPage, 8192> recent_pages {};
         [[nodiscard]] RecentPage& recent_page(std::uint64_t base) const;
 
         // Accessed under the map lease shared by all vfork facades. Advance

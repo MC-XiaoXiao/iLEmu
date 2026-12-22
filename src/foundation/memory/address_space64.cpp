@@ -1302,7 +1302,7 @@ AddressSpace64::RecentPage& AddressSpace64::MappingState::recent_page(
     std::uint64_t base) const
 {
     const auto page = base / page_size;
-    return recent_pages[(page ^ (page >> 12)) & (recent_pages.size() - 1)];
+    return recent_pages[(page ^ (page >> 13)) & (recent_pages.size() - 1)];
 }
 
 AddressSpace64::PageMap::iterator AddressSpace64::MappingState::local_page_lower_bound(
@@ -1527,13 +1527,14 @@ template <bool ResidentOnly>
 bool AddressSpace64::read_locked(
     std::uint64_t address, std::span<std::byte> data, bool verified) const
 {
+    const bool has_shared = !mappings_->shared_mappings.empty();
     while (!data.empty()) {
         const auto count = page_chunk(address, data.size());
         const auto base = page_base(address);
+        auto* shared = has_shared ? shared_pages_locked(base) : nullptr;
+        auto& pages = shared ? shared->resident : mappings_->pages;
         const Page* page;
         if constexpr (ResidentOnly) {
-            auto* shared = shared_pages_locked(base);
-            const auto& pages = shared ? shared->resident : mappings_->pages;
             const auto entry = &pages == &mappings_->pages
                 ? mappings_->local_page_lower_bound(base)
                 : shared->lower_bound(base);
@@ -1541,7 +1542,7 @@ bool AddressSpace64::read_locked(
                 return false;
             page = &entry->second;
         } else {
-            page = find_or_fault_page_locked(base);
+            page = find_or_fault_page_locked(base, pages);
         }
         if (!read_page_locked(page, static_cast<std::uint32_t>(address & page_mask),
                 data.first(count), verified))
@@ -1628,8 +1629,9 @@ bool AddressSpace64::bulk_write_user(std::uint64_t dst, std::size_t size,
         PageMap* pages;
         bool executable;
     };
+    const bool has_shared = !mappings_->shared_mappings.empty();
     const auto resolve = [&](std::uint64_t base, bool reading, Resolved& result) {
-        auto* shared = shared_pages_locked(base);
+        auto* shared = has_shared ? shared_pages_locked(base) : nullptr;
         auto& pages = shared ? shared->resident : mappings_->pages;
         auto* page = find_or_fault_page_locked(base, pages);
         result = { page, &pages, shared && shared->executable };
