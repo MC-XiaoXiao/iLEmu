@@ -49,6 +49,12 @@ namespace {
     constexpr auto maximum_target_dimension = gles_abi::maximum_texture_dimension;
     constexpr std::size_t maximum_format_words = 50;
 
+    bool queries_program_limits(std::uint32_t query)
+    {
+        return query == shader_compiler || query == gles_abi::maximum_texture_image_units ||
+            query == gles_abi::maximum_combined_texture_image_units;
+    }
+
     bool valid_blend_factor(std::uint32_t factor, bool source)
     {
         using namespace gles_abi;
@@ -317,8 +323,29 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     if (context == contexts_.end())
         return false;
     auto& local = context->second;
+    const auto sharegroup = sharegroups_.find(local.sharegroup);
+    if (sharegroup == sharegroups_.end())
+        return false;
+    auto& group = sharegroup->second;
+    // Publish earlier draw failures before this call can set the first error.
+    if (!group.pending_private_draws.empty())
+        reap_private(group);
     const auto operation = operations_[(pc - gateway_) / 4U];
 
+    // Match full dispatch's error conversion, including guest copy and
+    // name allocation failures. Never retry after a partial mutation.
+    const auto invoke = [&] {
+        try {
+            if (operation == Gl::IsSync)
+                static_cast<void>(sync_gles(memory, cpu, local, operation, thread));
+            else
+                gl(memory, cpu, local, operation, thread, display);
+        } catch (const std::bad_alloc&) {
+            set_error(local, gles_abi::out_of_memory);
+        } catch (const std::length_error&) {
+            set_error(local, gles_abi::out_of_memory);
+        }
+    };
     switch (operation) {
     case Gl::BindTexture: {
         const auto target = static_cast<std::uint32_t>(cpu.x[1]);
@@ -327,7 +354,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         if (!binding)
             return false;
         auto& current = local.bindings()[*binding];
-        const auto& textures = sharegroups_.at(local.sharegroup).textures;
+        const auto& textures = group.textures;
         if (current) {
             // A deleted texture can remain bound in another context.
             // Keep an exact owner in the namespace so releasing this
@@ -348,7 +375,6 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     }
     case Gl::UseProgram: {
         const auto name = static_cast<std::uint32_t>(cpu.x[1]);
-        auto& group = sharegroups_.at(local.sharegroup);
         if (!group.probed_programs || !group.programmable() || !group.worker)
             return false;
         if (name) {
@@ -369,7 +395,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::BindRenderbuffer: {
         const auto name = static_cast<std::uint32_t>(cpu.x[2]);
         if (static_cast<std::uint32_t>(cpu.x[1]) != gles_abi::renderbuffer ||
-            (name && !sharegroups_.at(local.sharegroup).renderbuffers.contains(name)))
+            (name && !group.renderbuffers.contains(name)))
             return false;
         local.renderbuffer = name;
         break;
@@ -384,8 +410,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     }
     case Gl::GetError: {
         reap_completed_pipelined_work();
-        if (const auto it = sharegroups_.find(local.sharegroup); it != sharegroups_.end() &&
-            std::ranges::any_of(it->second.pending_private_draws,
+        if (std::ranges::any_of(group.pending_private_draws,
                 [&](const auto& entry) { return entry.context_id == context->first; }))
             return false;
         if (has_pending_deferred_draw(local))
@@ -393,10 +418,48 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         cpu.x[0] = local.error->exchange(0);
         break;
     }
+    case Gl::IsSync:
+        // This query only reaps completed work and tests namespace membership.
+        invoke();
+        break;
+    case Gl::GenTextures:
+    case Gl::GenFramebuffers:
+    case Gl::GenRenderbuffers: {
+        // Bound both the output loop and the free-name search.
+        if (static_cast<std::uint32_t>(cpu.x[1]) != 1)
+            return false;
+        const auto occupied = [](const auto& names, auto next) {
+            return !next || names.contains(next);
+        };
+        if ((operation == Gl::GenTextures && occupied(group.textures, group.next_texture)) ||
+            (operation == Gl::GenFramebuffers && occupied(local.framebuffers, local.next_framebuffer)) ||
+            (operation == Gl::GenRenderbuffers && occupied(group.renderbuffers, group.next_renderbuffer)))
+            return false;
+        invoke();
+        break;
+    }
+    case Gl::GetString: {
+        const bool shading = static_cast<std::uint32_t>(cpu.x[1]) == shading_language_version;
+        if (shading && !group.probed_programs)
+            return false;
+        // First use builds and maps a page of strings outside the slice.
+        if (!string_addresses_[shading && group.programmable()][0])
+            return false;
+        invoke();
+        break;
+    }
+    case Gl::GetIntegerv:
+        if (queries_program_limits(static_cast<std::uint32_t>(cpu.x[1])) &&
+            !group.probed_programs)
+            return false;
+        [[fallthrough]];
+    case Gl::RenderbufferParameter:
     case Gl::TexParameter:
     case Gl::FramebufferStatus:
-        gl(memory, cpu, local, operation, thread, display);
+        invoke();
         break;
+    case Gl::GetShaderIv:
+    case Gl::GetProgramIv:
     case Gl::GetUniformLocation:
     case Gl::GetAttribLocation:
     case Gl::Uniform1i:
@@ -406,16 +469,12 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::Uniform4fv:
     case Gl::UniformMatrix3fv:
     case Gl::UniformMatrix4fv:
-        if (!sharegroups_.at(local.sharegroup).probed_programs)
-            return false;
-        gl(memory, cpu, local, operation, thread, display);
-        break;
     case Gl::ActiveTexture:
     case Gl::VertexAttribPointer:
     case Gl::EnableVertexAttribArray:
     case Gl::DisableVertexAttribArray:
         // First use may initialize the programmable renderer and park.
-        if (!sharegroups_.at(local.sharegroup).probed_programs)
+        if (!group.probed_programs)
             return false;
         [[fallthrough]];
     case Gl::ClearColor:
@@ -432,7 +491,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::BlendFunc:
     case Gl::BlendColor:
     case Gl::PixelStore:
-        gl(memory, cpu, local, operation, thread, display);
+        invoke();
         break;
     default:
         return false;
@@ -571,10 +630,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                     const auto query = static_cast<std::uint32_t>(cpu.x[1]);
                     const bool queries_program_support =
                         (operation == Gl::GetString && query == shading_language_version) ||
-                        (operation == Gl::GetIntegerv &&
-                            (query == shader_compiler ||
-                                query == gles_abi::maximum_texture_image_units ||
-                                query == gles_abi::maximum_combined_texture_image_units));
+                        (operation == Gl::GetIntegerv && queries_program_limits(query));
                     if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
                             operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
                         initialize_programs(context->second, thread)) {

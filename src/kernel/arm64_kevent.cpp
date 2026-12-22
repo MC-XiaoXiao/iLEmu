@@ -69,14 +69,13 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint64_t guest_io_generation {};
         Generation::DependencyMask mach_dependencies;
         std::optional<std::uint64_t> timer_deadline;
+        std::uint64_t timer_tick {};
+        std::uint32_t timer_frequency {};
         std::vector<std::size_t> dynamic_notes;
 
-        bool current(const KernelSharedState& shared, std::uint32_t task,
-            std::uint64_t now_ns, std::uint64_t global_mach_gen)
+        bool sources_current(const KernelSharedState& shared, std::uint64_t global_mach_gen)
         {
-            if (!valid || pid != task ||
-                (timer_deadline && now_ns >= *timer_deadline) ||
-                (tracks_vnode && file_generation !=
+            if ((tracks_vnode && file_generation !=
                     shared.guest_file_generation_registry->mutation_generation()) ||
                 (tracks_guest_io && guest_io_generation !=
                     shared.guest_io_event_generation_snapshot()) ||
@@ -580,14 +579,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     };
     const auto global_mach_gen = shared_state_->mach_queue_generation_snapshot();
     auto& negative = queue.negative;
-    bool reuse = negative.has_cacheable_notes && negative.current(
-        *shared_state_, task, negative.timer_deadline ? timer_now() : 0, global_mach_gen);
+    // A source generation change need not invalidate the timer minimum.
+    // Registration changes and deliveries always invalidate the whole scan.
+    const bool timers_clean = negative.valid && negative.pid == task &&
+        (!negative.timer_deadline || (negative.timer_frequency == frequency &&
+            now < negative.timer_tick));
+    bool reuse = timers_clean && negative.sources_current(*shared_state_, global_mach_gen);
     if (reuse && negative.dynamic_notes.empty())
         return ReturnValue { .first = 0 };
     bool observe = negative.has_cacheable_notes && !reuse;
     if (observe) {
         invalidate_wait_summary();
+        const auto deadline = negative.timer_deadline;
         negative.begin(*shared_state_, task, global_mach_gen);
+        if (timers_clean)
+            negative.timer_deadline = deadline;
     }
     const auto proc_gen = shared_state_->process_kevent_generation.load(std::memory_order_acquire);
     const auto vnode_gen = observe ? negative.file_generation
@@ -601,7 +607,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     std::uint32_t count = 0;
     for (auto note = reuse ? next_dynamic() : queue.registrations.begin();
         note != queue.registrations.end() && count < capacity;) {
-        if (!note->enabled) {
+        if (!note->enabled || (timers_clean && note->filter == filter_timer)) {
             note = advance(note);
             continue;
         }
@@ -740,7 +746,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 break;
             }
             const auto fd = static_cast<int>(ident);
-            const auto file = files_.find(fd);
+            // Revalidate the descriptor before using a cached socket. A close
+            // or fd reuse can leave the old pointer dangling.
+            const auto cached = note->empty_socket_pid == task && task
+                ? sockets_.find(fd) : sockets_.end();
+            const auto file = cached == sockets_.end() ? files_.find(fd) : files_.end();
             if (file != files_.end()) {
                 if (file->second.description->hfs_device_offset.has_value()) {
                     // Raw I/O completes synchronously, including failures.
@@ -767,7 +777,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                         ::ioctl(status.fd, FIONREAD, &pending) == 0)
                         event.data = pending;
                 }
-            } else if (const auto socket = sockets_.find(fd); socket != sockets_.end()) {
+            } else if (const auto socket = cached != sockets_.end() ? cached : sockets_.find(fd);
+                       socket != sockets_.end()) {
                 const auto& description = *socket->second.socket;
                 // Sample before the probe. A concurrent transition must
                 // invalidate even a negative result in a non-empty scan.
@@ -945,8 +956,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         ++note;
     }
-    if (observe && capacity != 0)
+    if (observe && capacity != 0) {
+        if (!timers_clean && negative.timer_deadline) {
+            // First counter tick whose floor-converted time reaches the
+            // deadline. Saturation merely requests a last conservative scan.
+            negative.timer_tick = convert_time(*negative.timer_deadline,
+                nanoseconds_per_second, frequency, true);
+            negative.timer_frequency = frequency;
+        }
         negative.valid = true;
+    }
     return { .first = count };
 }
 

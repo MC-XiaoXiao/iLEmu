@@ -95,7 +95,7 @@ struct Arm64WaitIndex {
         if (observed.files != now.files) add_all(vnode_pids_, Arm64WakeMask::Files);
         if (observed.mach != now.mach) {
             add_all(mach_send_pids_, Arm64WakeMask::Mach);
-            std::array<std::uint16_t, 256> buckets{};
+            std::array<std::uint16_t, 256> buckets;
             std::size_t count = 0;
             if (queues.collect_changed_buckets_since(observed.mach, buckets, count)) {
                 for (std::size_t i = 0; i < count; ++i)

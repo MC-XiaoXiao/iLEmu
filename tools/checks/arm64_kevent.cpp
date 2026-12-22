@@ -234,8 +234,20 @@ void check_mixed(Fixture& f)
     f.add(outer, { 0, filter_vm, event_add, vm_note_pressure });
     f.add(outer, { 0, filter_filesystem, event_add, filesystem_note_mount });
     f.add(nested, { note, filter_timer, event_add | event_one_shot, 0, 10 });
+    f.add(nested, { 8, filter_signal, event_add });
     f.expect_empty(outer);
-    f.ticks += 10U * f.cpu.counter_frequency() / 1'000;
+    // An unrelated notification forces a rescan without aging out the timer.
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.shared->kevent_notifications->post_signal(f.kernel.pid(), 9);
+    }
+    f.expect_empty(nested);
+    require(f.kevent(outer, {}, 1) == 1 && f.event().filter == filter_signal,
+        "pending signal while the timer is in the future");
+    f.expect_empty(outer);
+    f.ticks += 10U * f.cpu.counter_frequency() / 1'000 - 1;
+    f.expect_empty(outer);
+    ++f.ticks;
     require(f.kevent(outer, {}, 4) == 1 && f.event().ident == nested,
         "nested timer invalidates without starving next deadline");
     require(f.kevent(nested, {}, 1) == 1 && f.event().ident == note, "consume child timer");

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "arm64_gles_bridge.hpp"
+#include "arm64_host_gles.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/dyld_shared_cache.hpp"
 #include "kernel/arm64_shared_region.hpp"
@@ -128,7 +130,9 @@ void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
         [](BlockOfCode&) {});
     A64::UserConfig config {};
     config.callbacks = &callbacks;
-    auto emitter = std::make_unique<A64EmitX64>(code, config, nullptr);
+    A64::Jit owner(config);
+    auto emitter = std::make_unique<A64EmitX64>(code, config, &owner);
+    assert(emitter->FastDispatchTable());
     emitter->can_link = [](std::uint64_t) { return false; };
     lookup.exit = code.GetForceReturnFromRunCodeAddress();
     IR::Block block { IR::LocationDescriptor { app } };
@@ -140,6 +144,21 @@ void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
         static_cast<void>(code.RunCode(&state, entry));
         assert(state.pc == base && lookup.calls == 1);
     }
+    // These descriptor deltas collide in bits 4..19 but not 4..23.
+    // CRC32C(0, 0x310f0 as u64) = 0x0f900007.
+    const auto delta = code.HasHostFeature(HostFeature::SSE42) ? 0x310f0U : 0x100000U;
+    assert(emitter->LookupOrPopulateFastDispatch(IR::LocationDescriptor { base ^ delta },
+        [&] { return lookup.exit; }) == lookup.exit);
+    state.pc = app;
+    static_cast<void>(code.RunCode(&state, entry));
+    assert(lookup.calls == 2);
+    // The C++ lookup helper and emitted terminal must address the same slot.
+    assert(emitter->LookupOrPopulateFastDispatch(IR::LocationDescriptor { base },
+        []() -> CodePtr { std::abort(); }) == lookup.exit);
+    emitter->ClearFastDispatchTable();
+    state.pc = app;
+    static_cast<void>(code.RunCode(&state, entry));
+    assert(lookup.calls == 3);
 }
 
 void check_dispatch_and_reentry()
@@ -482,8 +501,110 @@ void exercise(Cpu64& cpu, AddressSpace64& memory, unsigned id, unsigned expected
 }
 } // namespace
 
+namespace ilemu::runtime_detail {
+struct Arm64HostGlesSamplingCheck {
+    static void check_slice()
+    {
+        using Gl = Arm64HostGles::Gl;
+        Arm64HostGles gles;
+        Arm64DisplayResources display { { 2, 2 } };
+        AddressSpace64 memory;
+        assert(memory.map(data, page, rw));
+        auto& context = gles.contexts_[1];
+        auto& group = gles.sharegroups_[context.sharegroup];
+        gles.gateway_ = app;
+        Arm64State cpu {};
+        const auto issue = [&](Gl operation) {
+            gles.operations_[0] = operation;
+            cpu.x[0] = 1;
+            cpu.x[30] = app + 32;
+            cpu.pc = app + 4;
+            const bool handled = gles.dispatch_slice_local(memory, cpu,
+                Arm64HostGles::gateway_svc, 1, display);
+            assert(cpu.pc == (handled ? cpu.x[30] : app + 4));
+            return handled;
+        };
+        // A completed draw failure precedes this query's invalid enum.
+        auto failed = std::make_shared<GlesWorkResult>();
+        failed->publish(false);
+        auto target = std::make_shared<Arm64HostGles::Storage>();
+        assert(Arm64HostGles::reserve_private_ticket());
+        group.pending_private_draws.push_back({ 1, target, failed });
+        group.pending_private_target = target.get();
+        cpu.x[1] = UINT32_MAX;
+        cpu.x[2] = data;
+        assert(issue(Gl::GetIntegerv));
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_operation);
+        assert(group.pending_private_draws.empty() && !group.pending_private_target);
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::no_error);
+
+        cpu.x[1] = gles_abi::maximum_texture_image_units;
+        cpu.x[2] = data;
+        assert(!issue(Gl::GetIntegerv));
+        cpu.x[1] = gles_abi::pack_alignment;
+        assert(issue(Gl::GetIntegerv) && memory.read32(data) == context.pack_alignment);
+        cpu.x[1] = 2;
+        assert(!issue(Gl::GenTextures) && group.textures.empty());
+        cpu.x[1] = 1;
+        assert(issue(Gl::GenTextures) && memory.read32(data) == 1);
+        assert(issue(Gl::GenFramebuffers) && context.framebuffers.contains(1));
+        assert(issue(Gl::GenRenderbuffers) && group.renderbuffers.contains(1));
+        assert(issue(Gl::IsSync) && !cpu.x[0]);
+        assert(!issue(Gl::GetString));
+        cpu.x[1] = 0x1f00;
+        gles.string_addresses_[0][0] = data;
+        assert(issue(Gl::GetString) && cpu.x[0] == data);
+        assert(!issue(Gl::GetProgramIv));
+        group.probed_programs = true;
+        group.limits.emplace();
+        context.program = group.programs.create_program();
+        auto& program = *group.programs.program(context.program);
+        program.linked = true;
+        cpu.x[1] = context.program;
+        cpu.x[2] = gles_abi::link_status;
+        cpu.x[3] = data;
+        assert(issue(Gl::GetProgramIv) && memory.read32(data) == 1);
+        program.active_uniforms = { { "colors[0]", 0x8b52, 6 }, { "unit", 0x8b5e, 1 } };
+        const auto query = [&](const char* name) {
+            assert(memory.write(data, std::as_bytes(std::span { name, std::strlen(name) + 1 })));
+            cpu.x[1] = context.program;
+            cpu.x[2] = data;
+            assert(issue(Gl::GetUniformLocation));
+            return cpu.x[0];
+        };
+        assert(query("colors[01]") == 0 && query("colors[1]") == 0);
+        assert(query("unit") == 1 && query("colors[6]") == UINT32_MAX);
+        assert(program.uniforms.at(1).integers.capacity() >= 1);
+        cpu.x[1] = 1;
+        cpu.x[2] = 2;
+        assert(issue(Gl::Uniform1i) && program.uniforms.at(1).integer == 2);
+        std::array<float, 20> values {};
+        values.back() = 7;
+        assert(memory.write(data, std::as_bytes(std::span { values })));
+        cpu.x[1] = 0;
+        cpu.x[2] = 6;
+        cpu.x[3] = data;
+        assert(issue(Gl::Uniform4fv) && !context.error->load());
+        auto& stored = program.uniforms.at(2).values;
+        assert(stored.size() == 24 && stored.front() == 0 && stored.back() == 7);
+        const auto* original = stored.data();
+        assert(issue(Gl::Uniform4fv) && original == stored.data());
+        cpu.x[3] = data + page - 4;
+        assert(issue(Gl::Uniform4fv) && context.error->exchange(0) == gles_abi::invalid_operation);
+        assert(stored.back() == 7 && query("colors") == 2 && query("colors[0]") == 2);
+        cpu.x[1] = 2;
+        cpu.v[0][0] = std::bit_cast<std::uint32_t>(3.0F);
+        assert(issue(Gl::Uniform4f) && stored.front() == 3 && stored.back() == 7);
+        cpu.x[1] = 1;
+        assert(issue(Gl::Uniform4f) && context.error->exchange(0) == gles_abi::invalid_operation);
+        assert(!group.programs.link(context.program) && !program.reflection(0));
+    }
+};
+} // namespace ilemu::runtime_detail
+
 int main()
 {
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_slice();
     check_dispatch_and_reentry();
     check_gles(false);
     check_gles(true);

@@ -107,6 +107,21 @@ public:
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
         std::map<std::int32_t, UniformValue> uniforms;
+        // ARM64 driver locations are dense and assigned in query order.
+        // Keep indices, never pointers into a copied or relinked program.
+        struct UniformReflection {
+            std::uint32_t type, size, element;
+            bool array;
+            std::int32_t base_location;
+        };
+        std::vector<UniformReflection> reflected_locations;
+        [[nodiscard]] std::int32_t remember_reflected_location(std::string_view base,
+            std::uint32_t type, std::uint32_t size, std::uint32_t element, bool array);
+        [[nodiscard]] UniformReflection* reflection(std::int32_t location)
+        {
+            return static_cast<std::size_t>(location) < reflected_locations.size()
+                ? &reflected_locations[static_cast<std::size_t>(location)] : nullptr;
+        }
         std::string vertex_source, fragment_source;
         [[nodiscard]] bool has_executable() const
         {

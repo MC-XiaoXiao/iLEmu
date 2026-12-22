@@ -1150,9 +1150,15 @@ bool AddressSpace64::accessible(
 bool AddressSpace64::accessible_locked(
     std::uint64_t address, std::size_t size, MemoryPermission access) const
 {
-    return size == 0 ||
-           (size <= address_limit - address &&
-               mappings_->map.accessible(address, address + size, access));
+    if (!size)
+        return true;
+    if (size > address_limit - address)
+        return false;
+    const auto end = address + size;
+    const auto summary = mappings_->map.region_summary_at(address);
+    if (!summary || !has_permission(summary->permissions, access))
+        return false;
+    return end <= summary->end || mappings_->map.accessible(summary->end, end, access);
 }
 
 void AddressSpace64::require_verified_execution(bool required)
@@ -1359,11 +1365,15 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     std::uint64_t base, PageMap& pages, bool* faulted) const
 {
-    const auto resident = &pages == &mappings_->pages
-                              ? mappings_->local_page_lower_bound(base)
-                              : shared_pages_locked(base)->lower_bound(base);
-    if (resident != pages.end() && resident->first == base)
+    auto& recent = &pages == &mappings_->pages ? mappings_->recent_page(base)
+                                              : shared_pages_locked(base)->recent_page(base);
+    if (recent.base == base)
+        return &recent.iterator->second;
+    const auto resident = pages.lower_bound(base);
+    if (resident != pages.end() && resident->first == base) {
+        recent = { base, resident };
         return &resident->second;
+    }
     const auto mapping = mappings_->file_mapping_at(base);
     if (mapping == mappings_->files.end())
         return nullptr;
@@ -1413,10 +1423,7 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     const auto entry = pages.emplace_hint(resident, base,
         Page { std::move(backing), !shared, shared });
     mappings_->invalidate_read_pte_range(base, base + page_size);
-    if (&pages == &mappings_->pages)
-        mappings_->recent_page(base) = { base, entry };
-    else
-        shared_pages_locked(base)->recent_page(base) = { base, entry };
+    recent = { base, entry };
     if (auto* events = TaskVmEvents::current()) {
         events->fault();
         if (page_in)
@@ -1443,16 +1450,18 @@ void AddressSpace64::detach_page(std::uint64_t base, Page& page, bool faulted)
 AddressSpace64::Page* AddressSpace64::allocate_page_locked(
     std::uint64_t base, PageMap& pages)
 {
-    const auto region = mappings_->map.region_at_or_after(base);
-    const bool purgable = region && region->address <= base && region->purgable;
+    // Only purgable mappings need the owning object from the region tree.
+    const auto& map = mappings_->map;
+    const auto summary = map.has_purgable_regions() ? map.region_summary_at(base) : std::nullopt;
+    const bool purgable = summary && summary->purgable;
     // The purge tracker retains a weak reference, so keep that reference's
     // control block apart from an anonymous page's resident storage.
     auto backing = purgable ? std::shared_ptr<GuestPageBacking>(new GuestPageBacking(
                                   GuestPageBacking::InitialTracking::SharedWrites))
                             : std::make_shared<GuestPageBacking>();
     if (purgable) {
-        region->purgable->track_page(backing);
-        const bool executable = has_permission(region->permissions, MemoryPermission::Execute);
+        map.region_at_or_after(base)->purgable->track_page(backing);
+        const bool executable = has_permission(summary->permissions, MemoryPermission::Execute);
         if (executable)
             track_shared_execution();
         const auto* group = shared_pages_locked(base);
@@ -1612,13 +1621,21 @@ bool AddressSpace64::bulk_write_user(std::uint64_t dst, std::size_t size,
         if (!read_locked(sp, frame->bytes))
             return false;
     }
-    const auto valid = [&](std::uint64_t address, MemoryPermission permission) {
-        return address <= user_address_end && size <= user_address_end - address &&
-            accessible_locked(address, size, permission);
-    };
-    if (!valid(dst, MemoryPermission::Write) ||
-        mappings_->map.overlaps(dst, dst + size, MemoryPermission::Execute) ||
-        (src && !valid(*src, MemoryPermission::Read)))
+    if (dst > user_address_end || size > user_address_end - dst)
+        return false;
+    if (size) {
+        const auto summary = mappings_->map.region_summary_at(dst);
+        if (!summary || !has_permission(summary->permissions, MemoryPermission::Write) ||
+            has_permission(summary->permissions, MemoryPermission::Execute))
+            return false;
+        const auto end = dst + size;
+        if (end > summary->end &&
+            (!mappings_->map.accessible(summary->end, end, MemoryPermission::Write) ||
+                mappings_->map.overlaps(summary->end, end, MemoryPermission::Execute)))
+            return false;
+    }
+    if (src && (*src > user_address_end || size > user_address_end - *src ||
+            !accessible_locked(*src, size, MemoryPermission::Read)))
         return false;
 
     // Keep every gate pinned until the last write. A failed drain on a later

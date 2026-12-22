@@ -388,6 +388,14 @@ void wakes()
         batch.clear();
         index.collect({ io, queues.snapshot() }, queues, host, batch);
     };
+    const auto before = queues.snapshot();
+    for (unsigned i = 0; i < 256; ++i)
+        queues.note_enqueue(i % 128);
+    std::array<std::uint16_t, 256> buckets;
+    std::size_t count;
+    assert(queues.collect_changed_buckets_since(before, buckets, count) && count == 128);
+    for (unsigned i = 0; i < count; ++i)
+        assert(buckets[i] == i);
     index.update(11, a, {});
     index.update(22, b, {});
     collect();
@@ -434,6 +442,18 @@ void wakes()
 
 static void check_vm_summary()
 {
+    AddressSpace64 space;
+    assert(space.map(data, 2 * page, rw | MemoryPermission::Execute));
+    assert(space.protect(data, page, rw));
+    const auto edge = data + page - 4;
+    assert(space.bulk_memset_user(edge, 0x55, 4));
+    assert(space.accessible(edge, 8, rw));
+    assert(!space.bulk_memset_user(edge, 0xaa, 8));
+    assert(space.read32(edge) == 0x55555555);
+    assert(space.protect(data + page, page, MemoryPermission::Read));
+    assert(!space.accessible(edge, 8, rw));
+    assert(space.accessible(edge, 8, MemoryPermission::Read));
+    assert(!space.accessible(UINT64_MAX - 1, 4, MemoryPermission::Read));
     VmMap64 map;
     map.map_or(data, data + 2 * page, rw);
     assert(!map.accessible(data, data, rw));

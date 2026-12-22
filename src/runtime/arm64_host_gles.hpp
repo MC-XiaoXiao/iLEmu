@@ -171,6 +171,8 @@ private:
         std::uint32_t context_references { }, external_references { };
         std::uint32_t next_renderbuffer { 1 }, next_texture { 1 };
         GlesProgramState programs;
+        // Staging preserves the previous value on a partial guest read.
+        std::vector<float> uniform_scratch;
         GlesResourceStore sampled_textures;
         std::map<std::uint32_t, std::string> shader_logs;
         std::map<std::uint32_t, std::string> compiled_shader_sources;
@@ -269,6 +271,7 @@ private:
         bool issuer_only = false);
     void settle_pending_private_sync(Sharegroup&);
     void reap_completed_pipelined_work();
+    [[nodiscard]] static bool reserve_private_ticket();
     void reap_private(Sharegroup&);
     bool needs_private_barrier(AddressSpace64&, const Arm64State&, Context&, Sharegroup&, Gl) const;
     void delete_unused_program(Sharegroup&, std::uint32_t name,

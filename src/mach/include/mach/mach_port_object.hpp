@@ -16,7 +16,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <unordered_map>
 #include <optional>
 
 namespace ilemu::xnu::ipc {
@@ -295,7 +295,8 @@ public:
     [[nodiscard]] std::size_t size() const { return objects_.size(); }
 
 private:
-    std::map<PortObjectId, PortObject> objects_;
+    // Node addresses (including borrowed request tables) survive rehash.
+    std::unordered_map<PortObjectId, PortObject> objects_;
     ImportanceTaskResolver importance_task_;
 };
 

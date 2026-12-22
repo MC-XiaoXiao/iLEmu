@@ -205,6 +205,7 @@ public:
         const auto distance = current - observed;
         if (distance > std::min(journal_size, buckets.size()))
             return false;
+        DependencyMask seen;
         for (std::uint64_t offset = 1; offset <= distance; ++offset) {
             const auto sequence = observed + offset;
             const auto record = changes_[sequence % journal_size].load(std::memory_order_acquire);
@@ -212,12 +213,8 @@ public:
                     (sequence << bucket_bits))
                 return false;
             const auto changed = static_cast<std::uint16_t>(record & (bucket_count - 1));
-            bool seen = false;
-            for (std::size_t i = 0; i < count; ++i)
-                seen |= buckets[i] == changed;
-            if (!seen) {
-                if (count == buckets.size())
-                    return false;
+            if (!seen.test(changed)) {
+                seen.set(changed);
                 buckets[count++] = changed;
             }
         }
@@ -241,11 +238,9 @@ public:
         if (current < observed ||
             topology_.load(std::memory_order_acquire) > observed)
             return true;
-        if (dependencies.none())
-            return false;
         const auto distance = current - observed;
         if (distance > std::min(journal_size, maximum_changes))
-            return true;
+            return !dependencies.none();
         constexpr auto bucket_mask = bucket_count - 1U;
         for (std::uint64_t offset = 1; offset <= distance; ++offset) {
             const auto sequence = observed + offset;

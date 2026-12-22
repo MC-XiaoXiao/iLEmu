@@ -364,6 +364,108 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         return error(invalid_operation);
     }
 
+    // Uniform arguments are locations, not shader or program names.
+    switch (operation) {
+    case Gl::Uniform1i: {
+        if (i(1) == -1)
+            return;
+        auto* current = objects.program(context.program);
+        const auto* reflected = current && current->linked ? current->reflection(i(1)) : nullptr;
+        if (!reflected || (reflected->array && (reflected->element != 0 ||
+                reflected->size != 1 || reflected->type != sampler_2d)))
+            return error(invalid_operation);
+        const auto type = reflected->type;
+        if (type != sampler_2d && type != sampler_cube && type != int_type && type != bool_type)
+            return error(invalid_operation);
+        if ((type == sampler_2d || type == sampler_cube) &&
+            (i(2) < 0 || u(2) >= programmable_texture_unit_count))
+            return error(invalid_value);
+        auto& value = current->uniforms.at(i(1));
+        value.integers.resize(1);
+        value.integers.front() = i(2);
+        value.integer = i(2);
+        value.count = 1;
+        return;
+    }
+    case Gl::Uniform2fv:
+    case Gl::Uniform3fv:
+    case Gl::Uniform4fv:
+    case Gl::Uniform4f:
+    case Gl::UniformMatrix3fv:
+    case Gl::UniformMatrix4fv: {
+        const bool inline_vector = operation == Gl::Uniform4f;
+        const auto matrix = operation == Gl::UniformMatrix3fv ? float_mat3
+            : operation == Gl::UniformMatrix4fv ? float_mat4 : 0U;
+        const auto requested = inline_vector ? 1U : u(2);
+        if ((!inline_vector && i(2) < 0) ||
+            (matrix && static_cast<std::uint8_t>(u(3)) != 0))
+            return error(invalid_value);
+        auto* current = objects.program(context.program);
+        if (!current || !current->linked)
+            return error(invalid_operation);
+        if (i(1) == -1)
+            return;
+        auto* uniform = current->reflection(i(1));
+        const std::size_t vectors = operation == Gl::Uniform2fv ? 2U :
+            operation == Gl::Uniform3fv ? 3U : 4U;
+        const auto matches_type = [matrix, vectors](std::uint32_t reflected) {
+            if (matrix)
+                return reflected == matrix;
+            constexpr std::array float_types { float_vec2, float_vec3, float_vec4 };
+            constexpr std::array bool_types { bool_vec2, bool_vec3, bool_vec4 };
+            return reflected == float_types[vectors - 2U] ||
+                reflected == bool_types[vectors - 2U];
+        };
+        if (!uniform || (!uniform->array && requested > 1) ||
+            !matches_type(uniform->type))
+            return error(invalid_operation);
+        const auto count = std::min(requested, uniform->size - uniform->element);
+        if (!count)
+            return;
+        const auto components = matrix == float_mat3 ? 9U
+            : matrix == float_mat4 ? 16U : vectors;
+        std::array<float, 16> local_values;
+        std::span<const float> values;
+        if (inline_vector) {
+            // The context is inserted in X0. The four GLfloat arguments
+            // still occupy S0 through S3, independent of integer registers.
+            for (std::size_t component = 0; component < 4; ++component) {
+                local_values[component] = std::bit_cast<float>(
+                    static_cast<std::uint32_t>(cpu.v[component][0]));
+            }
+            values = std::span { local_values }.first<4>();
+        } else {
+            const auto length = std::size_t { count } * components;
+            std::span<float> upload = local_values;
+            if (length > upload.size()) {
+                group.uniform_scratch.resize(length);
+                upload = group.uniform_scratch;
+            }
+            upload = upload.first(length);
+            const auto address = cpu.x[matrix ? 4 : 3];
+            if (!address || !memory.copy_out(address, std::as_writable_bytes(upload)))
+                return error(invalid_operation);
+            values = upload;
+        }
+        // Preserve location numbering when an element was queried before
+        // its base. Only a successful upload creates the implicit base.
+        const auto element = uniform->element;
+        auto base = uniform->base_location;
+        if (base < 0) {
+            const std::string_view indexed = current->uniforms.at(i(1)).name;
+            base = current->remember_reflected_location(indexed.substr(0, indexed.rfind('[')),
+                uniform->type, uniform->size, 0, true);
+            if (base < 0)
+                return error(out_of_memory);
+            current->reflection(i(1))->base_location = base;
+        }
+        current->uniforms.at(base).write_floats(values, element * components);
+        return;
+    }
+    default:
+        break;
+    }
+
     const auto name = u(1);
     const auto priority = context.parameters.at(eagl_gli::context_priority);
     auto* shader = objects.shader(name);
@@ -650,6 +752,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                 destination.info_log = std::move(result.log);
                 destination.uniform_locations.clear();
                 destination.uniforms.clear();
+                destination.reflected_locations.clear();
                 if (!ticket->completion->succeeded())
                     set_error(context, invalid_operation);
                 return true;
@@ -695,95 +798,36 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             return;
         }
         if (const auto uniform = reflected_uniform(*program, *symbol)) {
-            const auto location_name = uniform->element == 0 ? std::string { uniform->base }
-                : std::string { uniform->base } + '[' + std::to_string(uniform->element) + ']';
-            cpu.x[0] = static_cast<std::uint32_t>(program->remember_uniform_location(location_name));
-        }
-        return;
-    }
-    case Gl::Uniform1i: {
-        if (i(1) == -1)
-            return;
-        const auto* current = objects.program(context.program);
-        if (!current || !current->linked || !current->uniforms.contains(i(1)))
-            return error(invalid_operation);
-        const auto& uniform = current->uniforms.at(i(1));
-        const auto reflected = reflected_uniform(*current, uniform.name);
-        if (!reflected || (reflected->array && (reflected->element != 0 ||
-                reflected->variable.size != 1 || reflected->variable.type != sampler_2d)))
-            return error(invalid_operation);
-        const auto type = reflected->variable.type;
-        if (type != sampler_2d && type != sampler_cube && type != int_type && type != bool_type)
-            return error(invalid_operation);
-        if ((type == sampler_2d || type == sampler_cube) &&
-            (i(2) < 0 || u(2) >= programmable_texture_unit_count))
-            return error(invalid_value);
-        static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
-        return;
-    }
-    case Gl::Uniform2fv:
-    case Gl::Uniform3fv:
-    case Gl::Uniform4fv:
-    case Gl::Uniform4f:
-    case Gl::UniformMatrix3fv:
-    case Gl::UniformMatrix4fv: {
-        const bool inline_vector = operation == Gl::Uniform4f;
-        const auto matrix = operation == Gl::UniformMatrix3fv ? float_mat3
-            : operation == Gl::UniformMatrix4fv ? float_mat4 : 0U;
-        const auto requested = inline_vector ? 1U : u(2);
-        if ((!inline_vector && i(2) < 0) ||
-            (matrix && static_cast<std::uint8_t>(u(3)) != 0))
-            return error(invalid_value);
-        auto* current = objects.program(context.program);
-        if (!current || !current->linked)
-            return error(invalid_operation);
-        if (i(1) == -1)
-            return;
-        const auto location = current->uniforms.find(i(1));
-        if (location == current->uniforms.end())
-            return error(invalid_operation);
-        const auto uniform = reflected_uniform(*current, location->second.name);
-        const std::size_t vectors = operation == Gl::Uniform2fv ? 2U :
-            operation == Gl::Uniform3fv ? 3U : 4U;
-        const auto matches_type = [matrix, vectors](std::uint32_t reflected) {
-            if (matrix)
-                return reflected == matrix;
-            constexpr std::array float_types { float_vec2, float_vec3, float_vec4 };
-            constexpr std::array bool_types { bool_vec2, bool_vec3, bool_vec4 };
-            return reflected == float_types[vectors - 2U] ||
-                reflected == bool_types[vectors - 2U];
-        };
-        if (!uniform || (!uniform->array && requested > 1) ||
-            !matches_type(uniform->variable.type))
-            return error(invalid_operation);
-        const auto count = std::min(requested, uniform->variable.size - uniform->element);
-        if (!count)
-            return;
-        const auto components = matrix == float_mat3 ? 9U
-            : matrix == float_mat4 ? 16U : vectors;
-        std::array<float, 4> inline_values;
-        std::vector<float> pointed_values;
-        std::span<const float> values;
-        if (inline_vector) {
-            // The context is inserted in X0. The four GLfloat arguments
-            // still occupy S0 through S3, independent of integer registers.
-            for (std::size_t component = 0; component < inline_values.size(); ++component) {
-                inline_values[component] = std::bit_cast<float>(
-                    static_cast<std::uint32_t>(cpu.v[component][0]));
+            const auto type = uniform->variable.type;
+            const auto size = uniform->variable.size;
+            const auto location = program->remember_reflected_location(
+                uniform->base, type, size, uniform->element, uniform->array);
+            // Reserve without changing the visible length or the default
+            // value. Array elements share storage in the base location.
+            if (location >= 0 && !uniform->element) {
+                // This location is already published. Leave allocation to
+                // the actual upload if speculative reservation fails.
+                try {
+                    auto& value = program->uniforms.at(location);
+                    if (type == sampler_2d || type == sampler_cube || type == int_type || type == bool_type) {
+                        value.integers.reserve(1);
+                    } else {
+                        const auto width = type == float_mat4 ? 16U : type == float_mat3 ? 9U :
+                            type >= float_vec2 && type <= float_vec4 ? type - float_vec2 + 2U :
+                            type >= bool_vec2 && type <= bool_vec4 ? type - bool_vec2 + 2U : 0U;
+                        const auto length = std::size_t { size } * width;
+                        if (length <= GlesProgramState::maximum_uniform_components) {
+                            value.values.reserve(length);
+                            if (length > 16)
+                                group.uniform_scratch.reserve(length);
+                        }
+                    }
+                } catch (const std::bad_alloc&) {
+                } catch (const std::length_error&) {
+                }
             }
-            values = inline_values;
-        } else {
-            pointed_values.resize(std::size_t { count } * components);
-            const auto address = cpu.x[matrix ? 4 : 3];
-            if (!address || !memory.copy_out(address,
-                    std::as_writable_bytes(std::span { pointed_values })))
-                return error(invalid_operation);
-            values = pointed_values;
+            cpu.x[0] = static_cast<std::uint32_t>(location);
         }
-        const auto base = current->remember_uniform_location(uniform->base);
-        if (base < 0)
-            return error(out_of_memory);
-        current->uniforms.at(base).write_floats(values, uniform->element * components);
         return;
     }
     case Gl::VertexAttribPointer: {
@@ -1419,6 +1463,11 @@ Arm64HostGles::~Arm64HostGles()
         static_cast<void>(publish_context(context));
         lazy_shared_resident::discard_context(&context);
     }
+}
+
+bool Arm64HostGles::reserve_private_ticket()
+{
+    return reserve_ticket(active_private, private_limit);
 }
 
 void Arm64HostGles::reap_private(Sharegroup& group)
@@ -2108,7 +2157,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             try_native = false;
         }
         if (initial_prepared && GlesProgramWorker::can_capture_private_target(*initial_prepared) &&
-            group.worker->draw_capacity(initial_prepared) && reserve_ticket(active_private, private_limit)) {
+            group.worker->draw_capacity(initial_prepared) && reserve_private_ticket()) {
             auto& pending = group.pending_private_draws;
             const auto prior_size = pending.size();
             try {
