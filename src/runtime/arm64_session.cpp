@@ -728,7 +728,7 @@ namespace {
     {
         for (const auto slot : process.gles.complete_host_calls())
             static_cast<void>(scheduler_.make_runnable({ pid, slot }));
-        return process.gles.has_pending_host_call();
+        return process.gles.has_pending_host_call() || process.gles.has_pipelined_work();
     }
 
     void Arm64Session::wake_file_sync()
@@ -749,7 +749,7 @@ namespace {
         std::uint64_t timestamp, Arm64WakeMask mask)
     {
         const Arm64PollSample sample { &Arm64PerfStats::waiter_collection };
-        if (!realtime_pacer_ && process.gles.has_pending_host_call() &&
+        if (!realtime_pacer_ && (process.gles.has_pending_host_call() || process.gles.has_pipelined_work()) &&
             !poll_host_graphics(pid, process))
             std::erase(gles_waiting_tasks_, pid);
         for (const auto& wake : process.kernel->collect_ready_threads(timestamp, mask)) {
@@ -1043,8 +1043,10 @@ namespace {
     {
         bool control_only = false;
         if (realtime_pacer_) {
-            const bool busy = scheduler_.runnable_count() != 0;
-            control_only = busy && now < next_input_ &&
+            const bool busy = scheduler_.runnable_count() != 0 ||
+                scheduler_.host_await_count() != 0;
+            const bool pending_present = display_presenter_ && display_presenter_->has_pending_presentation();
+            control_only = busy && !pending_present && now < next_input_ &&
                 touch_scheduler_.next_deadline().value_or(next_input_) > now &&
                 button_scheduler_.next_deadline().value_or(next_input_) > now;
             // stdin is a polled descriptor. Keep its original cadence even
@@ -1107,6 +1109,8 @@ namespace {
             return false;
         auto deadline = now + std::chrono::milliseconds { 16 };
         if (realtime_pacer_) {
+            if (graphics_wait)
+                deadline = std::min({ deadline, next_input_, next_control_ });
             deadline = std::min(deadline, next_wait_refresh_);
             if (waits_.host_count)
                 deadline = std::min(deadline, *next_wait_poll_);
@@ -1559,9 +1563,8 @@ namespace {
                     has_pending_task_wakes() || host_.stop_requested() ||
                     (!gles_waiting_tasks_.empty() &&
                         gles_completion_generation() != observed_gles_completion_) ||
-                    ((local_calls & 15U) == 15U &&
-                        (std::chrono::steady_clock::now() >= local_deadline ||
-                            scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None)))
+                    scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None ||
+                    ((local_calls & 15U) == 0U && std::chrono::steady_clock::now() >= local_deadline))
                     return false;
                 if (svc == 0x80U) {
                     // Direct register/time queries only. workq_kernreturn
@@ -1696,12 +1699,15 @@ namespace {
             defer_time ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
-        if (realtime_pacer_ && completion == XnuSliceCompletion::HostAwait) {
+        if (realtime_pacer_ && (completion == XnuSliceCompletion::HostAwait ||
+                (result.svc == Arm64HostGles::gateway_svc && process.gles.has_pipelined_work()))) {
             // Keep the same task order as a full scan when several calls finish.
             const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
             const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
             const Arm64Timer poll { Arm64Phase::Poll };
-            if (poll_host_graphics(pid, process)) {
+            // A pipelined command was already submitted. Track its completion
+            // without a second admission poll or a HostAwait transition.
+            if (completion != XnuSliceCompletion::HostAwait || poll_host_graphics(pid, process)) {
                 if (!tracked)
                     gles_waiting_tasks_.insert(pending, pid);
             } else if (tracked) {

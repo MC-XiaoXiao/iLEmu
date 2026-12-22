@@ -14,7 +14,9 @@
 #include "graphics/surface_store.hpp"
 
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -81,6 +83,7 @@ public:
         std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
+    [[nodiscard]] bool has_pipelined_work() const { return pipeline_tail_.has_value(); }
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
     [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts(Cpu64* cpu = nullptr) const;
@@ -133,6 +136,8 @@ private:
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
         bool sampled_iosurface_inverted { };
+        const GlesProgramWorker* private_confirmed_worker { };
+        bool private_confirmed_inverted { };
         // IOSurface pages are authoritative. A HostSurface is optional until
         // an ordinary CPU publication needs to retain a baseline.
         [[nodiscard]] bool has_color() const { return target || iosurface.has_value(); }
@@ -154,6 +159,11 @@ private:
             return color_texture ? color_texture->storage : color ? color->storage : nullptr;
         }
     };
+    struct PendingPrivateDraw {
+        std::uint64_t context_id;
+        std::shared_ptr<Storage> target;
+        std::shared_ptr<GlesWorkResult> result;
+    };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
         std::map<std::uint32_t, std::shared_ptr<Texture>> textures;
@@ -169,6 +179,8 @@ private:
         std::uint32_t next_shader_or_program { 1 };
         std::shared_ptr<GlesProgramWorker> worker;
         std::optional<GlesProgramWorker::Limits> limits;
+        std::deque<PendingPrivateDraw> pending_private_draws;
+        const Storage* pending_private_target { };
         bool probed_programs { };
         [[nodiscard]] bool programmable() const { return limits.has_value(); }
     };
@@ -178,7 +190,7 @@ private:
             std::uint32_t size { }, stride { }, type { };
             bool enabled { }, normalized { };
         };
-        std::uint64_t sharegroup { };
+        std::uint64_t id {}, sharegroup { };
         std::map<std::uint32_t, Framebuffer> framebuffers;
         std::array<std::array<std::shared_ptr<Texture>, 2>,
             gles_abi::programmable_texture_unit_count> texture_units;
@@ -191,7 +203,11 @@ private:
         [[nodiscard]] auto& bindings() { return texture_units[active_unit]; }
         std::uint32_t next_framebuffer { 1 };
         std::uint32_t framebuffer { }, renderbuffer { };
-        std::uint32_t color { }, error { };
+        std::uint32_t color { };
+        // A publication callback may finish on a memory observer thread.
+        std::shared_ptr<std::atomic<std::uint32_t>> error {
+            std::make_shared<std::atomic<std::uint32_t>>(0)
+        };
         float clear_depth { 1.0F };
         std::uint8_t clear_stencil { };
         std::uint32_t stencil_front_mask { ~0U }, stencil_back_mask { ~0U };
@@ -210,6 +226,7 @@ private:
         std::optional<std::uint32_t> thread;
         std::function<bool()> complete;
         Arm64Phase phase { Arm64Phase::OtherGl };
+        bool retry_instruction {};
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
@@ -246,6 +263,14 @@ private:
         const std::shared_ptr<Storage>&, HostRectangle);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
+    [[nodiscard]] bool has_pending_deferred_draw(const Context&) const;
+    [[nodiscard]] bool settle_pending_deferred_flush(Context&, std::uint32_t thread);
+    [[nodiscard]] bool settle_pending_private_draw(Sharegroup&, Context&, std::uint32_t thread,
+        bool issuer_only = false);
+    void settle_pending_private_sync(Sharegroup&);
+    void reap_completed_pipelined_work();
+    void reap_private(Sharegroup&);
+    bool needs_private_barrier(AddressSpace64&, const Arm64State&, Context&, Sharegroup&, Gl) const;
     void delete_unused_program(Sharegroup&, std::uint32_t name,
         std::uint32_t thread, Context&);
     struct LazySharedBatch;
@@ -280,6 +305,8 @@ private:
     std::set<std::uint32_t> host_waiters_;
     std::map<std::uint32_t, std::shared_ptr<SyncWaitResult>> sync_waits_;
     std::uint64_t next_sync_name_ { 1 };
+    // Keep this task on completion polling without parking a guest thread.
+    std::optional<std::weak_ptr<const GlesWorkCompletion>> pipeline_tail_;
     std::map<std::uint64_t, Context> contexts_;
     std::map<std::uint64_t, Sharegroup> sharegroups_;
 };

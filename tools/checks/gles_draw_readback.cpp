@@ -1325,6 +1325,7 @@ struct Arm64HostGlesSamplingCheck {
                 "link private shader");
             auto& program = *group.programs.program(name);
             program.linked = true;
+            program.deferred_cpu_compatible = job->value.result.deferred_cpu_compatible;
             program.attributes = job->value.result.attributes;
             program.active_uniforms = job->value.result.active_uniforms;
             worker->record_program(name, true);
@@ -1371,17 +1372,23 @@ struct Arm64HostGlesSamplingCheck {
         gles.gateway_ = 0x40000;
         const auto issue = [&](Gl op, std::uint32_t expected_error = no_error) {
             gles.operations_[0] = op;
-            cpu.pc = gles.gateway_ + 4;
+            const auto entry_pc = gles.gateway_ + 4;
+            cpu.x[30] = entry_pc + 4;
             cpu.x[0] = 1;
-            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination),
-                "dispatch GL command");
             const auto deadline = std::chrono::steady_clock::now() + 5s;
-            while (gles.has_pending_host_call()) {
-                static_cast<void>(gles.complete_host_calls());
-                require(std::chrono::steady_clock::now() < deadline, "private draw stalled");
-                std::this_thread::yield();
-            }
-            require(context.error == expected_error, "unexpected GL command error");
+            do {
+                require(std::chrono::steady_clock::now() < deadline, "GL retry stalled");
+                cpu.pc = entry_pc;
+                require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination),
+                    "dispatch GL command");
+                while (gles.has_pending_host_call()) {
+                    static_cast<void>(gles.complete_host_calls());
+                    require(std::chrono::steady_clock::now() < deadline, "private draw stalled");
+                    std::this_thread::yield();
+                }
+            } while (cpu.pc == gles.gateway_);
+            require(cpu.pc == cpu.x[30], "GL command did not return to caller");
+            require(context.error->load() == expected_error, "unexpected GL command error");
         };
         const auto draw = [&](unsigned program) {
             context.program = program;
@@ -1767,6 +1774,115 @@ struct Arm64HostGlesSamplingCheck {
             sample(c, worker, 21);
             verify(c, 0xffff00ff);
             require(pending(), "sampler changes drained A");
+            // Verify confirmed deferred IOSurface batches pipeline compatible
+            // draws without parking until flush/sample.
+            require(Arm64HostGles::drain_lazy_shared(), "drain before pipelined deferred test");
+            color = shared;
+            destination = &display;
+            group.worker = producer;
+            context.scissor = false;
+            clear();
+            require(pending(), "pipeline test clear did not start batch");
+            const auto seed = display.deferred_surface_seed(a);
+            require(bool(seed), "missing pipeline surface seed");
+            const auto before = seed->load();
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                context.scissor = true;
+                context.scissor_rectangle = { static_cast<std::int32_t>(pass & 1U),
+                    static_cast<std::int32_t>((pass >> 1U) & 1U), 1, 1 };
+                context.program = (pass & 1U) ? 20 : 18;
+                cpu.x[0] = 1;
+                cpu.x[1] = triangle_strip;
+                cpu.x[2] = 0;
+                cpu.x[3] = 4;
+                gles.operations_[0] = Gl::DrawArrays;
+                cpu.pc = gles.gateway_ + 4;
+                cpu.x[30] = cpu.pc + 4;
+                require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination),
+                    "dispatch pipelined deferred draw");
+                require(!gles.has_pending_host_call(),
+                    "confirmed deferred draw unexpectedly parked");
+            }
+            context.scissor = false;
+            issue(Gl::Flush);
+            require(seed->load() == before + 3, "pipelined draws lost a seed increment");
+            require(pending(), "flush of pipelined batch unexpectedly published A");
+            sample(b, worker);
+            require(pending(), "sampling pipelined batch drained A");
+            {
+                const auto sampled_pixels = SurfaceStore::read_shared_argb(*b->storage->iosurface);
+                const auto direct_pixels = SurfaceStore::read_shared_argb(a);
+                require(sampled_pixels && *sampled_pixels == std::vector<std::uint32_t> { blue, red, blue, red },
+                    "pipelined texture sample returned stale pixels");
+                require(direct_pixels && direct_pixels->size() == 4 &&
+                        (*direct_pixels)[2] == red && (*direct_pixels)[3] == blue &&
+                        (*direct_pixels)[0] == red && (*direct_pixels)[1] == blue,
+                    "pipelined deferred batch produced wrong pixels");
+            }
+            require(Arm64HostGles::drain_lazy_shared(), "drain pipelined deferred test");
+
+            // Force a consumer to encounter an unfinished producer. It must
+            // leave its SVC retryable without blocking the session thread.
+            render(18);
+            std::promise<void> allow_producer;
+            auto stalled = enqueue_gles_host_work(0,
+                [permit = allow_producer.get_future().share()](DisplayFrame&) {
+                    return permit.wait_for(5s) == std::future_status::ready;
+                });
+            require(bool(stalled), "block deferred producer");
+            render(20);
+            group.worker = worker;
+            destination = &second;
+            color = b;
+            source = shared;
+            context.program = 19;
+            cpu.x[0] = 1;
+            cpu.x[1] = triangle_strip;
+            cpu.x[2] = 0;
+            cpu.x[3] = 4;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[30] = cpu.pc + 4;
+            gles.operations_[0] = Gl::DrawArrays;
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination) &&
+                    gles.has_pending_host_call() && cpu.pc == gles.gateway_ && !stalled->ready(),
+                "sampler blocked the session or failed to rewind");
+            allow_producer.set_value();
+            await(stalled);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (gles.has_pending_host_call()) {
+                static_cast<void>(gles.complete_host_calls());
+                require(std::chrono::steady_clock::now() < deadline, "producer wait stalled");
+                std::this_thread::yield();
+            }
+            sample(b, worker);
+            verify(b, red);
+            require(pending(), "cooperative wait consumed the producer");
+            verify(shared, blue);
+
+            // Two rejected successors must recover the last actual EGL
+            // sequence, even when neither command has a guest continuation.
+            render(18);
+            const auto seed_before_rejection = seed->load();
+            require(group.programs.create_program(74) == 74, "create rejected program");
+            auto& missing = *group.programs.program(74);
+            missing.linked = missing.deferred_cpu_compatible = true;
+            producer->record_program(74, true);
+            std::promise<void> allow_rejection;
+            auto blocked = enqueue_gles_host_work(0,
+                [permit = allow_rejection.get_future().share()](DisplayFrame&) {
+                    return permit.wait_for(5s) == std::future_status::ready;
+                });
+            require(bool(blocked), "block rejected batch");
+            render(74); // missing EGL executable
+            render(20); // predecessor never became the live attachment
+            allow_rejection.set_value();
+            await(blocked);
+            issue(Gl::GetError);
+            require(cpu.x[0] == invalid_operation && seed->load() == seed_before_rejection,
+                "rejected chain lost its error or advanced the seed");
+            verify(shared, red);
+            producer->record_program(74, false);
+
             render(20);
             require(memory.write32(base + 64, 1), "write framebuffer name");
             cpu.x[1] = 1;
@@ -1810,6 +1926,9 @@ struct Arm64HostGlesSamplingCheck {
                 tracker->generation() == generation,
                 "private drawing published the shared target or read back its sampler");
             const auto verify = [&](unsigned bottom, unsigned top) {
+                issue(Gl::Flush);
+                require(tracker->generation() == generation,
+                    "flushing private draw published the shared target");
                 DisplayFrame output;
                 require(gles.renderer_->read_surface(*color->storage->target, output) &&
                     output.pixels == std::vector<std::uint32_t>{bottom, bottom, top, top},
@@ -1852,6 +1971,123 @@ struct Arm64HostGlesSamplingCheck {
             require(tracker->generation() == *generation + 1 &&
                 memory.read32(base + 128) == 0xff0000ff, "read did not publish red pixels");
         }
+        // Verify confirmed private Vulkan target pipelines multi-draw sequences
+        // without parking until a barrier (Flush/ReadPixels/target switch).
+        color = make(15);
+        color->storage->inverted_vertical = true;
+        clear();
+        draw(18);
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            context.scissor = true;
+            context.scissor_rectangle = { static_cast<std::int32_t>(pass & 1U), 0, 1, 2 };
+            context.program = (pass & 1U) ? 20 : 18;
+            cpu.x[0] = 1;
+            cpu.x[1] = triangle_strip;
+            cpu.x[2] = 0;
+            cpu.x[3] = 4;
+            gles.operations_[0] = Gl::DrawArrays;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[30] = cpu.pc + 4;
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination),
+                "dispatch pipelined private draw");
+            require(!gles.has_pending_host_call(),
+                "confirmed private Vulkan draw unexpectedly parked");
+        }
+        context.scissor = false;
+        issue(Gl::Flush);
+        {
+            DisplayFrame output;
+            require(gles.renderer_->read_surface(*color->storage->target, output) &&
+                    output.pixels == std::vector<std::uint32_t> { red, blue, red, blue },
+                "pipelined private Vulkan draws produced wrong pixels");
+        }
+        // Hold the render FIFO so the no-park assertions cannot pass just
+        // because the driver completed a draw between two guest calls.
+        const auto immediate = [&](Gl op, unsigned issuer = 1) {
+            gles.operations_[0] = op;
+            cpu.x[0] = issuer;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[30] = cpu.pc + 4;
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *destination) &&
+                    !gles.has_pending_host_call() && cpu.pc == cpu.x[30],
+                "independent command blocked behind private work");
+        };
+        const auto immediate_draw = [&](unsigned program) {
+            context.program = program;
+            cpu.x[1] = triangle_strip;
+            cpu.x[2] = 0;
+            cpu.x[3] = 4;
+            immediate(Gl::DrawArrays);
+        };
+        std::promise<void> release;
+        auto blocker = enqueue_gles_host_work(0,
+            [permit = release.get_future().share()](DisplayFrame&) {
+                return permit.wait_for(5s) == std::future_status::ready;
+            });
+        require(bool(blocker), "cannot block private FIFO");
+        context.texture_units.back()[0] = color; // unused by the solid shader
+        immediate_draw(18);
+        cpu.x[1] = 0x9117; // GL_SYNC_GPU_COMMANDS_COMPLETE
+        cpu.x[2] = 0;
+        immediate(Gl::FenceSync);
+        const auto fence = cpu.x[0];
+        require(fence != 0, "private fence admission failed");
+        for (unsigned pass = 1; pass < 8; ++pass)
+            immediate_draw(18);
+        require(group.pending_private_draws.size() == 8, "private pipeline did not fill");
+        cpu.x[1] = fence;
+        cpu.x[2] = cpu.x[3] = 0;
+        immediate(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911b, "zero timeout did not return GL_TIMEOUT_EXPIRED");
+        cpu.x[1] = fence;
+        cpu.x[2] = 0x9114; // GL_SYNC_STATUS
+        cpu.x[3] = 1;
+        cpu.x[4] = 0;
+        cpu.x[5] = base + 128;
+        immediate(Gl::GetSyncIv);
+        require(memory.read32(base + 128) == 0x9118, "pending fence reported signaled");
+        release.set_value();
+        await(blocker);
+        for (unsigned pass = 8; pass < 80; ++pass) {
+            draw(18);
+            require(group.pending_private_draws.size() <= 8, "private ticket limit exceeded");
+        }
+        context.texture_units.back()[0].reset();
+        require(group.programs.create_shader(vertex_shader, 70) == 70 &&
+                group.programs.create_shader(fragment_shader, 71) == 71 &&
+                group.programs.create_program(72) == 72, "create credit test objects");
+        group.programs.shader(70)->source = "attribute vec2 p; void main(){gl_Position=vec4(p,0.,1.);}";
+        group.programs.shader(71)->source = "void main(){gl_FragColor=vec4(1.);}";
+        for (auto name : { 70U, 71U }) {
+            cpu.x[1] = name;
+            issue(Gl::CompileShader);
+            require(group.programs.shader(name)->compiled && group.programs.attach_shader(72, name),
+                "shader compilation after private burst failed");
+        }
+        cpu.x[1] = 72;
+        issue(Gl::LinkProgram);
+        require(group.programs.program(72)->linked && group.pending_private_draws.empty(),
+            "private results retained credits across shader compilation");
+        cpu.x[1] = fence;
+        issue(Gl::DeleteSync);
+
+        // Deliberately omit the EGL program while keeping valid frontend
+        // metadata. The accepted draw must fail on the worker, not at dispatch.
+        auto& other = gles.contexts_[2];
+        other.sharegroup = context.sharegroup;
+        require(group.programs.create_program(73) == 73, "create missing backend program");
+        group.programs.program(73)->linked = true;
+        worker->record_program(73, true);
+        immediate_draw(73);
+        require(!group.pending_private_draws.empty(), "failure did not enter the private pipeline");
+        await(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
+        immediate(Gl::GetError, 2);
+        require(cpu.x[0] == no_error, "context B consumed context A's failure");
+        immediate(Gl::GetError);
+        require(cpu.x[0] == invalid_operation, "context A lost its failure");
+        immediate(Gl::GetError);
+        require(cpu.x[0] == no_error, "private failure delivered twice");
+        worker->record_program(73, false);
         std::cout << "Private Vulkan/EGL sampling, feedback and scoped barriers passed\n";
     }
 
@@ -1903,7 +2139,7 @@ struct Arm64HostGlesSamplingCheck {
                 context.scissor ? std::optional(context.scissor_rectangle) : std::nullopt,
                 image.inverted_vertical);
             const auto retained = image.resident_cpu_frame.lock();
-            require(!context.error && !renderer->readbacks &&
+            require(!context.error->load() && !renderer->readbacks &&
                     SurfaceStore::read_shared_argb(shared) == reference.pixels &&
                     retained && retained->pixels == reference.pixels &&
                     image.resident_surface_generation == tracker->generation() &&

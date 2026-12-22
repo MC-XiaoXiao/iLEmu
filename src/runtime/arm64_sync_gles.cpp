@@ -47,6 +47,7 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
     Context& context, Gl operation, std::uint32_t thread)
 {
     using namespace gles_abi;
+    reap_completed_pipelined_work();
     auto& group = sharegroups_.at(context.sharegroup);
     const auto argument = [&](std::size_t index) {
         return static_cast<std::uint32_t>(cpu.x[index]);

@@ -131,6 +131,7 @@ public:
         bool binary_retrievable_hint { };
         bool linked { };
         bool native_execution { };
+        bool deferred_cpu_compatible { };
         std::string info_log;
         bool delete_pending { };
 

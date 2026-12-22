@@ -382,9 +382,17 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         local.framebuffer = name;
         break;
     }
-    case Gl::GetError:
-        cpu.x[0] = std::exchange(local.error, 0U);
+    case Gl::GetError: {
+        reap_completed_pipelined_work();
+        if (const auto it = sharegroups_.find(local.sharegroup); it != sharegroups_.end() &&
+            std::ranges::any_of(it->second.pending_private_draws,
+                [&](const auto& entry) { return entry.context_id == context->first; }))
+            return false;
+        if (has_pending_deferred_draw(local))
+            return false;
+        cpu.x[0] = local.error->exchange(0);
         break;
+    }
     case Gl::TexParameter:
     case Gl::FramebufferStatus:
         gl(memory, cpu, local, operation, thread, display);
@@ -480,6 +488,27 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             (operation == Entry::SetInteger &&
                 static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment);
         try {
+            // Native GLI calls also retry at the SVC boundary. Do not block
+            // the session thread on an outstanding private writer.
+            if (operation == Entry::Destroy || operation == Entry::SetInteger) {
+                if (auto it = contexts_.find(cpu.x[0]); it != contexts_.end()) {
+                    auto& current = it->second;
+                    auto& group = sharegroups_.at(current.sharegroup);
+                    if (!group.pending_private_draws.empty()) {
+                        const auto parameter = static_cast<std::uint32_t>(cpu.x[1]);
+                        bool wait = operation == Entry::Destroy || parameter == eagl_gli::framebuffer_swap_signal;
+                        if (!wait && parameter == eagl_gli::iosurface_orientation) {
+                            const auto target = memory.read32(cpu.x[2]);
+                            const auto* image = target ? bound_image(current, *target) : nullptr;
+                            wait = image && image->get() == group.pending_private_target;
+                        }
+                        if (wait && settle_pending_private_draw(group, current, thread)) {
+                            cpu.pc = pc;
+                            return true;
+                        }
+                    }
+                }
+            }
             cpu.x[0] = (gpu_denied && needs_gpu) ? bad_renderer
                 : native(memory, cpu, operation, pid, display, kernel);
         } catch (const std::bad_alloc&) {
@@ -506,8 +535,25 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 cpu.v[0] = { };
             } else {
                 try {
+                    auto& current = context->second;
+                    current.id = context->first;
+                    auto& group = sharegroups_.at(current.sharegroup);
+                    if (!group.pending_private_draws.empty()) {
+                        reap_private(group);
+                        if (!group.pending_private_draws.empty() &&
+                            needs_private_barrier(memory, cpu, current, group, operation) &&
+                            settle_pending_private_draw(group, current, thread, operation == Gl::GetError)) {
+                            cpu.pc = pc;
+                            return true;
+                        }
+                    }
                     const bool publication_barrier = operation == Gl::Finish ||
-                        (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv);
+                        operation == Gl::FinishObjectApple || operation == Gl::FenceSync;
+                    if ((operation == Gl::Flush || operation == Gl::GetError) &&
+                        settle_pending_deferred_flush(context->second, thread)) {
+                        cpu.pc = pc;
+                        return true;
+                    }
                     // Flush reports prior failures without consuming a healthy
                     // CPU publication. Cross-context samplers fence the producer.
                     if ((publication_barrier || operation == Gl::Flush) &&
@@ -536,6 +582,10 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                         return true;
                     }
                     gl(memory, cpu, context->second, operation, thread, display);
+                    if (host_call_ && host_call_->retry_instruction) {
+                        cpu.pc = pc;
+                        return true;
+                    }
                 } catch (const std::bad_alloc&) {
                     set_error(context->second, gles_abi::out_of_memory);
                 } catch (const std::length_error&) {
@@ -568,6 +618,7 @@ bool Arm64HostGles::waiting_for_host(std::uint32_t thread) const
 
 std::vector<std::uint32_t> Arm64HostGles::complete_host_calls()
 {
+    reap_completed_pipelined_work();
     if (!host_call_)
         return { };
     const Arm64Timer continuation { host_call_->phase };
@@ -1192,8 +1243,8 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
 
 void Arm64HostGles::set_error(Context& context, std::uint32_t error)
 {
-    if (context.error == 0)
-        context.error = error;
+    std::uint32_t empty {};
+    context.error->compare_exchange_strong(empty, error);
 }
 
 void Arm64HostGles::report_slot(std::uint32_t pid, std::size_t slot)
@@ -1592,7 +1643,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::GetError:
         if (!publish_context(context, true))
             set_error(context, invalid_operation);
-        cpu.x[0] = std::exchange(context.error, 0);
+        cpu.x[0] = context.error->exchange(0);
         return;
     case Gl::GetString: {
         const auto name = arg(1);

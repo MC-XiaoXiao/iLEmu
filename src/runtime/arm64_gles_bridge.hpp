@@ -38,6 +38,7 @@ namespace runtime_detail {
         void reset(Cpu64&);
         [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
         [[nodiscard]] bool has_pending_host_call() const;
+        [[nodiscard]] bool has_pipelined_work() const;
         [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,

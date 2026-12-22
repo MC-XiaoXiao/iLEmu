@@ -33,7 +33,8 @@ inline std::mutex& lazy_drain_mutex()
     return mutex;
 }
 
-inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& worker,
+inline bool drain_lazy_shared_draw(std::uint64_t sequence, std::uint64_t failed_sequence,
+    GlesProgramWorker& worker,
     GlesRenderTargetKey key, const SurfaceStore::SharedPages& shared,
     std::uint32_t width, std::uint32_t height,
     const SurfacePublicationGate::Publication& authority, bool* cleanup_failed = nullptr,
@@ -44,11 +45,9 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
     const std::lock_guard lock(lazy_drain_mutex());
     if (published_sequence)
         *published_sequence = 0;
-    wait_for_lazy_ticket(*receipt.ticket->completion);
-    const auto status = receipt.settle();
-    const auto discard = [&](std::uint64_t sequence) {
+    const auto discard = [&](std::uint64_t discard_sequence) {
         try {
-            const auto cleanup = worker.enqueue_discard_deferred_cpu(key, sequence);
+            const auto cleanup = worker.enqueue_discard_deferred_cpu(key, discard_sequence);
             if (cleanup) {
                 wait_for_lazy_ticket(*cleanup);
                 if (cleanup->succeeded())
@@ -62,9 +61,8 @@ inline bool drain_lazy_shared_draw(LazyDrawReceipt& receipt, GlesProgramWorker& 
             *cleanup_failed = true;
         return false;
     };
-    if (status == GlesDeferredDrawStatus::Failed)
-        return discard(receipt.ticket->completion->sequence());
-    const auto sequence = receipt.sequence(status);
+    if (failed_sequence)
+        return discard(failed_sequence);
     if (!sequence)
         return true;
 

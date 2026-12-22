@@ -133,6 +133,7 @@ public:
     static constexpr std::size_t maximum_compile_log_bytes = 256U * 1024U;
     struct LinkResult {
         bool linked { };
+        bool deferred_cpu_compatible { };
         std::map<std::string, std::uint32_t, std::less<>> attributes;
         std::string log;
         std::vector<GlesProgramState::ActiveVariable> active_attributes;
@@ -480,11 +481,12 @@ public:
     [[nodiscard]] bool supports_deferred_cpu_draws() const noexcept;
     [[nodiscard]] static bool can_capture_private_target(const PreparedDraw& draw);
     // Capture and publish in one FIFO command. A successful empty frame means
-    // capture was unavailable before drawing, so the caller can retry via CPU.
+    // capture was unavailable. With allow_cpu_fallback the worker has already
+    // drawn and published the CPU pixels, otherwise the caller must retry.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_private_draw(
         const std::shared_ptr<PreparedDraw>& draw,
         std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<HostSurface> surface,
-        std::shared_ptr<void> target_lifetime);
+        std::shared_ptr<void> target_lifetime, bool allow_cpu_fallback = false);
     [[nodiscard]] static std::span<const GlesProgramDraw::ColorOutput>
     color_outputs(const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the

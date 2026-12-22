@@ -912,6 +912,7 @@ namespace {
                     std::move(key), Uniform { location, type });
             }
             program.deferred_cpu_compatible = fetch.sampler.empty() && deferred_fragment_shader(fragment);
+            result.deferred_cpu_compatible = program.deferred_cpu_compatible;
             if (host_es_major_version_ >= 3)
                 reflect_es3(program.object, fragment, result);
             programs_.emplace(name, std::move(program));
@@ -1068,11 +1069,29 @@ namespace {
             std::lock_guard lock { mutex_ };
             // Independent private passes do not consume or replace the
             // pending CPU batch. Only its own key requires deferred ordering.
+            const bool dependent = deferred && previous_sequence && deferred_cpu_ &&
+                deferred_cpu_->target == key;
+            const auto fail_dependent = [&] {
+                if (dependent) {
+                    deferred_cpu_->poisoned = true;
+                    failed_cpu_draw_ = DeferredCpuIdentity { key, sequence };
+                    *deferred = GlesDeferredDrawStatus::Failed;
+                }
+                return false;
+            };
+            if (deferred && failed_cpu_draw_ && failed_cpu_draw_->target == key &&
+                previous_sequence && sequence > failed_cpu_draw_->sequence) {
+                failed_cpu_draw_->sequence = sequence;
+                *deferred = GlesDeferredDrawStatus::Failed;
+                return false;
+            }
             if (failed_cpu_draw_ || (deferred_cpu_ && !deferred && deferred_cpu_->target == key))
                 return false;
+            if (dependent && deferred_cpu_->poisoned)
+                return fail_dependent();
             Binding binding { *this };
             if (!binding)
-                return false;
+                return fail_dependent();
             collect_exports();
             const auto program = programs_.find(draw.program);
             const bool is_clear = deferred && draw.clear_argb.has_value();

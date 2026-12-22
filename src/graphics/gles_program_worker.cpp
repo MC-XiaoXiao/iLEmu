@@ -1132,6 +1132,7 @@ struct GlesProgramWorker::PrivateTarget {
     std::shared_ptr<GlesRenderer> renderer;
     std::shared_ptr<HostSurface> surface;
     std::shared_ptr<void> lifetime;
+    bool allow_cpu_fallback {};
 };
 
 struct GlesProgramWorker::State {
@@ -1675,13 +1676,14 @@ bool GlesProgramWorker::can_capture_private_target(const PreparedDraw& draw)
 
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_private_draw(
     const std::shared_ptr<PreparedDraw>& draw, std::shared_ptr<GlesRenderer> renderer,
-    std::shared_ptr<HostSurface> surface, std::shared_ptr<void> target_lifetime)
+    std::shared_ptr<HostSurface> surface, std::shared_ptr<void> target_lifetime,
+    bool allow_cpu_fallback)
 {
     if (!can_capture_private_target(*draw) || !renderer || !surface || !target_lifetime ||
         surface->key() != draw->packet->target || !shares_target_with(*renderer))
         throw std::invalid_argument { "invalid private GLES target preparation" };
     return enqueue_draw_impl(draw, DrawOutput::CpuFrame,
-        { std::move(renderer), std::move(surface), std::move(target_lifetime) });
+        { std::move(renderer), std::move(surface), std::move(target_lifetime), allow_cpu_fallback });
 }
 
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
@@ -1724,8 +1726,24 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                     } catch (...) {
                         // No shader draw ran. Let the caller try the CPU path.
                     }
-                    if (!packet->shared_target)
+                    if (!packet->shared_target) {
+                        if (!target.allow_cpu_fallback)
+                            return true;
+                        // No later command may see the target between capture
+                        // failure and publication of the replacement pixels.
+                        DisplayFrame input, output;
+                        const auto width = packet->frame.width;
+                        const auto height = packet->frame.height;
+                        const auto pixels = std::size_t { width } * height;
+                        if (!target.renderer->read_surface(*target.surface, input) ||
+                            input.width != width || input.height != height || input.pixels.size() != pixels ||
+                            !renderer.draw(input, packet->target, packet->draw, packet->mode, packet->raster) ||
+                            !renderer.readback(output, packet->target) || output.host_surface ||
+                            output.width != width || output.height != height || output.pixels.size() != pixels)
+                            return false;
+                        target.surface->replace_cpu(std::move(output.pixels));
                         return true;
+                    }
                 }
                 const auto& input = packet->input_frame();
                 bool drawn;

@@ -152,6 +152,8 @@ void check_dispatch_and_reentry()
         Jit* nested {};
         bool shared = true;
         unsigned last_svc {};
+        bool halt_translation {};
+        unsigned reads {}, halt_read {};
         std::uint64_t ticks = 100;
         std::uint32_t instruction = svc7;
 
@@ -161,6 +163,15 @@ void check_dispatch_and_reentry()
         }
         std::optional<std::uint32_t> MemoryReadCode(VAddr pc) override
         {
+            if (pc == base - 16)
+                return 0xb9400001; // ldr w1, [x0]
+            if (pc == base - 12)
+                return 0x14000017; // b base + 80
+            if (pc == base + 80) {
+                if (halt_translation)
+                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+                return 0x17ffffe8; // b base - 16
+            }
             if (pc == base - 4)
                 return 0x94000011; // bl base + 64, returning to shared code at base
             if (pc == base + 64)
@@ -194,7 +205,12 @@ void check_dispatch_and_reentry()
         }
         std::uint8_t MemoryRead8(VAddr) override { std::abort(); }
         std::uint16_t MemoryRead16(VAddr) override { std::abort(); }
-        std::uint32_t MemoryRead32(VAddr) override { std::abort(); }
+        std::uint32_t MemoryRead32(VAddr) override
+        {
+            if (++reads == halt_read)
+                jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+            return 0;
+        }
         std::uint64_t MemoryRead64(VAddr) override { std::abort(); }
         Vector MemoryRead128(VAddr) override { std::abort(); }
         void MemoryWrite8(VAddr, std::uint8_t) override { std::abort(); }
@@ -209,6 +225,26 @@ void check_dispatch_and_reentry()
         std::uint64_t GetCNTPCT() override { return 0; }
     } outer, inner;
     check_fast_terminal(outer);
+    {
+        Probe probe;
+        probe.slab = std::make_shared<SharedImmutableCodeSlab>();
+        assert(probe.slab->RegisterDomain(1, base, base + page));
+        UserConfig options {};
+        options.callbacks = &probe;
+        options.shared_slab = probe.slab;
+        Jit machine(options);
+        probe.jit = &machine;
+        probe.halt_translation = true;
+        machine.SetPC(base - 16);
+        assert(machine.Run() == Dynarmic::HaltReason::UserDefined2);
+        assert(machine.GetPC() == base + 80 && probe.reads == 1);
+        // Warm both edges, then halt inside the private block while its
+        // cycle budget is still positive. The shared branch must not run.
+        probe.halt_translation = false;
+        probe.halt_read = 5;
+        assert(machine.Run() == Dynarmic::HaltReason::UserDefined2);
+        assert(machine.GetPC() == base + 80 && probe.reads == 5);
+    }
     for (bool cycles : { true, false }) {
         Probe probe;
         probe.slab = std::make_shared<SharedImmutableCodeSlab>();
