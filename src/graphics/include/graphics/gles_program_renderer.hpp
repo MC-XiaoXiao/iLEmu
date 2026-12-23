@@ -108,6 +108,9 @@ struct GlesProgramDraw : GlesFragmentState {
     std::vector<std::uint32_t> indices_u32;
     std::uint32_t instance_count { 1 };
     const GlesProgramState::Program* state { };
+    // Only serial publishers that invalidate on every uniform mutation may
+    // reuse the worker's immutable uniform snapshots.
+    bool cache_uniforms {};
     bool stencil_attachment { };
     bool depth_test { };
     bool depth_write { true };
@@ -354,6 +357,8 @@ private:
 [[nodiscard]] std::shared_ptr<void> reserve_gles_host_preparation(
     std::size_t payload_bytes);
 [[nodiscard]] std::uint64_t gles_completion_generation();
+// A session-side pipeline credit or a reserved swap became available.
+void notify_gles_capacity_available();
 void set_gles_completion_wake(std::function<void()> wake);
 // Physical input can interrupt a serial JIT ticket without publishing a
 // spurious graphics completion. The predicate must only read atomics.
@@ -413,6 +418,7 @@ public:
     enqueue_precision(std::uint32_t shader_type, std::uint32_t precision_type,
         std::uint32_t priority = 1U);
     void record_program(std::uint32_t program, bool present);
+    void invalidate_uniforms(std::uint32_t program);
     ~GlesProgramWorker();
     [[nodiscard]] bool contains(std::uint32_t program) const;
     class PreparedDraw;
@@ -487,11 +493,14 @@ public:
         GlesSamplerState sampler, const GlesProgramWorker& producer,
         GlesRenderTargetKey key, std::uint64_t sequence, std::uint32_t width,
         std::uint32_t height, bool inverted) const;
-    // Deferred drains serialize access to the emergency credit.
+    // Blocking drains serialize access to the emergency credit. Speculative
+    // swap readbacks use ordinary bounded result credits and may decline.
+    enum class ReadbackCredit { Emergency, Ordinary };
     // Results own pixels in completion->frame and their CPU rectangle in value.
     [[nodiscard]] std::shared_ptr<GlesValueResult<HostRectangle>>
     enqueue_deferred_cpu_readback(GlesRenderTargetKey target, std::uint64_t sequence,
-        std::uint32_t width, std::uint32_t height);
+        std::uint32_t width, std::uint32_t height,
+        ReadbackCredit credit = ReadbackCredit::Emergency);
     // Releases a failed or abandoned native attachment on the ordered FIFO.
     // Uses an independent zero-byte emergency FIFO credit.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_discard_deferred_cpu(

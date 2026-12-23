@@ -1099,29 +1099,28 @@ XnuPreemption XnuScheduler::preemption_for(
         return observe(XnuPreemption::None);
     }
 
-    const auto candidate_thread = peek_next_for_processor(processor);
-    if (!candidate_thread)
+    const auto* queue = selected_run_queue(processor);
+    if (!queue)
         return observe(XnuPreemption::None);
 
-    const auto candidate = threads_.find(*candidate_thread);
-    if (candidate == threads_.end())
-        return observe(XnuPreemption::None);
-    const auto candidate_priority = candidate->second.info.scheduled_priority;
+    // The selected queue already holds the authoritative thread record.
+    const auto& candidate = peek_highest(*queue).info;
+    const auto candidate_priority = candidate.scheduled_priority;
     const auto current_priority = current->second.info.scheduled_priority;
     const auto first_timeslice = current->second.info.remaining_quantum != 0;
     bool preempt = first_timeslice ? candidate_priority > current_priority
                                    : candidate_priority >= current_priority;
     if (!preempt &&
         candidate_priority >= xnu::scheduler::realtime_queue_priority &&
-        current->second.info.realtime && candidate->second.info.realtime &&
-        candidate->second.info.realtime_deadline <
+        current->second.info.realtime && candidate.realtime &&
+        candidate.realtime_deadline <
             current->second.info.realtime_deadline) {
         preempt = true;
     }
     if (!preempt)
         return observe(XnuPreemption::None);
     return observe(
-        !candidate->second.info.timeshare &&
+        !candidate.timeshare &&
                 candidate_priority >= xnu::scheduler::preempt_priority
             ? XnuPreemption::Urgent
             : XnuPreemption::Preempt);

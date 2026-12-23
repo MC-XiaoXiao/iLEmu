@@ -426,12 +426,13 @@ private:
     [[nodiscard]] std::optional<KqueueStat> kqueue_stat(
         int fd, std::uint64_t now, std::uint32_t frequency);
     struct KqueueScan;
+    struct KqueueProbe;
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
         std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
         bool peek = false, std::uint32_t slot = 0);
     ReturnValue scan_kevents(Kqueue& queue, std::uint64_t address,
         std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
-        bool peek, std::uint32_t slot, KqueueScan& scan);
+        bool peek, std::uint32_t slot, KqueueScan& scan, KqueueProbe probe);
     static constexpr int maximum_file_descriptors = 1024;
     enum class SelectInterest : std::size_t { Read, Write, Exception };
     struct SelectWait {

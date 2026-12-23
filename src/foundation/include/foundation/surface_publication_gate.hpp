@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +78,19 @@ public:
             std::exchange(gate_, nullptr)->accept_enqueue(std::move(drain), replacement);
         }
 
+        // The FIFO now owns a readback of the inherited attachment. Keep
+        // its original drain for the first CPU observer, but admit neither
+        // a successor draw nor a texture lease on the retiring sequence.
+        void seal_for_readback()
+        {
+            auto* gate = std::exchange(gate_, nullptr);
+            {
+                const std::lock_guard lock(gate->mutex_);
+                gate->state_ = inherited_ ? State::Readback : State::Failed;
+            }
+            gate->changed_.notify_all();
+        }
+
     private:
         friend class SurfacePublicationGate;
         explicit Draw(SurfacePublicationGate* gate, bool inherited = false)
@@ -94,7 +108,7 @@ public:
     {
         const std::lock_guard lock(mutex_);
         const bool inherited = state_ == State::Pending;
-        if (active_cpu_ || (state_ != State::Clean && !inherited) ||
+        if (active_cpu_ || swap_reserved_ || (state_ != State::Clean && !inherited) ||
             (inherited ? key != key_ : !valid_baseline())) {
             return Draw(nullptr);
         }
@@ -108,7 +122,57 @@ public:
     [[nodiscard]] bool pending_for(Key key)
     {
         const std::lock_guard lock(mutex_);
-        return state_ == State::Pending && key_ == key;
+        return !swap_reserved_ && state_ == State::Pending && key_ == key;
+    }
+
+    // A swap spans producer completion, CPU publication and the Mach
+    // signal. CPU observers can still claim the original drain throughout.
+    [[nodiscard]] bool reserve_swap(Key key)
+    {
+        const std::lock_guard lock(mutex_);
+        if (swap_reserved_ || key != key_ ||
+            (state_ != State::Pending && state_ != State::Draining && state_ != State::Clean))
+            return false;
+        swap_reserved_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] Draw try_begin_swap_readback(Key key)
+    {
+        const std::lock_guard lock(mutex_);
+        if (!swap_reserved_ || state_ != State::Pending || key != key_)
+            return Draw(nullptr);
+        state_ = State::Enqueuing;
+        return Draw(this, true);
+    }
+
+    [[nodiscard]] bool swap_blocks_writer()
+    {
+        if (!swap_reserved_.load(std::memory_order_acquire))
+            return false;
+        const std::lock_guard lock(mutex_);
+        if (swap_reserved_)
+            swap_contended_ = true;
+        return swap_contended_;
+    }
+
+    [[nodiscard]] bool release_swap()
+    {
+        const std::lock_guard lock(mutex_);
+        swap_reserved_.store(false, std::memory_order_release);
+        return std::exchange(swap_contended_, false);
+    }
+
+    [[nodiscard]] bool failed()
+    {
+        const std::lock_guard lock(mutex_);
+        return state_ == State::Failed;
+    }
+
+    [[nodiscard]] bool draining()
+    {
+        const std::lock_guard lock(mutex_);
+        return state_ == State::Draining;
     }
 
     // A CPU observer must hold no physical page locks. It holds its access pin
@@ -144,7 +208,7 @@ public:
     }
 
 private:
-    enum class State { Clean, Enqueuing, Pending, Draining, Failed };
+    enum class State { Clean, Enqueuing, Pending, Readback, Draining, Failed };
 
     void accept_enqueue(Drain drain, std::optional<Key> replacement)
     {
@@ -184,6 +248,8 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     State state_ { State::Clean };
+    std::atomic<bool> swap_reserved_ {};
+    bool swap_contended_ {};
     std::size_t active_cpu_ {};
     Key key_ {};
     Drain pending_;

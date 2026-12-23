@@ -257,27 +257,33 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
         return word;
     }
 
-    if (!memory_.copy_out_locked(address,
-            std::as_writable_bytes(std::span { &word, 1 }),
-            MemoryPermission::Execute))
+    // An aligned instruction always fits in one guest page. Use the same
+    // permission, gate and verification checks as copy_out_locked, keeping
+    // the resolved node for the cache decision instead of looking it up again.
+    const auto region = memory_.mappings_->map.region_summary_at(base);
+    if (!region || region->end - base < page_size ||
+        !has_permission(region->permissions, MemoryPermission::Execute)) {
+        if (auto* events = TaskVmEvents::current())
+            events->fault();
         return std::nullopt;
-    if (same_page)
+    }
+    const auto shared_lock = memory_.lock_shared_pages();
+    auto* shared = memory_.shared_pages_locked(base);
+    const auto* resolved = memory_.find_or_fault_page_locked(base,
+        shared ? shared->resident : memory_.mappings_->pages);
+    if (!AddressSpace64::read_page_locked(resolved, offset,
+            std::as_writable_bytes(std::span { &word, 1 }), memory_.verified_execution_required_))
+        return std::nullopt;
+    if (same_page || shared || !resolved || region->purgable || region->permissions != rx)
         return word;
 
-    const auto& pages_map = memory_.mappings_->pages;
-    const auto entry = memory_.mappings_->local_page_lower_bound(base);
-    if (entry == pages_map.end() || entry->first != base)
-        return word;
-    const auto& page = entry->second;
+    const auto& page = *resolved;
     if (page.may_have_external_writers() ||
         page.backing->shared_write_tracking_enabled() ||
         (!page.file_cached && page.backing.use_count() != 1) ||
         !page.backing->verified_code(offset, sizeof(word)))
         return word;
-    const auto region = memory_.mappings_->map.region_summary_at(base);
-    if (region && region->address <= base && region->end - base >= page_size &&
-        !region->purgable && region->permissions == rx)
-        code = { base, page.backing.get() };
+    code = { base, page.backing.get() };
     return word;
 }
 
@@ -328,7 +334,8 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     auto* shared = memory_.shared_pages_locked(base);
     auto& resident = shared ? shared->resident : memory_.mappings_->pages;
     const auto before = memory_.mappings_->read_page_table_generation;
-    const auto* page = memory_.find_or_fault_page_locked(base, resident);
+    bool anonymous_hole = false;
+    const auto* page = memory_.find_or_fault_page_locked(base, resident, nullptr, &anonymous_hole);
     if (serial_ && region->purgable && !shared && page && !page->file_cached &&
         page->backing.use_count() == 1 && !page->backing->file_backed() &&
         !page->backing->surface_publication_gate()) {
@@ -340,8 +347,7 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     }
     if (!page) {
         // File growth can make a beyond-EOF hole readable without remapping.
-        if (tables_ && index < pages && serial_ && !shared &&
-            memory_.mappings_->file_mapping_at(base) == memory_.mappings_->files.end()) {
+        if (tables_ && index < pages && serial_ && !shared && anonymous_hole) {
             alignas(4096) static const std::array<std::byte, page_size> zero_page {};
             const auto bias = reinterpret_cast<std::uintptr_t>(zero_page.data()) -
                 (absolute_offset_page_table ? base : 0);
@@ -402,16 +408,9 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     const auto before = memory_.mappings_->read_page_table_generation;
     bool faulted = false;
     auto* page = memory_.find_or_fault_page_locked(base, pages_map, &faulted);
-    if (!memory_.write_page_locked(address, bytes, pages_map, page, faulted, true))
+    page = memory_.write_page_locked(address, bytes, pages_map, page, faulted, true);
+    if (!page)
         return false;
-    if (!page) {
-        const auto entry = &pages_map == &memory_.mappings_->pages
-            ? memory_.mappings_->local_page_lower_bound(base)
-            : pages_map.find(base);
-        if (entry == pages_map.end() || entry->first != base)
-            return false;
-        page = &entry->second;
-    }
     if ((shared && shared->executable) || has_permission(region->permissions, MemoryPermission::Execute))
         memory_.finish_write_locked(address, address + bytes.size(), shared && shared->executable);
     // Only acknowledge this store's invalidation if no earlier operation

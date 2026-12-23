@@ -66,8 +66,12 @@ struct Arm64PerfDetail {
     Calls other {};
     std::uint64_t no_svc {}, gl_exits {}, limit_exits {}, guard_exits {};
     std::uint64_t guard_wake {}, guard_stop {}, guard_graphics {}, guard_preemption {}, guard_deadline {};
+    std::uint64_t guard_graphics_filtered {};
     std::uint64_t budget_continuations {}, budget_guard_exits {}, budget_yields {}, hle_declines {};
     std::uint64_t shared_clears {};
+    std::uint64_t draw_private {}, draw_deferred {}, draw_admission_waits {};
+    std::uint64_t draw_confirmation_waits {}, draw_ordinary_waits {}, draw_producer_waits {};
+    std::uint64_t swap_readbacks {}, swap_waits {};
 
     void syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local);
     void hle_call(std::uint64_t pc, bool local);

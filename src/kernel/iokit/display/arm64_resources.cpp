@@ -901,6 +901,17 @@ void Arm64DisplayResources::cancel_queued_swaps(std::uint32_t connection)
     }
 }
 
+bool Arm64DisplayResources::cancel_queued_swap(std::uint32_t token, std::uint32_t layer)
+{
+    const auto swap = std::ranges::find(queued_swaps_, token, &Swap::token);
+    if (swap == queued_swaps_.end() || layer >= swap->layers.size() ||
+        !(swap->enabled & ~swap->completed & (1U << layer)))
+        return false;
+    queued_swaps_.erase(swap);
+    static_cast<void>(present_ready_swaps());
+    return true;
+}
+
 std::uint32_t Arm64DisplayResources::present_ready_swaps()
 {
     auto status = abi::success;
@@ -934,7 +945,23 @@ try
     for (const auto& layer : layers) {
         if (!layer.surface)
             continue;
-        auto source = SurfaceStore::read_shared_argb(*layer.surface);
+        // A full deferred publication already owns the exact CPU-oriented
+        // pixels. Pin *before* consulting its generation: an outstanding GPU
+        // draw has not changed the CPU version yet. Give the compositor its
+        // own mutable copy (it may replace alpha or move the whole layer).
+        std::optional<std::vector<std::uint32_t>> source;
+        if (auto* gate = SurfaceStore::shared_page_publication_gate(*layer.surface)) {
+            auto pin = gate->cpu_access();
+            if (!pin)
+                return abi::ipc_error;
+            const auto* tracker = SurfaceStore::shared_page_tracker(*layer.surface);
+            if (const auto generation = tracker->generation()) {
+                if (auto frame = SurfaceStore::find_published_argb_frame(*layer.surface, *generation))
+                    source.emplace(frame->pixels);
+            }
+        }
+        if (!source)
+            source = SurfaceStore::read_shared_argb(*layer.surface);
         if (!source)
             return abi::ipc_error;
         const auto& backing = layer.surface->mapping.metadata;

@@ -21,10 +21,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <set>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ilemu {
 class AddressSpace64;
@@ -44,8 +46,11 @@ namespace runtime_detail {
 
 class Arm64HostGles {
 public:
+    Arm64HostGles() = default;
+    explicit Arm64HostGles(std::pmr::memory_resource& result_storage) : swap_results_(&result_storage) {}
     ~Arm64HostGles();
     [[nodiscard]] static bool drain_lazy_shared();
+    void finish_swap_on_teardown();
     using Functions = EaglContextFirstArm64Profile::Functions;
     static constexpr std::array<std::string_view, 14> base_gl_symbols { "_glClear",
         "_glClearColor", "_glBindFramebuffer", "_glBindRenderbuffer",
@@ -97,6 +102,10 @@ public:
         return host_call_ ? host_call_->deadline : std::chrono::steady_clock::time_point::max();
     }
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
+    [[nodiscard]] bool host_call_may_progress() const
+    {
+        return host_call_ && (!host_call_->blocked_on || host_call_->blocked_on->ready());
+    }
     [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts(Cpu64* cpu = nullptr) const;
     [[nodiscard]] std::uint64_t gateway() const { return gateway_; }
@@ -205,6 +214,26 @@ private:
         std::uint32_t context_references { }, external_references { };
         std::uint32_t next_renderbuffer { 1 }, next_texture { 1 };
         GlesProgramState programs;
+        // Cache only locations. Values, texture bindings and vertex data
+        // still come from the issuing context at draw time.
+        struct DrawLayout {
+            struct Sampler {
+                std::uint32_t type, size;
+                std::optional<std::int32_t> location;
+            };
+            std::uint32_t name {};
+            std::size_t locations {};
+            std::vector<Sampler> samplers;
+            std::vector<std::uint32_t> attributes;
+        };
+        std::array<DrawLayout, 8> layouts;
+        const DrawLayout& draw_layout(std::uint32_t name, const GlesProgramState::Program&);
+        void forget_layout(std::uint32_t name)
+        {
+            auto& layout = layouts[name % layouts.size()];
+            if (layout.name == name)
+                layout = {};
+        }
         // Staging preserves the previous value on a partial guest read.
         std::vector<float> uniform_scratch;
         GlesResourceStore sampled_textures;
@@ -249,6 +278,7 @@ private:
         // Only the session assigns sequence numbers. A worker or observer
         // receives the submission order, never a reference to the counter.
         std::shared_ptr<const GlesWorkCompletion> server_wait;
+        std::weak_ptr<Storage> last_shared_write;
         std::uint64_t next_error_sequence { 1 };
         std::shared_ptr<ErrorState> error { std::make_shared<ErrorState>() };
         float clear_depth { 1.0F };
@@ -272,9 +302,12 @@ private:
         bool retry_instruction {};
         std::uint8_t operation { gl_count };
         std::chrono::steady_clock::time_point deadline { std::chrono::steady_clock::time_point::max() };
+        // Only set for a necessary, exact FIFO prerequisite. Admission,
+        // timed waits and multi-source waits must remain independently pollable.
+        std::shared_ptr<const GlesWorkCompletion> blocked_on {};
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
-        std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
+        std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*, std::uint32_t thread);
     [[nodiscard]] std::uint32_t choose_pixel_format(AddressSpace64&,
         std::uint64_t output, std::uint64_t attributes, std::uint32_t pid);
     [[nodiscard]] std::uint32_t create_context(AddressSpace64&,
@@ -297,6 +330,7 @@ private:
         Arm64DisplayResources&);
     [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);
     void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
+    [[nodiscard]] bool continuation_ready(const std::shared_ptr<GlesWorkResult>& result);
     void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread,
         Arm64DisplayResources&);
     [[nodiscard]] std::optional<std::uint32_t> bitmap_row_bytes(
@@ -334,12 +368,43 @@ private:
     static bool set_image_orientation(const std::shared_ptr<Storage>&, bool inverted);
     static bool publish_image(const std::shared_ptr<Storage>&);
     static bool publish_context(const Context&, bool failed_only = false);
+    struct SwapPublication {
+        std::shared_ptr<LazySharedBatch> producer;
+        bool reserved {};
+        SwapPublication() = default;
+        SwapPublication(const SwapPublication&) = delete;
+        ~SwapPublication();
+        void reserve(const Context&);
+        [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> pending();
+        [[nodiscard]] bool publish(const Context&) const;
+    };
+    struct SwapInvocation {
+        std::uint32_t thread;
+        std::uint64_t pc, sp, link, context, arguments;
+        bool operator==(const SwapInvocation&) const = default;
+    };
+    struct SwapResult {
+        SwapInvocation invocation;
+        std::uint32_t status;
+    };
+    struct PendingSwap {
+        SwapInvocation invocation;
+        Context& context;
+        KernelSharedState& kernel;
+        std::array<std::uint32_t, 3> words;
+        SwapPublication publication {};
+    };
+    [[nodiscard]] static SwapInvocation swap_invocation(const Arm64State&, std::uint32_t thread);
+    [[nodiscard]] std::uint32_t start_swap(AddressSpace64&, Context&, const Arm64State&,
+        std::uint32_t thread, KernelSharedState*);
+    [[nodiscard]] std::uint32_t finish_swap(bool teardown);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
     static void set_error(Context&, std::uint32_t);
     static void record_gpu_failure(Context&, std::uint32_t error = gles_abi::invalid_operation);
     bool wait_before_cpu_access(Context&, std::uint32_t thread);
+    bool wait_before_surface_write(Context&, std::uint32_t thread, const std::shared_ptr<Storage>&);
     void report_slot(std::uint32_t pid, std::size_t slot);
     void report_entry(std::uint32_t pid, Entry, std::uint64_t result,
         std::uint32_t parameter);
@@ -360,6 +425,10 @@ private:
     Arm64Phase dispatch_phase_ { Arm64Phase::OtherGl };
     std::set<std::uint32_t> host_waiters_;
     std::map<std::uint32_t, std::shared_ptr<SyncWaitResult>> sync_waits_;
+    // Normally a single return, reused every frame. A signal handler or
+    // another guest thread can finish a nested call before it is consumed.
+    std::pmr::vector<SwapResult> swap_results_;
+    std::optional<PendingSwap> pending_swap_;
     std::uint64_t next_sync_name_ { 1 };
     // Keep this task on completion polling without parking a guest thread.
     std::optional<std::weak_ptr<const GlesWorkCompletion>> pipeline_tail_;

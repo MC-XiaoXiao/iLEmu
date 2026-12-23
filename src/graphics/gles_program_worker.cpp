@@ -728,6 +728,13 @@ namespace {
         return true;
     }
 
+    constexpr std::size_t uniform_cache_limit = 64 * 1024;
+    struct UniformSnapshot {
+        std::uint32_t name {};
+        std::size_t bytes {};
+        std::shared_ptr<const GlesProgramState::Program> program;
+    };
+
     struct DrawPacket {
         std::shared_ptr<PayloadCredit> credit;
         DisplayFrame frame;
@@ -740,7 +747,7 @@ namespace {
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
         std::shared_ptr<const CameraScanout> camera;
-        GlesProgramState::Program program;
+        std::shared_ptr<const GlesProgramState::Program> frozen_uniforms;
         GlesRasterState raster;
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
@@ -751,6 +758,12 @@ namespace {
         {
             return retained_frame ? *retained_frame : frame;
         }
+    };
+
+    // Keep uncached draws in one allocation. Clear packets and cached
+    // programs do not need to construct a second, empty program object.
+    struct DrawWithProgram final : DrawPacket {
+        GlesProgramState::Program program;
     };
 
     std::shared_ptr<GlesProgramTarget> capture_shared_program_target(
@@ -774,7 +787,7 @@ namespace {
     // the bounded queued/running set; neither can grow without a fixed limit.
     std::size_t payload_bytes(const DisplayFrame& frame,
         const GlesProgramDraw& draw, const GlesRasterState& raster,
-        bool read_target)
+        bool read_target, const UniformSnapshot* cached, std::size_t& uniform_bytes)
     {
         std::size_t bytes = sizeof(DrawPacket);
         const auto add = [&](std::size_t size, std::size_t count = 1) {
@@ -816,7 +829,12 @@ namespace {
             add(1, buffer.data.size());
             add(1, buffer.block.size());
         }
-        if (draw.state) {
+        if (cached && cached->name == draw.program && cached->program) {
+            uniform_bytes = cached->bytes;
+            add(1, uniform_bytes);
+        } else if (draw.state && !draw.state->uniforms.empty()) {
+            const auto before = bytes;
+            add(sizeof(GlesProgramState::Program) + 2 * sizeof(void*));
             for (const auto& [location, uniform] : draw.state->uniforms) {
                 static_cast<void>(location);
                 add(sizeof(uniform) + 4 * sizeof(void*));
@@ -825,6 +843,7 @@ namespace {
                 add(sizeof(std::int32_t), uniform.integers.size());
                 add(sizeof(std::uint32_t), uniform.unsigned_values.size());
             }
+            uniform_bytes = bytes - before;
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
@@ -836,9 +855,31 @@ namespace {
         GlesRenderTargetKey target, const GlesProgramDraw& draw,
         std::uint32_t mode, const GlesRasterState& raster,
         std::shared_ptr<PayloadCredit> credit, const SurfaceStore& surfaces,
-        bool native_display_input, bool copy_pixels)
+        bool native_display_input, bool copy_pixels,
+        UniformSnapshot* cached, std::size_t uniform_bytes)
     {
-        auto packet = std::make_shared<DrawPacket>();
+        // Preparation has consumed attributes/link metadata. Execution uses
+        // only uniform values; never copy declarations or guest object stores.
+        static const GlesProgramState::Program empty;
+        const auto* uniforms = &empty;
+        std::shared_ptr<DrawPacket> packet;
+        if (!uniform_bytes) {
+            packet = std::make_shared<DrawPacket>();
+        } else if (cached && uniform_bytes <= uniform_cache_limit) {
+            packet = std::make_shared<DrawPacket>();
+            if (cached->name != draw.program || !cached->program) {
+                auto frozen = std::make_shared<GlesProgramState::Program>();
+                frozen->uniforms = draw.state->uniforms;
+                *cached = { draw.program, uniform_bytes, std::move(frozen) };
+            }
+            packet->frozen_uniforms = cached->program;
+            uniforms = packet->frozen_uniforms.get();
+        } else {
+            auto owned = std::make_shared<DrawWithProgram>();
+            owned->program.uniforms = draw.state->uniforms;
+            uniforms = &owned->program;
+            packet = std::move(owned);
+        }
         packet->credit = std::move(credit);
         // EGL consumes owned CPU pixels. Its input preparation reads a native
         // display source or target before draw admission, without guest readers.
@@ -864,11 +905,7 @@ namespace {
                 attribute.buffer = attribute.client;
             }
         }
-        // Preparation has consumed attributes/link metadata. Execution uses
-        // only uniform values; never copy declarations or guest object stores.
-        if (draw.state)
-            packet->program.uniforms = draw.state->uniforms;
-        packet->draw.state = &packet->program;
+        packet->draw.state = uniforms;
         packet->raster = raster;
         if (raster.resources)
             packet->textures = GlesPreparedTextures { *raster.resources,
@@ -948,6 +985,10 @@ bool GlesRendererOwner::retirement_pending()
 std::uint64_t gles_completion_generation()
 {
     return completion_generation.load(std::memory_order_acquire);
+}
+void notify_gles_capacity_available()
+{
+    notify_completion();
 }
 void set_gles_completion_wake(std::function<void()> wake)
 {
@@ -1142,6 +1183,9 @@ struct GlesProgramWorker::State {
     GlesProgramTarget::Identity target;
     bool published { }, initialized { };
     std::set<std::uint32_t> linked;
+    // Direct-mapped and bounded independently of the number of programs.
+    // Every packet is still charged its full logical uniform payload.
+    std::array<UniformSnapshot, 8> uniform_cache {};
     struct Pending {
         std::uint64_t sequence;
         std::size_t issuer;
@@ -1365,10 +1409,18 @@ GlesProgramWorker::enqueue_precision(
 
 void GlesProgramWorker::record_program(std::uint32_t program, bool present)
 {
+    invalidate_uniforms(program);
     if (present)
         state_->linked.insert(program);
     else
         state_->linked.erase(program);
+}
+
+void GlesProgramWorker::invalidate_uniforms(std::uint32_t program)
+{
+    auto& slot = state_->uniform_cache[program % state_->uniform_cache.size()];
+    if (slot.name == program)
+        slot = {};
 }
 
 GlesProgramWorker::~GlesProgramWorker()
@@ -1455,7 +1507,10 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
 {
     if (!draw.state && !draw.clear_argb)
         throw std::invalid_argument { "GLES draw has no uniform state" };
-    bytes = payload_bytes(frame, draw, raster, read_target);
+    auto* cached = draw.cache_uniforms && draw.state
+        ? &state_->uniform_cache[draw.program % state_->uniform_cache.size()] : nullptr;
+    std::size_t uniform_bytes {};
+    bytes = payload_bytes(frame, draw, raster, read_target, cached, uniform_bytes);
     auto credit = state_->executor->reserve_preparation(bytes);
     if (!credit)
         return { };
@@ -1468,7 +1523,7 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     prepared->packet = snapshot(
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface,
-        !owned_pixels && !retained_frame);
+        !owned_pixels && !retained_frame, cached, uniform_bytes);
     prepared->packet->owned_cpu_input = owned_pixels || retained_frame;
     prepared->packet->previous_sequence = previous_sequence;
     if (owned_pixels)
@@ -1681,7 +1736,7 @@ GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>
 
 std::shared_ptr<GlesValueResult<HostRectangle>>
 GlesProgramWorker::enqueue_deferred_cpu_readback(GlesRenderTargetKey target,
-    std::uint64_t sequence, std::uint32_t width, std::uint32_t height)
+    std::uint64_t sequence, std::uint32_t width, std::uint32_t height, ReadbackCredit credit)
 {
     const auto pixels = std::uint64_t { width } * height;
     if (!sequence || !pixels || pixels > payload_limit / sizeof(std::uint32_t))
@@ -1692,7 +1747,8 @@ GlesProgramWorker::enqueue_deferred_cpu_readback(GlesRenderTargetKey target,
         [backend = state_->backend, target, sequence, result](DisplayFrame& frame) {
             auto* renderer = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
             return renderer && renderer->readback_deferred_cpu(frame, target, sequence, result->value);
-        }, 0, { }, { }, { }, nullptr, ProgramExecutor::Emergency::DeferredReadback);
+        }, 0, { }, { }, { }, nullptr, credit == ReadbackCredit::Emergency
+            ? ProgramExecutor::Emergency::DeferredReadback : ProgramExecutor::Emergency::None);
     if (!result->completion)
         return { };
     return result;

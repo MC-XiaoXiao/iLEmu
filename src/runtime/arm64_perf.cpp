@@ -75,6 +75,10 @@ void Arm64PerfWindow::accumulate(bool active)
         sum.events.cache_clears += current_.events.cache_clears;
         sum.events.generation_clears += current_.events.generation_clears;
         sum.events.journal_overflows += current_.events.journal_overflows;
+        sum.events.shared_code_syncs += current_.events.shared_code_syncs;
+        sum.events.shared_coverage_clears += current_.events.shared_coverage_clears;
+        sum.events.image_clears += current_.events.image_clears;
+        sum.events.verification_clears += current_.events.verification_clears;
         sum.events.guest_icache_clears += current_.events.guest_icache_clears;
         sum.events.private_capacity_clears += current_.events.private_capacity_clears;
         sum.events.initial_code_syncs += current_.events.initial_code_syncs;
@@ -163,6 +167,10 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " jit_clear_requests=" << total_.events.cache_clears
         << " jit_generation_clears=" << total_.events.generation_clears
         << " jit_journal_overflows=" << total_.events.journal_overflows
+        << " jit_shared_code_syncs=" << total_.events.shared_code_syncs
+        << " jit_shared_coverage_clears=" << total_.events.shared_coverage_clears
+        << " jit_image_clears=" << total_.events.image_clears
+        << " jit_verification_clears=" << total_.events.verification_clears
         << " jit_guest_icache_clears=" << total_.events.guest_icache_clears
         << " jit_private_capacity=" << total_.events.private_capacity_clears
         << " jit_shared_capacity=" << detail_.shared_clears
@@ -174,9 +182,16 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " guard_wake=" << detail_.guard_wake << " guard_stop=" << detail_.guard_stop
         << " guard_graphics=" << detail_.guard_graphics << " guard_preemption=" << detail_.guard_preemption
         << " guard_deadline=" << detail_.guard_deadline
+        << " guard_graphics_filtered=" << detail_.guard_graphics_filtered
         << " budget_guard_exits=" << detail_.budget_guard_exits
         << " budget_yields=" << detail_.budget_yields
-        << " budget_continuations=" << detail_.budget_continuations << " hle_declines=" << detail_.hle_declines;
+        << " budget_continuations=" << detail_.budget_continuations << " hle_declines=" << detail_.hle_declines
+        << " draw_private=" << detail_.draw_private << " draw_deferred=" << detail_.draw_deferred
+        << " draw_admission_waits=" << detail_.draw_admission_waits
+        << " draw_confirmation_waits=" << detail_.draw_confirmation_waits
+        << " draw_ordinary_waits=" << detail_.draw_ordinary_waits
+        << " draw_producer_waits=" << detail_.draw_producer_waits
+        << " swap_readbacks=" << detail_.swap_readbacks << " swap_waits=" << detail_.swap_waits;
     constexpr std::array names { "unattributed", "cpu_exec", "svc_kernel", "poll",
         "present", "idle_wait", "draw", "readback_sync", "tex_upload",
         "shader_compile", "flush_swap", "other_gles" };

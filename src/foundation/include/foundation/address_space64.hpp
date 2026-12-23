@@ -320,7 +320,16 @@ private:
         std::shared_ptr<std::mutex> fork_mutex;
         // vfork facades share the whole map and serialize metadata/bytes here.
         std::unique_ptr<std::mutex> vfork_mutex;
-        bool has_shared_executable_pages {};
+        // Conservative union of virtual ranges that may see writes from
+        // another map. Rebuild on demand after executable mappings shrink,
+        // including recovery from a previously unrepresentable union.
+        std::array<ExecutableRange, 16> shared_code {};
+        std::size_t shared_code_count {};
+        bool shared_code_dirty {};
+        void include_shared_code(ExecutableRange) noexcept;
+        std::uint64_t shared_code_epoch {};
+        std::uint64_t shared_coverage_generation {};
+        std::uint64_t verification_generation {};
         // No CPU has observed any intermediate endpoint of this suffix.
         std::size_t open_code_changes {};
         std::array<ExecutableChange, code_change_capacity> executable_changes {};
@@ -353,9 +362,11 @@ private:
         std::uint64_t address, std::size_t size) const;
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
-        std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr) const;
+        std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr,
+        bool* anonymous_hole = nullptr) const;
     [[nodiscard]] Page* resolve_uncached_page_locked(
-        std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted) const;
+        std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted,
+        bool* anonymous_hole) const;
     void detach_page(std::uint64_t base, Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
@@ -372,12 +383,12 @@ private:
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
     template <typename Write>
-    void mutate_page_locked(std::uint64_t address, std::size_t count, PageMap& pages,
+    Page* mutate_page_locked(std::uint64_t address, std::size_t count, PageMap& pages,
         Page* page, bool faulted, bool lock_backings, Write write);
     template <typename Fill>
     bool bulk_write_user(std::uint64_t dst, std::size_t size,
         std::optional<std::uint64_t> src, BulkFrame* frame, Fill fill);
-    [[nodiscard]] bool write_page_locked(std::uint64_t address, std::span<const std::byte> data,
+    [[nodiscard]] Page* write_page_locked(std::uint64_t address, std::span<const std::byte> data,
         PageMap& pages, Page* page, bool faulted, bool lock_backings);
     void finish_write_locked(std::uint64_t start, std::uint64_t end,
         bool shared_code_written);
@@ -389,7 +400,10 @@ private:
         std::span<const std::byte> data, MemoryPermission access);
     [[nodiscard]] bool copy_out_locked(std::uint64_t address,
         std::span<std::byte> data, MemoryPermission access) const;
-    void track_shared_execution() const noexcept;
+    void track_shared_execution(ExecutableRange range) const noexcept;
+    void rebuild_shared_execution() const noexcept;
+    [[nodiscard]] static std::uint64_t shared_code_epoch() noexcept;
+    [[nodiscard]] std::uint64_t local_executable_generation_locked() const noexcept;
     [[nodiscard]] bool overlaps_shared_file(std::uint64_t start, std::uint64_t end) const;
     void invalidate_executable(
         std::optional<ExecutableRange> range = std::nullopt) const noexcept;

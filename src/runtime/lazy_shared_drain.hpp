@@ -38,7 +38,8 @@ inline bool drain_lazy_shared_draw(std::uint64_t sequence, std::uint64_t failed_
     GlesRenderTargetKey key, const SurfaceStore::SharedPages& shared,
     std::uint32_t width, std::uint32_t height,
     const SurfacePublicationGate::Publication& authority, bool* cleanup_failed = nullptr,
-    std::uint64_t* published_sequence = nullptr)
+    std::uint64_t* published_sequence = nullptr,
+    std::shared_ptr<GlesValueResult<HostRectangle>> ticket = {})
 {
     // Multiple workers may be pending, but the FIFO reserves one emergency
     // readback/discard slot. Release its result before admitting another.
@@ -66,9 +67,9 @@ inline bool drain_lazy_shared_draw(std::uint64_t sequence, std::uint64_t failed_
     if (!sequence)
         return true;
 
-    std::shared_ptr<GlesValueResult<HostRectangle>> ticket;
     try {
-        ticket = worker.enqueue_deferred_cpu_readback(key, sequence, width, height);
+        if (!ticket)
+            ticket = worker.enqueue_deferred_cpu_readback(key, sequence, width, height);
         if (ticket)
             wait_for_lazy_ticket(*ticket->completion);
     } catch (...) {

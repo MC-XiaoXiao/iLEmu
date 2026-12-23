@@ -274,10 +274,8 @@ BasicVmMap<Address>::region_at_or_after(Address address) const
 
 template <typename Address>
 std::optional<typename BasicVmMap<Address>::RegionSummary>
-BasicVmMap<Address>::region_summary_at(Address address) const
+BasicVmMap<Address>::lookup_summary(Address address) const
 {
-    if (const auto* summary = cached_summary(address))
-        return *summary;
     auto region = regions_.upper_bound(address);
     if (region == regions_.begin())
         return std::nullopt;

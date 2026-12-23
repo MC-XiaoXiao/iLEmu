@@ -292,8 +292,108 @@ void check_gate_translations()
     memory.require_verified_execution(true);
     memory.require_verified_execution(false);
     run(cpu, app, 7);
-    assert(cpu.state().x[0] == 77 && events.generation_clears == 2 && events.journal_overflows == 1);
+    assert(cpu.state().x[0] == 77 && events.generation_clears == 2 && events.journal_overflows == 1 &&
+        events.verification_clears == 1);
     assert(!events.private_capacity_clears);
+    arm64_perf_events = nullptr;
+}
+
+void check_shared_code_journal()
+{
+    AddressSpace64 memory, writer;
+    const std::array code { 0xd2800160U, svc7 }; // mov x0,#11
+    assert(memory.map(app, 2 * page, rx));
+    assert(memory.copy_in(app, std::as_bytes(std::span { code })));
+    Cpu64 cpu(memory);
+    run(cpu, app, 7);
+    Arm64PerfEvents events;
+    arm64_perf_events = &events;
+    const auto pages = memory.share_pages(app, 2 * page);
+    assert(pages && writer.map_page_backings(data, *pages, rw));
+    run(cpu, app, 7);
+    assert(events.range_invalidations == 1 && !events.generation_clears);
+    // Both adjacent pages form one range. Reprotecting a second alias at
+    // a disjoint virtual address must add it to the same physical epoch.
+    assert(memory.map_page_backings(base, *pages, rw));
+    assert(memory.protect(base, 2 * page, rx));
+    run(cpu, base, 7);
+    assert(cpu.state().x[0] == 11);
+    auto borrowed = memory.borrow_for_vfork();
+    Cpu64 peer(*borrowed);
+    run(peer, base, 7);
+    const auto before = events.range_invalidations;
+    const auto generation = memory.executable_generation();
+    for (unsigned i = 0; i < 100; ++i)
+        assert(writer.write32(data, 0xd28002c0U)); // mov x0,#22
+    assert(memory.executable_generation() > generation);
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 22 && events.range_invalidations == before + 2 &&
+        events.shared_code_syncs == 1);
+    run(cpu, base, 7);
+    assert(cpu.state().x[0] == 22);
+    assert(writer.write32(data, 0xd2800420U)); // mov x0,#33
+    run(cpu, base, 7);
+    run(peer, base, 7);
+    assert(cpu.state().x[0] == 33 && peer.state().x[0] == 33 &&
+        events.shared_code_syncs == 2 && events.range_invalidations == before + 6);
+
+    // Fork-shared anonymous memory also changes a global epoch. An unrelated
+    // alias must never break this map's private journal chain.
+    AddressSpace64 unrelated;
+    assert(unrelated.map(app, page, rx) && unrelated.copy_in(app, std::as_bytes(std::span { code })));
+    assert(unrelated.inherit(app, page, VmInheritance::Share));
+    auto child = unrelated.clone();
+    Cpu64 other(unrelated);
+    run(other, app, 7);
+    assert(child->copy_in(app, std::as_bytes(std::span { &svc9, 1 })));
+    run(other, app, 9);
+    assert(memory.map(app + 5 * page, page, rx));
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 33 && !events.cache_clears && !events.journal_overflows);
+
+    // An unrepresentable union still fails safe on the next physical
+    // change. No code may survive exec, even with a live vfork facade.
+    for (unsigned i = 0; i < 17; ++i)
+        assert(memory.map_page_backings(base + (4 + 3 * i) * page, *pages, rx));
+    run(cpu, base, 7);
+    assert(writer.write32(data, 0xd2800580U)); // mov x0,#44
+    run(cpu, base, 7);
+    assert(cpu.state().x[0] == 44 && events.generation_clears == 1 &&
+        events.shared_coverage_clears == 1 && !events.journal_overflows);
+    // Recover from actual overflow, then churn disjoint transient aliases.
+    // Removed mappings and revoked executable permissions must both leave
+    // the next physical epoch with just the two live executable aliases.
+    for (unsigned i = 0; i < 17; ++i) {
+        const auto alias = base + (4 + 3 * i) * page;
+        if (i % 2)
+            assert(memory.protect(alias, 2 * page, rw));
+        else
+            assert(memory.unmap(alias, 2 * page));
+    }
+    for (unsigned i = 0; i < 40; ++i) {
+        const auto alias = base + (100 + 3 * i) * page;
+        assert(memory.map_page_backings(alias, *pages, rx));
+        assert(memory.unmap(alias, 2 * page));
+    }
+    run(cpu, base, 7);
+    const auto after_churn = events.range_invalidations;
+    assert(writer.write32(data, 0xd28006e0U)); // mov x0,#55
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 55 && events.range_invalidations == after_churn + 2 &&
+        events.generation_clears == 1 && events.shared_coverage_clears == 1);
+    assert(memory.protect(base + 7 * page, 2 * page, rx));
+    run(cpu, base + 7 * page, 7);
+    assert(cpu.state().x[0] == 55);
+    assert(writer.write32(data, 0xd2800580U)); // mov x0,#44
+    run(cpu, base + 7 * page, 7);
+    assert(cpu.state().x[0] == 44 && events.generation_clears == 1);
+    AddressSpace64 replacement;
+    assert(replacement.map(base, page, rx) && replacement.copy_in(base, std::as_bytes(std::span { code })));
+    memory.replace_contents(replacement);
+    run(cpu, base, 7);
+    assert(cpu.state().x[0] == 11 && events.image_clears == 1 && events.generation_clears == 2);
+    run(peer, base, 7);
+    assert(peer.state().x[0] == 44);
     arm64_perf_events = nullptr;
 }
 
@@ -845,6 +945,8 @@ struct Arm64HostGlesSamplingCheck {
             arm64_perf_events->private_capacity_clears = 2;
             arm64_perf_events->cache_clears = 1;
             arm64_perf_events->generation_clears = 1;
+            arm64_perf_events->shared_code_syncs = 3;
+            arm64_perf_events->image_clears = 1;
             ++arm64_perf->faults;
             perf.frame();
             arm64_perf_detail->hle_call(app, false);
@@ -858,6 +960,7 @@ struct Arm64HostGlesSamplingCheck {
             assert(report.find("hle_pc=" + std::to_string(app) + " local=1 exits=1") != std::string::npos);
             assert(report.find("jit_cache_clears_or_faults=2 jit_clear_requests=1 jit_generation_clears=1") != std::string::npos);
             assert(report.find("jit_private_capacity=2") != std::string::npos);
+            assert(report.find("jit_shared_code_syncs=3 jit_shared_coverage_clears=0 jit_image_clears=1") != std::string::npos);
         }
         assert(!arm64_perf && !arm64_perf_detail && !arm64_perf_events);
         {
@@ -916,7 +1019,9 @@ struct Arm64HostGlesSamplingCheck {
         assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
         assert(gles.host_call_ && gles.host_call_->phase == Arm64Phase::Readback &&
             gles.host_call_->operation == static_cast<unsigned>(Gl::ReadPixels));
+        assert(!gles.host_call_may_progress() && gles.complete_host_calls().empty());
         pending->publish(true);
+        assert(gles.host_call_may_progress());
         {
             Arm64PerfWindow perf { "late-start" };
             assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
@@ -960,7 +1065,7 @@ struct Arm64HostGlesSamplingCheck {
         using Clock = std::chrono::steady_clock;
         cpu.x[3] = 100'000;
         const auto start = Clock::now();
-        assert(sync(Gl::ClientWaitSync));
+        assert(sync(Gl::ClientWaitSync) && gles.host_call_may_progress());
         const auto deadline = gles.host_wait_deadline();
         assert(deadline >= start + std::chrono::nanoseconds(cpu.x[3]) && deadline != Clock::time_point::max());
         while (gles.has_pending_host_call())
@@ -968,11 +1073,13 @@ struct Arm64HostGlesSamplingCheck {
         assert(Clock::now() >= deadline && gles.host_wait_deadline() == Clock::time_point::max());
         assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911b && !pending->ready());
         cpu.x[3] = UINT64_MAX;
-        assert(sync(Gl::ClientWaitSync) && gles.complete_host_calls().empty());
+        assert(sync(Gl::ClientWaitSync) && !gles.host_call_may_progress() &&
+            gles.complete_host_calls().empty());
         assert(gles.host_wait_deadline() == Clock::time_point::max());
         // The waiter keeps the exact completion, independently of its name.
         assert(!sync(Gl::DeleteSync) && group.syncs.empty());
         pending->publish(false);
+        assert(gles.host_call_may_progress());
         assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
         assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911d &&
             context.error->take() == gles_abi::invalid_operation);
@@ -1090,6 +1197,7 @@ int main()
     check_vertex_packing();
     check_pending_slice_ticks();
     check_gate_translations();
+    check_shared_code_journal();
     check_dispatch_and_reentry();
     check_gles(false);
     check_gles(true);

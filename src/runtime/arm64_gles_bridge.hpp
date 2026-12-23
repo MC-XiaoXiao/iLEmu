@@ -40,6 +40,7 @@ namespace runtime_detail {
         [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
         [[nodiscard]] std::chrono::steady_clock::time_point host_wait_deadline() const;
         [[nodiscard]] bool has_pending_host_call() const;
+        [[nodiscard]] bool host_call_may_progress() const;
         [[nodiscard]] bool has_pipelined_work() const;
         [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
@@ -50,6 +51,7 @@ namespace runtime_detail {
             std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
 
     private:
+        friend struct Arm64HostGlesSamplingCheck;
         enum class Gl : std::size_t {
             Clear,
             ClearColor,

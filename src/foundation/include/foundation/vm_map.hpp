@@ -78,8 +78,12 @@ public:
         MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         Address address) const;
-    [[nodiscard]] std::optional<RegionSummary> region_summary_at(
-        Address address) const;
+    [[nodiscard]] std::optional<RegionSummary> region_summary_at(Address address) const
+    {
+        if (const auto* summary = cached_summary(address))
+            return *summary;
+        return lookup_summary(address);
+    }
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
     bool has_purgable_regions() const { return purgable_regions_ != 0; }
@@ -96,6 +100,7 @@ private:
     };
 
     void split_at(std::uint64_t point);
+    [[nodiscard]] std::optional<RegionSummary> lookup_summary(Address address) const;
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
     {

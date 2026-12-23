@@ -152,6 +152,31 @@ std::uint32_t signal_arm64_swap_locked(KernelSharedState& state,
     return iokit_abi::error;
 }
 
+void fail_arm64_swap_locked(KernelSharedState& state, std::uint32_t display_service,
+    std::uint32_t token, std::uint32_t layer)
+{
+    if (!state.arm64_display || !display_service || display_service != state.mobile_framebuffer_service ||
+        !token || layer >= 4)
+        return;
+    // Retire only the transaction waiting for this missing layer. Later
+    // ready transactions and other clients' swaps must continue normally.
+    bool canceled = state.arm64_display->cancel_queued_swap(token, layer);
+    for (auto& [_, swap] : state.iokit_display_connections) {
+        if (swap.pending_swap_token == token && !(swap.signaled_swap_layers & (1U << layer))) {
+            swap.pending_swap_token = 0;
+            swap.signaled_swap_layers = 0;
+            canceled = true;
+            break;
+        }
+    }
+    if (canceled) {
+        finish_matching_locked(state, [token](const SwapWait& wait) {
+            return wait.kind != Arm64DisplayResources::SwapWaitKind::Drain && wait.token == token;
+        }, iokit_abi::ipc_error);
+        complete_arm64_swap_waits_locked(state);
+    }
+}
+
 std::optional<std::uint64_t> next_arm64_swap_wait_deadline_locked(
     const KernelSharedState& state)
 {

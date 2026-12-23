@@ -84,6 +84,8 @@ namespace kernel_iokit::display {
     [[nodiscard]] std::uint32_t signal_arm64_swap_locked(
         KernelSharedState& state, std::uint32_t display_service,
         std::uint32_t token, std::uint32_t layer);
+    void fail_arm64_swap_locked(KernelSharedState& state, std::uint32_t display_service,
+        std::uint32_t token, std::uint32_t layer);
     void discard_arm64_swap_waits_for_reply_locked(
         KernelSharedState& state, std::uint32_t object);
     [[nodiscard]] bool has_arm64_swap_waits_for_connection_locked(

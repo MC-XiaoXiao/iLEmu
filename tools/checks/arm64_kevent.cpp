@@ -417,6 +417,33 @@ void check_mixed(Fixture& f)
         "enable exposes retained trigger to remaining waiter");
 }
 
+void check_nested_empty_probes(Fixture& f)
+{
+    // Two branches share a child, including when it has a fresh empty
+    // stamp. Peeking through either branch must not consume its events.
+    const auto leaf = f.queue(), left = f.queue(), right = f.queue(), root = f.queue();
+    f.add(leaf, { 31, filter_user, event_add | event_clear });
+    for (const auto parent : { left, right }) {
+        f.add(parent, { leaf, filter_read, event_add });
+        f.add(root, { parent, filter_read, event_add | event_clear });
+    }
+    f.expect_empty(root);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        f.add(leaf, { 31, filter_user, 0, user_note_trigger });
+        require(f.kevent(root, {}, 4) == 2 && f.event(0).ident == left && f.event(1).ident == right &&
+                f.event(0).data == 1 && f.event(1).data == 1, "shared child activation lost a branch");
+        f.expect_empty(root);
+        require(f.kevent(leaf, {}, 1) == 1 && f.event().ident == 31, "nested peek consumed EV_CLEAR");
+        f.expect_empty(root);
+    }
+    f.add(leaf, { 32, filter_timer, event_add | event_one_shot, 0, 10 });
+    f.expect_empty(root);
+    f.ticks += f.cpu.counter_frequency() / 100;
+    require(f.kevent(root, {}, 4) == 2 && f.kevent(leaf, {}, 1) == 1 && f.event().ident == 32,
+        "cached nested timer did not expire on both branches");
+    f.expect_empty(root);
+}
+
 void check_native_fd(Fixture& f, const std::filesystem::path& volume)
 {
     const auto path = volume / "watched";
@@ -828,6 +855,7 @@ int main()
     check_bulk_waits(fixture);
     check_wait_deadlines(fixture);
     check_mixed(fixture);
+    check_nested_empty_probes(fixture);
     check_native_fd(fixture, volume);
     check_vnode(fixture, volume);
     check_local_socket(fixture);

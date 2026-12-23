@@ -1051,6 +1051,8 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
         bytes += size * count;
     };
     for (std::size_t index = 0; index < names.size(); ++index) {
+        if (!names[index])
+            continue;
         const auto seen = names.first(index);
         if (std::ranges::find(seen, names[index]) != seen.end())
             continue;

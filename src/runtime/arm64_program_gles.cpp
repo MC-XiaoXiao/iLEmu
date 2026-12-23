@@ -19,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -29,9 +30,10 @@
 namespace ilemu::runtime_detail {
 namespace {
     using namespace gles_abi;
-    // Reserve at most 24 ordinary result credits for pipelines across
-    // all guest processes. Settled publication gates retain no tickets.
-    constexpr unsigned private_limit = 8, deferred_limit = 16, batch_limit = 8;
+    // Leave at least half of the ordinary 64-command FIFO for barriers,
+    // readbacks and other tasks. The independent byte caps still apply.
+    constexpr unsigned private_limit = 12, deferred_limit = 20, batch_limit = 12;
+    static_assert(batch_limit <= deferred_limit && private_limit + deferred_limit <= 32);
     std::atomic<unsigned> active_private {}, active_deferred {};
 
     bool reserve_ticket(std::atomic<unsigned>& count, unsigned limit)
@@ -42,6 +44,34 @@ namespace {
                 return true;
         }
         return false;
+    }
+
+    // A lower-PID waiter may already have polled this epoch before the
+    // owner releases its result. Only a full pipeline needs another wake.
+    void release_tickets(std::atomic<unsigned>& count, unsigned limit, unsigned n = 1)
+    {
+        if (n && count.fetch_sub(n, std::memory_order_relaxed) == limit)
+            notify_gles_capacity_available();
+    }
+
+    // Wrappers may span several physical publications. The ordinary owned
+    // surface needs only a single check, independent of its page count.
+    template<class Predicate>
+    bool any_surface_gate(const SurfaceStore::SharedPages& surface, Predicate matches)
+    {
+        if (auto* gate = SurfaceStore::shared_page_publication_gate(surface))
+            return matches(*gate);
+        for (const auto& page : surface.pages) {
+            auto* gate = page ? page->surface_publication_gate() : nullptr;
+            if (gate && matches(*gate))
+                return true;
+        }
+        return false;
+    }
+
+    bool swap_blocks_write(const SurfaceStore::SharedPages& pages)
+    {
+        return any_surface_gate(pages, [](auto& gate) { return gate.swap_blocks_writer(); });
     }
 
     constexpr std::uint32_t int_type = 0x1404;
@@ -56,6 +86,47 @@ namespace {
     constexpr std::uint32_t float_mat4 = 0x8b5c;
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
+
+    // Staging never crosses the FIFO. Recycle small client vectors after
+    // snapshotting, but not their sampler references or large guest uploads.
+    // A slow continuation takes the vectors by move and owns them instead.
+    struct DrawScratch {
+        std::vector<GlesProgramDraw::Attribute> attributes;
+        std::array<std::vector<std::byte>, maximum_vertex_attributes> clients;
+        std::vector<std::uint16_t> indices;
+        std::vector<GlesProgramDraw::ResidentSample> resident;
+        std::vector<GlesProgramDraw::DeferredSample> deferred;
+    };
+
+    struct RecycleDraw {
+        GlesProgramDraw& draw;
+        DrawScratch& scratch;
+        RecycleDraw(GlesProgramDraw& packet, DrawScratch& storage) : draw(packet), scratch(storage)
+        {
+            draw.attributes.swap(scratch.attributes);
+            draw.indices.swap(scratch.indices);
+            draw.resident_samples.swap(scratch.resident);
+            draw.deferred_samples.swap(scratch.deferred);
+        }
+        ~RecycleDraw()
+        {
+            draw.resident_samples.clear();
+            draw.deferred_samples.clear();
+            draw.resident_samples.swap(scratch.resident);
+            draw.deferred_samples.swap(scratch.deferred);
+            draw.indices.clear();
+            if (draw.indices.capacity() <= 32768)
+                draw.indices.swap(scratch.indices);
+            for (auto& attribute : draw.attributes) {
+                if (attribute.location < scratch.clients.size() && !attribute.client.empty() &&
+                    attribute.client.capacity() <= 64 * 1024)
+                    attribute.client.swap(scratch.clients[attribute.location]);
+            }
+            draw.attributes.clear();
+            if (draw.attributes.capacity() <= 2 * maximum_vertex_attributes)
+                draw.attributes.swap(scratch.attributes);
+        }
+    };
 
     template <typename T>
     std::optional<T> read_resident(const AddressSpace64& memory, std::uint64_t address)
@@ -189,6 +260,32 @@ namespace {
     }
 }
 
+const Arm64HostGles::Sharegroup::DrawLayout& Arm64HostGles::Sharegroup::draw_layout(
+    std::uint32_t name, const GlesProgramState::Program& program)
+{
+    auto& cached = layouts[name % layouts.size()];
+    if (cached.name == name && cached.locations == program.uniform_locations.size())
+        return cached;
+    DrawLayout layout;
+    layout.name = name;
+    layout.locations = program.uniform_locations.size();
+    for (const auto& uniform : program.active_uniforms) {
+        if (uniform.type != sampler_2d && uniform.type != sampler_cube)
+            continue;
+        auto base = std::string_view { uniform.name };
+        if (base.ends_with("[0]"))
+            base.remove_suffix(3);
+        const auto assigned = program.uniform_locations.find(base);
+        layout.samplers.push_back({ uniform.type, uniform.size,
+            assigned == program.uniform_locations.end() ? std::nullopt : std::optional { assigned->second } });
+    }
+    layout.attributes.reserve(program.attributes.size());
+    for (const auto& [_, location] : program.attributes)
+        layout.attributes.push_back(location);
+    cached = std::move(layout);
+    return cached;
+}
+
 void Arm64HostGles::wait_for_program(std::uint32_t thread, Context& context,
     std::function<bool()> complete)
 {
@@ -206,6 +303,16 @@ void Arm64HostGles::wait_for_program(std::uint32_t thread, Context& context,
     // parked before instrumentation started.
     host_call_->phase = dispatch_phase_;
     host_call_->operation = dispatch_operation_;
+}
+
+bool Arm64HostGles::continuation_ready(const std::shared_ptr<GlesWorkResult>& result)
+{
+    if (!result)
+        return false; // Admission pressure can change on any completion.
+    if (result->ready())
+        return true;
+    host_call_->blocked_on = result->completion();
+    return false;
 }
 
 bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
@@ -265,6 +372,7 @@ void Arm64HostGles::delete_unused_program(Sharegroup& group, std::uint32_t name,
             return item.second.sharegroup == context.sharegroup && item.second.program == name;
         }))
         return;
+    group.forget_layout(name);
     group.programs.delete_program(name);
     group.attribute_bindings.erase(name);
     const auto retired_shader = [&](const auto& entry) {
@@ -384,7 +492,11 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             (i(2) < 0 || u(2) >= programmable_texture_unit_count))
             return error(invalid_value);
         auto& value = current->uniforms.at(i(1));
+        if (value.integer == i(2))
+            return;
         value.integers.resize(1);
+        if (group.worker)
+            group.worker->invalidate_uniforms(context.program);
         value.integers.front() = i(2);
         value.integer = i(2);
         value.count = 1;
@@ -455,6 +567,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         const auto element = uniform->element;
         auto base = uniform->base_location;
         if (base < 0) {
+            if (group.worker)
+                group.worker->invalidate_uniforms(context.program);
             const std::string_view indexed = current->uniforms.at(i(1)).name;
             base = current->remember_reflected_location(indexed.substr(0, indexed.rfind('[')),
                 uniform->type, uniform->size, 0, true);
@@ -462,7 +576,15 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                 return error(out_of_memory);
             current->reflection(i(1))->base_location = base;
         }
-        current->uniforms.at(base).write_floats(values, element * components);
+        auto& destination = current->uniforms.at(base);
+        const auto offset = element * components;
+        // Preserve signed zeros and NaN payloads across repeated uploads.
+        if (destination.values.size() >= offset + values.size() && !destination.integer &&
+            std::memcmp(destination.values.data() + offset, values.data(), values.size_bytes()) == 0)
+            return;
+        if (group.worker)
+            group.worker->invalidate_uniforms(context.program);
+        destination.write_floats(values, offset);
         return;
     }
     default:
@@ -496,6 +618,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         if (u(3) + u(5) > width || u(4) + u(6) > height)
             return error(invalid_value);
         if (!u(5) || !u(6))
+            return;
+        if (!level && image->iosurface && wait_before_surface_write(context, thread, image))
             return;
         const auto type = memory.read32(cpu.sp);
         const auto input = memory.read64(cpu.sp + 8U);
@@ -746,6 +870,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                     return false;
                 auto& result = ticket->value.result;
                 group.worker->record_program(name, ticket->value.present);
+                group.forget_layout(name);
                 destination.linked = ticket->completion->succeeded() && result.linked;
                 destination.native_execution = destination.linked;
                 destination.deferred_cpu_compatible = destination.linked && result.deferred_cpu_compatible;
@@ -803,8 +928,11 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         if (const auto uniform = reflected_uniform(*program, *symbol)) {
             const auto type = uniform->variable.type;
             const auto size = uniform->variable.size;
+            const auto before = program->uniform_locations.size();
             const auto location = program->remember_reflected_location(
                 uniform->base, type, size, uniform->element, uniform->array);
+            if (group.worker && program->uniform_locations.size() != before)
+                group.worker->invalidate_uniforms(name);
             // Reserve without changing the visible length or the default
             // value. Array elements share storage in the base location.
             if (location >= 0 && !uniform->element) {
@@ -1089,13 +1217,13 @@ struct Arm64HostGles::LazySharedBatch {
 
     ~LazySharedBatch()
     {
-        active_deferred.fetch_sub(static_cast<unsigned>(unsettled.size()), std::memory_order_relaxed);
+        release_tickets(active_deferred, deferred_limit, static_cast<unsigned>(unsettled.size()));
     }
 
     void pop()
     {
         unsettled.pop_front();
-        active_deferred.fetch_sub(1, std::memory_order_relaxed);
+        release_tickets(active_deferred, deferred_limit);
     }
 
     void settle_locked()
@@ -1136,6 +1264,13 @@ struct Arm64HostGles::LazySharedBatch {
         return unsettled.empty();
     }
 
+    std::shared_ptr<const GlesWorkCompletion> pending_tail()
+    {
+        const std::lock_guard lock(ledger_mutex);
+        settle_locked();
+        return unsettled.empty() ? nullptr : unsettled.back().receipt->ticket->completion->completion();
+    }
+
     // Only a gate with exclusive publication authority may block here.
     // Its frozen ledger cannot acquire another entry during the drain.
     void settle_all()
@@ -1160,6 +1295,10 @@ struct Arm64HostGles::LazySharedBatch {
     std::atomic<bool> confirmed {};
     std::atomic<bool> published {};
     std::atomic<bool> cleanup_failed {}, publication_failed {};
+    // Written under the draw reservation, consumed exclusively by the gate.
+    std::shared_ptr<GlesValueResult<HostRectangle>> swap_readback;
+    // The serial dispatcher polls only the status, never the pixel payload.
+    std::shared_ptr<const GlesWorkCompletion> swap_completion;
 };
 
 struct Arm64HostGles::LazySharedStream {
@@ -1264,7 +1403,8 @@ struct Arm64HostGles::LazySharedStream {
                         const auto& source = active->rollback_image ? active->rollback_image : active;
                         ok = drain_lazy_shared_draw(source->last_drawn_sequence,
                             source->failed_sequence, *source->worker_owner, source->storage->key,
-                            shared, width, height, authority, &cleanup_failed, &published_sequence);
+                            shared, width, height, authority, &cleanup_failed, &published_sequence,
+                            std::move(source->swap_readback));
                         if (active->rollback_image) {
                             source->published.store(ok, std::memory_order_release);
                             published_sequence = 0; // Never associate the rollback image with the new key.
@@ -1385,6 +1525,7 @@ struct Arm64HostGles::LazySharedStream {
                 batch->last_sequence.store(next->ticket->completion->sequence());
                 batch->last_used = ++sequence;
                 slot = batch;
+                context.last_shared_write = target;
                 lazy_batch = std::move(batch);
                 reservation.accept(std::move(drain), owner);
                 receipt = std::move(next);
@@ -1436,6 +1577,93 @@ bool Arm64HostGles::publish_image(const std::shared_ptr<Storage>& image)
 bool Arm64HostGles::publish_context(const Context& context, bool failed_only)
 {
     return drain_lazy_shared(nullptr, &context, failed_only);
+}
+
+bool Arm64HostGles::wait_before_surface_write(Context& context, std::uint32_t thread,
+    const std::shared_ptr<Storage>& target)
+{
+    // Denying a deferred lease alone would still allow synchronous CPU
+    // fallback to overwrite the image before its Mach signal.
+    if (!swap_blocks_write(*target->iosurface))
+        return false;
+    wait_for_program(thread, context, [target] { return !swap_blocks_write(*target->iosurface); });
+    host_call_->retry_instruction = true;
+    return true;
+}
+
+Arm64HostGles::SwapPublication::~SwapPublication()
+{
+    if (reserved && producer->gate->release_swap())
+        notify_gles_capacity_available();
+}
+
+void Arm64HostGles::SwapPublication::reserve(const Context& context)
+{
+    // One worker per context and one deferred slot per worker. Retain the
+    // exact batch independently of registry eviction by a CPU observer.
+    auto& stream = lazy_shared_stream();
+    const std::lock_guard lock(stream.mutex);
+    for (const auto& [_, batch] : stream.active) {
+        if (!batch || batch->context != &context || batch->superseded || batch->published.load())
+            continue;
+        producer = batch;
+        const auto key = batch->storage->key;
+        reserved = batch->gate->reserve_swap(
+            { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(&context) });
+        break;
+    }
+}
+
+bool Arm64HostGles::SwapPublication::publish(const Context& context) const
+{
+    if (!publish_context(context))
+        return false;
+    if (producer)
+        return !producer->publication_failed.load(std::memory_order_acquire);
+    // A failed gate survives eviction of its batch and consumption of the
+    // GL error. Only replacing the backing can make that image usable.
+    const auto fb = context.framebuffers.find(context.framebuffer);
+    auto image = fb == context.framebuffers.end() ? nullptr : fb->second.color_storage();
+    if (!image || !image->iosurface)
+        image = context.last_shared_write.lock();
+    return !image || !image->iosurface ||
+        !any_surface_gate(*image->iosurface, [](auto& gate) { return gate.failed(); });
+}
+
+std::shared_ptr<const GlesWorkCompletion> Arm64HostGles::SwapPublication::pending()
+{
+    // The reservation spans both waits. CPU observers may claim publication
+    // in between, in which case their drain owns the readback exclusively.
+    auto& batch = *producer;
+    if (batch.swap_completion)
+        return batch.swap_completion->ready() ? nullptr : batch.swap_completion;
+    if (auto tail = batch.pending_tail())
+        return tail;
+    if (!batch.healthy() || !batch.confirmed.load(std::memory_order_acquire))
+        return {}; // Preserve normal rejection, discard and rollback.
+    const auto& image = *batch.storage;
+    const auto key = image.key;
+    auto reservation = batch.gate->try_begin_swap_readback(
+        { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(batch.context) });
+    if (!reservation)
+        return {};
+    try {
+        auto ticket = batch.worker_owner->enqueue_deferred_cpu_readback(
+            key, batch.last_sequence.load(), image.width, image.height,
+            GlesProgramWorker::ReadbackCredit::Ordinary);
+        if (!ticket)
+            return {};
+        batch.swap_completion = ticket->completion->completion();
+        batch.swap_readback = std::move(ticket);
+        reservation.seal_for_readback();
+        if (arm64_perf_detail)
+            ++arm64_perf_detail->swap_readbacks;
+        return batch.swap_completion->ready() ? nullptr : batch.swap_completion;
+    } catch (const std::exception&) {
+        // Admission failed before publication. The gate still owns the
+        // original blocking drain and its independent emergency credit.
+        return {};
+    }
 }
 
 std::shared_ptr<GlesWorkResult> Arm64HostGles::enqueue_render_completion(Context& context)
@@ -1519,7 +1747,7 @@ void Arm64HostGles::reap_private(Sharegroup& group)
                 issuer->second.error->record_gpu_failure(entry.error_sequence);
         }
         draws.pop_front();
-        active_private.fetch_sub(1, std::memory_order_relaxed);
+        release_tickets(active_private, private_limit);
     }
 }
 
@@ -1611,20 +1839,31 @@ void Arm64HostGles::reap_completed_pipelined_work()
 {
     // All draw commands share one FIFO. Check the tail before scanning so
     // a completion racing this scan always leaves another poll armed.
+    bool retiring_tail = false;
     if (pipeline_tail_) {
         auto tail = pipeline_tail_->lock();
-        if (!tail || tail->ready())
+        if (!tail || tail->ready()) {
+            retiring_tail = true;
             pipeline_tail_.reset();
+        }
     }
     if (active_private.load(std::memory_order_relaxed))
         for (auto& [_, group] : sharegroups_)
             reap_private(group);
     if (active_deferred.load(std::memory_order_relaxed)) {
+        // All tasks scan the same deferred registry. Another submission
+        // cannot retire work. A result becomes ready just before its epoch
+        // advances, so always make the final scan when disarming a tail.
+        static thread_local std::uint64_t last_scan {};
+        const auto epoch = gles_completion_generation();
+        if (!retiring_tail && last_scan == epoch)
+            return;
         auto& stream = lazy_shared_stream();
         const std::lock_guard lock(stream.mutex);
         for (const auto& [_, batch] : stream.active)
             if (batch)
                 batch->settle_ready();
+        last_scan = epoch;
     }
 }
 
@@ -1659,6 +1898,7 @@ bool Arm64HostGles::settle_pending_deferred_flush(Context& context, std::uint32_
         return false;
     }
     wait_for_program(thread, context, [batch] { return batch->settle_ready(); });
+    host_call_->blocked_on = batch->pending_tail();
     return true;
 }
 
@@ -1714,10 +1954,10 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
         const auto* program = group.programs.program(context.program);
         if (!program)
             return false;
-        for (const auto& uniform : program->active_uniforms) {
+        for (const auto& uniform : group.draw_layout(context.program, *program).samplers) {
             if (uniform.type != sampler_2d)
                 continue;
-            const auto* assigned = group.programs.uniform(context.program, uniform.name);
+            const auto* assigned = program->uniform_at(uniform.location);
             const auto unit = assigned ? assigned->integer.value_or(0) : 0;
             if (unit >= 0 && static_cast<std::size_t>(unit) < context.texture_units.size() &&
                 bound(context.texture_units[static_cast<std::size_t>(unit)][0]))
@@ -1746,6 +1986,7 @@ bool Arm64HostGles::settle_pending_private_draw(Sharegroup& group, Context& cont
         reap_private(group);
         return true;
     });
+    host_call_->blocked_on = last->result->completion();
     return true;
 }
 
@@ -1885,8 +2126,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         return set_error(context, invalid_operation);
 
     bool samples_own_batch = false;
+    bool has_texture_upload = false;
     GlesProgramDraw draw;
+    thread_local DrawScratch scratch;
+    const RecycleDraw recycle(draw, scratch);
     draw.program = context.program;
+    draw.cache_uniforms = true;
     draw.dither_enabled = context.dither_enabled;
     draw.vertex_count = count;
     draw.state = program;
@@ -1902,12 +2147,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         thread_local Arm64VertexPacking packing;
         source_vertices = packing.decode(elements, index_size == 2, draw.indices);
     }
-    for (const auto& uniform : program->active_uniforms) {
+    const auto& layout = group.draw_layout(context.program, *program);
+    for (const auto& uniform : layout.samplers) {
         if (uniform.type == sampler_cube)
             return set_error(context, invalid_operation);
-        if (uniform.type != sampler_2d)
-            continue;
-        const auto* assigned = group.programs.uniform(context.program, uniform.name);
+        const auto* assigned = program->uniform_at(uniform.location);
         const auto unit = assigned ? assigned->integer.value_or(0) : 0;
         if (uniform.size != 1 || unit < 0 ||
             static_cast<std::size_t>(unit) >= draw.samplers.size())
@@ -1949,9 +2193,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         // producer completes. No destination work was issued.
                         auto producer = batch;
                         lock.unlock();
+                        if (arm64_perf_detail)
+                            ++arm64_perf_detail->draw_producer_waits;
                         wait_for_program(thread, context, [producer] {
                             return producer->settle_ready();
                         });
+                        host_call_->blocked_on = producer->pending_tail();
                         host_call_->retry_instruction = true;
                         return;
                     }
@@ -1995,16 +2242,18 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (!refresh_sampled_texture(group, *texture))
             return record_gpu_failure(context);
         draw.textures[index] = texture->name;
+        has_texture_upload = true;
     }
     const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
-    draw.attributes.reserve(std::min(program->attributes.size(), context.vertices.size()));
-    for (const auto& [name, location] : program->attributes) {
-        static_cast<void>(name);
+    draw.attributes.reserve(std::min(layout.attributes.size(), context.vertices.size()));
+    for (const auto location : layout.attributes) {
         if (location >= context.vertices.size())
             return set_error(context, invalid_operation);
         const auto& vertex = context.vertices[location];
-        GlesProgramDraw::Attribute attribute;
+        // A disabled array is the default constant, even if this slot held
+        // a normalized client array in the previous program.
+        auto& attribute = draw.attributes.emplace_back();
         attribute.location = location;
         attribute.value[3] = 1.0F;
         if (vertex.enabled) {
@@ -2017,12 +2266,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             attribute.type = vertex.type;
             attribute.normalized = vertex.normalized;
             attribute.stride = stride;
+            attribute.client.swap(scratch.clients[location]);
             attribute.client.resize(static_cast<std::size_t>(size));
             if (!copy_arm64_vertices(memory, vertex.address, vertex.stride, first,
                     source_vertices, stride, attribute.client))
                 return set_error(context, invalid_operation);
         }
-        draw.attributes.push_back(std::move(attribute));
     }
     // A private GL attachment has no guest-visible page backing. Keep its
     // authoritative contents on the renderer until a CPU consumer requests it.
@@ -2182,7 +2431,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         }
     }
     GlesRasterState raster;
-    raster.resources = &group.sampled_textures;
+    raster.resources = has_texture_upload ? &group.sampled_textures : nullptr;
     raster.viewport_x = context.viewport[0];
     raster.viewport_y = context.viewport[1];
     raster.viewport_width = static_cast<std::uint32_t>(context.viewport[2]);
@@ -2197,14 +2446,15 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.render_target_inverted_vertical = target->inverted_vertical;
     // The packet retains each sampled Storage through execution. The last
     // reader on this single FIFO covers all earlier readers as well.
-    const auto track_samples = [&](const std::shared_ptr<const GlesWorkCompletion>& completion) {
-        for (const auto& sample : draw.resident_samples)
+    const auto track_samples = [&context](const GlesProgramDraw& packet,
+                                   const std::shared_ptr<const GlesWorkCompletion>& completion) {
+        for (const auto& sample : packet.resident_samples)
             context.texture_units[sample.unit][0]->storage->last_sample = completion;
     };
     std::shared_ptr<GlesProgramWorker::PreparedDraw> initial_prepared;
     // Confirmed deferred IOSurface batches can pipeline subsequent compatible
     // draws directly onto the render FIFO without parking the guest thread.
-    if (lazy_batch && lazy_batch->confirmed.load(std::memory_order_acquire) &&
+    const bool pipeline_deferred = lazy_batch && lazy_batch->confirmed.load(std::memory_order_acquire) &&
         lazy_baseline && lazy_previous && lazy_batch->healthy() &&
         lazy_batch->inverted == target->inverted_vertical &&
         lazy_baseline->width == target->width && lazy_baseline->height == target->height &&
@@ -2217,17 +2467,23 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         target->width && target->height &&
         target->width <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
         target->height <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
-        (!raster.scissor_enabled || (raster.scissor_box[2] >= 0 && raster.scissor_box[3] >= 0))) {
+        (!raster.scissor_enabled || (raster.scissor_box[2] >= 0 && raster.scissor_box[3] >= 0));
+    bool admission_blocked = false;
+    if (pipeline_deferred) {
         auto prepared = group.worker->prepare_cpu_draw(lazy_baseline, target->key, draw, mode,
             raster, thread, display.surface_store(), lazy_previous);
+        admission_blocked = !prepared;
         if (prepared && group.worker->inputs_ready(prepared)) {
             std::shared_ptr<Receipt> receipt;
-            if (lazy_shared_stream().submit(group, context, target, draw, raster,
-                    lazy_baseline, lazy_batch, gate, tracker, surface_generation,
-                    lazy_previous, seed, prepared, receipt, true) && receipt) {
+            admission_blocked = !lazy_shared_stream().submit(group, context, target, draw, raster,
+                lazy_baseline, lazy_batch, gate, tracker, surface_generation,
+                lazy_previous, seed, prepared, receipt, true);
+            if (receipt) {
                 const auto completion = receipt->ticket->completion->completion();
-                track_samples(completion);
+                track_samples(draw, completion);
                 pipeline_tail_ = completion;
+                if (arm64_perf_detail)
+                    ++arm64_perf_detail->draw_deferred;
                 return;
             }
         }
@@ -2237,11 +2493,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     // first draw after a clear needs no round trip to confirm the target.
     // Leave feedback on the ordinary synchronous capture path.
     bool try_native = native_target;
-    if (native_target && draw.color_outputs.empty() &&
+    const bool pipeline_native = native_target && draw.color_outputs.empty() &&
         std::ranges::none_of(draw.resident_samples,
-            [&](const auto& sample) { return sample.surface == target->target; }) &&
-        group.pending_private_draws.size() < private_limit &&
-        active_private.load(std::memory_order_relaxed) < private_limit) {
+            [&](const auto& sample) { return sample.surface == target->target; });
+    if (pipeline_native) {
         std::size_t bytes {};
         try {
             initial_prepared = group.worker->prepare_draw(frame, target->key, draw, mode,
@@ -2249,16 +2504,28 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         } catch (const std::length_error&) {
             try_native = false;
         }
-        if (initial_prepared && GlesProgramWorker::can_capture_private_target(*initial_prepared) &&
-            group.worker->draw_capacity(initial_prepared) &&
+        admission_blocked = try_native && (!initial_prepared ||
+            GlesProgramWorker::can_capture_private_target(*initial_prepared));
+        if (initial_prepared && admission_blocked &&
             pipeline_private(group, context, target, [&] {
                 return group.worker->enqueue_private_draw(initial_prepared, renderer_, target->target, target, true);
             })) {
-            track_samples(group.pending_private_draws.back().result->completion());
+            track_samples(draw, group.pending_private_draws.back().result->completion());
+            if (arm64_perf_detail)
+                ++arm64_perf_detail->draw_private;
             return;
         }
     }
-    wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,
+    if (arm64_perf_detail) {
+        if (admission_blocked)
+            ++arm64_perf_detail->draw_admission_waits;
+        else if (lazy_baseline)
+            ++arm64_perf_detail->draw_confirmation_waits;
+        else
+            ++arm64_perf_detail->draw_ordinary_waits;
+    }
+    wait_for_program(thread, context, [this, &group, &context, &display, target, thread, mode,
+        pipeline_native, pipeline_deferred, track_samples,
         draw = std::move(draw), frame = std::move(frame), raster, previous_sequence,
         retained_frame = std::move(retained_frame), renderer = renderer_, native_target = try_native,
         generations_match, tracker, surface_generation, capture_baseline,
@@ -2270,11 +2537,18 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         capture = std::shared_ptr<GlesWorkResult> { },
         gpu = std::shared_ptr<GlesWorkResult> { }]
         () mutable {
+            // Another task may have reserved this destination while admission
+            // was parked. Do not fall back to an ordinary CPU write through
+            // its swap, even if a CPU observer already drained the gate.
+            if (target->iosurface && !receipt && !ordinary_access && swap_blocks_write(*target->iosurface))
+                return false;
             // This slow path can still fall back to a CPU read after
             // preparation. No CPU capture may overtake a server wait.
             if (context.server_wait) {
-                if (!context.server_wait->ready())
+                if (!context.server_wait->ready()) {
+                    host_call_->blocked_on = context.server_wait;
                     return false;
+                }
                 context.server_wait.reset();
             }
             // Sampled inputs were fenced before preparation. A native or
@@ -2290,12 +2564,20 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 if (group.worker->inputs_ready(prepared)) {
                     if (!lazy_shared_stream().submit(group, context, target, draw, raster,
                             lazy_baseline, lazy_batch, gate, tracker, surface_generation,
-                            lazy_previous, seed, prepared, receipt))
+                            lazy_previous, seed, prepared, receipt, pipeline_deferred))
                         return false;
+                    if (pipeline_deferred && receipt) {
+                        const auto completion = receipt->ticket->completion->completion();
+                        track_samples(draw, completion);
+                        pipeline_tail_ = completion;
+                        if (arm64_perf_detail)
+                            ++arm64_perf_detail->draw_deferred;
+                        return true;
+                    }
                 }
             }
             if (receipt) {
-                if (!receipt->ticket->completion->ready())
+                if (!continuation_ready(receipt->ticket->completion))
                     return false;
                 lazy_batch->settle_ready();
                 const auto status = receipt->settle();
@@ -2344,9 +2626,23 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 }
             }
             if (native_target && GlesProgramWorker::can_capture_private_target(*prepared)) {
+                // A credit miss on a pipeline-eligible draw only waits for
+                // admission. Use exactly the same fallback and sample fence
+                // as immediate admission, without replaying guest memory.
+                if (pipeline_native) {
+                    if (!pipeline_private(group, context, target, [&] {
+                            return group.worker->enqueue_private_draw(
+                                prepared, renderer, target->target, target, true);
+                        }))
+                        return false;
+                    track_samples(draw, group.pending_private_draws.back().result->completion());
+                    if (arm64_perf_detail)
+                        ++arm64_perf_detail->draw_private;
+                    return true;
+                }
                 if (!gpu)
                     gpu = group.worker->enqueue_private_draw(prepared, renderer, target->target, target);
-                if (!gpu || !gpu->ready())
+                if (!continuation_ready(gpu))
                     return false;
                 if (!gpu->succeeded()) {
                     record_gpu_failure(context);
@@ -2362,7 +2658,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 if (!capture)
                     capture = group.worker->enqueue_input_readback(
                         prepared, renderer, target->target, true);
-                if (!capture || !capture->ready())
+                if (!continuation_ready(capture))
                     return false;
                 if (capture->succeeded()) {
                     group.worker->complete_inputs(prepared, group.sampled_textures);
@@ -2399,7 +2695,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             }
             if (!gpu)
                 gpu = group.worker->enqueue_draw(prepared, GlesProgramWorker::DrawOutput::CpuFrame);
-            if (!gpu || !gpu->ready())
+            if (!continuation_ready(gpu))
                 return false;
             if (!gpu->succeeded()) {
                 record_gpu_failure(context);

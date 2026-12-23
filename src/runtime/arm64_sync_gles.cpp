@@ -68,7 +68,7 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
             ticket = std::shared_ptr<GlesWorkResult> { }]() mutable {
             if (!ticket)
                 ticket = enqueue_render_completion(context);
-            if (!ticket || !ticket->ready())
+            if (!continuation_ready(ticket))
                 return false;
             if (!ticket->succeeded())
                 record_gpu_failure(context);
@@ -197,6 +197,8 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
                 return result->result.has_value();
             });
             host_call_->deadline = deadline;
+            if (timeout == UINT64_MAX)
+                host_call_->blocked_on = completion;
         } catch (...) {
             sync_waits_.erase(thread);
             throw;

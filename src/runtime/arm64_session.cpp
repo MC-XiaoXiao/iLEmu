@@ -1560,10 +1560,22 @@ namespace {
         unsigned local_gl = 0;
         bool tried_leaf = false;
         bool first_run = true;
+        auto guard_epoch = observed_gles_completion_;
+        const auto graphics_changed = [&] {
+            const auto before = guard_epoch;
+            const bool progress = arm64_graphics_may_progress(guard_epoch,
+                gles_completion_generation(), gles_waiting_tasks_, [&](std::uint32_t task) {
+                    const auto owner = processes_.find(task);
+                    return owner == processes_.end() || owner->second->gles.host_call_may_progress();
+                });
+            if (arm64_perf_detail && guard_epoch != before)
+                ++arm64_perf_detail->guard_graphics_filtered;
+            return progress;
+        };
         const auto guard = [&](bool check_time) {
             const bool waiter = !gles_waiting_tasks_.empty() && scheduler_.host_await_count() != 0;
             const auto reason = arm64_slice_guard(has_pending_task_wakes(), host_.stop_requested(),
-                waiter, waiter && gles_completion_generation() != observed_gles_completion_,
+                waiter, graphics_changed,
                 [&] { return scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None; },
                 [&] { return check_time && std::chrono::steady_clock::now() >= local_deadline; });
             if (reason == Arm64GuardExit::None)

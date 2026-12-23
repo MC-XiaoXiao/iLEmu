@@ -544,7 +544,7 @@ static void check_slice_boundaries()
     static_assert(arm64_run_quantum(true) > arm64_poll_quantum);
     using Guard = Arm64GuardExit;
     const auto test_guard = [](bool wake, bool stop, bool waiter, bool changed, bool preempt, bool expired) {
-        return arm64_slice_guard(wake, stop, waiter, changed,
+        return arm64_slice_guard(wake, stop, waiter, [&] { return changed; },
             [&] { return preempt; }, [&] { return expired; });
     };
     assert(test_guard(true, true, true, true, true, true) == Guard::Wake);
@@ -553,6 +553,26 @@ static void check_slice_boundaries()
     assert(test_guard(false, false, false, true, true, true) == Guard::Preemption);
     assert(test_guard(false, false, true, false, false, true) == Guard::Deadline);
     assert(test_guard(false, false, false, true, false, false) == Guard::None);
+    {
+        std::uint64_t observed = 7, epoch = 8;
+        unsigned probes = 0;
+        std::array<bool, 3> ready {};
+        const auto graphics = [&] {
+            return arm64_graphics_may_progress(observed, epoch, std::array { 0U, 1U, 2U },
+                [&](unsigned task) { ++probes; return ready[task]; });
+        };
+        const auto guard = [&](bool stop, bool waiter, bool preempt) {
+            return arm64_slice_guard(false, stop, waiter, graphics,
+                [&] { return preempt; }, [] { return true; });
+        };
+        assert(guard(true, true, true) == Guard::Stop && !probes);
+        assert(guard(false, false, true) == Guard::Preemption && !probes);
+        assert(guard(false, true, true) == Guard::Preemption && probes == 3 && observed == 8);
+        assert(guard(false, true, false) == Guard::Deadline && probes == 3);
+        ++epoch;
+        ready[1] = true;
+        assert(guard(false, true, true) == Guard::Graphics && probes == 5 && observed == 8);
+    }
     for (const auto limit : { arm64_run_quantum(false), arm64_run_quantum(true),
              2 * arm64_poll_quantum + 7 }) {
         std::uint64_t consumed = 0;

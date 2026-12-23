@@ -32,6 +32,11 @@
 
 namespace ilemu {
 
+struct Arm64DarwinKernel::KqueueProbe {
+    std::uint64_t mach_generation;
+    bool timers_clean, reuse;
+};
+
 struct Arm64DarwinKernel::Kqueue {
     struct Activation {
         std::uint64_t source_generation;
@@ -130,6 +135,19 @@ struct Arm64DarwinKernel::Kqueue {
     std::optional<darwin::kqueue::WireFormat> wire_format;
     std::uint32_t level { };
     std::uint64_t activation_generation { };
+
+    // Check source stamps once per queue, including nested peek scans.
+    // Only a fully reusable scan with no dynamic notes proves emptiness.
+    std::optional<KqueueProbe> probe(const KernelSharedState& shared, std::uint32_t task,
+        std::uint64_t now, std::uint32_t frequency)
+    {
+        const auto mach = shared.mach_queue_generation_snapshot();
+        const bool timers = negative.timers_current(task, now, frequency);
+        const bool reuse = timers && negative.sources_current(shared, mach);
+        if (reuse && negative.dynamic_notes.empty())
+            return std::nullopt;
+        return KqueueProbe { mach, timers, reuse };
+    }
 
     bool can_watch(const Kqueue& child) const
     {
@@ -574,20 +592,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
 {
     // Most top-level probes are empty. Avoid constructing recursion state
     // and entering the large filter dispatcher for a complete, fresh scan.
-    auto& empty = queue.negative;
-    if (empty.dynamic_notes.empty() && empty.timers_current(pid(), now, frequency) &&
-        empty.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot())) {
+    const auto probe = queue.probe(*shared_state_, pid(), now, frequency);
+    if (!probe) {
         if (!peek && pid() == 1U)
             sandbox_audit_senders_[slot].clear();
         return {};
     }
     KqueueScan scan;
-    return scan_kevents(queue, address, capacity, now, frequency, peek, slot, scan);
+    return scan_kevents(queue, address, capacity, now, frequency, peek, slot, scan, *probe);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
-    std::uint32_t frequency, bool peek, std::uint32_t slot, KqueueScan& scan)
+    std::uint32_t frequency, bool peek, std::uint32_t slot, KqueueScan& scan, KqueueProbe probe)
 {
     const auto task = process_->pid;
     auto* senders = !peek && task == 1U ? &sandbox_audit_senders_[slot] : nullptr;
@@ -601,14 +618,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             now_ns = convert_time(now, frequency, nanoseconds_per_second);
         return *now_ns;
     };
-    const auto global_mach_gen = shared_state_->mach_queue_generation_snapshot();
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
     // Registration changes and deliveries always invalidate the whole scan.
-    const bool timers_clean = negative.timers_current(task, now, frequency);
-    bool reuse = timers_clean && negative.sources_current(*shared_state_, global_mach_gen);
-    if (reuse && negative.dynamic_notes.empty())
-        return ReturnValue { .first = 0 };
+    auto [global_mach_gen, timers_clean, reuse] = probe;
     bool observe = negative.has_cacheable_notes && !reuse;
     if (observe) {
         invalidate_wait_summary();
@@ -617,9 +630,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         if (timers_clean)
             negative.timer_deadline = deadline;
     }
-    const auto proc_gen = shared_state_->process_kevent_generation.load(std::memory_order_acquire);
-    const auto vnode_gen = observe ? negative.file_generation
-        : shared_state_->guest_file_generation_registry->mutation_generation();
+    std::optional<std::uint64_t> process_generation;
     auto cursor = negative.dynamic_notes.cbegin();
     const auto next_dynamic = [&] {
         return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
@@ -688,6 +699,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             break;
         }
         case filter_process: {
+            if (!process_generation)
+                process_generation = shared_state_->process_kevent_generation.load(std::memory_order_acquire);
+            const auto proc_gen = *process_generation;
             if (note->clean_process_generation == proc_gen)
                 break;
             const auto state = shared_state_->process_kevent_states.find(ident);
@@ -729,7 +743,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             event.filter_flags = note->filesystem->pending;
             ready = event.filter_flags != 0;
             break;
-        case filter_vnode:
+        case filter_vnode: {
+            const auto vnode_gen = observe ? negative.file_generation
+                : shared_state_->guest_file_generation_registry->mutation_generation();
             if (note->clean_vnode_generation != vnode_gen && note->vnode_watch) {
                 event.filter_flags =
                     note->vnode_watch->pending(
@@ -740,6 +756,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     note->clean_vnode_generation = vnode_gen;
             }
             break;
+        }
         case filter_timer:
             event.data = note->timer->expirations(timer_now());
             ready = event.data != 0;
@@ -759,8 +776,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             if (const auto& child = note->watched_queue) {
                 const auto [cached, inserted] = scan.readable(child.get());
                 if (inserted) {
-                    cached = static_cast<std::uint32_t>(scan_kevents(
-                        *child, 0, UINT32_MAX, now, frequency, true, slot, scan).first);
+                    if (const auto child_probe = child->probe(*shared_state_, task, now, frequency))
+                        cached = static_cast<std::uint32_t>(scan_kevents(
+                            *child, 0, UINT32_MAX, now, frequency, true, slot, scan, *child_probe).first);
                 }
                 event.data = cached;
                 ready = event.data != 0;

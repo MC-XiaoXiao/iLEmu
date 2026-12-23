@@ -23,6 +23,8 @@ std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
         bytes += size * count;
     };
     for (std::size_t i = 0; i < names.size(); ++i) {
+        if (!names[i])
+            continue;
         const auto preceding = names.first(i);
         if (std::find(preceding.begin(), preceding.end(), names[i]) !=
             preceding.end())

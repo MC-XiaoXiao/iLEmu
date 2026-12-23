@@ -25,9 +25,24 @@ constexpr std::uint64_t arm64_run_quantum(bool realtime)
 
 enum class Arm64GuardExit { None, Wake, Stop, Graphics, Preemption, Deadline };
 
-template<class Preempt, class Expired>
+// Advance only the slice's observation when every waiter is still blocked.
+// The session poll must retain its old epoch to release pipeline credits.
+template<class Tasks, class Ready>
+bool arm64_graphics_may_progress(std::uint64_t& observed, std::uint64_t epoch,
+    const Tasks& tasks, Ready&& ready)
+{
+    if (epoch == observed)
+        return false;
+    for (const auto task : tasks)
+        if (ready(task))
+            return true;
+    observed = epoch;
+    return false;
+}
+
+template<class Graphics, class Preempt, class Expired>
 Arm64GuardExit arm64_slice_guard(bool wake, bool stop, bool graphics_waiter,
-    bool graphics_changed, Preempt&& preempt, Expired&& expired)
+    Graphics&& graphics_changed, Preempt&& preempt, Expired&& expired)
 {
     if (wake)
         return Arm64GuardExit::Wake;
@@ -35,7 +50,7 @@ Arm64GuardExit arm64_slice_guard(bool wake, bool stop, bool graphics_waiter,
         return Arm64GuardExit::Stop;
     // A pipeline-only completion frees credits, but cannot make any guest
     // thread runnable. The ordinary end-of-slice poll still reaps it.
-    if (graphics_waiter && graphics_changed)
+    if (graphics_waiter && graphics_changed())
         return Arm64GuardExit::Graphics;
     if (preempt())
         return Arm64GuardExit::Preemption;

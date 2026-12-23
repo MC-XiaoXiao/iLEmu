@@ -95,6 +95,7 @@ public:
         std::uint32_t token, std::uint32_t layer);
     [[nodiscard]] bool has_queued_swap(std::optional<std::uint32_t> token) const;
     void cancel_queued_swaps(std::uint32_t connection);
+    [[nodiscard]] bool cancel_queued_swap(std::uint32_t token, std::uint32_t layer);
     [[nodiscard]] bool has_surface_client(std::uint32_t pid,
         std::uint32_t connection) const;
     void close_surface_client(

@@ -374,8 +374,10 @@ void Arm64GlesBridge::issue(AddressSpace64& memory, Arm64State& state,
 
 void Arm64GlesBridge::flush_shared_publications() const
 {
-    if (host_)
+    if (host_) {
+        host_->finish_swap_on_teardown();
         static_cast<void>(Arm64HostGles::drain_lazy_shared());
+    }
 }
 
 void Arm64GlesBridge::forget_thread(std::uint32_t slot)
@@ -405,6 +407,11 @@ bool Arm64GlesBridge::has_pending_host_call() const
     return host_ && host_->has_pending_host_call();
 }
 
+bool Arm64GlesBridge::host_call_may_progress() const
+{
+    return host_ && host_->host_call_may_progress();
+}
+
 std::vector<std::uint32_t> Arm64GlesBridge::complete_host_calls()
 {
     return host_ ? host_->complete_host_calls() : std::vector<std::uint32_t> { };
@@ -412,9 +419,10 @@ std::vector<std::uint32_t> Arm64GlesBridge::complete_host_calls()
 
 void Arm64GlesBridge::reset(Cpu64& cpu)
 {
-    if (host_)
+    if (host_) {
+        host_->finish_swap_on_teardown();
         host_->remove_overrides(cpu);
-    else if (gateway_) {
+    } else if (gateway_) {
         for (const auto entry : native_entries_)
             cpu.remove_instruction_fetch_override(entry);
     }

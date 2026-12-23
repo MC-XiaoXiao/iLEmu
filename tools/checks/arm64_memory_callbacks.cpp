@@ -468,6 +468,19 @@ void check_vm_map_summary_cache()
     require(!map.region_summary_at(base + 8), "unmap invalidates summary cache");
     map.clear();
     require(!map.overlaps(base, base + page_size, MemoryPermission::None), "clear invalidates summary cache");
+    // Exercise direct-mapped collisions, sparse holes and non-recent hits.
+    for (unsigned n = 0; n < 160; ++n) {
+        const auto address = base + 2 * n * page_size;
+        map.map_or(address, address + page_size, n & 1 ? writable : read_only);
+    }
+    for (unsigned n = 0; n < 320; ++n) {
+        const auto index = n * 43 % 160;
+        const auto address = base + 2 * index * page_size;
+        const auto region = map.region_summary_at(address + page_size - 1);
+        require(region && region->address == address && region->end == address + page_size &&
+                region->permissions == (index & 1 ? writable : read_only) &&
+                !map.region_summary_at(region->end), "summary collision reused a sparse neighbour");
+    }
 }
 
 std::uint64_t read_word(Cpu64Memory& memory, std::uint64_t address)
@@ -1186,6 +1199,20 @@ void check_code_page_cache_permission_revocation()
     { const Cpu64Memory::Slice slice { memory };
       require(!memory.read_code(page1), "revoked code page is rejected");
       require(bool(memory.read_code(page2)), "unmodified code page remains executable"); }
+    require(space.protect(page1, page_size, verified_executable), "restore execute access");
+    auto shared = space.share_pages(page1, page_size);
+    AddressSpace64 writer;
+    require(shared && writer.map_page_backings(base, *shared, writable), "create code alias");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(memory.read_code(page1) == code[0] && !memory.read_code(page1 + 1) &&
+                memory.read_code(page1 + page_size - 4) == 0, "single-page instruction boundaries");
+        require(writer.write32(base, code[1]) && memory.read_code(page1) == code[1],
+            "single-page fetch cached an externally writable backing");
+    }
+    space.require_verified_execution(true);
+    { const Cpu64Memory::Slice slice { memory };
+      require(!memory.read_code(page1), "aliased code bypassed verification"); }
 }
 
 void check_recent_pages_outside_slice()

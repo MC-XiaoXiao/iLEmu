@@ -65,6 +65,19 @@ int main()
     assert(scheduler.register_thread(thread));
     auto slice = scheduler.choose_next();
     assert(slice && slice->thread == thread);
+    const XnuThreadId peer { 2, 1 };
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::None);
+    assert(scheduler.register_thread(peer));
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::None);
+    assert(scheduler.set_base_priority(peer, 40));
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::Preempt);
+    assert(scheduler.bind_thread(peer, 0) && scheduler.peek_next_for_processor(0) == peer);
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::Preempt);
+    assert(scheduler.set_realtime(peer, 1'300'000, 130'000, 650'000, false));
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::Urgent);
+    assert(scheduler.preemption_for(thread, 1) == XnuPreemption::None);
+    assert(scheduler.remove_thread(peer));
+    assert(scheduler.preemption_for(thread, 0) == XnuPreemption::None);
     assert(scheduler.complete_slice(thread, baseline_ticks,
         XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred));
     const auto charged = scheduler.statistics(thread)->user_ticks;

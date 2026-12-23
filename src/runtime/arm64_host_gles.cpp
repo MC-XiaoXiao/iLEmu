@@ -568,6 +568,21 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
         : gl_count + 1 + static_cast<std::size_t>(entry - entries_.begin()));
     if (arm64_perf_detail)
         dispatch_timer.attribute(perf_gl(dispatch_operation_).dispatch);
+    // Signal delivery can nest another GLI call on this thread's signal
+    // stack. Return only the matching accepted invocation, even if another
+    // thread has since parked the process on an unrelated host operation.
+    if (!swap_results_.empty() && entry != entries_.end() &&
+        static_cast<Entry>(entry - entries_.begin()) == Entry::SetInteger &&
+        static_cast<std::uint32_t>(cpu.x[1]) == eagl_gli::framebuffer_swap_signal) {
+        const auto result = std::ranges::find(swap_results_, swap_invocation(cpu, thread), &SwapResult::invocation);
+        if (result != swap_results_.end()) {
+            cpu.x[0] = result->status;
+            swap_results_.erase(result);
+            report_entry(pid, Entry::SetInteger, cpu.x[0], eagl_gli::framebuffer_swap_signal);
+            cpu.pc = cpu.x[30];
+            return true;
+        }
+    }
     if (host_call_) {
         host_waiters_.insert(thread);
         cpu.pc = pc;
@@ -632,8 +647,13 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                     }
                 }
             }
-            cpu.x[0] = (gpu_denied && needs_gpu) ? bad_renderer
-                : native(memory, cpu, operation, pid, display, kernel);
+            const auto result = (gpu_denied && needs_gpu) ? bad_renderer
+                : native(memory, cpu, operation, pid, display, kernel, thread);
+            if (host_call_) {
+                cpu.pc = pc;
+                return true;
+            }
+            cpu.x[0] = result;
         } catch (const std::bad_alloc&) {
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
         }
@@ -679,6 +699,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                             const auto reader = texture->storage->last_sample.lock();
                             if (reader && !reader->ready()) {
                                 wait_for_program(thread, current, [reader] { return reader->ready(); });
+                                host_call_->blocked_on = reader;
                                 cpu.pc = pc;
                                 return true;
                             }
@@ -689,6 +710,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                         if (!group.pending_private_draws.empty() &&
                             needs_private_barrier(memory, cpu, current, group, operation) &&
                             settle_pending_private_draw(group, current, thread, operation == Gl::GetError)) {
+                            if (arm64_perf_detail && (operation == Gl::DrawArrays || operation == Gl::DrawElements))
+                                ++arm64_perf_detail->draw_producer_waits;
                             cpu.pc = pc;
                             return true;
                         }
@@ -753,6 +776,7 @@ void Arm64HostGles::forget_thread(std::uint32_t thread)
 {
     host_waiters_.erase(thread);
     sync_waits_.erase(thread);
+    std::erase_if(swap_results_, [thread](const auto& item) { return item.invocation.thread == thread; });
     if (host_call_ && host_call_->thread == thread)
         host_call_->thread.reset();
 }
@@ -765,8 +789,9 @@ bool Arm64HostGles::waiting_for_host(std::uint32_t thread) const
 std::vector<std::uint32_t> Arm64HostGles::complete_host_calls()
 {
     reap_completed_pipelined_work();
-    if (!host_call_)
+    if (!host_call_may_progress())
         return { };
+    host_call_->blocked_on.reset();
     Arm64Timer continuation { host_call_->phase };
     if (arm64_perf_detail)
         continuation.attribute(perf_gl(host_call_->operation).continuation);
@@ -969,7 +994,7 @@ std::uint32_t Arm64HostGles::create_context(AddressSpace64& memory,
 
 std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cpu,
     Entry entry, std::uint32_t pid, Arm64DisplayResources& display,
-    KernelSharedState* kernel)
+    KernelSharedState* kernel, std::uint32_t thread)
 {
     const auto& x = cpu.x;
     switch (entry) {
@@ -1018,9 +1043,12 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
         }
         return bad_context;
     case Entry::SetInteger:
-        if (const auto context = contexts_.find(x[0]); context != contexts_.end())
+        if (const auto context = contexts_.find(x[0]); context != contexts_.end()) {
+            if (static_cast<std::uint32_t>(x[1]) == eagl_gli::framebuffer_swap_signal)
+                return start_swap(memory, context->second, cpu, thread, kernel);
             return set_integer(memory, context->second,
                 static_cast<std::uint32_t>(x[1]), x[2], pid, display, kernel);
+        }
         return bad_context;
     case Entry::Destroy:
         if (const auto it = contexts_.find(x[0]); it != contexts_.end() && !publish_context(it->second)) {
@@ -1083,6 +1111,87 @@ std::shared_ptr<Arm64HostGles::Storage>* Arm64HostGles::bound_image(
     return &context.bindings()[*slot]->storage;
 }
 
+Arm64HostGles::SwapInvocation Arm64HostGles::swap_invocation(
+    const Arm64State& cpu, std::uint32_t thread)
+{
+    return { thread, cpu.pc - 4U, cpu.sp, cpu.x[30], cpu.x[0], cpu.x[2] };
+}
+
+std::uint32_t Arm64HostGles::start_swap(AddressSpace64& memory, Context& context,
+    const Arm64State& cpu, std::uint32_t thread, KernelSharedState* kernel)
+{
+    std::array<std::uint32_t, 3> words;
+    if (!memory.copy_out(cpu.x[2], std::as_writable_bytes(std::span { words })))
+        return bad_address;
+    if (!kernel)
+        return bad_value;
+    const auto id = swap_invocation(cpu, thread);
+    auto& swap = pending_swap_.emplace(id, context, *kernel, words);
+    swap.publication.reserve(context);
+    if (!swap.publication.reserved)
+        return finish_swap(false);
+
+    // Install all fallible bookkeeping before exposing a FIFO readback.
+    // A failed allocation releases the reservation with its CPU drain intact.
+    try {
+        // The process has one host continuation. No other swap can use
+        // this slot until it completes, even if older returns are consumed.
+        swap_results_.reserve(swap_results_.size() + 1);
+        wait_for_program(thread, context, [this] {
+            host_call_->blocked_on = pending_swap_->publication.pending();
+            if (host_call_->blocked_on)
+                return false;
+            const auto invocation = pending_swap_->invocation;
+            const auto status = finish_swap(false);
+            if (host_call_->thread)
+                swap_results_.push_back({ invocation, status });
+            return true;
+        });
+    } catch (...) {
+        pending_swap_.reset();
+        throw;
+    }
+    host_call_->blocked_on = swap.publication.pending();
+    if (!host_call_->blocked_on) {
+        host_call_.reset();
+        return finish_swap(false);
+    }
+    if (arm64_perf_detail)
+        ++arm64_perf_detail->swap_waits;
+    return 0; // Dispatch leaves the SVC and the issuer's registers intact.
+}
+
+std::uint32_t Arm64HostGles::finish_swap(bool teardown)
+{
+    auto& swap = *pending_swap_;
+    const auto [service, token, layer] = swap.words;
+    auto& kernel = swap.kernel;
+    // No Mach lock spans FIFO work or scatter. Keep writers excluded until
+    // the compositor has consumed the published image under the Mach lock.
+    const bool published = swap.publication.publish(swap.context);
+    auto status = bad_renderer;
+    if (!published)
+        record_gpu_failure(swap.context);
+    if (published || teardown) {
+        const std::lock_guard lock(kernel.mach_mutex);
+        if (published)
+            status = kernel_iokit::display::signal_arm64_swap_locked(
+                kernel, service, token, layer) == 0 ? 0U : bad_value;
+        else
+            kernel_iokit::display::fail_arm64_swap_locked(kernel, service, token, layer);
+    }
+    pending_swap_.reset();
+    return status;
+}
+
+void Arm64HostGles::finish_swap_on_teardown()
+{
+    if (!pending_swap_)
+        return;
+    host_call_.reset();
+    static_cast<void>(finish_swap(true));
+}
+
 std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
     std::uint32_t parameter, std::uint64_t values, std::uint32_t pid,
     Arm64DisplayResources& display, KernelSharedState* kernel)
@@ -1113,22 +1222,6 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         if (*priority != 0 || allows_high_priority(kernel, pid))
             context.parameters.insert_or_assign(parameter, *priority);
         return 0;
-    }
-    if (parameter == eagl_gli::framebuffer_swap_signal) {
-        std::array<std::uint32_t, 3> words;
-        if (!memory.copy_out(values, std::as_writable_bytes(std::span { words })))
-            return bad_address;
-        if (!kernel)
-            return bad_value;
-        if (!publish_context(context)) {
-            record_gpu_failure(context);
-            return bad_renderer;
-        }
-        // The host-call gate lets GLI resume only after earlier draw work
-        // has completed and its IOSurface writeback is visible.
-        std::lock_guard lock(kernel->mach_mutex);
-        return kernel_iokit::display::signal_arm64_swap_locked(
-            *kernel, words[0], words[1], words[2]) == 0 ? 0 : bad_value;
     }
     if (parameter == eagl_gli::iosurface_orientation) {
         const auto target = memory.read32(values);
@@ -1453,6 +1546,7 @@ bool Arm64HostGles::wait_before_cpu_access(Context& context, std::uint32_t threa
         context.server_wait.reset();
         return true;
     });
+    host_call_->blocked_on = context.server_wait;
     host_call_->retry_instruction = true;
     return true;
 }
@@ -1928,6 +2022,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     if (operation == Gl::DrawArrays || operation == Gl::DrawElements) {
         if (!target)
             return set_error(context, invalid_operation);
+        if (target->iosurface && wait_before_surface_write(context, thread, target))
+            return;
         return draw_program(memory, cpu, context, thread, display, target,
             operation == Gl::DrawElements);
     }
@@ -1982,7 +2078,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 planes.region = area;
             if (!clear_color || !target->iosurface)
                 return clear_private(context, thread, clear_color ? target : nullptr, area, planes);
-            if (defer_clear(context, thread, display, target, area, planes))
+            if (wait_before_surface_write(context, thread, target) ||
+                defer_clear(context, thread, display, target, area, planes))
                 return;
             if (wait_before_cpu_access(context, thread))
                 return;
