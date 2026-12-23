@@ -220,7 +220,7 @@ bool BasicVmMap<Address>::accessible(
         cursor = region->second.end;
         if (cursor >= end) {
             if (region->first <= start && region->second.end >= end)
-                cache_summary(RegionSummary { region->first, region->second.end,
+                cache_summary(start, RegionSummary { region->first, region->second.end,
                     region->second.permissions, bool(region->second.purgable) });
             return true;
         }
@@ -286,7 +286,7 @@ BasicVmMap<Address>::region_summary_at(Address address) const
         return std::nullopt;
     const RegionSummary summary { containing->first, containing->second.end,
         containing->second.permissions, bool(containing->second.purgable) };
-    cache_summary(summary);
+    cache_summary(address, summary);
     return summary;
 }
 

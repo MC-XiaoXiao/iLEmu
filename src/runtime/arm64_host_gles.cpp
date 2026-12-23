@@ -309,9 +309,33 @@ void Arm64HostGles::remove_overrides(Cpu64& cpu) const
     }
 }
 
+Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
+{
+    static constexpr auto names = [] {
+        std::array<std::string_view, gl_count + 1 + entry_count> result {};
+        static_assert(base_gl_symbols.size() + additional_gl_symbols.size() == fixed_gl_count);
+        auto out = std::ranges::copy(base_gl_symbols, result.begin()).out;
+        out = std::ranges::copy(additional_gl_symbols, out).out;
+        out = std::ranges::copy(programmable_gl_symbols, out).out;
+        out = std::ranges::copy(extension_gl_symbols, out).out;
+        *out++ = "unknown";
+        constexpr std::array<std::string_view, entry_count> native {
+            "ChoosePixelFormat", "DestroyPixelFormat", "CreateContext", "CreateContextWithShared",
+            "DestroyContext", "GetInteger", "SetInteger", "CreateShared", "RetainShared", "ReleaseShared"
+        };
+        std::ranges::copy(native, out);
+        return result;
+    }();
+    static_assert(names.size() <= std::tuple_size_v<decltype(Arm64PerfDetail::gl)>);
+    auto& row = arm64_perf_detail->gl[operation];
+    row.name = names[operation];
+    return row;
+}
+
 bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
     std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources& display)
 {
+    Arm64Timer timer { Arm64Phase::OtherGl };
     if (svc != host_svc || !gateway_ || host_call_)
         return false;
     const auto pc = cpu.pc - 4U;
@@ -319,6 +343,10 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         (pc - gateway_) % 4U != 0 || std::ranges::find(entries_, pc) != entries_.end())
         return false;
 
+    const auto operation = operations_[(pc - gateway_) / 4U];
+    auto* detail = arm64_perf_detail ? &perf_gl(static_cast<std::size_t>(operation)) : nullptr;
+    if (detail)
+        timer.attribute(detail->declined);
     const auto context = contexts_.find(cpu.x[0]);
     if (context == contexts_.end())
         return false;
@@ -327,11 +355,6 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     if (sharegroup == sharegroups_.end())
         return false;
     auto& group = sharegroup->second;
-    // Publish earlier draw failures before this call can set the first error.
-    if (!group.pending_private_draws.empty())
-        reap_private(group);
-    const auto operation = operations_[(pc - gateway_) / 4U];
-
     // Match full dispatch's error conversion, including guest copy and
     // name allocation failures. Never retry after a partial mutation.
     const auto invoke = [&] {
@@ -365,8 +388,12 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         }
         if (name) {
             const auto next = textures.find(name);
-            if (next == textures.end() || !next->second || next->second->target != target)
-                return false;
+            if (next == textures.end() || !next->second || next->second->target != target) {
+                // First bind creates one object. The old binding is still
+                // owned by its namespace, including on allocation failure.
+                invoke();
+                break;
+            }
             current = next->second;
         } else {
             current.reset();
@@ -394,18 +421,38 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     }
     case Gl::BindRenderbuffer: {
         const auto name = static_cast<std::uint32_t>(cpu.x[2]);
-        if (static_cast<std::uint32_t>(cpu.x[1]) != gles_abi::renderbuffer ||
-            (name && !group.renderbuffers.contains(name)))
-            return false;
-        local.renderbuffer = name;
+        if (static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::renderbuffer &&
+            (!name || group.renderbuffers.contains(name)))
+            local.renderbuffer = name;
+        else
+            invoke(); // Binding an unused name inserts at most one empty object.
         break;
     }
     case Gl::BindFramebuffer: {
         const auto name = static_cast<std::uint32_t>(cpu.x[2]);
-        if (static_cast<std::uint32_t>(cpu.x[1]) != gles_abi::framebuffer ||
-            (name && !local.framebuffers.contains(name)))
-            return false;
-        local.framebuffer = name;
+        if (static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::framebuffer &&
+            (!name || local.framebuffers.contains(name)))
+            local.framebuffer = name;
+        else
+            invoke();
+        break;
+    }
+    case Gl::FramebufferTexture:
+    case Gl::FramebufferRenderbuffer: {
+        // Texture and Renderbuffer wrappers are session-thread only. An
+        // orphan's last attachment can release renderer storage, so leave
+        // that operation to full dispatch even if the name was reused.
+        const auto fb = local.framebuffers.find(local.framebuffer);
+        if (fb != local.framebuffers.end()) {
+            const auto& attachments = fb->second;
+            const auto point = static_cast<std::uint32_t>(cpu.x[2]);
+            if ((point == gles_abi::color_attachment0 &&
+                    (attachments.color.use_count() == 1 || attachments.color_texture.use_count() == 1)) ||
+                (point == gles_abi::depth_attachment && attachments.depth.use_count() == 1) ||
+                (point == gles_abi::stencil_attachment && attachments.stencil.use_count() == 1))
+                return false;
+        }
+        invoke();
         break;
     }
     case Gl::GetError: {
@@ -415,7 +462,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
             return false;
         if (has_pending_deferred_draw(local))
             return false;
-        cpu.x[0] = local.error->exchange(0);
+        cpu.x[0] = local.error->take();
         break;
     }
     case Gl::IsSync:
@@ -496,6 +543,8 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     default:
         return false;
     }
+    if (detail)
+        timer.attribute(detail->local);
     cpu.pc = cpu.x[30];
     return true;
 }
@@ -506,17 +555,25 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 {
     if (svc != host_svc)
         return false;
-    const Arm64Timer dispatch_timer { Arm64Phase::OtherGl };
+    Arm64Timer dispatch_timer { Arm64Phase::OtherGl };
     const auto pc = cpu.pc - 4U;
     const auto entry = std::ranges::find(entries_, pc);
     const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
                           (pc - gateway_) % 4U == 0;
-    if (host_call_ && (entry != entries_.end() || in_table)) {
+    if (entry == entries_.end() && !in_table)
+        return false;
+    static_assert(gl_count + entry_count <= UINT8_MAX);
+    dispatch_operation_ = static_cast<std::uint8_t>(entry == entries_.end()
+        ? static_cast<std::size_t>(operations_[(pc - gateway_) / 4U])
+        : gl_count + 1 + static_cast<std::size_t>(entry - entries_.begin()));
+    if (arm64_perf_detail)
+        dispatch_timer.attribute(perf_gl(dispatch_operation_).dispatch);
+    if (host_call_) {
         host_waiters_.insert(thread);
         cpu.pc = pc;
         return true;
     }
-    if (arm64_perf && (entry != entries_.end() || in_table)) {
+    {
         auto phase = Arm64Phase::OtherGl;
         if (entry == entries_.end()) {
             switch (operations_[(pc - gateway_) / 4U]) {
@@ -537,8 +594,11 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment) {
             phase = Arm64Phase::Upload;
         }
-        arm64_perf->phase = phase;
-        ++arm64_perf->samples[static_cast<unsigned>(phase)].calls;
+        dispatch_phase_ = phase;
+        if (arm64_perf) {
+            arm64_perf->phase = phase;
+            ++arm64_perf->samples[static_cast<unsigned>(phase)].calls;
+        }
     }
     if (entry != entries_.end()) {
         const auto operation = static_cast<Entry>(entry - entries_.begin());
@@ -677,7 +737,9 @@ std::vector<std::uint32_t> Arm64HostGles::complete_host_calls()
     reap_completed_pipelined_work();
     if (!host_call_)
         return { };
-    const Arm64Timer continuation { host_call_->phase };
+    Arm64Timer continuation { host_call_->phase };
+    if (arm64_perf_detail)
+        continuation.attribute(perf_gl(host_call_->operation).continuation);
     if (!host_call_->complete())
         return { };
     std::vector<std::uint32_t> ready;
@@ -1297,10 +1359,31 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         set_error(context, invalid_value);
 }
 
+void Arm64HostGles::ErrorState::record(std::uint64_t order, std::uint32_t value)
+{
+    const std::lock_guard lock { mutex };
+    if (!code || order < sequence) {
+        sequence = order;
+        code = value;
+    }
+}
+
+std::uint32_t Arm64HostGles::ErrorState::take()
+{
+    const std::lock_guard lock { mutex };
+    sequence = 0;
+    return std::exchange(code, 0);
+}
+
+std::uint32_t Arm64HostGles::ErrorState::load() const
+{
+    const std::lock_guard lock { mutex };
+    return code;
+}
+
 void Arm64HostGles::set_error(Context& context, std::uint32_t error)
 {
-    std::uint32_t empty {};
-    context.error->compare_exchange_strong(empty, error);
+    context.error->record(context.next_error_sequence++, error);
 }
 
 void Arm64HostGles::report_slot(std::uint32_t pid, std::size_t slot)
@@ -1699,7 +1782,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::GetError:
         if (!publish_context(context, true))
             set_error(context, invalid_operation);
-        cpu.x[0] = context.error->exchange(0);
+        cpu.x[0] = context.error->take();
         return;
     case Gl::GetString: {
         const auto name = arg(1);

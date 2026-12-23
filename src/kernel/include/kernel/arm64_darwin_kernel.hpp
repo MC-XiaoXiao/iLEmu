@@ -19,6 +19,8 @@
 #include "mach/mach_namespace.hpp"
 #include "network/host_network.hpp"
 
+#include <boost/container/flat_map.hpp>
+
 #include <array>
 #include <cstdint>
 #include <ctime>
@@ -583,7 +585,9 @@ private:
         std::uint32_t frequency;
         std::optional<std::uint64_t> deadline;
     };
-    std::map<std::uint32_t, KeventWait> kevent_waits_;
+    // Short, frequently scanned wait lists. No references escape a probe.
+    // Preserve slot order for multiple consumers of one edge or Mach queue.
+    boost::container::flat_map<std::uint32_t, KeventWait> kevent_waits_;
     std::map<std::uint32_t, SelectWait> select_waits_;
     struct SocketReadWait {
         std::shared_ptr<NetworkSocket> socket;
@@ -644,7 +648,7 @@ private:
         std::uint64_t ticket;
         std::optional<std::uint64_t> deadline;
     };
-    std::map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
+    boost::container::flat_map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
     std::map<std::uint32_t, SandboxAuditSenders> sandbox_audit_senders_;
     struct ClockWait {
         std::uint64_t deadline;

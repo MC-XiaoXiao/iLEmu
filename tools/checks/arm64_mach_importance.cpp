@@ -260,6 +260,71 @@ void check_error_paths(Fixture& f)
     require(!task.boosted(), "direct handoff balances too");
 }
 
+void check_counter_and_waits(Fixture& f)
+{
+    auto& guest = f.receiver;
+    const auto port = f.endpoint(f.sender, guest, false);
+    unsigned samples {};
+    constexpr std::uint64_t now = 0x123456789ULL;
+    guest.cpu.set_counter_source([&] { ++samples; return now; });
+    guest.cpu.state().pstate = 0xa0000000U;
+    require(guest.call(-3, std::array<std::uint64_t, 2> { 0, 99 }) == now &&
+        guest.cpu.state().x[1] == 99 && guest.cpu.state().pstate == 0xa0000000U &&
+        samples == 1, "mach_absolute_time preserves x1 and flags");
+    guest.call(INT32_MIN, std::array<std::uint64_t, 4> { 0x12347, 0, 0, 2 });
+    require(guest.call(INT32_MIN, std::array<std::uint64_t, 4> { 0, 0, 0, 3 }) == 0x12340 &&
+        guest.call(0, std::array<std::uint64_t, 1> { 39 }) == guest.call(39),
+        "platform TLS and indirect BSD selectors");
+    require(guest.receive(port.name) == receive_timed_out && samples == 1,
+        "zero-time receive requires no clock sample");
+    const auto block = [&](std::uint32_t slot, unsigned ms) {
+        guest.kernel->select_thread(slot);
+        require(guest.call(-31, std::array<std::uint64_t, 6> { buffer,
+            option_receive | (ms ? timeout_receive : 0U), 0, 256, port.name, ms }) == 0 &&
+            guest.kernel->take_thread_block(), "park an empty receive");
+    };
+    block(4, 0);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        const auto* first = f.shared->mach_receive_waiters.first(port.object);
+        require(first && first->receive.observed_queue_generation ==
+            f.shared->mach_receive_generation_snapshot(port.object),
+            "initial empty receive records the queue stamp");
+    }
+    require(samples == 1 && !guest.kernel->next_thread_deadline(),
+        "untimed receive needs no counter deadline");
+    block(2, 10);
+    const auto due = now + guest.cpu.counter_frequency() / 100;
+    require(samples == 2 && guest.kernel->next_thread_deadline() == due,
+        "positive receive timeout samples once at entry");
+    for (int i = 0; i < 4; ++i)
+        require(guest.kernel->collect_ready_threads(due - 1).empty(), "stable empty receive");
+    require(f.sender.send(port.send_name) == 0, "handoff to oldest ticket");
+    const auto ready = guest.kernel->collect_ready_threads(due);
+    require(ready.size() == 2 && ready[0].slot == 2 && ready[0].x0 == receive_timed_out &&
+        ready[1].slot == 4 && ready[1].x0 == 0, "FIFO handoff and ordered timeout delivery");
+    block(1, 10);
+    require(f.sender.send(port.send_name) == 0, "handoff before simultaneous timeout");
+    const auto handoff = guest.kernel->collect_ready_threads(due);
+    require(handoff.size() == 1 && handoff[0].slot == 1 && handoff[0].x0 == 0 &&
+        !guest.kernel->next_thread_deadline(), "completed message beats the deadline");
+    for (unsigned slot = 256; slot; --slot)
+        block(slot, slot % 2 ? 20 : 10);
+    for (unsigned batch = 0; batch < 2; ++batch) {
+        const auto deadline = due + batch * guest.cpu.counter_frequency() / 100;
+        require(guest.kernel->next_thread_deadline() == deadline, "preserve partial receive deadline");
+        const auto wakes = guest.kernel->collect_ready_threads(deadline);
+        require(wakes.size() == 128, "retire exactly the due receive slots");
+        for (unsigned i = 0; i < wakes.size(); ++i)
+            require(wakes[i].slot == 2 * (i + 1) - batch && wakes[i].x0 == receive_timed_out,
+                "stable Mach receive compaction");
+    }
+    require(!guest.kernel->next_thread_deadline() && !f.shared->mach_receive_waiters.first(port.object),
+        "bulk timeout retires all tickets");
+    guest.kernel->select_thread(0);
+    guest.cpu.set_counter_source({});
+}
+
 void check_receive_right_transfer(Fixture& f)
 {
     const auto watched = f.endpoint(f.sender, f.receiver);
@@ -303,6 +368,7 @@ int main()
     Fixture fixture { ILEMU_IMPORTANCE_VOLUME };
     check_delivery_and_balance(fixture);
     check_error_paths(fixture);
+    check_counter_and_waits(fixture);
     check_receive_right_transfer(fixture);
     std::cout << "LP64 Darwin 13 Mach importance checks passed\n";
 }

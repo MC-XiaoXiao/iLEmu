@@ -122,10 +122,7 @@ void Cpu64Memory::begin_slice()
     };
     invalidate_table(true, read_page_table_generation_, read_generation);
     invalidate_table(false, write_page_table_generation_, write_generation);
-    if (code_generation_ != exec_generation) {
-        code_pages_.fill({});
-        code_generation_ = exec_generation;
-    }
+    sync_code_pages(exec_generation);
     read_mapping_ = mapping;
     read_page_table_generation_ = read_generation;
     write_page_table_generation_ = write_generation;

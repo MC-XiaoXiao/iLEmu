@@ -318,6 +318,8 @@ private:
         // vfork facades share the whole map and serialize metadata/bytes here.
         std::unique_ptr<std::mutex> vfork_mutex;
         bool has_shared_executable_pages {};
+        // Only the tail can be extended, and only until a CPU observes it.
+        bool executable_change_open {};
         std::array<ExecutableChange, change_capacity> executable_changes {};
         std::size_t change_head {};
         std::size_t change_count {};
@@ -349,15 +351,20 @@ private:
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr) const;
+    [[nodiscard]] Page* resolve_uncached_page_locked(
+        std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted) const;
     void detach_page(std::uint64_t base, Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     [[nodiscard]] std::size_t resident_page_count_locked() const;
-    [[nodiscard]] bool volatile_mapping_at_locked(std::uint64_t address) const;
+    [[nodiscard]] bool volatile_mapping_at_locked(std::uint64_t address,
+        std::optional<MappingRegion>& region) const;
     void preserve_resident_peak_locked() const;
     [[nodiscard]] static bool read_page_locked(const Page* page,
         std::uint32_t offset, std::span<std::byte> data, bool verified = false);
+    [[nodiscard]] static bool read_shared_page_locked(const Page& page,
+        std::uint32_t offset, std::span<std::byte> data, bool verified);
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;

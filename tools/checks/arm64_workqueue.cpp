@@ -25,6 +25,15 @@ static void check_wait_index()
     assert(waits.sources.size() == 1 && waits.sources.contains(1));
     assert(waits.deadlines.keys_due(24).empty());
     assert(waits.deadlines.keys_due(25) == std::vector<std::uint32_t> { 2 });
+    waits.update(8, {}, 25);
+    waits.update(6, {}, 25);
+    waits.update(9, {}, 49);
+    std::vector<std::uint32_t> due;
+    waits.deadlines.for_each_due(49, [&](auto pid) { due.push_back(pid); });
+    assert((due == std::vector<std::uint32_t> { 2, 6, 8, 9 }));
+    assert(waits.deadlines.keys_due(49) == due && waits.deadlines.next_deadline() == 25);
+    for (auto pid : { 6U, 8U, 9U })
+        waits.update(pid, {}, {});
     waits.update(2, {}, 90);
     assert(waits.deadlines.next_deadline() == 50);
     waits.update(1, {}, {});

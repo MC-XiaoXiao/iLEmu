@@ -6,10 +6,16 @@
 #include "foundation/address_space.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <type_traits>
 
 namespace ilemu {
+
+class AddressSpace64;
 
 struct KeventValue {
     std::uint64_t ident { };
@@ -44,32 +50,59 @@ public:
     std::optional<KeventValue> read(
         const Memory& memory, Address address) const
     {
+        KeventValue value;
+        if constexpr (std::is_same_v<Memory, AddressSpace64> && native_layout) {
+            if (format_ == Format::Legacy64 || format_ == Format::Extended64) {
+                auto bytes = std::as_writable_bytes(std::span { &value, 1 }).first(size());
+                if (!memory.copy_out(address, bytes))
+                    return std::nullopt;
+                return value;
+            }
+        }
         if (!memory.accessible(address, size(), MemoryPermission::Read))
             return std::nullopt;
-        KeventValue value;
-        value.ident =
-            wide() ? *memory.read64(address) : *memory.read32(address);
-        value.filter = static_cast<std::int16_t>(
-            *memory.read16(address + filter_offset()));
-        value.flags = *memory.read16(address + filter_offset() + 2U);
-        value.filter_flags = *memory.read32(address + flags_offset());
-        value.data = wide() ? static_cast<std::int64_t>(
-                                  *memory.read64(address + data_offset()))
-                            : static_cast<std::int32_t>(
-                                  *memory.read32(address + data_offset()));
-        value.user_data = wide() ? *memory.read64(address + user_offset())
-                                 : *memory.read32(address + user_offset());
-        if (qos())
-            value.qos = *memory.read32(address + 12U);
-        for (std::uint32_t i = 0; i < extension_count(); ++i)
-            value.extension[i] =
-                *memory.read64(address + extension_offset() + i * 8U);
+        // Permission preflight cannot guarantee a later page-in succeeds.
+        const auto word = [&](Address at) -> std::optional<std::uint64_t> {
+            if (wide())
+                return memory.read64(at);
+            return memory.read32(at);
+        };
+        const auto ident = word(address);
+        const auto filter = memory.read16(address + filter_offset());
+        const auto flags = memory.read16(address + filter_offset() + 2U);
+        const auto filter_flags = memory.read32(address + flags_offset());
+        const auto data = word(address + data_offset());
+        const auto user = word(address + user_offset());
+        if (!ident || !filter || !flags || !filter_flags || !data || !user)
+            return std::nullopt;
+        value.ident = *ident;
+        value.filter = static_cast<std::int16_t>(*filter);
+        value.flags = *flags;
+        value.filter_flags = *filter_flags;
+        value.data = wide() ? static_cast<std::int64_t>(*data) : static_cast<std::int32_t>(*data);
+        value.user_data = *user;
+        if (qos()) {
+            const auto quality = memory.read32(address + 12U);
+            if (!quality)
+                return std::nullopt;
+            value.qos = *quality;
+        }
+        for (std::uint32_t i = 0; i < extension_count(); ++i) {
+            const auto extension = memory.read64(address + extension_offset() + i * 8U);
+            if (!extension)
+                return std::nullopt;
+            value.extension[i] = *extension;
+        }
         return value;
     }
     template <typename Memory, typename Address>
     bool write(Memory& memory, Address address,
         const KeventValue& value) const
     {
+        if constexpr (std::is_same_v<Memory, AddressSpace64> && native_layout) {
+            if (format_ == Format::Legacy64 || format_ == Format::Extended64)
+                return memory.write(address, std::as_bytes(std::span { &value, 1 }).first(size()));
+        }
         if (!memory.accessible(address, size(), MemoryPermission::Write))
             return false;
         if (wide()) {
@@ -105,6 +138,14 @@ public:
     }
 
 private:
+    // Darwin 13 LP64 records are exactly the first 32 or 48 bytes. Use
+    // one checked transfer per record only when no host padding is exposed.
+    static constexpr bool native_layout = std::endian::native == std::endian::little &&
+        std::is_trivially_copyable_v<KeventValue> && offsetof(KeventValue, ident) == 0 &&
+        offsetof(KeventValue, filter) == 8 && offsetof(KeventValue, flags) == 10 &&
+        offsetof(KeventValue, filter_flags) == 12 && offsetof(KeventValue, data) == 16 &&
+        offsetof(KeventValue, user_data) == 24 && offsetof(KeventValue, extension) == 32 &&
+        offsetof(KeventValue, qos) == 48;
     constexpr bool wide() const { return format_ != Format::Legacy32; }
     constexpr bool qos() const { return format_ == Format::QualityOfService; }
     constexpr std::uint32_t filter_offset() const { return wide() ? 8U : 4U; }

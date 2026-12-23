@@ -28,12 +28,39 @@ namespace {
     }
 }
 
+void Arm64PerfDetail::syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local)
+{
+    const auto selector = number ? static_cast<std::uint32_t>(number) : static_cast<std::uint32_t>(x0);
+    const auto operation = static_cast<std::uint32_t>(x3);
+    if (number >= 0 && selector < bsd.size())
+        bsd[selector].record(local);
+    else if (number == INT32_MIN && operation < platform.size())
+        platform[operation].record(local);
+    else if (number < 0 && 0U - selector < mach.size())
+        mach[0U - selector].record(local);
+    else
+        other.record(local);
+}
+
+void Arm64PerfDetail::hle_call(std::uint64_t pc, bool local)
+{
+    for (auto& call : hle) {
+        if (call.pc == pc || (!call.local && !call.exits)) {
+            call.pc = pc;
+            call.record(local);
+            return;
+        }
+    }
+    other.record(local);
+}
+
 Arm64PerfWindow::Arm64PerfWindow(std::string label)
     : label_(std::move(label))
 {
     intervals_.reserve(4096);
     current_.since = start_ = Clock::now();
     arm64_perf = &current_;
+    arm64_perf_detail = &detail_;
     arm64_perf_events = &current_.events;
 }
 
@@ -46,6 +73,12 @@ void Arm64PerfWindow::accumulate(bool active)
         }
         sum.events.vsync_sent += current_.events.vsync_sent;
         sum.events.cache_clears += current_.events.cache_clears;
+        sum.events.generation_clears += current_.events.generation_clears;
+        sum.events.guest_icache_clears += current_.events.guest_icache_clears;
+        sum.events.private_capacity_clears += current_.events.private_capacity_clears;
+        sum.events.initial_code_syncs += current_.events.initial_code_syncs;
+        sum.events.range_invalidations += current_.events.range_invalidations;
+        sum.events.fetch_bypasses += current_.events.fetch_bypasses;
         sum.input_poll.calls += current_.input_poll.calls;
         sum.input_poll.time += current_.input_poll.time;
         sum.waiter_collection.calls += current_.waiter_collection.calls;
@@ -125,7 +158,17 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " active_collect_us=" << std::chrono::duration_cast<std::chrono::microseconds>(active_.waiter_collection.time).count()
         << " vsync_sent=" << total_.events.vsync_sent << " graphics_waits=" << total_.graphics_waits
         << " file_sync_waits=" << total_.file_waits << " cpu_faults=" << total_.faults
-        << " jit_cache_clears_or_faults=" << total_.events.cache_clears + total_.faults;
+        << " jit_cache_clears_or_faults=" << total_.events.cache_clears + total_.faults
+        << " jit_clear_requests=" << total_.events.cache_clears
+        << " jit_generation_clears=" << total_.events.generation_clears
+        << " jit_guest_icache_clears=" << total_.events.guest_icache_clears
+        << " jit_private_capacity=" << total_.events.private_capacity_clears
+        << " jit_shared_capacity=" << detail_.shared_clears
+        << " jit_initial_syncs=" << total_.events.initial_code_syncs
+        << " jit_ranges=" << total_.events.range_invalidations
+        << " jit_bypasses=" << total_.events.fetch_bypasses
+        << " no_svc=" << detail_.no_svc << " gl_exits=" << detail_.gl_exits
+        << " local_limit_exits=" << detail_.limit_exits << " guard_exits=" << detail_.guard_exits;
     constexpr std::array names { "unattributed", "cpu_exec", "svc_kernel", "poll",
         "present", "idle_wait", "draw", "readback_sync", "tex_upload",
         "shader_compile", "flush_swap", "other_gles" };
@@ -157,6 +200,30 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
             << " idle_ms=" << time(Phase::Idle) << " slices=" << stats.slices
             << " draws=" << sample(Phase::Draw).calls
             << " readbacks=" << sample(Phase::Readback).calls;
+    }
+    const auto calls = [&](const char* kind, auto id, const Arm64PerfDetail::Calls& row) {
+        if (row.local || row.exits)
+            out << "\n[perf] " << kind << '=' << id << " local=" << row.local << " exits=" << row.exits;
+    };
+    for (std::size_t i = 0; i < detail_.bsd.size(); ++i)
+        calls("bsd", i, detail_.bsd[i]);
+    for (std::size_t i = 0; i < detail_.mach.size(); ++i)
+        calls("mach_trap", i, detail_.mach[i]);
+    for (std::size_t i = 0; i < detail_.platform.size(); ++i)
+        calls("platform", i, detail_.platform[i]);
+    for (const auto& row : detail_.hle)
+        calls("hle_pc", row.pc, row);
+    calls("other_trap", 0, detail_.other);
+    for (const auto& row : detail_.gl) {
+        if (row.name.empty())
+            continue;
+        out << "\n[perf] gl_op=" << row.name << " local=" << row.local.calls
+            << " declined=" << row.declined.calls << " dispatch=" << row.dispatch.calls
+            << " continuation=" << row.continuation.calls
+            << " local_us=" << ms(row.local.time) * 1000
+            << " declined_us=" << ms(row.declined.time) * 1000
+            << " dispatch_us=" << ms(row.dispatch.time) * 1000
+            << " continuation_us=" << ms(row.continuation.time) * 1000;
     }
     return std::move(out).str();
 }

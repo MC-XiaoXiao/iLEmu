@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ilemu::runtime_detail {
@@ -43,6 +44,34 @@ struct Arm64PerfStats {
 // Never capture this pointer in a worker ticket. A continuation may outlive
 // the window that queued it, and is charged to the window in which it runs.
 inline thread_local Arm64PerfStats* arm64_perf {};
+
+// Bounded window totals, separate from the stats copied at every frame.
+// GL times are inclusive of nested reads/uploads. Existing phases remain
+// exclusive, so the two kinds of timing must not be added together.
+struct Arm64PerfDetail {
+    struct Calls {
+        std::uint64_t local {}, exits {};
+        void record(bool continued) { ++(continued ? local : exits); }
+    };
+    struct Hle : Calls { std::uint64_t pc {}; };
+    struct Gl {
+        std::string_view name;
+        Arm64PerfStats::Sample local, declined, dispatch, continuation;
+    };
+    std::array<Gl, 96> gl {};
+    std::array<Calls, 512> bsd {};
+    std::array<Calls, 128> mach {};
+    std::array<Calls, 4> platform {};
+    std::array<Hle, 32> hle {};
+    Calls other {};
+    std::uint64_t no_svc {}, gl_exits {}, limit_exits {}, guard_exits {};
+    std::uint64_t shared_clears {};
+
+    void syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local);
+    void hle_call(std::uint64_t pc, bool local);
+};
+
+inline thread_local Arm64PerfDetail* arm64_perf_detail {};
 
 // Input delivery can synchronously collect waiters. Do not count that
 // interval in both subcategories of the poll phase.
@@ -83,22 +112,32 @@ public:
     {
         if (stats_) {
             previous_ = stats_->phase;
-            stats_->enter(phase, Arm64PerfStats::Clock::now());
+            start_ = Arm64PerfStats::Clock::now();
+            stats_->enter(phase, start_);
             if (call)
                 ++stats_->samples[static_cast<unsigned>(phase)].calls;
         }
     }
     ~Arm64Timer()
     {
-        if (stats_)
-            stats_->enter(previous_, Arm64PerfStats::Clock::now());
+        if (stats_) {
+            const auto now = Arm64PerfStats::Clock::now();
+            stats_->enter(previous_, now);
+            if (detail_) {
+                ++detail_->calls;
+                detail_->time += now - start_;
+            }
+        }
     }
+    void attribute(Arm64PerfStats::Sample& sample) { detail_ = &sample; }
     Arm64Timer(const Arm64Timer&) = delete;
     Arm64Timer& operator=(const Arm64Timer&) = delete;
 
 private:
     Arm64PerfStats* stats_;
     Arm64Phase previous_;
+    Arm64PerfStats::Clock::time_point start_;
+    Arm64PerfStats::Sample* detail_ {};
 };
 
 class Arm64PerfWindow {
@@ -114,6 +153,7 @@ public:
     ~Arm64PerfWindow()
     {
         arm64_perf_events = nullptr;
+        arm64_perf_detail = nullptr;
         arm64_perf = nullptr;
     }
     Arm64PerfWindow(const Arm64PerfWindow&) = delete;
@@ -127,6 +167,7 @@ private:
     std::uint64_t frames_ {};
     Clock::time_point start_, last_;
     Arm64PerfStats current_, total_, active_;
+    Arm64PerfDetail detail_;
     std::vector<Clock::duration> intervals_;
     std::array<Frame, 5> slow_ {};
 };

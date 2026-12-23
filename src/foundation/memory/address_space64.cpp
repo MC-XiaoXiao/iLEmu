@@ -486,12 +486,16 @@ std::vector<AddressSpace64::ImmutableCodeRegion> AddressSpace64::immutable_code_
 
 void AddressSpace64::revoke_immutable_code_locked(std::uint64_t start, std::uint64_t end)
 {
-    // A link from any other page could enter this range. Retire the whole
-    // domain, even for permission changes which leave the X bit unchanged.
-    if (std::erase_if(mappings_->immutable_code_regions, [&](const auto& region) {
-            return start < region.end && region.start < end;
-        }))
-        invalidate_executable();
+    // Shared direct links stay inside a domain. Evict every entry into each
+    // detached domain (including untouched pages that could branch here).
+    // The normal range journal also resets the RSB and unpatches private
+    // callers, without discarding translations for unrelated images.
+    std::erase_if(mappings_->immutable_code_regions, [&](const auto& region) {
+        if (start >= region.end || region.start >= end)
+            return false;
+        invalidate_executable(ExecutableRange { region.start, region.end });
+        return true;
+    });
 }
 
 bool AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
@@ -1030,9 +1034,15 @@ AddressSpace64::MemoryUsage AddressSpace64::memory_usage() const
         resident_page_count_locked() * page_size };
 }
 
-bool AddressSpace64::volatile_mapping_at_locked(std::uint64_t address) const
+bool AddressSpace64::volatile_mapping_at_locked(std::uint64_t address,
+    std::optional<MappingRegion>& region) const
 {
-    const auto region = mappings_->map.region_at_or_after(address);
+    // Accounting walks resident pages in order under the map lock. Reuse
+    // the interval, but still sample the object's independently mutable state.
+    if (!mappings_->map.has_purgable_regions())
+        return false;
+    if (!region || address < region->address || address >= region->end)
+        region = mappings_->map.region_at_or_after(address);
     return region && region->address <= address && region->purgable &&
         region->purgable->control(vm_purgable::get_state, 0) == vm_purgable::volatile_memory;
 }
@@ -1042,13 +1052,14 @@ AddressSpace64::TaskMemoryUsage AddressSpace64::task_memory_usage() const
     const auto lock = lock_mappings();
     const auto shared_lock = lock_shared_pages();
     TaskMemoryUsage usage;
+    std::optional<MappingRegion> region;
     const auto account = [&](const auto& entry) {
         const auto& [address, page] = entry;
         usage.resident_bytes += page_size;
         // The guest has no compressor or wired user-page ledger. Charge
         // resident pages that cannot be reclaimed from a file or purgeable object.
         if (!page.file_cached && !page.backing->file_backed() &&
-            !volatile_mapping_at_locked(address))
+            !volatile_mapping_at_locked(address, region))
             usage.footprint_bytes += page_size;
     };
     for (const auto& entry : mappings_->pages)
@@ -1109,18 +1120,18 @@ AddressSpace64::ResidentPages AddressSpace64::resident_page_categories(
         // can also be visible through multiple maps with a single page owner.
         if (!visited.insert(space->mappings_.get()).second)
             continue;
-        const bool has_purgable = space->mappings_->map.has_purgable_regions();
+        std::optional<MappingRegion> region;
         const auto collect = [&](std::uint64_t address, const Page& page, bool local) {
             if (local && page.backing.use_count() == 1) {
                 ++result.total;
                 result.file_backed += page.file_cached || page.backing->file_backed();
-                result.purgeable += has_purgable && space->volatile_mapping_at_locked(address);
+                result.purgeable += space->volatile_mapping_at_locked(address, region);
                 return;
             }
             auto& flags = pages[page.backing.get()];
             if (page.file_cached || page.backing->file_backed())
                 flags |= file_backed;
-            if (has_purgable && (flags & purgeable) == 0 && space->volatile_mapping_at_locked(address))
+            if ((flags & purgeable) == 0 && space->volatile_mapping_at_locked(address, region))
                 flags |= purgeable;
         };
         for (const auto& [address, page] : space->mappings_->pages)
@@ -1369,6 +1380,13 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
                                               : shared_pages_locked(base)->recent_page(base);
     if (recent.base == base)
         return &recent.iterator->second;
+    return resolve_uncached_page_locked(base, pages, recent, faulted);
+}
+
+// Keep file I/O, verification and page-in accounting off the resident hit path.
+AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
+    std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted) const
+{
     const auto resident = pages.lower_bound(base);
     if (resident != pages.end() && resident->first == base) {
         recent = { base, resident };
@@ -1511,24 +1529,33 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
 bool AddressSpace64::read_page_locked(const Page* page,
     std::uint32_t offset, std::span<std::byte> data, bool verified)
 {
-    if (page) {
-        auto* gate = page->shared_writable ? page->backing->surface_publication_gate() : nullptr;
-        const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
-        if (surface_access && !*surface_access)
-            return false;
-        // A purge can promote a weak page reference without taking this
-        // map's lock. Even a sole owner needs synchronization outside a slice.
-        const auto lock = page->may_have_external_writers()
-                              ? page->backing->lock_instruction_read()
-                              : std::shared_lock<std::shared_mutex> { };
-        if (verified && !page->backing->verified_code(offset, data.size()))
-            return false;
-        std::copy_n(page->backing->bytes.data() + offset, data.size(), data.data());
-    } else {
+    if (!page) {
         if (verified)
             return false;
         std::fill(data.begin(), data.end(), std::byte { });
+        return true;
     }
+    if (page->may_have_external_writers())
+        return read_shared_page_locked(*page, offset, data, verified);
+    if (verified && !page->backing->verified_code(offset, data.size()))
+        return false;
+    std::copy_n(page->backing->bytes.data() + offset, data.size(), data.data());
+    return true;
+}
+
+bool AddressSpace64::read_shared_page_locked(const Page& page,
+    std::uint32_t offset, std::span<std::byte> data, bool verified)
+{
+    auto* gate = page.shared_writable ? page.backing->surface_publication_gate() : nullptr;
+    const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
+    if (surface_access && !*surface_access)
+        return false;
+    // A purge can promote a weak page reference without taking this
+    // map's lock. Even a sole owner needs synchronization outside a slice.
+    const auto lock = page.backing->lock_instruction_read();
+    if (verified && !page.backing->verified_code(offset, data.size()))
+        return false;
+    std::copy_n(page.backing->bytes.data() + offset, data.size(), data.data());
     return true;
 }
 
@@ -1911,10 +1938,10 @@ std::optional<std::string> AddressSpace64::read_c_string(
                                       ? page->backing->lock_instruction_read()
                                       : std::shared_lock<std::shared_mutex> { };
         const auto* start = page->backing->bytes.data() + (address & page_mask);
-        const auto* end = std::find(start, start + count, std::byte { });
+        const auto* zero = static_cast<const std::byte*>(std::memchr(start, 0, count));
         result.append(reinterpret_cast<const char*>(start),
-            static_cast<std::size_t>(end - start));
-        if (end != start + count)
+            zero ? static_cast<std::size_t>(zero - start) : count);
+        if (zero)
             return result;
         address += count;
     }
@@ -2098,13 +2125,29 @@ void AddressSpace64::invalidate_executable(
         const auto previous_local = std::max(image_generation_,
             mappings_->executable_generation.load(std::memory_order_relaxed));
         // Both endpoints use the same shared generation snapshot.
-        mappings_->executable_changes[mappings_->change_head] = ExecutableChange {
-            *range, previous, previous + (next - previous_local), image_generation_
-        };
-        mappings_->change_head = (mappings_->change_head + 1) % change_capacity;
-        if (mappings_->change_count < change_capacity)
-            ++mappings_->change_count;
+        const auto current = previous + (next - previous_local);
+        // Loader writes and protection updates can touch a page many times
+        // before guest execution resumes. Keep one exact union, retaining
+        // every observed boundary and any gap in the shared generations.
+        auto& last = mappings_->executable_changes[
+            (mappings_->change_head + change_capacity - 1) % change_capacity];
+        if (mappings_->executable_change_open && last.image_generation == image_generation_ &&
+            last.current_generation == previous && last.range.start <= range->end &&
+            range->start <= last.range.end) {
+            last.range.start = std::min(last.range.start, range->start);
+            last.range.end = std::max(last.range.end, range->end);
+            last.current_generation = current;
+        } else {
+            mappings_->executable_changes[mappings_->change_head] = ExecutableChange {
+                *range, previous, current, image_generation_
+            };
+            mappings_->change_head = (mappings_->change_head + 1) % change_capacity;
+            if (mappings_->change_count < change_capacity)
+                ++mappings_->change_count;
+            mappings_->executable_change_open = true;
+        }
     } else {
+        mappings_->executable_change_open = false;
         mappings_->change_count = 0;
     }
     mappings_->executable_generation.store(next, std::memory_order_release);

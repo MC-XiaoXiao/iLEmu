@@ -84,6 +84,9 @@ public:
     void sync_code_pages(std::uint64_t generation)
     {
         if (code_generation_ != generation) {
+            // The mapping lock also serializes other CPUs and vfork users.
+            // Preserve this endpoint for the next range-invalidation query.
+            memory_.mappings_->executable_change_open = false;
             code_pages_.fill({});
             code_generation_ = generation;
         }

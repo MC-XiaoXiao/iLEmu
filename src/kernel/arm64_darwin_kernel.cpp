@@ -473,6 +473,11 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t, Arm64FileSync* file_
         }
     }
     const auto number = word(state.x[16]);
+    // mach_absolute_time reads only the CPU counter, with no IPC state.
+    if (number == -3) {
+        state.x[0] = cpu.counter_ticks();
+        return;
+    }
     if (static_cast<std::uint32_t>(number) == platform_trap) {
         dispatch_platform(cpu);
         return;
@@ -3066,8 +3071,6 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
             return darwin::mach_message::send_invalid_destination;
     }
     switch (trap) {
-    case 3:
-        return cpu.counter_ticks();
     case 10:
         return mach_vm_allocate(args, false);
     case 12:

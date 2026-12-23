@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../src/foundation/cpu64_memory.hpp"
+#include "../src/runtime/arm64_slice_continuation.hpp"
 #include "../src/runtime/arm64_wait_index.hpp"
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -421,7 +422,25 @@ void wakes()
     for (int i = 0; i < 257; ++i)
         queues.note_enqueue(1);
     collect(2);
-    assert(batch.size() == 2);
+    assert(batch.empty());
+    // A matching event at the overwritten end and a topology invalidation
+    // must both survive wrap. Send waiters are global on every change.
+    index.update(33, { .mach_send = true }, {});
+    collect(2);
+    for (const unsigned change : { 1U, 2U, 0U }) {
+        if (change)
+            queues.note_enqueue(change);
+        else
+            queues.note_topology_change();
+        for (int i = 0; i < 257; ++i)
+            queues.note_enqueue(1);
+        collect(2);
+        assert(batch.size() == (change == 1 ? 1U : 3U));
+        assert(batch.front().pid == 33);
+        for (const auto& wake : batch)
+            assert(wake.mask == M::Mach);
+    }
+    index.update(33, {}, {});
 
     // Reuse scratch slots across a large batch, a smaller batch, and a
     // differently ordered batch with overlapping categories.
@@ -468,11 +487,106 @@ static void check_vm_summary()
     map.unmap(data, data + page);
     assert(!map.accessible(data, data + 8, MemoryPermission::Read));
     assert(map.accessible(data + page, data + 2 * page, MemoryPermission::Read));
+
+    // More mappings than slots, including two different sub-page spans
+    // with the same index. Neither collisions nor the MRU may bridge a hole.
+    for (unsigned i = 0; i < 128; ++i) {
+        const auto start = pc + i * 64 * page;
+        map.map_or(start, start + 64, rw);
+        map.map_or(start + 128, start + 3 * page, MemoryPermission::Read);
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto start = pc + (i * 71 % 128) * 64 * page;
+        assert(map.region_summary_at(start)->permissions == rw);
+        assert(!map.region_summary_at(start + 64));
+        assert(map.region_summary_at(start + 128)->permissions == MemoryPermission::Read);
+        assert(!map.accessible(start + page, start + 2 * page, MemoryPermission::Write));
+        assert(map.region_summary_at(start)->end == start + 64);
+    }
+    auto copy = map;
+    map.clear();
+    assert(!map.region_summary_at(pc) && copy.region_summary_at(pc)->permissions == rw);
+}
+
+static void check_slice_boundaries()
+{
+    using namespace ilemu::runtime_detail;
+    Arm64State state {};
+    for (const auto number : { 20U, 24U, 25U, 39U, 43U, 47U, 116U, 180U, 372U }) {
+        state.x[16] = number;
+        assert(arm64_slice_local_syscall(state));
+        state.x[16] = 0;
+        state.x[0] = number;
+        assert(arm64_slice_local_syscall(state));
+    }
+    for (const auto number : { -31, -32, -3, 3, 93, 363, 368, 369 }) {
+        state.x[16] = static_cast<std::uint64_t>(number);
+        assert(arm64_slice_local_syscall(state) == (number == -3));
+        state.x[0] = state.x[16];
+        state.x[16] = 0;
+        assert(!arm64_slice_local_syscall(state));
+    }
+    state.x[16] = 0x80000000U;
+    for (unsigned op = 0; op <= 4; ++op) {
+        state.x[3] = op;
+        assert(arm64_slice_local_syscall(state) == (op >= 1 && op <= 3));
+    }
+    unsigned runs {}, calls {};
+    using Halt = Dynarmic::HaltReason;
+    const auto result = run_arm64_slice(6, UINT64_MAX - 1,
+        [&](std::uint64_t budget, std::uint64_t origin) {
+            assert(budget == 6 - runs * 3 && origin == UINT64_MAX - (runs == 0));
+            ++runs;
+            return Cpu64RunResult { Halt::UserDefined1, 3, 0x80, {}, {} };
+        }, [&](unsigned svc) { ++calls; return svc == 0x80; });
+    assert(result.ticks == 6 && runs == 2 && calls == 1);
+    for (unsigned i = 0; i < 5; ++i) {
+        Cpu64RunResult stop { Halt::UserDefined1, 1, 0x80, {}, {} };
+        if (i == 0) stop.reason |= Halt::MemoryAbort;
+        if (i == 1) stop.ticks_consumed = 0;
+        if (i == 2) stop.fault.emplace();
+        if (i == 3) stop.exception.emplace();
+        const auto stopped = run_arm64_slice(3, 0, [&](auto, auto) { return stop; },
+            [&](auto) { assert(i == 4); return false; });
+        assert(stopped.ticks == stop.ticks_consumed && stopped.stop.svc == 0x80);
+    }
+}
+
+static void check_resident_reads()
+{
+    AddressSpace64 space;
+    const auto object = std::make_shared<VmPurgableObject>();
+    assert(space.map(data, 2 * page, rw));
+    assert(space.map(pc, 2 * page, rw, AddressSpace64::MappingMode::Exclusive, {}, object));
+    const std::array text { 'a', 'b', 'c', '\0' };
+    for (auto base : { data, pc }) {
+        assert(space.write(base + page - 2, bytes(text)));
+        for (unsigned i = 0; i < 3; ++i) {
+            assert(space.read_c_string(base + page - 2, 4) == "abc");
+            assert(!space.read_c_string(base + page - 2, 3));
+            assert(space.read32(base + page - 2) == 0x00636261U);
+        }
+    }
+    using namespace vm_purgable;
+    assert(space.task_memory_usage().footprint_bytes == 4 * page);
+    assert(object->control(set_state, volatile_memory) == nonvolatile);
+    const std::array<const AddressSpace64*, 2> spaces { &space, &space };
+    auto categories = AddressSpace64::resident_page_categories(spaces);
+    assert(categories.total == 4 && categories.purgeable == 2);
+    assert(space.task_memory_usage().footprint_bytes == 2 * page);
+    assert(object->control(set_state, nonvolatile) == volatile_memory);
+    assert(space.task_memory_usage().footprint_bytes == 4 * page);
+    assert(space.unmap(data + page, page));
+    assert(!space.read_c_string(data + page - 2, 4));
+    assert(space.map(data + page, page, rw));
+    assert(space.read_c_string(data + page - 2, 4) == "ab");
 }
 
 int main()
 {
     check_vm_summary();
+    check_slice_boundaries();
+    check_resident_reads();
     wakes();
     retention();
     shared_file_growth();

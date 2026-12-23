@@ -63,7 +63,8 @@ public:
     UserlandHleRegistry64& operator=(const UserlandHleRegistry64&) = delete;
 
     [[nodiscard]] bool register_function(std::uint64_t entry, Handler handler);
-    [[nodiscard]] bool dispatch(std::uint32_t svc, std::uint32_t thread);
+    // Set tried_leaf only after try_dispatch_leaf declined this same SVC.
+    [[nodiscard]] bool dispatch(std::uint32_t svc, std::uint32_t thread, bool tried_leaf = false);
     void prepare_thread(std::uint32_t thread);
     void forget_thread(std::uint32_t thread);
     void inherit_mappings(const UserlandHleRegistry64& parent,

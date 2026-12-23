@@ -73,12 +73,8 @@ namespace {
 std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
     const DyldSharedCache& cache, bool use_host_contexts)
 {
-    constexpr std::array<std::string_view, gl_count> names { "_glClear",
-        "_glClearColor", "_glBindFramebuffer", "_glBindRenderbuffer",
-        "_glFramebufferRenderbuffer", "_glFramebufferTexture2D",
-        "_glCheckFramebufferStatus", "_glRenderbufferStorage",
-        "_glRenderbufferStorageMultisampleAPPLE", "_glDeleteFramebuffers",
-        "_glDeleteRenderbuffers", "_glEnable", "_glDisable", "_glColorMask" };
+    constexpr auto& names = Arm64HostGles::base_gl_symbols;
+    static_assert(names.size() == gl_count);
     const auto profile = Profile::from_dispatch_bytes(Profile::dispatch_bytes);
     const auto host_symbols = use_host_contexts
         ? std::span<const std::string_view> { Arm64HostGles::additional_gl_symbols }

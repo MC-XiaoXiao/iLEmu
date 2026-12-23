@@ -350,6 +350,7 @@ namespace {
         bool use_host_gles_ { };
         const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
         std::optional<Arm64PerfWindow> perf_;
+        std::uint64_t perf_shared_clears_ {};
         std::optional<DisplayFrame> pending_frame_;
         DisplayPresenter* display_presenter_;
         std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
@@ -659,18 +660,19 @@ namespace {
         // sources alone cannot repair a missing registration.
         bool scan_all = !realtime_pacer_ || now >= next_wait_refresh_;
         ready_tasks_.clear();
-        if (has_pending_task_wakes()) {
+        const bool targeted = has_pending_task_wakes();
+        const bool snapshot_due = realtime_pacer_ && (scan_all || periodic || !coalesce ||
+            shared_->mach_queue_generation_snapshot() != waits_.observed.mach);
+        if (targeted || snapshot_due) {
             const std::lock_guard lock { shared_->mach_mutex };
-            targeted_tasks_.clear();
-            scan_all |= pending_task_wakes_->take(targeted_tasks_);
-            for (const auto pid : targeted_tasks_)
-                ready_tasks_.push_back({ pid, Arm64WakeMask::All });
-        }
-        // Sample before visiting any task. A wake can publish a message for
-        // an earlier PID, which must remain visible to the following batch.
-        if (realtime_pacer_ && (scan_all || periodic || !coalesce ||
-                shared_->mach_queue_generation_snapshot() != waits_.observed.mach)) {
-            const std::lock_guard lock { shared_->mach_mutex };
+            if (targeted) {
+                targeted_tasks_.clear();
+                scan_all |= pending_task_wakes_->take(targeted_tasks_);
+                for (const auto pid : targeted_tasks_)
+                    ready_tasks_.push_back({ pid, Arm64WakeMask::All });
+            }
+            // A handoff and the queue mutation that caused it can use one
+            // lock acquisition. Snapshot before any task can publish again.
             const Arm64WaitIndex::Snapshot snapshot {
                 shared_->guest_io_event_generation_snapshot(),
                 shared_->mach_queue_generation_snapshot(),
@@ -680,8 +682,10 @@ namespace {
             if (scan_all) {
                 waits_.observed = snapshot;
                 waits_.registered.clear();
-            } else {
+            } else if (snapshot_due || snapshot.mach != waits_.observed.mach) {
                 waits_.collect(snapshot, shared_->mach_queue_generation, periodic, ready_tasks_);
+            } else {
+                waits_.collect_registered(ready_tasks_);
             }
         } else if (!waits_.registered.empty()) {
             // New guest waits need a first probe even between snapshots.
@@ -694,8 +698,9 @@ namespace {
                 wake_process(pid, *process, timestamp, Arm64WakeMask::All);
         } else if (due || preferred || !ready_tasks_.empty()) {
             if (due) {
-                for (auto pid : waits_.deadlines.keys_due(timestamp))
+                waits_.deadlines.for_each_due(timestamp, [&](auto pid) {
                     ready_tasks_.push_back({ pid, Arm64WakeMask::Deadline });
+                });
             }
             if (preferred)
                 ready_tasks_.push_back({ preferred->process, Arm64WakeMask::All });
@@ -1002,6 +1007,7 @@ namespace {
                 output_.marker("[control] error: perf window already active");
             } else {
                 perf_.emplace(command.message);
+                perf_shared_clears_ = code_cache_->stats().clears;
                 if (!options_.windowed && !options_.frame_output)
                     shared_->arm64_display->display().set_headless_observer([this] { perf_->frame(); });
                 output_.marker("[control] perf-begin label=" + command.message);
@@ -1013,6 +1019,7 @@ namespace {
             } else {
                 if (!options_.windowed && !options_.frame_output)
                     shared_->arm64_display->display().set_headless_observer({});
+                arm64_perf_detail->shared_clears = code_cache_->stats().clears - perf_shared_clears_;
                 const auto report = perf_->finish();
                 perf_.reset();
                 output_.marker(report);
@@ -1548,6 +1555,7 @@ namespace {
         }
         unsigned local_calls = 0;
         unsigned local_gl = 0;
+        bool tried_leaf = false;
         const auto run = [&](std::uint64_t remaining, std::uint64_t lane_origin) {
             kernel.prepare_signal_delivery(cpu);
             // Cpu64 consumes the one-shot fetch bypass on entry. Public HLE
@@ -1559,34 +1567,51 @@ namespace {
         };
         const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
             [&](std::uint32_t svc) {
-                if (!allow_local || local_calls >= maximum_slice_local_calls ||
-                    has_pending_task_wakes() || host_.stop_requested() ||
+                if (!allow_local || local_calls >= maximum_slice_local_calls) {
+                    if (arm64_perf_detail && local_calls >= maximum_slice_local_calls)
+                        ++arm64_perf_detail->limit_exits;
+                    return false;
+                }
+                // Reject ineligible traps before querying the scheduler or
+                // sampling the clock. Every continuation still passes both.
+                const bool eligible = svc == Arm64HostGles::gateway_svc ||
+                    (svc == UserlandHleRegistry64::call_svc && process.public_api) ||
+                    (svc == 0x80U && arm64_slice_local_syscall(state));
+                if (!eligible)
+                    return false;
+                if (has_pending_task_wakes() || host_.stop_requested() ||
                     (!gles_waiting_tasks_.empty() &&
                         gles_completion_generation() != observed_gles_completion_) ||
                     scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None ||
-                    ((local_calls & 15U) == 0U && std::chrono::steady_clock::now() >= local_deadline))
+                    ((local_calls & 15U) == 0U && std::chrono::steady_clock::now() >= local_deadline)) {
+                    if (arm64_perf_detail)
+                        ++arm64_perf_detail->guard_exits;
                     return false;
+                }
                 if (svc == 0x80U) {
-                    // Direct register/time queries only. workq_kernreturn
-                    // (368) can park or restart a thread and must exit.
                     const auto number = static_cast<std::int32_t>(state.x[16]);
-                    if (number != -3 && number != 20 && number != 24 && number != 25 &&
-                        number != 43 && number != 47 && number != 116 && number != 180 && number != 372)
-                        return false;
                     const Arm64Timer timer { Arm64Phase::Svc };
+                    if (arm64_perf_detail)
+                        arm64_perf_detail->syscall(number, state.x[0], state.x[3], true);
                     process.last_svc = SupervisorCall { number, svc, state.pc - 4U, slot };
                     kernel.dispatch(cpu, svc);
                     ++local_calls;
                     return true;
                 }
-                if (svc == UserlandHleRegistry64::call_svc && process.public_api &&
-                    process.public_api->try_dispatch_leaf(svc)) {
+                if (svc == UserlandHleRegistry64::call_svc && process.public_api) {
+                    const Arm64Timer timer { Arm64Phase::Svc };
+                    const auto pc = state.pc - 4U;
+                    if (!process.public_api->try_dispatch_leaf(svc)) {
+                        tried_leaf = true;
+                        return false;
+                    }
+                    if (arm64_perf_detail)
+                        arm64_perf_detail->hle_call(pc, true);
                     ++local_calls;
                     return true;
                 }
                 if (svc != Arm64HostGles::gateway_svc)
                     return false;
-                const Arm64Timer local { Arm64Phase::OtherGl };
                 if (!process.gles.dispatch_slice_local(*process.memory, state,
                         svc, slot, *shared_->arm64_display))
                     return false;
@@ -1599,6 +1624,15 @@ namespace {
             arm64_perf->local_gl += local_gl;
             arm64_perf->samples[static_cast<unsigned>(Arm64Phase::OtherGl)].calls += local_gl;
             arm64_perf->faults += result.fault.has_value();
+            if (!result.svc)
+                ++arm64_perf_detail->no_svc;
+            else if (*result.svc == Arm64HostGles::gateway_svc)
+                ++arm64_perf_detail->gl_exits;
+            else if (*result.svc == UserlandHleRegistry64::call_svc)
+                arm64_perf_detail->hle_call(state.pc - 4U, false);
+            else
+                arm64_perf_detail->syscall(static_cast<std::int32_t>(state.x[16]),
+                    state.x[0], state.x[3], false);
         }
         progress.ticks += consumed;
         execution_clock_ = cpu.execution_clock_ticks();
@@ -1632,7 +1666,7 @@ namespace {
         std::optional<Arm64ThreadSchedule> schedule_request;
         if (result.svc && !kernel.exited()) {
             const Arm64Timer svc { Arm64Phase::Svc };
-            if (!(process.public_api && process.public_api->dispatch(*result.svc, slot)) &&
+            if (!(process.public_api && process.public_api->dispatch(*result.svc, slot, tried_leaf)) &&
                 !process.gles.dispatch(*process.memory, state, *result.svc, pid,
                     slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
                 // Stock dyld invokes these calls through BSD __syscall.

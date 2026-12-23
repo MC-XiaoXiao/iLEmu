@@ -6,6 +6,7 @@
 #include "kernel/arm64_wait_sources.hpp"
 
 #include "arm64_network_socket.hpp"
+#include "arm64_wait_compaction.hpp"
 #include "bsd/filesystem/fsevents.hpp"
 
 #include "foundation/address_space64.hpp"
@@ -24,6 +25,7 @@
 #include <new>
 #include <map>
 #include <set>
+#include <span>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -73,6 +75,12 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint32_t timer_frequency {};
         std::vector<std::size_t> dynamic_notes;
 
+        bool timers_current(std::uint32_t task, std::uint64_t now, std::uint32_t frequency) const
+        {
+            return valid && pid == task &&
+                (!timer_deadline || (timer_frequency == frequency && now < timer_tick));
+        }
+
         bool sources_current(const KernelSharedState& shared, std::uint64_t global_mach_gen)
         {
             if ((tracks_vnode && file_generation !=
@@ -83,8 +91,14 @@ struct Arm64DarwinKernel::Kqueue {
                     notification_generation != shared.kevent_notifications->generation())))
                 return false;
             if (tracks_mach && mach_generation != global_mach_gen) {
-                if (shared.mach_queue_generation.changed_since(
-                        mach_generation, mach_dependencies, 32))
+                // A long gap between probes need not force a full knote
+                // walk. Per-bucket stamps include topology invalidations
+                // and survive journal wrap. The IPC lock pins this snapshot.
+                const auto& queues = shared.mach_queue_generation;
+                if (global_mach_gen < mach_generation ||
+                    (global_mach_gen - mach_generation > 32
+                        ? queues.latest(mach_dependencies) > mach_generation
+                        : queues.changed_since(mach_generation, mach_dependencies, 32)))
                     return false;
                 mach_generation = global_mach_gen;
             }
@@ -170,6 +184,7 @@ namespace {
     constexpr std::uint32_t receive_large_identity = 0x0000'0008U;
     constexpr std::uint32_t maximum_events = 4096;
     constexpr auto maximum_time = std::numeric_limits<std::uint64_t>::max();
+    static_assert(std::endian::native == std::endian::little);
 
     std::uint64_t add_time(std::uint64_t left, std::uint64_t right)
     {
@@ -259,18 +274,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     if (timeout_address != 0 && (extended || capacity != 0)) {
         if (!memory_.accessible(timeout_address, 16, MemoryPermission::Read))
             return ReturnValue::failure(error::bad_address);
-        const auto seconds = memory_.read64(timeout_address);
-        const auto nanoseconds = memory_.read64(timeout_address + 8U);
-        if (!seconds || !nanoseconds)
+        std::array<std::uint64_t, 2> timespec;
+        if (!memory_.copy_out(timeout_address, std::as_writable_bytes(std::span { timespec })))
             return ReturnValue::failure(error::bad_address);
-        if ((*seconds >> 63U) != 0 || *nanoseconds >= nanoseconds_per_second ||
-            (extended && *seconds > 100'000'000U))
+        const auto [seconds, nanoseconds] = timespec;
+        if ((seconds >> 63U) != 0 || nanoseconds >= nanoseconds_per_second ||
+            (extended && seconds > 100'000'000U))
             return ReturnValue::failure(error::invalid_argument);
         const auto fraction =
-            extended ? *nanoseconds / 1000U * 1000U : *nanoseconds;
-        const auto duration = *seconds > maximum_time / nanoseconds_per_second
+            extended ? nanoseconds / 1000U * 1000U : nanoseconds;
+        const auto duration = seconds > maximum_time / nanoseconds_per_second
             ? maximum_time
-            : add_time(*seconds * nanoseconds_per_second, fraction);
+            : add_time(seconds * nanoseconds_per_second, fraction);
         deadline = add_time(now,
             convert_time(duration, nanoseconds_per_second, frequency, true));
     }
@@ -557,6 +572,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
     std::uint32_t frequency, bool peek, std::uint32_t slot)
 {
+    // Most top-level probes are empty. Avoid constructing recursion state
+    // and entering the large filter dispatcher for a complete, fresh scan.
+    auto& empty = queue.negative;
+    if (empty.dynamic_notes.empty() && empty.timers_current(pid(), now, frequency) &&
+        empty.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot())) {
+        if (!peek && pid() == 1U)
+            sandbox_audit_senders_[slot].clear();
+        return {};
+    }
     KqueueScan scan;
     return scan_kevents(queue, address, capacity, now, frequency, peek, slot, scan);
 }
@@ -581,9 +605,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
     // Registration changes and deliveries always invalidate the whole scan.
-    const bool timers_clean = negative.valid && negative.pid == task &&
-        (!negative.timer_deadline || (negative.timer_frequency == frequency &&
-            now < negative.timer_tick));
+    const bool timers_clean = negative.timers_current(task, now, frequency);
     bool reuse = timers_clean && negative.sources_current(*shared_state_, global_mach_gen);
     if (reuse && negative.dynamic_notes.empty())
         return ReturnValue { .first = 0 };
@@ -983,17 +1005,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::select(
     if (args[4] != 0) {
         if (!memory_.accessible(args[4], 16, MemoryPermission::Read))
             return ReturnValue::failure(error::bad_address);
-        const auto seconds = memory_.read64(args[4]);
-        const auto microseconds = memory_.read32(args[4] + 8U);
-        if (!seconds || !microseconds)
+        // Validate all 16 bytes above, but do not fault in timeval's four
+        // trailing padding bytes, which can lie on a different page.
+        std::array<std::uint64_t, 2> timeval {};
+        if (!memory_.copy_out(args[4], std::as_writable_bytes(std::span { timeval }).first<12>()))
             return ReturnValue::failure(error::bad_address);
-        if ((*seconds >> 63U) != 0 || *microseconds >= 1'000'000U)
+        const auto [seconds, microseconds] = timeval;
+        if ((seconds >> 63U) != 0 || microseconds >= 1'000'000U)
             return ReturnValue::failure(error::invalid_argument);
-        const auto seconds_ticks = *seconds > maximum_time / wait.frequency
+        const auto seconds_ticks = seconds > maximum_time / wait.frequency
             ? maximum_time
-            : *seconds * wait.frequency;
+            : seconds * wait.frequency;
         wait.deadline = add_time(add_time(now, seconds_ticks),
-            convert_time(*microseconds, 1'000'000U, wait.frequency, true));
+            convert_time(microseconds, 1'000'000U, wait.frequency, true));
     }
 
     const auto words = (descriptors + 31U) / 32U;
@@ -1004,13 +1028,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::select(
         if (!memory_.accessible(address, words * sizeof(std::uint32_t),
                 MemoryPermission::Read | MemoryPermission::Write))
             return ReturnValue::failure(error::bad_address);
-        for (std::uint32_t word = 0; word < words; ++word) {
-            const auto mask = memory_.read32(address + word * 4U);
-            if (!mask)
-                return ReturnValue::failure(error::bad_address);
-            const auto bits = std::min(descriptors - word * 32U, 32U);
-            wait.requested[set][word] = *mask & (UINT32_MAX >> (32U - bits));
-        }
+        auto requested = std::span { wait.requested[set] }.first(words);
+        if (!memory_.copy_out(address, std::as_writable_bytes(requested)))
+            return ReturnValue::failure(error::bad_address);
+        requested.back() &= UINT32_MAX >> (words * 32U - descriptors);
     }
 
     const std::lock_guard lock { shared_state_->mach_mutex };
@@ -1090,12 +1111,10 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::collect_select(
     }
     for (std::size_t set = 0; set < wait.addresses.size(); ++set) {
         const auto address = wait.addresses[set];
-        if (address == 0)
+        if (address == 0 || words == 0)
             continue;
-        for (std::uint32_t word = 0; word < words; ++word) {
-            if (!memory_.write32(address + word * 4U, results[set][word]))
-                return ReturnValue::failure(error::bad_address);
-        }
+        if (!memory_.write(address, std::as_bytes(std::span { results[set] }.first(words))))
+            return ReturnValue::failure(error::bad_address);
     }
     return ReturnValue { .first = count };
 }
@@ -1158,20 +1177,19 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
     std::uint64_t now, Arm64WakeMask mask, std::vector<Arm64ThreadWake>& ready)
 {
     using M = Arm64WakeMask;
-    for (auto entry = kevent_waits_.begin(); entry != kevent_waits_.end();) {
-        const auto& [slot, wait] = *entry;
+    const auto first_wake = ready.size();
+    for (const auto& [slot, wait] : kevent_waits_) {
         const auto queue = wait.queue.lock();
         if (queue && !intersects(mask, M::Deadline | M::Direct)) {
             const auto& scan = queue->negative;
             // Dynamic descriptors and child queues are always probed. A
             // complete negative scan describes every other enabled filter.
-            if (scan.valid && scan.pid == pid() && scan.dynamic_notes.empty() &&
+            if (scan.timers_current(pid(), now, wait.frequency) && scan.dynamic_notes.empty() &&
                 !(scan.tracks_mach && intersects(mask, M::Mach)) &&
                 !(scan.tracks_guest_io && intersects(mask, M::Io)) &&
                 !(scan.tracks_notifications && intersects(mask, M::Notes)) &&
                 !(scan.tracks_vnode && intersects(mask, M::Files)) &&
-                !scan.timer_deadline && (!wait.deadline || *wait.deadline > now)) {
-                ++entry;
+                (!wait.deadline || *wait.deadline > now)) {
                 continue;
             }
         }
@@ -1181,13 +1199,14 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
                   : ReturnValue::failure(error::bad_file_descriptor);
         if (result.error == 0 && result.first == 0 &&
             (!wait.deadline || *wait.deadline > now)) {
-            ++entry;
             continue;
         }
         ready.push_back({ slot, result.error != 0 ? result.error : result.first,
             result.error != 0 });
+    }
+    if (ready.size() != first_wake) {
         invalidate_wait_summary();
-        entry = kevent_waits_.erase(entry);
+        erase_woken_slots(kevent_waits_, std::span { ready }.subspan(first_wake));
     }
     for (auto entry = select_waits_.begin(); entry != select_waits_.end();) {
         const auto result = collect_select(entry->second, now);
@@ -1216,9 +1235,11 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
         // A complete empty scan records the earliest enabled local timer. A
         // child queue can change independently, so always visit nested queues.
         if (!queue.may_watch_queues && (!queue.may_have_timers || queue.negative.valid)) {
-            if (queue.negative.timer_deadline && queue.negative.valid)
-                consider(convert_time(*queue.negative.timer_deadline,
-                    nanoseconds_per_second, frequency, true));
+            if (queue.negative.timer_deadline && queue.negative.valid) {
+                const auto& scan = queue.negative;
+                consider(scan.timer_frequency == frequency ? scan.timer_tick :
+                    convert_time(*scan.timer_deadline, nanoseconds_per_second, frequency, true));
+            }
             return;
         }
         if (!visited.emplace(&queue, frequency).second)
@@ -1245,11 +1266,12 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
         if (wait.deadline)
             consider(*wait.deadline);
         const auto& reads = wait.requested[static_cast<std::size_t>(SelectInterest::Read)];
-        for (const auto& [fd, queue] : kqueues_) {
-            const auto descriptor = static_cast<std::uint32_t>(fd);
-            if (descriptor < wait.descriptors &&
-                (reads[descriptor / 32U] & (std::uint32_t { 1 } << (descriptor % 32U))) != 0)
-                consider_timers(consider_timers, *queue, wait.frequency);
+        for (std::size_t word = 0; word < (wait.descriptors + 31U) / 32U; ++word) {
+            for (auto bits = reads[word]; bits; bits &= bits - 1U) {
+                const auto fd = static_cast<int>(word * 32U) + std::countr_zero(bits);
+                if (const auto queue = kqueues_.find(fd); queue != kqueues_.end())
+                    consider_timers(consider_timers, *queue->second, wait.frequency);
+            }
         }
     }
     return deadline;

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "arm64_host_gles.hpp"
+#include "arm64_vertex_packing.hpp"
 #include "lazy_shared_drain.hpp"
 #include "lazy_shared_resident.hpp"
 
@@ -201,8 +202,10 @@ void Arm64HostGles::wait_for_program(std::uint32_t thread, Context& context,
         }
         return true;
     } };
-    if (arm64_perf)
-        host_call_->phase = arm64_perf->phase;
+    // Completion can fall in a different perf window, including a call
+    // parked before instrumentation started.
+    host_call_->phase = dispatch_phase_;
+    host_call_->operation = dispatch_operation_;
 }
 
 bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
@@ -1066,11 +1069,12 @@ struct Arm64HostGles::LazySharedBatch {
     std::uint64_t depth_generation {};
     std::atomic<std::uint64_t> last_sequence {};
     const std::uint64_t context_id;
-    std::weak_ptr<std::atomic<std::uint32_t>> error;
+    std::weak_ptr<ErrorState> error;
     struct Entry {
         std::shared_ptr<LazyDrawReceipt> receipt;
         std::uint64_t context_id;
         bool asynchronous;
+        std::uint64_t error_sequence {};
     };
     // Gate callbacks never take the stream mutex. A CPU observer and the
     // serial guest dispatcher may both reap the same FIFO concurrently.
@@ -1109,10 +1113,8 @@ struct Arm64HostGles::LazySharedBatch {
                 }
                 // A synchronous rejection still has its ordinary CPU retry.
                 if (entry.asynchronous || status == GlesDeferredDrawStatus::Failed) {
-                    if (auto slot = error.lock(); slot && entry.context_id == context_id) {
-                        std::uint32_t empty {};
-                        slot->compare_exchange_strong(empty, invalid_operation);
-                    }
+                    if (auto slot = error.lock(); slot && entry.context_id == context_id)
+                        slot->record(entry.error_sequence, invalid_operation);
                 }
             }
             pop();
@@ -1331,6 +1333,7 @@ struct Arm64HostGles::LazySharedStream {
                     rollback();
                     return false;
                 }
+                batch->unsettled.back().error_sequence = context.next_error_sequence++;
                 ledger.unlock();
                 auto& slot = active.at(group.worker.get());
                 if (replaced) {
@@ -1479,7 +1482,7 @@ void Arm64HostGles::reap_private(Sharegroup& group)
             entry.target->private_confirmed_worker = nullptr;
         if (!entry.result->succeeded()) {
             if (auto issuer = contexts_.find(entry.context_id); issuer != contexts_.end())
-                set_error(issuer->second, invalid_operation);
+                issuer->second.error->record(entry.error_sequence, invalid_operation);
         }
         draws.pop_front();
         active_private.fetch_sub(1, std::memory_order_relaxed);
@@ -1769,45 +1772,15 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     draw.state = program;
     // Only the packed output crosses the FIFO. The decoding buffers never
     // escape this serial staging pass.
-    thread_local std::vector<std::uint16_t> source_vertices;
-    source_vertices.clear();
+    std::span<const std::uint16_t> source_vertices;
     if (indexed) {
         const auto index_size = index_type == unsigned_short ? 2U : 1U;
         thread_local std::vector<std::uint8_t> elements;
         elements.resize(std::size_t { count } * index_size);
         if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
             return set_error(context, invalid_operation);
-        const auto namespace_size = 1U << (8U * index_size);
-        // Searching a short list of packed vertices avoids filling the
-        // 256 KiB lookup table for small unsigned-short index batches.
-        const auto linear_limit = index_size == 2U ? 64U : 16U;
-        thread_local std::vector<std::uint32_t> packed_indices;
-        packed_indices.clear();
-        if (count > linear_limit)
-            packed_indices.assign(namespace_size, UINT32_MAX);
-        source_vertices.reserve(std::min(count, namespace_size));
-        draw.indices.reserve(count);
-        // Keep the submitted order and repeated vertices. Pack just the
-        // referenced attributes, including arrays with unreadable stride gaps.
-        for (std::size_t offset = 0; offset < elements.size(); offset += index_size) {
-            auto index = static_cast<std::uint32_t>(elements[offset]);
-            if (index_size == 2)
-                index |= static_cast<std::uint32_t>(elements[offset + 1U]) << 8U;
-            const auto next = static_cast<std::uint32_t>(source_vertices.size());
-            std::uint32_t packed;
-            if (packed_indices.empty()) {
-                const auto it = std::ranges::find(source_vertices, index);
-                packed = static_cast<std::uint32_t>(it - source_vertices.begin());
-            } else {
-                auto& entry = packed_indices[index];
-                if (entry == UINT32_MAX)
-                    entry = next;
-                packed = entry;
-            }
-            if (packed == next)
-                source_vertices.push_back(static_cast<std::uint16_t>(index));
-            draw.indices.push_back(static_cast<std::uint16_t>(packed));
-        }
+        thread_local Arm64VertexPacking packing;
+        source_vertices = packing.decode(elements, index_size == 2, draw.indices);
     }
     for (const auto& uniform : program->active_uniforms) {
         if (uniform.type == sampler_cube)
@@ -1903,6 +1876,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     }
     const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
+    draw.attributes.reserve(std::min(program->attributes.size(), context.vertices.size()));
     for (const auto& [name, location] : program->attributes) {
         static_cast<void>(name);
         if (location >= context.vertices.size())
@@ -1922,23 +1896,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             attribute.normalized = vertex.normalized;
             attribute.stride = stride;
             attribute.client.resize(static_cast<std::size_t>(size));
-            const auto fetch = [&](std::uint64_t index, std::span<std::byte> output) {
-                const auto offset = index * vertex.stride;
-                return offset <= UINT64_MAX - vertex.address &&
-                    memory.copy_out(vertex.address + offset, output);
-            };
-            if (!indexed && vertex.stride == stride) {
-                if (!fetch(first, attribute.client))
-                    return set_error(context, invalid_operation);
-            } else {
-                const auto bytes = std::span { attribute.client };
-                for (std::uint32_t i = 0; i < vertex_count; ++i) {
-                    const auto index = indexed ? std::uint64_t { source_vertices[i] }
-                                               : std::uint64_t { first } + i;
-                    if (!fetch(index, bytes.subspan(std::size_t { i } * stride, stride)))
-                        return set_error(context, invalid_operation);
-                }
-            }
+            if (!copy_arm64_vertices(memory, vertex.address, vertex.stride, first,
+                    source_vertices, stride, attribute.client))
+                return set_error(context, invalid_operation);
         }
         draw.attributes.push_back(std::move(attribute));
     }
@@ -2161,10 +2121,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             auto& pending = group.pending_private_draws;
             const auto prior_size = pending.size();
             try {
-                pending.push_back({ context.id, target, {} });
+                pending.push_back({ context.id, target, {}, 0 });
                 pending.back().result = group.worker->enqueue_private_draw(
                     initial_prepared, renderer_, target->target, target, true);
                 if (pending.back().result) {
+                    pending.back().error_sequence = context.next_error_sequence++;
                     pipeline_tail_ = pending.back().result->completion();
                     group.pending_private_target = target.get();
                     return;

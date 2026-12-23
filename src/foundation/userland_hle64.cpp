@@ -153,14 +153,14 @@ void UserlandHleRegistry64::inherit_mappings(
         original != parent.original_instructions_.end())
         original_instructions_[child_thread] = original->second;
 }
-bool UserlandHleRegistry64::dispatch(std::uint32_t svc, std::uint32_t thread)
+bool UserlandHleRegistry64::dispatch(std::uint32_t svc, std::uint32_t thread, bool tried_leaf)
 {
     if (svc != call_svc || cpu_.state().pc < 4)
         return false;
     const auto entry = cpu_.state().pc - 4;
     const auto leaf = std::ranges::find(leaves_, entry, &LeafEntry::entry);
     if (leaf != leaves_.end()) {
-        if (leaf->handler(memory_, cpu_, cpu_.state()) == LeafResult::Declined) {
+        if (tried_leaf || leaf->handler(memory_, cpu_, cpu_.state()) == LeafResult::Declined) {
             cpu_.state().pc = entry;
             original_instructions_[thread] = entry;
         }

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "arm64_wait_compaction.hpp"
 
 #include "bsd/security/sandbox.hpp"
 #include "clock/server.hpp"
@@ -1029,7 +1030,7 @@ namespace {
         KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
         std::uint64_t* message_size = nullptr,
         std::vector<bsd::sandbox::AuditToken>* senders = nullptr,
-        std::uint32_t* wait_object = nullptr)
+        PendingMachReceive* pending = nullptr)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
         const auto pid = process.pid;
@@ -1049,9 +1050,6 @@ namespace {
             return receive_invalid_name;
         const bool handed_off = ticket && ticket->message.has_value();
         if (ticket && !handed_off) {
-            if (ticket->receive.observed_queue_generation ==
-                state.mach_receive_generation_snapshot(*object))
-                return std::nullopt;
             const auto port_set = ticket->receive.receive_is_port_set;
             const auto right =
                 port_set ? ipc::Right::PortSet : ipc::Right::Receive;
@@ -1083,13 +1081,15 @@ namespace {
             if (!found_member && !queued(destination)) {
                 // A waiter ahead of us can retire without a new enqueue.
                 // Only a genuinely empty queue is stable until its next change.
-                if (ticket && !saw_message)
-                    ticket->receive.observed_queue_generation =
-                        state.mach_receive_generation_snapshot(*object);
                 if ((options & option_receive_timeout) != 0U && timeout == 0U)
                     return receive_timed_out;
-                if (wait_object)
-                    *wait_object = *object;
+                if (ticket)
+                    pending = &ticket->receive;
+                if (pending) {
+                    pending->receive_object = *object;
+                    pending->observed_queue_generation = saw_message ? 0 :
+                        state.mach_receive_generation_snapshot(*object);
+                }
                 return std::nullopt;
             }
         }
@@ -1248,8 +1248,11 @@ std::uint32_t Arm64DarwinKernel::mach_message(
                 pending->message, send_no_buffer);
         }
     }
-    const auto result = begin_mach_receive_locked(
-        current_thread_slot_, trap, args, cpu.counter_ticks(), cpu.counter_frequency());
+    // Only a blocking timed receive can install a counter deadline. Sample
+    // at the original boundary (after send, before probing the receive).
+    const bool timed = (options & option_receive) && (options & option_receive_timeout) && timeout;
+    const auto result = begin_mach_receive_locked(current_thread_slot_, trap, args,
+        timed ? cpu.counter_ticks() : 0, cpu.counter_frequency());
     thread_blocked_ = !result;
     return result.value_or(0U);
 }
@@ -1268,38 +1271,34 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
     const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
     const auto name = static_cast<std::uint32_t>(args[4]);
     const auto capacity = static_cast<std::uint32_t>(args[3]);
-    std::uint32_t object { };
+    PendingMachReceive pending {
+        .receive_size = capacity,
+        .receive_name = name,
+        .options = options,
+        .processor = slot,
+        .deadline = std::nullopt,
+        .receive_object = std::nullopt,
+    };
     if (const auto result = receive_message(*shared_state_, memory_,
             *process_, name, address, capacity, options, timeout,
-            nullptr, nullptr, senders, &object))
+            nullptr, nullptr, senders, &pending))
         return *result;
 
     const auto ticket =
         shared_state_->allocate_mach_wait_queue_sequence_locked();
     std::optional<std::uint64_t> deadline;
-    std::optional<std::uint64_t> shared_deadline;
     if ((options & option_receive_timeout) != 0) {
         deadline = tick_deadline(now, timeout, frequency);
-        shared_deadline = send_receive_deadline(*shared_state_, timeout);
+        pending.deadline = send_receive_deadline(*shared_state_, timeout);
     }
     deadline_dirty_ = true;
     const auto [entry, inserted] = mach_receive_waits_.try_emplace(
         slot, MachReceiveWait { address, ticket, deadline });
     if (!inserted)
         return receive_interrupted;
-    shared_state_->mach_receive_waiters.wait(process_->pid,
-        PendingMachReceive {
-            .receive_size = capacity,
-            .receive_name = name,
-            .options = options,
-            .processor = slot,
-            .deadline = shared_deadline,
-            .receive_object = object,
-            .receive_is_port_set =
-                shared_state_->mach_port_sets.contains(object),
-            .wait_queue_sequence = ticket,
-        },
-        true);
+    pending.receive_is_port_set = shared_state_->mach_port_sets.contains(*pending.receive_object);
+    pending.wait_queue_sequence = ticket;
+    shared_state_->mach_receive_waiters.wait(process_->pid, pending, true);
     return std::nullopt;
 }
 
@@ -1365,32 +1364,41 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
     }
 
     auto& waiters = shared_state_->mach_receive_waiters;
-    for (auto entry = mach_receive_waits_.begin();
-        entry != mach_receive_waits_.end();) {
-        const auto& [slot, wait] = *entry;
+    const auto first_wake = ready.size();
+    for (const auto& [slot, wait] : mach_receive_waits_) {
         auto* ticket = waiters.find(wait.ticket);
         std::optional<std::uint32_t> result = receive_port_changed;
         if (ticket) {
             const auto& receive = ticket->receive;
-            auto* senders = pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
-            result = receive_message(*shared_state_, memory_, *process_,
-                receive.receive_name, wait.address, receive.receive_size,
-                receive.options, 1, ticket, nullptr, senders);
+            // A handoff or terminal ticket always wins over a simultaneous
+            // timeout. Only a genuinely empty, still-waiting ticket can skip
+            // the receive transaction and audit lookup.
+            if (ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting &&
+                !ticket->message && receive.receive_object &&
+                receive.observed_queue_generation == shared_state_->mach_receive_generation_snapshot(
+                    *receive.receive_object)) {
+                result = std::nullopt;
+            } else {
+                auto* senders = pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
+                result = receive_message(*shared_state_, memory_, *process_,
+                    receive.receive_name, wait.address, receive.receive_size,
+                    receive.options, 1, ticket, nullptr, senders);
+            }
         }
         if (!result && wait.deadline && *wait.deadline <= now)
             result = receive_timed_out;
-        if (!result) {
-            ++entry;
+        if (!result)
             continue;
-        }
         // A selected message that could not copy out still owns its rights.
         if (ticket && ticket->message)
             shared_state_->cancel_mach_receives_locked(process_->pid, slot);
         else
             waiters.retire(wait.ticket);
         ready.push_back({ slot, *result, std::nullopt });
+    }
+    if (ready.size() != first_wake) {
         deadline_dirty_ = true;
-        entry = mach_receive_waits_.erase(entry);
+        erase_woken_slots(mach_receive_waits_, std::span { ready }.subspan(first_wake));
     }
 }
 

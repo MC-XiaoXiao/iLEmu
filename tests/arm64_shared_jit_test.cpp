@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "arm64_gles_bridge.hpp"
 #include "arm64_host_gles.hpp"
+#include "arm64_vertex_packing.hpp"
 #include "kernel/arm64_display_resources.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/arm64_perf_events.hpp"
 #include "foundation/dyld_shared_cache.hpp"
 #include "kernel/arm64_shared_region.hpp"
 #include "foundation/code_signature.hpp"
@@ -11,16 +13,19 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/backend/x64/a64_emit_x64.h>
 #include <dynarmic/backend/x64/block_of_code.h>
+#include <dynarmic/frontend/A64/translate/a64_translate.h>
 #include <dynarmic/ir/basic_block.h>
 
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <numeric>
+#include <semaphore>
 #include <thread>
 #include <unistd.h>
 
@@ -107,6 +112,141 @@ void run(Cpu64& cpu, std::uint64_t pc, unsigned svc)
     assert(!result.fault && !result.exception && result.svc == svc);
 }
 
+void check_vertex_packing()
+{
+    using namespace ilemu::runtime_detail;
+    Arm64VertexPacking packing;
+    std::vector<std::uint16_t> indices;
+    std::vector<std::uint8_t> elements;
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        elements.clear();
+        for (unsigned n = 0; n < 65536; ++n) {
+            const auto index = (n * 71U + repeat) & 65535U;
+            elements.push_back(static_cast<std::uint8_t>(index));
+            elements.push_back(static_cast<std::uint8_t>(index >> 8));
+        }
+        elements.insert(elements.end(), { 255, 255, 0, 0 });
+        const auto source = packing.decode(elements, true, indices);
+        assert(source.size() == 65536 && indices.size() == 65538);
+        for (unsigned n = 0; n < source.size(); ++n)
+            assert(indices[n] == n && source[n] == ((n * 71U + repeat) & 65535U));
+        assert(source[indices[65536]] == 65535 && source[indices.back()] == 0);
+    }
+    struct Reader {
+        AddressSpace64 memory;
+        mutable unsigned reads {};
+        bool copy_out(std::uint64_t address, std::span<std::byte> out) const
+        {
+            ++reads;
+            return memory.copy_out(address, out);
+        }
+    } reader;
+    assert(reader.memory.map(data, page, rw) && reader.memory.map(data + 2 * page, page, rw));
+    for (unsigned i = 0; i < 8; ++i)
+        assert(reader.memory.write32(data + 4 * i, 100 + i));
+    assert(reader.memory.write32(data + 2 * page, 777));
+    elements = { 2, 3, 4, 4, 2, 6, 7, 3 };
+    const auto source = packing.decode(elements, false, indices);
+    assert((indices == std::vector<std::uint16_t> { 0, 1, 2, 2, 0, 3, 4, 1 }));
+    std::array<std::uint32_t, 5> words {};
+    auto bytes = std::as_writable_bytes(std::span { words });
+    assert(copy_arm64_vertices(reader, data, 4, 0, source, 4, bytes));
+    assert(reader.reads == 2 && (words == std::array { 102U, 103U, 104U, 106U, 107U }));
+    assert(copy_arm64_vertices(reader, data, 4, 1, {}, 4, bytes));
+    assert(reader.reads == 3 && words.front() == 101 && words.back() == 105);
+    const std::array<std::uint16_t, 2> sparse { 0, 2 * page / 4 };
+    assert(copy_arm64_vertices(reader, data, 4, 0, sparse, 4, bytes.first(8)));
+    assert(words[0] == 100 && words[1] == 777);
+    assert(copy_arm64_vertices(reader, data, 2 * page, 0, {}, 4, bytes.first(8)));
+    assert(words[0] == 100 && words[1] == 777);
+    assert(!copy_arm64_vertices(reader, data, page, 0, {}, 4, bytes.first(8)));
+    assert(!copy_arm64_vertices(reader, UINT64_MAX - 1, 4, 1, {}, 4, bytes.first(4)));
+}
+
+void check_gate_translations()
+{
+    AddressSpace64 memory;
+    Cpu64 cpu(memory);
+    Arm64PerfEvents events;
+    arm64_perf_events = &events;
+    assert(memory.map(app, page, rx));
+    const auto write = [&](std::uint32_t mov) {
+        const std::array code { mov, svc7 };
+        assert(memory.copy_in(app, std::as_bytes(std::span { code })));
+    };
+    // Loading the image before first execution can outrun the range journal.
+    assert(memory.map(app + page * 3, page, rx));
+    const auto overflow = [&](std::uint32_t mov) {
+        for (unsigned n = 0; n < 80; ++n) {
+            write(mov);
+            assert(memory.copy_in(app + page * 3, std::as_bytes(std::span { &svc7, 1 })));
+        }
+    };
+    overflow(0xd2800160); // mov x0,#11
+    assert(cpu.set_instruction_fetch_override(app, svc8));
+    run(cpu, app, 8);
+    assert(events.initial_code_syncs == 1 && !events.cache_clears && !events.range_invalidations);
+    const auto bypass = [&](unsigned expected) {
+        cpu.state().x[0] = 0;
+        cpu.set_instruction_fetch_bypass(app);
+        run(cpu, app, 7);
+        assert(cpu.state().x[0] == expected);
+        run(cpu, app, 8);
+    };
+    for (unsigned i = 0; i < 16; ++i)
+        bypass(11);
+    assert(events.fetch_bypasses == 16 && !events.range_invalidations);
+    constexpr auto tag = 0xab00'0000'0000'0000ULL;
+    cpu.set_instruction_fetch_bypass(app);
+    run(cpu, app + 4, 7); // an unrelated entry must not consume the bypass
+    cpu.state().x[0] = 0;
+    run(cpu, app | tag, 7);
+    assert(cpu.state().x[0] == 11);
+    run(cpu, app | tag, 8);
+    cpu.set_instruction_fetch_bypass(app | tag);
+    cpu.state().x[0] = 0;
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 11 && events.fetch_bypasses == 18);
+    run(cpu, app, 8);
+    for (auto step_tag : { 0ULL, tag }) {
+        cpu.state().pc = app | step_tag;
+        assert(cpu.step().svc == 8);
+        bypass(11);
+    }
+    cpu.state().pc = app;
+    cpu.set_instruction_fetch_bypass(app);
+    const auto step = cpu.step();
+    assert(!step.svc && step.ticks_consumed == 1 && cpu.state().pc == app + 4);
+    run(cpu, app, 8);
+    write(0xd28002c0); // mov x0,#22
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 22 && !events.cache_clears);
+    assert(cpu.set_instruction_fetch_override(app, svc8));
+    bypass(22);
+    // Each CPU observing a run of updates seals its exact generation.
+    // The second CPU can skip a run and still invalidate both updates.
+    auto borrowed = memory.borrow_for_vfork();
+    Cpu64 peer(*borrowed);
+    run(peer, app, 7);
+    assert(peer.state().x[0] == 22);
+    const auto ranges = events.range_invalidations;
+    for (unsigned n = 0; n < 80; ++n)
+        write(0xd2800420); // mov x0,#33
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 33 && events.range_invalidations == ranges + 1);
+    for (unsigned n = 0; n < 80; ++n)
+        write(0xd2800580); // mov x0,#44
+    run(peer, app, 7);
+    run(cpu, app, 7);
+    assert(peer.state().x[0] == 44 && cpu.state().x[0] == 44 && !events.cache_clears);
+    // Once code exists, a real journal gap must still retire every old key.
+    overflow(0xd28006e0); // mov x0,#55
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 55 && events.cache_clears == 1 && events.generation_clears == 1);
+    assert(!events.private_capacity_clears);
+    arm64_perf_events = nullptr;
+}
+
 // A64 guest branches currently translate to LinkBlock. Exercise the fast
 // terminal directly so it cannot silently regress to a C++ lookup per jump.
 void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
@@ -159,6 +299,30 @@ void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
     state.pc = app;
     static_cast<void>(code.RunCode(&state, entry));
     assert(lookup.calls == 3);
+    auto branch = A64::Translate({ app + 4, {} }, [](std::uint64_t pc) {
+        assert(pc == app + 4);
+        return 0xd61f0140U; // br x10
+    }, {});
+    const auto indirect = emitter->Emit(branch).entrypoint;
+    // Verify the generated terminal and C++ key agree after FPCR changes.
+    // Trap enables don't change a translation, but rounding, FZ and FZ16 do.
+    for (const auto fpcr : { 0x00400000U, 0x01480000U, 0x07c89f00U, 0U }) {
+        state.SetFpcr(fpcr);
+        state.pc = app + 4;
+        state.reg[10] = base | 0xab00'0000'0000'0000ULL;
+        const A64::LocationDescriptor key { base, FP::FPCR { fpcr } };
+        emitter->ClearFastDispatchTable();
+        const auto calls = lookup.calls;
+        static_cast<void>(code.RunCode(&state, indirect));
+        assert(state.pc == state.reg[10] && state.GetUniqueHash() == key.UniqueHash());
+        assert(lookup.calls == calls + 1);
+        assert(emitter->LookupOrPopulateFastDispatch(key,
+            []() -> CodePtr { std::abort(); }) == lookup.exit);
+        state.SetFpcr(fpcr ^ 0x9f00U);
+        state.pc = app + 4;
+        static_cast<void>(code.RunCode(&state, indirect));
+        assert(lookup.calls == calls + 1);
+    }
 }
 
 void check_dispatch_and_reentry()
@@ -173,6 +337,9 @@ void check_dispatch_and_reentry()
         unsigned last_svc {};
         bool halt_translation {};
         unsigned reads {}, halt_read {};
+        unsigned capacity_clears {};
+        std::binary_semaphore evicting { 0 }, invalidated { 0 };
+        bool synchronize_eviction {};
         std::uint64_t ticks = 100;
         std::uint32_t instruction = svc7;
 
@@ -182,6 +349,16 @@ void check_dispatch_and_reentry()
         }
         std::optional<std::uint32_t> MemoryReadCode(VAddr pc) override
         {
+            if (pc >= app && pc < app + 0x100000)
+                return svc7;
+            if (pc == base + 0x100)
+                return 0x94000004; // bl +16
+            if (pc == base + 0x104)
+                return svc7;
+            if (pc == base + 0x110)
+                return 0xb9400001; // ldr w1, [x0]
+            if (pc == base + 0x114)
+                return 0xd65f03c0; // ret
             if (pc == base - 16)
                 return 0xb9400001; // ldr w1, [x0]
             if (pc == base - 12)
@@ -242,8 +419,83 @@ void check_dispatch_and_reentry()
         void AddTicks(std::uint64_t) override {}
         std::uint64_t GetTicksRemaining() override { return ticks; }
         std::uint64_t GetCNTPCT() override { return 0; }
+        void OnPrivateCodeCacheFull() noexcept override
+        {
+            ++capacity_clears;
+            if (synchronize_eviction) {
+                evicting.release();
+                assert(invalidated.try_acquire_for(std::chrono::seconds { 5 }));
+            }
+        }
     } outer, inner;
     check_fast_terminal(outer);
+    {
+        // A small private code cache must report capacity separately from
+        // a requested flush, and resume at the triggering guest instruction.
+        Probe probe;
+        UserConfig options {};
+        options.callbacks = &probe;
+        options.code_cache_size = 8 * 1024 * 1024;
+        Jit machine(options);
+        probe.jit = &machine;
+        const auto enter = [&](VAddr pc) {
+            machine.SetPC(pc);
+            probe.last_svc = 0;
+            assert(machine.Run() == Dynarmic::HaltReason::UserDefined1);
+            assert(probe.last_svc == 7 && machine.GetPC() == pc + 4);
+        };
+        enter(app);
+        assert(probe.capacity_clears == 0);
+        machine.ClearCache();
+        enter(app);
+        assert(probe.capacity_clears == 0);
+        // A concurrent invalidator must be able to acquire the mutex during
+        // the diagnostic callback. Its requests join the same full eviction.
+        probe.synchronize_eviction = true;
+        std::thread invalidator([&] {
+            probe.evicting.acquire();
+            machine.InvalidateCacheRange(app, 4);
+            machine.ClearCache();
+            probe.invalidated.release();
+        });
+        for (VAddr pc = app + 4; pc < app + 0x100000 && !probe.capacity_clears; pc += 4)
+            enter(pc);
+        assert(probe.capacity_clears == 1);
+        invalidator.join();
+        probe.synchronize_eviction = false;
+        enter(app);
+        assert(probe.capacity_clears == 1);
+    }
+    for (bool cycles : { true, false }) {
+        Probe probe;
+        UserConfig options {};
+        options.callbacks = &probe;
+        options.enable_cycle_counting = cycles;
+        // Leave the halt pending until the warmed RET terminal itself.
+        options.check_halt_on_memory_access = false;
+        Jit machine(options);
+        probe.jit = &machine;
+        machine.SetRegister(10, target);
+        const auto enter = [&](VAddr pc, unsigned budget) {
+            probe.ticks = budget;
+            probe.last_svc = 0;
+            machine.SetPC(pc);
+            return machine.Run();
+        };
+        assert(enter(base - 4, 100) == Dynarmic::HaltReason::UserDefined1 && probe.last_svc == 7);
+        if (cycles) {
+            assert(enter(base, 1) == Dynarmic::HaltReason{} && !probe.last_svc && machine.GetPC() == target);
+            assert(enter(base - 4, 2) == Dynarmic::HaltReason{} && !probe.last_svc && machine.GetPC() == base);
+        }
+        // Compile the return target before the call so the saved RSB
+        // pointer is a direct native entry, never a dispatcher fallback.
+        assert(enter(base + 0x104, 100) == Dynarmic::HaltReason::UserDefined1);
+        assert(enter(base + 0x100, 100) == Dynarmic::HaltReason::UserDefined1 && probe.reads == 1);
+        probe.halt_read = 2;
+        assert(enter(base + 0x100, 100) == Dynarmic::HaltReason::UserDefined2);
+        assert(!probe.last_svc && probe.reads == 2 && machine.GetPC() == base + 0x104);
+        assert(machine.Run() == Dynarmic::HaltReason::UserDefined1 && probe.last_svc == 7);
+    }
     {
         Probe probe;
         probe.slab = std::make_shared<SharedImmutableCodeSlab>();
@@ -524,13 +776,55 @@ struct Arm64HostGlesSamplingCheck {
             assert(cpu.pc == (handled ? cpu.x[30] : app + 4));
             return handled;
         };
+        {
+            Arm64PerfWindow perf { "dispatch" };
+            cpu.x[1] = gles_abi::framebuffer;
+            cpu.x[2] = 0;
+            assert(issue(Gl::BindFramebuffer));
+            assert(!issue(Gl::DrawArrays));
+            // No renderer is needed for full dispatch of a state-only call.
+            gles.operations_[0] = Gl::BindFramebuffer;
+            assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
+            gles.wait_for_program(1, context, [] { return true; });
+            arm64_perf_detail->syscall(0, 39, 0, true);
+            arm64_perf_detail->syscall(39, 0, 0, false);
+            arm64_perf_detail->syscall(-31, 0, 0, false);
+            arm64_perf_detail->syscall(INT32_MIN, 0, 2, true);
+            arm64_perf_detail->syscall(0, UINT64_MAX, 0, false);
+            arm64_perf_detail->hle_call(app, true);
+            arm64_perf_events->private_capacity_clears = 2;
+            arm64_perf_events->cache_clears = 1;
+            arm64_perf_events->generation_clears = 1;
+            ++arm64_perf->faults;
+            perf.frame();
+            arm64_perf_detail->hle_call(app, false);
+            const auto report = perf.finish();
+            assert(report.find("gl_op=_glBindFramebuffer local=1 declined=0 dispatch=1 continuation=0") != std::string::npos);
+            assert(report.find("gl_op=_glDrawArrays local=0 declined=1 dispatch=0") != std::string::npos);
+            assert(report.find("bsd=39 local=1 exits=1") != std::string::npos);
+            assert(report.find("mach_trap=31 local=0 exits=1") != std::string::npos);
+            assert(report.find("platform=2 local=1 exits=0") != std::string::npos);
+            assert(report.find("other_trap=0 local=0 exits=1") != std::string::npos);
+            assert(report.find("hle_pc=" + std::to_string(app) + " local=1 exits=1") != std::string::npos);
+            assert(report.find("jit_cache_clears_or_faults=2 jit_clear_requests=1 jit_generation_clears=1") != std::string::npos);
+            assert(report.find("jit_private_capacity=2") != std::string::npos);
+        }
+        assert(!arm64_perf && !arm64_perf_detail && !arm64_perf_events);
+        {
+            Arm64PerfWindow perf { "completion" };
+            assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
+            assert(perf.finish().find("gl_op=_glBindFramebuffer local=0 declined=0 dispatch=0 continuation=1") != std::string::npos);
+        }
         // A completed draw failure precedes this query's invalid enum.
         auto failed = std::make_shared<GlesWorkResult>();
         failed->publish(false);
         auto target = std::make_shared<Arm64HostGles::Storage>();
-        assert(Arm64HostGles::reserve_private_ticket());
-        group.pending_private_draws.push_back({ 1, target, failed });
-        group.pending_private_target = target.get();
+        const auto submit = [&](const std::shared_ptr<GlesWorkResult>& result) {
+            assert(Arm64HostGles::reserve_private_ticket());
+            group.pending_private_draws.push_back({ 1, target, result, context.next_error_sequence++ });
+            group.pending_private_target = target.get();
+        };
+        submit(failed);
         cpu.x[1] = UINT32_MAX;
         cpu.x[2] = data;
         assert(issue(Gl::GetIntegerv));
@@ -538,6 +832,47 @@ struct Arm64HostGlesSamplingCheck {
         assert(group.pending_private_draws.empty() && !group.pending_private_target);
         assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::no_error);
 
+        // The later invalid enum completes immediately. A query must leave
+        // the error pending until the older in-flight draw has settled.
+        auto pending = std::make_shared<GlesWorkResult>();
+        submit(pending);
+        assert(issue(Gl::GetIntegerv) && context.error->load() == gles_abi::invalid_enum);
+        assert(!issue(Gl::GetError) && context.error->load() == gles_abi::invalid_enum);
+        pending->publish(false);
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_operation);
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::no_error);
+        // Reverse the order. A later failure cannot replace an older error.
+        assert(issue(Gl::GetIntegerv));
+        submit(failed);
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_enum);
+        // Deferred settlement can run on a memory observer, independently
+        // of the session's synchronous error. Either arrival order is valid.
+        const auto order = context.next_error_sequence++;
+        std::thread observer([slot = context.error, order] {
+            slot->record(order, gles_abi::invalid_operation);
+        });
+        assert(issue(Gl::GetIntegerv));
+        observer.join();
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_operation);
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::no_error);
+
+        // Park a read barrier without profiling or a renderer. Completion
+        // in the next window must still be attributed to glReadPixels.
+        pending = std::make_shared<GlesWorkResult>();
+        submit(pending);
+        context.framebuffers[0].color = std::make_shared<Arm64HostGles::Renderbuffer>();
+        context.framebuffers[0].color->storage = target;
+        assert(!issue(Gl::ReadPixels));
+        assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
+        assert(gles.host_call_ && gles.host_call_->phase == Arm64Phase::Readback &&
+            gles.host_call_->operation == static_cast<unsigned>(Gl::ReadPixels));
+        pending->publish(true);
+        {
+            Arm64PerfWindow perf { "late-start" };
+            assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
+            assert(perf.finish().find("gl_op=_glReadPixels local=0 declined=0 dispatch=0 continuation=1") != std::string::npos);
+        }
+        context.framebuffers.erase(0);
         cpu.x[1] = gles_abi::maximum_texture_image_units;
         cpu.x[2] = data;
         assert(!issue(Gl::GetIntegerv));
@@ -549,6 +884,45 @@ struct Arm64HostGlesSamplingCheck {
         assert(issue(Gl::GenTextures) && memory.read32(data) == 1);
         assert(issue(Gl::GenFramebuffers) && context.framebuffers.contains(1));
         assert(issue(Gl::GenRenderbuffers) && group.renderbuffers.contains(1));
+        cpu.x[1] = gles_abi::framebuffer;
+        cpu.x[2] = 7;
+        assert(issue(Gl::BindFramebuffer) && context.framebuffer == 7);
+        auto& fb = context.framebuffers.at(7);
+        cpu.x[1] = gles_abi::renderbuffer;
+        assert(issue(Gl::BindRenderbuffer) && group.renderbuffers.contains(7));
+        cpu.x[1] = gles_abi::texture_2d;
+        cpu.x[2] = 1;
+        assert(issue(Gl::BindTexture) && context.bindings()[0] == group.textures.at(1));
+        const auto attach = [&](Gl op, std::uint32_t point, unsigned name) {
+            cpu.x[1] = gles_abi::framebuffer;
+            cpu.x[2] = point;
+            cpu.x[3] = op == Gl::FramebufferTexture ? gles_abi::texture_2d : gles_abi::renderbuffer;
+            cpu.x[4] = name;
+            cpu.x[5] = 0;
+            return issue(op);
+        };
+        assert(attach(Gl::FramebufferRenderbuffer, gles_abi::color_attachment0, 7));
+        assert(fb.color == group.renderbuffers.at(7));
+        assert(attach(Gl::FramebufferTexture, gles_abi::color_attachment0, 1));
+        assert(!fb.color && fb.color_texture == group.textures.at(1));
+        assert(attach(Gl::FramebufferTexture, gles_abi::color_attachment0, 9));
+        assert(context.error->take() == gles_abi::invalid_operation && fb.color_texture);
+        assert(attach(Gl::FramebufferRenderbuffer, gles_abi::depth_attachment, 7));
+        assert(attach(Gl::FramebufferRenderbuffer, gles_abi::stencil_attachment, 7));
+        group.renderbuffers[7] = std::make_shared<Arm64HostGles::Renderbuffer>();
+        assert(attach(Gl::FramebufferRenderbuffer, gles_abi::depth_attachment, 0));
+        assert(!attach(Gl::FramebufferRenderbuffer, gles_abi::stencil_attachment, 0));
+        assert(fb.stencil && fb.stencil != group.renderbuffers.at(7));
+        context.bindings()[0].reset();
+        group.textures.at(1).reset();
+        assert(!attach(Gl::FramebufferTexture, gles_abi::color_attachment0, 0));
+        assert(!attach(Gl::FramebufferRenderbuffer, gles_abi::color_attachment0, 7));
+        assert(fb.color_texture && !fb.color && !context.error->load());
+        submit(failed);
+        assert(attach(Gl::FramebufferTexture, UINT32_MAX, 0));
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_operation);
+        assert(attach(Gl::FramebufferTexture, UINT32_MAX, 0));
+        assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_enum);
         assert(issue(Gl::IsSync) && !cpu.x[0]);
         assert(!issue(Gl::GetString));
         cpu.x[1] = 0x1f00;
@@ -590,13 +964,13 @@ struct Arm64HostGlesSamplingCheck {
         const auto* original = stored.data();
         assert(issue(Gl::Uniform4fv) && original == stored.data());
         cpu.x[3] = data + page - 4;
-        assert(issue(Gl::Uniform4fv) && context.error->exchange(0) == gles_abi::invalid_operation);
+        assert(issue(Gl::Uniform4fv) && context.error->take() == gles_abi::invalid_operation);
         assert(stored.back() == 7 && query("colors") == 2 && query("colors[0]") == 2);
         cpu.x[1] = 2;
         cpu.v[0][0] = std::bit_cast<std::uint32_t>(3.0F);
         assert(issue(Gl::Uniform4f) && stored.front() == 3 && stored.back() == 7);
         cpu.x[1] = 1;
-        assert(issue(Gl::Uniform4f) && context.error->exchange(0) == gles_abi::invalid_operation);
+        assert(issue(Gl::Uniform4f) && context.error->take() == gles_abi::invalid_operation);
         assert(!group.programs.link(context.program) && !program.reflection(0));
     }
 };
@@ -605,6 +979,8 @@ struct Arm64HostGlesSamplingCheck {
 int main()
 {
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_slice();
+    check_vertex_packing();
+    check_gate_translations();
     check_dispatch_and_reentry();
     check_gles(false);
     check_gles(true);
@@ -664,7 +1040,7 @@ int main()
     a.state().x[10] = base + 33 * 4;
     run(a, base + 52 * 4, 7);
     run(b, base + 52 * 4, 7); // prime indirect dispatch
-    // A bypass invalidates a private PC twice. Both the entry block and the
+    // A bypass executes the original through Step. Both the entry block and the
     // unrelated indirect target stay hot in fast dispatch; invalidating only
     // the indirect target should trigger a single slab lookup.
     b.set_instruction_fetch_bypass(base + 44 * 4);
@@ -709,7 +1085,11 @@ int main()
     assert(second.write32(base + page, 0xd28002c0)); // mov x0,#22
     assert(second.protect(base + page, page, rx));
     const auto detached = cache->stats();
+    Arm64PerfEvents events;
+    arm64_perf_events = &events;
     exercise(b, second, 2, 22);
+    arm64_perf_events = nullptr;
+    assert(events.cache_clears == 0); // detached both pages without a private reset
     assert(cache->stats().hits == detached.hits);
     exercise(a, first, 1, 11);
     assert(cache->stats().hits == detached.hits);

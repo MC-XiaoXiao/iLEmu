@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_wait_sources.hpp"
@@ -145,6 +146,143 @@ struct Fixture {
     Arm64DarwinKernel kernel;
     std::uint64_t ticks {};
 };
+
+void check_wire(Fixture& f)
+{
+    struct ScalarMemory {
+        unsigned fail {};
+        mutable unsigned reads {};
+        bool accessible(std::uint64_t, unsigned, MemoryPermission) const { return true; }
+        std::optional<std::uint16_t> read16(std::uint64_t) const
+        {
+            if (++reads == fail) return std::nullopt;
+            return UINT16_MAX;
+        }
+        std::optional<std::uint32_t> read32(std::uint64_t) const
+        {
+            if (++reads == fail) return std::nullopt;
+            return UINT32_MAX;
+        }
+        std::optional<std::uint64_t> read64(std::uint64_t) const
+        {
+            if (++reads == fail) return std::nullopt;
+            return UINT64_MAX;
+        }
+    };
+    for (const auto format : { WireFormat::Legacy32, WireFormat::Legacy64,
+             WireFormat::Extended64, WireFormat::QualityOfService }) {
+        const KeventWireFormat wire { format };
+        ScalarMemory scalar;
+        const auto value = wire.read(scalar, first);
+        require(value && value->filter == -1 && value->data == -1, "signed scalar decoding");
+        for (unsigned fail = 1; fail <= scalar.reads; ++fail)
+            require(!wire.read(ScalarMemory { fail }, first), "reject each failed scalar transfer");
+    }
+    constexpr auto address = first + 0x2000 - 13;
+    const KeventValue record { 0x8877665544332211ULL, -7, 0x1234, 0x65432109, -17,
+        0xabcdef1234567890ULL, { 0x123456789abcdef0ULL, 0x8899aabbccddeeffULL }, 0x55 };
+    for (auto format : { WireFormat::Legacy64, WireFormat::Extended64 }) {
+        const KeventWireFormat wire { format };
+        const bool extended = format == WireFormat::Extended64;
+        require(f.memory.write64(address + wire.size(), UINT64_MAX) &&
+            wire.write(f.memory, address, record), "write unaligned LP64 record across pages");
+        require(f.memory.read64(address) == record.ident &&
+            f.memory.read32(address + 8) == 0x1234fff9 &&
+            f.memory.read32(address + 12) == record.filter_flags &&
+            f.memory.read64(address + 16) == UINT64_MAX - 16 &&
+            f.memory.read64(address + 24) == record.user_data &&
+            (!extended || (f.memory.read64(address + 32) == record.extension[0] &&
+                f.memory.read64(address + 40) == record.extension[1])) &&
+            f.memory.read64(address + wire.size()) == UINT64_MAX, "LP64 offsets and record extent");
+        require(f.memory.write32(address + 8, 0x1000fff0), "change raw guest flags");
+        const auto read = wire.read(f.memory, address);
+        require(read && read->filter == -16 && read->flags == 0x1000 &&
+            read->data == -17 && read->qos == 0 &&
+            read->extension == (extended ? record.extension : decltype(record.extension) {}),
+            "decode only the guest fields present");
+        require(f.memory.write64(address, 42) &&
+            f.memory.protect(first + 0x2000, 0x1000, MemoryPermission::None) &&
+            !wire.write(f.memory, address, record) && !wire.read(f.memory, address) &&
+            f.memory.read64(address) == 42 &&
+            f.memory.protect(first + 0x2000, 0x1000, permissions),
+            "reject inaccessible suffix before writing any record bytes");
+    }
+}
+
+void check_wait_buffers(Fixture& f)
+{
+    const auto failure = [&](std::uint32_t selector, std::span<const std::uint64_t> args,
+                             std::uint32_t error) {
+        auto& state = f.cpu.state();
+        std::fill_n(state.x.begin(), 8, 0);
+        std::ranges::copy(args, state.x.begin());
+        state.x[16] = selector;
+        f.kernel.dispatch(f.cpu, 0x80);
+        require((state.pstate & (1U << 29U)) && state.x[0] == error &&
+            !f.kernel.take_thread_block(), "wait buffer validation");
+    };
+    constexpr auto time = first + 0x1ff9;
+    constexpr auto masks = first + 0x2ffd;
+    const auto legacy = f.queue();
+    const auto extended = f.queue();
+    std::array<std::uint64_t, 6> args { legacy, 0, 0, output_address, 1, time };
+    const std::array<std::uint64_t, 7> wide { extended, 0, 0, output_address, 1, 0, time };
+    std::array<std::uint64_t, 5> select { 33, masks, 0, 0, time };
+    require(f.memory.write64(time, 0) && f.memory.write64(time + 8, 999) &&
+            f.call(369, wide) == 0 && !f.kernel.take_thread_block(),
+        "kevent64 truncates sub-microsecond timeout");
+    const auto due = f.ticks + (999ULL * f.cpu.counter_frequency() + 999'999'999) / 1'000'000'000;
+    require(f.call(363, args) == 0 && f.kernel.take_thread_block() &&
+            f.kernel.next_thread_deadline() == due && f.kernel.collect_ready_threads(due - 1).empty() &&
+            f.kernel.collect_ready_threads(due).size() == 1,
+        "unaligned legacy timeout rounds up to a counter tick");
+    require(f.memory.write64(time + 8, 1'000'000'000), "invalid nanoseconds");
+    failure(363, args, darwin::error::invalid_argument);
+    failure(93, select, darwin::error::invalid_argument);
+    require(f.memory.write64(time, 100'000'001) && f.memory.write64(time + 8, 0), "long timeout");
+    failure(369, wide, darwin::error::invalid_argument);
+    args[5] = first + 0x7000 - 15;
+    failure(363, args, darwin::error::bad_address);
+    require(f.memory.write64(time, 0) && f.memory.write64(time + 8, 0xffff'ffff'0000'0000ULL) &&
+            f.memory.write64(masks, 0xffff'fffe'0000'0000ULL) && f.memory.write32(masks + 8, 0x1234) &&
+            f.call(93, select) == 0 && !f.kernel.take_thread_block() &&
+            f.memory.read64(masks) == 0 && f.memory.read32(masks + 8) == 0x1234,
+        "select ignores padding and high fd bits and writes only the active words");
+    select[0] = 32;
+    select[1] = 0;
+    select[2] = masks;
+    require(f.memory.write64(masks, 0xface'feed'0000'0002ULL) &&
+            f.call(93, select) == 1 && f.memory.read64(masks) == 0xface'feed'0000'0002ULL,
+        "full-word select retains writable console and leaves next word untouched");
+    select[4] = first + 0x7000 - 12;
+    failure(93, select, darwin::error::bad_address);
+    f.call(6, std::array { legacy });
+    f.call(6, std::array { extended });
+}
+
+void check_bulk_waits(Fixture& f)
+{
+    const auto fd = f.queue();
+    const auto ms = f.cpu.counter_frequency() / 1'000U;
+    for (unsigned slot = 256; slot; --slot) {
+        f.kernel.select_thread(slot);
+        require(f.memory.write64(timeout_address + 8, (1 + slot % 2) * 1'000'000U) &&
+            f.kevent(fd, {}, 1) == 0 && f.kernel.take_thread_block(), "park bulk kevent");
+    }
+    for (unsigned batch = 0; batch < 2; ++batch) {
+        const auto due = f.ticks + (batch + 1) * ms;
+        require(f.kernel.next_thread_deadline() == due, "retain the next kevent deadline");
+        const auto ready = f.kernel.collect_ready_threads(due);
+        require(ready.size() == 128, "retire exactly the due kevent slots");
+        for (unsigned i = 0; i < ready.size(); ++i)
+            require(ready[i].slot == 2 * (i + 1) - batch && !ready[i].x0,
+                "stable kevent compaction");
+    }
+    require(!f.kernel.next_thread_deadline() && !f.kernel.wait_sources() &&
+        f.memory.write64(timeout_address + 8, 0), "all kevent waits retired");
+    f.kernel.select_thread(0);
+    f.call(6, std::array { fd });
+}
 
 void check_wait_deadlines(Fixture& f)
 {
@@ -562,6 +700,42 @@ void check_process(Fixture& f)
     idle();
 }
 
+void check_mach_timer(Fixture& f)
+{
+    const auto fd = f.queue();
+    const auto watched = f.port(Right::Receive);
+    const auto other = f.port(Right::Receive);
+    const auto due = f.ticks + f.cpu.counter_frequency() / 100;
+    f.add(fd, { watched, filter_mach_port, event_add | event_clear });
+    f.add(fd, { 17, filter_timer, event_add | event_one_shot, 0, 10 });
+    f.wait(fd, 3);
+    const auto wrap = [&] {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        for (int i = 0; i < 300; ++i)
+            f.shared->mach_queue_generation.note_enqueue(f.object(other));
+    };
+    wrap();
+    f.ticks = due - 1;
+    require(f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Io).empty() &&
+        f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Mach).empty() &&
+        f.kernel.next_thread_deadline() == due, "journal wrap preserves exact future deadline");
+    ++f.ticks;
+    const auto timer = f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Deadline);
+    require(timer.size() == 1 && timer[0].slot == 3 && f.event().ident == 17,
+        "mixed queue timer fires on its first due tick");
+    f.wait(fd, 3);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(watched));
+    }
+    wrap();
+    const auto ready = f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Mach);
+    require(ready.size() == 1 && ready[0].slot == 3 && f.event().ident == watched,
+        "matching enqueue survives journal overwrite");
+    f.expect_empty(fd);
+    f.kernel.select_thread(0);
+}
+
 void check_mach(Fixture& f)
 {
     const auto fd = f.queue();
@@ -649,6 +823,9 @@ int main()
         << "/dev/disk0s1s2 /private/var hfs rw 0 2\n";
     Fixture fixture { volume };
     fixture.shared->mounts.push_back({ "hfs", "/private/var", "/dev/disk0s1s2", 0 });
+    check_wire(fixture);
+    check_wait_buffers(fixture);
+    check_bulk_waits(fixture);
     check_wait_deadlines(fixture);
     check_mixed(fixture);
     check_native_fd(fixture, volume);
@@ -658,5 +835,6 @@ int main()
     check_system_events(fixture);
     check_process(fixture);
     check_mach(fixture);
+    check_mach_timer(fixture);
     std::cout << "ARM64 kqueue negative cache checks passed\n";
 }

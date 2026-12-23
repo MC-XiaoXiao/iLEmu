@@ -99,39 +99,42 @@ private:
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
     {
-        for (auto& slot : summary_cache_) slot.valid = false;
+        valid_summaries_ = 0;
+        recent_summary_ = {};
     }
-    struct SummaryCacheSlot {
-        RegionSummary summary { };
-        bool valid { };
-    };
-    void cache_summary(const RegionSummary& summary) const noexcept
+    // Index by the requested page, not the region base. Real maps contain
+    // large aligned ranges, so mix page strides into the top six bits.
+    static constexpr std::size_t summary_index(Address address) noexcept
     {
-        recent_summary_ = next_summary_cache_++ % summary_cache_.size();
-        summary_cache_[recent_summary_] =
-            SummaryCacheSlot { summary, true };
+        return ((std::uint64_t { address } >> 12) * 0x9e3779b97f4a7c15ULL) >> 58;
+    }
+    void cache_summary(Address address, const RegionSummary& summary) const noexcept
+    {
+        const auto index = summary_index(address);
+        valid_summaries_ |= std::uint64_t { 1 } << index;
+        summary_cache_[index] = recent_summary_ = summary;
     }
 
     std::map<Address, Region> regions_;
     std::size_t purgable_regions_ {};
     [[nodiscard]] const RegionSummary* cached_summary(Address address) const noexcept
     {
-        const auto contains = [address](const auto& slot) {
-            return slot.valid && address >= slot.summary.address && address < slot.summary.end;
+        const auto contains = [address](const RegionSummary& region) {
+            return address >= region.address && address < region.end;
         };
-        if (contains(summary_cache_[recent_summary_]))
-            return &summary_cache_[recent_summary_].summary;
-        for (std::size_t i = 0; i < summary_cache_.size(); ++i) {
-            if (contains(summary_cache_[i])) {
-                recent_summary_ = i;
-                return &summary_cache_[i].summary;
-            }
-        }
-        return nullptr;
+        // The last interval also covers sequential reads crossing pages.
+        if (contains(recent_summary_))
+            return &recent_summary_;
+        const auto index = summary_index(address);
+        if (!(valid_summaries_ & (std::uint64_t { 1 } << index)) ||
+            !contains(summary_cache_[index]))
+            return nullptr;
+        recent_summary_ = summary_cache_[index];
+        return &recent_summary_;
     }
-    mutable std::size_t recent_summary_ {};
-    mutable std::array<SummaryCacheSlot, 32> summary_cache_ { };
-    mutable std::size_t next_summary_cache_ { };
+    mutable RegionSummary recent_summary_ {};
+    mutable std::uint64_t valid_summaries_ {};
+    mutable std::array<RegionSummary, 64> summary_cache_ {};
 };
 
 using VmMap = BasicVmMap<std::uint32_t>;

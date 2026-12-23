@@ -100,6 +100,13 @@ struct Arm64WaitIndex {
             if (queues.collect_changed_buckets_since(observed.mach, buckets, count)) {
                 for (std::size_t i = 0; i < count; ++i)
                     add_all(mach_bucket_pids_[buckets[i]], Arm64WakeMask::Mach);
+            } else if (now.mach > observed.mach && now.mach - observed.mach > buckets.size() &&
+                queues.snapshot() == now.mach && !queues.topology_changed_since(observed.mach)) {
+                // The short journal wrapped, but the IPC lock still pins the
+                // latest stamp of every bucket, including overwritten events.
+                for (const auto pid : mach_port_pids_)
+                    if (queues.latest(sources.at(pid).interests.ports) > observed.mach)
+                        add(pid, Arm64WakeMask::Mach);
             } else {
                 add_all(mach_port_pids_, Arm64WakeMask::Mach);
             }

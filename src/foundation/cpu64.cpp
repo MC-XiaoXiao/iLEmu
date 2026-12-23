@@ -17,6 +17,7 @@
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <dynarmic/frontend/A64/a64_location_descriptor.h>
 
 namespace ilemu {
 namespace {
@@ -29,6 +30,11 @@ namespace {
     constexpr std::uint32_t fpsr_qc = 1U << 27U;
     constexpr auto vector_fallback_halt = Dynarmic::HaltReason::UserDefined3;
     static_assert(std::endian::native == std::endian::little);
+
+    std::uint64_t canonical_pc(std::uint64_t pc)
+    {
+        return Dynarmic::A64::LocationDescriptor { pc, {} }.PC();
+    }
 
     struct SaturatingVector {
         Dynarmic::A64::Vector value;
@@ -224,12 +230,16 @@ public:
         jit_.SetPstate(state.pstate);
         jit_.SetFpcr(state.fpcr);
         jit_.SetFpsr(state.fpsr);
+        translation_started_ = true;
 
-        if (const auto bypass = std::exchange(next_fetch_bypass_, std::nullopt);
-            bypass && *bypass == state.pc &&
-            fetch_overrides_.contains(*bypass)) {
-            active_fetch_bypass_ = bypass;
-            jit_.InvalidateCacheRange(*bypass, instruction_size);
+        if (next_fetch_bypass_ && *next_fetch_bypass_ == canonical_pc(state.pc) &&
+            fetch_overrides_.contains(*next_fetch_bypass_)) {
+            // Step has a distinct, private translation key. Keep the original
+            // instruction there and leave the ordinary Run gate and callers
+            // warm. Code changes and override mutations evict both keys.
+            if (arm64_perf_events)
+                ++arm64_perf_events->fetch_bypasses;
+            active_fetch_bypass_ = std::exchange(next_fetch_bypass_, std::nullopt);
             result_.reason = jit_.Step();
             if (Dynarmic::Has(result_.reason, vector_fallback_halt)) {
                 complete_sqrshl();
@@ -238,7 +248,6 @@ public:
             if (!single_step)
                 result_.reason &= ~Dynarmic::HaltReason::Step;
             active_fetch_bypass_.reset();
-            jit_.InvalidateCacheRange(*bypass, instruction_size);
         }
         for (;;) {
             if (single_step && result_.ticks_consumed != 0)
@@ -246,7 +255,7 @@ public:
             if (ticks_remaining_ == 0 ||
                 result_.reason != Dynarmic::HaltReason { })
                 break;
-            result_.reason = single_step ? jit_.Step() : jit_.Run();
+            result_.reason = single_step ? step_with_gates() : jit_.Run();
             if (!Dynarmic::Has(result_.reason, vector_fallback_halt))
                 break;
 
@@ -286,6 +295,8 @@ public:
             clear_cache();
             return;
         }
+        if (arm64_perf_events)
+            ++arm64_perf_events->range_invalidations;
         jit_.InvalidateCacheRange(address, length);
     }
 
@@ -298,6 +309,7 @@ public:
     bool set_instruction_fetch_override(
         std::uint64_t address, std::uint32_t instruction)
     {
+        address = canonical_pc(address);
         if (address % instruction_size != 0)
             return false;
         const auto original =
@@ -309,26 +321,45 @@ public:
         fetch_overrides_.insert_or_assign(
             address, FetchOverride { *original, instruction });
         override_pages_.set(override_bucket(address));
-        jit_.InvalidateCacheRange(address, instruction_size);
+        if (translation_started_)
+            invalidate_cache_range(address, instruction_size);
         return true;
     }
 
     void remove_instruction_fetch_override(std::uint64_t address)
     {
+        address = canonical_pc(address);
+        if (next_fetch_bypass_ == address)
+            next_fetch_bypass_.reset();
         if (fetch_overrides_.erase(address) != 0) {
             override_pages_.reset();
             for (const auto& [pc, _] : fetch_overrides_)
                 override_pages_.set(override_bucket(pc));
-            jit_.InvalidateCacheRange(address, instruction_size);
+            if (translation_started_)
+                invalidate_cache_range(address, instruction_size);
         }
     }
 
     void set_instruction_fetch_bypass(std::optional<std::uint64_t> address)
     {
-        next_fetch_bypass_ = address;
+        next_fetch_bypass_ = address ? std::optional { canonical_pc(*address) } : std::nullopt;
     }
 
 private:
+    Dynarmic::HaltReason step_with_gates()
+    {
+        // A debugger stepping a gate must see the replacement, never the
+        // cached original from a one-shot bypass. Do not leave the debugger
+        // variant behind either. Normalize tagged PCs exactly as Step does.
+        const auto pc = canonical_pc(jit_.GetPC());
+        if (!override_pages_[override_bucket(pc)] || !fetch_overrides_.contains(pc))
+            return jit_.Step();
+        invalidate_cache_range(pc, instruction_size);
+        const auto reason = jit_.Step();
+        invalidate_cache_range(pc, instruction_size);
+        return reason;
+    }
+
     using Vector = Dynarmic::A64::Vector;
     using VAddr = Dynarmic::A64::VAddr;
     using Exception = Dynarmic::A64::Exception;
@@ -443,6 +474,15 @@ private:
             return;
 
         cpu_memory_.sync_code_pages(generation);
+        // Loading an image can overflow the range journal before the first
+        // instruction. No private translations, RSB entries or dispatch
+        // pointers exist yet. Shared exclusions are still applied at install.
+        if (!translation_started_) {
+            if (arm64_perf_events)
+                ++arm64_perf_events->initial_code_syncs;
+            executable_generation_ = generation;
+            return;
+        }
         if (const auto changes = cpu_memory_.executable_ranges_since(
                 executable_generation_, generation)) {
             for (std::size_t i = 0; i < changes->count; ++i) {
@@ -455,6 +495,8 @@ private:
                     static_cast<std::size_t>(range.end - range.start));
             }
         } else {
+            if (arm64_perf_events)
+                ++arm64_perf_events->generation_clears;
             clear_cache();
         }
         executable_generation_ = generation;
@@ -642,7 +684,15 @@ private:
             invalidate_cache_range(start, instruction_cache_line_size);
             return;
         }
+        if (arm64_perf_events)
+            ++arm64_perf_events->guest_icache_clears;
         clear_cache();
+    }
+
+    void OnPrivateCodeCacheFull() noexcept override
+    {
+        if (arm64_perf_events)
+            ++arm64_perf_events->private_capacity_clears;
     }
 
     void AddTicks(std::uint64_t ticks) override
@@ -681,6 +731,7 @@ private:
     const std::uint32_t execution_frequency_;
     std::function<std::uint64_t()> counter_source_;
     std::uint64_t executable_generation_;
+    bool translation_started_ {};
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
     Cpu64RunResult result_;
     std::uint32_t sqrshl_instruction_ { };

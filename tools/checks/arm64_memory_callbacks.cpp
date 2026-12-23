@@ -300,7 +300,9 @@ void check_leaf_registry()
     constexpr auto svc = UserlandHleRegistry64::call_svc;
     {
         UserlandHleRegistry64 parent { memory, cpu }, inherited { *child, forked };
-        require(parent.register_leaf(base, [](auto&, auto&, auto& state) {
+        unsigned attempts {};
+        require(parent.register_leaf(base, [&](auto&, auto&, auto& state) {
+            ++attempts;
             if (!state.x[1])
                 return UserlandHleRegistry64::LeafResult::Declined;
             state.x[0] = 99;
@@ -309,14 +311,17 @@ void check_leaf_registry()
         inherited.inherit_mappings(parent);
         forked.state().pc = base;
         require(forked.run(8).svc == svc && !inherited.try_dispatch_leaf(svc) &&
-                inherited.dispatch(svc, 5) && forked.state().pc == base,
+                inherited.dispatch(svc, 5, true) && attempts == 1 && forked.state().pc == base,
             "inherited leaf decline");
         inherited.prepare_thread(5);
         require(forked.run(8).svc == 1 && forked.state().x[0] == 42, "leaf bypass");
         forked.state().pc = base;
         forked.state().x[1] = 1;
         require(forked.run(8).svc == svc && inherited.try_dispatch_leaf(svc) &&
-                forked.state().x[0] == 99, "leaf bypass was not one-shot");
+                forked.state().x[0] == 99 && attempts == 2, "leaf bypass was not one-shot");
+        forked.state().pc = base;
+        require(forked.run(8).svc == svc && inherited.dispatch(svc, 4) && attempts == 3,
+            "an unprobed SVC still invokes the leaf once");
     }
     for (auto* core : { &cpu, &forked }) {
         core->state().pc = base;
@@ -453,7 +458,8 @@ void check_vm_map_summary_cache()
     require(map.accessible(base + 8, base + 32, MemoryPermission::Write), "summary cache accessible");
     require(map.overlaps(base + 8, base + 32, MemoryPermission::Read | MemoryPermission::Write),
         "summary cache combined permission overlap");
-    map.protect(base, base + page_size, read_only);
+    require(map.protect(base, base + page_size, read_only).error == VmMap64::ProtectionError::None,
+        "protect the first cached interval");
     require(!map.accessible(base + 8, base + 32, MemoryPermission::Write), "protect invalidates summary cache");
     require(map.overlaps(base + 8, base + 32, MemoryPermission::Read), "partial permission overlap");
     require(map.overlaps(base + page_size - 8, base + page_size + 8, MemoryPermission::Write),

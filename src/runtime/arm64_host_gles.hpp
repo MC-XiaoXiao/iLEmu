@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -45,6 +46,12 @@ public:
     ~Arm64HostGles();
     [[nodiscard]] static bool drain_lazy_shared();
     using Functions = EaglContextFirstArm64Profile::Functions;
+    static constexpr std::array<std::string_view, 14> base_gl_symbols { "_glClear",
+        "_glClearColor", "_glBindFramebuffer", "_glBindRenderbuffer",
+        "_glFramebufferRenderbuffer", "_glFramebufferTexture2D",
+        "_glCheckFramebufferStatus", "_glRenderbufferStorage",
+        "_glRenderbufferStorageMultisampleAPPLE", "_glDeleteFramebuffers",
+        "_glDeleteRenderbuffers", "_glEnable", "_glDisable", "_glColorMask" };
     static constexpr std::array<std::string_view, 20> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
@@ -115,6 +122,7 @@ private:
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
     static constexpr auto extension_gl_start = static_cast<std::size_t>(Gl::DisableVertexAttribArray);
+    static Arm64PerfDetail::Gl& perf_gl(std::size_t operation);
     static constexpr auto table_length =
         EaglContextFirstArm64Profile::dispatch_bytes / sizeof(std::uint64_t);
 
@@ -163,6 +171,19 @@ private:
         std::uint64_t context_id;
         std::shared_ptr<Storage> target;
         std::shared_ptr<GlesWorkResult> result;
+        std::uint64_t error_sequence;
+    };
+    // A memory observer can settle a deferred draw concurrently with the
+    // session. Only error publication and consumption need this lock.
+    struct ErrorState {
+        void record(std::uint64_t order, std::uint32_t value);
+        [[nodiscard]] std::uint32_t take();
+        [[nodiscard]] std::uint32_t load() const;
+
+    private:
+        mutable std::mutex mutex;
+        std::uint64_t sequence {};
+        std::uint32_t code {};
     };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
@@ -206,10 +227,10 @@ private:
         std::uint32_t next_framebuffer { 1 };
         std::uint32_t framebuffer { }, renderbuffer { };
         std::uint32_t color { };
-        // A publication callback may finish on a memory observer thread.
-        std::shared_ptr<std::atomic<std::uint32_t>> error {
-            std::make_shared<std::atomic<std::uint32_t>>(0)
-        };
+        // Only the session assigns sequence numbers. A worker or observer
+        // receives the submission order, never a reference to the counter.
+        std::uint64_t next_error_sequence { 1 };
+        std::shared_ptr<ErrorState> error { std::make_shared<ErrorState>() };
         float clear_depth { 1.0F };
         std::uint8_t clear_stencil { };
         std::uint32_t stencil_front_mask { ~0U }, stencil_back_mask { ~0U };
@@ -229,6 +250,7 @@ private:
         std::function<bool()> complete;
         Arm64Phase phase { Arm64Phase::OtherGl };
         bool retry_instruction {};
+        std::uint8_t operation { gl_count };
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
@@ -305,6 +327,8 @@ private:
     std::shared_ptr<GlesRenderer> renderer_;
     bool programmable_slots_ { };
     std::optional<PendingHostCall> host_call_;
+    std::uint8_t dispatch_operation_ { gl_count };
+    Arm64Phase dispatch_phase_ { Arm64Phase::OtherGl };
     std::set<std::uint32_t> host_waiters_;
     std::map<std::uint32_t, std::shared_ptr<SyncWaitResult>> sync_waits_;
     std::uint64_t next_sync_name_ { 1 };
