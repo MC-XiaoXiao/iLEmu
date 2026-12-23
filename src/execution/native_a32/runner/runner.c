@@ -932,19 +932,30 @@ static bool serve_read_shadow(const siginfo_t *info, mcontext_t *context)
     return true;
 }
 
-// RUN pins the page map until the trap returns. Reject split, shadow and
+// RUN pins the page map until the trap returns. Validate both pages and reject shadow or
 // unaligned reads before touching guest memory in signal context. Write
 // guards leave reads enabled. Canonical arenas have immutable size seals.
+static bool page_readable_snapshot(uint32_t address)
+{
+    const uint8_t flags = page_flags(address);
+    return flags == PRIVATE_RO_PAGE || flags == PRIVATE_RW_PAGE ||
+           flags == TRACKED_RO_PAGE || flags == TRACKED_RW_PAGE ||
+           flags == CANONICAL_RW ||
+           flags == (GUEST_MAPPED | ILEMU_A32_READ) ||
+           flags == (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE);
+}
+
 static bool snapshot_words(uint32_t *out, uint32_t address, unsigned count)
 {
-    if (!address || (address & 3U) ||
-        address % ILEMU_A32_PAGE_SIZE > ILEMU_A32_PAGE_SIZE - count * 4U)
+    if (!address || (address & 3U) || !count || count > 16U)
         return false;
-    const uint8_t flags = page_flags(address);
-    if (flags != PRIVATE_RO_PAGE && flags != PRIVATE_RW_PAGE &&
-        flags != TRACKED_RO_PAGE && flags != TRACKED_RW_PAGE && flags != CANONICAL_RW &&
-        flags != (GUEST_MAPPED | ILEMU_A32_READ) &&
-        flags != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE))
+    const uint32_t bytes = count * 4U;
+    if (address > UINT32_MAX - bytes + 1U)
+        return false;
+    const uint32_t end = address + bytes - 4U;
+    if (!page_readable_snapshot(address))
+        return false;
+    if ((end ^ address) >= ILEMU_A32_PAGE_SIZE && !page_readable_snapshot(end))
         return false;
     for (unsigned i = 0; i < count; ++i)
         __builtin_memcpy_inline(out + i, (const void *)(address + 4U * i), 4);

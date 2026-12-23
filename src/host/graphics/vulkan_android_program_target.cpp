@@ -8,12 +8,27 @@
 #include "vulkan_program_transfer.hpp"
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <unistd.h>
 #include <utility>
 
 namespace ilemu {
 namespace {
+    std::mutex properties_mutex;
+    std::map<VkDevice, PFN_vkGetAndroidHardwareBufferPropertiesANDROID> properties_procs;
+
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID properties_proc(VkDevice device)
+    {
+        std::lock_guard lock { properties_mutex };
+        auto& proc = properties_procs[device];
+        if (!proc)
+            proc = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+                vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        return proc;
+    }
+
     void check(VkResult result, const char* operation)
     {
         if (result != VK_SUCCESS)
@@ -55,7 +70,9 @@ namespace {
         }
         void sampled_until(std::shared_ptr<ProgramTargetFence> fence) override
         {
-            allocation_->sampled_fence = std::move(fence);
+            // A missing retirement fence must never mean "never sampled".
+            static const auto unretired = std::make_shared<ProgramTargetFence>(-1);
+            allocation_->sampled_fence = fence ? std::move(fence) : unretired;
         }
         bool publish(int fd) override { return publish_(fd); }
 
@@ -64,6 +81,12 @@ namespace {
         int fd_;
         std::function<bool(int)> publish_;
     };
+}
+
+void forget_android_program_target_device(VkDevice device)
+{
+    std::lock_guard lock { properties_mutex };
+    properties_procs.erase(device);
 }
 
 bool VulkanProgramTargetAllocation::sample_retired() const
@@ -164,10 +187,9 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
         image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateImage(device_, &image, nullptr, &image_),
             "create shader input image");
-        const auto get_properties =
-            reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
-                vkGetDeviceProcAddr(
-                    device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        const auto get_properties = properties_proc(device_);
+        if (!get_properties)
+            throw std::runtime_error { "missing Android hardware buffer properties" };
         VkAndroidHardwareBufferFormatPropertiesANDROID format {
             VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID
         };

@@ -164,6 +164,7 @@ public:
         untracked_shared_pages_ = 0;
         tracked_generation_.reset();
         pages_.clear();
+        last_extent_ = nullptr;
         extents_.clear();
         revoke_extents_ = false;
         canonical_pages_.clear();
@@ -265,6 +266,7 @@ public:
                 if (const auto reason = before_chunk(); reason != StopReason::None)
                     return reason;
                 runner.unmap(it->first, it->second.size);
+                last_extent_ = nullptr;
                 it = extents_.erase(it);
             }
             revoke_extents_ = false;
@@ -338,7 +340,9 @@ public:
                    std::uint64_t { changed[first - 1] } + native_page_size == changed[first])
                 --first;
             const auto base = changed[first];
-            auto page = pages_.lower_bound(base);
+            // A singleton journal entry is an exact lookup, including cached
+            // misses. Range scans still need the first mapped successor.
+            auto page = first + 1 == changed.size() ? pages_.find(base) : pages_.lower_bound(base);
             refresh_range(memory, page, end);
             for (auto address = std::uint64_t { base }; address < end; address += native_page_size)
                 acknowledge_page(static_cast<std::uint32_t>(address));
@@ -543,9 +547,10 @@ public:
                     extents_.emplace(after, std::move(tail));
                 }
                 runner.unmap(base);
-                if (base == extent->base)
+                if (base == extent->base) {
+                    last_extent_ = nullptr;
                     extents_.erase(base);
-                else
+                } else
                     extent->size = base - extent->base;
             }
         }
@@ -1136,18 +1141,18 @@ private:
         bool complete;
         if (scan.sparse) {
             for (unsigned i = 0; i < refresh_chunk && scan.next < canonical_changes_.size(); ++i) {
-                const auto page = canonical_pages_.find(canonical_changes_[scan.next++]);
-                if (page != canonical_pages_.end())
-                    validate(page->second);
+                if (auto* page = canonical_pages_.find(canonical_changes_[scan.next++]))
+                    validate(*page);
             }
             complete = scan.next == canonical_changes_.size();
         } else {
-            auto page = canonical_pages_.lower_bound(scan.next);
-            for (unsigned i = 0; i < refresh_chunk && page != canonical_pages_.end(); ++i)
-                validate((page++)->second);
-            complete = page == canonical_pages_.end();
+            const auto bases = canonical_pages_.bases();
+            auto page = std::ranges::lower_bound(bases, scan.next);
+            for (unsigned i = 0; i < refresh_chunk && page != bases.end(); ++i)
+                validate(canonical_pages_.at(*page++));
+            complete = page == bases.end();
             if (!complete)
-                scan.next = page->first;
+                scan.next = *page;
         }
         // Both sources are sorted. Never release a pin until the whole
         // corresponding range has been acknowledged by the stopped helper.
@@ -1224,7 +1229,7 @@ private:
                     if (const auto reason = before_chunk(); reason != StopReason::None)
                         return reason;
                     for (auto base : changed) {
-                        auto page = pages_.lower_bound(base);
+                        auto page = pages_.find(base);
                         refresh_range(memory, page, std::uint64_t { base } + native_page_size);
                     }
                 }
@@ -1536,7 +1541,7 @@ private:
     void install_range(std::span<NativeMemoryLease::CanonicalPage> offer)
     {
         for (auto& page : offer)
-            canonical_pages_.emplace(page.base, std::move(page));
+            canonical_pages_.insert(std::move(page));
     }
 
     void reject_range(NativeMemoryLease& memory, std::uint32_t base, std::size_t length)
@@ -1571,7 +1576,7 @@ private:
             return false;
         // Pin before sending. Ambiguous replies retire the runner before
         // session destruction releases any borrowed physical storage.
-        auto& pending = canonical_pages_.emplace(base, std::move(*mapping)).first->second;
+        auto& pending = canonical_pages_.insert(std::move(*mapping));
         if (!initial) {
             erase_shared_page(page);
             pages_.erase(page);
@@ -1772,7 +1777,7 @@ private:
             ++untracked_shared_pages_;
     }
 
-    void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage updated)
+    void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage&& updated)
     {
         const auto base = page->first;
         auto& old = page->second;
@@ -1862,6 +1867,9 @@ private:
         std::uint32_t end() const { return base + size; }
     };
     std::map<std::uint32_t, Extent> extents_;
+    // Insertion preserves map references. Invalidate on erasure, and read
+    // the live bounds and stale flag even on hits after a split or COW.
+    Extent* last_extent_ = nullptr;
     bool revoke_extents_ = false;
 
     std::optional<MirrorImage::View> extent_code(std::uint32_t base)
@@ -1874,15 +1882,131 @@ private:
 
     Extent* extent_at(std::uint32_t address)
     {
+        if (last_extent_ && address >= last_extent_->base && address < last_extent_->end())
+            return last_extent_;
         auto it = extents_.upper_bound(address);
         if (it == extents_.begin())
             return nullptr;
         auto& extent = std::prev(it)->second;
-        return address < extent.end() ? &extent : nullptr;
+        if (address >= extent.end())
+            return nullptr;
+        last_extent_ = &extent;
+        return last_extent_;
     }
 
     // Disjoint from pages_: canonical pages never retain a 4 KiB snapshot.
-    std::map<std::uint32_t, NativeMemoryLease::CanonicalPage> canonical_pages_;
+    // Dense pins plus a flat, one-based index. No references into the dense
+    // array survive an insertion or erasure. The ordered keys preserve the
+    // bounded, restartable address walk used for full revocation.
+    class CanonicalPages {
+        using Page = NativeMemoryLease::CanonicalPage;
+        using Index = std::uint16_t;
+        static_assert(canonical_page_limit <= UINT16_MAX);
+        std::vector<Page> pages_;
+        std::vector<Index> slots_;
+        std::vector<std::uint32_t> bases_;
+
+        static std::size_t home(std::uint32_t base, std::size_t mask) noexcept
+        {
+            const auto hash = (base / ILEMU_A32_PAGE_SIZE) * 0x9e3779b9U;
+            return (hash ^ (hash >> 16U)) & mask;
+        }
+
+        std::size_t slot(std::uint32_t base) const noexcept
+        {
+            const auto mask = slots_.size() - 1;
+            auto pos = home(base, mask);
+            while (slots_[pos] && pages_[slots_[pos] - 1U].base != base)
+                pos = (pos + 1) & mask;
+            return pos;
+        }
+
+        void reserve_one()
+        {
+            if (size() == canonical_page_limit)
+                throw std::length_error("native-a32 canonical page limit");
+            if (size() == pages_.capacity()) {
+                const auto capacity = std::min(canonical_page_limit, size() + size() / 3 + 8);
+                pages_.reserve(capacity);
+                bases_.reserve(capacity);
+            }
+            if ((size() + 1) * 4 <= slots_.size() * 3)
+                return;
+            slots_.assign(std::max<std::size_t>(16, 2 * slots_.size()), 0);
+            for (std::size_t i = 0; i < size(); ++i)
+                slots_[slot(pages_[i].base)] = static_cast<Index>(i + 1);
+        }
+
+    public:
+        std::size_t size() const noexcept { return pages_.size(); }
+        bool empty() const noexcept { return pages_.empty(); }
+        std::span<const std::uint32_t> bases() const noexcept { return bases_; }
+        bool contains(std::uint32_t base) const noexcept
+        {
+            return !empty() && slots_[slot(base)] != 0;
+        }
+        Page* find(std::uint32_t base) noexcept
+        {
+            if (empty())
+                return nullptr;
+            const auto index = slots_[slot(base)];
+            return index ? &pages_[index - 1U] : nullptr;
+        }
+        Page& at(std::uint32_t base)
+        {
+            if (auto* page = find(base))
+                return *page;
+            throw std::out_of_range("native-a32 missing canonical page");
+        }
+        Page& insert(Page&& page)
+        {
+            if (auto* previous = find(page.base))
+                return *previous;
+            reserve_one();
+            const auto pos = slot(page.base);
+            bases_.insert(std::ranges::lower_bound(bases_, page.base), page.base);
+            pages_.push_back(std::move(page));
+            slots_[pos] = static_cast<Index>(size());
+            return pages_.back();
+        }
+        void erase(std::uint32_t base)
+        {
+            if (empty())
+                return;
+            auto hole = slot(base);
+            const auto index = slots_[hole];
+            if (!index)
+                return;
+            bases_.erase(std::ranges::lower_bound(bases_, base));
+            if (index != size()) {
+                slots_[slot(pages_.back().base)] = index;
+                pages_[index - 1U] = std::move(pages_.back());
+            }
+            pages_.pop_back();
+            // Close the probe chain, including clusters that wrap at zero.
+            const auto mask = slots_.size() - 1;
+            for (auto pos = (hole + 1) & mask; slots_[pos]; pos = (pos + 1) & mask) {
+                const auto start = home(pages_[slots_[pos] - 1U].base, mask);
+                if (((hole - start) & mask) < ((pos - start) & mask)) {
+                    slots_[hole] = slots_[pos];
+                    hole = pos;
+                }
+            }
+            slots_[hole] = 0;
+        }
+        void swap(CanonicalPages& other) noexcept
+        {
+            pages_.swap(other.pages_);
+            slots_.swap(other.slots_);
+            bases_.swap(other.bases_);
+        }
+        void clear() noexcept
+        {
+            CanonicalPages released;
+            swap(released);
+        }
+    };
+    CanonicalPages canonical_pages_;
     std::optional<CanonicalScan> canonical_scan_;
     std::vector<std::uint32_t> canonical_changes_;
     std::optional<std::uint32_t> full_next_;

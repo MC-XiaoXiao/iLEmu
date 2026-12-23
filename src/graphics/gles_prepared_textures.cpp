@@ -106,6 +106,40 @@ bool ProgramSample::current(const HostSurface* surface, std::uint64_t cpu_now,
         gpu == gpu_now && gpu > cpu;
 }
 
+void ProgramSampleCache::put(std::shared_ptr<GlesProgramTarget> image,
+    std::uint64_t cpu_now, std::uint64_t gpu_now)
+{
+    if (!image || !image->surface() || gpu_now <= cpu_now)
+        return;
+    const auto* surface = image->surface().get();
+    Slot* victim = nullptr;
+    for (auto& slot : slots_) {
+        if (slot.sample.image && slot.sample.image->surface().get() == surface) {
+            slot.sample = { std::move(image), cpu_now, gpu_now };
+            slot.stamp = ++clock_;
+            return;
+        }
+        if (!slot.sample.image) {
+            if (!victim || victim->sample.image)
+                victim = &slot;
+        } else if (!victim || (victim->sample.image && slot.stamp < victim->stamp)) {
+            victim = &slot;
+        }
+    }
+    if (victim)
+        *victim = { { std::move(image), cpu_now, gpu_now }, ++clock_ };
+}
+
+void ProgramSampleCache::erase(const HostSurface* surface)
+{
+    if (!surface)
+        return;
+    for (auto& slot : slots_) {
+        if (slot.sample.image && slot.sample.image->surface().get() == surface)
+            slot = {};
+    }
+}
+
 bool GlesPreparedTextures::gpu_inputs_only(const GlesProgramDraw& draw) const
 {
     for (const auto& input : sources_) {
@@ -137,7 +171,7 @@ void GlesPreparedTextures::record_reads(
 bool GlesPreparedTextures::capture(
     const std::shared_ptr<GlesRenderer>& renderer,
     [[maybe_unused]] GlesProgramDraw* shared_draw,
-    [[maybe_unused]] ProgramSample* cache)
+    [[maybe_unused]] ProgramSampleCache* cache)
 {
     for (auto& input : sources_) {
 #if defined(__ANDROID__)
@@ -163,13 +197,14 @@ bool GlesPreparedTextures::capture(
             constexpr bool preserve_rows = true;
             const auto generations = surface->generations();
             std::shared_ptr<GlesProgramTarget> image;
-            if (cache && cache->current(surface.get(), generations.cpu, generations.gpu)) {
-                image = cache->image;
+            if (cache)
+                image = cache->find(surface.get(), generations.cpu, generations.gpu);
+            if (image) {
                 ++frame_work.sampled_hits;
             } else {
                 image = renderer->capture_program_target(surface, preserve_rows);
                 if (cache && image)
-                    *cache = { image, generations.cpu, generations.gpu };
+                    cache->put(image, generations.cpu, generations.gpu);
             }
             if (image) {
                 auto& images = shared_draw->sampled_images;

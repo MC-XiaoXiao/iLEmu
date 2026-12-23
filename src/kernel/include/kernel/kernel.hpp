@@ -1351,6 +1351,9 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> ready_mach_kevent_name(
         const KeventRegistration& registration,
         MachMessageQos* message_qos = nullptr) const;
+    // The caller owns mach_mutex and has already rejected a cached negative.
+    [[nodiscard]] std::optional<std::uint32_t> probe_mach_kevent_locked(
+        const KeventRegistration& registration, MachMessageQos* message_qos) const;
     struct KeventSourceState {
         bool ready { };
         std::uint32_t filter_flags { };
@@ -1496,7 +1499,7 @@ private:
     struct WorkqueueMachPollCache {
         std::uint64_t generation { };
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
-        std::size_t mach_count { };
+        bool nested_mach { };
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };
@@ -1506,8 +1509,11 @@ private:
             std::chrono::steady_clock::time_point::max() };
         const KeventRegistration* registrations { };
         std::size_t registration_count { };
-        boost::container::small_vector<std::size_t, 16> other_indices;
     };
+    // Indices are valid only with the corresponding negative observation.
+    // Keep their storage across invalidations, including zero-capacity probes.
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_mach_indices_;
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_other_indices_;
     mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
     std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>

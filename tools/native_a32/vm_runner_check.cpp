@@ -318,6 +318,23 @@ int main(int argc, char** argv)
         assert(pwrite(fd, &svc, sizeof(svc), 3 * page) == sizeof(svc));
         assert(calls.calls[0].arguments[4] == value);
         std::puts("PASS canonical uniform snapshot before ordinary SVC");
+
+        unsigned matrix[16];
+        for (unsigned i = 0; i < 16; ++i)
+            matrix[i] = 0x3f800000U + i;
+        assert(pwrite(fd, matrix, sizeof(matrix), 3 * page - 32) == sizeof(matrix));
+        calls.stack_words[0] = 8;
+        caller.registers[2] = 0; // transpose
+        caller.registers[3] = data + page - 32;
+        const auto split = runner.run(caller, 100, {}, nullptr, nullptr, &calls).result;
+        assert(split.reason == ILEMU_A32_SVC && split.exception_pc == base + 4);
+        assert(calls.completed == 1);
+        assert(std::equal(std::begin(matrix), std::end(matrix), calls.calls[0].arguments + 4));
+        caller.registers[3] = data + 2 * page - 32;
+        const auto absent = runner.run(caller, 100, {}, nullptr, nullptr, &calls).result;
+        assert(absent.reason == ILEMU_A32_SVC && absent.exception_pc == base);
+        assert(calls.completed == 0);
+        std::puts("PASS two-page canonical mat4 snapshot and unmapped fallback");
     }
     if (runner.timeofday_copyout_supported_ && runner.svc_clock_supported_) {
         const unsigned queries[] { svc, 0xe3e0c01e, svc };

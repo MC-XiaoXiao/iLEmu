@@ -126,6 +126,46 @@ int main()
 #if defined(__ANDROID__) && defined(__aarch64__)
     tls_alignment = 1;
 #endif
+    // Fill the complete canonical arena budget with interleaved keys. Exercise
+    // relocation, wrapped probe chains, pin lifetime and ordered resume keys.
+    {
+        RunnerSession::CanonicalPages table;
+        constexpr auto limit = RunnerSession::canonical_page_limit;
+        const auto address = [](std::size_t i) {
+            return static_cast<std::uint32_t>(((i * 257U + 127U) & 0xfffffU) * page);
+        };
+        const auto fill = [&](std::size_t i) {
+            auto owner = std::make_shared<unsigned>(static_cast<unsigned>(i));
+            NativeMemoryLease::CanonicalPage mapping {
+                owner, i + 1, -1, 0, address(i), true, i + 3 };
+            assert(table.insert(std::move(mapping)).storage == i + 1);
+            assert(owner.use_count() == 2);
+        };
+        for (std::size_t i = 0; i < limit; ++i)
+            fill(i);
+        assert(table.size() == limit && std::ranges::is_sorted(table.bases()));
+        assert(!table.find(address(limit)));
+        for (std::size_t i = 0; i < limit; i += 3) {
+            const std::weak_ptr<void> owner = table.at(address(i)).pin;
+            table.erase(address(i));
+            assert(owner.expired() && !table.contains(address(i)));
+        }
+        for (std::size_t i = 0; i < limit; ++i) {
+            assert(table.contains(address(i)) == (i % 3 != 0));
+            if (i % 3 == 0)
+                fill(i);
+            assert(table.at(address(i)).file_copy_revision == i + 3);
+        }
+        RunnerSession::CanonicalPages retained;
+        table.swap(retained);
+        assert(table.empty() && retained.size() == limit);
+        assert(std::ranges::is_sorted(retained.bases()));
+        for (std::size_t i = limit; i-- > 0;) {
+            assert(retained.at(address(i)).storage == i + 1);
+            retained.erase(address(i));
+        }
+        assert(retained.bases().empty() && retained.empty());
+    }
     // Different task gates may overlap only for two private leases. Release
     // on the acquiring thread, including the software-assist path.
     for (unsigned mask = 0; mask < 4; ++mask) {

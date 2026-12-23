@@ -15,6 +15,7 @@
 #include "vulkan_submission_fence.hpp"
 #if defined(__ANDROID__)
 #include "vulkan_android_program_target.hpp"
+#include "program_target_fence.hpp"
 #include "graphics/program_target_cache.hpp"
 #include <unistd.h>
 #elif defined(__linux__)
@@ -970,6 +971,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool native_program_target_ { };
 #if defined(__ANDROID__)
         ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_, sample_pool_;
+        PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ {};
+        PFN_vkImportSemaphoreFdKHR import_semaphore_fd_ {};
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
         GlesProgramTarget::DeviceIdentity program_device_ { };
@@ -1657,6 +1660,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(vkCreateDevice(physical_device_, &device_info,
                                 nullptr, &device_),
                 "vkCreateDevice");
+#if defined(__ANDROID__)
+            get_semaphore_fd_ = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
+                vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
+            import_semaphore_fd_ = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
+                vkGetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
+            native_program_target_ = native_program_target_ &&
+                get_semaphore_fd_ && import_semaphore_fd_;
+#endif
             presentation_timing_.set_device(device_);
             VmaAllocatorCreateInfo allocator_info { };
             allocator_info.physicalDevice = physical_device_;
@@ -2397,6 +2408,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 vkDestroyCommandPool(device_, command_pool_, nullptr);
             }
 #if defined(__ANDROID__)
+            get_semaphore_fd_ = nullptr;
+            import_semaphore_fd_ = nullptr;
+            forget_android_program_target_device(device_);
             program_pool_ = {};
             sample_pool_ = {};
 #endif
@@ -4629,27 +4643,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto descriptor = surface->descriptor();
         FrameWorkTimer timer { frame_work.capture_ns };
         ++frame_work.captures;
-        auto allocation = [&] {
-            std::lock_guard lock { mutex_ };
-            if (!allow_clear)
-                return sample_pool_.take(descriptor.width, descriptor.height,
-                    [](const auto& item) { return item.sample_retired(); });
-            return program_pool_.take(descriptor.width, descriptor.height);
-        }();
-        if (allocation) {
-            allocation->sampled_fence.reset();
-            if (allow_clear)
-                ++frame_work.reused;
-            else
-                ++frame_work.sample_pool_hits;
-        } else
-            allocation = std::make_shared<VulkanProgramTargetAllocation>(
-                physical_device_, device_, descriptor.width, descriptor.height);
-        std::function<bool(int)> publish =
-            [this, surface, allocation, inverted_vertical](int ready_fd) {
-                return publish_program_target(
-                    *surface, allocation, ready_fd, inverted_vertical);
-            };
         auto preparation = capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
         auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
@@ -4659,13 +4652,48 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw std::runtime_error {
                 "shader input has no current native image"
             };
-        // An exact full RGBA copy-fill is reproducible in the destination
-        // FBO. Read-only sampled textures still need the actual pixels.
+        const auto wrap = [&](std::shared_ptr<VulkanProgramTargetAllocation> allocation,
+                              int ready_fd) {
+            ProgramTargetFence owned { ready_fd };
+            std::function<bool(int)> publish =
+                [this, surface, allocation, inverted_vertical](int fd) {
+                    return publish_program_target(*surface, allocation, fd, inverted_vertical);
+                };
+            return make_android_program_target(shared_from_this(), std::move(surface),
+                std::move(allocation), owned.take(), std::move(publish));
+        };
+        // Program outputs may also have been sampled by EGL. A sampled
+        // input without a known retirement fence is never safe to recycle.
+        const auto ready_for_program = [](const auto& item) {
+            return !item.sampled_fence || item.sample_retired();
+        };
+        const auto ready_for_sample = [](const auto& item) {
+            return item.sample_retired();
+        };
+        const auto take_program = [&] {
+            return program_pool_.take(descriptor.width, descriptor.height, ready_for_program);
+        };
+        const auto take_sample = [&] {
+            return sample_pool_.take(descriptor.width, descriptor.height, ready_for_sample);
+        };
+        auto allocation = allow_clear ? take_program() : take_sample();
+        if (!allocation)
+            allocation = allow_clear ? take_sample() : take_program();
+        if (allocation) {
+            allocation->sampled_fence.reset();
+            if (allow_clear)
+                ++frame_work.reused;
+            else
+                ++frame_work.sample_pool_hits;
+        } else {
+            allocation = std::make_shared<VulkanProgramTargetAllocation>(
+                physical_device_, device_, descriptor.width, descriptor.height);
+        }
+        // Only a full RGBA copy-fill is reproducible in the destination FBO.
         allocation->initial_color = allow_clear ? target.solid_color : std::nullopt;
         if (allocation->initial_color) {
             ++frame_work.clear_imports;
-            return make_android_program_target(shared_from_this(), std::move(surface),
-                std::move(allocation), -1, std::move(publish));
+            return wrap(std::move(allocation), -1);
         }
         begin_commands();
         snapshot_guest_target(target);
@@ -4699,14 +4727,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         info.semaphore = ready;
         info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         int fd { -1 };
-        const auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
-            vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
-        require_success(
-            get_fd(device_, &info, &fd), "export shader input fence");
+        require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
         if (!allow_clear)
             sample_pool_.retain(allocation, descriptor.width, descriptor.height);
-        return make_android_program_target(shared_from_this(),
-            std::move(surface), std::move(allocation), fd, std::move(publish));
+        return wrap(std::move(allocation), fd);
     }
 
     bool VulkanGlesRenderer::publish_program_target(HostSurface& surface,
@@ -4736,10 +4760,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             imported.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
             imported.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
             imported.fd = ready_fd;
-            const auto import_fd = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
-                vkGetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
-            require_success(
-                import_fd(device_, &imported), "import shader output fence");
+            require_success(import_semaphore_fd_(device_, &imported),
+                "import shader output fence");
             ready_fd = -1;
             end_render_pass();
             transition_image(slot.command, target.image.image, target.layout,

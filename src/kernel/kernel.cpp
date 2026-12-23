@@ -3064,7 +3064,7 @@ bool CompatibilityKernel::workqueue_poll_clean_locked() const
         cache && cache->registrations == queue->second.data() &&
         cache->registration_count == queue->second.size() &&
         (poll_gate_.attached() ? cache->local_generation == workqueue_observation_generation_
-                               : cache->other_indices.empty()) &&
+                               : workqueue_other_indices_.empty()) &&
         !shared_state_->mach_queue_generation.dirty_since(
             workqueue_mach_subscription_, cache->generation);
 }

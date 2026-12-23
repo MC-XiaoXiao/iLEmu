@@ -1764,14 +1764,19 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
 std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
     const KeventRegistration& registration, MachMessageQos* message_qos) const
 {
-    using xnu::ipc::Right;
-
     // Check the previously resolved object before taking the IPC lock. Rights
     // and port-set topology changes invalidate the corresponding observation.
     if (mach_kevent_observation_current(registration))
         return std::nullopt;
 
     std::lock_guard mach_lock { shared_state_->mach_mutex };
+    return probe_mach_kevent_locked(registration, message_qos);
+}
+
+std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
+    const KeventRegistration& registration, MachMessageQos* message_qos) const
+{
+    using xnu::ipc::Right;
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
     const auto entry =

@@ -48,6 +48,7 @@ private:
     std::shared_ptr<void> import_;
 };
 
+void forget_android_program_target_device(VkDevice device);
 [[nodiscard]] bool configure_android_program_target(VkPhysicalDevice physical,
     std::uint32_t instance_version, std::vector<const char*>& extensions);
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_android_program_target(

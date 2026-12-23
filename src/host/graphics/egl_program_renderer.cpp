@@ -178,6 +178,7 @@ namespace {
             std::uint64_t last_used { };
             bool inverted_vertical { };
             bool native_argb_readback { };
+            bool published { };
             EglFramebufferFetch fetch;
             std::unique_ptr<EglProgramTarget> shared_target;
         };
@@ -719,6 +720,10 @@ namespace {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                     GL_TEXTURE_2D, target.color, 0);
             };
+            if (target.published && !input && frame.pixels.empty())
+                return false;
+            const bool restore_storage = target.published && !input;
+            target.published = false;
             if (input) {
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
@@ -734,9 +739,9 @@ namespace {
                 target.shared_target = std::make_unique<EglFdProgramTarget>(
                     target.color, std::move(input));
 #endif
-            } else if (!frame.pixels.empty() && target.shared_target) {
+            } else if (!frame.pixels.empty() && (target.shared_target || restore_storage)) {
                 const bool immutable =
-                    target.shared_target->immutable_storage();
+                    target.shared_target && target.shared_target->immutable_storage();
                 target.shared_target.reset();
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
@@ -763,7 +768,7 @@ namespace {
                 glClear(GL_COLOR_BUFFER_BIT);
             }
 #endif
-            if (replaced || captured) {
+            if (!target.shared_target && (replaced || captured || restore_storage)) {
                 GLint read_format { }, read_type { };
                 glGetIntegerv(
                     GL_IMPLEMENTATION_COLOR_READ_FORMAT, &read_format);
@@ -1085,7 +1090,9 @@ namespace {
             if (found == targets_.end())
                 return false;
             draws_since_flush_ = 0;
-            const auto& target = found->second;
+            auto& target = found->second;
+            if (target.published)
+                return false;
             frame.width = target.width;
             frame.height = target.height;
             if (target.shared_target) {
@@ -1093,6 +1100,13 @@ namespace {
                 auto& native = static_cast<EglAndroidProgramTarget&>(*target.shared_target);
                 const auto success = native.publish(frame, pending_samples_);
                 pending_samples_.clear();
+                // Release our reference to the published AHB once published so
+                // pool reuse and in-place re-acquisition depend only on live
+                // consumers and the worker's bounded sample cache.
+                if (success) {
+                    target.published = true;
+                    target.shared_target.reset();
+                }
                 return success;
 #else
                 return target.shared_target->publish(frame);

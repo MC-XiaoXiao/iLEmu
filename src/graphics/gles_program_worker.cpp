@@ -96,7 +96,10 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> renderer;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
-        ProgramSample sample;
+        ProgramSampleCache samples;
+        std::shared_ptr<GlesProgramTarget> last_target;
+        GlesRenderTargetKey last_target_key { };
+        bool last_target_inverted { };
         bool failed_capture {};
     };
 
@@ -1289,11 +1292,13 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         [backend = state_->backend, packet = draw->packet,
             read_target = draw->read_target, renderer = std::move(renderer),
             surface = std::move(surface)](DisplayFrame&) {
+            if (read_target)
+                backend->last_target.reset();
             const bool share_images = renderer->program_target_api() ==
                     GlesProgramTarget::Api::AndroidHardwareBuffer &&
                 renderer->program_target_identity() ==
                     backend->renderer->program_target_identity();
-            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr, &backend->sample))
+            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr, &backend->samples))
                 return false;
             for (const auto& output : packet->draw.color_outputs) {
                 if (!renderer->read_surface(*output.surface, *output.frame) ||
@@ -1312,6 +1317,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
+                    backend->samples.erase(surface.get());
                     packet->shared_target =
                         renderer->capture_program_target(surface,
                             packet->raster.render_target_inverted_vertical, true);
@@ -1437,14 +1443,21 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
             [backend = state_->backend, packet = draw->packet,
                 renderer = draw->deferred_renderer, surface = draw->deferred_surface,
                 first = draw->read_target](DisplayFrame&) {
-                if (first)
+                if (first) {
+                    backend->last_target.reset();
                     backend->failed_capture = false;
+                }
                 if (renderer) {
                     // An exception or failed import must never publish a
                     // previous FBO under the new target's identity.
                     backend->failed_capture = true;
-                    if (!packet->textures.capture(renderer, &packet->draw, &backend->sample))
+                    backend->last_target.reset();
+                    if (!packet->textures.capture(renderer, &packet->draw, &backend->samples))
                         return false;
+                    // Drop any cached sample for this destination after capturing
+                    // read inputs so self-sampling stays safe while non-feedback
+                    // targets release their allocation for in-place reuse.
+                    backend->samples.erase(surface.get());
                     packet->frame.pixels.clear();
                     packet->shared_target = renderer->capture_program_target(
                         surface, packet->raster.render_target_inverted_vertical, true);
@@ -1462,9 +1475,17 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                         packet->frame, packet->target, packet->draw,
                         packet->mode, packet->raster, packet->shared_target);
                     backend->failed_capture = !ok;
-                    if (ok && packet->camera) {
-                        backend->camera = packet->camera;
-                        backend->camera_target = packet->target;
+                    if (ok) {
+                        backend->last_target = packet->shared_target;
+                        backend->last_target_key = packet->target;
+                        backend->last_target_inverted =
+                            packet->raster.render_target_inverted_vertical;
+                        if (packet->camera) {
+                            backend->camera = packet->camera;
+                            backend->camera_target = packet->target;
+                        }
+                    } else {
+                        backend->last_target.reset();
                     }
                     return ok;
                 }
@@ -1545,11 +1566,20 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
             auto camera = std::move(backend->camera);
+            auto published = std::move(backend->last_target);
+            const auto published_key = backend->last_target_key;
+            const auto published_inverted = backend->last_target_inverted;
             if (backend->failed_capture || !backend->renderer->readback(frame, target))
                 return false;
             if (frame.host_surface) {
                 if (frame.host_surface != surface)
                     return false;
+                if (published && published_key == target && published_inverted &&
+                    published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
+                    published->surface() == surface) {
+                    const auto gens = surface->generations();
+                    backend->samples.put(std::move(published), gens.cpu, gens.gpu);
+                }
                 if (camera && backend->camera_target == target)
                     surface->set_camera_scanout(std::move(camera));
                 return true;

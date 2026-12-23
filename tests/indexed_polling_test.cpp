@@ -233,6 +233,83 @@ static void check_descriptor_interest(CompatibilityKernel& kernel)
     kernel.kqueues_.erase(73);
 }
 
+static void check_workqueue_sources(CompatibilityKernel& kernel)
+{
+    using namespace darwin::kqueue;
+    auto& state = *kernel.shared_state_;
+    auto& queues = state.mach_queue_generation;
+    const auto pid = kernel.process().pid;
+    auto& registrations = kernel.kqueues_[workqueue_descriptor];
+    const auto receive = xnu::ipc::type_mask(xnu::ipc::Right::Receive);
+    std::optional<std::uint64_t> now;
+    const auto required = [&] {
+        return kernel.workqueue_kevent_poll_required(registrations, now, 1, false);
+    };
+    // Exercise both index vectors beyond their inline capacities and keep a
+    // disabled dispatch knote under observation while it has a servicer.
+    for (unsigned i = 0; i < 24; ++i) {
+        const auto object = state.allocate_mach_object();
+        const auto name = state.mach_namespaces.allocate(pid, object, receive);
+        assert(name);
+        auto& port = registrations.emplace_back();
+        port.ident = *name;
+        port.filter = filter_mach_port;
+        assert(!kernel.ready_mach_kevent_name(port));
+        registrations.push_back({ .ident = i + 1U, .filter = filter_process });
+    }
+    registrations.front().enabled = false;
+    registrations.front().workqueue_servicer = 0;
+    assert(!required());
+    const auto& cache = kernel.workqueue_mach_poll_cache_;
+    assert(cache && kernel.workqueue_mach_indices_.size() == 24);
+    const auto* first_indices = kernel.workqueue_mach_indices_.data();
+    const auto* other_indices = kernel.workqueue_other_indices_.data();
+    const auto first = registrations.front().empty_mach_queue_object;
+    const auto last = registrations[46].empty_mach_queue_object;
+    queues.note_enqueue(first);
+    queues.note_enqueue(last);
+    assert(!required());
+    assert(first_indices == kernel.workqueue_mach_indices_.data());
+    assert(other_indices == kernel.workqueue_other_indices_.data());
+    assert(!queues.dirty_since(kernel.workqueue_mach_subscription_, cache->generation));
+    state.mach_queues[first].emplace_back();
+    queues.note_enqueue(first);
+    assert(required());
+    state.mach_queues.erase(first);
+    assert(!kernel.ready_mach_kevent_name(registrations.front()));
+    // A topology change can reuse the same task-local name for a new queue.
+    const auto name = static_cast<std::uint32_t>(registrations[46].ident);
+    assert(state.mach_namespaces.destroy_name(pid, name));
+    const auto rebound = state.allocate_mach_object();
+    assert(state.mach_namespaces.install(pid, name, rebound, receive));
+    queues.note_topology_change();
+    assert(!required());
+    assert(registrations[46].empty_mach_queue_object == rebound);
+    state.mach_queues[rebound].emplace_back();
+    queues.note_enqueue(rebound);
+    assert(queues.dirty_since(kernel.workqueue_mach_subscription_, cache->generation));
+    assert(required());
+    state.mach_queues.erase(rebound);
+    assert(!kernel.ready_mach_kevent_name(registrations[46]));
+    // A readable nested kqueue has no I/O edge for a Mach-only enqueue.
+    constexpr std::uint32_t child = 73;
+    kernel.kqueues_[child].push_back({ .ident = name, .filter = filter_mach_port });
+    registrations.clear();
+    registrations.push_back({ .ident = child, .filter = filter_read });
+    kernel.workqueue_mach_poll_cache_.reset();
+    const auto before = kernel.sample_io_locked();
+    assert(!kernel.workqueue_kevent_poll_required(registrations, now, 1, false, &before));
+    assert(cache && cache->nested_mach);
+    state.mach_queues[rebound].emplace_back();
+    queues.note_enqueue(rebound);
+    assert(required());
+    state.mach_queues.erase(rebound);
+    kernel.workqueue_mach_poll_cache_.reset();
+    queues.update_subscription(kernel.workqueue_mach_subscription_, {});
+    kernel.kqueues_.erase(child);
+    kernel.kqueues_.erase(workqueue_descriptor);
+}
+
 static void check_native_ui_fairness()
 {
     XnuScheduler scheduler;
@@ -337,6 +414,7 @@ int main()
     kernel->attach_event_poll_signal(dirty);
     constexpr std::size_t slot = 67;
     kernel->set_event_poll_slot(slot);
+    check_workqueue_sources(*kernel);
     assert(kernel->userland_hle_.routine_policy() == Policy::PreferFirmware);
     assert(!kernel->opengles_hle_.jit_draws_);
     runtime_detail::EventPollIndex index;

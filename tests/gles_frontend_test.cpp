@@ -96,6 +96,33 @@ static void check_program_target_retirement()
     assert(!sample.current(make_surface().get(), 1, 2));
     assert(!sample.current(source.get(), 1, 3));
     assert(!sample.current(source.get(), 3, 2));
+    ProgramSampleCache cache;
+    std::vector<std::shared_ptr<HostSurface>> surfaces;
+    for (int i = 0; i < 9; ++i) {
+        auto s = make_surface();
+        surfaces.push_back(s);
+        cache.put(std::make_shared<Sample>(s), 1, 2);
+    }
+    // LRU evicted the oldest entry (surfaces[0]) while retaining the 8 newest.
+    assert(!cache.find(surfaces[0].get(), 1, 2));
+    assert(cache.find(surfaces[1].get(), 1, 2) != nullptr);
+    assert(cache.find(surfaces[8].get(), 1, 2) != nullptr);
+    assert(!cache.find(surfaces[8].get(), 1, 3));
+    cache.erase(surfaces[8].get());
+    assert(!cache.find(surfaces[8].get(), 1, 2));
+    // Pool enforces pixel budget and LRU eviction cleanly.
+    ProgramTargetPool<int> budgeted;
+    std::vector<std::shared_ptr<int>> kept;
+    for (int i = 0; i < 10; ++i) {
+        auto item = std::make_shared<int>(100 + i);
+        budgeted.retain(item, 1024, 1024);
+        kept.push_back(std::move(item));
+    }
+    kept.clear();
+    int recycled_count = 0;
+    while (budgeted.take(1024, 1024))
+        ++recycled_count;
+    assert(recycled_count == 6);
 }
 
 static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
