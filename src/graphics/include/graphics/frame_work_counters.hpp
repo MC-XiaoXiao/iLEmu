@@ -39,7 +39,7 @@ struct FrameWorkCounters {
     FrameWorkCount worker_ns {}, draw_ns {}, capture_ns {}, publish_ns {};
     FrameWorkCount clear_imports {}, deferred {};
     FrameWorkCount commands {}, captures {}, publishes {}, reused {}, sampled_hits {};
-    FrameWorkCount elements {}, client_indices {}, client_attributes {}, uniforms {};
+    FrameWorkCount vertex_reuses {}, elements {}, client_indices {}, client_attributes {}, uniforms {};
     FrameWorkCount enabled {}, disabled {}, missed_periods {}, client_turns {}, panel_turns {};
     std::string consume()
     {
@@ -61,6 +61,7 @@ struct FrameWorkCounters {
         field(" publishes=", publishes);
         field(" target-reuse=", reused);
         field(" sample-reuse=", sampled_hits);
+        field(" vertex-reuse=", vertex_reuses);
         field(" indexed=", elements);
         field(" client-indices=", client_indices);
         field(" client-attributes=", client_attributes);

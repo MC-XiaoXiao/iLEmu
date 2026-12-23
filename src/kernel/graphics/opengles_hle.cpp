@@ -1647,8 +1647,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
     const auto enabled = [&](std::uint32_t capability) {
         const auto flag = ContextState::draw_flag(capability);
-        return jit_draws_ && flag != 0 ? (context->draw_flags & flag) != 0
-                                       : context->enabled_capabilities.contains(capability);
+        return flag != 0 ? (context->draw_flags & flag) != 0
+                         : context->enabled_capabilities.contains(capability);
     };
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
@@ -1732,12 +1732,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     // admitted predecessor orders that read just like blending. Explicit
     // texture aliases still go through the normal preparation boundary.
     std::vector<GlesRasterVertex> transient;
-    const bool small = jit_draws_ && !program_draw &&
+    const bool small = !program_draw && (programmable || jit_draws_) &&
         static_cast<std::size_t>(count) <= scratch_limit;
     auto& vertices = small ? vertex_scratch_.front() : transient;
     if (small && !vertices.capacity())
         vertices.swap(vertex_scratch_.back());
     vertices.clear();
+    if (small && vertices.capacity() >= static_cast<std::size_t>(count))
+        ++frame_work.vertex_reuses;
     const auto index_type = indexed ? call.argument(ranged ? 4U : 2U) : 0;
     if (indexed && index_type != gles_abi::unsigned_byte &&
         index_type != gles_abi::unsigned_short &&

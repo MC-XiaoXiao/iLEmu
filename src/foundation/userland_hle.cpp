@@ -1097,7 +1097,7 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             registration_names_->intern(std::move(image_suffix)),
             registration_names_->intern(std::move(symbol)), false, std::nullopt,
-            std::nullopt, false, std::move(handler), lookup, patch, kind });
+            nullptr, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
 
@@ -1127,10 +1127,12 @@ void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
                 return left.size == right.size && left.digest == right.digest;
             }) != sites.end())
         throw std::invalid_argument { "invalid Thumb instruction site" };
+    auto metadata = std::make_unique<Registration::Metadata>();
+    metadata->thumb_instructions = std::move(sites);
     register_function(std::move(image_suffix), std::move(symbol),
         std::move(handler), SymbolLookup::ImageAndCacheLocals,
         EntryPatch::InstructionFetch, kind);
-    registrations_.back().thumb_instructions = std::move(sites);
+    registrations_.back().metadata = std::move(metadata);
 }
 
 std::optional<std::uint32_t> UserlandHleRegistry::thumb_instruction_offset(
@@ -1218,7 +1220,7 @@ void UserlandHleRegistry::register_prefix(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             registration_names_->intern(std::move(image_suffix)),
             registration_names_->intern(std::move(symbol_prefix)), true,
-            std::nullopt, std::nullopt, false, std::move(handler), lookup, patch, kind });
+            std::nullopt, nullptr, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
 
@@ -1270,7 +1272,7 @@ void UserlandHleRegistry::register_objc_instance_method(
     const auto duplicate = std::find_if(registrations_.begin(),
         registrations_.end(), [&](const Registration& registration) {
             return registration.image_suffix == image_suffix &&
-                   registration.objc_instance_method ==
+                   registration.details().objc_instance_method ==
                        std::optional { std::pair { class_name, selector } };
         });
     if (duplicate != registrations_.end()) {
@@ -1281,7 +1283,8 @@ void UserlandHleRegistry::register_objc_instance_method(
         static_cast<std::uint16_t>(registrations_.size() + 1U),
         registration_names_->intern(std::move(image_suffix)),
         registration_names_->intern(std::move(diagnostic_name)), false,
-        std::nullopt, std::pair { std::move(class_name), std::move(selector) },
+        std::nullopt, std::make_unique<Registration::Metadata>(
+            Registration::Metadata { std::pair { std::move(class_name), std::move(selector) } }),
         false, std::move(handler) });
     ++registration_generation_;
 }
@@ -1301,7 +1304,7 @@ void UserlandHleRegistry::register_objc_class_method(std::string image_suffix,
         registrations_.end(), [&](const Registration& registration) {
             return registration.image_suffix == image_suffix &&
                    registration.objc_class_method &&
-                   registration.objc_instance_method ==
+                   registration.details().objc_instance_method ==
                        std::optional { std::pair { class_name, selector } };
         });
     if (duplicate != registrations_.end()) {
@@ -1312,7 +1315,8 @@ void UserlandHleRegistry::register_objc_class_method(std::string image_suffix,
         static_cast<std::uint16_t>(registrations_.size() + 1U),
         registration_names_->intern(std::move(image_suffix)),
         registration_names_->intern(std::move(diagnostic_name)), false,
-        std::nullopt, std::pair { std::move(class_name), std::move(selector) },
+        std::nullopt, std::make_unique<Registration::Metadata>(
+            Registration::Metadata { std::pair { std::move(class_name), std::move(selector) } }),
         true, std::move(handler) });
     ++registration_generation_;
 }
@@ -1336,13 +1340,16 @@ void UserlandHleRegistry::register_address(std::string image_suffix,
         throw std::runtime_error { "duplicate userspace HLE address: " +
                                    diagnostic_name };
     }
+    std::unique_ptr<Registration::Metadata> metadata;
+    if (matches_image) {
+        metadata = std::make_unique<Registration::Metadata>();
+        metadata->matches_image = std::move(matches_image);
+    }
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             registration_names_->intern(std::move(image_suffix)),
             registration_names_->intern(std::move(diagnostic_name)), false,
-            virtual_address, std::nullopt, false, std::move(handler),
-            SymbolLookup::Image, EntryPatch::Memory, RoutineKind::Bridge, { },
-            std::move(matches_image) });
+            virtual_address, std::move(metadata), false, std::move(handler) });
     ++registration_generation_;
 }
 
@@ -1382,7 +1389,7 @@ UserlandHleRegistry::Registration* UserlandHleRegistry::select_registration(
             continue;
         if (registration.virtual_address)
             continue;
-        if (registration.objc_instance_method)
+        if (registration.details().objc_instance_method)
             continue;
         if (!registration.prefix && registration.symbol == symbol) {
             return &registration;
@@ -1413,7 +1420,7 @@ UserlandHleRegistry::HleRuleKey UserlandHleRegistry::rule_key(
 {
     return HleRuleKey { std::string { registration.image_suffix }, std::string { registration.symbol },
         registration.prefix, registration.virtual_address,
-        registration.objc_instance_method, registration.objc_class_method,
+        registration.details().objc_instance_method, registration.objc_class_method,
         false };
 }
 
@@ -1649,15 +1656,15 @@ const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
                 candidate.objc_class_method != key.objc_class_method) {
                 return false;
             }
-            if (candidate.objc_instance_method.has_value() !=
+            if (candidate.details().objc_instance_method.has_value() !=
                 key.objc_method.has_value()) {
                 return false;
             }
-            if (!candidate.objc_instance_method)
+            if (!candidate.details().objc_instance_method)
                 return true;
-            return candidate.objc_instance_method->first ==
+            return candidate.details().objc_instance_method->first ==
                        key.objc_method->first &&
-                   candidate.objc_instance_method->second ==
+                   candidate.details().objc_instance_method->second ==
                        key.objc_method->second;
         });
     return registration != registrations_.end() && installs_registration(*registration)
@@ -1756,7 +1763,7 @@ struct UserlandHleRegistry::PreparedSharedCache {
         static Rule from(const UserlandHleRegistry& registry, const Registration& r)
         {
             return { r.id, registry.rule_key(r), r.lookup, r.patch, r.kind,
-                bool(r.matches_image), r.state_abi, r.thumb_instructions };
+                bool(r.details().matches_image), r.state_abi, r.details().thumb_instructions };
         }
 
         bool matches(const Registration& r) const
@@ -1764,11 +1771,11 @@ struct UserlandHleRegistry::PreparedSharedCache {
             return id == r.id && key.image_suffix == r.image_suffix &&
                 key.symbol == r.symbol &&
                 key.prefix == r.prefix && key.virtual_address == r.virtual_address &&
-                key.objc_method == r.objc_instance_method &&
+                key.objc_method == r.details().objc_instance_method &&
                 key.objc_class_method == r.objc_class_method && lookup == r.lookup &&
-                patch == r.patch && kind == r.kind && predicate == bool(r.matches_image) &&
+                patch == r.patch && kind == r.kind && predicate == bool(r.details().matches_image) &&
                 state_abi == r.state_abi &&
-                std::ranges::equal(sites, r.thumb_instructions, [](const auto& a, const auto& b) {
+                std::ranges::equal(sites, r.details().thumb_instructions, [](const auto& a, const auto& b) {
                     return a.size == b.size && a.digest == b.digest;
                 });
         }
@@ -1912,7 +1919,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     for (const auto& registration : registrations_) {
         // Predicates inspect standalone executable metadata and cannot be
         // represented in a shared-cache plan or its serialized rule key.
-        if (registration.matches_image)
+        if (registration.details().matches_image)
             continue;
         plan_key += rule_key_text(rule_key(registration));
         plan_key += registration.lookup == SymbolLookup::ImageAndCacheLocals
@@ -1923,7 +1930,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
             plan_key += uses_instruction_overlay(registration.patch)
                             ? "fetch1|"
                             : "fetch0|";
-        for (const auto& site : registration.thumb_instructions) {
+        for (const auto& site : registration.details().thumb_instructions) {
             plan_key += "thumb-scan-v1|" + std::to_string(site.size) + "|";
             plan_key.append(reinterpret_cast<const char*>(site.digest.data()),
                 site.digest.size());
@@ -2018,11 +2025,11 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
                 });
             if (registration && !installs_registration(*registration)) {
                 // Keep callable symbols available to other HLE handlers.
-                guest_function |= registration->thumb_instructions.empty();
+                guest_function |= registration->details().thumb_instructions.empty();
                 registration = nullptr;
             }
-            if (registration && !registration->thumb_instructions.empty()) {
-                for (const auto& site : registration->thumb_instructions) {
+            if (registration && !registration->details().thumb_instructions.empty()) {
+                for (const auto& site : registration->details().thumb_instructions) {
                     const auto offset = thumb_instruction_offset(
                         site, *parsed, symbol, architecture);
                     if (offset) {
@@ -2051,7 +2058,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         }
 
         for (const auto& registration : registrations_) {
-            if (!registration.virtual_address || registration.matches_image ||
+            if (!registration.virtual_address || registration.details().matches_image ||
                 !path_has_suffix(image.path, registration.image_suffix)) {
                 continue;
             }
@@ -2077,12 +2084,12 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         }
 
         for (const auto& registration : registrations_) {
-            if (!registration.objc_instance_method ||
+            if (!registration.details().objc_instance_method ||
                 !path_has_suffix(image.path, registration.image_suffix)) {
                 continue;
             }
             const auto& [class_name, selector] =
-                *registration.objc_instance_method;
+                *registration.details().objc_instance_method;
             const auto method = registration.objc_class_method
                                     ? parsed->find_objc_class_method(
                                           class_name, selector, cache_string)
@@ -2149,7 +2156,7 @@ public:
     {
         for (const auto& registration : registry.registrations_) {
             if (registration.virtual_address ||
-                registration.objc_instance_method ||
+                registration.details().objc_instance_method ||
                 !path_has_suffix(image_path, registration.image_suffix)) {
                 continue;
             }
@@ -2269,11 +2276,11 @@ UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
         auto guest_function = bindings.guest_function(symbol.name);
         const auto guest_data_symbol = bindings.guest_data_symbol(symbol.name);
         if (registration && !installs_registration(*registration)) {
-            guest_function |= registration->thumb_instructions.empty();
+            guest_function |= registration->details().thumb_instructions.empty();
             registration = nullptr;
         }
-        if (registration && !registration->thumb_instructions.empty()) {
-            for (const auto& site : registration->thumb_instructions) {
+        if (registration && !registration->details().thumb_instructions.empty()) {
+            for (const auto& site : registration->details().thumb_instructions) {
                 const auto offset = thumb_instruction_offset(
                     site, *entry.image, symbol, architecture);
                 if (offset) {
@@ -2469,10 +2476,10 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
     const auto instruction_site_matches = [&](const Registration& registration,
                                               std::uint32_t address,
                                               std::uint64_t offset) {
-        if (registration.thumb_instructions.empty())
+        if (registration.details().thumb_instructions.empty())
             return true;
         return std::ranges::any_of(
-            registration.thumb_instructions, [&](const auto& site) {
+            registration.details().thumb_instructions, [&](const auto& site) {
                 return site.size <= mapping_file_end - offset &&
                        memory_.accessible(
                            address, site.size, MemoryPermission::Execute) &&
@@ -2527,7 +2534,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 if (patch.guest_function ||
                     (patch.rule &&
                         (!registration ||
-                            registration->thumb_instructions.empty()))) {
+                            registration->details().thumb_instructions.empty()))) {
                     pending_plan_symbols.push_back(
                         PendingPlanSymbol { std::string { patch.symbol },
                             runtime_address, patch.thumb });
@@ -2574,7 +2581,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                     ? nullptr
                     : find_registration(cached_symbol.registration_id);
             const bool instruction_site =
-                registration && !registration->thumb_instructions.empty();
+                registration && !registration->details().thumb_instructions.empty();
             if (!instruction_site &&
                 ((hle_relevant &&
                      (!symbol.cache_local || cached_symbol.registration_id != 0U)) ||
@@ -2600,9 +2607,9 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
         for (const auto& registration : registrations_) {
             if (!registration.virtual_address ||
                 !path_has_suffix(path, registration.image_suffix) ||
-                (registration.matches_image &&
+                (registration.details().matches_image &&
                     (image_header_offset ||
-                        !registration.matches_image(image)))) {
+                        !registration.details().matches_image(image)))) {
                 continue;
             }
             const bool thumb = (*registration.virtual_address & 1U) != 0;
@@ -2636,12 +2643,12 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 extents.allows_eight_bytes(preferred_address));
         }
         for (const auto& registration : registrations_) {
-            if (!registration.objc_instance_method ||
+            if (!registration.details().objc_instance_method ||
                 !path_has_suffix(path, registration.image_suffix)) {
                 continue;
             }
             const auto& [class_name, selector] =
-                *registration.objc_instance_method;
+                *registration.details().objc_instance_method;
             const auto method =
                 registration.objc_class_method
                     ? image.find_objc_class_method(class_name, selector)

@@ -791,10 +791,9 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 KernelSharedState::ApplicationSuspensionReason::Lock,
                 scene_coordinator_.get(), 0U);
         });
-    // Each task retains its own handlers. Release vector growth slack once
-    // the JIT bridges have all been registered, before installing any image.
-    if (routine_policy == UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration)
-        userland_hle_.compact_registrations();
+    // Each task retains its own handlers. Release vector growth slack on
+    // both backends once registration is complete, before installing images.
+    userland_hle_.compact_registrations();
     thread_ports_.emplace(0, process_.thread_port);
     if (!parent) {
         if (!mach_task_identity::initialize_root(*shared_state_, process_)) {

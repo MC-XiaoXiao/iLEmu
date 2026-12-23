@@ -59,6 +59,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1696,7 +1697,9 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage& message);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    // Most ports are empty after delivery. A deque retains a multi-KiB
+    // block per previously used port even when there are no queued messages.
+    std::map<std::uint32_t, std::list<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.

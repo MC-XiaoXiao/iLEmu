@@ -439,19 +439,30 @@ private:
     friend class UserlandHleCall;
 
     struct Registration {
+        // Most entries only need a symbol and a handler. Keep the uncommon
+        // matching data out of every process's contiguous dispatch table.
+        struct Metadata {
+            std::optional<std::pair<std::string, std::string>> objc_instance_method;
+            std::vector<FirmwareRoutine> thumb_instructions { };
+            std::function<bool(const MachOImage&)> matches_image { };
+        };
+        [[nodiscard]] const Metadata& details() const
+        {
+            static const Metadata empty { };
+            return metadata ? *metadata : empty;
+        }
+
         std::uint16_t id { };
         std::string_view image_suffix;
         std::string_view symbol;
         bool prefix { };
         std::optional<std::uint32_t> virtual_address;
-        std::optional<std::pair<std::string, std::string>> objc_instance_method;
+        std::unique_ptr<const Metadata> metadata;
         bool objc_class_method { };
         Handler handler;
         SymbolLookup lookup { SymbolLookup::Image };
         EntryPatch patch { EntryPatch::Memory };
         RoutineKind kind { RoutineKind::Bridge };
-        std::vector<FirmwareRoutine> thumb_instructions { };
-        std::function<bool(const MachOImage&)> matches_image { };
         StateAbi state_abi { StateAbi::None };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)

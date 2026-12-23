@@ -668,11 +668,13 @@ int main()
             auto& test = mode == Reply::Success ? session : scratch;
             test.runner.map_data_supported_ = test.runner.run_repair_supported_ = true;
             {
+                RunnerSession::TurnBuffers turn { test };
                 RunnerSession::FaultRepair cancelled;
                 assert(!test.load(*lease, base, NativeAccess::Read, &cancelled));
                 assert(cancelled.command.operation == ILEMU_A32_REPAIR_MAP_RANGE);
             }
-            assert(test.pages_.size() == 0);
+            assert(test.pages_.size() == 0 && test.read_ahead_.empty());
+            RunnerSession::TurnBuffers turn { test };
             RunnerSession::FaultRepair pending;
             assert(!test.load(*lease, base, NativeAccess::Read, &pending));
             assert(pending.command.operation == ILEMU_A32_REPAIR_MAP_RANGE && test.pages_.size() == 0);
@@ -692,6 +694,36 @@ int main()
             assert(retries == (mode == Reply::Reject ? 1U : 0U));
             assert(test.pages_.size() == (mode == Reply::Reject ? 1U : 3U));
             assert(test.pages_.at(base).bytes.front() == std::byte{42});
+        }
+        {
+            RunnerSession a("a"), b("b");
+            std::byte* staged;
+            {
+                RunnerSession::TurnBuffers first { a };
+                assert(a.read_ahead_.empty());
+                a.read_ahead_.reserve(3);
+                a.read_bytes_.assign(32, std::byte{17});
+                staged = a.read_bytes_.data();
+                a.runner.receive_buffer_.assign(32, std::byte{23});
+                a.runner.received_ = std::span(a.runner.receive_buffer_).subspan(12);
+                a.runner.inline_pages_ = std::make_unique<RunnerClient::InlinePage[]>(1);
+                a.runner.inline_capacity_ = 1;
+                {
+                    RunnerSession::TurnBuffers nested { b };
+                    assert(b.read_bytes_.empty() && b.read_bytes_.data() != staged);
+                    assert(b.runner.received_.empty() && !b.runner.inline_capacity_);
+                }
+                assert(a.read_bytes_.front() == std::byte{17});
+            }
+            assert(!a.runner.inline_pages_ && !a.runner.inline_capacity_);
+            {
+                RunnerSession::TurnBuffers next { b };
+                assert(b.read_ahead_.empty() && b.read_ahead_.capacity() >= 3);
+                assert(b.read_bytes_.empty() && b.read_bytes_.data() == staged);
+                assert(b.runner.inline_pages_ && b.runner.inline_capacity_ == 1);
+                assert(b.runner.received_.empty());
+                assert(a.runner.received_.size() == 20 && a.runner.received_.front() == std::byte{23});
+            }
         }
         std::cout << "PASS range repair, cancellation, demand retry, applied error and lost reply\n";
         assert(vm->task_vm_events()->snapshot().faults == faults);

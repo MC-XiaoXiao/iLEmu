@@ -484,7 +484,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical, bool allow_clear) override;
+            bool inverted_vertical, ProgramTargetLoad load) override;
         bool publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation,
             int ready_fd, bool inverted_vertical);
@@ -501,7 +501,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical, bool allow_clear) override;
+            bool inverted_vertical, ProgramTargetLoad load) override;
         std::shared_ptr<VulkanFdSemaphore> publish_program_target(
             HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
@@ -4638,8 +4638,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
         std::shared_ptr<HostSurface> surface, bool inverted_vertical,
-        bool allow_clear)
+        ProgramTargetLoad load)
     {
+        const bool allow_clear = load != ProgramTargetLoad::Sample;
         const auto descriptor = surface->descriptor();
         FrameWorkTimer timer { frame_work.capture_ns };
         ++frame_work.captures;
@@ -4689,8 +4690,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             allocation = std::make_shared<VulkanProgramTargetAllocation>(
                 physical_device_, device_, descriptor.width, descriptor.height);
         }
-        // Only a full RGBA copy-fill is reproducible in the destination FBO.
-        allocation->initial_color = allow_clear ? target.solid_color : std::nullopt;
+        // A proven full overwrite needs no old color. Use the same EGL
+        // initialization as a solid fill, retaining normal pool retirement
+        // and the immediate publish fence for every destination.
+        allocation->initial_color = load == ProgramTargetLoad::Overwrite
+            ? std::optional<std::uint32_t> { 0U }
+            : allow_clear ? target.solid_color : std::nullopt;
         if (allocation->initial_color) {
             ++frame_work.clear_imports;
             return wrap(std::move(allocation), -1);
@@ -4796,7 +4801,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
         std::shared_ptr<HostSurface> surface, bool inverted_vertical,
-        bool /* allow_clear */)
+        ProgramTargetLoad /* load */)
     {
         const auto descriptor = surface->descriptor();
         auto allocation = std::make_shared<VulkanFdProgramAllocation>(

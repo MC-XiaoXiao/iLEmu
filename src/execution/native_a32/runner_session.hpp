@@ -53,6 +53,47 @@ public:
 
 class RunnerSession final : public NativeMemorySession {
 public:
+    // Hundreds of idle address spaces can share a control thread. Loan
+    // that thread's spare storage for one synchronous turn, including all
+    // fault retries and writeback. Swap ownership, never views into a live
+    // exchange. Nested turns and other threads get independent allocations.
+    class TurnBuffers {
+        struct Spare {
+            RunnerClient::ReplyBuffers replies;
+            std::vector<NativePage> pages;
+            std::vector<std::byte> bytes;
+        };
+
+        static Spare& idle()
+        {
+            thread_local Spare spare;
+            return spare;
+        }
+
+        RunnerSession& session_;
+        Spare& spare_;
+
+        void exchange() noexcept
+        {
+            session_.runner.swap_idle_buffers(spare_.replies);
+            session_.read_ahead_.swap(spare_.pages);
+            session_.read_bytes_.swap(spare_.bytes);
+        }
+
+    public:
+        explicit TurnBuffers(RunnerSession& session)
+            : session_(session), spare_(idle()) { exchange(); }
+        TurnBuffers(const TurnBuffers&) = delete;
+        TurnBuffers& operator=(const TurnBuffers&) = delete;
+        ~TurnBuffers()
+        {
+            // In particular, cancellation may leave uninstalled file pins.
+            session_.read_ahead_.clear();
+            session_.read_bytes_.clear();
+            exchange();
+        }
+    };
+
     struct FaultRepair {
         RunnerClient::Repair command {};
         std::optional<NativePage> mapping;
@@ -342,8 +383,22 @@ public:
             const auto base = changed[first];
             // A singleton journal entry is an exact lookup, including cached
             // misses. Range scans still need the first mapped successor.
-            auto page = first + 1 == changed.size() ? pages_.find(base) : pages_.lower_bound(base);
-            refresh_range(memory, page, end);
+            if (first + 1 == changed.size()) {
+                const auto page = pages_.find(base);
+                if (page != pages_.end() && !memory.is_page_current(base, page->second)) {
+                    if (auto updated = memory.refresh_page(base)) {
+                        replace(memory, page, std::move(*updated));
+                    } else {
+                        runner.unmap(base);
+                        remember_clear(base, native_page_size);
+                        erase_shared_page(page);
+                        pages_.erase(page);
+                    }
+                }
+            } else {
+                auto page = pages_.lower_bound(base);
+                refresh_range(memory, page, end);
+            }
             for (auto address = std::uint64_t { base }; address < end; address += native_page_size)
                 acknowledge_page(static_cast<std::uint32_t>(address));
         }
@@ -478,6 +533,10 @@ public:
 
     bool permits(std::uint32_t address, NativeAccess access)
     {
+        // The next instruction is usually in the same immutable mapping.
+        // A split adjusts its live bounds before a mirror can occupy the hole.
+        if (in_last_extent(address))
+            return !last_extent_->stale && (last_extent_->permissions & unsigned(access)) != 0;
         const auto page = pages_.find(page_base(address));
         if (page != pages_.end())
             return (page->second.permissions & unsigned(access)) != 0;
@@ -1880,9 +1939,14 @@ private:
         return MirrorImage::View { extent->bytes.get() + (base - extent->base), native_page_size };
     }
 
+    bool in_last_extent(std::uint32_t address) const noexcept
+    {
+        return last_extent_ && address >= last_extent_->base && address < last_extent_->end();
+    }
+
     Extent* extent_at(std::uint32_t address)
     {
-        if (last_extent_ && address >= last_extent_->base && address < last_extent_->end())
+        if (in_last_extent(address))
             return last_extent_;
         auto it = extents_.upper_bound(address);
         if (it == extents_.begin())

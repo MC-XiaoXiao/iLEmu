@@ -13,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -715,6 +717,7 @@ namespace {
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
         std::shared_ptr<GlesProgramTarget> shared_target;
+        GlesRenderer::ProgramTargetLoad load { GlesRenderer::ProgramTargetLoad::Preserve };
         std::uint32_t mode;
     };
 
@@ -820,6 +823,66 @@ namespace {
         return packet;
     }
 } // namespace
+
+bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
+    std::uint32_t mode, const GlesRasterState& raster) const
+{
+    constexpr std::uint16_t quad[] { 0, 1, 2, 2, 3, 0 };
+    if (!state || !state->interface_profile.unconditional_color_write ||
+        !frame.width || !frame.height || mode != gles_abi::triangles ||
+        instance_count != 1 || vertex_count != 6 || !indices_u32.empty() ||
+        !std::ranges::equal(indices, quad) || primary_slot || !color_outputs.empty() ||
+        depth_test || raster.depth.test || raster.stencil_test || raster.blend_enabled ||
+        raster.cull_enabled || raster.alpha_test.function != gles_abi::always ||
+        raster.viewport_x || raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height || std::ranges::find(raster.color_mask, false) !=
+            raster.color_mask.end())
+        return false;
+    const auto& box = raster.scissor_box;
+    if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
+            std::int64_t { box[0] } + box[2] < frame.width ||
+            std::int64_t { box[1] } + box[3] < frame.height))
+        return false;
+    const auto* uniform = state->uniform_at(state->draw_uniforms.vertex_matrix);
+    if (!uniform || uniform->name != "vertex_matrix" || uniform->type != 0x8b5cU ||
+        uniform->values.size() != 16 || !state->draw_attributes.position ||
+        state->interface_profile.position_attribute != "vertex_position")
+        return false;
+    // Some GPUs flush subnormal operands to zero. A large operand on the
+    // other side of the multiply can make this a coverage-sized error.
+    const auto supported = [](float v) {
+        return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL;
+    };
+    const auto& m = uniform->values;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!supported(m[i]) ||
+            (i != 0 && i != 5 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
+            return false;
+    }
+    const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
+        &Attribute::location);
+    if (a == attributes.end() || a->size != 4 || a->type != gles_abi::float_type ||
+        a->integer || a->divisor || a->stride != 4 * sizeof(float))
+        return false;
+    const auto bytes = a->buffer.empty() ? std::span<const std::byte> { a->client } : a->buffer;
+    std::array<float, 16> p;
+    if (bytes.size() < sizeof(p))
+        return false;
+    std::memcpy(p.data(), bytes.data(), sizeof(p));
+    if (!std::ranges::all_of(p, supported) ||
+        p[0] != p[12] || p[4] != p[8] || p[1] != p[5] || p[9] != p[13] ||
+        p[3] != 1 || p[7] != 1 || p[11] != 1 || p[15] != 1)
+        return false;
+    // Only accept overscan. Require a margin for the highp multiply/add,
+    // including cancellation against a large translation. Z is zero, W one.
+    const auto spans = [](double lo, double hi, double scale, double offset) {
+        const auto a0 = lo * scale, a1 = hi * scale;
+        const auto margin = (1 + std::max(std::abs(a0), std::abs(a1)) +
+            std::abs(offset)) / 4096;
+        return margin < 1 && a0 + offset < -1 - margin && a1 + offset > 1 + margin;
+    };
+    return spans(p[0], p[4], m[0], m[12]) && spans(p[1], p[9], m[5], m[13]);
+}
 
 GlesWorkResult::~GlesWorkResult()
 {
@@ -1264,6 +1327,8 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface);
 #if defined(__ANDROID__)
+    if (native_target && read_target && draw.overwrites_color(frame, mode, raster))
+        prepared->packet->load = GlesRenderer::ProgramTargetLoad::Overwrite;
     if (native_target)
         prepared->packet->camera =
             camera_quad(frame, draw, mode, raster, surfaces);
@@ -1320,7 +1385,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                     backend->samples.erase(surface.get());
                     packet->shared_target =
                         renderer->capture_program_target(surface,
-                            packet->raster.render_target_inverted_vertical, true);
+                            packet->raster.render_target_inverted_vertical, packet->load);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -1460,7 +1525,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                     backend->samples.erase(surface.get());
                     packet->frame.pixels.clear();
                     packet->shared_target = renderer->capture_program_target(
-                        surface, packet->raster.render_target_inverted_vertical, true);
+                        surface, packet->raster.render_target_inverted_vertical, packet->load);
                     if (!packet->shared_target)
                         return false;
                 } else if (backend->failed_capture) {

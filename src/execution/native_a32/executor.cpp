@@ -662,6 +662,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                                active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
 
+            RunnerSession::TurnBuffers buffers { *active };
             const auto* dispatch = NativeDispatchScope::current();
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
                 dispatch && dispatch->background,

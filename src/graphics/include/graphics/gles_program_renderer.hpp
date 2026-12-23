@@ -77,6 +77,8 @@ struct GlesProgramDraw : GlesFragmentState {
     std::vector<std::uint32_t> indices_u32;
     std::uint32_t instance_count { 1 };
     const GlesProgramState::Program* state { };
+    [[nodiscard]] bool overwrites_color(const DisplayFrame& frame,
+        std::uint32_t mode, const GlesRasterState& raster) const;
     bool stencil_attachment { };
     bool depth_test { };
     bool depth_write { true };

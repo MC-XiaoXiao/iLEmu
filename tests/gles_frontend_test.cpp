@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
 #include "graphics/program_target_cache.hpp"
+#include "graphics/gles_program_renderer.hpp"
+#include "graphics/display.hpp"
 #include "../src/foundation/frontend_patches.hpp"
 #include "execution/native_memory.hpp"
 #include "foundation/output.hpp"
@@ -9,10 +11,10 @@
 
 #ifdef GLES_TEST_VULKAN
 #include "../src/host/graphics/vulkan_gles_renderer.hpp"
-#include "graphics/display.hpp"
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <iostream>
@@ -54,6 +56,109 @@ static void check_vulkan_queue()
     std::cout << "PASS Vulkan slot reuse, retained fence and ordered readback\n";
 }
 #endif
+
+static void check_full_color_overwrite()
+{
+    constexpr auto vertex = R"(
+        uniform highp mat4 vertex_matrix;
+        uniform highp mat4 vertex_velocity_matrix;
+        attribute highp vec4 vertex_position;
+        attribute highp vec2 vertex_texcoord0;
+        uniform highp vec4 texmat0;
+        varying highp vec2 texcoord0_0;
+        varying mediump vec2 velocity;
+        void main() {
+            gl_Position = vertex_matrix * vertex_position;
+            highp vec4 vp1 = vertex_position;
+            highp vec4 vp0 = vertex_velocity_matrix * vertex_position;
+            velocity = (vp1.xy / vp1.w) - (vp0.xy / vp0.w);
+            texcoord0_0 = vertex_texcoord0 * texmat0.xy + texmat0.zw;
+        })";
+    constexpr auto fragment = R"(
+        uniform lowp sampler2D texture0;
+        varying highp vec2 texcoord0_0;
+        void main() { gl_FragData[0] = texture2D(texture0, texcoord0_0); })";
+    const auto writes = [](std::string_view vs, std::string_view fs) {
+        return GlesProgramInterfaceProfile::from_sources(vs, fs).unconditional_color_write;
+    };
+    assert(writes(vertex, fragment));
+    assert(!writes(vertex, "void main(){ if (true) gl_FragData[0] = vec4(1.); }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] = vec4(1.); discard; }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] = gl_LastFragData[0]; }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0].rgb = vec3(1.); }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] == vec4(1.); }"));
+    assert(!writes(vertex, "void main(){ dis\\\ncard; gl_FragData[0] = vec4(1.); }"));
+    assert(!writes(vertex, std::string("#define OUTPUT discard\n") + fragment));
+    auto modified = std::string { vertex };
+    modified.insert(modified.rfind('}'), "gl_Position.x = 0.;");
+    assert(!writes(modified, fragment));
+
+    GlesProgramState::Program program;
+    program.interface_profile = GlesProgramInterfaceProfile::from_sources(vertex, fragment);
+    program.draw_attributes.position = 3;
+    program.draw_uniforms.vertex_matrix = 7;
+    auto& matrix = program.uniforms[7];
+    matrix.name = "vertex_matrix";
+    matrix.type = 0x8b5cU;
+    matrix.values = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    DisplayFrame frame;
+    frame.width = 160;
+    frame.height = 32;
+    GlesRasterState raster;
+    raster.viewport_width = frame.width;
+    raster.viewport_height = frame.height;
+    raster.scissor_enabled = true;
+    raster.scissor_box = { -1, -1, 162, 34 };
+    GlesProgramDraw draw;
+    draw.state = &program;
+    draw.vertex_count = 6;
+    draw.indices = { 0, 1, 2, 2, 3, 0 };
+    std::array<float, 16> corners { -2, -2, 0, 1, 2, -2, 0, 1, 2, 2, 0, 1, -2, 2, 0, 1 };
+    auto& a = draw.attributes.emplace_back();
+    a.location = 3;
+    a.type = gles_abi::float_type;
+    a.stride = 16;
+    a.size = 4;
+    a.buffer = std::as_bytes(std::span { corners });
+    const auto covers = [&] { return draw.overwrites_color(frame, gles_abi::triangles, raster); };
+    assert(covers());
+    for (auto* flag : { &raster.stencil_test, &raster.blend_enabled, &raster.cull_enabled,
+             &draw.depth_test, &raster.depth.test, &a.integer }) {
+        *flag = true;
+        assert(!covers());
+        *flag = false;
+    }
+    raster.color_mask[2] = false;
+    assert(!covers());
+    raster.color_mask[2] = true;
+    raster.scissor_box[2] = 160;
+    assert(!covers());
+    raster.scissor_enabled = false;
+    matrix.values[3] = .2F;
+    assert(!covers());
+    matrix.values[3] = 0;
+    corners[4] = 0;
+    assert(!covers());
+    corners[4] = 2;
+    draw.indices[5] = 1;
+    assert(!covers());
+    draw.indices[5] = 0;
+    assert(covers());
+    raster.viewport_x = 1;
+    assert(!covers());
+    raster.viewport_x = 0;
+    draw.instance_count = 2;
+    assert(!covers());
+    draw.instance_count = 1;
+    // A device may flush either multiplicand to zero before projection.
+    for (const auto small_scale : { false, true }) {
+        matrix.values[0] = small_scale ? 0x1.8p-127F : 0x1.8p127F;
+        corners[4] = corners[8] = small_scale ? 0x1.8p127F : 0x1.8p-127F;
+        corners[0] = corners[12] = -corners[4];
+        assert(!covers());
+    }
+    std::cout << "PASS full color overwrite, projection and raster exclusions\n";
+}
 
 static void check_program_target_retirement()
 {
@@ -603,6 +708,7 @@ int main(int argc, char** argv)
     Cpu cpu(0, *memory, monitor);
     check_symbol_sharing(*memory, output, cpu);
     check_program_target_retirement();
+    check_full_color_overwrite();
     check_bridge_replay(*memory, output, cpu);
 #ifdef GLES_TEST_VULKAN
     check_vulkan_queue();

@@ -78,11 +78,29 @@ public:
         NativePageBytes bytes;
     };
 
+    // Owned host snapshots only. Neither a shared reply slot nor any
+    // unconsumed bytes from the stream may be lent to a different runner.
+    struct ReplyBuffers {
+        std::unique_ptr<InlinePage[]> pages;
+        std::size_t capacity = 0;
+        std::vector<std::byte> receive;
+    };
+
+    void swap_idle_buffers(ReplyBuffers& spare) noexcept
+    {
+        inline_pages_.swap(spare.pages);
+        std::swap(inline_capacity_, spare.capacity);
+        if (received_.empty()) {
+            received_ = {};
+            receive_buffer_.swap(spare.receive);
+        }
+    }
+
     struct RunOutcome {
         IlemuA32RunResult result;
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
         std::size_t dirty_count = 0;
-        std::span<const InlinePage> inline_pages; // Valid until the next run.
+        std::span<const InlinePage> inline_pages; // Until the next run or end of the turn.
 
         [[nodiscard]] std::span<const std::uint32_t> promoted_pages() const noexcept
         {
@@ -268,8 +286,8 @@ private:
     bool run_repair_supported_ = false;
     bool inline_page_supported_ = false;
     std::size_t inline_batch_limit_ = 0;
-    // RunOutcome borrows these pages until the next run. Allocate only
-    // the high-water mark actually returned by this runner.
+    // Allocate only the high-water mark actually returned. The executor
+    // releases the loan after consuming the last RunOutcome of a turn.
     std::unique_ptr<InlinePage[]> inline_pages_;
     std::size_t inline_capacity_ = 0;
     std::vector<std::byte> receive_buffer_;
