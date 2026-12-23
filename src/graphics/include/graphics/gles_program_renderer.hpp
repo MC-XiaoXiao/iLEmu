@@ -33,8 +33,10 @@ struct GlesDeferredTexture {
 };
 
 struct GlesProgramDraw : GlesFragmentState {
-    // Deferred color-only command. Scissor is in GL coordinates.
+    // Deferred clear. Color uses GL scissor coordinates. Standalone planes
+    // carry a separately clipped rectangle in host row order.
     std::optional<std::uint32_t> clear_argb;
+    std::shared_ptr<const GlesAttachmentClear> clear_attachments;
     struct DeferredSample {
         std::size_t unit;
         GlesSamplerState sampler;
@@ -52,6 +54,7 @@ struct GlesProgramDraw : GlesFragmentState {
         GlesSamplerState sampler;
         bool inverted_vertical;
         std::uint64_t generation;
+        std::shared_ptr<void> lifetime;
     };
     std::vector<ResidentSample> resident_samples;
     struct Attribute {
@@ -184,6 +187,9 @@ public:
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
     virtual void use_dedicated_thread() { }
+    // Complete prior native work without materializing any attachment.
+    // Synchronous renderers have no outstanding device work.
+    [[nodiscard]] virtual bool finish_commands() { return true; }
     // CPU input remains valid outside the scissor. When region is set, frame
     // contains just that rectangle, in the target's CPU orientation.
     [[nodiscard]] virtual bool readback_scissored(DisplayFrame& frame,
@@ -385,6 +391,11 @@ public:
     void complete_initialization(Initialization result);
     [[nodiscard]] bool initialized() const;
     [[nodiscard]] bool shares_target_with(const GlesRenderer& renderer) const;
+    // The returned observer is an exact prefix of the common FIFO. Neither
+    // a sync name nor a pending client wait needs to retain result credits.
+    [[nodiscard]] static std::shared_ptr<GlesWorkResult> enqueue_completion(
+        const GlesProgramWorker* worker, std::shared_ptr<GlesRenderer> fixed,
+        std::vector<std::shared_ptr<const GlesWorkCompletion>> dependencies, bool prior_failure);
     [[nodiscard]] std::shared_ptr<GlesValueResult<std::optional<Limits>>>
     enqueue_limits(std::uint32_t priority = 1U);
     [[nodiscard]] std::shared_ptr<GlesValueResult<CompileResult>> enqueue_compile(
@@ -425,7 +436,8 @@ public:
         const std::shared_ptr<const DisplayFrame>& frame, GlesRenderTargetKey target,
         const GlesProgramDraw& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
-        const SurfaceStore& surfaces, std::uint64_t previous_sequence = 0);
+        const SurfaceStore& surfaces, std::uint64_t previous_sequence = 0,
+        std::size_t* payload_size = nullptr);
     // Pixel storage stays alive while the caller retains the prepared draw.
     [[nodiscard]] static std::span<const std::uint32_t> cpu_draw_baseline(
         const PreparedDraw& draw);
@@ -462,8 +474,14 @@ public:
         DrawOutput output = DrawOutput::Target);
     // Rejected draws may be retried after draining. Failed draws may already
     // have changed native pixels and must never be replayed through fallback.
+    struct ReplacedAttachment {
+        const GlesProgramWorker& producer;
+        GlesRenderTargetKey key;
+        std::uint64_t sequence;
+    };
     [[nodiscard]] std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
-    enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw);
+    enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw, bool require_drawn = false,
+        const ReplacedAttachment* replacement = nullptr);
     [[nodiscard]] bool sampled_by(const GlesProgramDraw& draw) const;
     [[nodiscard]] bool sample_deferred(GlesProgramDraw& draw, std::size_t unit,
         GlesSamplerState sampler, const GlesProgramWorker& producer,

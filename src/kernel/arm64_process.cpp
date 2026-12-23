@@ -547,7 +547,7 @@ XnuTaskStatistics Arm64DarwinKernel::process_task_statistics(
     const XnuThreadId caller { pid(), current_thread_slot_ };
     // The runtime charges the current slice after this syscall returns.
     return scheduler_->task_statistics(target, true, [&](XnuThreadId thread) {
-        return thread == caller ? cpu.last_run_guest_ticks() : 0U;
+        return thread == caller ? cpu.pending_slice_ticks() : 0U;
     }).value_or(XnuTaskStatistics { });
 }
 

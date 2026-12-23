@@ -86,7 +86,7 @@ public:
         if (code_generation_ != generation) {
             // The mapping lock also serializes other CPUs and vfork users.
             // Preserve this endpoint for the next range-invalidation query.
-            memory_.mappings_->executable_change_open = false;
+            memory_.mappings_->open_code_changes = 0;
             code_pages_.fill({});
             code_generation_ = generation;
         }

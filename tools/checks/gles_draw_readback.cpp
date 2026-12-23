@@ -12,6 +12,8 @@
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/surface_store.hpp"
+#include "graphics/surface_transport_abi.hpp"
+#include <cstring>
 #include "host/native_gles.hpp"
 #include "kernel/arm64_display_resources.hpp"
 #include "kernel/iokit_abi.hpp"
@@ -648,7 +650,7 @@ private:
     bool capture_available_;
 };
 
-class Renderer final : public GlesProgramRenderer {
+class Renderer : public GlesProgramRenderer {
 public:
     std::optional<Limits> limits() override { return Limits {}; }
     LinkResult link(std::uint32_t, std::string_view, std::string_view,
@@ -704,6 +706,75 @@ public:
     std::string_view name() const override { return "retained target fixture"; }
 private:
     DisplayFrame frame_;
+};
+
+// No native GL calls. Mirror the worker contract that only the last accepted
+// sequence may extend or publish an attachment. A draw consumes the resident
+// generation captured by the guest thread, just like the EGL importer.
+class DeferredRenderer final : public Renderer, public GlesDeferredCpuRenderer {
+public:
+    bool draw(const DisplayFrame& frame, GlesRenderTargetKey key, const GlesProgramDraw& draw,
+        std::uint32_t mode, const GlesRasterState& raster) override
+    {
+        return draw.program != 99 && Renderer::draw(frame, key, draw, mode, raster);
+    }
+
+    GlesDeferredDrawStatus draw_deferred_cpu(const DisplayFrame& input, GlesRenderTargetKey key,
+        const GlesProgramDraw& draw, std::uint32_t, const GlesRasterState& raster,
+        std::uint64_t previous, std::uint64_t sequence) override
+    {
+        if (draw.clear_argb == 0xffdead01)
+            return GlesDeferredDrawStatus::Failed;
+        if (draw.clear_argb == 0xffdead02)
+            throw std::runtime_error("mock replacement failed");
+        if (draw.program == 99 || draw.clear_argb == 0xffbadbad ||
+            (sequence_ && (previous != sequence_ || key != key_)))
+            return GlesDeferredDrawStatus::Rejected;
+        if (!sequence_) {
+            pixels_ = input;
+            if (pixels_.pixels.empty())
+                pixels_.pixels.resize(input.width * input.height);
+        }
+        if (draw.clear_argb) {
+            clear_gles_frame(pixels_, *draw.clear_argb, raster.color_mask,
+                raster.scissor_enabled ? std::optional(raster.scissor_box) : std::nullopt,
+                raster.render_target_inverted_vertical);
+        } else {
+            if (draw.resident_samples.size() != 1 || draw.indices.size() != 3)
+                return GlesDeferredDrawStatus::Rejected;
+            const auto& sample = draw.resident_samples.front();
+            if (!sample.lifetime || sample.surface->pixel_generation() != sample.generation)
+                return GlesDeferredDrawStatus::Failed;
+            pixels_.pixels.front() = 0xff123456;
+        }
+        sequence_ = sequence;
+        key_ = key;
+        return GlesDeferredDrawStatus::Drawn;
+    }
+
+    bool readback_deferred_cpu(DisplayFrame& frame, GlesRenderTargetKey key,
+        std::uint64_t sequence, HostRectangle& area) override
+    {
+        if (!sequence_ || sequence != sequence_ || key != key_)
+            return false;
+        frame = std::move(pixels_);
+        area = { 0, 0, frame.width, frame.height };
+        sequence_ = 0;
+        return true;
+    }
+
+    bool discard_deferred_cpu(GlesRenderTargetKey key, std::uint64_t sequence) override
+    {
+        if (!sequence_ || sequence != sequence_ || key != key_)
+            return false;
+        sequence_ = 0;
+        return pixels_.pixels.front() != 0xffdead03;
+    }
+
+private:
+    DisplayFrame pixels_;
+    GlesRenderTargetKey key_ {};
+    std::uint64_t sequence_ {};
 };
 
 void check_private_target(GlesProgramWorker& worker, const GlesProgramDraw& draw,
@@ -1247,6 +1318,523 @@ void check_resident_egl(bool vulkan)
 namespace ilemu::runtime_detail {
 
 struct Arm64HostGlesSamplingCheck {
+    static void check_fifo()
+    {
+        using namespace gles_abi;
+        using Gl = Arm64HostGles::Gl;
+        using Texture = Arm64HostGles::Texture;
+        using Buffer = Arm64HostGles::Renderbuffer;
+        configure_gles_program_renderer_factory([](std::string*) -> std::unique_ptr<GlesProgramRenderer> {
+            return std::make_unique<DeferredRenderer>();
+        });
+        Arm64DisplayResources display { { 2, 2 } };
+        require(display.allocate_default_surface(), "allocate deferred CPU fixture");
+        AddressSpace64 memory;
+        constexpr auto base = 0x20000U;
+        require(memory.map_page_backings(base, std::vector { std::make_shared<GuestPageBacking>() },
+            MemoryPermission::Read | MemoryPermission::Write) && memory.write32(base, 0x00020100),
+            "map indexed draw inputs");
+        Arm64HostGles gles;
+        gles.renderer_ = std::make_shared<FixedRenderer>(true);
+        gles.gateway_ = 0x40000;
+        auto& context = gles.contexts_[1];
+        auto& group = gles.sharegroups_[context.sharegroup];
+        std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+        group.worker = GlesProgramWorker::begin_create(init);
+        require(group.worker && init, "create deferred CPU worker");
+        await(init->completion);
+        group.worker->complete_initialization(std::move(init->value));
+        init.reset();
+        group.probed_programs = true;
+        group.limits.emplace();
+        require(group.worker->supports_deferred_cpu_draws(), "mock deferred renderer is unavailable");
+        for (auto name : { 17U, 18U, 99U }) {
+            require(group.programs.create_program(name) == name, "create FIFO program");
+            auto& program = *group.programs.program(name);
+            program.linked = program.deferred_cpu_compatible = true;
+            if (name == 17)
+                program.active_uniforms = { { "source", 0x8b5e, 1 } }; // GL_SAMPLER_2D
+            group.worker->record_program(name, true);
+        }
+        context.viewport = { 0, 0, 2, 2 };
+        context.framebuffer = 1;
+        auto& fb = context.framebuffers[1];
+        const auto make = [&](unsigned name, bool shared) {
+            auto texture = std::make_shared<Texture>();
+            group.textures[name] = texture;
+            texture->name = name;
+            texture->target = texture_2d;
+            texture->sampler.min_filter = texture->sampler.mag_filter = nearest;
+            texture->storage = gles.make_storage(2, 2, surface_pixel_format_bgra, {},
+                shared ? display.surface_store().shared_pages(
+                    iokit_abi::mobile_framebuffer_default_surface_id) : std::nullopt);
+            require(bool(texture->storage), "allocate FIFO target");
+            return texture;
+        };
+        const auto source = make(1, false), shared = make(2, true);
+        auto& surface = *source->storage->target;
+        fb.color_texture = source;
+        fb.depth = std::make_shared<Buffer>();
+        fb.depth->storage = std::make_shared<Arm64HostGles::Storage>();
+        fb.stencil = fb.depth;
+        auto& plane = *fb.depth->storage;
+        plane.width = plane.height = 2;
+        plane.depth = make_reference_depth24(2, 2);
+        plane.stencil = make_reference_stencil8(2, 2);
+        Arm64State cpu {};
+        const auto dispatch = [&](Gl op) {
+            gles.operations_[0] = op;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[30] = cpu.pc + 4;
+            cpu.x[0] = 1;
+            require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display),
+                "dispatch CPU FIFO command");
+        };
+        const auto immediate = [&](Gl op) {
+            dispatch(op);
+            require(!gles.has_pending_host_call() && cpu.pc == cpu.x[30], "FIFO command parked");
+        };
+        const auto complete = [&](Gl op) {
+            const auto until = std::chrono::steady_clock::now() + 5s;
+            for (;;) {
+                while (gles.has_pending_host_call()) {
+                    static_cast<void>(gles.complete_host_calls());
+                    require(std::chrono::steady_clock::now() < until, "FIFO continuation stalled");
+                    std::this_thread::yield();
+                }
+                if (cpu.pc == cpu.x[30])
+                    break;
+                require(cpu.pc == gles.gateway_ && std::chrono::steady_clock::now() < until,
+                    "FIFO instruction retry stalled");
+                dispatch(op);
+            }
+        };
+        const auto issue = [&](Gl op) { dispatch(op); complete(op); };
+        const auto block = [](std::promise<void>& release) {
+            auto job = enqueue_gles_host_work(0, [permit = release.get_future().share()](DisplayFrame&) {
+                return permit.wait_for(5s) == std::future_status::ready;
+            });
+            require(bool(job), "block CPU FIFO");
+            return job;
+        };
+        const auto clear = [&](std::uint32_t argb, std::uint32_t mask = color_buffer_bit) {
+            context.color = argb;
+            cpu.x[1] = mask;
+            immediate(Gl::Clear);
+        };
+        const auto fence = [&] {
+            cpu.x[1] = 0x9117;
+            cpu.x[2] = 0;
+            immediate(Gl::FenceSync);
+            require(cpu.x[0] && group.syncs.contains(cpu.x[0]), "create FIFO fence");
+            return cpu.x[0];
+        };
+        const auto status = [&](std::uint64_t name, std::uint32_t expected) {
+            cpu.x[1] = name;
+            cpu.x[2] = 0x9114;
+            cpu.x[3] = 1;
+            cpu.x[4] = base + 16;
+            cpu.x[5] = base + 20;
+            immediate(Gl::GetSyncIv);
+            require(memory.read32(base + 16) == 1 && memory.read32(base + 20) == expected,
+                "incorrect sync status");
+        };
+        const auto draw = [&](unsigned program) {
+            context.program = program;
+            cpu.x[1] = triangles;
+            cpu.x[2] = 3;
+            cpu.x[3] = unsigned_byte;
+            cpu.x[4] = base;
+            immediate(Gl::DrawElements);
+        };
+        constexpr auto all_planes = color_buffer_bit | depth_buffer_bit | stencil_buffer_bit;
+        std::promise<void> release;
+        auto blocker = block(release);
+        const auto initial_generation = surface.pixel_generation();
+        context.clear_depth = 0.25F;
+        context.clear_stencil = 0xa5;
+        clear(0x11223344, all_planes);
+        context.scissor = true;
+        context.scissor_rectangle = { -1, 0, 2, 1 };
+        context.color_mask = { true, false, true, false };
+        context.clear_depth = 0.75F;
+        context.clear_stencil = 0x3c;
+        context.stencil_front_mask = 0x0f;
+        clear(0xbbccddee, all_planes);
+        context.depth_mask = false;
+        context.stencil_front_mask = 0;
+        context.clear_depth = 0;
+        clear(0, depth_buffer_bit | stencil_buffer_bit);
+        context.scissor_rectangle = { 7, 7, 1, 1 };
+        clear(0);
+        clear(0, UINT32_MAX);
+        require(context.error->take() == invalid_value && group.pending_private_draws.size() == 2 &&
+                surface.pixel_generation() == initial_generation, "clear mutated before FIFO execution");
+        context.scissor = false;
+        context.color_mask.fill(true);
+        cpu.x[1] = cpu.x[2] = 0;
+        cpu.x[3] = cpu.x[4] = 1;
+        cpu.x[5] = rgba;
+        cpu.x[6] = unsigned_byte;
+        cpu.x[7] = base + 64;
+        dispatch(Gl::ReadPixels);
+        require(gles.has_pending_host_call() && cpu.pc == gles.gateway_, "read skipped private writer");
+        release.set_value();
+        await(blocker);
+        complete(Gl::ReadPixels);
+        require(memory.read32(base + 64) == 0x11ee33cc &&
+                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                    std::vector<std::uint32_t> { 0x11223344, 0x11223344, 0x11cc33ee, 0x11223344 } &&
+                plane.stencil->read_stencil(0, 1) == 0xac && plane.stencil->read_stencil(1, 1) == 0xa5 &&
+                plane.depth->read(0, 1).value_or(0) > 0.74F && plane.depth->read(0, 0).value_or(1) < 0.26F,
+            "private FIFO lost clear state, scissor, masks or readback orientation");
+
+        // A client image backed by guest memory cannot use the deferred
+        // attachment. Its plane writes must follow depth-only FIFO work.
+        constexpr auto address = base + 128;
+        const std::array<std::uint32_t, 8> spec { address, 0, 2, 2, surface_pixel_format_bgra, 4, 8, 16 };
+        constexpr auto abi = surface_transport::io_surface_client_extended_metadata;
+        const auto client = display.surface_method(memory, 1, 1, 8, {}, std::as_bytes(std::span { spec }),
+            0, abi.client_structure_size);
+        require(!client.return_code && client.inband_output.size() >= abi.identifier_offset,
+            "create wrapped CPU clear target");
+        std::uint32_t identifier {};
+        std::memcpy(&identifier, client.inband_output.data() + abi.identifier_offset - 8, sizeof(identifier));
+        const auto wrapped = make(3, false);
+        wrapped->storage->iosurface = display.retain_surface_pages(1, identifier);
+        require(wrapped->storage->iosurface && !display.deferred_surface_seed(*wrapped->storage->iosurface),
+            "fixture unexpectedly eligible for deferred drawing");
+        fb.color_texture = wrapped;
+        context.depth_mask = true;
+        context.stencil_front_mask = 255;
+        context.clear_depth = 0.25F;
+        context.clear_stencil = 0x55;
+        std::promise<void> depth_order;
+        blocker = block(depth_order);
+        clear(0, depth_buffer_bit);
+        clear(0, stencil_buffer_bit);
+        context.scissor = true;
+        context.scissor_rectangle = { 0, 0, 1, 1 };
+        context.clear_depth = 0.75F;
+        context.clear_stencil = 0x77;
+        clear(0xff997755, all_planes);
+        require(!blocker->ready() && memory.read32(address + 8) == 0xff997755,
+            "wrapped CPU color did not publish independently of queued planes");
+        depth_order.set_value();
+        await(blocker);
+        issue(Gl::Flush);
+        require(plane.depth->read(0, 1).value_or(0) > 0.74F && plane.depth->read(0, 0).value_or(1) < 0.26F &&
+                plane.stencil->read_stencil(0, 1) == 0x77 && plane.stencil->read_stencil(0, 0) == 0x55,
+            "wrapped clear overtook an earlier depth or stencil writer");
+        context.scissor = false;
+
+        std::promise<void> server;
+        blocker = block(server);
+        const auto server_name = fence();
+        cpu.x[1] = server_name;
+        cpu.x[2] = 0;
+        cpu.x[3] = UINT64_MAX;
+        immediate(Gl::WaitSync);
+        immediate(Gl::DeleteSync);
+        fb.color_texture = source;
+        draw(18); // Entirely native work stays on the FIFO behind the wait.
+        fb.color_texture = wrapped;
+        context.color = 0xffdecade;
+        cpu.x[1] = color_buffer_bit;
+        dispatch(Gl::Clear);
+        require(gles.has_pending_host_call() && gles.complete_host_calls().empty() &&
+                memory.read32(address + 8) == 0xff997755, "CPU clear passed an unsignaled server wait");
+        server.set_value();
+        await(blocker);
+        complete(Gl::Clear);
+        require(memory.read32(address + 8) == 0xffdecade && !context.server_wait && !context.error->load(),
+            "server wait lost its fence after name deletion");
+
+        // This target has no deferred gate. Exercise the ordinary CPU
+        // continuation and the same failed-fence contract as draw(99) below.
+        context.program = 99;
+        cpu.x[1] = triangles;
+        cpu.x[2] = 3;
+        cpu.x[3] = unsigned_byte;
+        cpu.x[4] = base;
+        dispatch(Gl::DrawElements);
+        require(gles.has_pending_host_call(), "ordinary draw did not use a continuation");
+        complete(Gl::DrawElements);
+        require(context.error->failed_work(), "ordinary draw lost execution failure");
+        const auto ordinary = fence();
+        cpu.x[1] = ordinary;
+        cpu.x[2] = 0;
+        cpu.x[3] = UINT64_MAX;
+        issue(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911d && context.error->take() == invalid_operation,
+            "ordinary failing draw signaled its fence");
+        immediate(Gl::WaitSync);
+        require(context.error->failed_work() && context.error->take() == invalid_operation,
+            "already failed server wait did not propagate failure");
+        immediate(Gl::DeleteSync);
+        fb.color_texture = source;
+
+        // Isolate an asynchronously failed server wait from producer errors.
+        // No other operation in this context may set the failure bit.
+        std::promise<void> fail_wait;
+        blocker = block(fail_wait);
+        auto failed_marker = enqueue_gles_host_work(0, [](DisplayFrame&) { return false; });
+        require(bool(failed_marker), "admit server failure fixture");
+        group.syncs.emplace(0xa000, failed_marker->completion());
+        failed_marker.reset();
+        cpu.x[1] = 0xa000;
+        cpu.x[2] = 0;
+        cpu.x[3] = UINT64_MAX;
+        immediate(Gl::WaitSync);
+        immediate(Gl::DeleteSync);
+        const auto dependent = fence();
+        require(!context.error->failed_work(), "server wait failed before completion");
+        fail_wait.set_value();
+        await(blocker);
+        issue(Gl::Flush);
+        require(context.error->failed_work() && context.error->take() == invalid_operation,
+            "late server failure did not propagate");
+        cpu.x[1] = dependent;
+        cpu.x[2] = 0;
+        cpu.x[3] = UINT64_MAX;
+        issue(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911d && context.error->take() == invalid_operation,
+            "dependent fence ignored a failed server wait");
+        immediate(Gl::DeleteSync);
+
+        // A full private queue must retry only the unadmitted command.
+        std::promise<void> capacity;
+        blocker = block(capacity);
+        for (unsigned n = 0; n < 8; ++n)
+            clear(100 + n);
+        context.color = 108;
+        dispatch(Gl::Clear);
+        require(gles.has_pending_host_call() && group.pending_private_draws.size() == 8 &&
+                gles.complete_host_calls().empty(), "private clear exceeded its credit limit");
+        capacity.set_value();
+        await(blocker);
+        complete(Gl::Clear);
+        issue(Gl::Flush);
+        require(group.pending_private_draws.empty() && !context.error->load() &&
+                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels.front() == 108,
+            "private admission retry lost the last clear or leaked a ticket");
+
+        std::promise<void> first_draw;
+        blocker = block(first_draw);
+        clear(500);
+        draw(18);
+        context.scissor = true;
+        context.scissor_rectangle = { 1, 1, 1, 1 };
+        clear(700);
+        context.scissor = false;
+        require(group.pending_private_draws.size() == 3 && !blocker->ready(),
+            "first native draw did not queue between its clears");
+        first_draw.set_value();
+        await(blocker);
+        issue(Gl::Flush);
+        require(!context.error->load() &&
+                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                    std::vector<std::uint32_t> { 501, 700, 500, 500 },
+            "first native draw and clears ran out of order");
+
+        const auto& backing = *shared->storage->iosurface;
+        auto* gate = SurfaceStore::shared_page_publication_gate(backing);
+        const auto seed = display.deferred_surface_seed(backing);
+        const auto pending = [&] {
+            const auto key = shared->storage->key;
+            return gate && gate->pending_for({ key.owner, key.surface,
+                reinterpret_cast<std::uintptr_t>(&context) });
+        };
+        require(seed && gate, "missing gate for deferred CPU fixture");
+        const auto before = seed->load();
+        const auto sampled = surface.mark_gpu_write();
+        std::promise<void> producer, successor;
+        blocker = block(producer);
+        fb.color_texture = shared;
+        context.bindings()[0] = source;
+        clear(0x55667788);
+        draw(17);
+        context.scissor = true;
+        context.scissor_rectangle = { 1, 0, 1, 1 };
+        context.color_mask = { false, true, false, true };
+        clear(0xaabbccdd);
+        context.scissor = false;
+        context.color_mask.fill(true);
+        const auto name = fence();
+        require(pending() && seed->load() == before, "fence published pending pixels");
+        status(name, 0x9118);
+        cpu.x[1] = name;
+        cpu.x[2] = cpu.x[3] = 0;
+        immediate(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911b, "zero timeout waited for GPU completion");
+        cpu.x[3] = UINT64_MAX;
+        immediate(Gl::WaitSync);
+        auto later = block(successor);
+        fb.color_texture = source;
+        clear(0xabcdef01);
+        require(surface.pixel_generation() == sampled && !source->storage->last_sample.expired(),
+            "private clear advanced an in-flight resident sample");
+        cpu.x[1] = name;
+        cpu.x[2] = 1;
+        cpu.x[3] = UINT64_MAX;
+        dispatch(Gl::ClientWaitSync);
+        require(gles.has_pending_host_call() && gles.complete_host_calls().empty(),
+            "blocking wait did not park at the fence");
+        producer.set_value();
+        await(blocker);
+        complete(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911c && !later->ready() && surface.pixel_generation() == sampled &&
+                pending() && seed->load() == before + 3,
+            "client wait consumed a later command, lost the sample or published early");
+        immediate(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911a, "completed client wait was not already signaled");
+        status(name, 0x9119);
+        cpu.x[1] = name;
+        immediate(Gl::DeleteSync);
+        immediate(Gl::IsSync);
+        require(!cpu.x[0], "deleted fence remained visible");
+        successor.set_value();
+        await(later);
+        cpu.x[1] = 0x1702;
+        cpu.x[2] = shared->name;
+        issue(Gl::FinishObjectApple);
+        require(!pending() && !context.error->load() && surface.pixel_generation() > sampled &&
+                SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t> {
+                    0xff123456, 0x55667788, 0x55667788, 0xaa66cc88 },
+            "FinishObjectAPPLE lost the resident sample or masked deferred clear");
+
+        fb.color_texture = shared;
+        std::promise<void> reject;
+        blocker = block(reject);
+        clear(0xff010203);
+        draw(99);
+        const auto failed = fence();
+        clear(0, UINT32_MAX);
+        require(context.error->load() == invalid_value, "missing immediate clear validation error");
+        reject.set_value();
+        await(blocker);
+        cpu.x[1] = failed;
+        cpu.x[2] = 0;
+        cpu.x[3] = UINT64_MAX;
+        issue(Gl::ClientWaitSync);
+        require(cpu.x[0] == 0x911d, "failed asynchronous draw signaled its fence");
+        status(failed, 0x9118);
+        issue(Gl::GetError);
+        require(cpu.x[0] == invalid_operation && !context.error->load() &&
+                SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff010203),
+            "rejection lost the last valid sequence or superseded the earlier error");
+        cpu.x[1] = failed;
+        immediate(Gl::DeleteSync);
+        clear(0xff102030);
+        issue(Gl::Finish);
+        require(!pending() && !context.error->load() &&
+                SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff102030),
+            "finish failed to recover after a rejected draw");
+
+        // Supersede a pending backing on a different worker. The transfer
+        // must never publish the old image unless the new clear is rejected.
+        std::shared_ptr<GlesProgramWorker> other = GlesProgramWorker::begin_create(init);
+        require(other && init, "create second deferred CPU worker");
+        await(init->completion);
+        other->complete_initialization(std::move(init->value));
+        auto* tracker = SurfaceStore::shared_page_tracker(backing);
+        for (auto replacement : { 0xff020202U, 0xffbadbadU, 0xffdead01U, 0xffdead02U, 0xff030303U }) {
+            const bool rollback = replacement != 0xff020202 && replacement != 0xff030303;
+            const auto generation = tracker->generation();
+            clear(replacement == 0xff030303 ? 0xffdead03 : 0xff010101);
+            issue(Gl::Flush);
+            std::swap(group.worker, other);
+            std::promise<void> handoff;
+            blocker = block(handoff);
+            clear(replacement);
+            require(pending() && !blocker->ready() && tracker->generation() == generation,
+                "worker transfer blocked or scattered its rollback image");
+            handoff.set_value();
+            await(blocker);
+            issue(Gl::GetError);
+            require(cpu.x[0] == (rollback ? invalid_operation : no_error) &&
+                    SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(
+                        4, rollback ? 0xff010101 : replacement) &&
+                    tracker->generation() == *generation + 1,
+                "worker handoff failed to preserve exactly one authoritative image");
+        }
+        init.reset();
+        blocker.reset();
+        later.reset();
+        // Hold all 64 result credits, then release them separately from the
+        // worker. Neither path may spin, consume a sync name or set GL errors.
+        for (auto op : { Gl::FenceSync, Gl::Clear }) {
+            std::promise<void> pressure;
+            std::vector<std::shared_ptr<GlesWorkResult>> jobs;
+            jobs.push_back(block(pressure));
+            while (auto job = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }))
+                jobs.push_back(std::move(job));
+            require(jobs.size() == 64, "executor result credits leaked before saturation");
+            const auto next = gles.next_sync_name_;
+            context.color = 0xff445566;
+            cpu.x[1] = op == Gl::Clear ? color_buffer_bit : 0x9117;
+            cpu.x[2] = 0;
+            dispatch(op);
+            require(gles.has_pending_host_call() && gles.complete_host_calls().empty() &&
+                    cpu.pc == gles.gateway_ && cpu.x[0] == 1 && gles.next_sync_name_ == next &&
+                    group.syncs.empty() && !pending() && !context.error->load(), "executor pressure lost GL state");
+            pressure.set_value();
+            await(jobs.back());
+            require(gles.complete_host_calls().empty(), "retry ignored retained result credits");
+            jobs.clear();
+            complete(op);
+            if (op == Gl::FenceSync) {
+                require(cpu.x[0] == next && group.syncs.contains(next), "retry lost the fence name");
+                cpu.x[1] = next;
+                immediate(Gl::DeleteSync);
+            } else {
+                require(pending(), "deferred clear did not retry on capacity");
+            }
+            issue(Gl::Finish);
+            require(!context.error->load(), "queue pressure became a GL error");
+        }
+        require(SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff445566),
+            "retry lost deferred clear output");
+        // Retained fence handles must consume no result credits.
+        for (unsigned i = 0; i < 96; ++i) {
+            static_cast<void>(fence());
+            if (i % 16 == 15)
+                await(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
+        }
+        require(group.syncs.size() == 96 && !context.error->load(), "retained fences exhausted result credits");
+        while (!group.syncs.empty()) {
+            cpu.x[1] = group.syncs.begin()->first;
+            immediate(Gl::DeleteSync);
+        }
+
+        // A legal 64 MiB retained image leaves no room for DrawPacket.
+        // Exercise the real payload check and a one-pixel CPU publication.
+        constexpr unsigned side = 4096;
+        Arm64DisplayResources large { { side, side } };
+        require(large.allocate_default_surface(), "allocate maximum IOSurface");
+        auto image = gles.make_storage(side, side, surface_pixel_format_bgra, {},
+            large.surface_store().shared_pages(iokit_abi::mobile_framebuffer_default_surface_id));
+        require(image && image->iosurface && image->ensure_publication_target(), "create maximum attachment");
+        image->resident_cpu_frame = image->target->replace_cpu_retained(std::vector<std::uint32_t>(side * side));
+        auto* large_tracker = SurfaceStore::shared_page_tracker(*image->iosurface);
+        require(large_tracker && !image->resident_cpu_frame.expired(), "missing maximum retained baseline");
+        const auto old_generation = large_tracker->generation();
+        image->resident_surface_generation = old_generation;
+        context.framebuffer = 2;
+        auto& maximum = context.framebuffers[2];
+        maximum.color = std::make_shared<Buffer>();
+        maximum.color->storage = image;
+        context.scissor = true;
+        context.scissor_rectangle = { 0, side - 1, 1, 1 };
+        context.color = 0xff444444;
+        cpu.x[1] = color_buffer_bit;
+        gles.gl(memory, cpu, context, Gl::Clear, 1, large);
+        const auto cleared = image->resident_cpu_frame.lock();
+        require(old_generation && large_tracker->generation() == *old_generation + 1 && cleared &&
+                cleared->pixels[0] == context.color && cleared->pixels[1] == 0 &&
+                !gles.has_pending_host_call() && !context.error->load(), "maximum clear failed CPU fallback");
+    }
+
     static void check_wrapped()
     {
         SurfaceStore store;
@@ -1783,6 +2371,7 @@ struct Arm64HostGlesSamplingCheck {
             context.scissor = false;
             clear();
             require(pending(), "pipeline test clear did not start batch");
+            issue(Gl::Flush);
             const auto seed = display.deferred_surface_seed(a);
             require(bool(seed), "missing pipeline surface seed");
             const auto before = seed->load();
@@ -1862,6 +2451,7 @@ struct Arm64HostGlesSamplingCheck {
             // Two rejected successors must recover the last actual EGL
             // sequence, even when neither command has a guest continuation.
             render(18);
+            issue(Gl::Flush);
             const auto seed_before_rejection = seed->load();
             require(group.programs.create_program(74) == 74, "create rejected program");
             auto& missing = *group.programs.program(74);
@@ -2336,6 +2926,7 @@ int main(int argc, char** argv)
     check_deferred_surface_publication();
     check_deferred_arm32_import_order();
     check();
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_fifo();
     ilemu::shutdown_gles_program_worker();
     const bool vulkan = argc == 2 && std::string_view(argv[1]) == "--vulkan";
     require(argc == 1 || vulkan || (argc == 2 && std::string_view(argv[1]) == "--egl"),

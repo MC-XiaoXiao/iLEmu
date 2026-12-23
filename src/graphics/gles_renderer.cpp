@@ -37,6 +37,14 @@ std::optional<std::uint32_t> GlesDepth24Attachment::quantize(float depth)
         static_cast<double>(std::clamp(depth, 0.0F, 1.0F)) * maximum_sample));
 }
 
+bool GlesAttachmentClear::execute() const
+{
+    if (depth && !(region ? depth->clear_region(depth_value, *region) : depth->clear(depth_value)))
+        return false;
+    return !stencil || (region ? stencil->clear_stencil_region(stencil_value, stencil_mask, *region)
+                               : stencil->clear_stencil(stencil_value, stencil_mask));
+}
+
 template <class T>
 void GlesAttachmentPixels<T>::prepare(std::uint32_t width, std::uint32_t height,
     const std::shared_ptr<const std::vector<Clear>>& clears)
@@ -88,6 +96,13 @@ namespace {
 
 
 
+    bool valid_region(HostRectangle area, std::uint32_t width, std::uint32_t height)
+    {
+        return area.x >= 0 && area.y >= 0 && area.width <= width && area.height <= height &&
+            static_cast<std::uint32_t>(area.x) <= width - area.width &&
+            static_cast<std::uint32_t>(area.y) <= height - area.height;
+    }
+
     class ReferenceDepth24 final : public GlesDepth24Attachment {
     public:
         ReferenceDepth24(std::uint32_t width, std::uint32_t height)
@@ -99,11 +114,19 @@ namespace {
 
         bool clear(float depth) override
         {
+            return clear_region(depth, { 0, 0, width_, height_ });
+        }
+
+        bool clear_region(float depth, HostRectangle area) override
+        {
             const auto sample = quantize(depth);
-            if (!sample)
+            if (!sample || !valid_region(area, width_, height_))
                 return false;
             const std::lock_guard lock { mutex_ };
-            std::ranges::fill(samples_, *sample);
+            for (std::uint32_t y = 0; y < area.height; ++y) {
+                const auto row = (static_cast<std::size_t>(area.y) + y) * width_;
+                std::fill_n(samples_.data() + row + area.x, area.width, *sample);
+            }
             initialized_ = true;
             return true;
         }
@@ -134,11 +157,22 @@ namespace {
 
         bool clear_stencil(std::uint8_t value, std::uint8_t mask) override
         {
+            return clear_stencil_region(value, mask, { 0, 0, width_, height_ });
+        }
+
+        bool clear_stencil_region(std::uint8_t value, std::uint8_t mask, HostRectangle area) override
+        {
+            if (!valid_region(area, width_, height_))
+                return false;
             if (!mask)
                 return true;
             const std::lock_guard lock { mutex_ };
-            for (auto& sample : samples_)
-                sample = static_cast<std::uint8_t>((sample & ~mask) | (value & mask));
+            for (std::uint32_t y = 0; y < area.height; ++y) {
+                const auto row = (static_cast<std::size_t>(area.y) + y) * width_;
+                auto* samples = samples_.data() + row + area.x;
+                for (std::uint32_t x = 0; x < area.width; ++x)
+                    samples[x] = static_cast<std::uint8_t>((samples[x] & ~mask) | (value & mask));
+            }
             initialized_ = true;
             return true;
         }
@@ -174,17 +208,13 @@ namespace {
         std::shared_ptr<GlesDepth24Attachment> create_depth24(
             std::uint32_t width, std::uint32_t height) override
         {
-            if (!valid_reference_attachment_extent(width, height))
-                return {};
-            return std::make_shared<ReferenceDepth24>(width, height);
+            return make_reference_depth24(width, height);
         }
 
         std::shared_ptr<GlesStencil8Attachment> create_stencil8(
             std::uint32_t width, std::uint32_t height) override
         {
-            if (!valid_reference_attachment_extent(width, height))
-                return {};
-            return std::make_shared<ReferenceStencil8>(width, height);
+            return make_reference_stencil8(width, height);
         }
 
         GlesDepthStencilAttachment create_depth24_stencil8(
@@ -383,6 +413,18 @@ namespace {
     }
 
 } // namespace
+
+std::shared_ptr<GlesDepth24Attachment> make_reference_depth24(std::uint32_t width, std::uint32_t height)
+{
+    return valid_reference_attachment_extent(width, height)
+        ? std::make_shared<ReferenceDepth24>(width, height) : nullptr;
+}
+
+std::shared_ptr<GlesStencil8Attachment> make_reference_stencil8(std::uint32_t width, std::uint32_t height)
+{
+    return valid_reference_attachment_extent(width, height)
+        ? std::make_shared<ReferenceStencil8>(width, height) : nullptr;
+}
 
 std::shared_ptr<HostSurface> GlesRenderer::create_surface(HostSurfaceKey key,
     HostSurfaceDescriptor descriptor,

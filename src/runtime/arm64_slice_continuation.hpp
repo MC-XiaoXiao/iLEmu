@@ -14,6 +14,36 @@ struct Arm64SliceRun {
     std::uint64_t ticks;
 };
 
+// Realtime reservations may span several native runs. Keep the original
+// interrupt polling interval even on a compute-only guest loop.
+inline constexpr std::uint64_t arm64_poll_quantum = 16'384;
+inline constexpr unsigned maximum_slice_local_calls = 96;
+constexpr std::uint64_t arm64_run_quantum(bool realtime)
+{
+    return realtime ? 4 * arm64_poll_quantum : arm64_poll_quantum;
+}
+
+enum class Arm64GuardExit { None, Wake, Stop, Graphics, Preemption, Deadline };
+
+template<class Preempt, class Expired>
+Arm64GuardExit arm64_slice_guard(bool wake, bool stop, bool graphics_waiter,
+    bool graphics_changed, Preempt&& preempt, Expired&& expired)
+{
+    if (wake)
+        return Arm64GuardExit::Wake;
+    if (stop)
+        return Arm64GuardExit::Stop;
+    // A pipeline-only completion frees credits, but cannot make any guest
+    // thread runnable. The ordinary end-of-slice poll still reaps it.
+    if (graphics_waiter && graphics_changed)
+        return Arm64GuardExit::Graphics;
+    if (preempt())
+        return Arm64GuardExit::Preemption;
+    if (expired())
+        return Arm64GuardExit::Deadline;
+    return Arm64GuardExit::None;
+}
+
 // Only nonblocking calls with no scheduler, IPC or descriptor side effects.
 // Indirect __syscall uses the BSD selector in x0, never a Mach trap.
 inline bool arm64_slice_local_syscall(const Arm64State& state)
@@ -34,20 +64,43 @@ inline bool arm64_slice_local_syscall(const Arm64State& state)
     }
 }
 
+template<class Run, class Continue, class ContinueBudget>
+Arm64SliceRun run_arm64_slice(std::uint64_t quantum, std::uint64_t origin,
+    Run&& run, Continue&& continue_after_svc, ContinueBudget&& continue_after_budget)
+{
+    std::uint64_t ticks = 0;
+    auto next_poll_at = std::min(quantum, arm64_poll_quantum);
+    for (;;) {
+        const auto elapsed = std::min(ticks, std::numeric_limits<std::uint64_t>::max() - origin);
+        const auto budget = next_poll_at - ticks;
+        auto stop = run(budget, origin + elapsed);
+        ticks += stop.ticks_consumed;
+        if (!stop.fault && !stop.exception && stop.ticks_consumed && ticks < quantum) {
+            const bool svc = stop.svc && stop.reason == Dynarmic::HaltReason::UserDefined1;
+            const bool exhausted = !stop.svc && stop.reason == Dynarmic::HaltReason {} &&
+                ticks >= next_poll_at;
+            if (svc || exhausted) {
+                // Poll before consuming a boundary SVC. On yield the outer
+                // dispatcher must still see that trap exactly once.
+                while (ticks >= next_poll_at) {
+                    if (!continue_after_budget())
+                        return { stop, ticks };
+                    // Charge a translated block's overshoot to the next interval.
+                    next_poll_at += std::min(quantum - next_poll_at, arm64_poll_quantum);
+                }
+                if (exhausted || continue_after_svc(*stop.svc))
+                    continue;
+            }
+        }
+        return { stop, ticks };
+    }
+}
+
 template<class Run, class Continue>
 Arm64SliceRun run_arm64_slice(std::uint64_t quantum, std::uint64_t origin,
     Run&& run, Continue&& continue_after_svc)
 {
-    auto stop = run(quantum, origin);
-    auto ticks = stop.ticks_consumed;
-    while (stop.svc && stop.reason == Dynarmic::HaltReason::UserDefined1 &&
-           !stop.fault && !stop.exception && stop.ticks_consumed != 0 &&
-           ticks < quantum && continue_after_svc(*stop.svc)) {
-        const auto elapsed = std::min(ticks, std::numeric_limits<std::uint64_t>::max() - origin);
-        stop = run(quantum - ticks, origin + elapsed);
-        ticks += stop.ticks_consumed;
-    }
-    return { stop, ticks };
+    return run_arm64_slice(quantum, origin, run, continue_after_svc, [] { return false; });
 }
 
 } // namespace ilemu::runtime_detail

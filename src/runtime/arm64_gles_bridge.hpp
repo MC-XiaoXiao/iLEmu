@@ -7,6 +7,7 @@
 #include "graphics/eagl_dispatch_profile.hpp"
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <memory>
 
@@ -37,6 +38,7 @@ namespace runtime_detail {
         void inherit_call(std::uint32_t caller, Cpu64* cpu, AddressSpace64* private_memory);
         void reset(Cpu64&);
         [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
+        [[nodiscard]] std::chrono::steady_clock::time_point host_wait_deadline() const;
         [[nodiscard]] bool has_pending_host_call() const;
         [[nodiscard]] bool has_pipelined_work() const;
         [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();

@@ -30,17 +30,6 @@ namespace {
     constexpr std::uint32_t wait_failed = 0x911d;
     constexpr std::uint32_t sync_flush_commands_bit = 1U;
 
-    std::shared_ptr<GlesWorkResult> enqueue_render_completion(
-        const std::shared_ptr<GlesRenderer>& renderer)
-    {
-        // ARM64 programmable draws return after their EGL readback and guest
-        // publication. This FIFO boundary additionally waits the native
-        // renderer's exact retained GPU submission for fixed operations.
-        return enqueue_gles_host_work(0, [renderer](DisplayFrame&) {
-            auto encoder = renderer->create_command_encoder();
-            return encoder && encoder->finish(PerfSubmitReason::GlesSync);
-        });
-    }
 }
 
 bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
@@ -59,32 +48,37 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
     if (operation == Gl::FinishObjectApple) {
         const auto object = argument(1);
         const auto name = argument(2);
-        if (object == draw_pixels_apple)
-            return false; // The guest GLES path has no DrawPixels command.
         if (object == texture_object) {
             const auto texture = group.textures.find(name);
             if (name != 0 &&
                 (texture == group.textures.end() || !texture->second))
                 return reject(invalid_operation);
-        } else if (object != vertex_array || name != 0) {
+            if (name && !publish_image(texture->second->storage))
+                record_gpu_failure(context);
+        } else if (object != draw_pixels_apple && (object != vertex_array || name != 0)) {
             // APPLE_fence names and named vertex array objects do not exist
             // in this GLES implementation. GLsync handles are independent.
             return reject(invalid_operation);
         }
-        wait_for_program(thread, context, [&context, renderer = renderer_,
+        if (!publish_context(context))
+            record_gpu_failure(context);
+    }
+    if (operation == Gl::Finish || operation == Gl::FinishObjectApple) {
+        wait_for_program(thread, context, [this, &context,
             ticket = std::shared_ptr<GlesWorkResult> { }]() mutable {
             if (!ticket)
-                ticket = enqueue_render_completion(renderer);
+                ticket = enqueue_render_completion(context);
             if (!ticket || !ticket->ready())
                 return false;
             if (!ticket->succeeded())
-                set_error(context, invalid_operation);
+                record_gpu_failure(context);
             return true;
         });
         return false;
     }
 
     if (operation == Gl::FenceSync) {
+        const auto issuer = cpu.x[0];
         cpu.x[0] = 0;
         if (argument(1) != sync_gpu_commands_complete)
             return reject(invalid_enum);
@@ -96,7 +90,7 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
         if (!inserted)
             return reject(out_of_memory);
         try {
-            if (const auto ticket = enqueue_render_completion(renderer_)) {
+            if (const auto ticket = enqueue_render_completion(context)) {
                 entry->second = ticket->completion();
                 cpu.x[0] = next_sync_name_++;
                 return false;
@@ -106,7 +100,11 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
             throw;
         }
         group.syncs.erase(entry);
-        return reject(out_of_memory);
+        // A null ticket means transient executor pressure. Retry the same
+        // GLI instruction with the original context and no allocated name.
+        wait_for_program(thread, context, [] { return gles_host_work_capacity(0); });
+        cpu.x[0] = issuer;
+        return true;
     }
 
     if (operation == Gl::ClientWaitSync) {
@@ -142,15 +140,30 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
         return reject_wait(invalid_value);
     const auto& completion = found->second;
 
+    if (operation == Gl::WaitSync) {
+        if (argument(2) || cpu.x[3] != UINT64_MAX)
+            return reject(invalid_value);
+        // All sharegroups submit to the same render FIFO. The fence already
+        // orders later GPU commands. Retain its outcome even across deletion.
+        if (!completion->ready())
+            queue_server_wait(context, thread, completion);
+        else if (!completion->succeeded())
+            record_gpu_failure(context);
+        return false;
+    }
+
     if (operation == Gl::ClientWaitSync) {
         if ((argument(2) & ~sync_flush_commands_bit) != 0)
             return reject_wait(invalid_value);
-        if (completion->succeeded()) {
+        if (completion->ready()) {
+            if (!completion->succeeded()) {
+                record_gpu_failure(context);
+                cpu.x[0] = wait_failed;
+                return false;
+            }
             cpu.x[0] = already_signaled;
             return false;
         }
-        if (completion->ready())
-            return reject_wait(invalid_operation);
         const auto timeout = cpu.x[3];
         if (timeout == 0) {
             cpu.x[0] = timeout_expired;
@@ -161,20 +174,29 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
         auto result = std::make_shared<SyncWaitResult>();
         sync_waits_.emplace(thread, result);
         try {
-            wait_for_program(thread, context, [&context, completion, result, timeout,
-                start = std::chrono::steady_clock::now()] {
-                if (completion->succeeded())
-                    result->result = condition_satisfied;
-                else if (completion->ready()) {
-                    set_error(context, invalid_operation);
-                    result->result = wait_failed;
-                } else if (static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - start).count()) >= timeout) {
+            using Clock = std::chrono::steady_clock;
+            using Ns = std::chrono::nanoseconds;
+            auto deadline = Clock::time_point::max();
+            if (timeout != UINT64_MAX) {
+                const auto now = Clock::now();
+                const auto room = std::chrono::duration_cast<Ns>(deadline - now).count();
+                if (timeout < static_cast<std::uint64_t>(room))
+                    deadline = now + std::chrono::ceil<Clock::duration>(Ns(static_cast<Ns::rep>(timeout)));
+            }
+            wait_for_program(thread, context, [&context, completion, result, deadline] {
+                if (completion->ready()) {
+                    if (!completion->succeeded()) {
+                        record_gpu_failure(context);
+                        result->result = wait_failed;
+                    } else {
+                        result->result = condition_satisfied;
+                    }
+                } else if (deadline != Clock::time_point::max() && Clock::now() >= deadline) {
                     result->result = timeout_expired;
                 }
                 return result->result.has_value();
             });
+            host_call_->deadline = deadline;
         } catch (...) {
             sync_waits_.erase(thread);
             throw;

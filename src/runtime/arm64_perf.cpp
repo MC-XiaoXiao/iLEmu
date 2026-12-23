@@ -74,6 +74,7 @@ void Arm64PerfWindow::accumulate(bool active)
         sum.events.vsync_sent += current_.events.vsync_sent;
         sum.events.cache_clears += current_.events.cache_clears;
         sum.events.generation_clears += current_.events.generation_clears;
+        sum.events.journal_overflows += current_.events.journal_overflows;
         sum.events.guest_icache_clears += current_.events.guest_icache_clears;
         sum.events.private_capacity_clears += current_.events.private_capacity_clears;
         sum.events.initial_code_syncs += current_.events.initial_code_syncs;
@@ -161,6 +162,7 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " jit_cache_clears_or_faults=" << total_.events.cache_clears + total_.faults
         << " jit_clear_requests=" << total_.events.cache_clears
         << " jit_generation_clears=" << total_.events.generation_clears
+        << " jit_journal_overflows=" << total_.events.journal_overflows
         << " jit_guest_icache_clears=" << total_.events.guest_icache_clears
         << " jit_private_capacity=" << total_.events.private_capacity_clears
         << " jit_shared_capacity=" << detail_.shared_clears
@@ -168,7 +170,13 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " jit_ranges=" << total_.events.range_invalidations
         << " jit_bypasses=" << total_.events.fetch_bypasses
         << " no_svc=" << detail_.no_svc << " gl_exits=" << detail_.gl_exits
-        << " local_limit_exits=" << detail_.limit_exits << " guard_exits=" << detail_.guard_exits;
+        << " local_limit_exits=" << detail_.limit_exits << " guard_exits=" << detail_.guard_exits
+        << " guard_wake=" << detail_.guard_wake << " guard_stop=" << detail_.guard_stop
+        << " guard_graphics=" << detail_.guard_graphics << " guard_preemption=" << detail_.guard_preemption
+        << " guard_deadline=" << detail_.guard_deadline
+        << " budget_guard_exits=" << detail_.budget_guard_exits
+        << " budget_yields=" << detail_.budget_yields
+        << " budget_continuations=" << detail_.budget_continuations << " hle_declines=" << detail_.hle_declines;
     constexpr std::array names { "unattributed", "cpu_exec", "svc_kernel", "poll",
         "present", "idle_wait", "draw", "readback_sync", "tex_upload",
         "shader_compile", "flush_swap", "other_gles" };

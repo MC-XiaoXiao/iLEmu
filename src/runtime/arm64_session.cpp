@@ -99,8 +99,6 @@ namespace {
         return device;
     }
 
-    constexpr std::uint64_t run_quantum = 16'384;
-    constexpr unsigned maximum_slice_local_calls = 32;
     constexpr auto slice_local_window = std::chrono::microseconds { 200 };
     constexpr auto control_interval = std::chrono::microseconds { 900 };
     constexpr auto busy_input_interval = std::chrono::microseconds { 3'000 };
@@ -385,6 +383,7 @@ namespace {
         std::uint64_t observed_gles_completion_ { };
         // Retain a task until its ticket completes, even if its thread exits.
         std::vector<std::uint32_t> gles_waiting_tasks_;
+        std::chrono::steady_clock::time_point graphics_deadline_ { std::chrono::steady_clock::time_point::max() };
         std::shared_ptr<PendingTaskWakes> pending_task_wakes_;
         std::vector<std::uint32_t> targeted_tasks_;
         std::vector<Arm64WaitIndex::Wake> ready_tasks_;
@@ -610,9 +609,12 @@ namespace {
             : counter_ticks();
         const auto earliest = waits_.deadlines.next_deadline();
         const bool due = earliest && timestamp >= *earliest;
-        if (!gles_waiting_tasks_.empty()) {
+        if (gles_waiting_tasks_.empty()) {
+            graphics_deadline_ = std::chrono::steady_clock::time_point::max();
+        } else {
             const auto epoch = gles_completion_generation();
-            if (periodic || epoch != observed_gles_completion_) {
+            if (periodic || epoch != observed_gles_completion_ || now >= graphics_deadline_) {
+                graphics_deadline_ = std::chrono::steady_clock::time_point::max();
                 observed_gles_completion_ = epoch;
                 std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
                     const auto process = processes_.find(pid);
@@ -733,6 +735,7 @@ namespace {
     {
         for (const auto slot : process.gles.complete_host_calls())
             static_cast<void>(scheduler_.make_runnable({ pid, slot }));
+        graphics_deadline_ = std::min(graphics_deadline_, process.gles.host_wait_deadline());
         return process.gles.has_pending_host_call() || process.gles.has_pipelined_work();
     }
 
@@ -1114,7 +1117,7 @@ namespace {
                 return entry.second->kernel->has_pending_host_socket_io();
             }))
             return false;
-        auto deadline = now + std::chrono::milliseconds { 16 };
+        auto deadline = std::min(graphics_deadline_, now + std::chrono::milliseconds { 16 });
         if (realtime_pacer_) {
             if (graphics_wait)
                 deadline = std::min({ deadline, next_input_, next_control_ });
@@ -1526,7 +1529,7 @@ namespace {
         // clock reaches the longest lane and CPU usage still charges them all.
         cpu.advance_execution_clock_to(slice_started_at);
 
-        auto slice_limit = std::min(run_quantum, slice.tick_budget);
+        auto slice_limit = std::min(arm64_run_quantum(realtime_pacer_.has_value()), slice.tick_budget);
         if (const auto ledger = cpu_limits_.find(slice.thread);
             ledger != cpu_limits_.end()) {
             const auto& limit = ledger->second;
@@ -1543,7 +1546,7 @@ namespace {
         const bool allow_local = realtime_pacer_ && !progress.preferred;
         auto local_deadline = std::chrono::steady_clock::time_point {};
         if (allow_local) {
-            local_deadline = std::min({ *next_wait_poll_, next_input_, next_control_, next_device_,
+            local_deadline = std::min({ graphics_deadline_, *next_wait_poll_, next_input_, next_control_, next_device_,
                 round_start + slice_local_window });
             if (const auto touch = touch_scheduler_.next_deadline())
                 local_deadline = std::min(local_deadline, *touch);
@@ -1556,14 +1559,42 @@ namespace {
         unsigned local_calls = 0;
         unsigned local_gl = 0;
         bool tried_leaf = false;
+        bool first_run = true;
+        const auto guard = [&](bool check_time) {
+            const bool waiter = !gles_waiting_tasks_.empty() && scheduler_.host_await_count() != 0;
+            const auto reason = arm64_slice_guard(has_pending_task_wakes(), host_.stop_requested(),
+                waiter, waiter && gles_completion_generation() != observed_gles_completion_,
+                [&] { return scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None; },
+                [&] { return check_time && std::chrono::steady_clock::now() >= local_deadline; });
+            if (reason == Arm64GuardExit::None)
+                return true;
+            if (auto* detail = arm64_perf_detail) {
+                ++detail->guard_exits;
+                switch (reason) {
+                case Arm64GuardExit::Wake: ++detail->guard_wake; break;
+                case Arm64GuardExit::Stop: ++detail->guard_stop; break;
+                case Arm64GuardExit::Graphics: ++detail->guard_graphics; break;
+                case Arm64GuardExit::Preemption: ++detail->guard_preemption; break;
+                case Arm64GuardExit::Deadline: ++detail->guard_deadline; break;
+                case Arm64GuardExit::None: break;
+                }
+            }
+            return false;
+        };
+        std::uint64_t prior_slice_ticks = 0;
         const auto run = [&](std::uint64_t remaining, std::uint64_t lane_origin) {
             kernel.prepare_signal_delivery(cpu);
             // Cpu64 consumes the one-shot fetch bypass on entry. Public HLE
             // must leave this slice before it can install another one.
-            if (local_calls == 0 && process.public_api)
+            if (first_run && process.public_api)
                 process.public_api->prepare_thread(slot);
+            first_run = false;
             const Arm64Timer cpu_timer { Arm64Phase::Cpu };
-            return kernel.exited() ? Cpu64RunResult {} : cpu.run_at(remaining, lane_origin);
+            if (kernel.exited())
+                return Cpu64RunResult {};
+            auto stop = cpu.run_at(remaining, lane_origin, prior_slice_ticks);
+            prior_slice_ticks += stop.ticks_consumed;
+            return stop;
         };
         const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
             [&](std::uint32_t svc) {
@@ -1579,15 +1610,8 @@ namespace {
                     (svc == 0x80U && arm64_slice_local_syscall(state));
                 if (!eligible)
                     return false;
-                if (has_pending_task_wakes() || host_.stop_requested() ||
-                    (!gles_waiting_tasks_.empty() &&
-                        gles_completion_generation() != observed_gles_completion_) ||
-                    scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None ||
-                    ((local_calls & 15U) == 0U && std::chrono::steady_clock::now() >= local_deadline)) {
-                    if (arm64_perf_detail)
-                        ++arm64_perf_detail->guard_exits;
+                if (!guard((local_calls & 15U) == 0U))
                     return false;
-                }
                 if (svc == 0x80U) {
                     const auto number = static_cast<std::int32_t>(state.x[16]);
                     const Arm64Timer timer { Arm64Phase::Svc };
@@ -1602,6 +1626,8 @@ namespace {
                     const Arm64Timer timer { Arm64Phase::Svc };
                     const auto pc = state.pc - 4U;
                     if (!process.public_api->try_dispatch_leaf(svc)) {
+                        if (arm64_perf_detail)
+                            ++arm64_perf_detail->hle_declines;
                         tried_leaf = true;
                         return false;
                     }
@@ -1617,6 +1643,22 @@ namespace {
                     return false;
                 ++local_calls;
                 ++local_gl;
+                return true;
+            }, [&] {
+                if (!allow_local)
+                    return false;
+                if (!guard(true)) {
+                    if (arm64_perf_detail)
+                        ++arm64_perf_detail->budget_guard_exits;
+                    return false;
+                }
+                if (scheduler_.should_yield(slice.thread)) {
+                    if (arm64_perf_detail)
+                        ++arm64_perf_detail->budget_yields;
+                    return false;
+                }
+                if (arm64_perf_detail)
+                    ++arm64_perf_detail->budget_continuations;
                 return true;
             });
         if (arm64_perf) {
@@ -1847,7 +1889,8 @@ namespace {
                                        ? *options_.ticks - progress.ticks
                                        : std::numeric_limits<std::uint64_t>::max();
             const auto slices = round.select(
-                std::exchange(progress.preferred, std::nullopt), remaining, run_quantum);
+                std::exchange(progress.preferred, std::nullopt), remaining,
+                arm64_run_quantum(realtime_pacer_.has_value()));
             if (slices.empty()) {
                 if (!realtime_pacer_ && scheduler_.host_await_count() &&
                     wait_for_host_input())

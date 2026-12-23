@@ -326,7 +326,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stack_snapshot(
                 for (const auto& [slot, object] : threads->second) {
                     const XnuThreadId thread { task, slot };
                     const auto thread_statistics = scheduler_->statistics(
-                        thread, thread == caller ? cpu.last_run_guest_ticks() : 0);
+                        thread, thread == caller ? cpu.pending_slice_ticks() : 0);
                     const Arm64State* state = &cpu.state();
                     if (thread != caller) {
                         const auto context = diagnostic_task_query_(task, slot);

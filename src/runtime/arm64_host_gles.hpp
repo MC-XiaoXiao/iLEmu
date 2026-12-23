@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <map>
@@ -70,13 +71,13 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 19> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 20> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
         "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei", "_glUniform2fv",
         "_glUniform3fv", "_glBlendColor", "_glUniformMatrix3fv", "_glUniform4f",
-        "_glTexSubImage2D"
+        "_glTexSubImage2D", "_glWaitSync"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -91,6 +92,10 @@ public:
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
     [[nodiscard]] bool has_pipelined_work() const { return pipeline_tail_.has_value(); }
+    [[nodiscard]] auto host_wait_deadline() const
+    {
+        return host_call_ ? host_call_->deadline : std::chrono::steady_clock::time_point::max();
+    }
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
     [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts(Cpu64* cpu = nullptr) const;
@@ -117,7 +122,8 @@ private:
         DisableVertexAttribArray, DrawElements, BlendFunc,
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
         FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
-        PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, TexSubImage2D, Count };
+        PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, TexSubImage2D,
+        WaitSync, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -144,8 +150,9 @@ private:
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
         bool sampled_iosurface_inverted { };
-        const GlesProgramWorker* private_confirmed_worker { };
-        bool private_confirmed_inverted { };
+        // Only the session accesses this observer. Native readers and clears
+        // execute on the same FIFO; a CPU subimage overwrite must wait for it.
+        std::weak_ptr<const GlesWorkCompletion> last_sample;
         // IOSurface pages are authoritative. A HostSurface is optional until
         // an ordinary CPU publication needs to retain a baseline.
         [[nodiscard]] bool has_color() const { return target || iosurface.has_value(); }
@@ -176,14 +183,20 @@ private:
     // A memory observer can settle a deferred draw concurrently with the
     // session. Only error publication and consumption need this lock.
     struct ErrorState {
-        void record(std::uint64_t order, std::uint32_t value);
+        void record(std::uint64_t order, std::uint32_t value, bool gpu_failure = false);
+        void record_gpu_failure(std::uint64_t order, std::uint32_t value = gles_abi::invalid_operation)
+        {
+            record(order, value, true);
+        }
         [[nodiscard]] std::uint32_t take();
         [[nodiscard]] std::uint32_t load() const;
+        [[nodiscard]] bool failed_work() const;
 
     private:
         mutable std::mutex mutex;
         std::uint64_t sequence {};
         std::uint32_t code {};
+        bool failed {};
     };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
@@ -203,7 +216,13 @@ private:
         std::shared_ptr<GlesProgramWorker> worker;
         std::optional<GlesProgramWorker::Limits> limits;
         std::deque<PendingPrivateDraw> pending_private_draws;
-        const Storage* pending_private_target { };
+        [[nodiscard]] bool writing(const Storage* image) const
+        {
+            for (const auto& entry : pending_private_draws)
+                if (image && entry.target.get() == image)
+                    return true;
+            return false;
+        }
         bool probed_programs { };
         [[nodiscard]] bool programmable() const { return limits.has_value(); }
     };
@@ -229,6 +248,7 @@ private:
         std::uint32_t color { };
         // Only the session assigns sequence numbers. A worker or observer
         // receives the submission order, never a reference to the counter.
+        std::shared_ptr<const GlesWorkCompletion> server_wait;
         std::uint64_t next_error_sequence { 1 };
         std::shared_ptr<ErrorState> error { std::make_shared<ErrorState>() };
         float clear_depth { 1.0F };
@@ -251,6 +271,7 @@ private:
         Arm64Phase phase { Arm64Phase::OtherGl };
         bool retry_instruction {};
         std::uint8_t operation { gl_count };
+        std::chrono::steady_clock::time_point deadline { std::chrono::steady_clock::time_point::max() };
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
@@ -283,8 +304,14 @@ private:
         std::uint32_t width, std::uint32_t height) const;
     [[nodiscard]] bool sync_gles(
         AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_render_completion(Context&);
+    void queue_server_wait(Context&, std::uint32_t, std::shared_ptr<const GlesWorkCompletion>);
+    template<class Submit>
+    bool pipeline_private(Sharegroup&, Context&, const std::shared_ptr<Storage>&, Submit&&);
+    void clear_private(Context&, std::uint32_t thread, const std::shared_ptr<Storage>&,
+        HostRectangle, const GlesAttachmentClear&);
     bool defer_clear(Context&, std::uint32_t thread, Arm64DisplayResources&,
-        const std::shared_ptr<Storage>&, HostRectangle);
+        const std::shared_ptr<Storage>&, HostRectangle, const GlesAttachmentClear&);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     [[nodiscard]] bool has_pending_deferred_draw(const Context&) const;
@@ -311,6 +338,8 @@ private:
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
     static void set_error(Context&, std::uint32_t);
+    static void record_gpu_failure(Context&, std::uint32_t error = gles_abi::invalid_operation);
+    bool wait_before_cpu_access(Context&, std::uint32_t thread);
     void report_slot(std::uint32_t pid, std::size_t slot);
     void report_entry(std::uint32_t pid, Entry, std::uint64_t result,
         std::uint32_t parameter);

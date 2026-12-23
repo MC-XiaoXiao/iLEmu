@@ -395,6 +395,11 @@ bool Arm64GlesBridge::has_pipelined_work() const
     return host_ && host_->has_pipelined_work();
 }
 
+std::chrono::steady_clock::time_point Arm64GlesBridge::host_wait_deadline() const
+{
+    return host_ ? host_->host_wait_deadline() : std::chrono::steady_clock::time_point::max();
+}
+
 bool Arm64GlesBridge::has_pending_host_call() const
 {
     return host_ && host_->has_pending_host_call();

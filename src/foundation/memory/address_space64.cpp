@@ -3,6 +3,7 @@
 // file, you can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "foundation/address_space64.hpp"
+#include "foundation/arm64_perf_events.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/shared_file_writeback.hpp"
 #include "foundation/vm_purgable.hpp"
@@ -2126,28 +2127,40 @@ void AddressSpace64::invalidate_executable(
             mappings_->executable_generation.load(std::memory_order_relaxed));
         // Both endpoints use the same shared generation snapshot.
         const auto current = previous + (next - previous_local);
-        // Loader writes and protection updates can touch a page many times
-        // before guest execution resumes. Keep one exact union, retaining
-        // every observed boundary and any gap in the shared generations.
-        auto& last = mappings_->executable_changes[
-            (mappings_->change_head + change_capacity - 1) % change_capacity];
-        if (mappings_->executable_change_open && last.image_generation == image_generation_ &&
-            last.current_generation == previous && last.range.start <= range->end &&
-            range->start <= last.range.end) {
-            last.range.start = std::min(last.range.start, range->start);
-            last.range.end = std::max(last.range.end, range->end);
-            last.current_generation = current;
-        } else {
+        auto& open = mappings_->open_code_changes;
+        const auto recent = [&](std::size_t offset) -> ExecutableChange& {
+            return mappings_->executable_changes[
+                (mappings_->change_head + code_change_capacity - 1 - offset) % code_change_capacity];
+        };
+        if (open && (recent(0).image_generation != image_generation_ ||
+                        recent(0).current_generation != previous))
+            open = 0;
+        // Relocations can alternate among many nonadjacent pages. Within an
+        // unobserved suffix the ranges are a set, but the generation chain
+        // must still end at the newest write. Never extend across a CPU
+        // observation, an image replacement or an unjournaled shared write.
+        bool merged = false;
+        for (std::size_t i = 0; i < open; ++i) {
+            auto& candidate = recent(i).range;
+            if (range->start > candidate.end || candidate.start > range->end)
+                continue;
+            candidate.start = std::min(candidate.start, range->start);
+            candidate.end = std::max(candidate.end, range->end);
+            recent(0).current_generation = current;
+            merged = true;
+            break;
+        }
+        if (!merged) {
             mappings_->executable_changes[mappings_->change_head] = ExecutableChange {
                 *range, previous, current, image_generation_
             };
-            mappings_->change_head = (mappings_->change_head + 1) % change_capacity;
-            if (mappings_->change_count < change_capacity)
+            mappings_->change_head = (mappings_->change_head + 1) % code_change_capacity;
+            if (mappings_->change_count < code_change_capacity)
                 ++mappings_->change_count;
-            mappings_->executable_change_open = true;
+            open = std::min(open + 1, code_change_capacity);
         }
     } else {
-        mappings_->executable_change_open = false;
+        mappings_->open_code_changes = 0;
         mappings_->change_count = 0;
     }
     mappings_->executable_generation.store(next, std::memory_order_release);
@@ -2187,24 +2200,41 @@ AddressSpace64::executable_ranges_since_locked(
     std::uint64_t previous, std::uint64_t current) const noexcept
 {
     ExecutableRanges result {};
-    auto cursor = previous;
-    auto index = (mappings_->change_head + change_capacity - mappings_->change_count)
-        % change_capacity;
+    // Most queries need just the newest entry, even after the ring wraps.
+    auto cursor = current;
+    auto index = mappings_->change_head;
     for (auto remaining = mappings_->change_count; remaining; --remaining) {
+        index = (index + code_change_capacity - 1) % code_change_capacity;
         const auto& change = mappings_->executable_changes[index];
-        index = (index + 1) % change_capacity;
         // Local generations can skip global sequence numbers. A gap between
         // recorded endpoints, however, means we missed a shared or full change.
-        if (change.previous_generation < cursor)
-            continue;
         if (change.image_generation != image_generation_ ||
-            change.previous_generation != cursor)
+            change.current_generation != cursor || change.previous_generation < previous)
             return std::nullopt;
         result.ranges[result.count++] = change.range;
-        cursor = change.current_generation;
-        if (cursor == current)
+        cursor = change.previous_generation;
+        if (cursor == previous) {
+            // A slower vfork peer may cross several sealed suffixes. Invalidate
+            // their union once, preserving gaps between disjoint code regions.
+            if (result.count > 1) {
+                auto ranges = std::span { result.ranges }.first(result.count);
+                std::ranges::sort(ranges, {}, &ExecutableRange::start);
+                result.count = 1;
+                for (const auto range : ranges.subspan(1)) {
+                    auto& tail = result.ranges[result.count - 1];
+                    if (range.start <= tail.end)
+                        tail.end = std::max(tail.end, range.end);
+                    else
+                        result.ranges[result.count++] = range;
+                }
+            }
             return result;
+        }
     }
+    // Only an intact chain exhausted at capacity proves eviction. Shared
+    // writes, verification changes and image swaps can also require a clear.
+    if (arm64_perf_events && mappings_->change_count == code_change_capacity)
+        ++arm64_perf_events->journal_overflows;
     return std::nullopt;
 }
 

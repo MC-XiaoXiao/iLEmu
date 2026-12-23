@@ -163,6 +163,24 @@ void check_vertex_packing()
     assert(!copy_arm64_vertices(reader, UINT64_MAX - 1, 4, 1, {}, 4, bytes.first(4)));
 }
 
+void check_pending_slice_ticks()
+{
+    AddressSpace64 memory;
+    Cpu64 cpu(memory);
+    const std::array code { svc7, svc8, svc9 };
+    assert(memory.map(app, page, rx) && memory.copy_in(app, std::as_bytes(std::span { code })));
+    cpu.state().pc = app;
+    std::uint64_t pending = 0;
+    for (auto svc : { 7U, 8U, 9U }) {
+        const auto stop = cpu.run_at(100, pending, pending);
+        assert(stop.svc == svc && stop.ticks_consumed > 0);
+        pending += stop.ticks_consumed;
+        assert(cpu.last_run_guest_ticks() == stop.ticks_consumed && cpu.pending_slice_ticks() == pending);
+    }
+    run(cpu, app, 7);
+    assert(cpu.pending_slice_ticks() == cpu.last_run_guest_ticks() && cpu.pending_slice_ticks() < pending);
+}
+
 void check_gate_translations()
 {
     AddressSpace64 memory;
@@ -174,15 +192,16 @@ void check_gate_translations()
         const std::array code { mov, svc7 };
         assert(memory.copy_in(app, std::as_bytes(std::span { code })));
     };
-    // Loading the image before first execution can outrun the range journal.
+    // Alternating relocations used to evict the 64-entry journal even
+    // though only two disjoint pages changed.
     assert(memory.map(app + page * 3, page, rx));
-    const auto overflow = [&](std::uint32_t mov) {
-        for (unsigned n = 0; n < 80; ++n) {
+    const auto alternate = [&](std::uint32_t mov) {
+        for (unsigned n = 0; n < 1024; ++n) {
             write(mov);
             assert(memory.copy_in(app + page * 3, std::as_bytes(std::span { &svc7, 1 })));
         }
     };
-    overflow(0xd2800160); // mov x0,#11
+    alternate(0xd2800160); // mov x0,#11
     assert(cpu.set_instruction_fetch_override(app, svc8));
     run(cpu, app, 8);
     assert(events.initial_code_syncs == 1 && !events.cache_clears && !events.range_invalidations);
@@ -239,10 +258,41 @@ void check_gate_translations()
     run(peer, app, 7);
     run(cpu, app, 7);
     assert(peer.state().x[0] == 44 && cpu.state().x[0] == 44 && !events.cache_clears);
-    // Once code exists, a real journal gap must still retire every old key.
-    overflow(0xd28006e0); // mov x0,#55
+    const auto before = events.range_invalidations;
+    alternate(0xd28006e0); // mov x0,#55
     run(cpu, app, 7);
-    assert(cpu.state().x[0] == 55 && events.cache_clears == 1 && events.generation_clears == 1);
+    assert(cpu.state().x[0] == 55 && events.range_invalidations == before + 2);
+    // The peer skipped a sealed suffix. It must see both modifications,
+    // including the older range extended by an interleaved write.
+    const std::array replacement { 0xd2800840U, svc9 }; // mov x0,#66
+    assert(memory.copy_in(app + page * 3, std::as_bytes(std::span { replacement })));
+    run(peer, app + page * 3, 9);
+    assert(peer.state().x[0] == 66);
+    run(peer, app, 7);
+    assert(peer.state().x[0] == 55 && !events.cache_clears);
+    // More than 64 truly disjoint regions still fit. Wrap the ring while
+    // observing every batch and verify a rewritten translated instruction.
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        write(pass & 1U ? 0xd2800160 : 0xd2800420);
+        for (unsigned i = 0; i < 192; ++i) {
+            const auto pc = base + (pass * 512 + 2 * i) * page;
+            assert(memory.map(pc, page, rx));
+        }
+        run(cpu, app, 7);
+        assert(cpu.state().x[0] == (pass & 1U ? 11U : 33U) && !events.generation_clears);
+    }
+    // The lagging peer really did lose history. A whole-cache eviction
+    // must still retire the old translation; the up-to-date CPU is unaffected.
+    run(peer, app, 7);
+    assert(peer.state().x[0] == 11 && events.cache_clears == 1 &&
+        events.generation_clears == 1 && events.journal_overflows == 1);
+    write(0xd28009a0); // mov x0,#77 (unlike #22, has no fetch override)
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 77 && events.cache_clears == 1);
+    memory.require_verified_execution(true);
+    memory.require_verified_execution(false);
+    run(cpu, app, 7);
+    assert(cpu.state().x[0] == 77 && events.generation_clears == 2 && events.journal_overflows == 1);
     assert(!events.private_capacity_clears);
     arm64_perf_events = nullptr;
 }
@@ -822,14 +872,14 @@ struct Arm64HostGlesSamplingCheck {
         const auto submit = [&](const std::shared_ptr<GlesWorkResult>& result) {
             assert(Arm64HostGles::reserve_private_ticket());
             group.pending_private_draws.push_back({ 1, target, result, context.next_error_sequence++ });
-            group.pending_private_target = target.get();
+            assert(group.writing(target.get()));
         };
         submit(failed);
         cpu.x[1] = UINT32_MAX;
         cpu.x[2] = data;
         assert(issue(Gl::GetIntegerv));
         assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::invalid_operation);
-        assert(group.pending_private_draws.empty() && !group.pending_private_target);
+        assert(group.pending_private_draws.empty() && !group.writing(target.get()));
         assert(issue(Gl::GetError) && cpu.x[0] == gles_abi::no_error);
 
         // The later invalid enum completes immediately. A query must leave
@@ -873,6 +923,64 @@ struct Arm64HostGlesSamplingCheck {
             assert(perf.finish().find("gl_op=_glReadPixels local=0 declined=0 dispatch=0 continuation=1") != std::string::npos);
         }
         context.framebuffers.erase(0);
+        // A resident read is an input hazard even when no private target is
+        // awaiting publication (the consumer can be a deferred IOSurface).
+        auto texture = std::make_shared<Arm64HostGles::Texture>();
+        texture->storage = target;
+        context.bindings()[0] = texture;
+        pending = std::make_shared<GlesWorkResult>();
+        target->last_sample = pending->completion();
+        cpu.x[1] = gles_abi::texture_2d;
+        cpu.x[2] = 0;
+        assert(!issue(Gl::TexSubImage2D));
+        assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
+        assert(cpu.pc == app && gles.waiting_for_host(1) && gles.complete_host_calls().empty());
+        pending->publish(true);
+        assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
+        context.bindings()[0].reset();
+
+        // Validation and client-side timeouts require no device or queue.
+        const auto sync = [&](Gl operation) {
+            return gles.sync_gles(memory, cpu, context, operation, 1);
+        };
+        cpu.x[1] = 0;
+        assert(!sync(Gl::FenceSync) && !cpu.x[0] && context.error->take() == gles_abi::invalid_enum);
+        cpu.x[1] = 0x9117;
+        cpu.x[2] = 1;
+        assert(!sync(Gl::FenceSync) && !cpu.x[0] && context.error->take() == gles_abi::invalid_value);
+        pending = std::make_shared<GlesWorkResult>();
+        group.syncs.emplace(27, pending->completion());
+        cpu.x[1] = 27;
+        cpu.x[2] = 2;
+        cpu.x[3] = 0;
+        assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911d && context.error->take() == gles_abi::invalid_value);
+        cpu.x[2] = 0;
+        assert(!sync(Gl::WaitSync) && context.error->take() == gles_abi::invalid_value);
+        assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911b && !gles.has_pending_host_call());
+        using Clock = std::chrono::steady_clock;
+        cpu.x[3] = 100'000;
+        const auto start = Clock::now();
+        assert(sync(Gl::ClientWaitSync));
+        const auto deadline = gles.host_wait_deadline();
+        assert(deadline >= start + std::chrono::nanoseconds(cpu.x[3]) && deadline != Clock::time_point::max());
+        while (gles.has_pending_host_call())
+            static_cast<void>(gles.complete_host_calls());
+        assert(Clock::now() >= deadline && gles.host_wait_deadline() == Clock::time_point::max());
+        assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911b && !pending->ready());
+        cpu.x[3] = UINT64_MAX;
+        assert(sync(Gl::ClientWaitSync) && gles.complete_host_calls().empty());
+        assert(gles.host_wait_deadline() == Clock::time_point::max());
+        // The waiter keeps the exact completion, independently of its name.
+        assert(!sync(Gl::DeleteSync) && group.syncs.empty());
+        pending->publish(false);
+        assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
+        assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911d &&
+            context.error->take() == gles_abi::invalid_operation);
+        assert(!sync(Gl::ClientWaitSync) && cpu.x[0] == 0x911d &&
+            context.error->take() == gles_abi::invalid_value);
+        cpu.x[1] = gles_abi::color_buffer_bit;
+        gles.gl(memory, cpu, context, Gl::Clear, 1, display);
+        assert(context.error->take() == 0x0506 && !gles.has_pending_host_call());
         cpu.x[1] = gles_abi::maximum_texture_image_units;
         cpu.x[2] = data;
         assert(!issue(Gl::GetIntegerv));
@@ -980,6 +1088,7 @@ int main()
 {
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_slice();
     check_vertex_packing();
+    check_pending_slice_ticks();
     check_gate_translations();
     check_dispatch_and_reentry();
     check_gles(false);

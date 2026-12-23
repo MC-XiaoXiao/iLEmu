@@ -770,6 +770,10 @@ std::uint64_t Cpu64::last_run_guest_ticks() const noexcept
 {
     return impl_->last_run_guest_ticks();
 }
+std::uint64_t Cpu64::pending_slice_ticks() const noexcept
+{
+    return prior_slice_ticks_ + std::min(last_run_guest_ticks(), UINT64_MAX - prior_slice_ticks_);
+}
 std::uint32_t Cpu64::counter_frequency() const noexcept
 {
     return impl_->counter_frequency();
@@ -795,12 +799,14 @@ Cpu64RunResult Cpu64::run(std::uint64_t ticks)
     return run_at(ticks, execution_clock_ticks());
 }
 Cpu64RunResult Cpu64::run_at(
-    std::uint64_t ticks, std::uint64_t execution_origin)
+    std::uint64_t ticks, std::uint64_t execution_origin, std::uint64_t prior_slice_ticks)
 {
+    prior_slice_ticks_ = prior_slice_ticks;
     return impl_->execute(ticks, false, execution_origin);
 }
 Cpu64RunResult Cpu64::step()
 {
+    prior_slice_ticks_ = 0;
     return impl_->execute(1, true, execution_clock_ticks());
 }
 void Cpu64::clear_cache() { impl_->clear_cache(); }

@@ -1017,6 +1017,18 @@ namespace {
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
         }
 #endif
+        bool finish_commands() override
+        {
+            // lease_texture can run on the session thread. Do not hold the
+            // metadata lock during a device wait on the dedicated FIFO.
+            Binding binding { *this };
+            if (!binding)
+                return false;
+            glFinish();
+            draws_since_flush_ = 0;
+            return glGetError() == GL_NO_ERROR;
+        }
+
         GlesDeferredDrawStatus draw_deferred_cpu(const DisplayFrame& frame,
             GlesRenderTargetKey key, const GlesProgramDraw& draw, std::uint32_t mode,
             const GlesRasterState& state, std::uint64_t previous_sequence,
@@ -1095,7 +1107,8 @@ namespace {
             collect_exports();
             const auto program = programs_.find(draw.program);
             const bool is_clear = deferred && draw.clear_argb.has_value();
-            const bool full_clear = is_clear && !state.scissor_enabled;
+            const bool full_clear = is_clear && !state.scissor_enabled &&
+                std::ranges::all_of(state.color_mask, [](bool bit) { return bit; });
             if ((!is_clear && (program == programs_.end() || !draw.state)) ||
                 (!frame.pixels.empty() &&
                     frame.pixels.size() !=
@@ -1306,6 +1319,17 @@ namespace {
                     *deferred = GlesDeferredDrawStatus::Drawn;
                 }
             };
+            if (!full_clear && !resident && !frame.pixels.empty()) {
+                const auto* pixels =
+                    upload_pixels(frame.pixels, rgba_, frame.width,
+                        frame.height, !state.render_target_inverted_vertical);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, target.color);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                    static_cast<GLsizei>(frame.width),
+                    static_cast<GLsizei>(frame.height), texture_format_,
+                    GL_UNSIGNED_BYTE, pixels);
+            }
             if (is_clear) {
                 const auto argb = *draw.clear_argb;
                 const auto channel = [argb](unsigned shift) {
@@ -1317,24 +1341,14 @@ namespace {
                     const auto& box = state.scissor_box;
                     glScissor(box[0], box[1], box[2], box[3]);
                 }
-                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                const auto& mask = state.color_mask;
+                glColorMask(mask[0], mask[1], mask[2], mask[3]);
                 glClearColor(channel(16), channel(8), channel(0), channel(24));
                 glClear(GL_COLOR_BUFFER_BIT);
                 if (glGetError() != GL_NO_ERROR)
                     return false;
                 complete();
                 return true;
-            }
-            if (!resident && !frame.pixels.empty()) {
-                const auto* pixels =
-                    upload_pixels(frame.pixels, rgba_, frame.width,
-                        frame.height, !state.render_target_inverted_vertical);
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, target.color);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-                    static_cast<GLsizei>(frame.width),
-                    static_cast<GLsizei>(frame.height), texture_format_,
-                    GL_UNSIGNED_BYTE, pixels);
             }
             DrawBuffers outputs { es3_, target };
             if (draw.primary_slot || !draw.color_outputs.empty()) {

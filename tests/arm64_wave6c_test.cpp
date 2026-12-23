@@ -540,6 +540,76 @@ static void check_slice_boundaries()
             return Cpu64RunResult { Halt::UserDefined1, 3, 0x80, {}, {} };
         }, [&](unsigned svc) { ++calls; return svc == 0x80; });
     assert(result.ticks == 6 && runs == 2 && calls == 1);
+    static_assert(arm64_run_quantum(false) == 16'384);
+    static_assert(arm64_run_quantum(true) > arm64_poll_quantum);
+    using Guard = Arm64GuardExit;
+    const auto test_guard = [](bool wake, bool stop, bool waiter, bool changed, bool preempt, bool expired) {
+        return arm64_slice_guard(wake, stop, waiter, changed,
+            [&] { return preempt; }, [&] { return expired; });
+    };
+    assert(test_guard(true, true, true, true, true, true) == Guard::Wake);
+    assert(test_guard(false, true, true, true, true, true) == Guard::Stop);
+    assert(test_guard(false, false, true, true, true, true) == Guard::Graphics);
+    assert(test_guard(false, false, false, true, true, true) == Guard::Preemption);
+    assert(test_guard(false, false, true, false, false, true) == Guard::Deadline);
+    assert(test_guard(false, false, false, true, false, false) == Guard::None);
+    for (const auto limit : { arm64_run_quantum(false), arm64_run_quantum(true),
+             2 * arm64_poll_quantum + 7 }) {
+        std::uint64_t consumed = 0;
+        unsigned polls = 0;
+        const auto batched = run_arm64_slice(limit, 17,
+            [&](auto budget, auto origin) {
+                assert(origin == 17 + consumed && budget <= arm64_poll_quantum);
+                consumed += budget;
+                return Cpu64RunResult { Halt {}, budget, {}, {}, {} };
+            }, [](auto) { std::abort(); return false; }, [&] { ++polls; return true; });
+        assert(batched.ticks == limit && consumed == limit && polls == (limit - 1) / arm64_poll_quantum);
+    }
+    {
+        unsigned polls = 0;
+        const auto overshoot = run_arm64_slice(3 * arm64_poll_quantum, 0,
+            [&](auto budget, auto) {
+                assert(budget == arm64_poll_quantum - (polls ? 7 : 0));
+                return Cpu64RunResult { Halt {}, budget + (polls ? 0U : 7U), {}, {}, {} };
+            }, [](auto) { return false; }, [&] { return ++polls < 2; });
+        assert(polls == 2 && overshoot.ticks == 2 * arm64_poll_quantum);
+    }
+    for (bool trap_on_boundary : { false, true }) {
+        unsigned polls = 0, handled = 0;
+        std::uint64_t consumed = 0;
+        const auto mixed = run_arm64_slice(arm64_run_quantum(true), 9,
+            [&](auto budget, auto origin) {
+                assert(origin == consumed + 9);
+                assert(budget == arm64_poll_quantum - consumed % arm64_poll_quantum);
+                const bool trap = budget > 4096 || trap_on_boundary;
+                const auto cost = std::min<std::uint64_t>(4096, budget);
+                consumed += cost;
+                return trap ? Cpu64RunResult { Halt::UserDefined1, cost, 0x80, {}, {} }
+                            : Cpu64RunResult { Halt {}, cost, {}, {}, {} };
+            }, [&](auto) { ++handled; return true; }, [&] {
+                assert(consumed == arm64_poll_quantum * ++polls);
+                return polls < 2;
+            });
+        assert(polls == 2 && mixed.ticks == 2 * arm64_poll_quantum);
+        assert(mixed.stop.svc.has_value() == trap_on_boundary);
+        assert(handled == (trap_on_boundary ? 7U : 6U));
+    }
+    for (unsigned i = 0; i < 5; ++i) {
+        Cpu64RunResult stop { Halt {}, arm64_poll_quantum, {}, {}, {} };
+        if (i == 0) stop.reason = Halt::UserDefined2;
+        if (i == 1) --stop.ticks_consumed;
+        if (i == 2) stop.fault.emplace();
+        if (i == 3) stop.exception.emplace();
+        unsigned checks = 0;
+        const auto stopped = run_arm64_slice(arm64_run_quantum(true), 0, [&](auto, auto) { return stop; },
+            [](auto) { return false; }, [&] { ++checks; return false; });
+        assert(stopped.ticks == stop.ticks_consumed && checks == (i == 4));
+    }
+    calls = 0;
+    const auto leaves = run_arm64_slice(arm64_run_quantum(true), 0, [](auto, auto) {
+        return Cpu64RunResult { Halt::UserDefined1, 1, 0x80, {}, {} };
+    }, [&](auto) { return calls++ < maximum_slice_local_calls; });
+    assert(leaves.ticks == maximum_slice_local_calls + 1 && calls == leaves.ticks && calls > 32);
     for (unsigned i = 0; i < 5; ++i) {
         Cpu64RunResult stop { Halt::UserDefined1, 1, 0x80, {}, {} };
         if (i == 0) stop.reason |= Halt::MemoryAbort;

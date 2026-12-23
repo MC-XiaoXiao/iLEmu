@@ -663,6 +663,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
 
             bool clear(float depth) override { return renderer.clear_depth24(*this, depth); }
+            bool clear_region(float depth, HostRectangle area) override
+            {
+                const std::lock_guard lock { renderer.mutex_ };
+                if (!partial.depth) {
+                    auto plane = make_reference_depth24(image.width, image.height);
+                    if (!plane || (uniform_depth && !plane->clear(*uniform_depth)))
+                        return false;
+                    partial.depth = std::move(plane);
+                }
+                return partial.depth->clear_region(depth, area);
+            }
             std::optional<float> read(std::uint32_t x, std::uint32_t y) override
             {
                 return renderer.read_depth24(*this, x, y);
@@ -670,6 +681,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             bool clear_stencil(std::uint8_t value, std::uint8_t mask) override
             {
                 return renderer.clear_stencil8(*this, value, mask);
+            }
+            bool clear_stencil_region(std::uint8_t value, std::uint8_t mask, HostRectangle area) override
+            {
+                const std::lock_guard lock { renderer.mutex_ };
+                if (!partial.stencil) {
+                    auto plane = make_reference_stencil8(image.width, image.height);
+                    if (!plane || (uniform_stencil && !plane->clear_stencil(*uniform_stencil, 0xff)))
+                        return false;
+                    partial.stencil = std::move(plane);
+                }
+                return partial.stencil->clear_stencil_region(value, mask, area);
             }
             std::optional<std::uint8_t> read_stencil(std::uint32_t x, std::uint32_t y) override
             {
@@ -681,7 +703,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const DepthStencilFormat format;
             Image image;
             VkImageLayout layout { VK_IMAGE_LAYOUT_UNDEFINED };
-            bool depth_initialized { };
+            // These standalone transfer images have only clear/read clients.
+            // A partial clear promotes just that plane to per-sample storage
+            // until the next complete overwrite. Packed planes stay independent.
+            GlesDepthStencilAttachment partial;
+            std::optional<float> uniform_depth;
             std::optional<std::uint8_t> uniform_stencil;
         };
 
@@ -3877,8 +3903,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // both the depth comparison and the write.
             auto& slot = clear_depth_stencil(attachment, VK_IMAGE_ASPECT_DEPTH_BIT,
                 { GlesDepth24Attachment::normalized(*sample), 0 });
-            attachment.depth_initialized = true;
             wait_for_slot(slot);
+            attachment.uniform_depth = GlesDepth24Attachment::normalized(*sample);
+            attachment.partial.depth.reset();
             return true;
         } catch (const std::exception&) {
             last_failure_reason_.store(
@@ -3894,15 +3921,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return true;
         const std::lock_guard lock { mutex_ };
         try {
-            // This path writes whole-attachment clears only, so every existing
-            // stencil sample has the last submitted value. Any future partial
-            // or fragment writes need a per-sample GPU mask operation.
+            if (attachment.partial.stencil && mask != 0xff)
+                return attachment.partial.stencil->clear_stencil(value, mask);
             const auto uniform = static_cast<std::uint8_t>(
                 (attachment.uniform_stencil.value_or(0) & ~mask) | (value & mask));
             auto& slot = clear_depth_stencil(attachment, VK_IMAGE_ASPECT_STENCIL_BIT,
                 { 0.0F, uniform });
-            attachment.uniform_stencil = uniform;
             wait_for_slot(slot);
+            attachment.uniform_stencil = uniform;
+            attachment.partial.stencil.reset();
             return true;
         } catch (const std::exception&) {
             last_failure_reason_.store(
@@ -3915,7 +3942,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         DepthStencil& attachment, std::uint32_t x, std::uint32_t y)
     {
         const std::lock_guard lock { mutex_ };
-        if (!attachment.depth_initialized)
+        if (attachment.partial.depth)
+            return attachment.partial.depth->read(x, y);
+        if (!attachment.uniform_depth)
             return std::nullopt;
         const auto word = read_depth_stencil(attachment, VK_IMAGE_ASPECT_DEPTH_BIT, x, y);
         if (!word)
@@ -3931,6 +3960,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         DepthStencil& attachment, std::uint32_t x, std::uint32_t y)
     {
         const std::lock_guard lock { mutex_ };
+        if (attachment.partial.stencil)
+            return attachment.partial.stencil->read_stencil(x, y);
         if (!attachment.uniform_stencil)
             return std::nullopt;
         const auto word = read_depth_stencil(attachment, VK_IMAGE_ASPECT_STENCIL_BIT, x, y);

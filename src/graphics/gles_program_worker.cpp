@@ -1213,6 +1213,24 @@ void GlesProgramWorker::complete_initialization(Initialization result)
 
 bool GlesProgramWorker::initialized() const { return state_->initialized; }
 
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_completion(
+    const GlesProgramWorker* worker, std::shared_ptr<GlesRenderer> fixed,
+    std::vector<std::shared_ptr<const GlesWorkCompletion>> dependencies, bool prior_failure)
+{
+    auto backend = worker ? worker->state_->backend : nullptr;
+    auto executor = worker ? worker->state_->executor : shared_executor();
+    return executor->submit_host(0, [backend = std::move(backend), fixed = std::move(fixed),
+        dependencies = std::move(dependencies), prior_failure](DisplayFrame&) {
+        // A host draw ticket means commands were issued. Only the native
+        // boundaries prove completion, including a still-resident EGL batch.
+        const bool program_ok = !backend || !backend->renderer || backend->renderer->finish_commands();
+        auto encoder = fixed->create_command_encoder();
+        const bool fixed_ok = encoder && encoder->finish(PerfSubmitReason::GlesSync);
+        return program_ok && fixed_ok && !prior_failure &&
+            std::ranges::all_of(dependencies, &GlesWorkCompletion::succeeded);
+    });
+}
+
 bool GlesProgramWorker::supports_deferred_cpu_draws() const noexcept
 {
     // Initialization publishes the backend once before the serial core calls
@@ -1392,13 +1410,13 @@ std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_cpu_draw(const std::shared_ptr<const DisplayFrame>& frame,
     GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, const SurfaceStore& surfaces,
-    std::uint64_t previous_sequence)
+    std::uint64_t previous_sequence, std::size_t* payload_size)
 {
     if (!frame || frame->host_surface || frame->read_pixels || frame->presentation_lease)
         throw std::invalid_argument { "invalid retained GLES image" };
     std::size_t bytes {};
     return prepare_draw_impl(*frame, target, draw, mode, raster, issuer,
-        bytes, false, false, surfaces, nullptr, previous_sequence, frame);
+        payload_size ? *payload_size : bytes, false, false, surfaces, nullptr, previous_sequence, frame);
 }
 
 std::span<const std::uint32_t> GlesProgramWorker::cpu_draw_baseline(
@@ -1610,7 +1628,8 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
 }
 
 std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
-GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw)
+GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw,
+    bool require_drawn, const ReplacedAttachment* replacement)
 {
     if (draw->deferred)
         return draw->deferred;
@@ -1619,15 +1638,39 @@ GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>
         epoch == state_->epochs.end() || epoch->second != draw->epoch ||
         !draw->inputs_ready || !draw->packet->owned_cpu_input || draw->packet->shared_target)
         throw std::invalid_argument { "invalid deferred GLES draw" };
+    if (replacement && (!replacement->sequence || !draw->packet->draw.clear_argb ||
+            replacement->producer.state_->executor != state_->executor ||
+            replacement->producer.state_->backend == state_->backend))
+        throw std::invalid_argument { "invalid deferred GLES replacement" };
     const auto result = std::make_shared<GlesValueResult<GlesDeferredDrawStatus>>();
     result->completion = state_->executor->submit_host(0,
-        [backend = state_->backend, packet = draw->packet, result](DisplayFrame&) {
+        [backend = state_->backend, packet = draw->packet, result, require_drawn,
+            previous = replacement ? replacement->producer.state_->backend : nullptr,
+            key = replacement ? replacement->key : GlesRenderTargetKey {},
+            sequence = replacement ? replacement->sequence : 0](DisplayFrame&) {
+            if (packet->draw.clear_attachments) {
+                // No EGL mutation has occurred if a standalone plane fails.
+                result->value = GlesDeferredDrawStatus::Rejected;
+                if (!packet->draw.clear_attachments->execute())
+                    return false;
+                result->value = GlesDeferredDrawStatus::Failed;
+            }
             auto* renderer = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
             result->value = renderer ? renderer->draw_deferred_cpu(packet->input_frame(),
                 packet->target, packet->draw, packet->mode, packet->raster,
                 packet->previous_sequence, gles_executing_work_sequence())
                                     : GlesDeferredDrawStatus::Rejected;
-            return result->value != GlesDeferredDrawStatus::Failed;
+            // Only a committed overwrite retires the rollback image. Cleanup
+            // cannot change which renderer owns the authoritative pixels.
+            if (previous && result->value == GlesDeferredDrawStatus::Drawn && previous->deferred_cpu) {
+                try {
+                    static_cast<void>(previous->deferred_cpu->discard_deferred_cpu(key, sequence));
+                } catch (...) {
+                    // The stale attachment is no longer eligible for sampling.
+                }
+            }
+            return result->value == GlesDeferredDrawStatus::Drawn ||
+                (!require_drawn && result->value == GlesDeferredDrawStatus::Rejected);
         }, draw->bytes);
     if (!result->completion)
         return { };

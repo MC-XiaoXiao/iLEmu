@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <string>
 
 namespace ilemu {
 namespace {
@@ -445,7 +446,11 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
     // Optional operations are independent of each other and of the core
     // tables. Preserve request order even if a wrapper is absent or aliased.
     for (const auto name : extension_symbols) {
-        const auto slot = slot_for(name);
+        auto slot = slot_for(name);
+        if (!slot && (name == "_glFenceSync" || name == "_glIsSync" ||
+                name == "_glDeleteSync" || name == "_glClientWaitSync" ||
+                name == "_glWaitSync" || name == "_glGetSynciv"))
+            slot = slot_for(std::string(name) + "APPLE");
         if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end() ||
             std::ranges::find(host.programmable_slots, *slot) != host.programmable_slots.end() ||
             std::ranges::find(host.extension_slots, slot) != host.extension_slots.end())

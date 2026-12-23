@@ -212,8 +212,11 @@ private:
     };
     [[nodiscard]] std::uint64_t executable_generation_locked() const noexcept;
     static constexpr std::size_t change_capacity = 64;
+    // Code history can span many loader writes between two CPU observations.
+    // The much hotter read/write PTE journals have independent eviction costs.
+    static constexpr std::size_t code_change_capacity = 512;
     struct ExecutableRanges {
-        std::array<ExecutableRange, change_capacity> ranges;
+        std::array<ExecutableRange, code_change_capacity> ranges;
         std::size_t count {};
     };
     [[nodiscard]] std::optional<ExecutableRanges> executable_ranges_since_locked(
@@ -318,9 +321,9 @@ private:
         // vfork facades share the whole map and serialize metadata/bytes here.
         std::unique_ptr<std::mutex> vfork_mutex;
         bool has_shared_executable_pages {};
-        // Only the tail can be extended, and only until a CPU observes it.
-        bool executable_change_open {};
-        std::array<ExecutableChange, change_capacity> executable_changes {};
+        // No CPU has observed any intermediate endpoint of this suffix.
+        std::size_t open_code_changes {};
+        std::array<ExecutableChange, code_change_capacity> executable_changes {};
         std::size_t change_head {};
         std::size_t change_count {};
         std::atomic<std::uint64_t> executable_generation { 1 };

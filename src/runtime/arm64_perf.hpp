@@ -65,6 +65,8 @@ struct Arm64PerfDetail {
     std::array<Hle, 32> hle {};
     Calls other {};
     std::uint64_t no_svc {}, gl_exits {}, limit_exits {}, guard_exits {};
+    std::uint64_t guard_wake {}, guard_stop {}, guard_graphics {}, guard_preemption {}, guard_deadline {};
+    std::uint64_t budget_continuations {}, budget_guard_exits {}, budget_yields {}, hle_declines {};
     std::uint64_t shared_clears {};
 
     void syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local);

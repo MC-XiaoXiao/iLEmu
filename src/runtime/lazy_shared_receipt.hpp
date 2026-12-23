@@ -22,8 +22,10 @@ struct LazySharedDrawReceipt {
     [[nodiscard]] Status settle()
     {
         const auto& completion = *ticket->completion;
+        // A pipelined rejection has no CPU retry and fails its fence. It
+        // still leaves the preceding native attachment intact for readback.
         if (!completion.succeeded())
-            return Status::Failed;
+            return ticket->value == Status::Rejected ? Status::Rejected : Status::Failed;
         const auto status = ticket->value;
         if (status == Status::Drawn)
             std::call_once(seed_published_, [&] { ++*seed; });

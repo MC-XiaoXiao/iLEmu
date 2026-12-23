@@ -32,6 +32,7 @@ private:
     friend class Cpu64;
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t prior_slice_ticks_ {};
 };
 
 // The N51 A7 architecture counter has a fixed 24 MHz clock.
@@ -96,6 +97,8 @@ public:
     void set_counter_source(std::function<std::uint64_t()> source);
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept;
     [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept;
+    // Uncharged execution visible to resource queries during this slice.
+    [[nodiscard]] std::uint64_t pending_slice_ticks() const noexcept;
     [[nodiscard]] std::uint32_t counter_frequency() const noexcept;
     [[nodiscard]] std::uint32_t execution_frequency() const noexcept;
     [[nodiscard]] std::uint64_t execution_clock_ticks() const noexcept;
@@ -105,7 +108,7 @@ public:
     // Logical CPUs in a serial host round share its start time. Execution
     // adds ticks to that origin, while the exposed clock stays monotonic.
     [[nodiscard]] Cpu64RunResult run_at(
-        std::uint64_t ticks, std::uint64_t execution_origin);
+        std::uint64_t ticks, std::uint64_t execution_origin, std::uint64_t prior_slice_ticks = 0);
     [[nodiscard]] Cpu64RunResult step();
     void clear_cache();
     void invalidate_cache_range(std::uint64_t address, std::size_t length);
@@ -122,6 +125,7 @@ public:
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t prior_slice_ticks_ {};
 };
 
 } // namespace ilemu

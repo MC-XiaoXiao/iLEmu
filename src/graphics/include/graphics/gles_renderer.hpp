@@ -53,6 +53,7 @@ public:
 
     virtual ~GlesDepth24Attachment() = default;
     [[nodiscard]] virtual bool clear(float depth) = 0;
+    [[nodiscard]] virtual bool clear_region(float, HostRectangle) { return false; }
     [[nodiscard]] virtual std::optional<float> read(std::uint32_t x, std::uint32_t y) = 0;
 };
 
@@ -60,6 +61,10 @@ class GlesStencil8Attachment {
 public:
     virtual ~GlesStencil8Attachment() = default;
     [[nodiscard]] virtual bool clear_stencil(std::uint8_t value, std::uint8_t mask) = 0;
+    [[nodiscard]] virtual bool clear_stencil_region(std::uint8_t, std::uint8_t, HostRectangle)
+    {
+        return false;
+    }
     [[nodiscard]] virtual std::optional<std::uint8_t> read_stencil(
         std::uint32_t x, std::uint32_t y) = 0;
 };
@@ -68,6 +73,20 @@ struct GlesDepthStencilAttachment {
     std::shared_ptr<GlesDepth24Attachment> depth;
     std::shared_ptr<GlesStencil8Attachment> stencil;
 };
+
+// Standalone attachment operations, captured before dispatch. The rectangle
+// is already clipped and transformed to the attachment's host row order.
+struct GlesAttachmentClear : GlesDepthStencilAttachment {
+    std::optional<HostRectangle> region;
+    float depth_value {};
+    std::uint8_t stencil_value {}, stencil_mask {};
+    [[nodiscard]] bool execute() const;
+};
+
+[[nodiscard]] std::shared_ptr<GlesDepth24Attachment> make_reference_depth24(
+    std::uint32_t width, std::uint32_t height);
+[[nodiscard]] std::shared_ptr<GlesStencil8Attachment> make_reference_stencil8(
+    std::uint32_t width, std::uint32_t height);
 
 // Host-side renderer boundary for the guest GLES state model. Backends consume
 // already decoded GLES vertices and fixed-function state; they do not depend on
