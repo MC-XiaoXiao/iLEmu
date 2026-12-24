@@ -1024,9 +1024,11 @@ namespace {
             Binding binding { *this };
             if (!binding)
                 return false;
+            // glFlush() has no defined GLES error conditions; avoid a per-flush
+            // glGetError() driver sync on the dedicated render thread.
             glFlush();
             draws_since_flush_ = 0;
-            return glGetError() == GL_NO_ERROR;
+            return true;
         }
 
         bool finish_commands() override

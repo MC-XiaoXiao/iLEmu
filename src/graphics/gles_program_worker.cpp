@@ -39,7 +39,7 @@ struct GlesWorkResult::Credits {
 
 namespace {
     using Credits = GlesWorkResult::Credits;
-    constexpr std::size_t command_limit = 64;
+    constexpr std::size_t command_limit = 128;
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
     std::atomic_uint64_t completion_generation { 1 };
@@ -825,7 +825,8 @@ namespace {
     // the bounded queued/running set; neither can grow without a fixed limit.
     std::size_t payload_bytes(const DisplayFrame& frame,
         const GlesProgramDraw& draw, const GlesRasterState& raster,
-        bool read_target, const UniformSnapshot* cached, std::size_t& uniform_bytes)
+        bool read_target, bool private_target, const UniformSnapshot* cached,
+        std::size_t& uniform_bytes)
     {
         std::size_t bytes = sizeof(DrawPacket);
         const auto add = [&](std::size_t size, std::size_t count = 1) {
@@ -842,9 +843,15 @@ namespace {
                 throw std::length_error {
                     "GLES target readback exceeds 64 MiB"
                 };
-            add(sizeof(std::uint32_t), std::max(frame.pixels.size(),
-                                           static_cast<std::size_t>(pixels)));
-            add(sizeof(std::uint32_t), static_cast<std::size_t>(pixels));
+            // Private FIFO targets retain zero output pixels on CPU (result_bytes=0)
+            // and execute serially on the worker, so only charge actual input pixels.
+            if (private_target) {
+                add(sizeof(std::uint32_t), frame.pixels.size());
+            } else {
+                add(sizeof(std::uint32_t), std::max(frame.pixels.size(),
+                                               static_cast<std::size_t>(pixels)));
+                add(sizeof(std::uint32_t), static_cast<std::size_t>(pixels));
+            }
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
@@ -1576,7 +1583,7 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     auto* cached = draw.cache_uniforms && draw.state
         ? &state_->uniform_cache[draw.program % state_->uniform_cache.size()] : nullptr;
     std::size_t uniform_bytes {};
-    bytes = payload_bytes(frame, draw, raster, read_target, cached, uniform_bytes);
+    bytes = payload_bytes(frame, draw, raster, read_target, native_target, cached, uniform_bytes);
     auto credit = state_->executor->reserve_preparation(bytes);
     if (!credit)
         return { };

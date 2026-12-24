@@ -1760,18 +1760,18 @@ struct Arm64HostGlesSamplingCheck {
         // A full private queue must retry only the unadmitted command.
         std::promise<void> capacity;
         blocker = block(capacity);
-        for (unsigned n = 0; n < 12; ++n)
+        for (unsigned n = 0; n < 32; ++n)
             clear(100 + n);
-        context.color = 112;
+        context.color = 132;
         dispatch(Gl::Clear);
-        require(gles.has_pending_host_call() && group.pending_private_draws.size() == 12 &&
+        require(gles.has_pending_host_call() && group.pending_private_draws.size() == 32 &&
                 gles.complete_host_calls().empty(), "private clear exceeded its credit limit");
         capacity.set_value();
         await(blocker);
         complete(Gl::Clear);
         flush_and_wait();
         require(group.pending_private_draws.empty() && !context.error->load() &&
-                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels.front() == 112,
+                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels.front() == 132,
             "private admission retry lost the last clear or leaked a ticket");
 
         std::promise<void> first_draw;
@@ -1830,7 +1830,7 @@ struct Arm64HostGlesSamplingCheck {
         color(0.0F);
         context.vertices[1].enabled = true;
         require(memory.write32(base + 192, 0x08070605), "replace client array");
-        for (unsigned n = 3; n < 12; ++n)
+        for (unsigned n = 3; n < 32; ++n)
             draw(20);
         auto through_batch = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; });
         std::promise<void> admitted;
@@ -1851,7 +1851,7 @@ struct Arm64HostGlesSamplingCheck {
         stall_admitted.reset();
         flush_and_wait();
         const auto& inputs = DeferredRenderer::inputs;
-        require(!context.error->load() && inputs.size() == 13 &&
+        require(!context.error->load() && inputs.size() == 33 &&
                 inputs[0].snapshot == inputs[1].snapshot && inputs[1].snapshot != inputs[2].snapshot &&
                 inputs[0].color.at(0) == 1 && std::signbit(inputs[2].color.at(0)) &&
                 !std::signbit(inputs[3].color.at(0)), "uniform snapshots were stale or aliased");
@@ -2340,7 +2340,7 @@ struct Arm64HostGlesSamplingCheck {
         std::promise<void> delayed, delayed_last;
         blocker = block(delayed);
         clear(0xff111111);
-        for (unsigned n = 0; n < 11; ++n)
+        for (unsigned n = 0; n < 31; ++n)
             draw(17);
         require(arm64_perf_detail->draw_confirmation_waits == confirmation_waits,
             "clear-first pipeline waited for confirmation");
@@ -2356,14 +2356,14 @@ struct Arm64HostGlesSamplingCheck {
         const auto reader = source->storage->last_sample.lock();
         require(reader && !reader->ready() && !stall_admitted->ready() && pending() &&
                 arm64_perf_detail->draw_deferred == deferred_before_retry + 1 &&
-                seed->load() == first_seed + 12 && surface.pixel_generation() == source_version,
+                seed->load() == first_seed + 32 && surface.pixel_generation() == source_version,
             "deferred retry completed early or waited past admission");
         delayed_last.set_value();
         await(stall_admitted);
         stall_admitted.reset();
         through_batch.reset();
         flush_and_wait();
-        require(reader->succeeded() && seed->load() == first_seed + 13 && pending() &&
+        require(reader->succeeded() && seed->load() == first_seed + 33 && pending() &&
                 SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t> {
                     0xff123456, 0xff111111, 0xff111111, 0xff111111 } && !context.error->load(),
             "deferred pressure lost a draw, published early or dropped the sampler");
@@ -2582,7 +2582,7 @@ struct Arm64HostGlesSamplingCheck {
         init.reset();
         blocker.reset();
         later.reset();
-        // Hold all 64 result credits, then release them separately from the
+        // Hold all 128 result credits, then release them separately from the
         // worker. Neither path may spin, consume a sync name or set GL errors.
         for (auto op : { Gl::FenceSync, Gl::Clear }) {
             std::promise<void> pressure;
@@ -2590,7 +2590,7 @@ struct Arm64HostGlesSamplingCheck {
             jobs.push_back(block(pressure));
             while (auto job = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }))
                 jobs.push_back(std::move(job));
-            require(jobs.size() == 64, "executor result credits leaked before saturation");
+            require(jobs.size() == 128, "executor result credits leaked before saturation");
             const auto next = gles.next_sync_name_;
             context.color = 0xff445566;
             cpu.x[1] = op == Gl::Clear ? color_buffer_bit : 0x9117;
@@ -2871,9 +2871,9 @@ struct Arm64HostGlesSamplingCheck {
                 texture->storage = peer.make_storage(2, 2, surface_pixel_format_bgra);
                 std::promise<void> first, entered, last;
                 blocker = block(first);
-                for (unsigned i = 0; i != 12; ++i)
+                for (unsigned i = 0; i != 32; ++i)
                     call(peer.gateway_, color_buffer_bit);
-                require(owner.pending_private_draws.size() == 12 && !bridge.has_pending_host_call(),
+                require(owner.pending_private_draws.size() == 32 && !bridge.has_pending_host_call(),
                     "PID 2 did not own all private credits");
                 fb.color_texture = source;
                 cpu.x[1] = color_buffer_bit;
@@ -2975,7 +2975,7 @@ struct Arm64HostGlesSamplingCheck {
         flush_and_wait();
         {
             std::vector<std::shared_ptr<GlesWorkResult>> held;
-            for (unsigned i = 0; i < 64; ++i) {
+            for (unsigned i = 0; i < 128; ++i) {
                 held.push_back(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
                 await(held.back());
             }
@@ -3910,9 +3910,9 @@ struct Arm64HostGlesSamplingCheck {
         immediate(Gl::FenceSync);
         const auto fence = cpu.x[0];
         require(fence != 0, "private fence admission failed");
-        for (unsigned pass = 1; pass < 12; ++pass)
+        for (unsigned pass = 1; pass < 32; ++pass)
             immediate_draw(18);
-        require(group.pending_private_draws.size() == 12, "private pipeline did not fill");
+        require(group.pending_private_draws.size() == 32, "private pipeline did not fill");
         cpu.x[1] = fence;
         cpu.x[2] = cpu.x[3] = 0;
         immediate(Gl::ClientWaitSync);
@@ -3926,9 +3926,9 @@ struct Arm64HostGlesSamplingCheck {
         require(memory.read32(base + 128) == 0x9118, "pending fence reported signaled");
         release.set_value();
         await(blocker);
-        for (unsigned pass = 12; pass < 80; ++pass) {
+        for (unsigned pass = 32; pass < 80; ++pass) {
             draw(18);
-            require(group.pending_private_draws.size() <= 12, "private ticket limit exceeded");
+            require(group.pending_private_draws.size() <= 32, "private ticket limit exceeded");
         }
         context.texture_units.back()[0].reset();
         require(group.programs.create_shader(vertex_shader, 70) == 70 &&

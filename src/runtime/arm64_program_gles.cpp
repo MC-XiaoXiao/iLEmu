@@ -30,10 +30,10 @@
 namespace ilemu::runtime_detail {
 namespace {
     using namespace gles_abi;
-    // Leave at least half of the ordinary 64-command FIFO for barriers,
-    // readbacks and other tasks. The independent byte caps still apply.
-    constexpr unsigned private_limit = 12, deferred_limit = 20, batch_limit = 12;
-    static_assert(batch_limit <= deferred_limit && private_limit + deferred_limit <= 32);
+    // Leave at least 48 slots of the 128-command FIFO for barriers,
+    // readbacks, flushes and other tasks. Independent byte caps still apply.
+    constexpr unsigned private_limit = 32, deferred_limit = 48, batch_limit = 32;
+    static_assert(batch_limit <= deferred_limit && private_limit + deferred_limit <= 80);
     std::atomic<unsigned> active_private {}, active_deferred {};
 
     bool reserve_ticket(std::atomic<unsigned>& count, unsigned limit)
@@ -1188,7 +1188,10 @@ struct Arm64HostGles::LazySharedBatch {
         const std::shared_ptr<GlesProgramWorker>& producer, const Context* producer_context,
         std::shared_ptr<const DisplayFrame> cpu_baseline, SurfacePublicationGate* backing_gate)
         : storage(destination), worker_owner(producer), context(producer_context),
-          baseline(std::move(cpu_baseline)), gate(backing_gate),
+          baseline(std::move(cpu_baseline)),
+          empty_baseline(std::make_shared<DisplayFrame>(
+              DisplayFrame { destination->width, destination->height, 0U, {} })),
+          gate(backing_gate),
           inverted(destination->inverted_vertical), context_id(producer_context->id), error(producer_context->error)
     {
     }
@@ -1197,6 +1200,7 @@ struct Arm64HostGles::LazySharedBatch {
     std::shared_ptr<GlesProgramWorker> worker_owner;
     const Context* context;
     std::shared_ptr<const DisplayFrame> baseline;
+    std::shared_ptr<const DisplayFrame> empty_baseline;
     SurfacePublicationGate* gate;
     const bool inverted;
     std::optional<std::uint64_t> cpu_generation;
@@ -2515,7 +2519,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         // No dependent draw should inherit a rejected sequence as a version.
         if (current && !current->published.load(std::memory_order_acquire) &&
             (current->healthy() || !current->settle_ready())) {
-            lazy_baseline = current->baseline;
+            // Once confirmed (or clear-started), subsequent draws reuse the
+            // resident EGL target and need only dimensions so they do not
+            // recharge the full baseline pixels against the 64 MiB cap.
+            lazy_baseline = current->confirmed.load(std::memory_order_acquire) || !current->shader_bootstrap
+                ? current->empty_baseline
+                : current->baseline;
             lazy_previous = current->last_sequence;
             lazy_batch = std::move(current);
         }
@@ -2535,9 +2544,17 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 lazy_previous = lazy_shared_resident::published_sequence(
                     { target, group.worker, &context, gate, tracker->publication(),
                         target->inverted_vertical }, surface_generation);
-                if (lazy_previous)
-                    lazy_baseline = std::make_shared<DisplayFrame>(
-                        DisplayFrame { target->width, target->height, 0U, {} });
+                if (lazy_previous) {
+                    // Reuse the zero-copy cached published frame when available
+                    // so the first shader draw of a frame can pipeline without a
+                    // confirmation wait while EGL still skips upload if resident.
+                    lazy_baseline = SurfaceStore::find_published_argb_frame(shared, *surface_generation);
+                    if (!lazy_baseline || lazy_baseline->width != target->width ||
+                        lazy_baseline->height != target->height) {
+                        lazy_baseline = std::make_shared<DisplayFrame>(
+                            DisplayFrame { target->width, target->height, 0U, {} });
+                    }
+                }
             }
         }
         if (!lazy_baseline) {
