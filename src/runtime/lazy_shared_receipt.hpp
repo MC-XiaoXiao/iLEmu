@@ -22,19 +22,19 @@ struct LazySharedDrawReceipt {
     [[nodiscard]] Status settle()
     {
         const auto& completion = *ticket->completion;
-        // A pipelined rejection has no CPU retry and fails its fence. It
-        // still leaves the preceding native attachment intact for readback.
+        // A final rejection leaves the last committed image intact. A FIFO
+        // retry that succeeded has its own CPU image and earns one seed.
         if (!completion.succeeded())
             return ticket->value == Status::Rejected ? Status::Rejected : Status::Failed;
         const auto status = ticket->value;
-        if (status == Status::Drawn)
+        if (status == Status::Drawn || status == Status::CpuDrawn)
             std::call_once(seed_published_, [&] { ++*seed; });
         return status;
     }
 
     [[nodiscard]] std::uint64_t sequence(Status status) const
     {
-        return status == Status::Drawn ? ticket->completion->sequence() : prior_sequence;
+        return (status == Status::Drawn || status == Status::CpuDrawn) ? ticket->completion->sequence() : prior_sequence;
     }
 
 private:

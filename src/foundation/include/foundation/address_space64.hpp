@@ -199,6 +199,7 @@ private:
     friend class Cpu64Memory;
     void revoke_immutable_code_locked(std::uint64_t start, std::uint64_t end);
     friend struct AddressSpace64CacheCheck;
+    friend struct Arm64MultiplyLeaf;
 
     struct ExecutableRange {
         std::uint64_t start;

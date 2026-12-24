@@ -583,6 +583,8 @@ namespace {
     void Arm64Session::wake_threads(std::chrono::steady_clock::time_point now, bool coalesce,
         std::optional<XnuThreadId> preferred)
     {
+        // The scheduler timestamp can precede advance_device_time(). Start
+        // profiling here so that work stays in the caller's phase.
         const Arm64Timer poll { Arm64Phase::Poll };
         const auto device_now = realtime_pacer_
             ? shared_->clock.observe_counter(realtime_pacer_->device_time_at(now))

@@ -200,6 +200,7 @@ public:
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
     virtual void use_dedicated_thread() { }
+    [[nodiscard]] virtual bool flush_commands() { return true; }
     // Complete prior native work without materializing any attachment.
     // Synchronous renderers have no outstanding device work.
     [[nodiscard]] virtual bool finish_commands() { return true; }
@@ -225,7 +226,7 @@ public:
 
 // Rejection happens before driver or target mutation. Failure can mean the
 // driver modified the attachment before reporting an error.
-enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn };
+enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn, CpuDrawn };
 
 // Optional EGL capability. Both calls execute on the render FIFO. Readback
 // returns a CPU-oriented bounding rectangle containing every deferred draw.
@@ -485,6 +486,8 @@ public:
         const std::shared_ptr<PreparedDraw>& draw) const;
     // Null means retry admission; an accepted prepared draw always returns its
     // same ticket on repeated observation, never publishes a second command.
+    [[nodiscard]] bool needs_flush() const;
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_flush();
     enum class DrawOutput { Target, CpuFrame };
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
         const std::shared_ptr<PreparedDraw>& draw,
@@ -498,7 +501,7 @@ public:
     };
     [[nodiscard]] std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
     enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw, bool require_drawn = false,
-        const ReplacedAttachment* replacement = nullptr);
+        const ReplacedAttachment* replacement = nullptr, bool bootstrap = false);
     [[nodiscard]] bool sampled_by(const GlesProgramDraw& draw) const;
     [[nodiscard]] bool sample_deferred(GlesProgramDraw& draw, std::size_t unit,
         GlesSamplerState sampler, const GlesProgramWorker& producer,

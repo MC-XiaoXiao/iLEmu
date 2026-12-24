@@ -460,7 +460,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         if (std::ranges::any_of(group.pending_private_draws,
                 [&](const auto& entry) { return entry.context_id == context->first; }))
             return false;
-        if (has_pending_deferred_draw(local))
+        if (!local.program_flushes.empty() || has_pending_deferred_draw(local))
             return false;
         cpu.x[0] = local.error->take();
         break;
@@ -686,7 +686,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                             operation == Gl::TexSubImage2D || operation == Gl::ReadPixels ||
                             operation == Gl::DeleteTextures || operation == Gl::DeleteRenderbuffers ||
                             operation == Gl::RenderbufferStorage || operation == Gl::FinishObjectApple ||
-                            operation == Gl::Flush || operation == Gl::Finish) &&
+                            operation == Gl::Finish) &&
                         wait_before_cpu_access(current, thread)) {
                         cpu.pc = pc;
                         return true;
@@ -716,24 +716,15 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                             return true;
                         }
                     }
-                    const bool publication_barrier = operation == Gl::Finish;
+                    // Flush queues native submission below. Only observers wait
+                    // for the preceding FIFO work and consume its errors.
                     if ((operation == Gl::Flush || operation == Gl::GetError) &&
-                        settle_pending_deferred_flush(context->second, thread)) {
+                        settle_pending_deferred_flush(current, thread, operation == Gl::GetError)) {
                         cpu.pc = pc;
                         return true;
                     }
-                    // Flush reports prior failures without consuming a healthy
-                    // CPU publication. Cross-context samplers fence the producer.
-                    if ((publication_barrier || operation == Gl::Flush) &&
-                        !publish_context(context->second, /*failed_only=*/operation == Gl::Flush)) {
+                    if (operation == Gl::Finish && !publish_context(current))
                         record_gpu_failure(current);
-                        // Finish must still wait for independent device work.
-                        if (operation == Gl::Flush) {
-                            cpu.x[0] = 0;
-                            cpu.pc = cpu.x[30];
-                            return true;
-                        }
-                    }
                     if ((operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) ||
                         operation == Gl::WaitSync || operation == Gl::Finish) {
                         const bool parked = sync_gles(memory, cpu, context->second, operation, thread);
@@ -2011,6 +2002,15 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     if (operation == Gl::Flush) {
+        auto& worker = group.worker;
+        if (worker && worker->needs_flush()) {
+            if (auto ticket = worker->enqueue_flush()) {
+                pipeline_tail_ = ticket->completion();
+                context.program_flushes.emplace_back(ticket->completion(), context.next_error_sequence++);
+            } else {
+                record_gpu_failure(context);
+            }
+        }
         // Fixed-renderer submissions are independent of deferred EGL draws.
         if (target && target->has_color() && !renderer_->flush(target->key))
             record_gpu_failure(context);

@@ -28,6 +28,18 @@ namespace {
     }
 }
 
+void Arm64PerfDetail::ordinary_wait(OrdinaryWait reason)
+{
+    ++draw_ordinary_waits;
+    switch (reason) {
+    case OrdinaryWait::Feedback: ++draw_feedback_waits; break;
+    case OrdinaryWait::PrivateCapture: ++draw_private_capture_waits; break;
+    case OrdinaryWait::OwnBatch: ++draw_own_batch_waits; break;
+    case OrdinaryWait::NoSeed: ++draw_no_seed_waits; break;
+    case OrdinaryWait::Untracked: ++draw_untracked_waits; break;
+    }
+}
+
 void Arm64PerfDetail::syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local)
 {
     const auto selector = number ? static_cast<std::uint32_t>(number) : static_cast<std::uint32_t>(x0);
@@ -190,6 +202,11 @@ std::string Arm64PerfWindow::finish(Clock::time_point now)
         << " draw_admission_waits=" << detail_.draw_admission_waits
         << " draw_confirmation_waits=" << detail_.draw_confirmation_waits
         << " draw_ordinary_waits=" << detail_.draw_ordinary_waits
+        << " draw_feedback_waits=" << detail_.draw_feedback_waits
+        << " draw_private_capture_waits=" << detail_.draw_private_capture_waits
+        << " draw_own_batch_waits=" << detail_.draw_own_batch_waits
+        << " draw_no_seed_waits=" << detail_.draw_no_seed_waits
+        << " draw_untracked_waits=" << detail_.draw_untracked_waits
         << " draw_producer_waits=" << detail_.draw_producer_waits
         << " swap_readbacks=" << detail_.swap_readbacks << " swap_waits=" << detail_.swap_waits;
     constexpr std::array names { "unattributed", "cpu_exec", "svc_kernel", "poll",

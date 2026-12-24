@@ -3,6 +3,7 @@
 
 #include "foundation/arm64_perf_events.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -71,8 +72,12 @@ struct Arm64PerfDetail {
     std::uint64_t shared_clears {};
     std::uint64_t draw_private {}, draw_deferred {}, draw_admission_waits {};
     std::uint64_t draw_confirmation_waits {}, draw_ordinary_waits {}, draw_producer_waits {};
+    std::uint64_t draw_feedback_waits {}, draw_private_capture_waits {}, draw_own_batch_waits {};
+    std::uint64_t draw_no_seed_waits {}, draw_untracked_waits {};
     std::uint64_t swap_readbacks {}, swap_waits {};
 
+    enum class OrdinaryWait { Feedback, PrivateCapture, OwnBatch, NoSeed, Untracked };
+    void ordinary_wait(OrdinaryWait reason);
     void syscall(std::int32_t number, std::uint64_t x0, std::uint64_t x3, bool local);
     void hle_call(std::uint64_t pc, bool local);
 };
@@ -114,11 +119,17 @@ private:
 class Arm64Timer {
 public:
     explicit Arm64Timer(Arm64Phase phase, bool call = false)
+        : Arm64Timer(phase, arm64_perf ? Arm64PerfStats::Clock::now() :
+              Arm64PerfStats::Clock::time_point {}, call)
+    {
+    }
+    Arm64Timer(Arm64Phase phase, Arm64PerfStats::Clock::time_point start, bool call = false)
         : stats_(arm64_perf)
     {
         if (stats_) {
             previous_ = stats_->phase;
-            start_ = Arm64PerfStats::Clock::now();
+            // A nested sample may already have advanced the phase boundary.
+            start_ = std::max(start, stats_->since);
             stats_->enter(phase, start_);
             if (call)
                 ++stats_->samples[static_cast<unsigned>(phase)].calls;

@@ -423,15 +423,10 @@ namespace {
             std::optional<ClipPosition> clip_position;
             bool deferred_cpu_compatible { };
         };
-        struct DeferredCpuIdentity {
-            GlesRenderTargetKey target;
-            std::uint64_t sequence;
-        };
         struct DeferredCpuBatch {
             GlesRenderTargetKey target;
             std::uint64_t sequence;
             HostRectangle area; // GL coordinates until readback finishes.
-            bool poisoned { };
         };
         struct Export final : GlesDeferredTexture {
             EglProgramRenderer* owner {};
@@ -440,6 +435,7 @@ namespace {
             bool orphan {};
         };
         struct Target {
+            std::uint64_t failed_sequence {};
             std::shared_ptr<Export> exported;
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
@@ -1017,6 +1013,16 @@ namespace {
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
         }
 #endif
+        bool flush_commands() override
+        {
+            Binding binding { *this };
+            if (!binding)
+                return false;
+            glFlush();
+            draws_since_flush_ = 0;
+            return glGetError() == GL_NO_ERROR;
+        }
+
         bool finish_commands() override
         {
             // lease_texture can run on the session thread. Do not hold the
@@ -1051,7 +1057,7 @@ namespace {
                     !sampling_.cross_context() || !other->sampling_.cross_context())))
                 return {};
             const std::lock_guard lock(mutex_);
-            if (!deferred_cpu_ || deferred_cpu_->poisoned || failed_cpu_draw_ ||
+            if (!deferred_cpu_ ||
                 deferred_cpu_->target != key || deferred_cpu_->sequence != sequence)
                 return {};
             auto& target = targets_.at(key);
@@ -1083,24 +1089,25 @@ namespace {
             // pending CPU batch. Only its own key requires deferred ordering.
             const bool dependent = deferred && previous_sequence && deferred_cpu_ &&
                 deferred_cpu_->target == key;
+            const auto existing = targets_.find(key);
+            if (existing != targets_.end() && existing->second.failed_sequence) {
+                if (deferred) {
+                    *deferred = GlesDeferredDrawStatus::Failed;
+                    if (previous_sequence && sequence > existing->second.failed_sequence)
+                        existing->second.failed_sequence = sequence;
+                }
+                return false;
+            }
+            if (deferred_cpu_ && !deferred && deferred_cpu_->target == key)
+                return false;
             const auto fail_dependent = [&] {
                 if (dependent) {
-                    deferred_cpu_->poisoned = true;
-                    failed_cpu_draw_ = DeferredCpuIdentity { key, sequence };
+                    targets_.at(key).failed_sequence = sequence;
+                    deferred_cpu_.reset();
                     *deferred = GlesDeferredDrawStatus::Failed;
                 }
                 return false;
             };
-            if (deferred && failed_cpu_draw_ && failed_cpu_draw_->target == key &&
-                previous_sequence && sequence > failed_cpu_draw_->sequence) {
-                failed_cpu_draw_->sequence = sequence;
-                *deferred = GlesDeferredDrawStatus::Failed;
-                return false;
-            }
-            if (failed_cpu_draw_ || (deferred_cpu_ && !deferred && deferred_cpu_->target == key))
-                return false;
-            if (dependent && deferred_cpu_->poisoned)
-                return fail_dependent();
             Binding binding { *this };
             if (!binding)
                 return fail_dependent();
@@ -1138,7 +1145,7 @@ namespace {
                 }
                 if (deferred_cpu_) {
                     const auto target = targets_.find(key);
-                    if (deferred_cpu_->poisoned || deferred_cpu_->target != key ||
+                    if (deferred_cpu_->target != key ||
                         deferred_cpu_->sequence != previous_sequence || target == targets_.end() ||
                         target->second.cpu_frame_sequence != previous_sequence || target->second.shared_target ||
                         target->second.width != frame.width || target->second.height != frame.height ||
@@ -1150,26 +1157,26 @@ namespace {
                 // From here onward the driver may have touched the target.
                 *deferred = GlesDeferredDrawStatus::Failed;
             }
-            struct Mutation {
-                DeferredCpuBatch* pending;
-                GlesDeferredDrawStatus* status;
-                std::optional<DeferredCpuIdentity>& failed;
-                DeferredCpuIdentity identity;
-                ~Mutation()
-                {
-                    if (!status || *status != GlesDeferredDrawStatus::Failed)
-                        return;
-                    failed = identity;
-                    if (pending)
-                        pending->poisoned = true;
-                }
-            } mutation { deferred_cpu_ ? &*deferred_cpu_ : nullptr, deferred,
-                failed_cpu_draw_, { key, sequence } };
-            while (glGetError() != GL_NO_ERROR) { }
             if (!full_clear && frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
+            auto& target = existing == targets_.end() ? targets_[key] : existing->second;
+            // Quarantine only this FBO. A failed pending attachment no longer
+            // occupies the native slot, but only its exact discard can free it.
+            struct Mutation {
+                Target& target;
+                std::optional<DeferredCpuBatch>& pending;
+                GlesDeferredDrawStatus* status;
+                std::uint64_t sequence;
+                ~Mutation()
+                {
+                    if (status && *status == GlesDeferredDrawStatus::Failed) {
+                        target.failed_sequence = sequence;
+                        pending.reset();
+                    }
+                }
+            } mutation { target, deferred_cpu_, deferred, sequence };
+            while (glGetError() != GL_NO_ERROR) { }
             DrawBindings bindings { es3_, draw, attribute_count_ };
-            auto& target = targets_[key];
             if (target.exported && !prepare_write(target))
                 return false;
             const bool replaced =
@@ -1722,7 +1729,7 @@ namespace {
         {
             std::lock_guard lock { mutex_ };
             if (!deferred_cpu_ || deferred_cpu_->target != key ||
-                deferred_cpu_->sequence != sequence || deferred_cpu_->poisoned)
+                deferred_cpu_->sequence != sequence)
                 return false;
             Binding binding { *this };
             if (!binding)
@@ -1745,10 +1752,10 @@ namespace {
         {
             std::lock_guard lock { mutex_ };
             // A failed first draw may already have installed or modified an
-            // FBO. Later failures leave both the old batch and the failed
-            // sequence. An explicitly abandoned readback matches its live batch.
-            if (failed_cpu_draw_) {
-                if (failed_cpu_draw_->target != key || failed_cpu_draw_->sequence != sequence)
+            // FBO. Match its quarantine or the live batch of an abandoned readback.
+            const auto found = targets_.find(key);
+            if (found != targets_.end() && found->second.failed_sequence) {
+                if (found->second.failed_sequence != sequence)
                     return false;
             } else if (!deferred_cpu_ || deferred_cpu_->target != key ||
                        deferred_cpu_->sequence != sequence) {
@@ -1761,8 +1768,8 @@ namespace {
                 destroy(target->second);
                 targets_.erase(target);
             }
-            deferred_cpu_.reset();
-            failed_cpu_draw_.reset();
+            if (deferred_cpu_ && deferred_cpu_->target == key)
+                deferred_cpu_.reset();
             return glGetError() == GL_NO_ERROR;
         }
         bool readback(DisplayFrame& frame, GlesRenderTargetKey key) override
@@ -1781,13 +1788,13 @@ namespace {
             std::optional<HostRectangle>* region)
         {
             std::lock_guard lock { mutex_ };
-            if ((deferred_cpu_ && deferred_cpu_->target == key) || failed_cpu_draw_)
+            if (deferred_cpu_ && deferred_cpu_->target == key)
                 return false;
             Binding binding { *this };
             if (!binding)
                 return false;
             const auto found = targets_.find(key);
-            if (found == targets_.end())
+            if (found == targets_.end() || found->second.failed_sequence)
                 return false;
             draws_since_flush_ = 0;
             const auto& target = found->second;
@@ -2471,7 +2478,8 @@ namespace {
                 for (auto entry = targets_.begin(); entry != targets_.end(); ++entry) {
                     // A private pass can run between two draws to the pending
                     // IOSurface. Neither attachment is evictable during that pass.
-                    if (entry->first == drawing || (deferred_cpu_ && deferred_cpu_->target == entry->first))
+                    if (entry->second.failed_sequence || entry->first == drawing ||
+                        (deferred_cpu_ && deferred_cpu_->target == entry->first))
                         continue;
 #if defined(__linux__) && !defined(__ANDROID__)
                     const auto* fd = dynamic_cast<const EglFdProgramTarget*>(entry->second.shared_target.get());
@@ -2744,7 +2752,6 @@ namespace {
         std::size_t texture_bytes_ { };
         std::map<GlesRenderTargetKey, Target> targets_;
         std::optional<DeferredCpuBatch> deferred_cpu_;
-        std::optional<DeferredCpuIdentity> failed_cpu_draw_;
         std::array<GLint, 2> viewport_limit_ { };
         GlesProgramTarget::Api native_program_target_ {
             GlesProgramTarget::Api::None

@@ -1241,7 +1241,8 @@ struct Arm64HostGles::LazySharedBatch {
                 rollback_image->published.store(true, std::memory_order_release);
                 rollback_image.reset();
             }
-            if (status == GlesDeferredDrawStatus::Drawn) {
+            if (status == GlesDeferredDrawStatus::Drawn || status == GlesDeferredDrawStatus::CpuDrawn) {
+                confirmed.store(status == GlesDeferredDrawStatus::Drawn, std::memory_order_release);
                 last_drawn_sequence = result->sequence();
             } else {
                 if (status == GlesDeferredDrawStatus::Failed) {
@@ -1295,6 +1296,9 @@ struct Arm64HostGles::LazySharedBatch {
         return !batch_failed && !batch_rejected;
     }
 
+    // A queued clear chain checks its exact native predecessor on the FIFO.
+    // A shader bootstrap may instead end in a CPU image or no write at all.
+    bool shader_bootstrap {};
     std::atomic<bool> confirmed {};
     std::atomic<bool> published {};
     std::atomic<bool> cleanup_failed {}, publication_failed {};
@@ -1415,7 +1419,8 @@ struct Arm64HostGles::LazySharedStream {
                     } catch (...) {
                         // The gate fails closed for every observer.
                     }
-                    if (ok && published_sequence) {
+                    // A CPU retry publishes pixels but has no resident EGL version.
+                    if (ok && published_sequence && active->confirmed.load(std::memory_order_acquire)) {
                         try {
                             auto* backing_tracker = SurfaceStore::shared_page_tracker(shared);
                             if (backing_tracker &&
@@ -1505,7 +1510,8 @@ struct Arm64HostGles::LazySharedStream {
                             *replaced->worker_owner, replaced->storage->key, replaced->last_drawn_sequence };
                         next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared, asynchronous, &old);
                     } else {
-                        next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared, asynchronous);
+                        next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared, asynchronous,
+                            nullptr, !lazy_batch && !draw.clear_argb);
                     }
                 } catch (...) {
                     rollback();
@@ -1514,6 +1520,10 @@ struct Arm64HostGles::LazySharedStream {
                 if (!next->ticket) {
                     rollback();
                     return false;
+                }
+                if (asynchronous && !lazy_batch) {
+                    batch->depth_generation = draw.depth_generation;
+                    batch->shader_bootstrap = !draw.clear_argb;
                 }
                 batch->publication_order = context.next_error_sequence++;
                 batch->unsettled.back().error_sequence = batch->publication_order;
@@ -1673,6 +1683,8 @@ std::shared_ptr<GlesWorkResult> Arm64HostGles::enqueue_render_completion(Context
 {
     auto& group = sharegroups_.at(context.sharegroup);
     std::vector<std::shared_ptr<const GlesWorkCompletion>> dependencies;
+    for (const auto& flush : context.program_flushes)
+        dependencies.push_back(flush.first);
     for (const auto& entry : group.pending_private_draws)
         if (entry.context_id == context.id)
             dependencies.push_back(entry.result->completion());
@@ -1885,8 +1897,27 @@ bool Arm64HostGles::has_pending_deferred_draw(const Context& context) const
         (!batch->settle_ready() || !batch->healthy() || batch->publication_failed.load());
 }
 
-bool Arm64HostGles::settle_pending_deferred_flush(Context& context, std::uint32_t thread)
+bool Arm64HostGles::settle_pending_deferred_flush(Context& context, std::uint32_t thread, bool wait)
 {
+    auto& flushes = context.program_flushes;
+    while (!flushes.empty()) {
+        const auto& [ticket, order] = flushes.front();
+        if (!ticket->ready()) {
+            if (!wait)
+                break;
+            const auto tail = flushes.back().first;
+            wait_for_program(thread, context, [tail] { return tail->ready(); });
+            host_call_->blocked_on = tail;
+            return true;
+        }
+        if (!ticket->succeeded())
+            context.error->record_gpu_failure(order);
+        flushes.pop_front();
+    }
+    // With no outstanding receipts, all execution errors are already in
+    // the issuer ledger. GetError still owns failed-publication cleanup.
+    if (!wait && !active_deferred.load(std::memory_order_relaxed))
+        return false;
     const auto it = sharegroups_.find(context.sharegroup);
     if (it == sharegroups_.end() || !it->second.worker)
         return false;
@@ -1898,7 +1929,10 @@ bool Arm64HostGles::settle_pending_deferred_flush(Context& context, std::uint32_
     }
     if (!batch || batch->context != &context)
         return false;
-    if (batch->settle_ready()) {
+    const bool ready = batch->settle_ready();
+    if (!wait)
+        return false;
+    if (ready) {
         if (!batch->healthy() && !publish_context(context))
             record_gpu_failure(context);
         return false;
@@ -1927,7 +1961,6 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
     };
     switch (operation) {
     case Gl::GetError:
-    case Gl::Flush:
     case Gl::Finish:
         return std::ranges::any_of(group.pending_private_draws,
             [&](const auto& entry) { return entry.context_id == context.id; });
@@ -1945,17 +1978,9 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
         return deleting(group.textures);
     case Gl::DeleteRenderbuffers:
         return deleting(group.renderbuffers);
-    case Gl::ReadPixels:
-    case Gl::DrawArrays:
-    case Gl::DrawElements: {
+    case Gl::ReadPixels: {
         const auto fb = context.framebuffers.find(context.framebuffer);
-        const bool writing_target = fb != context.framebuffers.end() &&
-            group.writing(fb->second.color_storage().get());
-        if (operation == Gl::ReadPixels)
-            return writing_target;
-        // Sampler dependencies are resolved with the validated live image
-        // in draw_program. Only a CPU destination needs a writer barrier here.
-        return writing_target && (!group.worker || !group.worker->shares_target_with(*renderer_));
+        return fb != context.framebuffers.end() && group.writing(fb->second.color_storage().get());
     }
     default:
         return false;
@@ -2025,6 +2050,24 @@ bool Arm64HostGles::defer_clear(Context& context, std::uint32_t thread,
     }
     const bool overwrite = full && std::ranges::all_of(context.color_mask, [](bool bit) { return bit; });
     std::shared_ptr<const DisplayFrame> baseline;
+    if (batch && !overwrite && batch->shader_bootstrap &&
+        !batch->confirmed.load(std::memory_order_acquire)) {
+        // Resolve rejection before executing even the depth/stencil planes.
+        if (!batch->settle_ready()) {
+            wait_for_program(thread, context, [batch] { return batch->settle_ready(); });
+            host_call_->blocked_on = batch->pending_tail();
+            host_call_->retry_instruction = true;
+            return true;
+        }
+        if (!batch->confirmed.load(std::memory_order_acquire) || !batch->healthy()) {
+            // Obtain the preserved or retried image before touching any plane.
+            if (!publish_image(target)) {
+                record_gpu_failure(context);
+                return true;
+            }
+            return false;
+        }
+    }
     if (!batch && !overwrite) {
         if (context.server_wait && wait_before_cpu_access(context, thread))
             return true;
@@ -2084,7 +2127,6 @@ bool Arm64HostGles::defer_clear(Context& context, std::uint32_t thread,
     // A clear starts a chain with no shader preflight. Each successor
     // supplies this exact sequence; rejection cannot consume stale pixels.
     batch->depth_generation = 0;
-    batch->confirmed.store(true, std::memory_order_release);
     pipeline_tail_ = receipt->ticket->completion->completion();
     target->resident_cpu_frame.reset();
     target->resident_surface_generation.reset();
@@ -2125,6 +2167,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         host_call_->blocked_on = producer->pending_tail();
         host_call_->retry_instruction = true;
     };
+    bool feedback = false;
     bool samples_own_batch = false;
     bool has_texture_upload = false;
     GlesProgramDraw draw;
@@ -2166,6 +2209,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (!texture || !texture->storage || !texture->storage->has_color())
             return set_error(context, invalid_operation);
         const auto& image = *texture->storage;
+        auto* source_gate = image.iosurface
+            ? SurfaceStore::shared_page_publication_gate(*image.iosurface) : nullptr;
+        auto* destination_gate = target->iosurface
+            ? SurfaceStore::shared_page_publication_gate(*target->iosurface) : nullptr;
+        feedback |= texture->storage == target || (source_gate && source_gate == destination_gate);
         const auto min_filter = texture->sampler.min_filter;
         const bool mipmapped = min_filter != nearest && min_filter != linear;
         // Select the last writer, including clears and CPU fallback draws.
@@ -2205,9 +2253,6 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             continue;
         if (image.iosurface && !mipmapped) {
             const auto& shared = *image.iosurface;
-            auto* source_gate = SurfaceStore::shared_page_publication_gate(shared);
-            auto* destination_gate = target->iosurface
-                ? SurfaceStore::shared_page_publication_gate(*target->iosurface) : nullptr;
             if (source_gate && source_gate != destination_gate &&
                 (!target->iosurface || destination_gate)) {
                 auto& stream = lazy_shared_stream();
@@ -2240,7 +2285,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         wait_for_source(producer);
                         return;
                     }
-                    if (!batch->healthy())
+                    if (!batch->healthy() || !batch->confirmed.load(std::memory_order_acquire))
                         break;
                     const auto key = batch->storage->key;
                     const auto valid = [&] {
@@ -2313,8 +2358,16 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     }
     // A private GL attachment has no guest-visible page backing. Keep its
     // authoritative contents on the renderer until a CPU consumer requests it.
-    const bool native_target = !target->iosurface &&
-        group.worker->shares_target_with(*renderer_);
+    // Private CPU-only renderers can use the same single FIFO transaction
+    // as a failed native capture. Feedback still needs a settled snapshot.
+    const bool private_fifo = !target->iosurface && !feedback && draw.color_outputs.empty();
+    const bool native_target = private_fifo || (!target->iosurface &&
+        group.worker->shares_target_with(*renderer_));
+    if (!target->iosurface && !native_target && group.writing(target.get()) &&
+        settle_pending_private_draw(group, context, thread)) {
+        host_call_->retry_instruction = true;
+        return;
+    }
     DisplayFrame frame { target->width, target->height, 0, { } };
     std::shared_ptr<const DisplayFrame> retained_frame;
     GuestSurfaceWriteTracker* tracker = nullptr;
@@ -2428,7 +2481,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 current.reset();
             }
         }
-        if (current && !current->published.load(std::memory_order_acquire)) {
+        // Retire a settled rejection before capturing a fresh first image.
+        // No dependent draw should inherit a rejected sequence as a version.
+        if (current && !current->published.load(std::memory_order_acquire) &&
+            (current->healthy() || !current->settle_ready())) {
             lazy_baseline = current->baseline;
             lazy_previous = current->last_sequence;
             lazy_batch = std::move(current);
@@ -2490,18 +2546,22 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             context.texture_units[sample.unit][0]->storage->last_sample = completion;
     };
     std::shared_ptr<GlesProgramWorker::PreparedDraw> initial_prepared;
-    // Confirmed deferred IOSurface batches can pipeline subsequent compatible
-    // draws directly onto the render FIFO without parking the guest thread.
-    const bool pipeline_deferred = lazy_batch && lazy_batch->confirmed.load(std::memory_order_acquire) &&
-        lazy_baseline && lazy_previous && lazy_batch->healthy() &&
-        lazy_batch->inverted == target->inverted_vertical &&
+    // A full CPU image can bootstrap a compatible attachment. A version-only
+    // hint may have been evicted and must retain its synchronous rejection retry.
+    const bool compatible_input = lazy_batch
+        ? lazy_previous && (lazy_batch->confirmed.load(std::memory_order_acquire) ||
+              !lazy_batch->shader_bootstrap || !lazy_baseline->pixels.empty()) &&
+            lazy_batch->healthy() && lazy_batch->inverted == target->inverted_vertical &&
+            draw.depth_generation == lazy_batch->depth_generation
+        : lazy_baseline && !lazy_baseline->pixels.empty();
+    const bool pipeline_deferred = !feedback && compatible_input && lazy_baseline &&
         lazy_baseline->width == target->width && lazy_baseline->height == target->height &&
         (lazy_baseline->pixels.empty() ||
             lazy_baseline->pixels.size() == std::size_t { target->width } * target->height) &&
         program->deferred_cpu_compatible &&
         !draw.depth_test && !draw.stencil_attachment && !draw.primary_slot &&
         draw.color_outputs.empty() && draw.indices_u32.empty() &&
-        draw.instance_count == 1 && draw.depth_generation == lazy_batch->depth_generation &&
+        draw.instance_count == 1 &&
         target->width && target->height &&
         target->width <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
         target->height <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
@@ -2531,7 +2591,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     // first draw after a clear needs no round trip to confirm the target.
     // Leave feedback on the ordinary synchronous capture path.
     bool try_native = native_target;
-    const bool pipeline_native = native_target && draw.color_outputs.empty() &&
+    const bool pipeline_native = private_fifo &&
         std::ranges::none_of(draw.resident_samples,
             [&](const auto& sample) { return sample.surface == target->target; });
     if (pipeline_native) {
@@ -2577,10 +2637,16 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     if (arm64_perf_detail) {
         if (admission_blocked)
             ++arm64_perf_detail->draw_admission_waits;
-        else if (lazy_baseline)
+        else if (lazy_baseline && !feedback)
             ++arm64_perf_detail->draw_confirmation_waits;
-        else
-            ++arm64_perf_detail->draw_ordinary_waits;
+        else {
+            using Reason = Arm64PerfDetail::OrdinaryWait;
+            const auto reason = feedback ? Reason::Feedback :
+                !target->iosurface ? Reason::PrivateCapture :
+                samples_own_batch ? Reason::OwnBatch :
+                !gate || !tracker || !surface_generation ? Reason::Untracked : Reason::NoSeed;
+            arm64_perf_detail->ordinary_wait(reason);
+        }
     }
     wait_for_program(thread, context, [this, &group, &context, &display, target, thread, mode,
         pipeline_native, pipeline_deferred, track_samples,
@@ -2639,9 +2705,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     return false;
                 lazy_batch->settle_ready();
                 const auto status = receipt->settle();
-                if (status == DeferredStatus::Drawn) {
+                if (status == DeferredStatus::Drawn || status == DeferredStatus::CpuDrawn) {
                     lazy_batch->depth_generation = draw.depth_generation;
-                    lazy_batch->confirmed.store(true, std::memory_order_release);
                     return true;
                 }
                 if (status == DeferredStatus::Failed) {

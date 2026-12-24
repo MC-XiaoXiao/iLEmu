@@ -282,6 +282,7 @@ private:
         // Only the session assigns sequence numbers. A worker or observer
         // receives the submission order, never a reference to the counter.
         std::shared_ptr<const GlesWorkCompletion> server_wait;
+        std::deque<std::pair<std::shared_ptr<const GlesWorkCompletion>, std::uint64_t>> program_flushes;
         std::weak_ptr<Storage> last_shared_write;
         std::uint64_t next_error_sequence { 1 };
         std::shared_ptr<ErrorState> error { std::make_shared<ErrorState>() };
@@ -353,7 +354,7 @@ private:
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     [[nodiscard]] bool has_pending_deferred_draw(const Context&) const;
-    [[nodiscard]] bool settle_pending_deferred_flush(Context&, std::uint32_t thread);
+    [[nodiscard]] bool settle_pending_deferred_flush(Context&, std::uint32_t thread, bool wait);
     [[nodiscard]] bool settle_pending_private_draw(Sharegroup&, Context&, std::uint32_t thread,
         bool issuer_only = false);
     void settle_pending_private_sync(Sharegroup&);

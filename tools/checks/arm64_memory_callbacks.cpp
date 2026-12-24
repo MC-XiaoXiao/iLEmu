@@ -4,6 +4,7 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 #include "foundation/dyld_shared_cache.hpp"
 #include "foundation/memory_routine_hle64.hpp"
+#include <random>
 #include "foundation/userland_hle64.hpp"
 #include <cstring>
 #include <fstream>
@@ -358,7 +359,142 @@ void check_platform_routines(const char* path)
     Cpu64 cpu { memory };
     UserlandHleRegistry64 registry { memory, cpu };
     register_memory_routines64(registry, memory, functions, 0);
-    require(registry.size() == 5, "verify all N51 large-path gates");
+    require(registry.size() == 6, "verify N51 memory and multiply gates");
+    // A separate CPU without fetch overrides executes the firmware itself.
+    auto reference = memory.clone();
+    Cpu64 real { *reference };
+    std::mt19937_64 random(0x11a470a);
+    for (unsigned n = 0; n <= 128; ++n) {
+        for (unsigned trial = 0; trial < 12; ++trial) {
+            std::array<std::uint64_t, 4 * page_size / 8> words, expected, actual;
+            for (auto& word : words)
+                word = trial == 0 ? 0 : trial == 1 ? UINT64_MAX : random();
+            const auto bytes = std::as_bytes(std::span(words));
+            require(memory.write(base, bytes) && reference->write(base, bytes), "multiply buffers");
+            Arm64State initial {};
+            for (auto& reg : initial.x)
+                reg = random();
+            for (auto& reg : initial.v)
+                reg = { random(), random() };
+            initial.fpcr = 0x00400000;
+            initial.fpsr = 0x08000001;
+            initial.x[0] = n;
+            initial.x[1] = base + page_size - 8;
+            initial.x[2] = base + 2 * page_size - 8;
+            initial.x[3] = trial % 3 ? base + 3 * page_size - 8 : initial.x[2];
+            if (trial >= 9) {
+                initial.x[1] += 1;
+                initial.x[2] += 3;
+                initial.x[3] += 5;
+            }
+            initial.x[30] = ret;
+            initial.sp = stack;
+            initial.pc = functions.back();
+            initial.pstate = static_cast<std::uint32_t>(random()) & 0xf0000000;
+            real.state() = cpu.state() = initial;
+            require(real.run(1000000).svc == 1 && cpu.run(8).svc == registry.call_svc &&
+                    registry.try_dispatch_leaf(registry.call_svc), "execute multiply differential");
+            const auto& result = cpu.state();
+            const auto& native = real.state();
+            require(result.pc == ret && native.pc == ret + 4 && result.x == native.x &&
+                    result.sp == native.sp && result.v == native.v && result.pstate == native.pstate &&
+                    result.fpcr == native.fpcr && result.fpsr == native.fpsr &&
+                    memory.copy_out(base, std::as_writable_bytes(std::span(actual))) &&
+                    reference->copy_out(base, std::as_writable_bytes(std::span(expected))) &&
+                    expected == actual, "multiply register or memory differential");
+        }
+    }
+    auto& mul = cpu.state();
+    const auto same_state = [](const Arm64State& a, const Arm64State& b) {
+        return a.x == b.x && a.v == b.v && a.sp == b.sp && a.pc == b.pc &&
+            a.pstate == b.pstate && a.fpcr == b.fpcr && a.fpsr == b.fpsr &&
+            a.tpidr_el0 == b.tpidr_el0 && a.tpidrro_el0 == b.tpidrro_el0;
+    };
+    mul.pc = functions.back() + 4;
+    mul.x[0] = 4;
+    mul.x[1] = base;
+    mul.x[2] = base + 128;
+    mul.x[3] = base + 256;
+    const auto valid = mul;
+    using Buffers = std::array<std::byte, stack - base>;
+    const auto snapshot = [](AddressSpace64& space) {
+        Buffers bytes;
+        require(space.copy_out(base, bytes), "snapshot multiply buffers");
+        return bytes;
+    };
+    const auto decline = [&](Arm64State initial, bool replay = false) {
+        mul = initial;
+        const auto before = snapshot(memory);
+        require(!registry.try_dispatch_leaf(registry.call_svc) && same_state(mul, initial) &&
+                snapshot(memory) == before, "unsafe multiply changed registers or destination");
+        if (!replay)
+            return;
+        require(snapshot(*reference) == before && registry.dispatch(registry.call_svc, 1, true),
+            "prepare multiply replay");
+        registry.prepare_thread(1);
+        initial.pc -= 4;
+        real.state() = initial;
+        const auto expected = real.run(10000).fault;
+        const auto actual = cpu.run(10000).fault;
+        require(expected && actual && expected->address == actual->address &&
+                expected->access == actual->access && expected->size == actual->size &&
+                same_state(mul, real.state()) && snapshot(memory) == snapshot(*reference),
+            "multiply replay lost fault or partial effects");
+    };
+    for (unsigned operand : { 2U, 3U }) {
+        for (int offset : { -24, 0, 8 }) {
+            auto test = valid;
+            test.x[1] = test.x[operand] + offset;
+            decline(test);
+        }
+    }
+    for (unsigned reg : { 0U, 1U, 2U, 3U }) {
+        auto test = valid;
+        test.x[reg] = UINT64_MAX - 3;
+        decline(test);
+    }
+    auto test = valid;
+    test.x[0] = 129;
+    decline(test);
+    for (auto* space : { &memory, reference.get() })
+        require(space->write64(stack - 8, 0x11223344), "populate final multiply page");
+    for (unsigned reg : { 1U, 2U, 3U }) {
+        test = valid;
+        test.x[reg] = stack - 24;
+        decline(test, true);
+        test.x[reg] = stack;
+        decline(test, true);
+    }
+    for (auto* space : { &memory, reference.get() })
+        require(space->protect(base + page_size, page_size, read_only), "protect multiply page");
+    for (auto dst : { base + page_size, base + page_size - 24 }) {
+        test = valid;
+        test.x[1] = dst;
+        decline(test, true);
+    }
+    for (auto* space : { &memory, reference.get() })
+        require(space->protect(base + page_size, page_size, writable), "restore multiply page");
+    require(memory.protect(base, page_size, writable | MemoryPermission::Execute),
+        "executable multiply output");
+    decline(valid);
+    require(memory.protect(base, page_size, writable), "restore multiply output");
+    const auto pages = memory.share_pages(base, page_size);
+    AddressSpace64 alias;
+    require(pages && alias.map_page_backings(base, *pages, writable), "shared multiply output");
+    decline(valid);
+    const auto tracker = std::make_shared<GuestSurfaceWriteTracker>(41);
+    require(pages->front()->bind_surface_tracker(tracker), "gate multiply output");
+    decline(valid);
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> output_file(std::tmpfile(), std::fclose);
+    require(output_file && ftruncate(fileno(output_file.get()), page_size) == 0 &&
+            memory.map_file(base, page_size, writable, "multiply-output", 0,
+                AddressSpace64::MappingMode::Replace, fileno(output_file.get())), "file-backed multiply output");
+    decline(valid);
+    require(memory.map(base, page_size, writable, AddressSpace64::MappingMode::Replace),
+        "restore private multiply output");
+    require(memory.copy_in(functions.back() + 240, std::as_bytes(std::span { &trap, 1 })),
+        "modify multiply tail");
+    decline(valid);
     std::array<std::byte, 3 * page_size> data, actual;
     auto& state = cpu.state();
     constexpr std::size_t dst = page_size - 9;
