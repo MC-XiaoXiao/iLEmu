@@ -1803,14 +1803,16 @@ namespace {
             // Keep the same task order as a full scan when several calls finish.
             const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
             const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
-            const Arm64Timer poll { Arm64Phase::Poll };
-            // A pipelined command was already submitted. Track its completion
-            // without a second admission poll or a HostAwait transition.
-            if (completion != XnuSliceCompletion::HostAwait || poll_host_graphics(pid, process)) {
-                if (!tracked)
-                    gles_waiting_tasks_.insert(pending, pid);
-            } else if (tracked) {
-                gles_waiting_tasks_.erase(pending);
+            // An already tracked FIFO submission needs neither a poll nor
+            // a phase transition. Parked calls still poll immediately.
+            if (!tracked || completion == XnuSliceCompletion::HostAwait) {
+                const Arm64Timer poll { Arm64Phase::Poll };
+                if (completion != XnuSliceCompletion::HostAwait || poll_host_graphics(pid, process)) {
+                    if (!tracked)
+                        gles_waiting_tasks_.insert(pending, pid);
+                } else if (tracked) {
+                    gles_waiting_tasks_.erase(pending);
+                }
             }
         }
         if (multicore && !realtime_pacer_)

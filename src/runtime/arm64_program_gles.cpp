@@ -95,6 +95,7 @@ namespace {
         std::array<std::vector<std::byte>, maximum_vertex_attributes> clients;
         std::vector<std::uint16_t> indices;
         std::vector<GlesProgramDraw::ResidentSample> resident;
+        std::vector<GlesProgramDraw::FeedbackSample> feedback;
         std::vector<GlesProgramDraw::DeferredSample> deferred;
     };
 
@@ -106,13 +107,16 @@ namespace {
             draw.attributes.swap(scratch.attributes);
             draw.indices.swap(scratch.indices);
             draw.resident_samples.swap(scratch.resident);
+            draw.feedback_samples.swap(scratch.feedback);
             draw.deferred_samples.swap(scratch.deferred);
         }
         ~RecycleDraw()
         {
             draw.resident_samples.clear();
+            draw.feedback_samples.clear();
             draw.deferred_samples.clear();
             draw.resident_samples.swap(scratch.resident);
+            draw.feedback_samples.swap(scratch.feedback);
             draw.deferred_samples.swap(scratch.deferred);
             draw.indices.clear();
             if (draw.indices.capacity() <= 32768)
@@ -2168,6 +2172,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         host_call_->retry_instruction = true;
     };
     bool feedback = false;
+    bool synchronous_feedback = false;
     bool samples_own_batch = false;
     bool has_texture_upload = false;
     GlesProgramDraw draw;
@@ -2200,7 +2205,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             static_cast<std::size_t>(unit) >= draw.samplers.size())
             return set_error(context, invalid_operation);
         const auto index = static_cast<std::size_t>(unit);
-        if (draw.textures[index] || std::ranges::find(draw.deferred_samples, index,
+        if (draw.textures[index] || std::ranges::find(draw.feedback_samples, index,
+                &GlesProgramDraw::FeedbackSample::unit) != draw.feedback_samples.end() ||
+            std::ranges::find(draw.deferred_samples, index,
                 &GlesProgramDraw::DeferredSample::unit) != draw.deferred_samples.end() ||
             std::ranges::find(draw.resident_samples, index,
                 &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end())
@@ -2213,17 +2220,36 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             ? SurfaceStore::shared_page_publication_gate(*image.iosurface) : nullptr;
         auto* destination_gate = target->iosurface
             ? SurfaceStore::shared_page_publication_gate(*target->iosurface) : nullptr;
-        feedback |= texture->storage == target || (source_gate && source_gate == destination_gate);
+        const bool self = texture->storage == target || (source_gate && source_gate == destination_gate);
+        feedback |= self;
         const auto min_filter = texture->sampler.min_filter;
         const bool mipmapped = min_filter != nearest && min_filter != linear;
+        const bool snapshot = self && !mipmapped && texture->sampler.max_anisotropy == 1.0F &&
+            image.width == target->width && image.height == target->height &&
+            image.inverted_vertical == target->inverted_vertical &&
+            group.worker->supports_feedback_samples(layout.samplers.size() > 1) &&
+            (image.iosurface
+                ? target->iosurface && image.iosurface->mapping.metadata.width == image.width &&
+                    image.iosurface->mapping.metadata.height == image.height &&
+                    SurfaceStore::same_argb_backing(*image.iosurface, *target->iosurface)
+                : image.target && image.target->work_succeeded());
+        synchronous_feedback |= self && !snapshot;
+        const auto snapshot_target = [&](std::shared_ptr<const GlesWorkCompletion> producer = {}) {
+            draw.feedback_samples.push_back({ index, texture->sampler, image.width, image.height,
+                image.inverted_vertical, std::move(producer) });
+        };
         // Select the last writer, including clears and CPU fallback draws.
         // Private storage belongs to this sharegroup's single worker. Keep
-        // feedback, other issuers and CPU mip uploads on the retry barrier.
+        // other issuers and CPU mip uploads on the retry barrier.
         if (!group.pending_private_draws.empty()) {
             const auto& writers = group.pending_private_draws;
             const auto writer = std::find_if(writers.rbegin(), writers.rend(),
                 [&](const auto& entry) { return entry.target == texture->storage; });
             if (writer != writers.rend()) {
+                if (snapshot && writer->worker == group.worker && writer->context_id == context.id) {
+                    snapshot_target(writer->result->completion());
+                    continue;
+                }
                 if (writer->worker == group.worker && writer->context_id == context.id &&
                     texture->storage != target && !image.iosurface && !mipmapped &&
                     image.target && image.target->work_succeeded() &&
@@ -2246,6 +2272,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         // barrier above. GetError consumes its error, not its dependency.
         if (image.private_writer && !image.private_writer->succeeded())
             return record_gpu_failure(context);
+        if (snapshot) {
+            snapshot_target();
+            continue;
+        }
         // Validate against the live base image, never a previous incarnation.
         // An unbound sampler produces opaque black for incomplete mip chains.
         if (mipmapped && !mipmap_complete(group.sampled_textures.texture(texture->name),
@@ -2359,8 +2389,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     // A private GL attachment has no guest-visible page backing. Keep its
     // authoritative contents on the renderer until a CPU consumer requests it.
     // Private CPU-only renderers can use the same single FIFO transaction
-    // as a failed native capture. Feedback still needs a settled snapshot.
-    const bool private_fifo = !target->iosurface && !feedback && draw.color_outputs.empty();
+    // as a failed native capture, including pre-draw attachment snapshots.
+    const bool private_fifo = !target->iosurface && !synchronous_feedback && draw.color_outputs.empty();
     const bool native_target = private_fifo || (!target->iosurface &&
         group.worker->shares_target_with(*renderer_));
     if (!target->iosurface && !native_target && group.writing(target.get()) &&
@@ -2554,7 +2584,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             lazy_batch->healthy() && lazy_batch->inverted == target->inverted_vertical &&
             draw.depth_generation == lazy_batch->depth_generation
         : lazy_baseline && !lazy_baseline->pixels.empty();
-    const bool pipeline_deferred = !feedback && compatible_input && lazy_baseline &&
+    const bool pipeline_deferred = !synchronous_feedback && compatible_input && lazy_baseline &&
         lazy_baseline->width == target->width && lazy_baseline->height == target->height &&
         (lazy_baseline->pixels.empty() ||
             lazy_baseline->pixels.size() == std::size_t { target->width } * target->height) &&
@@ -2589,7 +2619,6 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     }
     // Native capture and its CPU fallback are one FIFO operation. Even the
     // first draw after a clear needs no round trip to confirm the target.
-    // Leave feedback on the ordinary synchronous capture path.
     bool try_native = native_target;
     const bool pipeline_native = private_fifo &&
         std::ranges::none_of(draw.resident_samples,

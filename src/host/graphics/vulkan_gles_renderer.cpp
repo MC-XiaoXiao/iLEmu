@@ -1165,7 +1165,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::size_t present_slot_index_ { guest_slot_count };
         bool recording_present_ { };
         std::shared_ptr<VulkanSubmissionFence> last_submission_;
-        bool command_recording_ { };
+        std::atomic<bool> command_recording_ { false };
         std::vector<TargetSnapshot> guest_snapshots_;
         bool render_pass_open_ { };
         bool isolate_feedback_ { };
@@ -3222,7 +3222,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         require_success(
             vkBeginCommandBuffer(slot.command, &begin), "vkBeginCommandBuffer");
-        command_recording_ = true;
+        command_recording_.store(true, std::memory_order_release);
         render_pass_open_ = false;
         color_write_count_ = 0;
     }
@@ -3315,7 +3315,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw;
         }
         guest_snapshots_.clear();
-        command_recording_ = false;
+        command_recording_.store(false, std::memory_order_release);
         submitted.in_flight = true;
         last_submission_ = submitted.fence;
         submitted.draw_count = 0;
@@ -3369,7 +3369,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #if defined(__ANDROID__) || defined(__linux__)
             slot.program_targets.clear();
 #endif
-            command_recording_ = false;
+            command_recording_.store(false, std::memory_order_release);
         }
         recording_present_ = false;
         render_pass_open_ = false;
@@ -4299,6 +4299,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     bool VulkanGlesRenderer::flush(GlesRenderTargetKey target)
     {
+        // Linearize an idle flush at the recording flag. Writers set it before
+        // recording commands and clear it only after submission or discard.
+        // Leave failure bookkeeping on the serialized path.
+        if (!command_recording_.load(std::memory_order_acquire) &&
+            failure_reason() == PerfFallbackReason::None)
+            return true;
         std::lock_guard lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
@@ -4718,7 +4724,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     slot.draw_count = 0;
                     slot.staging_bytes_used = 0;
                     slot.vertex_bytes_used = 0;
-                    renderer.command_recording_ = false;
+                    renderer.command_recording_.store(false, std::memory_order_release);
                     renderer.recording_present_ = false;
                     renderer.render_pass_open_ = false;
                     renderer.render_pass_target_.reset();

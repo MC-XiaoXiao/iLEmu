@@ -685,7 +685,9 @@ public:
     {
         const auto& surface = input->surface();
         auto pixels = surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
-        if (!draw.resident_samples.empty()) {
+        if (!draw.feedback_samples.empty())
+            pixels.front() ^= 0xff;
+        else if (!draw.resident_samples.empty()) {
             const auto& sample = draw.resident_samples.front();
             if (!sample.lifetime || sample.surface->pixel_generation() != sample.generation)
                 return false;
@@ -726,6 +728,7 @@ protected:
 // generation captured by the guest thread, just like the EGL importer.
 class DeferredRenderer final : public Renderer, public GlesDeferredCpuRenderer {
 public:
+    bool supports_feedback_samples(bool) const noexcept override { return true; }
     static inline std::atomic_uint readbacks {}, flushes {}, discards {};
     static inline std::atomic_bool fail_flush {};
     bool flush_commands() override
@@ -801,6 +804,8 @@ public:
             const auto pixels = texture->levels.at(0).pixels();
             frame_.pixels.assign(pixels.begin(), pixels.end());
         }
+        if (!draw.feedback_samples.empty())
+            frame_.pixels.front() ^= 0xff;
         if (draw.program == 18 && !frame_.pixels.empty())
             ++frame_.pixels.front();
         return true;
@@ -832,6 +837,8 @@ public:
             clear_gles_frame(pixels_, *draw.clear_argb, raster.color_mask,
                 raster.scissor_enabled ? std::optional(raster.scissor_box) : std::nullopt,
                 raster.render_target_inverted_vertical);
+        } else if (!draw.feedback_samples.empty()) {
+            pixels_.pixels.front() ^= 0xff;
         } else {
             if (draw.resident_samples.size() != 1 || draw.indices.size() != 3)
                 return GlesDeferredDrawStatus::Rejected;
@@ -1968,6 +1975,63 @@ struct Arm64HostGlesSamplingCheck {
             gles.contexts_.erase(2);
             fixed->cpu_only = false;
         }
+        // Force the producer and its self-sample to coexist on the FIFO.
+        // The mock shader complements the low byte of the pre-draw pixel.
+        const auto feedback_waits = arm64_perf_detail->draw_feedback_waits;
+        const auto producer_waits = arm64_perf_detail->draw_producer_waits;
+        for (bool cpu_only : { false, true }) {
+            auto fixed = std::static_pointer_cast<FixedRenderer>(gles.renderer_);
+            fixed->cpu_only = cpu_only;
+            auto target = make(46, false);
+            fb.color_texture = context.bindings()[0] = target;
+            std::promise<void> permit;
+            blocker = block(permit);
+            clear(0xff112233);
+            draw(18);
+            draw(17);
+            draw(18);
+            require(!blocker->ready() && group.pending_private_draws.size() == 4,
+                "private feedback waited for its producer");
+            permit.set_value();
+            flush_and_wait();
+            require(target->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                    std::vector<std::uint32_t> { 0xff1122cc, 0xff112233, 0xff112233, 0xff112233 },
+                "private feedback missed the last FIFO generation");
+            fixed->cpu_only = false;
+        }
+        fb.color_texture = context.bindings()[0] = shared;
+        for (auto first : { 17U, 18U, 99U }) {
+            const std::vector<std::uint32_t> baseline { 0xff123456, 1, 2, 3 };
+            require(SurfaceStore::write_shared_argb(backing, baseline, { 0, 0, 2, 2 }), "feedback baseline");
+            const auto reads = DeferredRenderer::readbacks.load();
+            const auto before = seed->load();
+            std::promise<void> permit;
+            blocker = block(permit);
+            draw(first);
+            draw(17);
+            draw(17);
+            require(!blocker->ready() && pending() && seed->load() == before,
+                "deferred feedback waited or published early");
+            permit.set_value();
+            issue(Gl::GetError);
+            require(cpu.x[0] == (first == 99 ? invalid_operation : no_error) &&
+                    (first == 99 || (DeferredRenderer::readbacks == reads && pending())) &&
+                    seed->load() == before + (first == 99 ? 2 : 3),
+                "feedback lost rejection, seed or deferred ownership");
+            auto expected = baseline;
+            if (first == 17)
+                expected.front() ^= 0xff;
+            if (first == 18)
+                ++expected.front();
+            issue(Gl::Finish);
+            require(SurfaceStore::read_shared_argb(backing) == expected, "feedback retry lost baseline");
+        }
+        require(arm64_perf_detail->draw_feedback_waits == feedback_waits &&
+                arm64_perf_detail->draw_producer_waits == producer_waits, "feedback incurred a wait");
+        // Seed a fresh CPU generation so the bootstrap check below does not
+        // inherit the published resident sequence from the Finish above.
+        require(SurfaceStore::write_shared_argb(backing, *SurfaceStore::read_shared_argb(backing), { 0, 0, 2, 2 }),
+            "reset bootstrap generation");
         // Bootstrap a deferred batch without a clear. Rejection must leave
         // the unmodified CPU image and seed available for the next attempt.
         for (const auto rejected : { true, false }) {
@@ -2636,9 +2700,10 @@ struct Arm64HostGlesSamplingCheck {
             blocker = block(permit);
             draw(98);
             immediate(Gl::Flush);
-            if (next == AfterFailure::Shader)
+            if (next == AfterFailure::Shader) {
+                context.bindings()[0] = image;
                 draw(17);
-            else if (next == AfterFailure::Private) {
+            } else if (next == AfterFailure::Private) {
                 fb.color_texture = independent;
                 clear(0xff223344);
                 draw(18);
@@ -3153,6 +3218,65 @@ struct Arm64HostGlesSamplingCheck {
             issue(Gl::Clear);
         };
         constexpr auto red = 0xffff0000U, blue = 0xff0000ffU;
+        Arm64PerfWindow perf { "EGL feedback" };
+        link(22, "varying highp vec2 uv; uniform sampler2D t,u;"
+            "void main(){gl_FragColor=vec4(texture2D(t,uv).b,texture2D(u,uv).r,0.,1.);}");
+        const auto u_location = group.programs.program(22)->remember_uniform_location("u");
+        require(u_location >= 0 && group.programs.set_uniform(22, u_location, 1),
+            "assign second feedback unit");
+        for (bool iosurface : { false, true }) {
+            color = source = iosurface ? shared : make(50);
+            context.texture_units[1][0] = source;
+            const auto generation = tracker->generation();
+            const auto before = arm64_perf_detail->draw_deferred;
+            const auto private_before = arm64_perf_detail->draw_private;
+            std::promise<void> permit;
+            auto blocked = enqueue_gles_host_work(0, [allow = permit.get_future().share()](DisplayFrame&) {
+                return allow.wait_for(5s) == std::future_status::ready;
+            });
+            require(bool(blocked), "block EGL feedback");
+            draw(18);
+            draw(19);
+            draw(22);
+            require(!blocked->ready() && tracker->generation() == generation &&
+                    !arm64_perf_detail->draw_feedback_waits && !arm64_perf_detail->draw_producer_waits &&
+                    (iosurface ? arm64_perf_detail->draw_deferred == before + 3 :
+                        arm64_perf_detail->draw_private == private_before + 3),
+                "feedback did not pipeline behind blocked worker");
+            permit.set_value();
+            flush_and_wait();
+            DisplayFrame output;
+            require(tracker->generation() == generation &&
+                    (iosurface ? SurfaceStore::read_shared_argb(*shared->storage->iosurface) ==
+                            std::vector<std::uint32_t>(4, red) :
+                        gles.renderer_->read_surface(*color->storage->target, output) &&
+                            output.pixels == std::vector<std::uint32_t>(4, red)),
+                "feedback snapshot sampled stale pixels");
+        }
+        auto mixed_source = make(51);
+        color = mixed_source;
+        draw(18);
+        flush_and_wait();
+        color = source = shared;
+        context.texture_units[1][0] = mixed_source;
+        draw(20);
+        draw(22);
+        require(SurfaceStore::read_shared_argb(*shared->storage->iosurface) ==
+                std::vector<std::uint32_t>(4, 0xffffff00U), "mixed feedback sampler lost input");
+        context.texture_units[1][0].reset();
+        auto mismatch = make(52);
+        source = mismatch;
+        require(!attach_surface(display, texture_2d), "attach feedback alias");
+        mismatch->storage->inverted_vertical = !shared->storage->inverted_vertical;
+        draw(19);
+        require(arm64_perf_detail->draw_feedback_waits == 1, "orientation mismatch pipelined");
+        source = shared;
+        source->sampler.min_filter = nearest_mipmap_linear;
+        draw(19);
+        source->sampler.min_filter = nearest;
+        require(arm64_perf_detail->draw_feedback_waits == 2 &&
+                SurfaceStore::read_shared_argb(*shared->storage->iosurface) ==
+                    std::vector<std::uint32_t>(4, 0xff000000), "incomplete mip feedback pipelined");
         if (!vulkan) {
             // Independent stores deliberately reuse the same numeric ID.
             Arm64DisplayResources second { { 2, 2 } }, third { { 2, 2 } };

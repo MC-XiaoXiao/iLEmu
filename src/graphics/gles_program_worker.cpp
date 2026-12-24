@@ -95,6 +95,7 @@ namespace {
         std::atomic_bool retiring { false };
         std::unique_ptr<GlesProgramRenderer> renderer;
         GlesDeferredCpuRenderer* deferred_cpu { };
+        bool feedback {}, multiple_feedback {};
         // FIFO-only. A pre-mutation rejection leaves the native attachment
         // at the predecessor of the rejected chain.
         struct Rejection {
@@ -847,6 +848,7 @@ namespace {
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
+        add(sizeof(GlesProgramDraw::FeedbackSample), draw.feedback_samples.size());
         add(sizeof(GlesProgramDraw::DeferredSample), draw.deferred_samples.size());
         add(sizeof(GlesProgramDraw::ResidentSample), draw.resident_samples.size());
         for (const auto& output : draw.color_outputs) {
@@ -1268,6 +1270,8 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             backend->deferred_cpu = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
             if (backend->renderer) {
                 backend->renderer->use_dedicated_thread();
+                backend->feedback = backend->renderer->supports_feedback_samples(false);
+                backend->multiple_feedback = backend->renderer->supports_feedback_samples(true);
                 info.name = std::string { backend->renderer->name() };
                 info.target = backend->renderer->program_target_identity();
             }
@@ -1330,6 +1334,11 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_flush()
     if (result)
         state_->dirty = false;
     return result;
+}
+
+bool GlesProgramWorker::supports_feedback_samples(bool multiple) const noexcept
+{
+    return state_->initialized && (multiple ? state_->backend->multiple_feedback : state_->backend->feedback);
 }
 
 bool GlesProgramWorker::supports_deferred_cpu_draws() const noexcept
@@ -1944,6 +1953,15 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                         if (!sample.texture)
                             return false;
                     }
+                }
+                for (const auto& sample : packet->draw.feedback_samples) {
+                    if (!sample.producer)
+                        continue;
+                    // Ordinary retries already own the captured CPU baseline.
+                    // For live attachments verify the exact writer before import.
+                    const auto generation = sample.producer->surface_generation();
+                    if (!generation || (target.surface && target.surface->pixel_generation() != generation))
+                        return false;
                 }
                 backend->camera.reset();
                 auto& renderer = *backend->renderer;

@@ -714,6 +714,7 @@ namespace {
         {
             if (context_ != EGL_NO_CONTEXT && surface_ != EGL_NO_SURFACE &&
                 eglMakeCurrent(display_, surface_, surface_, context_)) {
+                glDeleteTextures(1, &feedback_color_);
                 for (const auto& [key, program] : programs_) {
                     static_cast<void>(key);
                     glDeleteProgram(program.object);
@@ -1013,6 +1014,11 @@ namespace {
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
         }
 #endif
+        bool supports_feedback_samples(bool multiple) const noexcept override
+        {
+            return !multiple || sampling_.samplers();
+        }
+
         bool flush_commands() override
         {
             Binding binding { *this };
@@ -1121,6 +1127,14 @@ namespace {
                     frame.pixels.size() !=
                         static_cast<std::size_t>(frame.width) * frame.height))
                 return false;
+            for (const auto& sample : draw.feedback_samples) {
+                if (sample.unit >= draw.samplers.size() || sample.width != frame.width ||
+                    sample.height != frame.height || sample.inverted_vertical != state.render_target_inverted_vertical ||
+                    !supports_feedback_samples(draw.feedback_samples.size() > 1) ||
+                    (sample.sampler.min_filter != GL_NEAREST && sample.sampler.min_filter != GL_LINEAR) ||
+                    sample.sampler.max_anisotropy != 1.0F)
+                    return fail_dependent();
+            }
             if (deferred) {
                 if (!sequence || !frame.width || !frame.height ||
                     frame.width > std::uint32_t(std::numeric_limits<GLsizei>::max()) ||
@@ -1336,6 +1350,33 @@ namespace {
                     static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height), texture_format_,
                     GL_UNSIGNED_BYTE, pixels);
+            }
+            // The current FBO now contains the exact predecessor, including
+            // imported targets and full CPU uploads. Copying ignores raster
+            // scissor, viewport and color masks. All units share this snapshot.
+            if (!draw.feedback_samples.empty()) {
+                glActiveTexture(GL_TEXTURE0);
+                if (!feedback_color_)
+                    glGenTextures(1, &feedback_color_);
+                glBindTexture(GL_TEXTURE_2D, feedback_color_);
+                const auto width = static_cast<GLsizei>(frame.width);
+                const auto height = static_cast<GLsizei>(frame.height);
+                if (feedback_width_ != width || feedback_height_ != height) {
+                    feedback_width_ = 0;
+                    feedback_height_ = 0;
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+                        GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    if (glGetError() != GL_NO_ERROR) {
+                        glBindTexture(GL_TEXTURE_2D, 0);
+                        return false;
+                    }
+                    feedback_width_ = width;
+                    feedback_height_ = height;
+                }
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                if (glGetError() != GL_NO_ERROR)
+                    return false;
             }
             if (is_clear) {
                 const auto argb = *draw.clear_argb;
@@ -2042,7 +2083,9 @@ namespace {
             }
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
                 if (unit < units &&
-                    (std::ranges::find(draw.deferred_samples, unit,
+                    (std::ranges::find(draw.feedback_samples, unit,
+                         &GlesProgramDraw::FeedbackSample::unit) != draw.feedback_samples.end() ||
+                     std::ranges::find(draw.deferred_samples, unit,
                          &GlesProgramDraw::DeferredSample::unit) != draw.deferred_samples.end() ||
                      std::ranges::find(draw.resident_samples, unit,
                          &GlesProgramDraw::ResidentSample::unit) != draw.resident_samples.end()))
@@ -2379,11 +2422,40 @@ namespace {
             EglProgramRenderer& renderer;
             const GlesProgramDraw& draw;
             std::size_t bound {};
+            std::size_t feedback_bound {};
             bool issued {};
+
+            void bind_texture(std::size_t index, GLuint color, const GlesSamplerState& sampler)
+            {
+                auto& api = renderer.sampling_;
+                const auto unit = static_cast<GLuint>(index);
+                glActiveTexture(GL_TEXTURE0 + unit);
+                glBindTexture(GL_TEXTURE_2D, color);
+                auto& object = renderer.deferred_samplers_[unit];
+                if (api.samplers()) {
+                    if (!object)
+                        api.generate(1, &object);
+                    api.bind(unit, object);
+                }
+                const auto set = [&](GLenum name, GLenum value) {
+                    if (api.samplers())
+                        api.parameter(object, name, static_cast<GLint>(value));
+                    else
+                        glTexParameteri(GL_TEXTURE_2D, name, static_cast<GLint>(value));
+                };
+                set(GL_TEXTURE_MIN_FILTER, sampler.min_filter);
+                set(GL_TEXTURE_MAG_FILTER, sampler.mag_filter);
+                set(GL_TEXTURE_WRAP_S, sampler.wrap_s);
+                set(GL_TEXTURE_WRAP_T, sampler.wrap_t);
+            }
 
             bool bind()
             {
                 auto& api = renderer.sampling_;
+                for (const auto& sample : draw.feedback_samples) {
+                    bind_texture(sample.unit, renderer.feedback_color_, sample.sampler);
+                    ++feedback_bound;
+                }
                 for (const auto& sample : draw.deferred_samples) {
                     auto* image = dynamic_cast<Export*>(sample.texture.get());
                     if (!image || sample.unit >= draw.samplers.size())
@@ -2407,26 +2479,8 @@ namespace {
                         api.wait(ready, 0, GL_TIMEOUT_IGNORED);
                         api.release(ready);
                     }
-                    const auto unit = static_cast<GLuint>(sample.unit);
-                    glActiveTexture(GL_TEXTURE0 + unit);
-                    glBindTexture(GL_TEXTURE_2D, image->color);
-                    auto& object = renderer.deferred_samplers_[unit];
-                    if (api.samplers()) {
-                        if (!object)
-                            api.generate(1, &object);
-                        api.bind(unit, object);
-                    }
+                    bind_texture(sample.unit, image->color, sample.sampler);
                     ++bound;
-                    const auto set = [&](GLenum name, GLenum value) {
-                        if (api.samplers())
-                            api.parameter(object, name, static_cast<GLint>(value));
-                        else
-                            glTexParameteri(GL_TEXTURE_2D, name, static_cast<GLint>(value));
-                    };
-                    set(GL_TEXTURE_MIN_FILTER, sample.sampler.min_filter);
-                    set(GL_TEXTURE_MAG_FILTER, sample.sampler.mag_filter);
-                    set(GL_TEXTURE_WRAP_S, sample.sampler.wrap_s);
-                    set(GL_TEXTURE_WRAP_T, sample.sampler.wrap_t);
                 }
                 return true;
             }
@@ -2436,6 +2490,13 @@ namespace {
                 auto& api = renderer.sampling_;
                 bool ok = true;
                 bool flush = false;
+                while (feedback_bound) {
+                    const auto unit = static_cast<GLuint>(draw.feedback_samples[--feedback_bound].unit);
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    if (api.samplers())
+                        api.bind(unit, 0);
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                }
                 while (bound) {
                     const auto& sample = draw.deferred_samples[--bound];
                     auto& image = static_cast<Export&>(*sample.texture);
@@ -2723,6 +2784,8 @@ namespace {
         }
         std::shared_ptr<ShareGroup> group_;
         SamplingApi sampling_;
+        GLuint feedback_color_ {};
+        GLsizei feedback_width_ {}, feedback_height_ {};
         // Deferred leases set only ES2 filter/wrap fields. Keep ES3 compare,
         // LOD and anisotropy state on separate guest sampler objects.
         std::array<GLuint, gles_abi::programmable_texture_unit_count> deferred_samplers_ {};

@@ -335,7 +335,6 @@ Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
 bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
     std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources& display)
 {
-    Arm64Timer timer { Arm64Phase::OtherGl };
     if (svc != host_svc || !gateway_ || host_call_)
         return false;
     const auto pc = cpu.pc - 4U;
@@ -343,6 +342,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         (pc - gateway_) % 4U != 0 || std::ranges::find(entries_, pc) != entries_.end())
         return false;
 
+    Arm64Timer timer { Arm64Phase::OtherGl };
     const auto operation = operations_[(pc - gateway_) / 4U];
     auto* detail = arm64_perf_detail ? &perf_gl(static_cast<std::size_t>(operation)) : nullptr;
     if (detail)
@@ -555,13 +555,13 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 {
     if (svc != host_svc)
         return false;
-    Arm64Timer dispatch_timer { Arm64Phase::OtherGl };
     const auto pc = cpu.pc - 4U;
     const auto entry = std::ranges::find(entries_, pc);
     const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
                           (pc - gateway_) % 4U == 0;
     if (entry == entries_.end() && !in_table)
         return false;
+    Arm64Timer dispatch_timer { Arm64Phase::OtherGl };
     static_assert(gl_count + entry_count <= UINT8_MAX);
     dispatch_operation_ = static_cast<std::uint8_t>(entry == entries_.end()
         ? static_cast<std::size_t>(operations_[(pc - gateway_) / 4U])

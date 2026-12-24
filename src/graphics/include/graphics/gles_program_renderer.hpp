@@ -37,6 +37,15 @@ struct GlesProgramDraw : GlesFragmentState {
     // carry a separately clipped rectangle in host row order.
     std::optional<std::uint32_t> clear_argb;
     std::shared_ptr<const GlesAttachmentClear> clear_attachments;
+    // Snapshot the current color attachment after resolving the FIFO input.
+    struct FeedbackSample {
+        std::size_t unit;
+        GlesSamplerState sampler;
+        std::uint32_t width, height;
+        bool inverted_vertical;
+        std::shared_ptr<const GlesWorkCompletion> producer {};
+    };
+    std::vector<FeedbackSample> feedback_samples;
     struct DeferredSample {
         std::size_t unit;
         GlesSamplerState sampler;
@@ -200,6 +209,7 @@ public:
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
     virtual void use_dedicated_thread() { }
+    [[nodiscard]] virtual bool supports_feedback_samples(bool) const noexcept { return false; }
     [[nodiscard]] virtual bool flush_commands() { return true; }
     // Complete prior native work without materializing any attachment.
     // Synchronous renderers have no outstanding device work.
@@ -519,6 +529,7 @@ public:
     // Uses an independent zero-byte emergency FIFO credit.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_discard_deferred_cpu(
         GlesRenderTargetKey target, std::uint64_t sequence);
+    [[nodiscard]] bool supports_feedback_samples(bool multiple) const noexcept;
     [[nodiscard]] bool supports_deferred_cpu_draws() const noexcept;
     [[nodiscard]] static bool can_capture_private_target(const PreparedDraw& draw);
     // Capture and publish in one FIFO command. A successful empty frame means
