@@ -676,12 +676,18 @@ public:
         return { native_api, {} };
     }
     bool draw_shared_target(const DisplayFrame& frame, GlesRenderTargetKey,
-        const GlesProgramDraw&, std::uint32_t, const GlesRasterState&,
+        const GlesProgramDraw& draw, std::uint32_t, const GlesRasterState&,
         std::shared_ptr<GlesProgramTarget> input) override
     {
         const auto& surface = input->surface();
         auto pixels = surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
-        ++pixels.front();
+        if (!draw.resident_samples.empty()) {
+            const auto& sample = draw.resident_samples.front();
+            if (!sample.lifetime || sample.surface->pixel_generation() != sample.generation)
+                return false;
+            pixels = sample.surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
+        } else
+            ++pixels.front();
         surface->replace_cpu(std::move(pixels));
         frame_ = frame;
         frame_.host_surface = surface;
@@ -707,7 +713,7 @@ public:
         return true;
     }
     std::string_view name() const override { return "retained target fixture"; }
-private:
+protected:
     DisplayFrame frame_;
 };
 
@@ -743,6 +749,10 @@ public:
         const GlesProgramDraw& draw, std::uint32_t mode, const GlesRasterState& state,
         std::shared_ptr<GlesProgramTarget> input) override
     {
+        if (draw.program == 98)
+            throw std::runtime_error("mock private producer threw");
+        if (draw.program == 99)
+            return false;
         if (draw.program == 20) {
             inputs.push_back({ reinterpret_cast<std::uintptr_t>(draw.state),
                 draw.state->uniforms.at(0).values, draw.indices, draw.attributes.at(0) });
@@ -753,6 +763,18 @@ public:
             if (!sample.producer || !lease || lease->sequence != sequence_ || lease->key != key_)
                 return false;
             input->surface()->replace_cpu(pixels_.pixels);
+            frame_ = frame;
+            frame_.host_surface = input->surface();
+            return true;
+        }
+        if (draw.program == 17 && draw.textures[0]) {
+            const auto* texture = state.resources->texture(draw.textures[0]);
+            if (!texture || !texture->levels.contains(0))
+                return false;
+            const auto pixels = texture->levels.at(0).pixels();
+            input->surface()->replace_cpu(pixels);
+            frame_ = frame;
+            frame_.host_surface = input->surface();
             return true;
         }
         return Renderer::draw_shared_target(frame, key, draw, mode, state, std::move(input));
@@ -792,7 +814,10 @@ public:
             const auto* sampler = draw.state->uniform_at(0);
             if (sample.unit != static_cast<unsigned>(sampler ? sampler->integer.value_or(0) : 0))
                 return GlesDeferredDrawStatus::Failed;
-            pixels_.pixels.front() = 0xff123456U + static_cast<unsigned>(sample.unit);
+            if (sample.producer)
+                pixels_.pixels = sample.surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
+            else
+                pixels_.pixels.front() = 0xff123456U + static_cast<unsigned>(sample.unit);
         }
         sequence_ = sequence;
         key_ = key;
@@ -1399,7 +1424,7 @@ struct Arm64HostGlesSamplingCheck {
         group.limits.emplace();
         Arm64PerfWindow perf { "CPU FIFO" };
         require(group.worker->supports_deferred_cpu_draws(), "mock deferred renderer is unavailable");
-        for (auto name : { 17U, 18U, 99U }) {
+        for (auto name : { 17U, 18U, 98U, 99U }) {
             require(group.programs.create_program(name) == name, "create FIFO program");
             auto& program = *group.programs.program(name);
             program.linked = program.deferred_cpu_compatible = true;
@@ -1783,6 +1808,175 @@ struct Arm64HostGlesSamplingCheck {
                 reinterpret_cast<std::uintptr_t>(&context) });
         };
         require(seed && gate, "missing gate for deferred CPU fixture");
+        // Freeze the executor across production, sampling and overwrite.
+        // The private shader increments pixel zero after its clear.
+        const auto destination = make(37, false);
+        for (const auto& output : { destination, shared }) {
+            std::promise<void> allow;
+            blocker = block(allow);
+            const auto waits = arm64_perf_detail->draw_producer_waits;
+            const auto generation = surface.pixel_generation();
+            fb.color_texture = source;
+            clear(0xff123400);
+            draw(18);
+            context.bindings()[0] = source;
+            fb.color_texture = output;
+            if (output == shared)
+                clear(0xff000000);
+            draw(17);
+            fb.color_texture = source;
+            clear(0xffabcdef);
+            require(!blocker->ready() && surface.pixel_generation() == generation &&
+                    arm64_perf_detail->draw_producer_waits == waits &&
+                    (output != shared || pending()), "dependent FIFO pass parked or ran early");
+            allow.set_value();
+            await(blocker);
+            issue(Gl::Finish);
+            const auto actual = output == shared ? SurfaceStore::read_shared_argb(backing)
+                : output->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
+            require(actual == std::vector<std::uint32_t> { 0xff123401, 0xff123400, 0xff123400, 0xff123400 } &&
+                    surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                        std::vector<std::uint32_t>(4, 0xffabcdef) &&
+                    !context.error->load() && !gate->failed() && !pending(),
+                "dependent sampler missed its producer or consumed the overwrite");
+        }
+        // Failed production cannot silently sample the old generation.
+        {
+            std::promise<void> allow;
+            blocker = block(allow);
+            fb.color_texture = source;
+            draw(99);
+            fb.color_texture = destination;
+            clear(0xff224466);
+            draw(17);
+            allow.set_value();
+            await(blocker);
+            issue(Gl::GetError);
+            require(cpu.x[0] == invalid_operation &&
+                    destination->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                        std::vector<std::uint32_t>(4, 0xff224466),
+                "failed FIFO producer supplied stale pixels");
+            fb.color_texture = source;
+        }
+        // Force the opposite timing: reap the producer and consume its GL
+        // error before sampling. No result credit survives the reap.
+        for (unsigned program_id : { 99U, 98U }) {
+            fb.color_texture = source;
+            clear(0xff010101);
+            draw(program_id);
+            issue(Gl::GetError);
+            require(cpu.x[0] == invalid_operation && group.pending_private_draws.empty() &&
+                    source->storage->private_writer && !source->storage->private_writer->succeeded(),
+                "reaping forgot a failed producer");
+            if (program_id == 99)
+                static_cast<void>(surface.mark_gpu_write()); // Would otherwise pick the resident path.
+            fb.color_texture = destination;
+            const auto before_draw = destination->storage->target->pixel_generation();
+            draw(17);
+            require(context.error->take() == invalid_operation && group.pending_private_draws.empty() &&
+                    !gles.refresh_sampled_texture(group, *source) &&
+                    destination->storage->target->pixel_generation() == before_draw,
+                "reaped failure allowed sampling stale pixels");
+            fb.color_texture = source;
+            if (program_id == 99) {
+                clear(0xff445566);
+            } else {
+                source->storage->internal_format = rgba;
+                cpu.sp = base + 256;
+                require(memory.write32(cpu.sp, unsigned_byte) && memory.write64(cpu.sp + 8, base + 320),
+                    "stage subimage arguments");
+                for (unsigned i = 0; i < 4; ++i)
+                    require(memory.write32(base + 320 + 4 * i, 0xff445566), "stage subimage pixels");
+                cpu.x[1] = texture_2d;
+                cpu.x[2] = cpu.x[3] = cpu.x[4] = 0;
+                cpu.x[5] = cpu.x[6] = 2;
+                cpu.x[7] = bgra_apple;
+                immediate(Gl::TexSubImage2D);
+                require(!source->storage->private_writer, "subimage retained a failed dependency");
+            }
+            issue(Gl::Flush);
+            fb.color_texture = destination;
+            draw(17);
+            issue(Gl::Finish);
+            require(!context.error->load() &&
+                    destination->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                        std::vector<std::uint32_t>(4, 0xff445566),
+                "authoritative overwrite did not restore sampling");
+        }
+        // Recreating level zero replaces the failed storage itself.
+        {
+            auto recreated = make(38, false);
+            context.bindings()[0] = recreated;
+            fb.color_texture = recreated;
+            draw(99);
+            issue(Gl::GetError);
+            const auto old = recreated->storage;
+            require(cpu.x[0] == invalid_operation && old->private_writer &&
+                    !old->private_writer->succeeded(), "missing failed storage before replacement");
+            cpu.x[1] = texture_2d;
+            cpu.x[2] = cpu.x[6] = 0;
+            cpu.x[3] = rgba;
+            cpu.x[4] = cpu.x[5] = 2;
+            cpu.x[7] = bgra_apple;
+            immediate(Gl::TexImage2D);
+            require(recreated->storage && recreated->storage != old && !recreated->storage->private_writer &&
+                    gles.refresh_sampled_texture(group, *recreated) && !context.error->load(),
+                "level-zero replacement inherited the failed writer");
+            context.bindings()[0] = source;
+        }
+        // A rejected dependency leaves the native sequence at the first
+        // clear. A complete overwrite still commits, without losing the error.
+        for (bool failed_input : { true, false }) {
+            std::promise<void> allow;
+            blocker = block(allow);
+            fb.color_texture = source;
+            if (failed_input)
+                draw(99);
+            fb.color_texture = shared;
+            const auto prior = seed->load();
+            clear(0xff111100);
+            draw(failed_input ? 17 : 99);
+            if (!failed_input) {
+                // A masked clear still depends on the rejected predecessor.
+                // It must not commit or increment the seed.
+                context.color_mask[0] = false;
+                clear(0xffabcdef);
+                context.color_mask.fill(true);
+            }
+            clear(0xff222200);
+            require(!blocker->ready() && pending() && seed->load() == prior, "rejection ran early");
+            allow.set_value();
+            await(blocker);
+            issue(Gl::Finish);
+            require(context.error->take() == invalid_operation && !gate->failed() && !pending() &&
+                    seed->load() == prior + 2 &&
+                    SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff222200),
+                "pre-mutation rejection broke a queued full clear");
+        }
+        // Inject a write outside the bridge between producer and consumer.
+        // Reject before touching the deferred destination, preserving its clear.
+        for (bool queued : { true, false }) {
+            std::promise<void> allow;
+            blocker = block(allow);
+            fb.color_texture = source;
+            if (queued)
+                clear(0xff445566);
+            else
+                static_cast<void>(surface.mark_gpu_write());
+            auto mutation = enqueue_gles_host_work(0, [&](DisplayFrame&) {
+                surface.replace_cpu(std::vector<std::uint32_t>(4, 0xff777777));
+                return true;
+            });
+            fb.color_texture = shared;
+            clear(0xff112233);
+            draw(17);
+            allow.set_value();
+            await(mutation);
+            issue(Gl::Finish);
+            require(context.error->take() == invalid_operation && !gate->failed() && !pending() &&
+                    SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff112233),
+                "stale producer damaged the deferred publication");
+        }
         // A confirmed batch backpressures the thirteenth command. Once
         // admitted, the retried draw must fence its own sampled generation.
         const auto first_seed = seed->load();
@@ -1924,6 +2118,29 @@ struct Arm64HostGlesSamplingCheck {
                 SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff102030),
             "finish failed to recover after a rejected draw");
 
+        // Lease an unfinished IOSurface on the same worker. A later
+        // overwrite may replace A only after the private draw consumed it.
+        {
+            std::promise<void> allow;
+            blocker = block(allow);
+            const auto reads = DeferredRenderer::readbacks.load();
+            clear(0xff334455);
+            fb.color_texture = destination;
+            context.bindings()[0] = shared;
+            draw(17);
+            fb.color_texture = shared;
+            clear(0xff667788);
+            require(!blocker->ready() && pending(), "same-worker lease parked or drained");
+            allow.set_value();
+            await(blocker);
+            issue(Gl::Flush);
+            require(!context.error->load() && pending() && DeferredRenderer::readbacks == reads &&
+                    destination->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                        std::vector<std::uint32_t>(4, 0xff334455) &&
+                    SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff667788) &&
+                    !gate->failed(), "late lease lost FIFO order or publication");
+        }
+
         // Sampling a completed, pending IOSurface must lease exactly the
         // latest attachment without consuming its eventual CPU publication.
         const auto before_lease = DeferredRenderer::readbacks.load();
@@ -1949,6 +2166,37 @@ struct Arm64HostGlesSamplingCheck {
         require(other && init, "create second deferred CPU worker");
         await(init->completion);
         other->complete_initialization(std::move(init->value));
+        other->record_program(17, true);
+        {
+            std::promise<void> allow;
+            blocker = block(allow);
+            const auto reads_before = DeferredRenderer::readbacks.load();
+            clear(0xff345678);
+            fb.color_texture = destination;
+            context.bindings()[0] = shared;
+            std::swap(group.worker, other);
+            context.program = 17;
+            cpu.x[1] = triangles;
+            cpu.x[2] = 3;
+            cpu.x[3] = unsigned_byte;
+            cpu.x[4] = base;
+            dispatch(Gl::DrawElements);
+            require(gles.has_pending_host_call() && cpu.pc == gles.gateway_ &&
+                    !blocker->ready() && gles.complete_host_calls().empty() && pending(),
+                "different worker bypassed the producer barrier");
+            allow.set_value();
+            await(blocker);
+            complete(Gl::DrawElements);
+            issue(Gl::Finish);
+            require(!gate->failed() && !pending() && DeferredRenderer::readbacks == reads_before + 1 &&
+                    !context.error->load() &&
+                    destination->storage->target->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels ==
+                        std::vector<std::uint32_t>(4, 0xff345678),
+                "cross-worker CPU fallback lost the exact IOSurface producer");
+            std::swap(group.worker, other);
+            fb.color_texture = shared;
+            context.bindings()[0] = source;
+        }
         auto* tracker = SurfaceStore::shared_page_tracker(backing);
         for (auto replacement : { 0xff020202U, 0xffbadbadU, 0xffdead01U, 0xffdead02U, 0xff030303U }) {
             const bool rollback = replacement != 0xff020202 && replacement != 0xff030303;
@@ -2287,8 +2535,11 @@ struct Arm64HostGlesSamplingCheck {
             teardown.set_value();
             // Exit flush and exec reset must each finish an orphaned call,
             // and a reset after a flush must not signal the layer twice.
-            if (fail)
+            if (fail) {
+                std::cerr << "Injecting teardown readback failure (one publication failure expected)\n";
                 bridge.flush_shared_publications();
+                require(peer_gate->failed(), "teardown readback failure did not quarantine backing");
+            }
             peer.gateway_ = 0; // No overrides were installed by this fixture.
             bridge.reset(core);
             require(!screen.has_queued_swap(std::nullopt) && screen.display().presented_frames() == before + 1 &&
@@ -2338,6 +2589,7 @@ struct Arm64HostGlesSamplingCheck {
         await(blocker);
         // Simulate a competing observer retiring the failed batch before
         // the original caller is polled. A retry must still return the error.
+        std::cerr << "Injecting swap readback failure (one publication failure expected)\n";
         require(!Arm64HostGles::drain_lazy_shared() && Arm64HostGles::drain_lazy_shared() &&
                 finish_signal() == 10015 && context.error->take() == invalid_operation &&
                 display.has_queued_swap(failed_token) && display.current_swap_token() == next_token &&

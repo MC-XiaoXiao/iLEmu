@@ -733,6 +733,10 @@ void check_mach_timer(Fixture& f)
     const auto watched = f.port(Right::Receive);
     const auto other = f.port(Right::Receive);
     const auto due = f.ticks + f.cpu.counter_frequency() / 100;
+    // Keep the first right empty through a sibling delivery and a cache
+    // rebuild. Its own enqueue must still invalidate the negative scan.
+    const auto sibling = f.port(Right::Receive);
+    f.add(fd, { sibling, filter_mach_port, event_add | event_clear });
     f.add(fd, { watched, filter_mach_port, event_add | event_clear });
     f.add(fd, { 17, filter_timer, event_add | event_one_shot, 0, 10 });
     f.wait(fd, 3);
@@ -760,6 +764,14 @@ void check_mach_timer(Fixture& f)
     require(ready.size() == 1 && ready[0].slot == 3 && f.event().ident == watched,
         "matching enqueue survives journal overwrite");
     f.expect_empty(fd);
+    f.wait(fd, 3);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(sibling));
+    }
+    const auto second = f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Mach);
+    require(second.size() == 1 && second[0].slot == 3 && f.event().ident == sibling,
+        "cached empty sibling lost its Mach dependency");
     f.kernel.select_thread(0);
 }
 

@@ -1073,8 +1073,11 @@ void XnuScheduler::dispatch_slice(ThreadRecord& record, std::size_t processor, b
 }
 
 XnuPreemption XnuScheduler::preemption_for(
-    XnuThreadId running_thread, std::size_t processor) const
+    XnuThreadId running_thread, std::size_t processor,
+    std::span<const XnuScheduledSlice> completed_lanes, bool* equal_peer) const
 {
+    if (equal_peer)
+        *equal_peer = false;
     PerformanceLatencyScope latency { PerfLatencyKind::SchedulerPreemptionCheck,
         performance_counters().cpu_source_diagnostics_enabled() };
     const auto observe = [](XnuPreemption result) {
@@ -1103,10 +1106,29 @@ XnuPreemption XnuScheduler::preemption_for(
     if (!queue)
         return observe(XnuPreemption::None);
 
-    // The selected queue already holds the authoritative thread record.
-    const auto& candidate = peek_highest(*queue).info;
+    // Serialized lanes share a round origin. A front continuation just
+    // returned by another CPU is still occupying that CPU for this round.
+    // Never mask a fresh wake, a rebound thread or a different queued peer.
+    const auto* head = &peek_highest(*queue);
+    const auto occupied = [&](const ThreadRecord& record) {
+        return !record.info.realtime && record.front_continuation && !record.info.bound_processor &&
+            std::ranges::any_of(completed_lanes, [&](const auto& lane) {
+                return lane.processor != processor && lane.thread == record.id &&
+                    lane.runnable_generation + 1 == record.runnable_generation;
+            });
+    };
+    if (!completed_lanes.empty() && occupied(*head)) {
+        const auto next = peek_matching_for_processor(processor,
+            [&](auto id) { return !occupied(threads_.at(id)); });
+        if (!next)
+            return observe(XnuPreemption::None);
+        head = &threads_.at(*next);
+    }
+    const auto& candidate = head->info;
     const auto candidate_priority = candidate.scheduled_priority;
     const auto current_priority = current->second.info.scheduled_priority;
+    if (equal_peer)
+        *equal_peer = candidate_priority == current_priority;
     const auto first_timeslice = current->second.info.remaining_quantum != 0;
     bool preempt = first_timeslice ? candidate_priority > current_priority
                                    : candidate_priority >= current_priority;

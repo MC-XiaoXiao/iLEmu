@@ -644,6 +644,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             note = advance(note);
             continue;
         }
+        // A changed sibling can force a full walk of a Mach-heavy queue.
+        // Rebuild the dependency without constructing a wire event or
+        // dispatching twice for every still-empty receive right.
+        if (note->filter == filter_mach_port && note->empty_mach_queue_pid == task &&
+            note->empty_mach_queue_object != 0 &&
+            (note->empty_mach_global_generation == global_mach_gen ||
+                note->empty_mach_queue_generation ==
+                    shared_state_->mach_receive_generation_snapshot(note->empty_mach_queue_object))) {
+            note->empty_mach_global_generation = global_mach_gen;
+            if (observe) {
+                Kqueue::NegativeScan::Generation::add_dependency(
+                    negative.mach_dependencies, note->empty_mach_queue_object);
+                negative.tracks_mach = true;
+            }
+            note->clear_delivered = false;
+            note->activation.reset();
+            note = advance(note);
+            continue;
+        }
         const auto remember_dynamic = [&] {
             if (!observe)
                 return;
@@ -665,16 +684,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         std::uint32_t empty_mach_object = 0;
         switch (note->filter) {
         case filter_mach_port: {
-            if (note->empty_mach_queue_pid == task &&
-                note->empty_mach_queue_object != 0 &&
-                (note->empty_mach_global_generation == global_mach_gen ||
-                    note->empty_mach_queue_generation ==
-                        shared_state_->mach_receive_generation_snapshot(
-                            note->empty_mach_queue_object))) {
-                note->empty_mach_global_generation = global_mach_gen;
-                empty_mach_object = note->empty_mach_queue_object;
-                break;
-            }
             const auto object = mach_support::resolve_receive_object(
                 *shared_state_, task, ident);
             if (extended && object != note->mach_receive_object) {

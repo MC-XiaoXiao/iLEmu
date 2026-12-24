@@ -43,6 +43,15 @@ struct GlesProgramDraw : GlesFragmentState {
         // Retain the executor-owned producer until after the texture lease.
         std::shared_ptr<const void> producer;
         std::shared_ptr<GlesDeferredTexture> texture;
+        // Same-worker private consumers can acquire their one lease on the
+        // FIFO, after this exact deferred producer has executed.
+        struct Pending {
+            GlesRenderTargetKey key;
+            std::shared_ptr<const GlesWorkCompletion> completion;
+            std::uint32_t width, height;
+            bool inverted;
+        };
+        std::optional<Pending> pending {};
     };
     std::vector<DeferredSample> deferred_samples;
     // Host-only references. The FIFO resolves the exact publication or
@@ -55,6 +64,7 @@ struct GlesProgramDraw : GlesFragmentState {
         bool inverted_vertical;
         std::uint64_t generation;
         std::shared_ptr<void> lifetime;
+        std::shared_ptr<const GlesWorkCompletion> producer {};
     };
     std::vector<ResidentSample> resident_samples;
     struct Attribute {
@@ -222,7 +232,7 @@ enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn };
 class GlesDeferredCpuRenderer {
 public:
     virtual ~GlesDeferredCpuRenderer() = default;
-    // Metadata only. Called off the FIFO, with no GL calls or CPU observation.
+    // Metadata only. No GL calls or CPU observation, on or off the FIFO.
     virtual std::shared_ptr<GlesDeferredTexture> lease_texture(
         const GlesDeferredCpuRenderer&, GlesRenderTargetKey, std::uint64_t,
         std::uint32_t, std::uint32_t, bool, const GlesProgramDraw&) { return {}; }
@@ -293,8 +303,9 @@ public:
     {
         completion_->ticket_ = { sequence, std::move(source) };
     }
-    void publish(bool succeeded) noexcept
+    void publish(bool succeeded, std::uint64_t surface_generation = 0) noexcept
     {
+        completion_->surface_generation_ = surface_generation;
         completion_->status_.store(succeeded
                                       ? GlesWorkCompletion::Status::Completed
                                       : GlesWorkCompletion::Status::Failed,

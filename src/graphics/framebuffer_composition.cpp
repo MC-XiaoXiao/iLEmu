@@ -24,6 +24,8 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination, std::uint32_t background)
 {
+    if (!source_geometry.valid() || source_pixels.empty())
+        return;
     const auto blend_channel = [](std::uint32_t foreground,
                                    std::uint32_t destination_channel,
                                    std::uint32_t inverse_alpha) {
@@ -65,6 +67,8 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
         return;
     if (full_layer && std::all_of(source_pixels.begin(), source_pixels.end(),
             [](std::uint32_t pixel) { return (pixel >> 24U) == 255U; })) {
+        if (&pixels == &source_pixels)
+            return;
         pixels = std::move(source_pixels);
         return;
     }
@@ -78,22 +82,39 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
                 static_cast<double>(source.x) + horizontal * source.width, 0.0,
                 static_cast<double>(source_geometry.width - 1U))));
     }
+    // Prove contiguity from the original rounded coordinates, including
+    // fractional offsets and clipping. Scaled rows retain their gather map.
+    bool contiguous = true;
+    for (std::size_t i = 1; i < source_columns.size(); ++i)
+        if (source_columns[i] != source_columns.front() + i) {
+            contiguous = false;
+            break;
+        }
     for (auto y = destination_top; y < destination_bottom; ++y) {
         const auto vertical =
             (static_cast<float>(y) + 0.5F - destination.y) / destination.height;
         const auto source_y = static_cast<std::uint32_t>(std::floor(
             std::clamp(static_cast<double>(source.y) + vertical * source.height,
                 0.0, static_cast<double>(source_geometry.height - 1U))));
-        for (auto x = destination_left; x < destination_right; ++x) {
-            const auto source_x =
-                source_columns[static_cast<std::size_t>(x - destination_left)];
-            const auto source_pixel =
-                source_pixels[static_cast<std::size_t>(source_y) *
-                                  source_geometry.width +
-                              static_cast<std::size_t>(source_x)];
-            auto& destination_pixel =
-                pixels[static_cast<std::size_t>(y) * geometry.width +
-                       static_cast<std::size_t>(x)];
+        const auto* row = source_pixels.data() + std::size_t { source_y } * source_geometry.width;
+        auto* output = pixels.data() + static_cast<std::size_t>(y) * geometry.width + destination_left;
+        const auto* first = row + source_columns.front();
+        const auto width = source_columns.size();
+        if (contiguous && width >= 16 && &pixels != &source_pixels) {
+            if (!*first && std::all_of(first, first + width, [](auto pixel) { return !pixel; }))
+                continue;
+            if ((*first >> 24U) == 255U &&
+                std::all_of(first, first + width, [](auto pixel) { return (pixel >> 24U) == 255U; })) {
+                std::copy_n(first, width, output);
+                continue;
+            }
+        }
+        for (std::size_t x = 0; x < width; ++x) {
+            const auto source_pixel = contiguous ? first[x] : row[source_columns[x]];
+            // Zero alpha alone is insufficient for non-premultiplied input.
+            if (!source_pixel)
+                continue;
+            auto& destination_pixel = output[x];
             const auto alpha = source_pixel >> 24U;
             if (alpha == 255U) {
                 destination_pixel = source_pixel;

@@ -347,7 +347,9 @@ public:
     }
 
     [[nodiscard]] XnuPreemption preemption_for(
-        XnuThreadId running_thread, std::size_t processor) const;
+        XnuThreadId running_thread, std::size_t processor,
+        std::span<const XnuScheduledSlice> completed_lanes = {},
+        bool* equal_peer = nullptr) const;
     // XNU's scheduler policy owns the yield decision. Resolve the physical
     // processor from the running thread instead of confusing it with the
     // emulator's per-process CPU-context slot.

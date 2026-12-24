@@ -162,6 +162,9 @@ private:
         // Only the session accesses this observer. Native readers and clears
         // execute on the same FIFO; a CPU subimage overwrite must wait for it.
         std::weak_ptr<const GlesWorkCompletion> last_sample;
+        // Reaping releases the result credit, but a failed producer must
+        // remain visible to future samplers until a write supersedes it.
+        std::shared_ptr<const GlesWorkCompletion> private_writer;
         // IOSurface pages are authoritative. A HostSurface is optional until
         // an ordinary CPU publication needs to retain a baseline.
         [[nodiscard]] bool has_color() const { return target || iosurface.has_value(); }
@@ -188,6 +191,7 @@ private:
         std::shared_ptr<Storage> target;
         std::shared_ptr<GlesWorkResult> result;
         std::uint64_t error_sequence;
+        std::shared_ptr<GlesProgramWorker> worker {};
     };
     // A memory observer can settle a deferred draw concurrently with the
     // session. Only error publication and consumption need this lock.

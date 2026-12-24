@@ -95,6 +95,13 @@ namespace {
         std::atomic_bool retiring { false };
         std::unique_ptr<GlesProgramRenderer> renderer;
         GlesDeferredCpuRenderer* deferred_cpu { };
+        // FIFO-only. A pre-mutation rejection leaves the native attachment
+        // at the predecessor of the rejected chain.
+        struct Rejection {
+            GlesRenderTargetKey target;
+            std::uint64_t admitted, predecessor;
+        };
+        std::optional<Rejection> rejection;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
     };
@@ -476,7 +483,9 @@ namespace {
                     std::lock_guard lock { discard_credit->mutex };
                     discard_credit->deferred_discard = false;
                 }
-                result->publish(success);
+                // Snapshot before the next FIFO command can overwrite it.
+                result->publish(success, success && result->frame.host_surface
+                    ? result->frame.host_surface->pixel_generation() : 0);
             }
         };
 
@@ -753,6 +762,21 @@ namespace {
         SurfaceCpuReadback target_capture;
         std::shared_ptr<GlesProgramTarget> shared_target;
         std::uint32_t mode;
+
+        // Only accepted private producers can supply a late generation.
+        // Reject before mutating an attachment, including on CPU fallback.
+        bool resolve_samples()
+        {
+            for (auto& sample : draw.resident_samples) {
+                if (sample.producer)
+                    sample.generation = sample.producer->surface_generation();
+                if (!sample.generation || !sample.surface ||
+                    !sample.surface->work_succeeded(gles_executing_work_sequence()) ||
+                    sample.surface->pixel_generation() != sample.generation)
+                    return false;
+            }
+            return true;
+        }
 
         const DisplayFrame& input_frame() const
         {
@@ -1703,18 +1727,39 @@ GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>
             previous = replacement ? replacement->producer.state_->backend : nullptr,
             key = replacement ? replacement->key : GlesRenderTargetKey {},
             sequence = replacement ? replacement->sequence : 0](DisplayFrame&) {
+            const auto current = gles_executing_work_sequence();
+            // Consume the hint before invoking the renderer. Failure or an
+            // exception must never let a later clear skip a poisoned write.
+            const auto rejected = std::exchange(backend->rejection, std::nullopt);
+            const auto predecessor = rejected && rejected->target == packet->target &&
+                    rejected->admitted == packet->previous_sequence
+                ? rejected->predecessor : packet->previous_sequence;
+            const auto reject = [&] {
+                backend->rejection = Backend::Rejection { packet->target, current, predecessor };
+                result->value = GlesDeferredDrawStatus::Rejected;
+            };
+            if (!packet->resolve_samples()) {
+                reject();
+                return false;
+            }
             if (packet->draw.clear_attachments) {
                 // No EGL mutation has occurred if a standalone plane fails.
                 result->value = GlesDeferredDrawStatus::Rejected;
-                if (!packet->draw.clear_attachments->execute())
+                if (!packet->draw.clear_attachments->execute()) {
+                    reject();
                     return false;
+                }
                 result->value = GlesDeferredDrawStatus::Failed;
             }
-            auto* renderer = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
+            const bool overwrite = packet->draw.clear_argb && !packet->raster.scissor_enabled &&
+                std::ranges::all_of(packet->raster.color_mask, [](bool enabled) { return enabled; });
+            auto* renderer = backend->deferred_cpu;
             result->value = renderer ? renderer->draw_deferred_cpu(packet->input_frame(),
                 packet->target, packet->draw, packet->mode, packet->raster,
-                packet->previous_sequence, gles_executing_work_sequence())
+                overwrite ? predecessor : packet->previous_sequence, current)
                                     : GlesDeferredDrawStatus::Rejected;
+            if (result->value == GlesDeferredDrawStatus::Rejected)
+                reject();
             // Only a committed overwrite retires the rollback image. Cleanup
             // cannot change which renderer owns the authoritative pixels.
             if (previous && result->value == GlesDeferredDrawStatus::Drawn && previous->deferred_cpu) {
@@ -1812,6 +1857,21 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
             result_bytes,
             [backend = state_->backend, packet = draw->packet, readback,
                 target = std::move(target)](DisplayFrame& result_frame) {
+                if (!packet->resolve_samples())
+                    return false;
+                for (auto& sample : packet->draw.deferred_samples) {
+                    if (const auto& pending = sample.pending) {
+                        auto* source = backend->deferred_cpu;
+                        if (!target.surface || !source || !pending->completion->succeeded())
+                            return false;
+                        sample.producer = backend;
+                        sample.texture = source->lease_texture(*source, pending->key,
+                            pending->completion->sequence(), pending->width, pending->height,
+                            pending->inverted, packet->draw);
+                        if (!sample.texture)
+                            return false;
+                    }
+                }
                 backend->camera.reset();
                 auto& renderer = *backend->renderer;
                 if (target.surface) {
@@ -1841,6 +1901,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                             output.width != width || output.height != height || output.pixels.size() != pixels)
                             return false;
                         target.surface->replace_cpu(std::move(output.pixels));
+                        result_frame.host_surface = target.surface;
                         return true;
                     }
                 }

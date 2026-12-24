@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../src/foundation/cpu64_memory.hpp"
 #include "../src/runtime/arm64_slice_continuation.hpp"
+#include "../src/runtime/arm64_execution_round.hpp"
+#include "graphics/framebuffer_composition.hpp"
 #include "../src/runtime/arm64_wait_index.hpp"
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <cpuid.h>
 
@@ -508,6 +512,162 @@ static void check_vm_summary()
     assert(!map.region_summary_at(pc) && copy.region_summary_at(pc)->permissions == rw);
 }
 
+static void check_round_preemption()
+{
+    using namespace ilemu::runtime_detail;
+    XnuScheduler scheduler { 100000, 10000, 2 };
+    const XnuThreadId leader { 1, 0 }, running { 2, 0 }, peer { 3, 0 };
+    assert(scheduler.register_thread(leader, 50) && scheduler.register_thread(running, 40));
+    Arm64ExecutionRound round { scheduler };
+    const auto lanes = round.select({}, 200000, arm64_run_quantum(true));
+    assert(lanes.size() == 2 && lanes[0].thread == leader && lanes[1].thread == running);
+    assert(!scheduler.should_yield(running));
+    assert(scheduler.complete_slice(leader, 100, XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred));
+    assert(scheduler.info(leader)->remaining_quantum == 99900);
+    assert(scheduler.preemption_for(running, 1) == XnuPreemption::Preempt);
+    bool equal = true;
+    const auto poll = [&] { return scheduler.preemption_for(running, 1, lanes.first(1), &equal); };
+    assert(poll() == XnuPreemption::None && !equal);
+    assert(scheduler.register_thread(peer, 30));
+    assert(scheduler.should_yield(running)); // Explicit guest yield still sees queued work.
+    const auto run = [&] {
+        return run_arm64_slice(arm64_run_quantum(true), 0, [](auto ticks, auto) {
+            return Cpu64RunResult { Dynarmic::HaltReason {}, ticks, {}, {}, {} };
+        }, [](auto) { return false; }, [&] { return poll() == XnuPreemption::None && !equal; });
+    };
+    assert(run().ticks == 4 * arm64_poll_quantum);
+    assert(scheduler.set_base_priority(peer, 40));
+    assert(poll() == XnuPreemption::None && equal);
+    assert(run().ticks == arm64_poll_quantum);
+    assert(scheduler.set_base_priority(peer, 45));
+    assert(poll() == XnuPreemption::Preempt);
+    assert(scheduler.bind_thread(peer, 0) && poll() == XnuPreemption::None && !equal);
+    assert(scheduler.bind_thread(peer, 1) && poll() == XnuPreemption::Preempt);
+    assert(scheduler.set_realtime(peer, 1300000, 130000, 650000, false));
+    assert(poll() == XnuPreemption::Urgent);
+    assert(scheduler.remove_thread(peer));
+    // A second dispatch is a different runnable generation.
+    assert(scheduler.choose_next(0)->thread == leader);
+    assert(scheduler.complete_slice(leader, 1, XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred));
+    assert(poll() == XnuPreemption::Preempt);
+}
+
+static void check_realtime_and_rotation()
+{
+    using namespace ilemu::runtime_detail;
+    const XnuThreadId leader { 1, 0 }, follower { 2, 0 };
+    // Force the first lane even when its deadline is later. An ordinary
+    // continuation may be filtered, but realtime deadlines must still win.
+    for (const auto deadline : { 0U, 400000U, 800000U }) {
+        XnuScheduler scheduler { 100000, 10000, 2 };
+        assert(scheduler.register_thread(leader) && scheduler.register_thread(follower));
+        assert(scheduler.set_realtime(leader, 1300000, 130000, 650000, false));
+        if (deadline)
+            assert(scheduler.set_realtime(follower, 1300000, 130000, deadline, false));
+        Arm64ExecutionRound round { scheduler };
+        const auto lanes = round.select(leader, 200000, arm64_run_quantum(true));
+        assert(lanes.size() == 2 && lanes[0].thread == leader && lanes[1].thread == follower);
+        assert(scheduler.complete_slice(leader, 100, XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred));
+        const auto expected = deadline == 400000 ? XnuPreemption::None : XnuPreemption::Urgent;
+        assert(scheduler.preemption_for(follower, 1, lanes.first(1)) == expected);
+    }
+
+    // Internal budget stops preserve the remaining quantum. Expiry rotates
+    // the FIFO even though neither thread issued an explicit guest yield.
+    XnuScheduler scheduler { 2 * arm64_poll_quantum, 100000, 1 };
+    assert(scheduler.register_thread(leader) && scheduler.register_thread(follower));
+    // Fixed priorities isolate FIFO rotation from usage-based demotion.
+    assert(scheduler.set_timeshare(leader, false) && scheduler.set_timeshare(follower, false));
+    Arm64ExecutionRound round { scheduler };
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto lanes = round.select({}, 100000, arm64_run_quantum(true));
+        assert(lanes.size() == 1 && lanes.front().thread == (i < 2 ? leader : follower));
+        const auto& lane = lanes.front();
+        assert(lane.tick_budget == (2 - i % 2) * arm64_poll_quantum);
+        bool equal = false;
+        assert(scheduler.preemption_for(lane.thread, 0, {}, &equal) == XnuPreemption::None && equal);
+        assert(scheduler.complete_slice(lane.thread, arm64_poll_quantum,
+            XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred));
+    }
+    assert(round.select({}, 100000, arm64_run_quantum(true)).front().thread == leader);
+}
+
+static void check_blend()
+{
+    constexpr DisplayGeometry size { 256, 5 };
+    const FramebufferRectangle full { 0, 0, 256, 5 };
+    std::vector<std::uint32_t> input(size.pixel_count()), initial(input.size());
+    for (unsigned i = 0; i < input.size(); ++i) {
+        initial[i] = 0x9e3779b9U * (i + 7);
+        input[i] = i < 256 ? 0 : i < 512 ? 0xff000000U | i :
+            ((i & 255U) << 24) | ((i * 0x123457U) & 0xffffffU);
+    }
+    for (const auto dst : { full, FramebufferRectangle { -11, 0, 256, 5 },
+             FramebufferRectangle { 3.25F, 0, 127.5F, 5 },
+             FramebufferRectangle { 0.5F, 0.5F, 254, 3 },
+             FramebufferRectangle { -0.5F, -0.5F, 256, 5 },
+             FramebufferRectangle { 255.5F, 4.5F, 1, 1 },
+             FramebufferRectangle { -17.51F, 1.49F, 270.01F, 3.01F } }) {
+        auto src = input, actual = initial, expected = initial;
+        blend_framebuffer_layer(actual, size, src, size, full, dst);
+        // Independent scalar reference. Rounded destination edges decide
+        // coverage, even when a final pixel center maps exactly to 1.0.
+        const auto edge = [](double v) { return std::floor(v + 0.5); };
+        for (unsigned y = 0; y < size.height; ++y) {
+            for (unsigned x = 0; x < size.width; ++x) {
+                if (x < edge(dst.x) || x >= edge(double(dst.x) + dst.width) ||
+                    y < edge(dst.y) || y >= edge(double(dst.y) + dst.height))
+                    continue;
+                const auto u = (static_cast<float>(x) + 0.5F - dst.x) / dst.width;
+                const auto v = (static_cast<float>(y) + 0.5F - dst.y) / dst.height;
+                const auto sx = std::min(size.width - 1, static_cast<unsigned>(u * size.width));
+                const auto sy = std::min(size.height - 1, static_cast<unsigned>(v * size.height));
+                const auto fg = input[sy * size.width + sx];
+                auto& out = expected[y * size.width + x];
+                const auto bg = out;
+                out = 0;
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    out |= std::min(255U, ((fg >> shift) & 255U) +
+                        (((bg >> shift) & 255U) * (255U - (fg >> 24)) + 127U) / 255U) << shift;
+            }
+        }
+        assert(actual == expected);
+    }
+    for (bool opaque : { true, false }) {
+        auto alias = input;
+        if (opaque)
+            for (auto& pixel : alias)
+                pixel |= 0xff000000U;
+        auto expected = alias, independent = alias;
+        blend_framebuffer_layer(expected, size, independent, size, full, full);
+        blend_framebuffer_layer(alias, size, alias, size, full, full);
+        assert(alias == expected);
+    }
+    for (auto empty : { DisplayGeometry { 0, 5 }, DisplayGeometry { 256, 0 } }) {
+        std::vector<std::uint32_t> src;
+        auto actual = initial;
+        blend_framebuffer_layer(actual, size, src, empty, full, full);
+        assert(actual == initial);
+    }
+}
+
+static void check_page_predecessor()
+{
+    AddressSpace64 space;
+    // Force a direct-map collision with the middle page, then alternate
+    // between a resident successor, a hole and a replacement mapping.
+    constexpr auto middle = data + page;
+    constexpr auto alias = ((middle / page) ^ 8193U) * page;
+    assert(space.map(data, 3 * page, rw) && space.map(alias, page, rw));
+    assert(space.write32(data, 1) && space.write32(middle, 2) &&
+        space.write32(middle + page, 3) && space.write32(alias, 4));
+    assert(space.read32(data) == 1 && space.read32(middle) == 2);
+    assert(space.unmap(middle, page) && space.map(middle, page, rw));
+    assert(space.read32(middle) == 0 && space.read32(middle + page) == 3);
+    assert(space.write32(middle, 5) && space.read32(alias) == 4);
+    assert(space.unmap(data, page) && space.read32(middle) == 5);
+}
+
 static void check_slice_boundaries()
 {
     using namespace ilemu::runtime_detail;
@@ -676,6 +836,10 @@ int main()
 {
     check_vm_summary();
     check_slice_boundaries();
+    check_round_preemption();
+    check_realtime_and_rotation();
+    check_blend();
+    check_page_predecessor();
     check_resident_reads();
     wakes();
     retention();

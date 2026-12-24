@@ -1391,7 +1391,17 @@ AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
     std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted,
     bool* anonymous_hole) const
 {
-    const auto resident = pages.lower_bound(base);
+    // Sequential reads often cross a cold page boundary. An exact cached
+    // predecessor gives the lower bound even across holes. Only use a node
+    // from this map, under the same lock as erase_local_pages.
+    const auto resident = [&] {
+        if (&pages == &mappings_->pages && base >= page_size) {
+            const auto& previous = mappings_->recent_page(base - page_size);
+            if (previous.base == base - page_size)
+                return std::next(previous.iterator);
+        }
+        return pages.lower_bound(base);
+    }();
     if (resident != pages.end() && resident->first == base) {
         recent = { base, resident };
         return &resident->second;

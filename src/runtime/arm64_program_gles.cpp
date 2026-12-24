@@ -666,6 +666,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             }
             image->target->replace_cpu_region(area, pixels);
         }
+        image->private_writer.reset();
         return;
     }
     case Gl::TexImage2D: {
@@ -992,6 +993,8 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
     if (!texture.storage || !texture.storage->has_color())
         return false;
     auto& image = *texture.storage;
+    if (image.private_writer && !image.private_writer->succeeded())
+        return false;
     auto& resources = group.sampled_textures;
     resources.ensure_texture(texture.name);
     auto& destination = *resources.texture(texture.name);
@@ -1760,12 +1763,14 @@ bool Arm64HostGles::pipeline_private(Sharegroup& group, Context& context,
     auto& pending = group.pending_private_draws;
     const auto before = pending.size();
     try {
-        pending.push_back({ context.id, target, {}, 0 });
+        pending.push_back({ context.id, target, {}, 0, group.worker });
         auto& entry = pending.back();
         entry.result = submit();
         if (entry.result) {
             entry.error_sequence = context.next_error_sequence++;
             pipeline_tail_ = entry.result->completion();
+            if (target)
+                target->private_writer = entry.result->completion();
             return true;
         }
         pending.pop_back();
@@ -1807,11 +1812,12 @@ void Arm64HostGles::clear_private(Context& context, std::uint32_t thread,
     // preceding resident sampler must still see its exact captured pixels.
     const auto submit = [renderer = renderer_, target, area, planes, color = context.color,
                             mask = context.color_mask] {
-        return enqueue_gles_host_work(0, [=](DisplayFrame&) {
+        return enqueue_gles_host_work(0, [=](DisplayFrame& result) {
             if (!planes.execute())
                 return false;
             if (!target)
                 return true;
+            result.host_surface = target->target;
             if (std::ranges::all_of(mask, [](bool bit) { return bit; })) {
                 auto encoder = renderer->create_command_encoder();
                 return encoder && encoder->fill(target->target, area, color) && encoder->submit();
@@ -1947,23 +1953,9 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
             group.writing(fb->second.color_storage().get());
         if (operation == Gl::ReadPixels)
             return writing_target;
-        // Native destinations acquire their input on the FIFO. A CPU
-        // baseline or a sampled input must observe the preceding writer.
-        if (writing_target && (!group.worker || !group.worker->shares_target_with(*renderer_)))
-            return true;
-        const auto* program = group.programs.program(context.program);
-        if (!program)
-            return false;
-        for (const auto& uniform : group.draw_layout(context.program, *program).samplers) {
-            if (uniform.type != sampler_2d)
-                continue;
-            const auto* assigned = program->uniform_at(uniform.location);
-            const auto unit = assigned ? assigned->integer.value_or(0) : 0;
-            if (unit >= 0 && static_cast<std::size_t>(unit) < context.texture_units.size() &&
-                bound(context.texture_units[static_cast<std::size_t>(unit)][0]))
-                return true;
-        }
-        return false;
+        // Sampler dependencies are resolved with the validated live image
+        // in draw_program. Only a CPU destination needs a writer barrier here.
+        return writing_target && (!group.worker || !group.worker->shares_target_with(*renderer_));
     }
     default:
         return false;
@@ -2125,6 +2117,14 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         !group.worker->contains(context.program))
         return set_error(context, invalid_operation);
 
+    std::shared_ptr<LazySharedBatch> pending_source;
+    const auto wait_for_source = [&](const std::shared_ptr<LazySharedBatch>& producer) {
+        if (arm64_perf_detail)
+            ++arm64_perf_detail->draw_producer_waits;
+        wait_for_program(thread, context, [producer] { return producer->settle_ready(); });
+        host_call_->blocked_on = producer->pending_tail();
+        host_call_->retry_instruction = true;
+    };
     bool samples_own_batch = false;
     bool has_texture_upload = false;
     GlesProgramDraw draw;
@@ -2168,6 +2168,36 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         const auto& image = *texture->storage;
         const auto min_filter = texture->sampler.min_filter;
         const bool mipmapped = min_filter != nearest && min_filter != linear;
+        // Select the last writer, including clears and CPU fallback draws.
+        // Private storage belongs to this sharegroup's single worker. Keep
+        // feedback, other issuers and CPU mip uploads on the retry barrier.
+        if (!group.pending_private_draws.empty()) {
+            const auto& writers = group.pending_private_draws;
+            const auto writer = std::find_if(writers.rbegin(), writers.rend(),
+                [&](const auto& entry) { return entry.target == texture->storage; });
+            if (writer != writers.rend()) {
+                if (writer->worker == group.worker && writer->context_id == context.id &&
+                    texture->storage != target && !image.iosurface && !mipmapped &&
+                    image.target && image.target->work_succeeded() &&
+                    renderer_->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd &&
+                    group.worker->shares_target_with(*renderer_)) {
+                    draw.resident_samples.push_back({ index, renderer_, image.target,
+                        texture->sampler, image.inverted_vertical, 0, texture->storage,
+                        writer->result->completion() });
+                    continue;
+                }
+                if (settle_pending_private_draw(group, context, thread)) {
+                    if (arm64_perf_detail)
+                        ++arm64_perf_detail->draw_producer_waits;
+                    host_call_->retry_instruction = true;
+                    return;
+                }
+            }
+        }
+        // A producer may have finished before dispatch or during the
+        // barrier above. GetError consumes its error, not its dependency.
+        if (image.private_writer && !image.private_writer->succeeded())
+            return record_gpu_failure(context);
         // Validate against the live base image, never a previous incarnation.
         // An unbound sampler produces opaque black for incomplete mip chains.
         if (mipmapped && !mipmap_complete(group.sampled_textures.texture(texture->name),
@@ -2189,17 +2219,25 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                         !SurfaceStore::same_argb_backing(shared, *batch->storage->iosurface))
                         continue;
                     if (!batch->settle_ready()) {
-                        // Re-execute the draw from guest registers after the
-                        // producer completes. No destination work was issued.
+                        // A single same-context private consumer can take
+                        // its lease on the FIFO. Reserve the source gate only
+                        // after guest vertex reads and packet preparation.
+                        if (worker == group.worker.get() && batch->context == &context &&
+                            !target->iosurface && layout.samplers.size() == 1 &&
+                            texture->sampler.max_anisotropy == 1.0F &&
+                            group.worker->shares_target_with(*renderer_) &&
+                            batch->confirmed.load(std::memory_order_acquire) && batch->healthy()) {
+                            if (auto tail = batch->pending_tail()) {
+                                pending_source = batch;
+                                draw.deferred_samples.push_back({ index, texture->sampler, {}, {},
+                                    GlesProgramDraw::DeferredSample::Pending { batch->storage->key,
+                                        std::move(tail), image.width, image.height, image.inverted_vertical } });
+                                break;
+                            }
+                        }
                         auto producer = batch;
                         lock.unlock();
-                        if (arm64_perf_detail)
-                            ++arm64_perf_detail->draw_producer_waits;
-                        wait_for_program(thread, context, [producer] {
-                            return producer->settle_ready();
-                        });
-                        host_call_->blocked_on = producer->pending_tail();
-                        host_call_->retry_instruction = true;
+                        wait_for_source(producer);
                         return;
                     }
                     if (!batch->healthy())
@@ -2506,6 +2544,21 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         }
         admission_blocked = try_native && (!initial_prepared ||
             GlesProgramWorker::can_capture_private_target(*initial_prepared));
+        std::optional<SurfacePublicationGate::Draw> source_reservation;
+        if (pending_source && initial_prepared && admission_blocked) {
+            // Temporarily exclude drain/swap until FIFO admission. Dropping
+            // the inherited reservation restores the original CPU drain.
+            const auto& source = *pending_source;
+            const auto key = source.storage->key;
+            source_reservation.emplace(source.gate->try_begin_draw(
+                { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(source.context) },
+                [] { return false; }));
+            const auto* source_tracker = SurfaceStore::shared_page_tracker(*source.storage->iosurface);
+            if (!*source_reservation || source.published.load() || !source_tracker || !source_tracker->usable() ||
+                !source.cpu_generation || source.cpu_generation != source_tracker->generation() ||
+                source.last_sequence.load() != draw.deferred_samples.front().pending->completion->sequence())
+                admission_blocked = false;
+        }
         if (initial_prepared && admission_blocked &&
             pipeline_private(group, context, target, [&] {
                 return group.worker->enqueue_private_draw(initial_prepared, renderer_, target->target, target, true);
@@ -2515,6 +2568,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 ++arm64_perf_detail->draw_private;
             return;
         }
+    }
+    if (pending_source) {
+        // A retry must revalidate ownership and lease the settled image.
+        wait_for_source(pending_source);
+        return;
     }
     if (arm64_perf_detail) {
         if (admission_blocked)
@@ -2645,11 +2703,14 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 if (!continuation_ready(gpu))
                     return false;
                 if (!gpu->succeeded()) {
+                    target->private_writer = gpu->completion();
                     record_gpu_failure(context);
                     return true;
                 }
-                if (gpu->frame.host_surface)
+                if (gpu->frame.host_surface) {
+                    target->private_writer = gpu->completion();
                     return true;
+                }
                 gpu.reset();
                 prepared.reset();
                 native_target = false;
@@ -2698,12 +2759,16 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             if (!continuation_ready(gpu))
                 return false;
             if (!gpu->succeeded()) {
+                if (!target->iosurface)
+                    target->private_writer = gpu->completion();
                 record_gpu_failure(context);
                 return true;
             }
             if (native_target) {
                 if (gpu->frame.host_surface != target->target || !gpu->frame.pixels.empty())
                     record_gpu_failure(context);
+                else
+                    target->private_writer = gpu->completion();
                 return true;
             }
             const HostRectangle full { 0, 0, target->width, target->height };
@@ -2832,6 +2897,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 target->resident_surface_generation = surface_generation;
                 target->resident_page_generations = std::move(surface_generations);
                 target->resident_draw_sequence = gpu->sequence();
+            } else {
+                target->private_writer.reset();
             }
             return true;
         });

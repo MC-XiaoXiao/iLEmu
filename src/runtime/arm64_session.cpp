@@ -256,6 +256,7 @@ namespace {
         std::uint64_t ticks { };
         std::optional<XnuThreadId> preferred { };
         std::optional<Arm64ShutdownRequest> shutdown { };
+        std::vector<XnuScheduledSlice> continued_lanes {};
     };
 
     struct PendingTaskWakes {
@@ -1572,11 +1573,13 @@ namespace {
                 ++arm64_perf_detail->guard_graphics_filtered;
             return progress;
         };
+        bool equal_peer = false;
         const auto guard = [&](bool check_time) {
             const bool waiter = !gles_waiting_tasks_.empty() && scheduler_.host_await_count() != 0;
             const auto reason = arm64_slice_guard(has_pending_task_wakes(), host_.stop_requested(),
                 waiter, graphics_changed,
-                [&] { return scheduler_.preemption_for(slice.thread, slice.processor) != XnuPreemption::None; },
+                [&] { return scheduler_.preemption_for(slice.thread, slice.processor,
+                    progress.continued_lanes, &equal_peer) != XnuPreemption::None; },
                 [&] { return check_time && std::chrono::steady_clock::now() >= local_deadline; });
             if (reason == Arm64GuardExit::None)
                 return true;
@@ -1664,7 +1667,10 @@ namespace {
                         ++arm64_perf_detail->budget_guard_exits;
                     return false;
                 }
-                if (scheduler_.should_yield(slice.thread)) {
+                // This is a native poll inside the XNU quantum. Preserve
+                // equal-priority rotation and leave explicit guest yields
+                // on should_yield(), which considers even lower priorities.
+                if (equal_peer) {
                     if (arm64_perf_detail)
                         ++arm64_perf_detail->budget_yields;
                     return false;
@@ -1785,6 +1791,9 @@ namespace {
         const bool defer_time = multicore || realtime_pacer_;
         scheduler_.complete_slice(slice.thread, consumed, completion,
             defer_time ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
+        if (multicore && realtime_pacer_ && completion == XnuSliceCompletion::Continue &&
+            consumed < slice.tick_budget)
+            progress.continued_lanes.push_back(slice);
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
         if (realtime_pacer_ && (completion == XnuSliceCompletion::HostAwait ||
@@ -1916,6 +1925,7 @@ namespace {
             }
 
             const auto origin = execution_clock_;
+            progress.continued_lanes.clear();
             for (const auto& slice : slices) {
                 // An earlier slice can suspend, replace or exit a task.
                 // Discard its unused reservation without charging any ticks.
