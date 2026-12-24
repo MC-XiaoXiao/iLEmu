@@ -3027,11 +3027,20 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
     const bool eligible = calls && routine_policy_ == RoutinePolicy::PreferFirmware &&
         call.prefix_argument_count_ <= 1 && exact_id;
     invoke(call, *registration);
-    if (eligible && call.allow_register_calls_ && !call.pending_ready_ &&
+    if (eligible && (call.allow_register_calls_ || call.resume_register_calls_) && !call.pending_ready_ &&
         !call.tail_call_address_ && !call.resume_original_ &&
         !call.resume_original_persistently_ && deferred_guest_calls_.empty())
-        *calls = register_calls(*registration, entry, call.prefix_argument(0));
+        *calls = call.resume_register_calls_ ? &register_calls_
+            : register_calls(*registration, entry, call.prefix_argument(0));
     return finish_call(call);
+}
+
+void UserlandHleCall::resume_register_calls(std::string_view image,
+    const std::function<bool(std::uint32_t)>& eligible)
+{
+    const auto& table = registry_.register_calls_;
+    resume_register_calls_ = registry_.register_calls_image_ == image &&
+        table.entries.front().address && table.required_r0 && eligible(*table.required_r0);
 }
 
 void UserlandHleRegistry::invoke(UserlandHleCall& call,

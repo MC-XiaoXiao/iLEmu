@@ -223,6 +223,45 @@ CompatibilityKernel::workqueue_kevent_deadline() const
     return deadline;
 }
 
+// A busy bucket or a non-Mach knote can prevent an all-empty observation.
+// Index the sources independently of readiness. This does not certify an
+// empty queue or change the bounded retry, QoS, or descriptor checks.
+bool CompatibilityKernel::subscribe_workqueue_sources_locked()
+{
+    using namespace darwin::kqueue;
+    const auto queue = kqueues_.find(workqueue_descriptor);
+    if (workqueue_mach_poll_cache_ || workqueue_kevent_redrive_ ||
+        queue == kqueues_.end() || !poll_gate_.attached())
+        return false;
+
+    std::lock_guard lock { shared_state_->mach_mutex };
+    auto& queues = shared_state_->mach_queue_generation;
+    xnu::ipc::ReceiveQueueGeneration::DependencyMask mask;
+    for (const auto& registration : queue->second) {
+        if (registration.deferred_delete)
+            return false;
+        const auto name = static_cast<std::uint32_t>(registration.ident);
+        if (registration.filter == filter_read || registration.filter == filter_write) {
+            if (kqueues_.contains(name) || duplicated_descriptors_.contains(name))
+                return false;
+        } else if (registration.filter == filter_mach_port) {
+            const auto entry = shared_state_->mach_namespaces.lookup(process_.pid, name);
+            if (!entry || !entry->object)
+                return false;
+            xnu::ipc::ReceiveQueueGeneration::add_dependency(mask, entry->object);
+        }
+    }
+    // The pre-poll sample must cover every dependency, including topology.
+    // On a race retain the broad epoch wake. Later sends notify the slot
+    // directly, even between releasing mach_mutex and publishing the gate.
+    if (queues.latest(mask) > pending_event_poll_mach_generation_)
+        return false;
+    auto& links = workqueue_mach_subscription_;
+    if (links.source != &queues || links.mask != mask)
+        queues.update_subscription(links, mask);
+    return true;
+}
+
 bool CompatibilityKernel::workqueue_kevent_poll_required(
     std::span<const KeventRegistration> registrations,
     std::optional<std::uint64_t>& sampled_guest_time,

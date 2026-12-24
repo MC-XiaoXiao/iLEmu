@@ -1193,6 +1193,7 @@ private:
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
+    [[nodiscard]] bool subscribe_workqueue_sources_locked();
     [[nodiscard]] bool workqueue_poll_clean_locked() const;
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(

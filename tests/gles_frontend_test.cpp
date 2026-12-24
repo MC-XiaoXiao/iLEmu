@@ -3,11 +3,13 @@
 #include "graphics/program_target_cache.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/display.hpp"
+#include "graphics/gles_renderer_owner.hpp"
 #include "../src/foundation/frontend_patches.hpp"
 #include "execution/native_memory.hpp"
 #include "foundation/output.hpp"
 #include "foundation/macho.hpp"
 #include "kernel/kernel.hpp"
+#include "../src/kernel/graphics/opengles_dispatch_hle.hpp"
 
 #ifdef GLES_TEST_VULKAN
 #include "../src/host/graphics/vulkan_gles_renderer.hpp"
@@ -730,6 +732,59 @@ int main(int argc, char** argv)
         MemoryPermission::Read | MemoryPermission::Write,
         AddressSpace::AnonymousMappingMode::Anywhere));
     auto& guest = *hle.guest_;
+    {
+        // A surface bridge can only re-offer a live, prefixed GL table.
+        auto& dispatch = *hle.dispatch_hle_;
+        dispatch.profile_ = EaglContextFirstArm32Profile::from_dispatch_bytes(0xe24);
+        dispatch.dispatch_.push_back(1);
+        constexpr auto handle = 0x1234U;
+        constexpr auto image = "/OpenGLES.framework/OpenGLES";
+        constexpr auto wrap = "_IOSurfaceClientWrapClientImage";
+        const auto* setter = registry.select_registration(image, "_glUseProgram");
+        assert(setter);
+        constexpr auto site = 0x20000U;
+        registry.installed_calls_[site] = { setter->id, "_glUseProgram", false, {}, 1 };
+        assert(registry.register_calls(*setter, site, handle));
+        const auto& gate = registry.call_gates_.at("/IOSurface.framework/IOSurface");
+        const auto check = [&](std::string_view name, bool expected) {
+            UserlandHleCall call(registry, cpu, *memory, output, 1, name);
+            unsigned runs = 0;
+            gate(call, [&](UserlandHleCall&) { ++runs; });
+            assert(runs == 1 && call.resume_register_calls_ == expected);
+        };
+        check(wrap, false);
+        dispatch.contexts_[handle].host_context = 1;
+        assert(hle.renderer_lifetime_->activate());
+        check(wrap, true);
+        // Exercise the prefix registration through dispatch, including its
+        // normal failure return for a zero-sized image and the caller's LR.
+        const auto* bridge = registry.select_registration("/IOSurface.framework/IOSurface", wrap);
+        assert(bridge);
+        const auto saved = cpu.registers();
+        const auto flags = cpu.cpsr();
+        constexpr auto entry = site + 4;
+        registry.installed_calls_[entry] = { bridge->id, wrap, false, {}, 0 };
+        cpu.registers()[0] = 0;
+        cpu.registers()[13] = base;
+        cpu.registers()[14] = site;
+        cpu.registers()[15] = entry + 4;
+        execution::RegisterCallBatch* offered = nullptr;
+        assert(registry.dispatch(cpu, 1, userland_hle_svc_namespace | bridge->id, &offered));
+        assert(cpu.registers()[0] == 0 && cpu.registers()[15] == site);
+        assert(offered == &registry.register_calls_ && offered->required_r0 == handle);
+        assert(offered->entries.front().address == site);
+        registry.installed_calls_.erase(entry);
+        cpu.registers() = saved;
+        cpu.set_cpsr(flags);
+        check("_IOSurfaceClientLookup", false);
+        guest.mapping = memory->observe_mapping(base, AddressSpace::page_size);
+        check(wrap, false);
+        guest.mapping = {};
+        registry.register_calls_image_.clear();
+        check(wrap, false);
+        registry.installed_calls_.erase(site);
+        dispatch.reset();
+    }
     // The host stub records attempts without installing Android ARM code.
     constexpr auto setter = "+[EAGLContext setCurrentContext:]";
     const auto method = std::ranges::find(registry.registrations_, setter,

@@ -406,6 +406,23 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     registry.register_call_gate("/GLEngine.bundle/GLEngine", gate);
     registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib", gate);
     if (guest_) {
+        // The surface transaction must finish normally. Only offer the
+        // previously learned GL setters, never the wrapper or its pointers.
+        registry.register_call_gate("/IOSurface.framework/IOSurface",
+            [this](UserlandHleCall& call, const Handler& handler) {
+                handler(call);
+                if (call.symbol() != "_IOSurfaceClientWrapClientImage" ||
+                    call.has_pending_completion() || (guest_ && guest_->mapping.valid()) ||
+                    !dispatch_hle_->uses_context_first_dispatch())
+                    return;
+                call.resume_register_calls(opengles_image, [this](std::uint32_t handle) {
+                    const auto id = dispatch_hle_->context_for_handle(handle);
+                    if (!id)
+                        return false;
+                    const auto context = contexts_.find(*id);
+                    return context != contexts_.end() && can_batch_state(context->second);
+                });
+            });
         registry.register_call_gate("/IOMobileFramebuffer.framework/IOMobileFramebuffer",
             [this](UserlandHleCall& call, const Handler& handler) {
                 if (call.symbol() == "_IOMobileFramebufferSwapEnd" && guest_->mapping.valid())

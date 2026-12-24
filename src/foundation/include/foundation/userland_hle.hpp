@@ -97,6 +97,10 @@ public:
     // The image gate must also guarantee that the next register-only
     // handlers cannot block, redirect or access guest memory.
     void allow_register_calls() { allow_register_calls_ = true; }
+    // A different bridge may resume a learned, r0-guarded table only
+    // after its owner revalidates the context at this return boundary.
+    void resume_register_calls(std::string_view image,
+        const std::function<bool(std::uint32_t)>& eligible);
     [[nodiscard]] bool has_pending_completion() const
     {
         return static_cast<bool>(pending_completion_);
@@ -224,6 +228,7 @@ private:
     std::array<std::uint32_t, 4> prefix_arguments_ { };
     std::uint8_t prefix_argument_count_ { };
     bool allow_register_calls_ { };
+    bool resume_register_calls_ { };
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;

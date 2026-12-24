@@ -28,7 +28,7 @@ using namespace ilemu;
 using namespace ilemu::execution;
 
 namespace ilemu::execution::native_a32 {
-static unsigned finds, maps, retries, retirements;
+static unsigned unmaps, finds, maps, retries, retirements;
 static std::vector<unsigned> unmapped;
 enum class Reply { Success, Reject, AppliedError, Lost };
 static Reply reply;
@@ -76,7 +76,8 @@ void RunnerClient::unmap(unsigned address, unsigned bytes)
 {
     // Canonical slots and ordinary mirrors use distinct revocation passes.
     constexpr auto first_slot = low_address_limit * 32 + page;
-    assert(bytes && !(bytes % page));
+    ++unmaps;
+    assert(bytes && bytes <= ILEMU_A32_MAX_RANGE && !(bytes % page));
     for (unsigned offset = 0; offset < bytes; offset += page) {
         if (address + offset == first_slot)
             assert(!pin.expired());
@@ -295,6 +296,34 @@ int main()
     vm->set_parallel_access(true);
     vm->set_task_vm_events(std::make_shared<TaskVmEvents>());
     ExecutionMemory bridge(*vm, default_arm_cpu_model());
+    {
+        RunnerSession test("extent");
+        auto lease = bridge.acquire_native_memory();
+        constexpr auto start = base + 32 * page;
+        constexpr auto count = ILEMU_A32_MAX_RANGE / page + 2;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto address = start + i * page;
+            auto& extent = test.extents_[address];
+            extent.base = address;
+            extent.size = page;
+        }
+        for (unsigned i : { 0U, 1U, 1U, 3U })
+            test.record_changed_page(start + i * page);
+        const auto stop = [] { return StopReason::HostDeadline; };
+        assert(test.refresh(*lease, stop) == StopReason::HostDeadline);
+        assert(unmaps == 1 && unmapped.size() == 2);
+        assert(test.refresh(*lease, proceed) == StopReason::None);
+        assert(unmaps == 2 && unmapped.back() == start + 3 * page);
+        assert(test.extents_.contains(start + 2 * page));
+        for (unsigned i = 4; i < count; ++i)
+            test.record_changed_page(start + i * page);
+        assert(test.refresh(*lease, proceed) == StopReason::None);
+        assert(unmaps == 3 && test.extents_.size() == 1);
+        test.invalidate_mirrors();
+        assert(test.refresh(*lease, proceed) == StopReason::None);
+        assert(unmaps == 4 && test.extents_.empty() && unmapped.size() == count);
+        unmapped.clear();
+    }
     assert(vm->map_anonymous(base, 6 * page, rw, anywhere));
     session.anonymous_allocation(base + page, base + 5 * page);
     {

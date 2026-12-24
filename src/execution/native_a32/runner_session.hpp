@@ -207,7 +207,7 @@ public:
         pages_.clear();
         last_extent_ = nullptr;
         extents_.clear();
-        revoke_extents_ = false;
+        stale_count_ = 0;
         canonical_pages_.clear();
         released_since_trim_ = 0;
         canonical_observer_stamp_.reset();
@@ -240,7 +240,7 @@ public:
     void record_changed_page(std::uint32_t base) noexcept override
     {
         if (auto* extent = extent_at(base)) {
-            extent->stale = revoke_extents_ = true;
+            mark_stale(*extent);
             return;
         }
         NativeMemorySession::record_changed_page(base);
@@ -249,8 +249,11 @@ public:
     void invalidate_mirrors() noexcept override
     {
         NativeMemorySession::invalidate_mirrors();
-        for (auto& [_, extent] : extents_)
-            extent.stale = revoke_extents_ = true;
+        if (!extents_.empty()) {
+            stale_count_ = stale_keys_.size() + 1;
+            for (auto& [_, extent] : extents_)
+                extent.stale = true;
+        }
     }
 
     bool mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
@@ -260,7 +263,7 @@ public:
             --it;
         for (; it != extents_.end() && it->first < end; ++it)
             if (it->second.end() > base)
-                it->second.stale = revoke_extents_ = true;
+                mark_stale(it->second);
         if (last_read_ >= base && last_read_ < end)
             last_read_ = 0;
         if (last_fetch_ >= base && last_fetch_ < end)
@@ -298,19 +301,41 @@ public:
         const auto before_chunk = [&] {
             return std::exchange(advanced, true) ? checkpoint() : StopReason::None;
         };
-        if (revoke_extents_) {
-            for (auto it = extents_.begin(); it != extents_.end();) {
-                if (!it->second.stale) {
-                    ++it;
-                    continue;
+        if (stale_count_) {
+            // Keep the keys until every command succeeds. A checkpoint can
+            // resume with already-erased keys or newly invalidated neighbours.
+            const bool scan = stale_count_ > stale_keys_.size();
+            std::size_t cursor = 0;
+            auto it = extents_.begin();
+            for (;;) {
+                if (scan) {
+                    while (it != extents_.end() && !it->second.stale)
+                        ++it;
+                    if (it == extents_.end())
+                        break;
+                } else {
+                    if (cursor == stale_count_)
+                        break;
+                    it = extents_.find(stale_keys_[cursor++]);
+                    if (it == extents_.end() || !it->second.stale)
+                        continue;
                 }
                 if (const auto reason = before_chunk(); reason != StopReason::None)
                     return reason;
-                runner.unmap(it->first, it->second.size);
+                const auto base = it->first;
+                auto bytes = it->second.size;
+                auto end = std::next(it);
+                while (end != extents_.end() && end->second.stale &&
+                       std::uint64_t { base } + bytes == end->first &&
+                       end->second.size <= ILEMU_A32_MAX_RANGE - bytes) {
+                    bytes += end->second.size;
+                    ++end;
+                }
+                runner.unmap(base, bytes);
                 last_extent_ = nullptr;
-                it = extents_.erase(it);
+                it = extents_.erase(it, end);
             }
-            revoke_extents_ = false;
+            stale_count_ = 0;
         }
         if (!canonical_pages_.empty()) {
             const auto stamp = memory.canonical_observer_stamp();
@@ -603,6 +628,8 @@ public:
                     tail.size -= skip;
                     tail.offset_pages += skip / ILEMU_A32_PAGE_SIZE;
                     tail.bytes = { extent->bytes, extent->bytes.get() + skip };
+                    if (tail.stale)
+                        stale_count_ = stale_keys_.size() + 1;
                     extents_.emplace(after, std::move(tail));
                 }
                 runner.unmap(base);
@@ -1929,7 +1956,19 @@ private:
     // Insertion preserves map references. Invalidate on erasure, and read
     // the live bounds and stale flag even on hits after a split or COW.
     Extent* last_extent_ = nullptr;
-    bool revoke_extents_ = false;
+    // Invalidation is noexcept. Overflow switches to the authoritative
+    // stale flags rather than allocating or losing a revocation.
+    std::array<std::uint32_t, 16> stale_keys_;
+    std::size_t stale_count_ = 0;
+
+    void mark_stale(Extent& extent) noexcept
+    {
+        if (std::exchange(extent.stale, true) || stale_count_ > stale_keys_.size())
+            return;
+        if (stale_count_ < stale_keys_.size())
+            stale_keys_[stale_count_] = extent.base;
+        ++stale_count_;
+    }
 
     std::optional<MirrorImage::View> extent_code(std::uint32_t base)
     {

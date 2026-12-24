@@ -2569,7 +2569,8 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
         if (!workqueue_poll_clean_locked()) {
             // An active bucket or unresolved knote may have no reusable
             // negative probe. Preserve its sources and all sibling links.
-            interest |= EventPollGate::Mach;
+            if (!subscribe_workqueue_sources_locked())
+                interest |= EventPollGate::Mach;
             // A Mach enqueue invalidates readiness, but does not change
             // which descriptors the queue observes. Keep the Mach wake
             // and bounded retry even when reusing the descriptor mask.

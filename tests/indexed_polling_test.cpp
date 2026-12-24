@@ -291,12 +291,39 @@ static void check_workqueue_sources(CompatibilityKernel& kernel)
     assert(required());
     state.mach_queues.erase(rebound);
     assert(!kernel.ready_mach_kevent_name(registrations[46]));
+    // A failed readiness cache must still observe every direct source,
+    // including a disabled servicer. Reject a send racing publication.
+    kernel.workqueue_mach_poll_cache_.reset();
+    kernel.pending_event_poll_mach_generation_ = queues.snapshot();
+    queues.note_enqueue(first);
+    assert(!kernel.subscribe_workqueue_sources_locked());
+    kernel.pending_event_poll_mach_generation_ = queues.snapshot();
+    assert(kernel.subscribe_workqueue_sources_locked());
+    const auto sample = queues.snapshot();
+    const auto& links = kernel.workqueue_mach_subscription_;
+    for (unsigned object = 1; object < 4096; ++object) {
+        xnu::ipc::ReceiveQueueGeneration::DependencyMask mask;
+        xnu::ipc::ReceiveQueueGeneration::add_dependency(mask, object);
+        mask.merge(links.mask);
+        if (mask != links.mask)
+            queues.note_enqueue(object);
+    }
+    assert(!queues.dirty_since(links, sample));
+    queues.note_enqueue(rebound);
+    assert(queues.dirty_since(links, sample));
+    kernel.pending_event_poll_mach_generation_ = queues.snapshot();
+    queues.note_topology_change();
+    assert(!kernel.subscribe_workqueue_sources_locked());
+    kernel.pending_event_poll_mach_generation_ = queues.snapshot();
+    registrations.push_back({ .ident = 0, .filter = filter_mach_port });
+    assert(!kernel.subscribe_workqueue_sources_locked());
     // A readable nested kqueue has no I/O edge for a Mach-only enqueue.
     constexpr std::uint32_t child = 73;
     kernel.kqueues_[child].push_back({ .ident = name, .filter = filter_mach_port });
     registrations.clear();
     registrations.push_back({ .ident = child, .filter = filter_read });
     kernel.workqueue_mach_poll_cache_.reset();
+    assert(!kernel.subscribe_workqueue_sources_locked());
     const auto before = kernel.sample_io_locked();
     assert(!kernel.workqueue_kevent_poll_required(registrations, now, 1, false, &before));
     assert(cache && cache->nested_mach);
