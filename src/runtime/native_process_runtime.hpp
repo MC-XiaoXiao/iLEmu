@@ -54,6 +54,28 @@ public:
         return true;
     }
 
+    // Local sequence numbers are unrelated across connections. Match the
+    // physical edge, even after either notification leaves its Mach queue.
+    template<class Snapshot>
+    static auto shared_pulse_deadline(const Snapshot& panel,
+        const typename Snapshot::Pulse& client, std::chrono::steady_clock::time_point now)
+        -> std::optional<std::chrono::steady_clock::time_point>
+    {
+        using namespace std::chrono;
+        const auto match = [&](const auto& pulse) -> std::optional<steady_clock::time_point> {
+            if (!client.edge || pulse.edge != client.edge)
+                return {};
+            const auto end = std::min(client.queued, pulse.queued) + milliseconds { 6 };
+            return now < end ? std::optional { end } : std::nullopt;
+        };
+        if (auto end = match(panel.pending_pulse))
+            return end;
+        for (const auto& frame : panel.inflight)
+            if (auto end = match(frame.pulse))
+                return end;
+        return {};
+    }
+
     // Revalidate exact dispatch hints at each ticket, including same-VM peers.
     static bool has_runnable_peer(const XnuScheduler& scheduler,
         const GuestDispatchObservation& hint)
@@ -67,7 +89,8 @@ public:
         return (hint.realtime_notification_pending &&
                    (ready(hint.realtime_receiver_thread) || ready(hint.realtime_callback_thread))) ||
             (hint.realtime_inflight && ready(hint.realtime_inflight_thread)) ||
-            ready(hint.frame_dependency_thread) || ready(hint.input_target_thread) ||
+            ready(hint.frame_preference_thread) || ready(hint.frame_dependency_thread) ||
+            ready(hint.input_target_thread) ||
             ready(hint.queued_input_thread) || ready(hint.ipc_dependency_thread);
     }
 
@@ -183,6 +206,7 @@ public:
         }
         runner_entries_ += dispatch.runs;
         runner_exits_ += dispatch.svc_exits;
+        register_calls_ += dispatch.register_calls;
         service_calls_ += entry.serviced;
         empty_polls_ += entry.empty_polls;
     }
@@ -365,6 +389,22 @@ public:
         output_.line(message.str());
     }
 
+    // Read after the execution lanes join, at the same control boundaries
+    // as the display window. Logical HLE calls need not cause runner exits.
+    void begin_display_window()
+    {
+        window_entries_ = runner_entries_;
+        window_exits_ = runner_exits_;
+        window_calls_ = register_calls_;
+    }
+
+    std::string display_window_summary() const
+    {
+        return " runner-entries=" + std::to_string(runner_entries_ - window_entries_) +
+            " runner-svc-exits=" + std::to_string(runner_exits_ - window_exits_) +
+            " runner-register-calls=" + std::to_string(register_calls_ - window_calls_);
+    }
+
     void report() const
     {
         output_.marker("[native-a32] thread-unix=" + std::to_string(unix_calls_) +
@@ -412,6 +452,7 @@ private:
     std::vector<execution::NativeDispatch> dispatch_;
     std::vector<execution::NativePeer> peers_;
     std::uint64_t unix_calls_ {}, fast_traps_ {}, runner_entries_ {}, runner_exits_ {};
+    std::uint64_t register_calls_ {}, window_entries_ {}, window_exits_ {}, window_calls_ {};
     std::uint64_t service_calls_ {}, empty_polls_ {};
     unsigned panel_retries_ { };
     unsigned peak_threads_ { 1 };

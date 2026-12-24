@@ -693,7 +693,9 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         shader->source = std::move(source);
         shader->compiled = false;
     });
-    add("_glDepthFunc", setter(&OpenGlesHle::set_depth_func));
+    registry.register_state_function(std::string { opengles_image },
+        "_glDepthFunc", setter(&OpenGlesHle::set_depth_func),
+        UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glClearDepthf", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (!context)
@@ -781,7 +783,9 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         call.set_return(
             location ? *location : std::numeric_limits<std::uint32_t>::max());
     });
-    add("_glVertexAttribPointer", setter(&OpenGlesHle::set_attribute_pointer));
+    registry.register_state_function(std::string { opengles_image },
+        "_glVertexAttribPointer", setter(&OpenGlesHle::set_attribute_pointer),
+        UserlandHleRegistry::StateAbi::Words6);
     registry.register_state_function(std::string { opengles_image },
         "_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
         UserlandHleRegistry::StateAbi::ContextFirst);

@@ -4,7 +4,10 @@
 #include "execution/arm_state.hpp"
 #include "execution/kernel_entry.hpp"
 
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <string>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -24,6 +27,27 @@ struct NativePeer {
     std::uint32_t svc = 0;
     std::uint32_t exception_pc = 0;
 };
+
+// Count native Darwin trap exits separately from local runner fast paths.
+// The display window owner consumes these only after all lanes have joined.
+struct NativeTrapCounts {
+    std::atomic_bool active {};
+    std::array<std::atomic_uint32_t, 640> bins {};
+    void record(std::uint32_t immediate, std::uint32_t ip)
+    {
+        if (immediate == 0x80U && active.load(std::memory_order_relaxed) && (ip < 512U || ip >= 0xffffff80U))
+            bins[ip < 512U ? ip : ip + 640U].fetch_add(1, std::memory_order_relaxed);
+    }
+    std::string consume()
+    {
+        std::string result = " runner-traps=";
+        for (unsigned i = 0; i < bins.size(); ++i)
+            if (auto n = bins[i].exchange(0, std::memory_order_relaxed))
+                result += std::to_string(i < 512 ? int(i) : int(i) - 640) + ":" + std::to_string(n) + ",";
+        return result;
+    }
+};
+inline NativeTrapCounts native_traps;
 
 // Per execution owner. Read by the scheduler only after all lanes join.
 struct NativeTurnTiming {
@@ -45,6 +69,7 @@ struct NativeDispatch {
     unsigned concurrent_slots = 0;
     unsigned runs = 0;
     unsigned svc_exits = 0;
+    unsigned register_calls = 0;
     bool watchdog_expired = false;
     NativeTurnTiming* timing = nullptr;
     KernelEntry entry;

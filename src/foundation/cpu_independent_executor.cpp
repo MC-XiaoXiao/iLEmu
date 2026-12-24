@@ -55,12 +55,13 @@ void Cpu::offer_svc_results(execution::SvcBatch::Results results,
     // A more specific offer from the syscall handler takes precedence.
     if (!svc_offer_ || svc_offer_->complete || !charge)
         return;
-    // One-off time reads often precede stores. Keep them on inline page
-    // publication until this caller repeats the query or uses a fixed result.
+    // A local clock needs no host sampling handshake. Offer it on the
+    // first eligible trap too. Host-sampled reads still require repetition.
     const auto number = state_.registers[12];
     const bool repeated = number == svc_offer_->previous_syscall &&
         results.sample.read && results.sample.number == number;
     if (!svc_offer_->used_results && !repeated &&
+        !(results.sample.clock && results.sample.number == number) &&
         std::ranges::none_of(results.fixed,
             [number](const auto& result) { return result.number == number; }))
         return;
@@ -260,6 +261,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        const bool replayed = offer.calls && offer.calls->completed;
         offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
             std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
         if (offer.complete) {
@@ -378,7 +380,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.host_yielded || has(StopReason::TickBudget) ||
             result.ticks_consumed >= ticks)
             break;
-        if (!run.svc)
+        if (!run.svc && !replayed)
             throw std::logic_error(
                 "independent executor returned without a boundary");
     }

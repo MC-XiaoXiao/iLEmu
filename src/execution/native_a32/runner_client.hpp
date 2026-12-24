@@ -78,11 +78,29 @@ public:
         NativePageBytes bytes;
     };
 
+    // Owned host snapshots only. Neither a shared reply slot nor any
+    // unconsumed bytes from the stream may be lent to a different runner.
+    struct ReplyBuffers {
+        std::unique_ptr<InlinePage[]> pages;
+        std::size_t capacity = 0;
+        std::vector<std::byte> receive;
+    };
+
+    void swap_idle_buffers(ReplyBuffers& spare) noexcept
+    {
+        inline_pages_.swap(spare.pages);
+        std::swap(inline_capacity_, spare.capacity);
+        if (received_.empty()) {
+            received_ = {};
+            receive_buffer_.swap(spare.receive);
+        }
+    }
+
     struct RunOutcome {
         IlemuA32RunResult result;
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
         std::size_t dirty_count = 0;
-        std::span<const InlinePage> inline_pages; // Valid until the next run.
+        std::span<const InlinePage> inline_pages; // Until the next run or end of the turn.
 
         [[nodiscard]] std::span<const std::uint32_t> promoted_pages() const noexcept
         {
@@ -121,6 +139,8 @@ public:
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
 
     [[nodiscard]] bool supports_data_alias() const noexcept { return alias_channel_ >= 0; }
+    bool supports_immutable() const noexcept { return immutable_supported_ && supports_data_alias(); }
+    bool map_immutable(const NativeMemoryLease::ImmutableExtent& extent);
     void map_data_alias(std::uint32_t base, int alias_backing);
     [[nodiscard]] bool supports_canonical_pages() const noexcept
     {
@@ -229,6 +249,7 @@ private:
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
+    bool immutable_supported_ = false;
     bool map_data_supported_ = false;
     bool private_write_repair_supported_ = false;
     bool canonical_run_supported_ = false;
@@ -245,6 +266,7 @@ private:
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
     bool kernel_entry_supported_ = false;
+    bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
@@ -264,8 +286,11 @@ private:
     bool run_repair_supported_ = false;
     bool inline_page_supported_ = false;
     std::size_t inline_batch_limit_ = 0;
-    std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES_V2> inline_pages_;
-    std::array<std::byte, ILEMU_A32_SLOT_BYTES> receive_buffer_;
+    // Allocate only the high-water mark actually returned. The executor
+    // releases the loan after consuming the last RunOutcome of a turn.
+    std::unique_ptr<InlinePage[]> inline_pages_;
+    std::size_t inline_capacity_ = 0;
+    std::vector<std::byte> receive_buffer_;
     std::span<const std::byte> received_;
 };
 

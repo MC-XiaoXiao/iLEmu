@@ -61,7 +61,7 @@ void OpenGlesHle::register_vertex_arrays(
             ++name;
         }
     });
-    add(symbols[1], [this](UserlandHleCall& call) {
+    const auto bind = [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -78,7 +78,9 @@ void OpenGlesHle::register_vertex_arrays(
                 object->second.emplace();
         }
         context->bound_vertex_array = name;
-    });
+    };
+    registry.register_state_function("/OpenGLES.framework/OpenGLES", symbols[1],
+        bind, UserlandHleRegistry::StateAbi::ContextFirst);
     add(symbols[2], [this, validate_range](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {

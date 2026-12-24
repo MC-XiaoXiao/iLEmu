@@ -132,11 +132,11 @@ static struct {
         } results;
     } inline_data;
 } run_request;
-_Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
+_Static_assert(sizeof(run_request) == sizeof(IlemuA32RunRequest) + sizeof(run_request.inline_data.entries), "register request layout");
 struct RunOutput {
     IlemuA32RunResult result;
     // Optional call records and count follow the promoted addresses.
-    uint32_t dirty_pages[ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1];
+    uint32_t dirty_pages[ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1];
 };
 static struct RunOutput run_output;
 _Static_assert(offsetof(struct RunOutput, dirty_pages) == sizeof(IlemuA32RunResult),
@@ -146,9 +146,16 @@ static volatile sig_atomic_t short_previous_count;
 static volatile sig_atomic_t svc_count;
 static volatile sig_atomic_t register_calls_enabled;
 static volatile sig_atomic_t register_count;
-static uint32_t register_calls[ILEMU_A32_MAX_REGISTER_CALLS][5];
+static volatile sig_atomic_t record_words;
+static uint32_t register_calls[ILEMU_A32_MAX_REGISTER_CALLS][ILEMU_A32_RECORD_WORDS];
 static volatile sig_atomic_t svc_batch_opcode;
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
+static uint8_t immutable_bits[sizeof(pages) / 8];
+
+static bool immutable_page(uint32_t index)
+{
+    return (immutable_bits[index / 8] & (1U << (index % 8))) != 0;
+}
 static uint8_t transfer[ILEMU_A32_MAX_RANGE];
 
 // The guest low VMA is never mapped. Each helper-private slot begins and
@@ -526,6 +533,10 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
         __builtin_memcpy_inline(&carrier->stop_context, &context->uc_mcontext,
                                 sizeof(carrier->stop_context));
         result->signal_number = (uint16_t)signal_number;
+    } else if (register_calls_enabled && register_count == ILEMU_A32_MAX_REGISTER_CALLS &&
+               (run_request.inline_data.entries[0] & ILEMU_A32_STOP_WHEN_FULL)) {
+        result->reason = ILEMU_A32_JOURNAL_FULL;
+        result->exception_pc = result->state.regs[15];
     } else {
         classify_stop(result, signal_number, info, &context->uc_mcontext);
     }
@@ -580,6 +591,8 @@ static void begin_run(uint32_t opcode)
     svc_count = 0;
     svc_batch_opcode = is_svc_batch(opcode) ? (sig_atomic_t)opcode : 0;
     register_count = 0;
+    if (opcode == ILEMU_A32_RUN_REGISTER_CALLS)
+        record_words = 0;
     register_calls_enabled = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
 }
 
@@ -591,9 +604,18 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
     if (opcode == ILEMU_A32_RUN_REGISTER_CALLS) {
         count = (uint32_t)register_count;
         for (uint32_t i = 0; i < count; ++i) {
-            __builtin_memcpy_inline(tail + bytes, register_calls[i], sizeof(register_calls[i]));
-            bytes += sizeof(register_calls[i]);
+            const uint32_t *record = register_calls[i];
+            const unsigned code = ilemu_a32_stack_words(run_request.inline_data.entries[2 * record[0] + 1]);
+            __builtin_memcpy_inline(tail + bytes, record, 20);
+            bytes += 20;
+            const bool prefix = run_request.inline_data.entries[2 * record[0]] & ILEMU_A32_REGISTER_REQUIRE_R0;
+            const unsigned payload = ilemu_a32_payload_words(code, record[prefix ? 3 : 2]);
+            for (unsigned j = 0; j < payload; ++j) {
+                __builtin_memcpy_inline(tail + bytes, record + 5 + j, 4);
+                bytes += 4;
+            }
         }
+        count |= (bytes / 4) << 16;
     } else if (is_svc_batch(opcode)) {
         count = (uint32_t)svc_count;
     } else {
@@ -621,6 +643,13 @@ static bool next_shared_run(struct Carrier *carrier)
     const uint32_t inline_count = batch_limit && terminal_guest_stop()
         ? count + (uint32_t)short_previous_count : 0;
     if (inline_count > ILEMU_A32_MAX_READ_AHEAD || inline_count > batch_limit)
+        return false;
+    // Leave large journals to the command loop, which can grow the
+    // protected reply mapping or stream the entire result.
+    if (opcode == ILEMU_A32_RUN_REGISTER_CALLS &&
+        sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
+            (count + (unsigned)record_words + 1U) * 4U > ILEMU_A32_PAGE_SIZE / 2U -
+                sizeof(IlemuA32FrameSlot) - ILEMU_A32_MAX_READ_AHEAD * 8U)
         return false;
     // A missing code or read page usually comes back with the next RUN.
     // Open the request side with the slot words while the guest is stopped.
@@ -903,6 +932,36 @@ static bool serve_read_shadow(const siginfo_t *info, mcontext_t *context)
     return true;
 }
 
+// RUN pins the page map until the trap returns. Validate both pages and reject shadow or
+// unaligned reads before touching guest memory in signal context. Write
+// guards leave reads enabled. Canonical arenas have immutable size seals.
+static bool page_readable_snapshot(uint32_t address)
+{
+    const uint8_t flags = page_flags(address);
+    return flags == PRIVATE_RO_PAGE || flags == PRIVATE_RW_PAGE ||
+           flags == TRACKED_RO_PAGE || flags == TRACKED_RW_PAGE ||
+           flags == CANONICAL_RW ||
+           flags == (GUEST_MAPPED | ILEMU_A32_READ) ||
+           flags == (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE);
+}
+
+static bool snapshot_words(uint32_t *out, uint32_t address, unsigned count)
+{
+    if (!address || (address & 3U) || !count || count > 16U)
+        return false;
+    const uint32_t bytes = count * 4U;
+    if (address > UINT32_MAX - bytes + 1U)
+        return false;
+    const uint32_t end = address + bytes - 4U;
+    if (!page_readable_snapshot(address))
+        return false;
+    if ((end ^ address) >= ILEMU_A32_PAGE_SIZE && !page_readable_snapshot(end))
+        return false;
+    for (unsigned i = 0; i < count; ++i)
+        __builtin_memcpy_inline(out + i, (const void *)(address + 4U * i), 4);
+    return true;
+}
+
 static bool record_register_call(mcontext_t *context)
 {
     const unsigned n = (unsigned)register_count;
@@ -920,13 +979,36 @@ static bool record_register_call(mcontext_t *context)
         if (!ilemu_a32_register_match(run_request.inline_data.entries, k,
                 pc, instruction, context->arm_r0))
             continue;
+        const unsigned words = ilemu_a32_stack_words(run_request.inline_data.entries[2 * k + 1]);
+        uint32_t *stack = &register_calls[n][5];
+        unsigned payload = words;
+        if (words >= 4) {
+            const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
+            const bool matrix = words == 8;
+            const uint32_t count = prefix ? context->arm_r2 : context->arm_r1;
+            payload = ilemu_a32_payload_words(words, count);
+            if (!payload || (words <= 8 && count != 1) ||
+                (matrix && (prefix ? context->arm_r3 : context->arm_r2)))
+                return false;
+            uint32_t address = prefix || matrix ? context->arm_r3 : context->arm_r2;
+            if (prefix && matrix && !snapshot_words(&address, context->arm_sp, 1))
+                return false;
+            if (!snapshot_words(stack, address, payload))
+                return false;
+        } else if (words && !snapshot_words(stack, context->arm_sp, words)) {
+            return false;
+        }
+        record_words += 5 + payload;
         register_calls[n][0] = k;
         __builtin_memcpy_inline(&register_calls[n][1], &context->arm_r0, 16);
         context->arm_pc = lr & ~1U;
         if (lr & 1U)
             context->arm_cpsr |= THUMB;
         ++register_count;
-        return true;
+        // A full journal returns the post-call state. No subsequent guest
+        // instruction executes before the owner replays the records.
+        return register_count != ILEMU_A32_MAX_REGISTER_CALLS ||
+               !(run_request.inline_data.entries[0] & ILEMU_A32_STOP_WHEN_FULL);
     }
     return false;
 }
@@ -1010,8 +1092,32 @@ static bool darwin_svc(const mcontext_t *context)
     return instruction == (thumb ? 0xdf80U : 0xef000080U);
 }
 
-// Entry is on the faulting pthread, with guest TLS installed. No libc,
-// guest pointer access, owner rendezvous or peer interrupt on success.
+// The serial run pins the map. Accept only sealed canonical storage or a
+// private page already granted and journaled for this run. Never promote a
+// page here. Validate all destinations before the first store so a fallback
+// preserves the kernel's partial-copyout and EFAULT behavior.
+static bool writable_clock_pair(uint32_t address)
+{
+    if (!address)
+        return true;
+    if ((address & 3U) || address > UINT32_MAX - 8U ||
+        address % ILEMU_A32_PAGE_SIZE > ILEMU_A32_PAGE_SIZE - 8U)
+        return false;
+    const uint8_t flags = page_flags(address);
+    return flags == CANONICAL_RW || flags == PRIVATE_RW_PAGE || flags == TRACKED_RW_PAGE;
+}
+
+static void write_clock_pair(uint32_t address, uint32_t low, uint32_t high)
+{
+    if (address) {
+        volatile uint32_t *out = (volatile uint32_t *)(uintptr_t)address;
+        out[0] = low;
+        out[1] = high;
+    }
+}
+
+// Entry is on the faulting pthread with guest TLS installed. No libc,
+// owner rendezvous or peer interrupt on success.
 static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
 {
     IlemuA32RunResult *result = carrier->result;
@@ -1034,9 +1140,22 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
         now -= kernel_view.boot_host_ns;
         if (number == 116U) {
             const uint64_t offset = kernel_view.wall_offset_ns;
-            now = offset > UINT64_MAX - now ? UINT64_MAX : now + offset;
+            const uint64_t wall = offset > UINT64_MAX - now ? UINT64_MAX : now + offset;
+            if (kernel_view.register_timeofday == ILEMU_TIMEOFDAY_COPYOUT) {
+                if (parallel_run || !writable_clock_pair(context->arm_r0) ||
+                    !writable_clock_pair(context->arm_r1) || !writable_clock_pair(context->arm_r2))
+                    return false;
+                write_clock_pair(context->arm_r0, (uint32_t)(wall / 1000000000U),
+                    (uint32_t)(wall % 1000000000U) / 1000U);
+                write_clock_pair(context->arm_r1, 0, 0);
+                write_clock_pair(context->arm_r2, (uint32_t)now, (uint32_t)(now >> 32));
+                context->arm_r0 = context->arm_r1 = 0;
+            } else {
+                return_clock(context, wall);
+            }
+        } else {
+            return_clock(context, now);
         }
-        return_clock(context, now);
     } else if (number == 0x80000000U && context->arm_r3 == 3U) {
         context->arm_r0 = carrier->request->state.thread_pointer_read_only;
     } else {
@@ -1134,13 +1253,13 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
                 __atomic_store_n(&guard_busy, 0, __ATOMIC_RELEASE);
                 if (promoted)
                     return;
-            } else if (promote_guarded_page(info, &context->uc_mcontext) ||
-                       serve_read_shadow(info, &context->uc_mcontext)) {
+            } else if (!register_count && (promote_guarded_page(info, &context->uc_mcontext) ||
+                       serve_read_shadow(info, &context->uc_mcontext))) {
                 return;
             }
         }
         if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
-            (enter_thread_kernel(carrier, &context->uc_mcontext) ||
+            ((!register_count && enter_thread_kernel(carrier, &context->uc_mcontext)) ||
                 (svc_batch_opcode && serve_svc_batch(carrier, &context->uc_mcontext)) ||
                 (register_calls_enabled && record_register_call(&context->uc_mcontext))))
             return;
@@ -1252,9 +1371,15 @@ static const unsigned alias_receive_flags = MSG_DONTWAIT | MSG_CMSG_CLOEXEC;
 static int install_svc_filter(const struct Carrier *carrier)
 {
     /* Do not extend the old shared-alias or generic syscall site. This site
-     * accepts only metadata queries for FD 0 and the bounded canonical mmap2
-     * tuple. The dispatcher closes FD 0 before returning to any guest RUN. */
+     * accepts only metadata queries for FD 0 and bounded canonical RW or
+     * private immutable R/RX mmap2 calls. Close FD 0 before guest RUN. */
 #define REQUIRE_WORD(field, value) LOAD_WORD(field), MATCH(value, 1, 0), TRAP
+#define IMMUTABLE_FILTER \
+    REQUIRE_WORD(args[4], ILEMU_A32_ALIAS_MAP_FD), \
+    LOAD_WORD(args[1]), \
+    BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, ILEMU_A32_MAX_RANGE, 0, 1), TRAP, \
+    LOAD_WORD(args[2]), MATCH(PROT_READ, 1, 0), MATCH(PROT_READ | PROT_EXEC, 0, 1), \
+    ACCEPT, TRAP
 #define CANONICAL_FILTER \
     LOAD_WORD(nr), \
     MATCH(__NR_fstat64, 0, 7), \
@@ -1273,6 +1398,9 @@ static int install_svc_filter(const struct Carrier *carrier)
     BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, UINT32_MAX - ILEMU_A32_PAGE_SIZE + 1U, 0, 1), TRAP, \
     LOAD_WORD(args[1]), \
     BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ILEMU_A32_PAGE_SIZE - 1U, 0, 1), TRAP, \
+    LOAD_WORD(args[3]), MATCH(MAP_PRIVATE | MAP_FIXED_NOREPLACE, 0, immutable_rules), \
+    IMMUTABLE_FILTER, \
+    LOAD_WORD(args[1]), \
     BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, ILEMU_A32_MAX_CANONICAL_RANGE * ILEMU_A32_PAGE_SIZE, 0, 1), TRAP, \
     REQUIRE_WORD(args[2], PROT_READ | PROT_WRITE), \
     REQUIRE_WORD(args[3], MAP_SHARED | MAP_FIXED_NOREPLACE), \
@@ -1304,6 +1432,7 @@ static int install_svc_filter(const struct Carrier *carrier)
     LOAD_WORD(args[1]), MATCH(SCHED_OTHER, 1, 0), MATCH(SCHED_BATCH, 0, 1), \
     ACCEPT, TRAP
     enum {
+        immutable_rules = sizeof((struct sock_filter[]){ IMMUTABLE_FILTER }) / sizeof(struct sock_filter),
         canonical_rules = sizeof((struct sock_filter[]){ CANONICAL_FILTER }) / sizeof(struct sock_filter),
         request_wait_rules = sizeof((struct sock_filter[]){ REQUEST_WAIT_FILTER(0, false) }) / sizeof(struct sock_filter),
         worker_rules = sizeof((struct sock_filter[]){ WORKER_FILTER }) / sizeof(struct sock_filter),
@@ -1372,6 +1501,7 @@ static int install_svc_filter(const struct Carrier *carrier)
     };
 #undef WORKER_FILTER
 #undef REQUEST_WAIT_FILTER
+#undef IMMUTABLE_FILTER
 #undef CANONICAL_FILTER
 #undef REQUIRE_WORD
     const struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
@@ -1616,6 +1746,57 @@ static void handle_data_alias(const IlemuA32Header *header)
     reply(header->opcode, error, NULL, 0);
 }
 
+static int map_immutable(const IlemuA32Immutable *request, int fd)
+{
+    const IlemuA32Range *range = &request->range;
+    const uint32_t base = range->address;
+    const uint32_t first = base / ILEMU_A32_PAGE_SIZE;
+    const uint32_t count = range->size / ILEMU_A32_PAGE_SIZE;
+    if (!valid_range(range) || base < ILEMU_A32_ALIAS_MIN_ADDRESS ||
+        (range->protection != ILEMU_A32_READ &&
+         range->protection != (ILEMU_A32_READ | ILEMU_A32_EXEC)))
+        return EINVAL;
+    for (uint32_t i = first; i < first + count; ++i)
+        if (pages[i])
+            return EEXIST;
+    const long flags = runner_canonical_syscall(__NR_fcntl64, fd, F_GETFL, 0, 0, 0, 0);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY ||
+        runner_canonical_syscall(__NR_fstat64, fd, (uintptr_t)&canonical_stat, 0, 0, 0, 0) < 0 ||
+        !S_ISREG(canonical_stat.st_mode) || (canonical_stat.st_mode & 0222) ||
+        canonical_stat.st_size < 0 || (uint64_t)canonical_stat.st_size <
+            (uint64_t)request->offset_pages * ILEMU_A32_PAGE_SIZE + range->size)
+        return EACCES;
+    const long mapped = runner_canonical_syscall(__NR_mmap2, base, range->size,
+        native_protection(range->protection), MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+        fd, request->offset_pages);
+    const int error = syscall_error(mapped);
+    if (error)
+        return error;
+    if ((uint32_t)mapped != base) {
+        if (CALL(__NR_munmap, mapped, range->size, 0) < 0)
+            finish(1);
+        return EADDRNOTAVAIL;
+    }
+    for (uint32_t i = first; i < first + count; ++i) {
+        pages[i] = GUEST_MAPPED | range->protection;
+        immutable_bits[i / 8] |= 1U << (i % 8);
+    }
+    return 0;
+}
+
+static void handle_immutable(const struct Carrier *owner, const IlemuA32Header *header)
+{
+    IlemuA32Immutable request;
+    if (owner->phase != IDLE || !alias_channel_available ||
+        header->payload_size != sizeof(request) || !read_all(&request, sizeof(request)))
+        finish(1);
+    const int fd = receive_alias_fd(request.token);
+    const int error = map_immutable(&request, fd);
+    if (CALL(__NR_close, fd, 0, 0) < 0)
+        finish(1);
+    reply(header->opcode, error, NULL, 0);
+}
+
 static int map_canonical_page(const IlemuA32CanonicalPage *request, int fd)
 {
     const uint32_t base = request->base;
@@ -1695,7 +1876,7 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
     const size_t count = range->size / ILEMU_A32_PAGE_SIZE;
     if (!unmap) {
         for (size_t i = 0; i < count; ++i) {
-            if (flags[i] & GUEST_CANONICAL_PAGE)
+            if ((flags[i] & GUEST_CANONICAL_PAGE) || immutable_page(range->address / ILEMU_A32_PAGE_SIZE + i))
                 return EPERM;
             if ((flags[i] & GUEST_DATA_ALIAS) &&
                 (range->protection & ~(ILEMU_A32_READ | ILEMU_A32_WRITE)))
@@ -1709,6 +1890,9 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
         return syscall_error(status);
     if (unmap) {
         fill_page_flags(flags, count, 0);
+        const uint32_t first = range->address / ILEMU_A32_PAGE_SIZE;
+        for (uint32_t i = first; i < first + count; ++i)
+            immutable_bits[i / 8] &= ~(1U << (i % 8));
     } else {
         for (size_t i = 0; i < count; ++i)
             flags[i] = (flags[i] & GUEST_DATA_ALIAS) | GUEST_MAPPED | range->protection;
@@ -1723,7 +1907,7 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
 static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
 {
     const uint8_t flags = page_flags(address);
-    if (flags & GUEST_CANONICAL_PAGE)
+    if ((flags & GUEST_CANONICAL_PAGE) || immutable_page(address / ILEMU_A32_PAGE_SIZE))
         return EPERM;
     const int before = native_protection(flags);
     const int required = push ? PROT_READ | PROT_WRITE : PROT_READ;
@@ -2503,6 +2687,8 @@ static int reset_image(void)
         if (status < 0)
             return syscall_error(status);
         memset(pages + first, 0, count);
+        for (size_t i = first; i < first + count; ++i)
+            immutable_bits[i / 8] &= ~(1U << (i % 8));
     }
     dirty_count = 0;
     guarded_run = false;
@@ -2681,7 +2867,7 @@ int main(void)
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
             ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED |
-            ILEMU_A32_CAP_RUN_SVC_RESULTS | ILEMU_A32_CAP_RUN_REGISTER_CALLS |
+            ILEMU_A32_CAP_RUN_SVC_RESULTS |
             ILEMU_A32_CAP_TRACKED_WRITE_GUARD |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
@@ -2698,8 +2884,8 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
-            (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY : 0) };
+        ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
+            (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
@@ -2762,6 +2948,9 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_READ_SHADOW_INSTALL:
         case ILEMU_A32_READ_SHADOW_REVOKE:
             handle_read_shadow(&header);
+            break;
+        case ILEMU_A32_MAP_IMMUTABLE:
+            handle_immutable(owner, &header);
             break;
         case ILEMU_A32_MAP_DATA_ALIAS:
             handle_data_alias(&header);

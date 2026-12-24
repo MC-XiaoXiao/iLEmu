@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "graphics/frame_work_counters.hpp"
 #include "gles_camera_scanout.hpp"
+#include "graphics/program_target_cache.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -11,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -94,6 +98,11 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> renderer;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
+        ProgramSampleCache samples;
+        std::shared_ptr<GlesProgramTarget> last_target;
+        GlesRenderTargetKey last_target_key { };
+        bool last_target_inverted { };
+        bool failed_capture {};
     };
 
     struct CommandScheduling {
@@ -381,7 +390,15 @@ namespace {
             };
             if (changed())
                 return;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds { 120 };
+            // On Android the render worker shares fast cores with the
+            // native guest helpers. Bridge adjacent draws, then park so
+            // the producer can finish preparing the next batch.
+#if defined(__ANDROID__)
+            constexpr auto window = std::chrono::microseconds { 40 };
+#else
+            constexpr auto window = std::chrono::microseconds { 120 };
+#endif
+            const auto deadline = std::chrono::steady_clock::now() + window;
 #if defined(__aarch64__)
             constexpr unsigned stride = 512;
 #else
@@ -519,7 +536,11 @@ namespace {
             bool retiring;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
-            command.work.run();
+            ++frame_work.commands;
+            {
+                FrameWorkTimer timer { frame_work.worker_ns };
+                command.work.run();
+            }
             executing_work_sequence = 0;
             command.work = { };
             command.scheduling.domain.reset();
@@ -696,6 +717,7 @@ namespace {
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
         std::shared_ptr<GlesProgramTarget> shared_target;
+        GlesRenderer::ProgramTargetLoad load { GlesRenderer::ProgramTargetLoad::Preserve };
         std::uint32_t mode;
     };
 
@@ -801,6 +823,66 @@ namespace {
         return packet;
     }
 } // namespace
+
+bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
+    std::uint32_t mode, const GlesRasterState& raster) const
+{
+    constexpr std::uint16_t quad[] { 0, 1, 2, 2, 3, 0 };
+    if (!state || !state->interface_profile.unconditional_color_write ||
+        !frame.width || !frame.height || mode != gles_abi::triangles ||
+        instance_count != 1 || vertex_count != 6 || !indices_u32.empty() ||
+        !std::ranges::equal(indices, quad) || primary_slot || !color_outputs.empty() ||
+        depth_test || raster.depth.test || raster.stencil_test || raster.blend_enabled ||
+        raster.cull_enabled || raster.alpha_test.function != gles_abi::always ||
+        raster.viewport_x || raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height || std::ranges::find(raster.color_mask, false) !=
+            raster.color_mask.end())
+        return false;
+    const auto& box = raster.scissor_box;
+    if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
+            std::int64_t { box[0] } + box[2] < frame.width ||
+            std::int64_t { box[1] } + box[3] < frame.height))
+        return false;
+    const auto* uniform = state->uniform_at(state->draw_uniforms.vertex_matrix);
+    if (!uniform || uniform->name != "vertex_matrix" || uniform->type != 0x8b5cU ||
+        uniform->values.size() != 16 || !state->draw_attributes.position ||
+        state->interface_profile.position_attribute != "vertex_position")
+        return false;
+    // Some GPUs flush subnormal operands to zero. A large operand on the
+    // other side of the multiply can make this a coverage-sized error.
+    const auto supported = [](float v) {
+        return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL;
+    };
+    const auto& m = uniform->values;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!supported(m[i]) ||
+            (i != 0 && i != 5 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
+            return false;
+    }
+    const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
+        &Attribute::location);
+    if (a == attributes.end() || a->size != 4 || a->type != gles_abi::float_type ||
+        a->integer || a->divisor || a->stride != 4 * sizeof(float))
+        return false;
+    const auto bytes = a->buffer.empty() ? std::span<const std::byte> { a->client } : a->buffer;
+    std::array<float, 16> p;
+    if (bytes.size() < sizeof(p))
+        return false;
+    std::memcpy(p.data(), bytes.data(), sizeof(p));
+    if (!std::ranges::all_of(p, supported) ||
+        p[0] != p[12] || p[4] != p[8] || p[1] != p[5] || p[9] != p[13] ||
+        p[3] != 1 || p[7] != 1 || p[11] != 1 || p[15] != 1)
+        return false;
+    // Only accept overscan. Require a margin for the highp multiply/add,
+    // including cancellation against a large translation. Z is zero, W one.
+    const auto spans = [](double lo, double hi, double scale, double offset) {
+        const auto a0 = lo * scale, a1 = hi * scale;
+        const auto margin = (1 + std::max(std::abs(a0), std::abs(a1)) +
+            std::abs(offset)) / 4096;
+        return margin < 1 && a0 + offset < -1 - margin && a1 + offset > 1 + margin;
+    };
+    return spans(p[0], p[4], m[0], m[12]) && spans(p[1], p[9], m[5], m[13]);
+}
 
 GlesWorkResult::~GlesWorkResult()
 {
@@ -1038,6 +1120,8 @@ class GlesProgramWorker::PreparedDraw {
     std::shared_ptr<DrawPacket> packet;
     std::shared_ptr<GlesWorkResult> input_readback;
     bool inputs_ready { };
+    std::shared_ptr<GlesRenderer> deferred_renderer;
+    std::shared_ptr<HostSurface> deferred_surface;
     bool read_target { };
     std::size_t bytes { }, issuer { };
     std::uint64_t epoch { };
@@ -1243,6 +1327,8 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface);
 #if defined(__ANDROID__)
+    if (native_target && read_target && draw.overwrites_color(frame, mode, raster))
+        prepared->packet->load = GlesRenderer::ProgramTargetLoad::Overwrite;
     if (native_target)
         prepared->packet->camera =
             camera_quad(frame, draw, mode, raster, surfaces);
@@ -1271,11 +1357,13 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         [backend = state_->backend, packet = draw->packet,
             read_target = draw->read_target, renderer = std::move(renderer),
             surface = std::move(surface)](DisplayFrame&) {
+            if (read_target)
+                backend->last_target.reset();
             const bool share_images = renderer->program_target_api() ==
                     GlesProgramTarget::Api::AndroidHardwareBuffer &&
                 renderer->program_target_identity() ==
                     backend->renderer->program_target_identity();
-            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr))
+            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr, &backend->samples))
                 return false;
             for (const auto& output : packet->draw.color_outputs) {
                 if (!renderer->read_surface(*output.surface, *output.frame) ||
@@ -1294,9 +1382,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
+                    backend->samples.erase(surface.get());
                     packet->shared_target =
                         renderer->capture_program_target(surface,
-                            packet->raster.render_target_inverted_vertical);
+                            packet->raster.render_target_inverted_vertical, packet->load);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -1330,6 +1419,23 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
             output.surface->record_read(result->completion());
     draw->input_readback = result;
     return result;
+}
+
+bool GlesProgramWorker::defer_shared_inputs(const std::shared_ptr<PreparedDraw>& draw,
+    const std::shared_ptr<GlesRenderer>& renderer, const std::shared_ptr<HostSurface>& surface)
+{
+    // Only combine capture and draw when neither needs CPU publication.
+    // The core still reserves one packet, and later writers see its ticket.
+    if (!surface || !renderer || !draw->read_target || draw->input_readback ||
+        draw->packet->target != surface->key() || !draw->packet->draw.color_outputs.empty() ||
+        state_->target.api != GlesProgramTarget::Api::AndroidHardwareBuffer ||
+        !shares_target_with(*renderer) || !draw->packet->textures.gpu_inputs_only(draw->packet->draw))
+        return false;
+    ++frame_work.deferred;
+    draw->deferred_renderer = renderer;
+    draw->deferred_surface = surface;
+    draw->inputs_ready = true;
+    return true;
 }
 
 bool GlesProgramWorker::inputs_ready(
@@ -1399,17 +1505,52 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
     try {
         auto result = state_->executor->submit_host(
             0,
-            [backend = state_->backend, packet = draw->packet](DisplayFrame&) {
+            [backend = state_->backend, packet = draw->packet,
+                renderer = draw->deferred_renderer, surface = draw->deferred_surface,
+                first = draw->read_target](DisplayFrame&) {
+                if (first) {
+                    backend->last_target.reset();
+                    backend->failed_capture = false;
+                }
+                if (renderer) {
+                    // An exception or failed import must never publish a
+                    // previous FBO under the new target's identity.
+                    backend->failed_capture = true;
+                    backend->last_target.reset();
+                    if (!packet->textures.capture(renderer, &packet->draw, &backend->samples))
+                        return false;
+                    // Drop any cached sample for this destination after capturing
+                    // read inputs so self-sampling stays safe while non-feedback
+                    // targets release their allocation for in-place reuse.
+                    backend->samples.erase(surface.get());
+                    packet->frame.pixels.clear();
+                    packet->shared_target = renderer->capture_program_target(
+                        surface, packet->raster.render_target_inverted_vertical, packet->load);
+                    if (!packet->shared_target)
+                        return false;
+                } else if (backend->failed_capture) {
+                    return false;
+                }
                 // A programmable draw can replace any fragment. Only the
                 // last successful full camera quad can authorize a refresh.
                 backend->camera.reset();
+                FrameWorkTimer timer { frame_work.draw_ns };
                 if (packet->shared_target) {
                     const auto ok = backend->renderer->draw_shared_target(
                         packet->frame, packet->target, packet->draw,
                         packet->mode, packet->raster, packet->shared_target);
-                    if (ok && packet->camera) {
-                        backend->camera = packet->camera;
-                        backend->camera_target = packet->target;
+                    backend->failed_capture = !ok;
+                    if (ok) {
+                        backend->last_target = packet->shared_target;
+                        backend->last_target_key = packet->target;
+                        backend->last_target_inverted =
+                            packet->raster.render_target_inverted_vertical;
+                        if (packet->camera) {
+                            backend->camera = packet->camera;
+                            backend->camera_target = packet->target;
+                        }
+                    } else {
+                        backend->last_target.reset();
                     }
                     return ok;
                 }
@@ -1423,6 +1564,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         }
         state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
             result };
+        if (draw->deferred_surface) {
+            draw->deferred_surface->record_read(result->completion());
+            draw->packet->textures.record_reads(result->completion());
+        }
         draw->accepted = result;
         return result;
     } catch (...) {
@@ -1486,11 +1631,20 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
             auto camera = std::move(backend->camera);
-            if (!backend->renderer->readback(frame, target))
+            auto published = std::move(backend->last_target);
+            const auto published_key = backend->last_target_key;
+            const auto published_inverted = backend->last_target_inverted;
+            if (backend->failed_capture || !backend->renderer->readback(frame, target))
                 return false;
             if (frame.host_surface) {
                 if (frame.host_surface != surface)
                     return false;
+                if (published && published_key == target && published_inverted &&
+                    published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
+                    published->surface() == surface) {
+                    const auto gens = surface->generations();
+                    backend->samples.put(std::move(published), gens.cpu, gens.gpu);
+                }
                 if (camera && backend->camera_target == target)
                     surface->set_camera_scanout(std::move(camera));
                 return true;

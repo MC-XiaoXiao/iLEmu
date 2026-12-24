@@ -1,18 +1,315 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
+#include "graphics/program_target_cache.hpp"
+#include "graphics/gles_program_renderer.hpp"
+#include "graphics/display.hpp"
+#include "graphics/gles_renderer_owner.hpp"
 #include "../src/foundation/frontend_patches.hpp"
 #include "execution/native_memory.hpp"
 #include "foundation/output.hpp"
 #include "foundation/macho.hpp"
 #include "kernel/kernel.hpp"
+#include "../src/kernel/graphics/opengles_dispatch_hle.hpp"
+
+#ifdef GLES_TEST_VULKAN
+#include "../src/host/graphics/vulkan_gles_renderer.hpp"
+#endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <iostream>
 #include <sstream>
 
 using namespace ilemu;
+
+#ifdef GLES_TEST_VULKAN
+static void check_vulkan_queue()
+{
+    std::shared_ptr<GlesRenderer> renderer = create_vulkan_gles_renderer(
+        {}, nullptr, GlesDeviceSelection::PreferHardware);
+    if (!renderer)
+        return; // Headless build hosts may lack an ICD.
+    const HostSurfaceDescriptor descriptor { 48, 45, 192, 0x42475241 };
+    const HostRectangle full { 0, 0, 48, 45 };
+    auto source = renderer->create_surface({ 1, 1 }, descriptor);
+    auto target = renderer->create_surface({ 1, 2 }, descriptor);
+    auto commands = renderer->create_command_encoder();
+    GlesRenderer::FenceProbe first;
+    // Wrap the command ring twice. Keep an observer of the first batch
+    // while overwriting the source after each cross-target transfer.
+    for (unsigned i = 0; i < 14; ++i) {
+        assert(commands->fill(source, full, 0xff123400U + i));
+        assert(commands->submit(PerfSubmitReason::GlesSync));
+        if (!i)
+            assert(renderer->insert_fence(source->key(), first) && first);
+        assert(commands->copy(source, target, full, full));
+        assert(commands->submit(PerfSubmitReason::Compositor));
+    }
+    assert(commands->fill(source, full, 0xff000000));
+    assert(first(true) && first(false));
+    DisplayFrame pixels;
+    assert(renderer->read_surface(*target, pixels));
+    assert(pixels.pixels.size() == 48 * 45);
+    assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff12340d; }));
+    assert(renderer->read_surface(*source, pixels));
+    assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff000000; }));
+    std::cout << "PASS Vulkan slot reuse, retained fence and ordered readback\n";
+}
+#endif
+
+static void check_full_color_overwrite()
+{
+    constexpr auto vertex = R"(
+        uniform highp mat4 vertex_matrix;
+        uniform highp mat4 vertex_velocity_matrix;
+        attribute highp vec4 vertex_position;
+        attribute highp vec2 vertex_texcoord0;
+        uniform highp vec4 texmat0;
+        varying highp vec2 texcoord0_0;
+        varying mediump vec2 velocity;
+        void main() {
+            gl_Position = vertex_matrix * vertex_position;
+            highp vec4 vp1 = vertex_position;
+            highp vec4 vp0 = vertex_velocity_matrix * vertex_position;
+            velocity = (vp1.xy / vp1.w) - (vp0.xy / vp0.w);
+            texcoord0_0 = vertex_texcoord0 * texmat0.xy + texmat0.zw;
+        })";
+    constexpr auto fragment = R"(
+        uniform lowp sampler2D texture0;
+        varying highp vec2 texcoord0_0;
+        void main() { gl_FragData[0] = texture2D(texture0, texcoord0_0); })";
+    const auto writes = [](std::string_view vs, std::string_view fs) {
+        return GlesProgramInterfaceProfile::from_sources(vs, fs).unconditional_color_write;
+    };
+    assert(writes(vertex, fragment));
+    assert(!writes(vertex, "void main(){ if (true) gl_FragData[0] = vec4(1.); }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] = vec4(1.); discard; }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] = gl_LastFragData[0]; }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0].rgb = vec3(1.); }"));
+    assert(!writes(vertex, "void main(){ gl_FragData[0] == vec4(1.); }"));
+    assert(!writes(vertex, "void main(){ dis\\\ncard; gl_FragData[0] = vec4(1.); }"));
+    assert(!writes(vertex, std::string("#define OUTPUT discard\n") + fragment));
+    auto modified = std::string { vertex };
+    modified.insert(modified.rfind('}'), "gl_Position.x = 0.;");
+    assert(!writes(modified, fragment));
+
+    GlesProgramState::Program program;
+    program.interface_profile = GlesProgramInterfaceProfile::from_sources(vertex, fragment);
+    program.draw_attributes.position = 3;
+    program.draw_uniforms.vertex_matrix = 7;
+    auto& matrix = program.uniforms[7];
+    matrix.name = "vertex_matrix";
+    matrix.type = 0x8b5cU;
+    matrix.values = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    DisplayFrame frame;
+    frame.width = 160;
+    frame.height = 32;
+    GlesRasterState raster;
+    raster.viewport_width = frame.width;
+    raster.viewport_height = frame.height;
+    raster.scissor_enabled = true;
+    raster.scissor_box = { -1, -1, 162, 34 };
+    GlesProgramDraw draw;
+    draw.state = &program;
+    draw.vertex_count = 6;
+    draw.indices = { 0, 1, 2, 2, 3, 0 };
+    std::array<float, 16> corners { -2, -2, 0, 1, 2, -2, 0, 1, 2, 2, 0, 1, -2, 2, 0, 1 };
+    auto& a = draw.attributes.emplace_back();
+    a.location = 3;
+    a.type = gles_abi::float_type;
+    a.stride = 16;
+    a.size = 4;
+    a.buffer = std::as_bytes(std::span { corners });
+    const auto covers = [&] { return draw.overwrites_color(frame, gles_abi::triangles, raster); };
+    assert(covers());
+    for (auto* flag : { &raster.stencil_test, &raster.blend_enabled, &raster.cull_enabled,
+             &draw.depth_test, &raster.depth.test, &a.integer }) {
+        *flag = true;
+        assert(!covers());
+        *flag = false;
+    }
+    raster.color_mask[2] = false;
+    assert(!covers());
+    raster.color_mask[2] = true;
+    raster.scissor_box[2] = 160;
+    assert(!covers());
+    raster.scissor_enabled = false;
+    matrix.values[3] = .2F;
+    assert(!covers());
+    matrix.values[3] = 0;
+    corners[4] = 0;
+    assert(!covers());
+    corners[4] = 2;
+    draw.indices[5] = 1;
+    assert(!covers());
+    draw.indices[5] = 0;
+    assert(covers());
+    raster.viewport_x = 1;
+    assert(!covers());
+    raster.viewport_x = 0;
+    draw.instance_count = 2;
+    assert(!covers());
+    draw.instance_count = 1;
+    // A device may flush either multiplicand to zero before projection.
+    for (const auto small_scale : { false, true }) {
+        matrix.values[0] = small_scale ? 0x1.8p-127F : 0x1.8p127F;
+        corners[4] = corners[8] = small_scale ? 0x1.8p127F : 0x1.8p-127F;
+        corners[0] = corners[12] = -corners[4];
+        assert(!covers());
+    }
+    std::cout << "PASS full color overwrite, projection and raster exclusions\n";
+}
+
+static void check_program_target_retirement()
+{
+    ProgramTargetPool<int> pool;
+    auto target = std::make_shared<int>(42);
+    auto slot = target;
+    pool.retain(target, 8, 9);
+    assert(!pool.take(8, 9));
+    target.reset();
+    assert(!pool.take(8, 9));
+    slot.reset();
+    assert(!pool.take(9, 8));
+    const auto recycled = pool.take(8, 9);
+    assert(recycled && *recycled == 42 && !pool.take(8, 9));
+    ProgramTargetPool<int> samples;
+    samples.retain(recycled, 8, 9);
+    auto pending = std::make_shared<int>(19);
+    samples.retain(pending, 8, 9);
+    bool signaled = false;
+    const auto retired = [&](int value) { return value == 19 && signaled; };
+    assert(!samples.take(8, 9, retired));
+    pending.reset();
+    assert(!samples.take(8, 9, retired));
+    signaled = true;
+    assert(!pool.take(8, 9));
+    assert(*samples.take(8, 9, retired) == 19);
+    class Sample final : public GlesProgramTarget {
+    public:
+        explicit Sample(std::shared_ptr<HostSurface> surface)
+            : GlesProgramTarget({}, std::move(surface)) {}
+        Api api() const override { return Api::AndroidHardwareBuffer; }
+    };
+    const auto make_surface = [] {
+        return std::make_shared<HostSurface>(HostSurfaceKey { 1, 2 },
+            HostSurfaceDescriptor { 8, 9, 32, 0x42475241 });
+    };
+    auto source = make_surface();
+    ProgramSample sample { std::make_shared<Sample>(source), 1, 2 };
+    assert(sample.current(source.get(), 1, 2));
+    assert(!sample.current(make_surface().get(), 1, 2));
+    assert(!sample.current(source.get(), 1, 3));
+    assert(!sample.current(source.get(), 3, 2));
+    ProgramSampleCache cache;
+    std::vector<std::shared_ptr<HostSurface>> surfaces;
+    for (int i = 0; i < 9; ++i) {
+        auto s = make_surface();
+        surfaces.push_back(s);
+        cache.put(std::make_shared<Sample>(s), 1, 2);
+    }
+    // LRU evicted the oldest entry (surfaces[0]) while retaining the 8 newest.
+    assert(!cache.find(surfaces[0].get(), 1, 2));
+    assert(cache.find(surfaces[1].get(), 1, 2) != nullptr);
+    assert(cache.find(surfaces[8].get(), 1, 2) != nullptr);
+    assert(!cache.find(surfaces[8].get(), 1, 3));
+    cache.erase(surfaces[8].get());
+    assert(!cache.find(surfaces[8].get(), 1, 2));
+    // Pool enforces pixel budget and LRU eviction cleanly.
+    ProgramTargetPool<int> budgeted;
+    std::vector<std::shared_ptr<int>> kept;
+    for (int i = 0; i < 10; ++i) {
+        auto item = std::make_shared<int>(100 + i);
+        budgeted.retain(item, 1024, 1024);
+        kept.push_back(std::move(item));
+    }
+    kept.clear();
+    int recycled_count = 0;
+    while (budgeted.take(1024, 1024))
+        ++recycled_count;
+    assert(recycled_count == 6);
+}
+
+static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
+{
+    using Registry = UserlandHleRegistry;
+    Registry registry(memory, output);
+    std::vector<unsigned> seen;
+    constexpr unsigned context = 0x1234;
+    for (const auto& [symbol, abi] : { std::pair { "_glViewport", Registry::StateAbi::Words4 },
+             std::pair { "_glVertexAttribPointer", Registry::StateAbi::Words6 } }) {
+        registry.register_state_function("/test", symbol, [&](UserlandHleCall& call) {
+            assert(call.prefix_argument(0) == context);
+            seen.push_back(call.argument(0));
+            seen.push_back(call.argument(call.symbol() == "_glViewport" ? 3 : 5));
+        }, abi);
+        const auto& entry = registry.registrations_.back();
+        const unsigned pc = 0x20000 + 4U * entry.id;
+        registry.installed_calls_[pc] = { entry.id, symbol, false, {}, 1 };
+        assert(registry.register_calls(entry, pc, context));
+    }
+    auto& batch = registry.register_calls_;
+    assert(batch.stack_words[0] == 3 && batch.stack_words[1] == 1);
+    batch.calls[0] = { 1, { context, 11, 2, 3, 44 } };
+    batch.calls[1] = { 0, { context, 55, 2, 3, 4, 5, 66 } };
+    const auto registers = cpu.registers();
+    registry.replay_register_calls(cpu, 1, 2);
+    assert((seen == std::vector<unsigned> { 11, 44, 55, 66 }));
+    assert(batch.stack_words[0] == 1 && batch.stack_words[1] == 3);
+    batch.calls[0] = { 1, { context, 77, 2, 3, 4, 5, 88 } };
+    registry.replay_register_calls(cpu, 1, 1);
+    assert(seen[4] == 77 && seen[5] == 88);
+    assert(cpu.registers() == registers);
+    registry.register_state_function("/test", "_glUniformMatrix4fv", [&](UserlandHleCall& call) {
+        assert(call.argument(0) == 3 && call.argument(1) == 1 && call.argument(2) == 0);
+        assert(call.uniform_payload().size() == 16 && call.uniform_payload()[15] == 99);
+        seen.push_back(call.uniform_payload()[0]);
+    }, Registry::StateAbi::Matrix4);
+    const auto& matrix = registry.registrations_.back();
+    const unsigned pc = 0x20000 + 4U * matrix.id;
+    registry.installed_calls_[pc] = { matrix.id, std::string { matrix.symbol }, false, {}, 1 };
+    assert(registry.register_calls(matrix, pc, context));
+    assert(batch.stack_words[0] == 8);
+    batch.calls[0] = { 0, { context, 3, 1, 0, 77 } };
+    batch.calls[0].arguments[19] = 99;
+    registry.replay_register_calls(cpu, 1, 1);
+    assert(seen.back() == 77 && cpu.registers() == registers);
+    // Exercise the last guarded slot and promote its matrix ABI with it.
+    static_assert(batch.capacity == 32);
+    std::swap(batch.entries[0], batch.entries[30]);
+    std::swap(batch.stack_words[0], batch.stack_words[30]);
+    batch.calls[0].index = 30;
+    batch.calls.fill(batch.calls[0]);
+    const auto before = seen.size();
+    registry.replay_register_calls(cpu, 1, batch.capacity);
+    assert(seen.size() == before + 32 && batch.stack_words[0] == 8);
+    assert(batch.entries[0].address == pc && cpu.registers() == registers);
+    UserlandHleCall alias { registry, cpu, memory, output, 1, "_other" };
+    assert(alias.callable_entry(matrix.id, "_other", 0));
+    assert(registry.register_calls_image_ == "/test" && batch.entries[0].address == pc);
+    for (unsigned width = 1; width <= 4; ++width) {
+        const auto symbol = "_glUniform" + std::to_string(width) + "fv";
+        registry.register_state_function("/test", symbol, [width](UserlandHleCall& call) {
+            assert(call.uniform_payload().size() == width * call.argument(1));
+            assert(call.uniform_payload().back() == 123);
+        }, static_cast<Registry::StateAbi>(static_cast<unsigned>(Registry::StateAbi::Vector1) + width - 1));
+        const auto& entry = registry.registrations_.back();
+        const unsigned site = 0x20000 + 4U * entry.id;
+        registry.installed_calls_[site] = { entry.id, symbol, false, {}, 1 };
+        assert(registry.register_calls(entry, site, context));
+        assert(batch.stack_words[0] == 8 + width);
+        for (unsigned count = 1; count <= 4; ++count) {
+            batch.calls[0] = { 0, { context, 3, count, 0 } };
+            batch.calls[0].arguments[3 + count * width] = 123;
+            registry.replay_register_calls(cpu, 1, 1);
+        }
+    }
+    registry.reset_mappings();
+    assert(registry.register_calls_image_.empty());
+    assert(!registry.register_calls(registry.registrations_.back(), 0, context));
+}
 
 static void check_worker_credits()
 {
@@ -412,6 +709,12 @@ int main(int argc, char** argv)
     Dynarmic::ExclusiveMonitor monitor { 1 };
     Cpu cpu(0, *memory, monitor);
     check_symbol_sharing(*memory, output, cpu);
+    check_program_target_retirement();
+    check_full_color_overwrite();
+    check_bridge_replay(*memory, output, cpu);
+#ifdef GLES_TEST_VULKAN
+    check_vulkan_queue();
+#endif
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr,
@@ -429,11 +732,73 @@ int main(int argc, char** argv)
         MemoryPermission::Read | MemoryPermission::Write,
         AddressSpace::AnonymousMappingMode::Anywhere));
     auto& guest = *hle.guest_;
+    {
+        // A surface bridge can only re-offer a live, prefixed GL table.
+        auto& dispatch = *hle.dispatch_hle_;
+        dispatch.profile_ = EaglContextFirstArm32Profile::from_dispatch_bytes(0xe24);
+        dispatch.dispatch_.push_back(1);
+        constexpr auto handle = 0x1234U;
+        constexpr auto image = "/OpenGLES.framework/OpenGLES";
+        constexpr auto wrap = "_IOSurfaceClientWrapClientImage";
+        const auto* setter = registry.select_registration(image, "_glUseProgram");
+        assert(setter);
+        constexpr auto site = 0x20000U;
+        registry.installed_calls_[site] = { setter->id, "_glUseProgram", false, {}, 1 };
+        assert(registry.register_calls(*setter, site, handle));
+        const auto& gate = registry.call_gates_.at("/IOSurface.framework/IOSurface");
+        const auto check = [&](std::string_view name, bool expected) {
+            UserlandHleCall call(registry, cpu, *memory, output, 1, name);
+            unsigned runs = 0;
+            gate(call, [&](UserlandHleCall&) { ++runs; });
+            assert(runs == 1 && call.resume_register_calls_ == expected);
+        };
+        check(wrap, false);
+        dispatch.contexts_[handle].host_context = 1;
+        assert(hle.renderer_lifetime_->activate());
+        check(wrap, true);
+        // Exercise the prefix registration through dispatch, including its
+        // normal failure return for a zero-sized image and the caller's LR.
+        const auto* bridge = registry.select_registration("/IOSurface.framework/IOSurface", wrap);
+        assert(bridge);
+        const auto saved = cpu.registers();
+        const auto flags = cpu.cpsr();
+        constexpr auto entry = site + 4;
+        registry.installed_calls_[entry] = { bridge->id, wrap, false, {}, 0 };
+        cpu.registers()[0] = 0;
+        cpu.registers()[13] = base;
+        cpu.registers()[14] = site;
+        cpu.registers()[15] = entry + 4;
+        execution::RegisterCallBatch* offered = nullptr;
+        assert(registry.dispatch(cpu, 1, userland_hle_svc_namespace | bridge->id, &offered));
+        assert(cpu.registers()[0] == 0 && cpu.registers()[15] == site);
+        assert(offered == &registry.register_calls_ && offered->required_r0 == handle);
+        assert(offered->entries.front().address == site);
+        registry.installed_calls_.erase(entry);
+        cpu.registers() = saved;
+        cpu.set_cpsr(flags);
+        check("_IOSurfaceClientLookup", false);
+        guest.mapping = memory->observe_mapping(base, AddressSpace::page_size);
+        check(wrap, false);
+        guest.mapping = {};
+        registry.register_calls_image_.clear();
+        check(wrap, false);
+        registry.installed_calls_.erase(site);
+        dispatch.reset();
+    }
     // The host stub records attempts without installing Android ARM code.
     constexpr auto setter = "+[EAGLContext setCurrentContext:]";
     const auto method = std::ranges::find(registry.registrations_, setter,
         &UserlandHleRegistry::Registration::symbol);
     assert(method != registry.registrations_.end());
+    {
+        UserlandHleRegistry peer(*memory, output);
+        peer.register_function(std::string { method->image_suffix }, setter,
+            [](UserlandHleCall&) {});
+        const auto& copy = peer.registrations_.front();
+        assert(copy.symbol.data() == method->symbol.data());
+        assert(copy.image_suffix.data() == method->image_suffix.data());
+        assert(&copy.handler != &method->handler);
+    }
     hle.eagl_contexts_[{ 1, 100 }] = 1;
     const auto bind = [&] {
         cpu.registers()[2] = 100;

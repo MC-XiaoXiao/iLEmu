@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vulkan/vulkan.h>
@@ -28,6 +29,9 @@ public:
 private:
     VkDevice device_ { };
     VkFence fence_ { };
+    // Multiple observers can wait on one submission. Only an exclusive
+    // slot owner can start a new generation.
+    mutable std::atomic<bool> completed_ { false };
 };
 
 } // namespace ilemu

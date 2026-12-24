@@ -5,6 +5,7 @@
 // Schedule virtual vertical-sync notifications and display callback
 // delivery.
 
+#include "graphics/frame_work_counters.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 
 #include "../../mach/support.hpp"
@@ -364,6 +365,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         vsync.async_reference[iokit_abi::display_vsync::async_refcon_index] =
             refcon;
         vsync.enabled = callout != 0 && refcon != 0;
+        ++(vsync.enabled ? frame_work.enabled : frame_work.disabled);
         if (!vsync.enabled) {
             // A message queued before disable belongs to the old registration
             // window. Do not let a sleeping receiver consume it after selector
@@ -565,7 +567,8 @@ void index_vsync_deadline_locked(
         *registration->second.next_deadline, connection_object);
 }
 
-void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
+void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
+    std::uint32_t panel_owner)
 {
     if (state.iokit_display_vsync_deadlines.empty() ||
         state.iokit_display_vsync_deadlines.begin()->first > deadline)
@@ -574,10 +577,21 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
            state.iokit_display_vsync_deadlines.begin()->first <= deadline) {
         const auto indexed_deadline =
             state.iokit_display_vsync_deadlines.begin()->first;
-        const auto connection_object =
-            state.iokit_display_vsync_deadlines.begin()->second;
-        state.iokit_display_vsync_deadlines.erase(
-            state.iokit_display_vsync_deadlines.begin());
+        // Preserve chronological order and connection order within each
+        // class. Queue clients before the compositor only on a shared edge.
+        auto& deadlines = state.iokit_display_vsync_deadlines;
+        auto next = deadlines.begin();
+        if (panel_owner) {
+            for (auto it = next; it != deadlines.end() && it->first == indexed_deadline; ++it) {
+                const auto entry = state.iokit_display_vsync.find(it->second);
+                if (entry == state.iokit_display_vsync.end() || entry->second.owner_pid != panel_owner) {
+                    next = it;
+                    break;
+                }
+            }
+        }
+        const auto connection_object = next->second;
+        deadlines.erase(next);
 
         // Multiple client registrations can share one physical panel pulse.
         // Count that internal pulse once while preserving every registration's
@@ -614,11 +628,14 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
             });
         const auto period = state.display_period_ns;
         const auto elapsed_periods = (deadline - indexed_deadline) / period;
+        if (elapsed_periods)
+            frame_work.missed_periods += elapsed_periods;
         const auto frame_time = indexed_deadline + elapsed_periods * period;
         if (queued == queue.end()) {
             ++registration.sequence;
             registration.notification_queued_at =
                 std::chrono::steady_clock::now();
+            registration.notification_pulse = { frame_time, registration.notification_queued_at };
             state.enqueue_mach_message_locked(registration.notification_port,
                 make_vsync_message(
                     connection_object, registration, frame_time, period));

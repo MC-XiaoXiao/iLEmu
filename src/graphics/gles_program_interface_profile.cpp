@@ -255,7 +255,7 @@ namespace {
     }
 
     bool simple_texture_vertex(const std::vector<std::string_view>& vertex,
-        std::string_view vertex_source)
+        std::string_view vertex_source, bool allow_velocity = false)
     {
         constexpr std::string_view position[] {
             "gl_Position", "=", "vertex_matrix", "*", "vertex_position", ";"
@@ -275,6 +275,20 @@ namespace {
         ++it;
         bool has_position = false, has_coordinate = false;
         while (it != vertex.end() && *it != "}") {
+            // A motion vector computed from the same input cannot change
+            // coverage. Match the whole block, including the two temporaries.
+            if (allow_velocity && *it == "highp") {
+                static const auto velocity = tokenize(R"(
+                    highp vec4 vp1 = vertex_position;
+                    highp vec4 vp0 = vertex_velocity_matrix * vertex_position;
+                    velocity = (vp1.xy / vp1.w) - (vp0.xy / vp0.w);
+                )");
+                if (static_cast<std::size_t>(vertex.end() - it) < velocity.size() ||
+                    !std::equal(velocity.begin(), velocity.end(), it))
+                    return false;
+                it += static_cast<std::ptrdiff_t>(velocity.size());
+                continue;
+            }
             const auto end = std::find(it, vertex.end(), ";");
             if (end == vertex.end())
                 return false;
@@ -291,6 +305,11 @@ namespace {
                     std::ranges::find(unused, *it) == std::end(unused))
                     return false;
                 for (auto token = it + 2; token != end; ++token) {
+                    // Restrict calls in the expanded path to constructors.
+                    // Out parameters must never rewrite the clip position.
+                    if (allow_velocity && *token == "(" && token[-1] != "vec3" &&
+                        token[-1] != "float")
+                        return false;
                     if (*token == "=" || *token == "{" || *token == "}" ||
                         ((*token == "+" || *token == "-") && token[1] == *token))
                         return false;
@@ -300,6 +319,36 @@ namespace {
         }
         return has_position && has_coordinate && it != vertex.end() &&
                it + 1 == vertex.end();
+    }
+
+    bool unconditional_color_write(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source, const std::vector<std::string_view>& fragment,
+        std::string_view fragment_source)
+    {
+        constexpr std::string_view matrix[] { "uniform", "highp", "mat4", "vertex_matrix", ";" };
+        constexpr std::string_view attribute[] { "attribute", "highp", "vec4", "vertex_position", ";" };
+        constexpr std::string_view output[] { "gl_FragData", "[", "0", "]", "=" };
+        if (!copy_directives(fragment_source) || has_helper_functions(fragment) ||
+            !contains_sequence(vertex, matrix) || !contains_sequence(vertex, attribute) ||
+            !simple_texture_vertex(vertex, vertex_source, true))
+            return false;
+        // Require one unconditional assignment to all four components. No
+        // branches, early exits, framebuffer fetch, sample mask or other
+        // built-ins. This does not restrict how the new color is computed.
+        const auto body = std::ranges::find(fragment, "{");
+        if (body == fragment.end() || fragment.back() != "}")
+            return false;
+        for (auto it = body + 1; it != fragment.end() - 1; ++it) {
+            if (*it == "{" || *it == "}" || *it == "if" || *it == "for" ||
+                *it == "while" || *it == "do" || *it == "switch" || *it == "?" ||
+                *it == "return" || *it == "discard" || *it == "inout" ||
+                (it->starts_with("gl_") && *it != "gl_FragData"))
+                return false;
+        }
+        const auto write = std::ranges::search(fragment, output);
+        return !write.empty() && write.begin() > body && write.end() < fragment.end() - 1 &&
+            *write.end() != "=" && (write.begin()[-1] == ";" || write.begin()[-1] == "{") &&
+            std::ranges::count(fragment, "gl_FragData") == 1;
     }
 
     // Match the complete fragment body. Replacing just a vec4 constructor
@@ -998,6 +1047,15 @@ static GlesProgramInterfaceProfile analyze_interface(
     const auto vertex_tokens = tokenize(vertex);
     const auto fragment_tokens = tokenize(fragment);
     result.opaque_texture_copy = opaque_texture_copy(vertex_tokens, vertex, uncommented);
+    // Tokenization does not implement preprocessor line splicing. Only
+    // prove coverage on unambiguous source, before comment removal.
+    const auto plain_source = [](std::string_view source) {
+        return source.find('\\') == source.npos && source.find('\0') == source.npos &&
+            source.find('\r') == source.npos;
+    };
+    if (plain_source(vertex) && plain_source(fragment))
+        result.unconditional_color_write = unconditional_color_write(
+            vertex_tokens, vertex, fragment_tokens, fragment);
     const auto vertex_declarations = declarations(vertex_tokens);
     const auto fragment_declarations = declarations(fragment_tokens);
     // The compositor adapter bypasses host linking. Retain the same typed

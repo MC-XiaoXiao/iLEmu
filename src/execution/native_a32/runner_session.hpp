@@ -53,6 +53,47 @@ public:
 
 class RunnerSession final : public NativeMemorySession {
 public:
+    // Hundreds of idle address spaces can share a control thread. Loan
+    // that thread's spare storage for one synchronous turn, including all
+    // fault retries and writeback. Swap ownership, never views into a live
+    // exchange. Nested turns and other threads get independent allocations.
+    class TurnBuffers {
+        struct Spare {
+            RunnerClient::ReplyBuffers replies;
+            std::vector<NativePage> pages;
+            std::vector<std::byte> bytes;
+        };
+
+        static Spare& idle()
+        {
+            thread_local Spare spare;
+            return spare;
+        }
+
+        RunnerSession& session_;
+        Spare& spare_;
+
+        void exchange() noexcept
+        {
+            session_.runner.swap_idle_buffers(spare_.replies);
+            session_.read_ahead_.swap(spare_.pages);
+            session_.read_bytes_.swap(spare_.bytes);
+        }
+
+    public:
+        explicit TurnBuffers(RunnerSession& session)
+            : session_(session), spare_(idle()) { exchange(); }
+        TurnBuffers(const TurnBuffers&) = delete;
+        TurnBuffers& operator=(const TurnBuffers&) = delete;
+        ~TurnBuffers()
+        {
+            // In particular, cancellation may leave uninstalled file pins.
+            session_.read_ahead_.clear();
+            session_.read_bytes_.clear();
+            exchange();
+        }
+    };
+
     struct FaultRepair {
         RunnerClient::Repair command {};
         std::optional<NativePage> mapping;
@@ -164,6 +205,9 @@ public:
         untracked_shared_pages_ = 0;
         tracked_generation_.reset();
         pages_.clear();
+        last_extent_ = nullptr;
+        extents_.clear();
+        stale_count_ = 0;
         canonical_pages_.clear();
         released_since_trim_ = 0;
         canonical_observer_stamp_.reset();
@@ -193,8 +237,33 @@ public:
         allocations_[next_allocation_++ % allocations_.size()] = { base, end };
     }
 
+    void record_changed_page(std::uint32_t base) noexcept override
+    {
+        if (auto* extent = extent_at(base)) {
+            mark_stale(*extent);
+            return;
+        }
+        NativeMemorySession::record_changed_page(base);
+    }
+
+    void invalidate_mirrors() noexcept override
+    {
+        NativeMemorySession::invalidate_mirrors();
+        if (!extents_.empty()) {
+            stale_count_ = stale_keys_.size() + 1;
+            for (auto& [_, extent] : extents_)
+                extent.stale = true;
+        }
+    }
+
     bool mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
     {
+        auto it = extents_.lower_bound(base);
+        if (it != extents_.begin())
+            --it;
+        for (; it != extents_.end() && it->first < end; ++it)
+            if (it->second.end() > base)
+                mark_stale(it->second);
         if (last_read_ >= base && last_read_ < end)
             last_read_ = 0;
         if (last_fetch_ >= base && last_fetch_ < end)
@@ -232,6 +301,42 @@ public:
         const auto before_chunk = [&] {
             return std::exchange(advanced, true) ? checkpoint() : StopReason::None;
         };
+        if (stale_count_) {
+            // Keep the keys until every command succeeds. A checkpoint can
+            // resume with already-erased keys or newly invalidated neighbours.
+            const bool scan = stale_count_ > stale_keys_.size();
+            std::size_t cursor = 0;
+            auto it = extents_.begin();
+            for (;;) {
+                if (scan) {
+                    while (it != extents_.end() && !it->second.stale)
+                        ++it;
+                    if (it == extents_.end())
+                        break;
+                } else {
+                    if (cursor == stale_count_)
+                        break;
+                    it = extents_.find(stale_keys_[cursor++]);
+                    if (it == extents_.end() || !it->second.stale)
+                        continue;
+                }
+                if (const auto reason = before_chunk(); reason != StopReason::None)
+                    return reason;
+                const auto base = it->first;
+                auto bytes = it->second.size;
+                auto end = std::next(it);
+                while (end != extents_.end() && end->second.stale &&
+                       std::uint64_t { base } + bytes == end->first &&
+                       end->second.size <= ILEMU_A32_MAX_RANGE - bytes) {
+                    bytes += end->second.size;
+                    ++end;
+                }
+                runner.unmap(base, bytes);
+                last_extent_ = nullptr;
+                it = extents_.erase(it, end);
+            }
+            stale_count_ = 0;
+        }
         if (!canonical_pages_.empty()) {
             const auto stamp = memory.canonical_observer_stamp();
             while (canonical_scan_ || (!canonical_pages_.empty() &&
@@ -301,8 +406,24 @@ public:
                    std::uint64_t { changed[first - 1] } + native_page_size == changed[first])
                 --first;
             const auto base = changed[first];
-            auto page = pages_.lower_bound(base);
-            refresh_range(memory, page, end);
+            // A singleton journal entry is an exact lookup, including cached
+            // misses. Range scans still need the first mapped successor.
+            if (first + 1 == changed.size()) {
+                const auto page = pages_.find(base);
+                if (page != pages_.end() && !memory.is_page_current(base, page->second)) {
+                    if (auto updated = memory.refresh_page(base)) {
+                        replace(memory, page, std::move(*updated));
+                    } else {
+                        runner.unmap(base);
+                        remember_clear(base, native_page_size);
+                        erase_shared_page(page);
+                        pages_.erase(page);
+                    }
+                }
+            } else {
+                auto page = pages_.lower_bound(base);
+                refresh_range(memory, page, end);
+            }
             for (auto address = std::uint64_t { base }; address < end; address += native_page_size)
                 acknowledge_page(static_cast<std::uint32_t>(address));
         }
@@ -336,7 +457,7 @@ public:
         const auto base = page_base(*address);
         if (probed_image_ == base)
             return;
-        if (!pages_.contains(base) && !has_canonical_page(base) && !requires_assist(base)) {
+        if (!pages_.contains(base) && !extent_at(base) && !has_canonical_page(base) && !requires_assist(base)) {
             bool mapping_probe = true;
             try {
                 const bool mapped = map(base, ILEMU_A32_READ | ILEMU_A32_EXEC);
@@ -393,20 +514,25 @@ public:
 
         const auto pc = thread.registers[15];
         const bool thumb = (thread.cpsr & 0x20U) != 0;
-        const auto code = pages_.find(page_base(pc));
-        if (pc < low_address_limit || (pc & (thumb ? 1U : 3U)) != 0 ||
-            code == pages_.end() || code->second.dirty ||
-            (code->second.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) !=
-                (ILEMU_A32_READ | ILEMU_A32_EXEC))
+        if (pc < low_address_limit || (pc & (thumb ? 1U : 3U)) != 0)
             return false;
+        auto bytes = extent_code(page_base(pc));
+        if (!bytes) {
+            const auto code = pages_.find(page_base(pc));
+            if (code == pages_.end() || code->second.dirty ||
+                (code->second.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) !=
+                    (ILEMU_A32_READ | ILEMU_A32_EXEC))
+                return false;
+            bytes = code->second.bytes.view();
+        }
         std::uint32_t opcode = 0;
         const auto offset = pc - page_base(pc);
         if (offset <= native_page_size - 4U) {
-            opcode = arm_word(code->second.bytes.view(), offset);
+            opcode = arm_word(*bytes, offset);
         } else {
             // Only a narrow Thumb load can be serviced at the last halfword.
-            opcode = std::to_integer<unsigned>(code->second.bytes.view()[offset]) |
-                     (std::to_integer<unsigned>(code->second.bytes.view()[offset + 1U]) << 8U);
+            opcode = std::to_integer<unsigned>((*bytes)[offset]) |
+                     (std::to_integer<unsigned>((*bytes)[offset + 1U]) << 8U);
             if (shadow_wide_load(static_cast<std::uint16_t>(opcode)))
                 return false;
         }
@@ -432,9 +558,15 @@ public:
 
     bool permits(std::uint32_t address, NativeAccess access)
     {
+        // The next instruction is usually in the same immutable mapping.
+        // A split adjusts its live bounds before a mirror can occupy the hole.
+        if (in_last_extent(address))
+            return !last_extent_->stale && (last_extent_->permissions & unsigned(access)) != 0;
         const auto page = pages_.find(page_base(address));
         if (page != pages_.end())
             return (page->second.permissions & unsigned(access)) != 0;
+        if (const auto* extent = extent_at(address))
+            return !extent->stale && (extent->permissions & unsigned(access)) != 0;
         return access != NativeAccess::Execute && has_canonical_page(page_base(address));
     }
 
@@ -443,6 +575,8 @@ public:
         if ((pc & 3U) != 0)
             return {};
         const auto base = page_base(pc);
+        if (auto bytes = extent_code(base))
+            return arm_word(*bytes, pc - base);
         const auto page = pages_.find(base);
         if (page == pages_.end() || (page->second.permissions & ILEMU_A32_EXEC) == 0)
             return {};
@@ -464,6 +598,46 @@ public:
                 std::erase(dirty_pages_, base);
                 if (auto error = publish_page(memory, base))
                     std::rethrow_exception(error);
+            }
+        }
+        if (existing == pages_.end() && runner.supports_immutable() &&
+            access != NativeAccess::Write && !has_canonical_page(base)) {
+            if (const auto* current = extent_at(base)) {
+                if (!current->stale && (current->permissions & unsigned(access)))
+                    return {};
+            } else if (auto offer = memory.immutable_extent(base, access, ILEMU_A32_MAX_RANGE)) {
+                // Reserve metadata before sending the FD. A collision anywhere
+                // in the window leaves the original demand path authoritative.
+                auto [it, inserted] = extents_.emplace(offer->base, Extent { *offer });
+                if (inserted) {
+                    if (runner.map_immutable(it->second))
+                        return {};
+                    extents_.erase(it);
+                }
+            }
+        }
+        if (access == NativeAccess::Write) {
+            // Revoke only the faulting page. Both neighbours retain the
+            // original pin and protection, including across a COW detach.
+            if (auto* extent = extent_at(base)) {
+                const auto after = base + ILEMU_A32_PAGE_SIZE;
+                if (after < extent->end()) {
+                    auto tail = *extent;
+                    const auto skip = after - extent->base;
+                    tail.base = after;
+                    tail.size -= skip;
+                    tail.offset_pages += skip / ILEMU_A32_PAGE_SIZE;
+                    tail.bytes = { extent->bytes, extent->bytes.get() + skip };
+                    if (tail.stale)
+                        stale_count_ = stale_keys_.size() + 1;
+                    extents_.emplace(after, std::move(tail));
+                }
+                runner.unmap(base);
+                if (base == extent->base) {
+                    last_extent_ = nullptr;
+                    extents_.erase(base);
+                } else
+                    extent->size = base - extent->base;
             }
         }
         auto result = memory.snapshot_page(address, access);
@@ -610,7 +784,7 @@ public:
                     complete();
                     throw;
                 }
-                repair.mapping = pages_.at(base).snapshot();
+                repair.mapping = pages_.at(base).snapshot(read_ahead_.front().bytes);
                 for (unsigned i = 0; i < count; ++i) {
                     const auto page = pages_.find(base + i * ILEMU_A32_PAGE_SIZE);
                     erase_shared_page(page);
@@ -658,7 +832,8 @@ public:
             const auto page = pages_.emplace(base, MirrorPage { std::move(*repair.mapping) }).first;
             update_shared_page(page);
             if (repair.command.operation == ILEMU_A32_REPAIR_MAP_DATA)
-                repair.command.data = page->second.bytes.view();
+                // Moving the state and pin leaves the staged byte array intact.
+                repair.command.data = repair.mapping->bytes;
         }
         // Include both first-store mappings and protection grants in the
         // inline request. An outer refusal confirms that neither ran.
@@ -710,9 +885,11 @@ public:
         const auto base = page_base(pc);
         const auto page = pages_.find(base);
         const auto offset = pc - base;
-        if (page == pages_.end() || page->second.dirty || offset > native_page_size - 4)
+        const auto bytes = extent_code(base);
+        if ((!bytes && (page == pages_.end() || page->second.dirty ||
+                !page->second.bytes.retained())) || offset > native_page_size - 4)
             return true;
-        const auto opcode = arm_word(page->second.bytes.view(), offset);
+        const auto opcode = arm_word(bytes ? *bytes : page->second.bytes.view(), offset);
         return thumb ? ilemu_a32_thumb_store_exclusive(static_cast<std::uint16_t>(opcode),
                            static_cast<std::uint16_t>(opcode >> 16U))
                      : ilemu_a32_arm_store_exclusive(opcode);
@@ -893,9 +1070,9 @@ public:
 
 private:
     static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;
-    // Short-lived pages often get written twice during initialization.
-    // Reserve the bounded direct mappings for repeatedly published pages.
-    static constexpr std::uint8_t required_writebacks = 4;
+    // A second publication justifies retiring the duplicate mirror image.
+    // The bounded promotion queue still limits work per refresh.
+    static constexpr std::uint8_t required_writebacks = 2;
 
     // Index file snapshots by their physical identity as well. Keep them
     // after writable aliases of the same backing, out of alias promotion.
@@ -973,16 +1150,22 @@ private:
         using Signature = GuardedExclusiveWindow::Signature;
         Signature code;
         const auto base = page_base(pc);
-        const auto current = [&](std::uint32_t address) -> const MirrorPage* {
+        struct CodePage {
+            std::uint64_t storage;
+            MirrorImage::View bytes;
+        };
+        const auto current = [&](std::uint32_t address) -> std::optional<CodePage> {
+            if (auto bytes = extent_code(address))
+                return CodePage { reinterpret_cast<std::uintptr_t>(bytes->data()), *bytes };
             const auto page = pages_.find(address);
             if (page == pages_.end() || page->second.dirty ||
                 page->second.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
                 page->second.shared_storage || !page->second.storage ||
                 !memory.is_page_current(address, page->second))
-                return nullptr;
-            return &page->second;
+                return {};
+            return CodePage { page->second.storage, page->second.bytes.view() };
         };
-        const auto* center = current(base);
+        const auto center = current(base);
         if (!center || (pc & 1U))
             return {};
         code.begin = pc - std::min(pc, Signature::reach);
@@ -991,7 +1174,7 @@ private:
         std::size_t slot = 0;
         for (auto next = std::uint64_t { page_base(code.begin) }; next < code.end;
              next += native_page_size) {
-            const auto* page = next == base ? center : current(static_cast<std::uint32_t>(next));
+            const auto page = next == base ? center : current(static_cast<std::uint32_t>(next));
             if (!page) {
                 if (next < base)
                     code.begin = base;
@@ -1044,18 +1227,18 @@ private:
         bool complete;
         if (scan.sparse) {
             for (unsigned i = 0; i < refresh_chunk && scan.next < canonical_changes_.size(); ++i) {
-                const auto page = canonical_pages_.find(canonical_changes_[scan.next++]);
-                if (page != canonical_pages_.end())
-                    validate(page->second);
+                if (auto* page = canonical_pages_.find(canonical_changes_[scan.next++]))
+                    validate(*page);
             }
             complete = scan.next == canonical_changes_.size();
         } else {
-            auto page = canonical_pages_.lower_bound(scan.next);
-            for (unsigned i = 0; i < refresh_chunk && page != canonical_pages_.end(); ++i)
-                validate((page++)->second);
-            complete = page == canonical_pages_.end();
+            const auto bases = canonical_pages_.bases();
+            auto page = std::ranges::lower_bound(bases, scan.next);
+            for (unsigned i = 0; i < refresh_chunk && page != bases.end(); ++i)
+                validate(canonical_pages_.at(*page++));
+            complete = page == bases.end();
             if (!complete)
-                scan.next = page->first;
+                scan.next = *page;
         }
         // Both sources are sorted. Never release a pin until the whole
         // corresponding range has been acknowledged by the stopped helper.
@@ -1132,7 +1315,7 @@ private:
                     if (const auto reason = before_chunk(); reason != StopReason::None)
                         return reason;
                     for (auto base : changed) {
-                        auto page = pages_.lower_bound(base);
+                        auto page = pages_.find(base);
                         refresh_range(memory, page, std::uint64_t { base } + native_page_size);
                     }
                 }
@@ -1234,9 +1417,14 @@ private:
     void commit_page(NativeMemoryLease& memory, std::uint32_t base, const NativePageBytes& bytes)
     {
         auto& page = pages_.at(base);
-        if (!memory.commit_dirty_page(base, page.bytes.writable(), bytes))
-            throw std::runtime_error("native-a32 could not publish guest memory writes");
-        page.bytes.writable() = bytes;
+        if (!page.bytes.retained()) {
+            if (!page.private_write_safe || !memory.commit_private_page(base, bytes))
+                throw std::runtime_error("native-a32 lost private write eligibility");
+        } else {
+            if (!memory.commit_dirty_page(base, page.bytes.writable(), bytes))
+                throw std::runtime_error("native-a32 could not publish guest memory writes");
+            page.bytes.writable() = bytes;
+        }
         page.dirty = false;
     }
 
@@ -1320,7 +1508,7 @@ private:
             if (address + native_page_size > UINT32_MAX)
                 break;
             const auto next = static_cast<std::uint32_t>(address);
-            if (pages_.contains(next) || has_canonical_page(next))
+            if (pages_.contains(next) || has_canonical_page(next) || extent_at(next))
                 break;
             auto page = memory.read_ahead_page(base, next, demand.permissions, sequential);
             if (!page || page->permissions != demand.permissions ||
@@ -1395,7 +1583,7 @@ private:
         std::size_t available = 1;
         while (available < count) {
             const auto next = static_cast<std::uint32_t>(base + available * native_page_size);
-            if (pages_.contains(next) || has_canonical_page(next))
+            if (pages_.contains(next) || has_canonical_page(next) || extent_at(next))
                 break;
             ++available;
         }
@@ -1439,7 +1627,7 @@ private:
     void install_range(std::span<NativeMemoryLease::CanonicalPage> offer)
     {
         for (auto& page : offer)
-            canonical_pages_.emplace(page.base, std::move(page));
+            canonical_pages_.insert(std::move(page));
     }
 
     void reject_range(NativeMemoryLease& memory, std::uint32_t base, std::size_t length)
@@ -1474,7 +1662,7 @@ private:
             return false;
         // Pin before sending. Ambiguous replies retire the runner before
         // session destruction releases any borrowed physical storage.
-        auto& pending = canonical_pages_.emplace(base, std::move(*mapping)).first->second;
+        auto& pending = canonical_pages_.insert(std::move(*mapping));
         if (!initial) {
             erase_shared_page(page);
             pages_.erase(page);
@@ -1675,7 +1863,7 @@ private:
             ++untracked_shared_pages_;
     }
 
-    void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage updated)
+    void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage&& updated)
     {
         const auto base = page->first;
         auto& old = page->second;
@@ -1706,7 +1894,8 @@ private:
                 runner.push(base, updated.bytes);
                 alias->image = updated.bytes;
             }
-        } else if (!old.alias && !std::ranges::equal(updated.bytes, old.bytes.view())) {
+        } else if (!old.alias && (!old.bytes.retained() ||
+                       !std::ranges::equal(updated.bytes, old.bytes.view()))) {
             runner.push(base, updated.bytes);
         }
         if (old.shared_storage != updated.shared_storage ||
@@ -1759,8 +1948,168 @@ private:
     std::optional<std::uint64_t> tracked_generation_;
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
+    struct Extent : NativeMemoryLease::ImmutableExtent {
+        bool stale = false;
+        std::uint32_t end() const { return base + size; }
+    };
+    std::map<std::uint32_t, Extent> extents_;
+    // Insertion preserves map references. Invalidate on erasure, and read
+    // the live bounds and stale flag even on hits after a split or COW.
+    Extent* last_extent_ = nullptr;
+    // Invalidation is noexcept. Overflow switches to the authoritative
+    // stale flags rather than allocating or losing a revocation.
+    std::array<std::uint32_t, 16> stale_keys_;
+    std::size_t stale_count_ = 0;
+
+    void mark_stale(Extent& extent) noexcept
+    {
+        if (std::exchange(extent.stale, true) || stale_count_ > stale_keys_.size())
+            return;
+        if (stale_count_ < stale_keys_.size())
+            stale_keys_[stale_count_] = extent.base;
+        ++stale_count_;
+    }
+
+    std::optional<MirrorImage::View> extent_code(std::uint32_t base)
+    {
+        const auto* extent = extent_at(base);
+        if (!extent || extent->stale || !(extent->permissions & ILEMU_A32_EXEC))
+            return {};
+        return MirrorImage::View { extent->bytes.get() + (base - extent->base), native_page_size };
+    }
+
+    bool in_last_extent(std::uint32_t address) const noexcept
+    {
+        return last_extent_ && address >= last_extent_->base && address < last_extent_->end();
+    }
+
+    Extent* extent_at(std::uint32_t address)
+    {
+        if (in_last_extent(address))
+            return last_extent_;
+        auto it = extents_.upper_bound(address);
+        if (it == extents_.begin())
+            return nullptr;
+        auto& extent = std::prev(it)->second;
+        if (address >= extent.end())
+            return nullptr;
+        last_extent_ = &extent;
+        return last_extent_;
+    }
+
     // Disjoint from pages_: canonical pages never retain a 4 KiB snapshot.
-    std::map<std::uint32_t, NativeMemoryLease::CanonicalPage> canonical_pages_;
+    // Dense pins plus a flat, one-based index. No references into the dense
+    // array survive an insertion or erasure. The ordered keys preserve the
+    // bounded, restartable address walk used for full revocation.
+    class CanonicalPages {
+        using Page = NativeMemoryLease::CanonicalPage;
+        using Index = std::uint16_t;
+        static_assert(canonical_page_limit <= UINT16_MAX);
+        std::vector<Page> pages_;
+        std::vector<Index> slots_;
+        std::vector<std::uint32_t> bases_;
+
+        static std::size_t home(std::uint32_t base, std::size_t mask) noexcept
+        {
+            const auto hash = (base / ILEMU_A32_PAGE_SIZE) * 0x9e3779b9U;
+            return (hash ^ (hash >> 16U)) & mask;
+        }
+
+        std::size_t slot(std::uint32_t base) const noexcept
+        {
+            const auto mask = slots_.size() - 1;
+            auto pos = home(base, mask);
+            while (slots_[pos] && pages_[slots_[pos] - 1U].base != base)
+                pos = (pos + 1) & mask;
+            return pos;
+        }
+
+        void reserve_one()
+        {
+            if (size() == canonical_page_limit)
+                throw std::length_error("native-a32 canonical page limit");
+            if (size() == pages_.capacity()) {
+                const auto capacity = std::min(canonical_page_limit, size() + size() / 3 + 8);
+                pages_.reserve(capacity);
+                bases_.reserve(capacity);
+            }
+            if ((size() + 1) * 4 <= slots_.size() * 3)
+                return;
+            slots_.assign(std::max<std::size_t>(16, 2 * slots_.size()), 0);
+            for (std::size_t i = 0; i < size(); ++i)
+                slots_[slot(pages_[i].base)] = static_cast<Index>(i + 1);
+        }
+
+    public:
+        std::size_t size() const noexcept { return pages_.size(); }
+        bool empty() const noexcept { return pages_.empty(); }
+        std::span<const std::uint32_t> bases() const noexcept { return bases_; }
+        bool contains(std::uint32_t base) const noexcept
+        {
+            return !empty() && slots_[slot(base)] != 0;
+        }
+        Page* find(std::uint32_t base) noexcept
+        {
+            if (empty())
+                return nullptr;
+            const auto index = slots_[slot(base)];
+            return index ? &pages_[index - 1U] : nullptr;
+        }
+        Page& at(std::uint32_t base)
+        {
+            if (auto* page = find(base))
+                return *page;
+            throw std::out_of_range("native-a32 missing canonical page");
+        }
+        Page& insert(Page&& page)
+        {
+            if (auto* previous = find(page.base))
+                return *previous;
+            reserve_one();
+            const auto pos = slot(page.base);
+            bases_.insert(std::ranges::lower_bound(bases_, page.base), page.base);
+            pages_.push_back(std::move(page));
+            slots_[pos] = static_cast<Index>(size());
+            return pages_.back();
+        }
+        void erase(std::uint32_t base)
+        {
+            if (empty())
+                return;
+            auto hole = slot(base);
+            const auto index = slots_[hole];
+            if (!index)
+                return;
+            bases_.erase(std::ranges::lower_bound(bases_, base));
+            if (index != size()) {
+                slots_[slot(pages_.back().base)] = index;
+                pages_[index - 1U] = std::move(pages_.back());
+            }
+            pages_.pop_back();
+            // Close the probe chain, including clusters that wrap at zero.
+            const auto mask = slots_.size() - 1;
+            for (auto pos = (hole + 1) & mask; slots_[pos]; pos = (pos + 1) & mask) {
+                const auto start = home(pages_[slots_[pos] - 1U].base, mask);
+                if (((hole - start) & mask) < ((pos - start) & mask)) {
+                    slots_[hole] = slots_[pos];
+                    hole = pos;
+                }
+            }
+            slots_[hole] = 0;
+        }
+        void swap(CanonicalPages& other) noexcept
+        {
+            pages_.swap(other.pages_);
+            slots_.swap(other.slots_);
+            bases_.swap(other.bases_);
+        }
+        void clear() noexcept
+        {
+            CanonicalPages released;
+            swap(released);
+        }
+    };
+    CanonicalPages canonical_pages_;
     std::optional<CanonicalScan> canonical_scan_;
     std::vector<std::uint32_t> canonical_changes_;
     std::optional<std::uint32_t> full_next_;

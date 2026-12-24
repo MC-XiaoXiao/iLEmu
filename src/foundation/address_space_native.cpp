@@ -194,6 +194,84 @@ public:
             "the guest page has a separate instruction overlay" };
     }
 
+    std::optional<ImmutableExtent> immutable_extent(std::uint32_t base,
+        execution::NativeAccess access, std::uint32_t limit) override
+    {
+        if (access == execution::NativeAccess::Write || base < 0x10000 ||
+            base % page_size || !limit || limit % page_size)
+            return {};
+        const auto* file = memory_.find_file_mapping_locked(base);
+        if (!file || file->mode != PageMappingMode::CopyOnWrite ||
+            file->needs_copy || !file->backing || file->backing->immutable_snapshot)
+            return {};
+        const auto& view = file->backing->immutable_file_view;
+        if (!view || view->read_only_descriptor() < 0 || file->file_offset % page_size)
+            return {};
+        const auto start = std::prev(memory_.file_mappings_.upper_bound(base))->first;
+        const auto flags = memory_.page_permission_locked(base / page_size);
+        unsigned permissions = flags & 7U;
+        FilePageTransform::Window transformed;
+        if (file->transform) {
+            // A COW data interval can advertise guest RW, but the runner
+            // must fault back to the normal write lease on its first store.
+            if (access != execution::NativeAccess::Read ||
+                (permissions != 1U && permissions != 3U))
+                return {};
+            transformed = file->transform->read_window(*view, file->file_offset + (base - start));
+            if (!transformed.bytes)
+                return {};
+            permissions = 1U;
+        }
+        if (!(permissions & unsigned(access)) ||
+            (permissions != 1U && permissions != 5U))
+            return {};
+        // Bound each offer to one aligned window. Split around private
+        // overlays, detached COW pages, release stores and partial tails.
+        const auto eligible = [&](std::uint32_t va) {
+            const auto offset = file->file_offset + (va - start);
+            if (std::uint64_t { va } + page_size > file->end ||
+                std::uint64_t { va } + page_size > UINT32_MAX ||
+                offset / page_size > UINT32_MAX ||
+                offset + page_size > file->backing->end_offset ||
+                offset + page_size > view->size() ||
+                memory_.page_permission_locked(va / page_size) != flags ||
+                (memory_.native_release_store_ &&
+                 native_page_base(memory_.native_release_store_->entry) == va))
+                return false;
+            if (transformed.bytes && (offset < transformed.offset ||
+                    offset - transformed.offset + page_size > transformed.size))
+                return false;
+            const auto* page = memory_.find_page_locked(va);
+            return !page || (!page->instructions && page->file_cached && page->backing &&
+                !has_writable_aliases(*page) && !page->write_generation &&
+                (transformed.bytes
+                    ? std::memcmp(page->backing->bytes().data(),
+                          transformed.bytes.get() + (offset - transformed.offset), page_size) == 0
+                    : page->backing->bytes().data() == view->bytes().data() + offset));
+        };
+        if (!eligible(base))
+            return {};
+        const auto window = base - base % limit;
+        auto first = base;
+        while (first > std::max({ start, window, 0x10000U }) && eligible(first - page_size))
+            first -= page_size;
+        auto end = base + page_size;
+        while (end - window < limit && eligible(end))
+            end += page_size;
+        for (auto va = first; va < end; va += page_size)
+            memory_.native_write_tracked_pages_.insert(va);
+        const auto offset = file->file_offset + (first - start);
+        if (transformed.bytes) {
+            const auto relative = offset - transformed.offset;
+            return ImmutableExtent { { transformed.bytes, transformed.bytes.get() + relative },
+                transformed.descriptor, first, end - first, permissions,
+                static_cast<std::uint32_t>(relative / page_size) };
+        }
+        return ImmutableExtent { { view, view->bytes().data() + offset },
+            view->read_only_descriptor(), first, end - first, permissions,
+            static_cast<std::uint32_t>(offset / page_size) };
+    }
+
     std::optional<execution::NativePage> refresh_page(std::uint32_t base) override
     {
         return mirror_page(base, false);
@@ -269,8 +347,13 @@ public:
                     MemoryPermission::Read | MemoryPermission::Execute) &&
                 !memory_.range_accessible_locked(base, page_size, MemoryPermission::Write))
                 prepare_release_store(result.bytes, *release);
-            else if (backing.has_immutable_bytes() && !shares_writes &&
-                !(permissions & unsigned(MemoryPermission::Write)))
+            // Interned transformed pages own their storage, but file_cached
+            // forces every writer to detach before mutation. Never pin a
+            // descriptor-reflected or shared writable backing.
+            else if (!shares_writes && !(permissions & unsigned(MemoryPermission::Write)) &&
+                (backing.has_immutable_bytes() ||
+                    (page->file_cached && !backing.file_backed() &&
+                     !backing.shared_write_tracking_enabled())))
                 result.immutable_image = { page->backing, backing.bytes().data() };
         } else if (memory_.find_file_mapping_locked(base)) {
             return {};
@@ -541,6 +624,17 @@ public:
             else
                 arena->reclaim();
         }
+    }
+
+    bool commit_private_page(std::uint32_t base,
+        const execution::NativePageBytes& incoming) override
+    {
+        const auto* page = memory_.find_page_locked(base);
+        if (!page || !private_write_safe(*page, translated_permissions(base, page)))
+            return false;
+        // The lease keeps the mapping private through publication. The
+        // full-page branch never consults the merge baseline.
+        return commit_dirty_page(base, incoming, incoming);
     }
 
     bool commit_dirty_page(std::uint32_t base,

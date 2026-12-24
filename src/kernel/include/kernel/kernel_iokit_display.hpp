@@ -59,8 +59,8 @@ namespace kernel_iokit::display {
         KernelSharedState& state, std::uint32_t connection_object);
     void index_vsync_deadline_locked(
         KernelSharedState& state, std::uint32_t connection_object);
-    void deliver_due_vsync_locked(
-        KernelSharedState& state, std::uint64_t deadline);
+    void deliver_due_vsync_locked(KernelSharedState& state,
+        std::uint64_t deadline, std::uint32_t panel_owner = 0);
     void close_connection_locked(
         KernelSharedState& state, std::uint32_t connection_object);
 

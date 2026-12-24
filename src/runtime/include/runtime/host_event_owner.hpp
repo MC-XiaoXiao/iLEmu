@@ -138,8 +138,7 @@ class HostEventOwner {
                 wake = !jit_control_input || guest_waiters != 0;
                 // Changing the generation also disarms a native wait that
                 // hasn't started yet. Only interrupt one already armed.
-                interrupt_owner = host_completion && (!jit_control_input ||
-                    !active.load(std::memory_order_acquire) || owner_wait != NativeWait::None);
+                interrupt_owner = host_completion && guest_waiting && owner_wait != NativeWait::None;
                 if (interrupt_owner)
                     ++owner_generation;
             }
@@ -538,7 +537,12 @@ public:
             throw;
         }
         bool external_stop_forwarded { };
-        const auto service_period = std::chrono::milliseconds { jit_control_input ? 4 : 1 };
+        // Android publishes touch/key batches after SDL insertion. LiveControl
+        // polls both its FIFO and retained wake pipe, even while the guest runs.
+        // Keep a bounded pump for window/lifecycle events without callbacks.
+        const bool poll_control = !jit_control_input && state_->native_control &&
+            state_->native_control->supports_completion_wake();
+        const auto service_period = std::chrono::milliseconds { jit_control_input ? 4 : 16 };
         auto service_deadline = std::chrono::steady_clock::now();
         auto control_deadline = service_deadline;
         for (;;) {
@@ -603,13 +607,14 @@ public:
             if (jit_control_input && !failed && state_->control && !state_->closed &&
                 state_->commands.size() < max_queued_commands)
                 deadline = std::min(deadline, control_deadline);
-            auto native_wait = NativeWait::None;
+            auto native_wait = poll_control && !failed && !state_->closed
+                ? NativeWait::Control : NativeWait::None;
             if (!failed && state_->guest_waiting && !state_->pending_locked()
                 && state_->event_generation == state_->guest_wait_generation
                 && !state_->stopping.load() && state_->running
                 && state_->guest_wait_deadline > now) {
                 deadline = state_->guest_wait_deadline;
-                const auto fallback_deadline = now + std::chrono::milliseconds { 4 };
+                const auto fallback_deadline = now + service_period;
                 if (state_->native_control && !state_->closed) {
                     deadline = std::min(deadline, control_deadline);
                     // SDL and FIFO are separate physical sources. Keep their

@@ -118,6 +118,7 @@ bool XnuScheduler::register_thread(
     record.info.scheduler_stamp = scheduler_tick_;
     recompute_priority(thread, record);
     process_threads_[thread.process].insert(thread);
+    record.task_order = &task_orders_[thread.process];
     process_runnable_counts_.try_emplace(thread.process, 0);
     task_history_.try_emplace(thread.process);
     if (runnable) {
@@ -308,92 +309,15 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread(
 std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread_except(
     std::optional<XnuThreadId> excluded) const
 {
-    std::optional<XnuThreadId> oldest;
-    std::uint64_t oldest_enqueue_sequence =
-        std::numeric_limits<std::uint64_t>::max();
-    // Dense queues are cheaper to scan directly, without visiting buckets.
-    if (runnable_count_ > threads_.size() / 2U) {
-        for (const auto& [thread, record] : threads_) {
-            if ((excluded && thread == *excluded) || !record.queued)
-                continue;
-            if (!oldest || record.runnable_enqueue_sequence < oldest_enqueue_sequence) {
-                oldest = thread;
-                oldest_enqueue_sequence = record.runnable_enqueue_sequence;
-            }
-        }
-        return oldest;
-    }
-    // Queue membership already excludes sleeping, held and executing threads.
-    // Reuse its populated buckets; runnable age survives priority reordering.
-    const auto consider_queue = [&](const RunQueue& run_queue) {
-        for (std::size_t word_index = 0;
-             word_index < run_queue.bitmap.size(); ++word_index) {
-            auto word = run_queue.bitmap[word_index];
-            while (word != 0U) {
-                const auto priority = word_index * 32U +
-                    static_cast<std::size_t>(std::countr_zero(word));
-                for (const auto& record : run_queue.queues[priority]) {
-                    if (excluded && record.id == *excluded)
-                        continue;
-                    if (!oldest || record.runnable_enqueue_sequence <
-                                       oldest_enqueue_sequence) {
-                        oldest = record.id;
-                        oldest_enqueue_sequence = record.runnable_enqueue_sequence;
-                    }
-                }
-                word &= word - 1U;
-            }
-        }
-    };
-    consider_queue(processor_set_run_queue_);
-    for (const auto& run_queue : processor_run_queues_)
-        consider_queue(run_queue);
-    return oldest;
+    return age_order_.head(&ThreadRecord::age, excluded);
 }
 
 std::optional<XnuThreadId> XnuScheduler::highest_priority_runnable_thread(
     std::uint32_t process, std::optional<XnuThreadId> excluded) const
 {
-    const auto process_iterator = process_threads_.find(process);
-    if (process_iterator == process_threads_.end())
-        return std::nullopt;
-
-    const ThreadRecord* best_record = nullptr;
-    std::optional<XnuThreadId> best;
-    for (const auto thread : process_iterator->second) {
-        if (excluded && thread == *excluded)
-            continue;
-        const auto iterator = threads_.find(thread);
-        if (iterator == threads_.end() || !iterator->second.queued)
-            continue;
-        const auto& candidate = iterator->second;
-        const auto better = [&] {
-            if (best_record == nullptr)
-                return true;
-            if (candidate.info.scheduled_priority !=
-                best_record->info.scheduled_priority) {
-                return candidate.info.scheduled_priority >
-                       best_record->info.scheduled_priority;
-            }
-            const auto candidate_realtime = candidate.info.realtime;
-            const auto best_realtime = best_record->info.realtime;
-            if (candidate_realtime != best_realtime)
-                return candidate_realtime;
-            if (candidate_realtime &&
-                candidate.info.realtime_deadline !=
-                    best_record->info.realtime_deadline) {
-                return candidate.info.realtime_deadline <
-                       best_record->info.realtime_deadline;
-            }
-            return candidate.enqueue_sequence <
-                   best_record->enqueue_sequence;
-        }();
-        if (better) {
-            best = thread;
-            best_record = &candidate;
-        }
-    }
-    return best;
+    const auto task = task_orders_.find(process);
+    return task == task_orders_.end() ? std::nullopt
+        : task->second.head(&ThreadRecord::rank, excluded);
 }
 
 bool XnuScheduler::make_runnable(XnuThreadId thread)
@@ -840,6 +764,7 @@ bool XnuScheduler::set_timeshare(XnuThreadId thread, bool timeshare)
         return true;
     record.info.realtime = false;
     record.info.timeshare = timeshare;
+    record.refresh_rank();
     record.info.remaining_quantum = quantum_ticks_;
     recompute_priority(thread, record);
     return true;
@@ -1529,6 +1454,7 @@ void XnuScheduler::unindex_thread(XnuThreadId thread)
         return;
     process_iterator->second.erase(thread);
     if (process_iterator->second.empty()) {
+        task_orders_.erase(thread.process);
         process_runnable_counts_.erase(thread.process);
         process_threads_.erase(process_iterator);
     }
@@ -1724,6 +1650,7 @@ void XnuScheduler::release_failsafe(XnuThreadId thread, ThreadRecord& record)
     record.info.base_priority = record.failsafe_saved_base_priority;
     record.info.timeshare = record.failsafe_saved_timeshare;
     record.info.realtime = record.failsafe_saved_realtime;
+    record.refresh_rank();
     record.info.failsafe = false;
     record.info.failsafe_release_tick = 0;
     record.info.computation_metered = 0;

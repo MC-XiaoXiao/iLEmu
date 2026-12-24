@@ -3,15 +3,32 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "vulkan_android_program_target.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "program_target_fence.hpp"
+#include <poll.h>
 #include "vulkan_program_transfer.hpp"
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <unistd.h>
 #include <utility>
 
 namespace ilemu {
 namespace {
+    std::mutex properties_mutex;
+    std::map<VkDevice, PFN_vkGetAndroidHardwareBufferPropertiesANDROID> properties_procs;
+
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID properties_proc(VkDevice device)
+    {
+        std::lock_guard lock { properties_mutex };
+        auto& proc = properties_procs[device];
+        if (!proc)
+            proc = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+                vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        return proc;
+    }
+
     void check(VkResult result, const char* operation)
     {
         if (result != VK_SUCCESS)
@@ -38,10 +55,24 @@ namespace {
         {
             return allocation_->buffer();
         }
+        std::optional<std::uint32_t> initial_color() const override
+        {
+            return allocation_->initial_color;
+        }
         int take_ready_fd() override { return std::exchange(fd_, -1); }
+        std::shared_ptr<void> retained_import() const override
+        {
+            return allocation_->retained_import();
+        }
         void retain_import(std::shared_ptr<void> image) override
         {
             allocation_->retain_import(std::move(image));
+        }
+        void sampled_until(std::shared_ptr<ProgramTargetFence> fence) override
+        {
+            // A missing retirement fence must never mean "never sampled".
+            static const auto unretired = std::make_shared<ProgramTargetFence>(-1);
+            allocation_->sampled_fence = fence ? std::move(fence) : unretired;
         }
         bool publish(int fd) override { return publish_(fd); }
 
@@ -50,6 +81,20 @@ namespace {
         int fd_;
         std::function<bool(int)> publish_;
     };
+}
+
+void forget_android_program_target_device(VkDevice device)
+{
+    std::lock_guard lock { properties_mutex };
+    properties_procs.erase(device);
+}
+
+bool VulkanProgramTargetAllocation::sample_retired() const
+{
+    if (!sampled_fence || sampled_fence->get() < 0)
+        return false;
+    pollfd fd { sampled_fence->get(), POLLIN, 0 };
+    return poll(&fd, 1, 0) == 1 && fd.revents == POLLIN;
 }
 
 bool configure_android_program_target(VkPhysicalDevice physical,
@@ -142,10 +187,9 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
         image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateImage(device_, &image, nullptr, &image_),
             "create shader input image");
-        const auto get_properties =
-            reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
-                vkGetDeviceProcAddr(
-                    device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+        const auto get_properties = properties_proc(device_);
+        if (!get_properties)
+            throw std::runtime_error { "missing Android hardware buffer properties" };
         VkAndroidHardwareBufferFormatPropertiesANDROID format {
             VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID
         };

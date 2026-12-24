@@ -33,8 +33,8 @@ struct OpenGlesHle::FrameDraw {
 
 void OpenGlesHle::recycle_vertices(FrameDraw& draw)
 {
-    if (!jit_draws_)
-        return;
+    // The completed packet owns only host-decoded vertices. Reuse its
+    // capacity on either executor after the FIFO's last read.
     auto& a = vertex_scratch_.front();
     auto& b = vertex_scratch_.back();
     draw.host->recycle_vertices(a.capacity() <= b.capacity() ? a : b, scratch_limit);

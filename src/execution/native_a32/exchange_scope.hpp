@@ -79,10 +79,11 @@ public:
     {
         // Android can reset affinity when a cluster goes offline. Sample
         // placement occasionally, never on every synchronous handoff.
-        if (split_ && ++exchanges_ % 256U == 0) {
+        if ((split_ || shared_fast_) && ++exchanges_ % 256U == 0) {
             const int cpu = sched_getcpu();
-            if (cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &owner_))
-                sched_setaffinity(0, sizeof(owner_), &owner_);
+            const auto& mask = split_ ? owner_ : preferred_;
+            if (cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &mask))
+                sched_setaffinity(0, sizeof(mask), &mask);
         }
         if (latest_.lock() == slot)
             return;
@@ -140,8 +141,20 @@ private:
         // Leave room for a compute peer alongside the control owner and
         // both retained helpers when the guest has multiple processors.
         const int minimum = mode_ == ControlMode::InteractiveUniprocessor ? 3 : 4;
-        if (CPU_COUNT(&fast) < minimum)
+        if (CPU_COUNT(&fast) < minimum) {
+            // Android may temporarily expose only part of a fast cluster.
+            // Share those CPUs between the two ends of the serial exchange
+            // and withdraw the previous helper before offering another.
+            // Leave homogeneous and single-fast-CPU masks unchanged.
+            if (CPU_COUNT(&fast) < 2 || CPU_EQUAL(&fast, &allowed) ||
+                sched_setaffinity(0, sizeof(fast), &fast))
+                return;
+            retain_previous_ = false;
+            shared_fast_ = true;
+            original_ = allowed;
+            preferred_ = fast;
             return;
+        }
         // A synchronous wake can preempt the polling owner on the same
         // CPU. Use a distinct prime core when three fast peers remain.
         if (CPU_COUNT(&fast) >= 4 && CPU_COUNT(&prime) == 1 &&
@@ -156,7 +169,7 @@ private:
         preferred_ = fast;
     }
 
-    bool split_ {};
+    bool split_ {}, shared_fast_ {};
     unsigned exchanges_ {};
     cpu_set_t original_ {}, preferred_ {}, owner_ {};
 

@@ -22,6 +22,7 @@
 #include <stdexcept>
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -453,6 +454,10 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
 
     std::optional<ContentIdentity> cached_container;
     ScopedFileDescriptor input;
+    const auto map_snapshot = [&](std::uint64_t size) {
+        return snapshot_kind == ImmutableSnapshotKind::RuntimeHot &&
+            !image_header_offset && size >= 128U * 1024U;
+    };
     if (!image_bytes && !image.immutable_file_view_) {
         do {
             input.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -473,12 +478,15 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             cached_container = cached_file_identity(path, *image.file_generation_);
             known_identity = cached_container;
         }
-        if (known_identity) {
+        if (known_identity && map_snapshot(image.file_generation_->file_size))
+            image.immutable_file_view_ = ImmutableFileView::snapshot(
+                *image.file_generation_, *known_identity);
+        if (known_identity && !image.immutable_file_view_) {
             image_bytes = find_immutable_snapshot(*image.file_generation_,
                 *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
                 static_cast<std::uint64_t>(architecture), snapshot_kind);
         }
-        if (!image_bytes) {
+        if (!image_bytes && !image.immutable_file_view_) {
             auto loaded_bytes = std::make_shared<std::vector<std::byte>>(
                 static_cast<std::size_t>(file_stat.st_size));
             std::size_t received = 0;
@@ -605,7 +613,13 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     image.bytes_ = std::move(image_bytes);
     image.content_identity_ = container_identity;
     if (image.file_generation_ && image.bytes_) {
-        if (!image.fat_container_) {
+        if (!image.fat_container_ && input.value >= 0 && map_snapshot(image.bytes_->size())) {
+            image.immutable_file_view_ = ImmutableFileView::snapshot(
+                *image.file_generation_, image.content_identity_, *image.bytes_);
+            if (image.immutable_file_view_)
+                image.bytes_.reset();
+        }
+        if (!image.fat_container_ && image.bytes_) {
             image.bytes_ = share_immutable_snapshot(*image.file_generation_,
                 image.content_identity_, image.bytes_,
                 static_cast<std::uint64_t>(architecture), snapshot_kind);
@@ -975,7 +989,15 @@ std::optional<CodeSignature> MachOImage::code_signature() const
     const auto [offset, size] = *code_signature_range_;
     if (offset > bytes.size() || size > bytes.size() - offset)
         return std::nullopt;
-    return CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
+    auto signature = CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
+#if defined(__linux__) && !defined(__x86_64__)
+    // Verification walks every code page. Drop the resulting translations
+    // only for our read-only, unlinked snapshot. Its contents remain in the
+    // file cache and subsequent guest accesses fault them back on demand.
+    if (immutable_file_view_ && immutable_file_view_->read_only_descriptor() < 0)
+        ::madvise(const_cast<std::byte*>(bytes.data()), bytes.size(), MADV_DONTNEED);
+#endif
+    return signature;
 }
 
 std::span<const std::byte> MachOImage::byte_span() const noexcept

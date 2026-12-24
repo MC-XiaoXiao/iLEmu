@@ -285,6 +285,9 @@ std::uint32_t CompatibilityKernel::signal_process(
         return darwin::error::operation_not_permitted;
     if (signal == 0)
         return 0;
+    if (signal == darwin::signal::kill && output_.verbose())
+        output_.marker("[signal] kill caller=" + std::to_string(process_.pid) +
+            " target=" + std::to_string(target_pid));
     return signal_delivery_handler_
                ? signal_delivery_handler_(target_pid, signal)
            : target_pid == process_.pid

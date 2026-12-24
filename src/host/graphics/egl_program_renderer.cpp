@@ -178,6 +178,7 @@ namespace {
             std::uint64_t last_used { };
             bool inverted_vertical { };
             bool native_argb_readback { };
+            bool published { };
             EglFramebufferFetch fetch;
             std::unique_ptr<EglProgramTarget> shared_target;
         };
@@ -664,6 +665,10 @@ namespace {
                                   target.height != frame.height ||
                                   target.stencil != draw.stencil_attachment;
             const bool captured = static_cast<bool>(input);
+#if defined(__ANDROID__)
+            const auto initial_color = input
+                ? static_cast<AndroidProgramTarget&>(*input).initial_color() : std::nullopt;
+#endif
             if (replaced) {
                 destroy(target);
                 target = { };
@@ -715,6 +720,10 @@ namespace {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                     GL_TEXTURE_2D, target.color, 0);
             };
+            if (target.published && !input && frame.pixels.empty())
+                return false;
+            const bool restore_storage = target.published && !input;
+            target.published = false;
             if (input) {
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
@@ -730,9 +739,9 @@ namespace {
                 target.shared_target = std::make_unique<EglFdProgramTarget>(
                     target.color, std::move(input));
 #endif
-            } else if (!frame.pixels.empty() && target.shared_target) {
+            } else if (!frame.pixels.empty() && (target.shared_target || restore_storage)) {
                 const bool immutable =
-                    target.shared_target->immutable_storage();
+                    target.shared_target && target.shared_target->immutable_storage();
                 target.shared_target.reset();
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
@@ -748,7 +757,18 @@ namespace {
             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) !=
                 GL_FRAMEBUFFER_COMPLETE)
                 return false;
-            if (replaced || captured) {
+#if defined(__ANDROID__)
+            if (initial_color) {
+                const auto component = [&](unsigned shift) {
+                    return static_cast<float>((*initial_color >> shift) & 255U) / 255.0F;
+                };
+                glDisable(GL_SCISSOR_TEST);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(component(16), component(8), component(0), component(24));
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+#endif
+            if (!target.shared_target && (replaced || captured || restore_storage)) {
                 GLint read_format { }, read_type { };
                 glGetIntegerv(
                     GL_IMPLEMENTATION_COLOR_READ_FORMAT, &read_format);
@@ -910,8 +930,23 @@ namespace {
             glBufferData(GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
                 GL_STREAM_DRAW);
-            for (GLuint index = 0; index < attribute_count_; ++index)
-                glDisableVertexAttribArray(index);
+            // This private context owns the default VAO. Keep its enable
+            // bits across draws, including partial draws that return early.
+            std::uint32_t arrays = 0;
+            for (const auto& attribute : draw.attributes) {
+                if (attribute.location >= attribute_count_)
+                    return false;
+                if (attribute.size && (!attribute.divisor || es3_.VertexAttribDivisor))
+                    arrays |= 1U << attribute.location;
+            }
+            for (auto changed = arrays ^ enabled_arrays_; changed; changed &= changed - 1) {
+                const auto index = static_cast<GLuint>(std::countr_zero(changed));
+                if (arrays & (1U << index))
+                    glEnableVertexAttribArray(index);
+                else
+                    glDisableVertexAttribArray(index);
+            }
+            enabled_arrays_ = arrays;
             const bool wide = !draw.indices_u32.empty();
             if (wide && !uint_indices_)
                 return false;
@@ -978,7 +1013,6 @@ namespace {
                             (offset + bytes.size() + 3U) & ~std::size_t { 3U };
                         continue;
                     }
-                    glEnableVertexAttribArray(location);
                     auto start = offset;
                     if (attribute.divisor) {
                         if (!instanced)
@@ -1056,11 +1090,28 @@ namespace {
             if (found == targets_.end())
                 return false;
             draws_since_flush_ = 0;
-            const auto& target = found->second;
+            auto& target = found->second;
+            if (target.published)
+                return false;
             frame.width = target.width;
             frame.height = target.height;
-            if (target.shared_target)
+            if (target.shared_target) {
+#if defined(__ANDROID__)
+                auto& native = static_cast<EglAndroidProgramTarget&>(*target.shared_target);
+                const auto success = native.publish(frame, pending_samples_);
+                pending_samples_.clear();
+                // Release our reference to the published AHB once published so
+                // pool reuse and in-place re-acquisition depend only on live
+                // consumers and the worker's bounded sample cache.
+                if (success) {
+                    target.published = true;
+                    target.shared_target.reset();
+                }
+                return success;
+#else
                 return target.shared_target->publish(frame);
+#endif
+            }
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
             const bool success = read_pixels(
                 frame, target.inverted_vertical, target.native_argb_readback);
@@ -1298,6 +1349,12 @@ namespace {
                     } else {
                         glGenTextures(1, &object);
                         glBindTexture(GL_TEXTURE_2D, object);
+                        auto sample = std::static_pointer_cast<AndroidProgramTarget>(image);
+                        sample->sampled_until({});
+                        // Overflow or failed publication only forfeits recycling.
+                        if (pending_samples_.size() < 8 &&
+                            std::ranges::find(pending_samples_, sample) == pending_samples_.end())
+                            pending_samples_.push_back(sample);
                         EglAndroidProgramTarget imported {
                             display_, display_owner_, image };
                         texture_parameters(target, *texture);
@@ -1726,6 +1783,9 @@ namespace {
                 break;
             }
         }
+#if defined(__ANDROID__)
+        std::vector<std::shared_ptr<AndroidProgramTarget>> pending_samples_;
+#endif
         std::shared_ptr<EglDisplayOwner> display_owner_;
         EGLDisplay display_ { EGL_NO_DISPLAY };
         EGLContext context_ { EGL_NO_CONTEXT };
@@ -1736,6 +1796,8 @@ namespace {
         std::array<GLuint, gles_abi::uniform_bindings> uniform_buffers_ { };
         GLenum texture_format_ { GL_RGBA };
         Es3Functions es3_;
+        static_assert(gles_abi::maximum_vertex_attributes <= 32);
+        std::uint32_t enabled_arrays_ {};
         GLuint attribute_count_ { };
         int host_es_major_version_ { 2 };
         bool anisotropy_ { };

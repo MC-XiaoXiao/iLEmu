@@ -24,6 +24,9 @@ namespace {
         return symbol.starts_with("_glUniform") ||
                symbol == "_glBindTexture" || symbol == "_glActiveTexture" ||
                symbol == "_glVertexAttribPointer" || symbol == "_glScissor" ||
+               symbol == "_glViewport" || symbol == "_glColorMask" ||
+               symbol == "_glBindFramebuffer" || symbol == "_glBindFramebufferOES" ||
+               symbol == "_glBindRenderbuffer" || symbol == "_glBindRenderbufferOES" ||
                symbol == "_glEnableVertexAttribArray" || symbol == "_glDisableVertexAttribArray" ||
                symbol == "_glEnable" || symbol == "_glDisable" ||
                symbol == "_glBlendFunc" || symbol == "_glBlendFuncSeparate";
@@ -230,19 +233,22 @@ void OpenGlesHle::enter_graphics_call(
     // them would reorder interleaved setters when the next call drains both.
     // A temporary context switch keeps the mapping. Permanent disarm
     // releases it after draining the owner and clearing the guest header.
-    if (call.has_pending_completion() || sync_lease_ ||
-        !retired_guest_programs_.empty() || !renderer_lifetime_->active() ||
+    if (call.has_pending_completion() ||
         (dispatch_hle_->uses_context_first_dispatch() && !call.prefix_argument(0)))
         return;
-    const auto* context = current_context(call);
-    if (!context)
-        return;
+    if (const auto* context = current_context(call); context && can_batch_state(*context))
+        call.allow_register_calls();
+}
+
+bool OpenGlesHle::can_batch_state(const ContextState& context)
+{
+    if (sync_lease_ || !retired_guest_programs_.empty() || !renderer_lifetime_->active())
+        return false;
     // Releasing the last binding of a deleted program can suspend for a
     // renderer erase. Other pending programs retain their existing bindings
     // throughout the single-context batch, which cannot delete objects.
-    const auto* bound = programs_.program(context->current_program);
-    if (!bound || !bound->delete_pending)
-        call.allow_register_calls();
+    const auto* bound = programs_.program(context.current_program);
+    return !bound || !bound->delete_pending;
 }
 
 bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)

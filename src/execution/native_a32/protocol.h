@@ -36,7 +36,17 @@
 #define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
-#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
+#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(32)
+#define ILEMU_A32_RECORD_WORDS 21U
+/* Codes 9..12 opt into counted vectors. Old runners reject them before
+ * retiring the SVC. Old hosts continue to offer single vectors (4..7). */
+static inline unsigned ilemu_a32_payload_words(unsigned code, uint32_t count)
+{
+    if (code >= 9)
+        return code <= 12 && count - 1U < 4U ? (code - 8U) * count : 0U;
+    return code == 8 ? 16 : code >= 4 ? code - 3 : code;
+}
+#define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)
 #define ILEMU_A32_REGISTER_REQUIRE_R0 UINT32_C(1)
 #define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
 #define ILEMU_A32_MAX_COPYOUT_COMPLETIONS UINT32_C(256)
@@ -55,13 +65,23 @@ static inline void ilemu_a32_require_r0(uint32_t *words, uint32_t r0)
     words[guard + 1] = r0;
 }
 
+/* ARM AL SVC always has condition 0xe. XOR the condition nibble
+ * with a capture code (0..3 stack words, 4..7 float vectors, 8 mat4, 9..12 counted float vectors). Legacy runners cannot match these
+ * offers. The instruction fetched from guest memory remains unchanged. */
+static inline unsigned ilemu_a32_stack_words(uint32_t offered)
+{
+    return ((offered >> 28) ^ 0xeU) & 15U;
+}
+
 static inline int ilemu_a32_register_match(const uint32_t *words, unsigned index,
     uint32_t pc, uint32_t instruction, uint32_t r0)
 {
     const unsigned guard = 2 * (ILEMU_A32_MAX_REGISTER_CALLS - 1);
     const uint32_t address = words[2 * index];
-    return (address & ~ILEMU_A32_REGISTER_REQUIRE_R0) == pc &&
-           words[2 * index + 1] == instruction &&
+    const uint32_t tags = ILEMU_A32_REGISTER_REQUIRE_R0 | (index ? 0U : ILEMU_A32_STOP_WHEN_FULL);
+    const uint32_t offered = words[2 * index + 1];
+    return (address & ~tags) == pc &&
+           (offered ^ (ilemu_a32_stack_words(offered) << 28)) == instruction &&
            (!(address & ILEMU_A32_REGISTER_REQUIRE_R0) ||
                (!words[guard] && words[guard + 1] == r0));
 }
@@ -101,6 +121,7 @@ enum {
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
     ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
     ILEMU_A32_SET_KERNEL_VIEW = 36,
+    ILEMU_A32_MAP_IMMUTABLE = 37,
 };
 
 enum {
@@ -154,6 +175,7 @@ enum {
     ILEMU_A32_SVC = 1,
     ILEMU_A32_FAULT = 2,
     ILEMU_A32_TIMEOUT = 3,
+    ILEMU_A32_JOURNAL_FULL = 4,
 };
 
 enum {
@@ -208,8 +230,11 @@ enum {
     ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
     /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
     ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+    ILEMU_A32_EXT_IMMUTABLE = 4,
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
+    ILEMU_A32_EXT_TIMEOFDAY_COPYOUT = 16,
     ILEMU_A32_EXT_CALL_INLINE = 512,
+    ILEMU_A32_EXT_COMPACT_CALLS = 1024,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -294,6 +319,13 @@ typedef struct {
     uint32_t token;
 } IlemuA32DataAlias;
 
+/* Same stopped-runner FD handoff. Page offsets are in mmap2 units. */
+typedef struct {
+    IlemuA32Range range;
+    uint32_t token;
+    uint32_t offset_pages;
+} IlemuA32Immutable;
+
 /* Fixed RW/NX pages from a sealed canonical arena. Transfer its FD and
  * matching nonzero token before the command. Only UNMAP or image retirement
  * ends this mapping. Slot allocation and lifetime belong to the parent.
@@ -375,11 +407,15 @@ typedef struct {
  * PROTECT or UNMAP. The payload size determines the number of addresses.
  *
  * RUN_REGISTER_CALLS appends MAX_REGISTER_CALLS ARM entry/instruction
- * pairs. Bit 0 tags an ARM entry requiring r0 to equal the final pair's
+ * pairs. Bit 1 of the first address opts into JOURNAL_FULL stops
+ * immediately after the last bridge returns, with PC already at LR.
+ * Bit 0 tags an ARM entry requiring r0 to equal the final pair's
  * second word (its address must be zero). Old helpers cannot match tagged
  * addresses. A matching register-only call returns through lr. Append each
  * completed slot index and r0..r3 to the RUN_GUARDED dirty page list,
- * then a uint32_t number of calls. Empty entries are zero. All entries
+ * followed by exactly the payload words specified by its capture code.
+ * The final word holds record words in bits 31..16 and count in 15..0.
+ * EXT_COMPACT_CALLS replaces the legacy 16-entry capability. Empty entries are zero. All entries
  * expire at the next stop, including faults and timeouts.
  *
  * RUN_SVC_COPYOUT appends a single uint32_t to IlemuA32RunRequest.
@@ -454,7 +490,7 @@ ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequestV2, previous_pages) =
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequestV2) == 472, "wire inline batch v2 request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineDirtyPage) == ILEMU_A32_PAGE_SIZE + 8,
                         "wire inline dirty page size");
-ILEMU_A32_STATIC_ASSERT((ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1) *
+ILEMU_A32_STATIC_ASSERT((ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1) *
                         sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
                         "inline tail cannot overlap address-only tail size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) + ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) +

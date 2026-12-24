@@ -8,6 +8,7 @@
 
 namespace ilemu {
 class AddressSpace;
+class ImmutableFileView;
 class FilePageTransform;
 
 // Retain the firmware's v2 metadata for demand-faulted private file pages.
@@ -15,5 +16,6 @@ class FilePageTransform;
 [[nodiscard]] std::shared_ptr<const FilePageTransform>
 prepare_shared_region_slide_v2(const AddressSpace& memory,
     std::uint32_t mapping_size, std::uint64_t file_offset, std::uint32_t slide,
-    std::uint32_t slide_info_address, std::uint32_t slide_info_size);
+    std::uint32_t slide_info_address, std::uint32_t slide_info_size,
+    std::shared_ptr<const ImmutableFileView> view = {});
 } // namespace ilemu

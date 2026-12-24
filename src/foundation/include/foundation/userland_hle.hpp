@@ -55,6 +55,7 @@ class UserlandHleCall {
 public:
     using Continuation = std::function<void(UserlandHleCall&)>;
 
+    [[nodiscard]] std::span<const std::uint32_t> uniform_payload() const { return uniform_payload_; }
     [[nodiscard]] std::uint32_t argument(std::size_t index) const;
     // Native dispatch-table ABIs may prepend context words to a public ABI.
     // Aliases retain those words separately while reusing the same handler.
@@ -96,6 +97,10 @@ public:
     // The image gate must also guarantee that the next register-only
     // handlers cannot block, redirect or access guest memory.
     void allow_register_calls() { allow_register_calls_ = true; }
+    // A different bridge may resume a learned, r0-guarded table only
+    // after its owner revalidates the context at this return boundary.
+    void resume_register_calls(std::string_view image,
+        const std::function<bool(std::uint32_t)>& eligible);
     [[nodiscard]] bool has_pending_completion() const
     {
         return static_cast<bool>(pending_completion_);
@@ -223,6 +228,7 @@ private:
     std::array<std::uint32_t, 4> prefix_arguments_ { };
     std::uint8_t prefix_argument_count_ { };
     bool allow_register_calls_ { };
+    bool resume_register_calls_ { };
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;
@@ -235,6 +241,7 @@ private:
     HostCompletionTicket pending_ticket_;
     bool reparking_ { };
     bool pending_host_continuation_ { };
+    std::span<const std::uint32_t> uniform_payload_ {};
     std::optional<std::array<std::uint32_t, 16>> saved_arguments_;
     enum class ReturnBoundary { LinkRegister, SavedProgramCounter };
     ReturnBoundary return_boundary_ { ReturnBoundary::LinkRegister };
@@ -267,11 +274,11 @@ public:
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
         RoutineKind kind = RoutineKind::Bridge);
-    // Synchronous void bridge. Only r0..r3 are inputs. No access to
-    // guest memory, registers, callbacks, scheduling or other threads.
-    // ContextFirst also permits one leading context word. The remaining
-    // inputs must fit r1..r3 and touch only CPU context state.
-    enum class StateAbi { None, Direct, ContextFirst };
+    // Synchronous void bridge. Handlers consume only captured words,
+    // without guest memory access, callbacks or scheduling. ContextFirst
+    // allows up to three arguments plus an optional r0 context. Larger
+    // signatures declare their exact arity excluding the context.
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4 };
     void register_state_function(std::string image_suffix, std::string symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
@@ -330,6 +337,16 @@ public:
     // process-local handlers and SVC IDs are bound when a mapping is installed.
     void prepare_shared_cache_plan(const DyldSharedCache& cache,
         ArmArchitectureVersion architecture = ArmArchitectureVersion::Armv6K);
+
+    // Bind a validated mapping to the shared list of loaded paths and
+    // return only image indices requiring patch or ABI installation.
+    struct Installation {
+        std::vector<std::string> paths;
+        std::vector<std::size_t> actions;
+    };
+    std::shared_ptr<const Installation> prepare_installation(
+        const DyldSharedCache&, std::uint32_t file, std::uint32_t address,
+        std::uint32_t size, std::uint64_t offset, ArmArchitectureVersion);
 
     // Called after dyld has copied one file range into guest memory. Returns
     // the number of newly patched ARM entry points.
@@ -427,19 +444,30 @@ private:
     friend class UserlandHleCall;
 
     struct Registration {
+        // Most entries only need a symbol and a handler. Keep the uncommon
+        // matching data out of every process's contiguous dispatch table.
+        struct Metadata {
+            std::optional<std::pair<std::string, std::string>> objc_instance_method;
+            std::vector<FirmwareRoutine> thumb_instructions { };
+            std::function<bool(const MachOImage&)> matches_image { };
+        };
+        [[nodiscard]] const Metadata& details() const
+        {
+            static const Metadata empty { };
+            return metadata ? *metadata : empty;
+        }
+
         std::uint16_t id { };
-        std::string image_suffix;
-        std::string symbol;
+        std::string_view image_suffix;
+        std::string_view symbol;
         bool prefix { };
         std::optional<std::uint32_t> virtual_address;
-        std::optional<std::pair<std::string, std::string>> objc_instance_method;
+        std::unique_ptr<const Metadata> metadata;
         bool objc_class_method { };
         Handler handler;
         SymbolLookup lookup { SymbolLookup::Image };
         EntryPatch patch { EntryPatch::Memory };
         RoutineKind kind { RoutineKind::Bridge };
-        std::vector<FirmwareRoutine> thumb_instructions { };
-        std::function<bool(const MachOImage&)> matches_image { };
         StateAbi state_abi { StateAbi::None };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
@@ -632,7 +660,7 @@ private:
         const Registration& registration, std::uint32_t entry,
         std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
-    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
+    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>, std::less<>>
         call_gates_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
@@ -665,6 +693,9 @@ private:
     AddressSpace& memory_;
     Output& output_;
     const RoutinePolicy routine_policy_;
+    // Only registration names are shared. Handlers capture per-task state.
+    struct RegistrationNames;
+    std::shared_ptr<RegistrationNames> registration_names_;
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;
@@ -719,6 +750,7 @@ private:
         }
     };
     std::set<std::string, std::less<>> loaded_images_;
+    std::vector<std::shared_ptr<const Installation>> installations_;
     mutable std::unordered_map<std::string, bool, ImageSuffixHash, std::equal_to<>>
         image_loaded_cache_;
     std::map<std::string, std::uint32_t, std::less<>> interned_strings_;

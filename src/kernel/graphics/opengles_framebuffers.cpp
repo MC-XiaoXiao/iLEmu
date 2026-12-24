@@ -740,8 +740,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glIsFramebuffer", is_framebuffer);
     add("_glIsFramebufferOES", is_framebuffer);
     const auto bind_framebuffer = setter(&OpenGlesHle::set_bind_framebuffer);
-    add("_glBindFramebuffer", bind_framebuffer);
-    add("_glBindFramebufferOES", bind_framebuffer);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindFramebuffer", bind_framebuffer, UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindFramebufferOES", bind_framebuffer, UserlandHleRegistry::StateAbi::ContextFirst);
     const auto framebuffer_texture_2d = [this](UserlandHleCall& call) {
         framebuffer_texture(call);
     };
@@ -957,8 +959,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             context->sharegroup->renderbuffers.at(name).created = true;
         context->bound_renderbuffer = name;
     };
-    add("_glBindRenderbuffer", bind_renderbuffer);
-    add("_glBindRenderbufferOES", bind_renderbuffer);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindRenderbuffer", bind_renderbuffer, UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindRenderbufferOES", bind_renderbuffer, UserlandHleRegistry::StateAbi::ContextFirst);
     const auto storage = [this](UserlandHleCall& call) {
         renderbuffer_storage(call);
     };

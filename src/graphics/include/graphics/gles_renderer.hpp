@@ -61,11 +61,13 @@ public:
     {
         return { program_target_api(), { } };
     }
+    enum class ProgramTargetLoad { Sample, Preserve, Overwrite };
     // Called on the shared render worker, at the same FIFO boundary as a CPU
     // readback. The snapshot preserves subsequent writes to the source surface.
     [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget>
     capture_program_target(
-        std::shared_ptr<HostSurface>, bool /* inverted_vertical */)
+        std::shared_ptr<HostSurface>, bool /* inverted_vertical */,
+        ProgramTargetLoad = ProgramTargetLoad::Sample)
     {
         return { };
     }

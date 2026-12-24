@@ -59,6 +59,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1107,6 +1108,14 @@ struct KernelSharedState {
         // Dispatch policy bounds preference; queued work retains its owner
         // until receive/callback consumption, rather than losing it to a timer.
         std::chrono::steady_clock::time_point notification_queued_at { };
+        // Carry the physical edge and original enqueue time through copyout.
+        // A newer notification may arrive before the previous callback begins.
+        struct Pulse {
+            std::uint64_t edge {};
+            std::chrono::steady_clock::time_point queued {};
+            bool operator==(const Pulse&) const = default;
+        };
+        Pulse notification_pulse, receiver_pulse, callback_pulse;
         std::uint64_t receiver_sequence { };
         // Host-only completion watermark for queued VSync notifications. The
         // sequence advances only when a real Mach message is enqueued, and this
@@ -1688,7 +1697,9 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage& message);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    // Most ports are empty after delivery. A deque retains a multi-KiB
+    // block per previously used port even when there are no queued messages.
+    std::map<std::uint32_t, std::list<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
@@ -2301,6 +2312,8 @@ struct KernelSharedState {
         // the lease or take ownership of a retired sequence.
         if (sequence <= registration.callback_sequence)
             return;
+        registration.callback_pulse = sequence == registration.receiver_sequence
+            ? registration.receiver_pulse : registration.notification_pulse;
         registration.callback_sequence = sequence;
         registration.last_callback_processor = processor;
         registration.callback_thread_object = display_thread_object_locked(registration.owner_pid, processor);
@@ -2396,6 +2409,8 @@ struct KernelSharedState {
                 thread != task->second.end())
                 registration.last_receiver_thread_object = thread->second;
         }
+        registration.receiver_pulse = notification_sequence == registration.sequence
+            ? registration.notification_pulse : IOKitDisplayVSync::Pulse {};
         registration.receiver_sequence = notification_sequence;
     }
 

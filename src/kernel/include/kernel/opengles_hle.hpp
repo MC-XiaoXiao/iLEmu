@@ -582,6 +582,7 @@ private:
 
     [[nodiscard]] ThreadState& thread(UserlandHleCall& call);
     [[nodiscard]] ContextState* current_context(UserlandHleCall& call);
+    [[nodiscard]] bool can_batch_state(const ContextState& context);
     [[nodiscard]] ContextState* eagl_context(UserlandHleCall& call);
     [[nodiscard]] ContextState default_context_state(
         std::uint32_t client_api = 1U) const;

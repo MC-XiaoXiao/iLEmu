@@ -3,12 +3,18 @@
 
 #include <stdint.h>
 
+enum IlemuTimeofdayMode {
+    ILEMU_TIMEOFDAY_HOST = 0,
+    ILEMU_TIMEOFDAY_REGISTERS = 1,
+    ILEMU_TIMEOFDAY_COPYOUT = 2,
+};
+
 /* Immutable for one execution window. No pointers, handles or authority to
  * mutate a task. A worker can use this entry without acquiring a VM lock or
  * calling out to a device. Every other trap returns to the owning kernel. */
 typedef struct {
     uint32_t pid, uid, euid, gid, egid;
-    uint32_t register_timeofday;
+    uint32_t register_timeofday; /* IlemuTimeofdayMode */
     uint64_t boot_host_ns;
     uint64_t wall_offset_ns;
 } IlemuKernelView;

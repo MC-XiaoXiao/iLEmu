@@ -5,6 +5,7 @@
 // Adapt guest GLES contexts, drawing commands and resources to the
 // renderer boundary.
 
+#include "graphics/frame_work_counters.hpp"
 #include "kernel/opengles_hle.hpp"
 
 #include "../mach/support.hpp"
@@ -405,6 +406,23 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     registry.register_call_gate("/GLEngine.bundle/GLEngine", gate);
     registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib", gate);
     if (guest_) {
+        // The surface transaction must finish normally. Only offer the
+        // previously learned GL setters, never the wrapper or its pointers.
+        registry.register_call_gate("/IOSurface.framework/IOSurface",
+            [this](UserlandHleCall& call, const Handler& handler) {
+                handler(call);
+                if (call.symbol() != "_IOSurfaceClientWrapClientImage" ||
+                    call.has_pending_completion() || (guest_ && guest_->mapping.valid()) ||
+                    !dispatch_hle_->uses_context_first_dispatch())
+                    return;
+                call.resume_register_calls(opengles_image, [this](std::uint32_t handle) {
+                    const auto id = dispatch_hle_->context_for_handle(handle);
+                    if (!id)
+                        return false;
+                    const auto context = contexts_.find(*id);
+                    return context != contexts_.end() && can_batch_state(context->second);
+                });
+            });
         registry.register_call_gate("/IOMobileFramebuffer.framework/IOMobileFramebuffer",
             [this](UserlandHleCall& call, const Handler& handler) {
                 if (call.symbol() == "_IOMobileFramebufferSwapEnd" && guest_->mapping.valid())
@@ -1646,8 +1664,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
     const auto enabled = [&](std::uint32_t capability) {
         const auto flag = ContextState::draw_flag(capability);
-        return jit_draws_ && flag != 0 ? (context->draw_flags & flag) != 0
-                                       : context->enabled_capabilities.contains(capability);
+        return flag != 0 ? (context->draw_flags & flag) != 0
+                         : context->enabled_capabilities.contains(capability);
     };
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
@@ -1731,12 +1749,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     // admitted predecessor orders that read just like blending. Explicit
     // texture aliases still go through the normal preparation boundary.
     std::vector<GlesRasterVertex> transient;
-    const bool small = jit_draws_ && !program_draw &&
+    const bool small = !program_draw && (programmable || jit_draws_) &&
         static_cast<std::size_t>(count) <= scratch_limit;
     auto& vertices = small ? vertex_scratch_.front() : transient;
     if (small && !vertices.capacity())
         vertices.swap(vertex_scratch_.back());
     vertices.clear();
+    if (small && vertices.capacity() >= static_cast<std::size_t>(count))
+        ++frame_work.vertex_reuses;
     const auto index_type = indexed ? call.argument(ranged ? 4U : 2U) : 0;
     if (indexed && index_type != gles_abi::unsigned_byte &&
         index_type != gles_abi::unsigned_short &&
@@ -1750,6 +1770,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto index_pointer = indexed ? call.argument(ranged ? 5U : 3U) : 0;
     const auto element_buffer_name =
         context->vertex_arrays().bound_element_array_buffer;
+    if (indexed) {
+        ++frame_work.elements;
+        if (!element_buffer_name)
+            ++frame_work.client_indices;
+        if (std::ranges::any_of(context->vertex_arrays().generic_arrays,
+                [](const auto& item) { return item.second.enabled && !item.second.buffer; }))
+            ++frame_work.client_attributes;
+    }
     const auto* element_buffer = indexed && element_buffer_name != 0
                                      ? resources_.buffer(element_buffer_name)
                                      : nullptr;
@@ -4367,8 +4395,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         registry.register_state_function(std::string { opengles_image },
             std::move(symbol), std::move(handler));
     };
-    // GLI reserves r0 for the context. Only synchronous setters whose
-    // entire argument list fits in r1-r3 can use the prefixed journal.
+    // GLI reserves r0 for the context. Four-word setters need one
+    // captured stack word when reached through that dispatch table.
+    const auto state4 = [&registry](std::string symbol, UserlandHleRegistry::Handler handler) {
+        registry.register_state_function(std::string { opengles_image },
+            std::move(symbol), std::move(handler), UserlandHleRegistry::StateAbi::Words4);
+    };
     const auto context_state = [&registry](std::string symbol,
                                    UserlandHleRegistry::Handler handler) {
         registry.register_state_function(std::string { opengles_image },
@@ -4484,7 +4516,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glFrustumx", setter(&OpenGlesHle::projection));
     state("_glPushMatrix", setter(&OpenGlesHle::set_push_matrix));
     state("_glPopMatrix", setter(&OpenGlesHle::set_pop_matrix));
-    state("_glClearColor", setter(&OpenGlesHle::set_clear_color));
+    state4("_glClearColor", setter(&OpenGlesHle::set_clear_color));
     add("_glClearColorx", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
@@ -4638,9 +4670,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 });
         }
     });
-    add("_glViewport", setter(&OpenGlesHle::set_viewport));
-    add("_glScissor", setter(&OpenGlesHle::set_scissor));
-    add("_glColorMask", setter(&OpenGlesHle::set_color_mask));
+    state4("_glViewport", setter(&OpenGlesHle::set_viewport));
+    state4("_glScissor", setter(&OpenGlesHle::set_scissor));
+    state4("_glColorMask", setter(&OpenGlesHle::set_color_mask));
     context_state("_glDepthMask", setter(&OpenGlesHle::set_depth_mask));
     add("_glClearDepthx", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
@@ -5050,8 +5082,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
         }
     });
-    state("_glBlendFuncSeparate", setter(&OpenGlesHle::set_blend_func));
-    state("_glBlendFuncSeparateOES", setter(&OpenGlesHle::set_blend_func));
+    state4("_glBlendFuncSeparate", setter(&OpenGlesHle::set_blend_func));
+    state4("_glBlendFuncSeparateOES", setter(&OpenGlesHle::set_blend_func));
     context_state("_glBlendFunc", setter(&OpenGlesHle::set_blend_func));
     context_state("_glBlendEquation", setter(&OpenGlesHle::set_blend_equation));
     context_state("_glBlendEquationOES", setter(&OpenGlesHle::set_blend_equation));

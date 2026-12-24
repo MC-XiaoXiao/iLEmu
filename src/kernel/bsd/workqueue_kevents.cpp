@@ -223,6 +223,45 @@ CompatibilityKernel::workqueue_kevent_deadline() const
     return deadline;
 }
 
+// A busy bucket or a non-Mach knote can prevent an all-empty observation.
+// Index the sources independently of readiness. This does not certify an
+// empty queue or change the bounded retry, QoS, or descriptor checks.
+bool CompatibilityKernel::subscribe_workqueue_sources_locked()
+{
+    using namespace darwin::kqueue;
+    const auto queue = kqueues_.find(workqueue_descriptor);
+    if (workqueue_mach_poll_cache_ || workqueue_kevent_redrive_ ||
+        queue == kqueues_.end() || !poll_gate_.attached())
+        return false;
+
+    std::lock_guard lock { shared_state_->mach_mutex };
+    auto& queues = shared_state_->mach_queue_generation;
+    xnu::ipc::ReceiveQueueGeneration::DependencyMask mask;
+    for (const auto& registration : queue->second) {
+        if (registration.deferred_delete)
+            return false;
+        const auto name = static_cast<std::uint32_t>(registration.ident);
+        if (registration.filter == filter_read || registration.filter == filter_write) {
+            if (kqueues_.contains(name) || duplicated_descriptors_.contains(name))
+                return false;
+        } else if (registration.filter == filter_mach_port) {
+            const auto entry = shared_state_->mach_namespaces.lookup(process_.pid, name);
+            if (!entry || !entry->object)
+                return false;
+            xnu::ipc::ReceiveQueueGeneration::add_dependency(mask, entry->object);
+        }
+    }
+    // The pre-poll sample must cover every dependency, including topology.
+    // On a race retain the broad epoch wake. Later sends notify the slot
+    // directly, even between releasing mach_mutex and publishing the gate.
+    if (queues.latest(mask) > pending_event_poll_mach_generation_)
+        return false;
+    auto& links = workqueue_mach_subscription_;
+    if (links.source != &queues || links.mask != mask)
+        queues.update_subscription(links, mask);
+    return true;
+}
+
 bool CompatibilityKernel::workqueue_kevent_poll_required(
     std::span<const KeventRegistration> registrations,
     std::optional<std::uint64_t>& sampled_guest_time,
@@ -292,25 +331,30 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         }
         return true;
     };
+    // Only stale Mach knotes need serialization. Never enter a descriptor,
+    // timer, or QoS query with the IPC lock held.
+    std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    const auto mach_empty = [&](const KeventRegistration& registration) {
+        if (mach_kevent_observation_current(registration))
+            return true;
+        if (registration.empty_mach_queue_pid != process_.pid ||
+            !registration.empty_mach_queue_object ||
+            !registration.empty_mach_queue_generation)
+            return false;
+        if (!mach_lock.owns_lock())
+            mach_lock.lock();
+        return !probe_mach_kevent_locked(registration, nullptr) &&
+               registration.empty_mach_queue_generation != 0;
+    };
     const auto evaluate = [&](const KeventRegistration& registration) {
         if (!registration.enabled && !registration.workqueue_servicer)
             return true;
         if (registration.deferred_delete)
             return false;
-        if (registration.filter == darwin::kqueue::filter_mach_port) {
-            if (mach_kevent_observation_current(registration))
-                return true;
-            // A stale empty observation need not redrive every knote. Recheck
-            // its actual queue, retaining the normal request path for messages
-            // and for names that cannot establish a new empty observation.
-            if (registration.empty_mach_queue_pid == process_.pid &&
-                registration.empty_mach_queue_object != 0U &&
-                registration.empty_mach_queue_generation != 0U &&
-                !ready_mach_kevent_name(registration) &&
-                mach_kevent_observation_current(registration))
-                return true;
-            return false;
-        }
+        if (registration.filter == darwin::kqueue::filter_mach_port)
+            return mach_empty(registration);
+        if (mach_lock.owns_lock())
+            mach_lock.unlock();
         if (registration.inactive_source_io_generation == io_generation &&
             !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
                 registration.filter == darwin::kqueue::filter_write)))
@@ -322,8 +366,19 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return evaluate(registration);
         });
     };
-    if (same_queue && !shared_state_->mach_queue_generation.dirty_since(
-            workqueue_mach_subscription_, cached->generation)) {
+    auto& queues = shared_state_->mach_queue_generation;
+    const auto subscribe = [&](const auto& dependencies) {
+        if (workqueue_mach_subscription_.source == &queues &&
+            workqueue_mach_subscription_.mask == dependencies)
+            return;
+        if (!mach_lock.owns_lock())
+            mach_lock.lock();
+        queues.update_subscription(workqueue_mach_subscription_, dependencies);
+        if (poll_gate_.attached())
+            workqueue_mach_subscription_.dirty->generation.store(
+                queues.latest(dependencies), std::memory_order_release);
+    };
+    if (same_queue && !queues.dirty_since(workqueue_mach_subscription_, cached->generation)) {
         // Non-Mach sources retain their readiness, deadline and bucket checks.
         // The captured generation precedes the dirty check so a racing
         // publication remains visible to the next poll.
@@ -333,24 +388,49 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return false;
         cached->scoped_generation = scoped;
         cached->object_generation = object_generation;
-        return !std::all_of(cached->other_indices.begin(),
-            cached->other_indices.end(), [&](std::size_t index) {
+        return !std::all_of(workqueue_other_indices_.begin(),
+            workqueue_other_indices_.end(), [&](std::size_t index) {
                 return probe(registrations[index]);
             });
     }
-    // A ready source cannot produce a reusable negative observation. Probe
-    // first, avoiding a transient dependency/index allocation on that path.
+    if (same_queue && poll_gate_.attached() && !io_changed && !cached->nested_mach) {
+        // A global topology change can rebind a name. Recreate the direct
+        // bucket mask from the new observations, preserving the pre-probe
+        // generation so that a concurrent enqueue remains visible.
+        xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
+        for (const auto index : workqueue_mach_indices_) {
+            const auto& registration = registrations[index];
+            if (!diagnostics.check(registration, [&] { return mach_empty(registration); }))
+                return true;
+            xnu::ipc::ReceiveQueueGeneration::add_dependency(
+                dependencies, registration.empty_mach_queue_object);
+        }
+        subscribe(dependencies);
+        cached->dependencies = dependencies;
+        cached->generation = generation;
+        return false;
+    }
+    // Leave the previous indices intact on a positive probe. Nested
+    // kqueues and aliases must renew their reverse links on Mach changes.
     if (!std::all_of(registrations.begin(), registrations.end(), probe))
         return true;
+    if (mach_lock.owns_lock())
+        mach_lock.unlock();
+    if (same_queue)
+        objects = cached->io_objects;
+    cached.reset();
+    workqueue_mach_indices_.clear();
+    workqueue_other_indices_.clear();
     WorkqueueMachPollCache candidate;
     candidate.generation = generation;
+    candidate.nested_mach = !nested_mach.empty();
     for (const auto& dependency : nested_mach)
         xnu::ipc::ReceiveQueueGeneration::add_dependency(candidate.dependencies, dependency.object);
     candidate.registrations = registrations.data();
     candidate.registration_count = registrations.size();
     candidate.interest = interest;
     candidate.local_generation = workqueue_observation_generation_;
-    candidate.io_objects = same_queue ? cached->io_objects : objects;
+    candidate.io_objects = objects;
     candidate.object_generation = object_generation;
     candidate.scoped_generation = scoped;
     for (const auto& registration : registrations) {
@@ -358,7 +438,8 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             if (registration.enabled || registration.workqueue_servicer) {
                 xnu::ipc::ReceiveQueueGeneration::add_dependency(
                     candidate.dependencies, registration.empty_mach_queue_object);
-                ++candidate.mach_count;
+                workqueue_mach_indices_.push_back(static_cast<std::size_t>(
+                    &registration - registrations.data()));
             }
             continue;
         }
@@ -392,18 +473,10 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             // filters. Deferred deletes failed the readiness probe above.
             continue;
         }
-        candidate.other_indices.push_back(static_cast<std::size_t>(
+        workqueue_other_indices_.push_back(static_cast<std::size_t>(
             &registration - registrations.data()));
     }
-    auto& queues = shared_state_->mach_queue_generation;
-    if (workqueue_mach_subscription_.source != &queues ||
-        workqueue_mach_subscription_.mask != candidate.dependencies) {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        queues.update_subscription(workqueue_mach_subscription_, candidate.dependencies);
-        if (poll_gate_.attached())
-            workqueue_mach_subscription_.dirty->generation.store(
-                queues.latest(candidate.dependencies), std::memory_order_release);
-    }
+    subscribe(candidate.dependencies);
     cached = std::move(candidate);
     return false;
 }
@@ -449,11 +522,14 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             ? shared_state_->mach_queue_generation.dirty_since(
                   workqueue_mach_subscription_, cached->generation)
             : shared_state_->mach_queue_generation.changed_since(
-                  cached->generation, cached->dependencies, cached->mach_count));
-    auto& observed_buckets = workqueue_observed_buckets_;
-    auto& overrides = workqueue_overrides_;
-    observed_buckets.clear();
-    overrides.clear();
+                  cached->generation, cached->dependencies, workqueue_mach_indices_.size()));
+    struct Bucket {
+        std::uint32_t id;
+        std::optional<std::int32_t> priority;
+        bool ready {};
+    };
+    // Preserve first-seen order and support noncanonical guest QoS masks.
+    boost::container::small_vector<Bucket, 8> buckets;
     WorkqueueQosProbe qos_probe { workqueue_qos_buckets_ };
     for (const auto& registration : registrations) {
         MachMessageQos message_qos;
@@ -472,8 +548,11 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                 darwin::mach_message::option_receive) != 0U &&
             (registration.empty_mach_queue_generation == 0U ||
                 !mach_kevent_observation_current(registration))) {
-            mach_ready =
-                ready_mach_kevent_name(registration, &message_qos).has_value();
+            const auto name = ready_mach_kevent_name(registration, &message_qos);
+            mach_ready = name.has_value();
+            if (name && registration.enabled)
+                qos_probe.ports.push_back({ static_cast<std::size_t>(
+                    &registration - registrations.data()), *name, message_qos });
         }
         const auto qos = workqueue_kevent_qos(
             registration, mach_ready ? message_qos : MachMessageQos { });
@@ -481,19 +560,24 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             !boost_workqueue_qos(
                 *registration.workqueue_servicer, qos.override_priority))
             return false;
-        if (registration.enabled && mach_ready)
-            overrides[qos.bucket] =
-                std::max(overrides[qos.bucket], qos.override_priority);
-        const auto bucket = qos.bucket;
-        if (!observed_buckets.insert(bucket).second)
-            continue;
-        if (workqueue_kevent_bucket_active(bucket))
-            continue;
-        qos_probe.add_bucket(bucket);
+        auto it = std::find_if(buckets.begin(), buckets.end(),
+            [&](const Bucket& item) { return item.id == qos.bucket; });
+        if (it == buckets.end()) {
+            buckets.push_back({ qos.bucket, std::nullopt });
+            it = buckets.end() - 1;
+            if (!workqueue_kevent_bucket_active(qos.bucket))
+                qos_probe.add_bucket(qos.bucket);
+        }
+        if (registration.enabled && mach_ready) {
+            it->ready = true;
+            it->priority = std::max(it->priority, qos.override_priority);
+        }
     }
     // The bucket's current servicer also protects ready knotes it has not
     // taken yet. An override need not belong to the knote being processed.
-    for (const auto& [bucket, priority] : overrides) {
+    for (const auto& [bucket, priority, ready] : buckets) {
+        if (!ready)
+            continue;
         if (const auto assigned = workqueue_kevent_processors_.find(bucket);
             assigned != workqueue_kevent_processors_.end()) {
             for (const auto processor : assigned->second)
@@ -535,6 +619,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     const auto workqueue_class = class_for_kevent_qos(
         shared_state_->pthread_contract, qos_bucket);
 
+    const auto selected = std::find_if(buckets.begin(), buckets.end(),
+        [&](const Bucket& item) { return item.id == qos_bucket; });
     const DarwinWorkqueueItem request {
         .address = 0U,
         .priority = workqueue_class.priority,
@@ -544,7 +630,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         .thread_class = workqueue_class.thread_class,
         .event_manager = event_manager,
         .kevent_qos_bucket = qos_bucket,
-        .kevent_qos_override = overrides[qos_bucket],
+        .kevent_qos_override = selected->priority,
     };
     if (!pthread_runtime_.enqueue_workitem(request))
         return false;

@@ -277,7 +277,7 @@ public:
 
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
-    void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
+    void receive_batch(std::vector<std::byte>& buffer, std::span<const std::byte>& received,
         Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample)
     {
         auto& reply = frames_->reply;
@@ -290,8 +290,10 @@ public:
         if (!length)
             return;
         if (length < sizeof(IlemuA32Header) ||
-            length > sizeof(frames_->reply_bytes) || length > buffer.size())
+            length > sizeof(frames_->reply_bytes) || length > ILEMU_A32_SLOT_BYTES)
             protocol_error("returned an invalid shared batch length");
+        if (buffer.size() < length)
+            buffer.resize(length);
         std::memcpy(buffer.data(), frames_->reply_bytes, length);
         for (std::size_t offset = 0; offset != length;) {
             IlemuA32Header header;
@@ -308,7 +310,7 @@ public:
         }
         if (expected_replies)
             protocol_error("returned an incomplete shared batch");
-        received = buffer.first(length);
+        received = std::span(buffer).first(length);
     }
 
 private:
@@ -475,6 +477,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             protocol_error("returned an invalid HELLO size");
         receive_bytes(writable_bytes_of(greeting).first(size), deadline);
         const auto& hello = greeting.hello;
+        immutable_supported_ = (greeting.extensions & ILEMU_A32_EXT_IMMUTABLE) != 0;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
         start_cancelled_ = nullptr;
@@ -488,10 +491,12 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
         kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
+        timeofday_copyout_supported_ =
+            (greeting.extensions & ILEMU_A32_EXT_TIMEOFDAY_COPYOUT) != 0;
         call_inline_supported_ = (greeting.extensions & ILEMU_A32_EXT_CALL_INLINE) != 0;
         threads_supported_ = thread_slots_supported_ ||
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
-        register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
+        register_calls_supported_ = (greeting.extensions & ILEMU_A32_EXT_COMPACT_CALLS) != 0;
         if (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED)
             svc_copyout_opcode_ = ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED;
         else if (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT)
@@ -666,6 +671,23 @@ void RunnerClient::send_alias_fd(std::uint32_t value, int backing_fd)
     } while (count < 0 && errno == EINTR);
     if (count != sizeof(value))
         system_error("send native-a32 alias backing", count < 0 ? errno : EIO);
+}
+
+bool RunnerClient::map_immutable(const NativeMemoryLease::ImmutableExtent& extent)
+{
+    const IlemuA32Immutable request { { extent.base, extent.size, extent.permissions },
+        next_alias_token(), extent.offset_pages };
+    send_alias_fd(request.token, extent.descriptor);
+    try {
+        command(ILEMU_A32_MAP_IMMUTABLE, bytes_of(request), {}, {});
+        return true;
+    } catch (const RunnerResponseError&) {
+        // Exact-address collisions and noexec filesystems use ordinary mirrors.
+        return false;
+    } catch (...) {
+        retire();
+        throw;
+    }
 }
 
 void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
@@ -974,6 +996,9 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
     set_leader_background(slot == 0 && background);
     if (view && thread_slots_supported_ && kernel_entry_supported_) {
         auto snapshot = *view;
+        // Older runners interpret any nonzero mode as the register ABI.
+        if (!timeofday_copyout_supported_ && snapshot.register_timeofday == ILEMU_TIMEOFDAY_COPYOUT)
+            snapshot.register_timeofday = ILEMU_TIMEOFDAY_HOST;
         if (!svc_clock_supported_)
             snapshot.boot_host_ns = UINT64_MAX;
         if (!kernel_view_ || std::memcmp(&*kernel_view_, &snapshot, sizeof(snapshot))) {
@@ -1081,7 +1106,10 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (repair && !run_repair_supported_)
         throw std::logic_error("native-a32 runner repair capability was not negotiated");
 
-    IlemuA32InlineBatchRequestV2 command_body;
+    struct {
+        IlemuA32RunRequest run;
+        std::uint32_t previous_pages[2 * ILEMU_A32_MAX_REGISTER_CALLS];
+    } command_body;
     auto& request = command_body.run;
     // A singleton can silently fall back to the owner if creation fails.
     if (!active_slots_[ilemu_a32_run_slot(run_slot_flags_)])
@@ -1114,7 +1142,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         thread.registers[15] == copyout->next_pc && thread.registers[12] == copyout->number &&
         thread.registers[1] == 0 && thread.registers[2] == copyout->destination &&
         ((thread.cpsr & 0x20U) != 0) == copyout->thumb);
-    const bool journal = batch && register_calls_supported_ && !repair && !previous_count && !repeat;
+    const bool journal = batch && register_calls_supported_ && !repair && !previous_count && !repeat &&
+        std::any_of(batch->entries.begin(), batch->entries.end(), [](auto entry) { return entry.address != 0; });
     const bool batch_inline = !repeat && !journal && inline_batch_limit_ != 0 && inline_request.has_value();
     if (previous_count > ILEMU_A32_MAX_INLINE_PAGES_V2 ||
         (batch_inline && previous_count > inline_batch_limit_))
@@ -1132,8 +1161,14 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(RegisterCallBatch::capacity == ILEMU_A32_MAX_REGISTER_CALLS);
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
+        for (unsigned i = 0; i < batch->entries.size(); ++i) {
+            if (batch->stack_words[i] > 12)
+                throw std::invalid_argument("invalid register bridge capture code");
+            command_body.previous_pages[2 * i + 1] ^= std::uint32_t(batch->stack_words[i]) << 28;
+        }
         if (batch->required_r0)
             ilemu_a32_require_r0(command_body.previous_pages, *batch->required_r0);
+        command_body.previous_pages[0] |= ILEMU_A32_STOP_WHEN_FULL;
         body = bytes_of(command_body);
     } else if (results) {
         constexpr auto size = sizeof(results->fixed);
@@ -1256,28 +1291,45 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const auto bytes = tail_size - inline_count * sizeof(InlinePage);
     if (journal) {
         using Call = RegisterCallBatch::Call;
-        static_assert(sizeof(Call) == 5 * sizeof(std::uint32_t));
-        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
+        static_assert(sizeof(Call) == ILEMU_A32_RECORD_WORDS * sizeof(std::uint32_t));
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
         if (bytes < 4 || bytes > sizeof(tail) || bytes % 4)
             protocol_error("invalid register call length");
         receive_bytes(writable_bytes_of(outcome.result), deadline);
         receive_bytes(writable_bytes_of(tail).first(bytes), deadline);
-        const auto n = tail[bytes / 4 - 1];
-        if (n > batch->calls.size() || n * sizeof(Call) + 4 > bytes)
+        const auto count = tail[bytes / 4 - 1];
+        const auto n = count & 0xffffU;
+        const auto words = count >> 16;
+        if (n > batch->calls.size() || words + 1 > bytes / 4)
             protocol_error("invalid register call count");
-        const auto dirty_bytes = bytes - n * sizeof(Call) - 4;
-        if (dirty_bytes > sizeof(outcome.dirty_pages))
+        outcome.dirty_count = bytes / 4 - words - 1;
+        if (outcome.dirty_count > outcome.dirty_pages.size())
             protocol_error("invalid register call promotions");
-        std::memcpy(outcome.dirty_pages.data(), tail.data(), dirty_bytes);
-        outcome.dirty_count = dirty_bytes / 4;
-        std::memcpy(batch->calls.data(), tail.data() + outcome.dirty_count, n * sizeof(Call));
+        std::copy_n(tail.begin(), outcome.dirty_count, outcome.dirty_pages.begin());
+        auto records = std::span { tail }.subspan(outcome.dirty_count, words);
         for (unsigned i = 0; i < n; ++i) {
-            const auto index = batch->calls[i].index;
+            if (records.size() < 5)
+                protocol_error("truncated register call");
+            const auto index = records[0];
             if (index >= batch->entries.size() || !batch->entries[index].address ||
                 (batch->required_r0 && (index + 1 == batch->entries.size() ||
-                    batch->calls[i].arguments[0] != *batch->required_r0)))
+                    records[1] != *batch->required_r0)))
                 protocol_error("unknown register call");
+            const auto code = batch->stack_words[index];
+            const auto payload = ilemu_a32_payload_words(code, records[batch->required_r0 ? 3 : 2]);
+            if (code >= 9 && !payload)
+                protocol_error("invalid uniform vector count");
+            const auto stride = 5U + payload;
+            if (records.size() < stride)
+                protocol_error("truncated register arguments");
+            batch->calls[i].index = index;
+            std::copy_n(records.data() + 1, stride - 1, batch->calls[i].arguments);
+            records = records.subspan(stride);
         }
+        if (!records.empty())
+            protocol_error("excess register arguments");
+        if (outcome.result.reason == ILEMU_A32_JOURNAL_FULL && n != batch->calls.size())
+            protocol_error("short full register journal");
         batch->completed = n;
     } else {
         const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
@@ -1303,7 +1355,11 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         if (inline_count != previous_count + outcome.dirty_count)
             protocol_error("returned an invalid inline dirty page count");
 
-        auto pages = std::span(inline_pages_).first(inline_count);
+        if (inline_count > inline_capacity_) {
+            inline_pages_ = std::make_unique_for_overwrite<InlinePage[]>(inline_count);
+            inline_capacity_ = inline_count;
+        }
+        auto pages = std::span(inline_pages_.get(), inline_count);
         receive_bytes(std::as_writable_bytes(pages), deadline);
         for (std::size_t i = 0; i < inline_count; ++i) {
             const auto expected = i < previous_count ? inline_request->previous_pages[i]
@@ -1430,7 +1486,10 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
         // Once the frame length is known, read larger remaining bodies
         // straight into the caller's buffer. Keep read-ahead for short
         // headers/bodies and for multiple small pipelined replies.
-        const bool direct = bytes.size() >= receive_buffer_.size();
+        constexpr std::size_t stream_window = ILEMU_A32_PAGE_SIZE + sizeof(IlemuA32Header);
+        const bool direct = bytes.size() >= stream_window;
+        if (!direct && receive_buffer_.size() < stream_window)
+            receive_buffer_.resize(stream_window);
         const auto destination = direct ? bytes : std::span(receive_buffer_);
         const auto count = read_response(destination, deadline);
         if (count > 0) {

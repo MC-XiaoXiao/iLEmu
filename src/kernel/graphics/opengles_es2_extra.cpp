@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "graphics/frame_work_counters.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/userland_hle.hpp"
@@ -279,6 +280,11 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
         if (count != 1 || transpose || call.words.size() != offset + components)
             return set_gl_error(call.processor, gl::invalid_value);
         words = call.words.subspan(offset);
+    } else if (vector && !call.live->uniform_payload().empty()) {
+        ++frame_work.uniforms;
+        words = call.live->uniform_payload();
+        if (count > (matrix ? 1U : 4U) || transpose || words.size() != count * components)
+            return set_gl_error(call.processor, gl::invalid_value);
     } else if (vector) {
         const auto address = call.argument(input);
         const auto size = count * components;
@@ -529,25 +535,31 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
             set_current_uniform(call, scalar, columns, rows, vector);
         };
     };
-    add("_glUniform1f", setter(Scalar::Float, 1, false));
-    add("_glUniform2f", setter(Scalar::Float, 2, false));
-    add("_glUniform3f", setter(Scalar::Float, 3, false));
-    add("_glUniform4f", setter(Scalar::Float, 4, false));
-    add("_glUniform1i", setter(Scalar::Int, 1, false));
-    add("_glUniform2i", setter(Scalar::Int, 2, false));
-    add("_glUniform3i", setter(Scalar::Int, 3, false));
-    add("_glUniform4i", setter(Scalar::Int, 4, false));
-    add("_glUniform1fv", setter(Scalar::Float, 1, true));
-    add("_glUniform2fv", setter(Scalar::Float, 2, true));
-    add("_glUniform3fv", setter(Scalar::Float, 3, true));
-    add("_glUniform4fv", setter(Scalar::Float, 4, true));
+    using Abi = UserlandHleRegistry::StateAbi;
+    const auto scalar_uniform = [&registry](std::string symbol,
+                                    UserlandHleRegistry::Handler handler, Abi abi) {
+        registry.register_state_function("/OpenGLES.framework/OpenGLES",
+            std::move(symbol), std::move(handler), abi);
+    };
+    scalar_uniform("_glUniform1f", setter(Scalar::Float, 1, false), Abi::ContextFirst);
+    scalar_uniform("_glUniform2f", setter(Scalar::Float, 2, false), Abi::ContextFirst);
+    scalar_uniform("_glUniform3f", setter(Scalar::Float, 3, false), Abi::Words4);
+    scalar_uniform("_glUniform4f", setter(Scalar::Float, 4, false), Abi::Words5);
+    scalar_uniform("_glUniform1i", setter(Scalar::Int, 1, false), Abi::ContextFirst);
+    scalar_uniform("_glUniform2i", setter(Scalar::Int, 2, false), Abi::ContextFirst);
+    scalar_uniform("_glUniform3i", setter(Scalar::Int, 3, false), Abi::Words4);
+    scalar_uniform("_glUniform4i", setter(Scalar::Int, 4, false), Abi::Words5);
+    scalar_uniform("_glUniform1fv", setter(Scalar::Float, 1, true), Abi::Vector1);
+    scalar_uniform("_glUniform2fv", setter(Scalar::Float, 2, true), Abi::Vector2);
+    scalar_uniform("_glUniform3fv", setter(Scalar::Float, 3, true), Abi::Vector3);
+    scalar_uniform("_glUniform4fv", setter(Scalar::Float, 4, true), Abi::Vector4);
     add("_glUniform1iv", setter(Scalar::Int, 1, true));
     add("_glUniform2iv", setter(Scalar::Int, 2, true));
     add("_glUniform3iv", setter(Scalar::Int, 3, true));
     add("_glUniform4iv", setter(Scalar::Int, 4, true));
     add("_glUniformMatrix2fv", setter(Scalar::Float, 2, true, 2));
     add("_glUniformMatrix3fv", setter(Scalar::Float, 3, true, 3));
-    add("_glUniformMatrix4fv", setter(Scalar::Float, 4, true, 4));
+    scalar_uniform("_glUniformMatrix4fv", setter(Scalar::Float, 4, true, 4), Abi::Matrix4);
 
     add("_glMapBuffer", [this](UserlandHleCall& call) { map_buffer(call); });
     add("_glGetBufferSubData", [this](UserlandHleCall& call) {

@@ -744,6 +744,8 @@ public:
         std::optional<std::size_t> preceding_receiver;
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
+        using Pulse = KernelSharedState::IOKitDisplayVSync::Pulse;
+        Pulse pending_pulse {};
         // NotifyFunc has begun but SwapEnd has not retired its sequence.
         struct Inflight {
             std::size_t processor;
@@ -751,10 +753,12 @@ public:
             std::uint32_t connection, thread_object;
             std::uint64_t image_epoch;
             std::chrono::steady_clock::time_point started;
+            Pulse pulse {};
             bool operator==(const Inflight&) const = default;
         };
         boost::container::small_vector<Inflight, 1> inflight;
         bool callback_pending { };
+        std::optional<std::chrono::steady_clock::time_point> queued_at;
     };
     // Read the related host scheduling hints under one ownership boundary.
     // Reuse only until Guest execution or event delivery can change them.
@@ -1189,6 +1193,7 @@ private:
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
+    [[nodiscard]] bool subscribe_workqueue_sources_locked();
     [[nodiscard]] bool workqueue_poll_clean_locked() const;
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
@@ -1230,10 +1235,16 @@ private:
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
     using VisitedDescriptors = boost::container::flat_set<std::uint32_t>;
     HostSocketRequests workqueue_socket_requests_;
-    VisitedDescriptors workqueue_visited_, workqueue_observed_buckets_;
+    VisitedDescriptors workqueue_visited_;
     std::vector<std::uint32_t> workqueue_qos_buckets_;
-    boost::container::flat_map<std::uint32_t, std::optional<std::int32_t>>
-        workqueue_overrides_;
+    // Close, dup, transfer and BSD dispatch advance the descriptor epoch.
+    struct DescriptorInterest {
+        std::uint64_t generation {};
+        std::uint32_t fd {};
+        std::uint8_t sources {};
+        IoObjectGeneration::Mask objects;
+    };
+    mutable std::array<DescriptorInterest, 4> descriptor_interests_ {};
     void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
         HostSocketRequests& requests, VisitedDescriptors& visited) const;
     [[nodiscard]] HostSocketRequests host_readiness_requests(
@@ -1341,6 +1352,9 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> ready_mach_kevent_name(
         const KeventRegistration& registration,
         MachMessageQos* message_qos = nullptr) const;
+    // The caller owns mach_mutex and has already rejected a cached negative.
+    [[nodiscard]] std::optional<std::uint32_t> probe_mach_kevent_locked(
+        const KeventRegistration& registration, MachMessageQos* message_qos) const;
     struct KeventSourceState {
         bool ready { };
         std::uint32_t filter_flags { };
@@ -1486,7 +1500,7 @@ private:
     struct WorkqueueMachPollCache {
         std::uint64_t generation { };
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
-        std::size_t mach_count { };
+        bool nested_mach { };
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };
@@ -1496,8 +1510,11 @@ private:
             std::chrono::steady_clock::time_point::max() };
         const KeventRegistration* registrations { };
         std::size_t registration_count { };
-        boost::container::small_vector<std::size_t, 16> other_indices;
     };
+    // Indices are valid only with the corresponding negative observation.
+    // Keep their storage across invalidations, including zero-capacity probes.
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_mach_indices_;
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_other_indices_;
     mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
     std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>

@@ -11,11 +11,21 @@
 #include "foundation/file_page_transform.hpp"
 #include "foundation/memory_permission.hpp"
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <optional>
+#include <algorithm>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -139,15 +149,121 @@ namespace {
         return invalid_argument;
     }
 
+#if defined(__linux__)
+    struct ReadOnlyWindow {
+        int descriptor = -1;
+        void* mapping = MAP_FAILED;
+        std::size_t size = 0;
+
+        ~ReadOnlyWindow()
+        {
+            if (mapping != MAP_FAILED)
+                munmap(mapping, size);
+            if (descriptor >= 0)
+                close(descriptor);
+        }
+
+        bool create(const ImmutableFileView& view, std::span<const std::byte> bytes)
+        {
+            // Android app domains may neither chmod nor reopen a memfd.
+            // Use the private generation cache, never the guest file. Pin
+            // the same inode read-only and unlink before publishing bytes.
+            auto path = (view.backing_path().parent_path() / "ilemu-slide-v2-XXXXXX").string();
+            const int writer = mkostemp(path.data(), O_CLOEXEC);
+            if (writer < 0)
+                return false;
+            descriptor = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat source {}, target {};
+            size = bytes.size();
+            const bool ready = unlink(path.c_str()) == 0 && descriptor >= 0 &&
+                fstat(writer, &source) == 0 && fstat(descriptor, &target) == 0 &&
+                source.st_dev == target.st_dev && source.st_ino == target.st_ino &&
+                !source.st_nlink && fchmod(writer, 0400) == 0 &&
+                write(writer, bytes.data(), size) == static_cast<ssize_t>(size);
+            close(writer);
+            if (!ready)
+                return false;
+            mapping = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, descriptor, 0);
+            return mapping != MAP_FAILED;
+        }
+    };
+#endif
+
     class SharedRegionSlideV2 final : public FilePageTransform {
     public:
         SharedRegionSlideV2(std::vector<std::byte> metadata, SlideInfo info,
-            std::uint64_t file_offset, std::uint32_t slide)
+            std::uint64_t file_offset, std::uint32_t slide,
+            std::shared_ptr<const ImmutableFileView> view)
             : metadata_ { std::move(metadata) }
             , info_ { info }
             , file_offset_ { file_offset }
             , slide_ { slide }
+            , view_ { std::move(view) }
+            , relocated_(view_ ? info.page_starts_count : 0)
         {
+        }
+
+        Window read_window(const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+#if defined(__linux__)
+            constexpr auto page_size = AddressSpace::page_size;
+            constexpr unsigned pages = 64;
+            if (&view != view_.get() || offset < file_offset_ ||
+                offset % page_size || file_offset_ % page_size)
+                return {};
+            const auto index = (offset - file_offset_) / page_size;
+            if (index >= relocated_.size())
+                return {};
+            const auto first = index - index % pages;
+            const auto count = std::min<std::size_t>(pages, relocated_.size() - first);
+            const auto start = file_offset_ + first * page_size;
+            std::lock_guard lock { mutex_ };
+            if (windows_.empty())
+                windows_.resize((relocated_.size() + pages - 1) / pages);
+            auto& window = windows_[first / pages];
+            if (!window) {
+                // Publish only after every chain has validated. A malformed
+                // neighbour or an unavailable cache file falls back to page faults.
+                window.emplace();
+                const auto source = view.range(start, count * page_size);
+                if (source.size() != count * page_size)
+                    return {};
+                std::vector<std::byte> bytes(source.begin(), source.end());
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto entry = table_entry(metadata_,
+                        info_.page_starts_offset + static_cast<std::uint32_t>(first + i) * 2U);
+                    if (entry != no_rebase && decode_page(metadata_,
+                            std::span { bytes }.subspan(i * page_size, page_size),
+                            entry, info_, slide_))
+                        return {};
+                }
+                auto backing = std::make_shared<ReadOnlyWindow>();
+                if (backing->create(view, bytes))
+                    *window = std::move(backing);
+            }
+            if (*window)
+                return { { *window, static_cast<const std::byte*>((*window)->mapping) },
+                    start, static_cast<std::uint32_t>((*window)->size), (*window)->descriptor };
+#endif
+            return {};
+        }
+
+        bool matches(std::span<const std::byte> metadata) const override
+        {
+            return std::ranges::equal(metadata_, metadata);
+        }
+
+        std::shared_ptr<GuestPageBacking> try_resident_page(
+            const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+            if (&view != view_.get() || offset < file_offset_ ||
+                offset % AddressSpace::page_size)
+                return {};
+            const auto page = (offset - file_offset_) / AddressSpace::page_size;
+            if (page >= relocated_.size())
+                return {};
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            return lock ? relocated_[page].lock() : nullptr;
         }
 
         std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
@@ -167,7 +283,12 @@ namespace {
             auto bytes = source->copy_bytes();
             if (decode_page(metadata_, bytes, entry, info_, slide_) != 0U)
                 return { };
-            return cache.intern_immutable_page(bytes);
+            auto result = cache.intern_immutable_page(bytes);
+            if (view_ && source->bytes().data() == view_->range(file_offset, bytes.size()).data()) {
+                std::lock_guard lock { mutex_ };
+                relocated_[page] = result;
+            }
+            return result;
         }
 
     private:
@@ -175,13 +296,20 @@ namespace {
         SlideInfo info_;
         std::uint64_t file_offset_;
         std::uint32_t slide_;
+        std::shared_ptr<const ImmutableFileView> view_;
+#if defined(__linux__)
+        mutable std::vector<std::optional<std::shared_ptr<ReadOnlyWindow>>> windows_;
+#endif
+        mutable std::mutex mutex_;
+        mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
     };
 } // namespace
 
 std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     const AddressSpace& memory, std::uint32_t mapping_size,
     std::uint64_t file_offset, std::uint32_t slide,
-    std::uint32_t slide_info_address, std::uint32_t slide_info_size)
+    std::uint32_t slide_info_address, std::uint32_t slide_info_size,
+    std::shared_ptr<const ImmutableFileView> view)
 {
     if (mapping_size == 0U)
         return { };
@@ -193,6 +321,6 @@ std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     if (!metadata)
         return { };
     return std::make_shared<SharedRegionSlideV2>(
-        std::move(*metadata), *info, file_offset, slide);
+        std::move(*metadata), *info, file_offset, slide, std::move(view));
 }
 } // namespace ilemu

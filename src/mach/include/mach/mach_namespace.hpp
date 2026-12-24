@@ -69,6 +69,9 @@ struct NamedEntry {
 // KernelSharedState::mach_mutex.
 class MachNamespaceTable {
 public:
+    MachNamespaceTable() = default;
+    MachNamespaceTable(const MachNamespaceTable&) = delete;
+    MachNamespaceTable& operator=(const MachNamespaceTable&) = delete;
     void create_task(TaskId task);
     void destroy_task(TaskId task);
 
@@ -141,6 +144,14 @@ private:
     [[nodiscard]] static bool valid_name(MachName name);
     void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
+    // Serialized by mach_mutex. Rehash preserves element addresses. Never
+    // cache an entry or strip generation bits from a task-local name.
+    struct SpaceHint {
+        TaskId task {};
+        const Space* space {};
+    };
+    mutable std::array<SpaceHint, 64> hints_ {};
+    const Space* find_space(TaskId task) const;
     std::unordered_map<TaskId, Space> spaces_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;

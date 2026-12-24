@@ -791,10 +791,9 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 KernelSharedState::ApplicationSuspensionReason::Lock,
                 scene_coordinator_.get(), 0U);
         });
-    // Each task retains its own handlers. Release vector growth slack once
-    // the JIT bridges have all been registered, before installing any image.
-    if (routine_policy == UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration)
-        userland_hle_.compact_registrations();
+    // Each task retains its own handlers. Release vector growth slack on
+    // both backends once registration is complete, before installing images.
+    userland_hle_.compact_registrations();
     thread_ports_.emplace(0, process_.thread_port);
     if (!parent) {
         if (!mach_task_identity::initialize_root(*shared_state_, process_)) {
@@ -1616,7 +1615,11 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
         const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
         const auto source = *source_file;
-        for (const auto& image : *images) {
+        const auto installation = userland_hle_.prepare_installation(*cache,
+            source_file_index, mapping_address, mapping_size, file_offset, architecture);
+        const auto count = installation ? installation->actions.size() : images->size();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& image = (*images)[installation ? installation->actions[i] : i];
             const auto profile_relevant =
                 image.path.ends_with(graphics_services_image) ||
                 image.path.ends_with(quartz_core_image) ||
@@ -2566,8 +2569,21 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
         if (!workqueue_poll_clean_locked()) {
             // An active bucket or unresolved knote may have no reusable
             // negative probe. Preserve its sources and all sibling links.
-            interest |= EventPollGate::Mach;
-            interest |= descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
+            if (!subscribe_workqueue_sources_locked())
+                interest |= EventPollGate::Mach;
+            // A Mach enqueue invalidates readiness, but does not change
+            // which descriptors the queue observes. Keep the Mach wake
+            // and bounded retry even when reusing the descriptor mask.
+            const auto& cache = workqueue_mach_poll_cache_;
+            const auto workqueue_entry = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+            if (cache && cache->local_generation == workqueue_observation_generation_ &&
+                workqueue_entry != kqueues_.end() && cache->registrations == workqueue_entry->second.data() &&
+                cache->registration_count == workqueue_entry->second.size()) {
+                interest |= cache->interest;
+                objects.merge(cache->io_objects);
+            } else {
+                interest |= descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
+            }
             probe_after(std::chrono::milliseconds { 3 });
             if (const auto timer = workqueue_kevent_deadline())
                 next = std::min(next, *timer);
@@ -2709,8 +2725,9 @@ void CompatibilityKernel::poll_candidates_locked(
         (!workqueue || workqueue->local_generation != workqueue_observation_generation_) &&
         kqueues_.contains(darwin::kqueue::workqueue_descriptor);
     if (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due || rebuild_workqueue ||
-        pending_event_poll_mach_generation_ != mach_generation ||
-        pending_event_poll_io_generation_ != io_generation) {
+        pending_event_poll_io_generation_ != io_generation ||
+        (pending_event_poll_mach_generation_ != mach_generation &&
+            (!indexed || !workqueue_poll_clean_locked()))) {
         const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
         const auto io_changed =
             pending_event_poll_io_generation_ != io_generation;
@@ -3047,7 +3064,7 @@ bool CompatibilityKernel::workqueue_poll_clean_locked() const
         cache && cache->registrations == queue->second.data() &&
         cache->registration_count == queue->second.size() &&
         (poll_gate_.attached() ? cache->local_generation == workqueue_observation_generation_
-                               : cache->other_indices.empty()) &&
+                               : workqueue_other_indices_.empty()) &&
         !shared_state_->mach_queue_generation.dirty_since(
             workqueue_mach_subscription_, cache->generation);
 }
@@ -3304,6 +3321,14 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     IoObjectGeneration::Mask& objects) const
 {
     using namespace darwin::kqueue;
+    auto& slot = descriptor_interests_[fd % descriptor_interests_.size()];
+    if (slot.generation == host_poll_descriptor_generation_ && slot.fd == fd) {
+        objects.merge(slot.objects);
+        return slot.sources;
+    }
+    // Accumulate only this root's dependencies, even for select/poll callers
+    // which already have dependencies from earlier descriptors.
+    IoObjectGeneration::Mask dependencies;
     // Only computed when installing a negative observation. Visit nested
     // queues iteratively so cyclic descriptor graphs cannot grow the stack.
     DescriptorPollVisited visited;
@@ -3315,12 +3340,12 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
         const auto queue = kqueues_.find(current);
         if (queue == kqueues_.end()) {
             if (const auto object = socket_io_object_locked(current)) {
-                IoObjectGeneration::add_dependency(objects, object);
+                IoObjectGeneration::add_dependency(dependencies, object);
                 // A pre-connect alias shares terminal state, but not the pair.
                 if (const auto options = socket_options_.find(current);
                     options != socket_options_.end() && options->second->unix_io_object_id &&
                     options->second->unix_io_object_id != object)
-                    IoObjectGeneration::add_dependency(objects, options->second->unix_io_object_id);
+                    IoObjectGeneration::add_dependency(dependencies, options->second->unix_io_object_id);
             } else if (fsevent_descriptors_.contains(current))
                 interest |= EventPollGate::Fsevents;
             else if (const auto dup = duplicated_descriptors_.find(current);
@@ -3346,7 +3371,7 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
                 if (fsevent_descriptors_.contains(ident))
                     interest |= EventPollGate::Fsevents;
                 else if (event.vnode_watch && event.vnode_watch->io_object_id())
-                    IoObjectGeneration::add_dependency(objects, event.vnode_watch->io_object_id());
+                    IoObjectGeneration::add_dependency(dependencies, event.vnode_watch->io_object_id());
                 else
                     interest |= EventPollGate::Vnode;
                 break;
@@ -3363,6 +3388,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
             }
         }
     }
+    objects.merge(dependencies);
+    slot = { host_poll_descriptor_generation_, fd, interest, dependencies };
     return interest;
 }
 
@@ -4937,7 +4964,7 @@ void CompatibilityKernel::set_panel_cadence(
         // registrations share that edge. Only subsequent intervals change.
         const bool active = !state.iokit_display_vsync_deadlines.empty();
         if (active && period != state.display_period_ns)
-            kernel_iokit::display::deliver_due_vsync_locked(state, now);
+            kernel_iokit::display::deliver_due_vsync_locked(state, now, display_content_owner_process_id());
         // An unchanged period can still drift against the physical display.
         // Expiring the sample stops phase correction without moving a pulse.
         state.panel_phase = anchor ? std::optional { anchor % period } : std::nullopt;
@@ -4993,7 +5020,9 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
             shared_state_->note_kernel_event_transition();
         deliver_due_clock_alarms_locked(*shared_state_, deadline);
         kernel_iokit::display::deliver_due_vsync_locked(
-            *shared_state_, deadline);
+            *shared_state_, deadline, shared_state_->iokit_display_vsync_deadlines.empty() ||
+                shared_state_->iokit_display_vsync_deadlines.begin()->first > deadline
+                ? 0U : display_content_owner_process_id());
     }
     service_time_dependent_devices(deadline);
 }
@@ -5065,7 +5094,9 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
         // primary runtime: a registered VSYNC deadline must materialize its
         // notification in the owning runtime's Mach queue.
         kernel_iokit::display::deliver_due_vsync_locked(
-            *shared_state_, deadline);
+            *shared_state_, deadline, shared_state_->iokit_display_vsync_deadlines.empty() ||
+                shared_state_->iokit_display_vsync_deadlines.begin()->first > deadline
+                ? 0U : display_content_owner_process_id());
     }
     kernel_iokit::camera::service_due_captures(
         *shared_state_, process_.pid, memory_, *surface_store_, deadline);
@@ -5448,12 +5479,11 @@ void CompatibilityKernel::prepare_thread_entry(const Cpu& cpu,
     if (now < 0 || origin->host_ns > static_cast<std::uint64_t>(now))
         return;
     view.boot_host_ns = origin->host_ns - origin->value_ns;
-    if (shared_state_->darwin_version < DarwinGeneration::Ios10) {
-        const auto wall = shared_state_->clock.wall_time_origin();
-        if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
-            view.register_timeofday = 1;
-            view.wall_offset_ns = wall->value_ns - origin->value_ns;
-        }
+    const auto wall = shared_state_->clock.wall_time_origin();
+    if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
+        view.register_timeofday = shared_state_->darwin_version < DarwinGeneration::Ios10
+            ? ILEMU_TIMEOFDAY_REGISTERS : ILEMU_TIMEOFDAY_COPYOUT;
+        view.wall_offset_ns = wall->value_ns - origin->value_ns;
     }
 }
 
