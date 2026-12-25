@@ -124,6 +124,10 @@ public:
     // Mach receives publish a targeted completion and clock waits have
     // indexed deadlines. Other sources still require periodic readiness tests.
     [[nodiscard]] Arm64WaitSources wait_sources() const;
+    [[nodiscard]] std::uint64_t wait_summary_revision() const { return wait_summary_revision_; }
+    [[nodiscard]] bool has_pending_workitems() const { return pthread_runtime_.has_pending_workitems(); }
+    void collect_ready_threads(std::uint64_t now, Arm64WakeMask mask,
+        std::vector<Arm64ThreadWake>& ready);
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
         std::uint64_t now, Arm64WakeMask mask = Arm64WakeMask::All);
@@ -208,9 +212,20 @@ private:
     mutable std::optional<std::uint64_t> cached_deadline_;
     [[nodiscard]] std::optional<std::uint64_t> compute_wait_deadline() const;
     mutable bool deadline_dirty_ = true;
-    void invalidate_wait_summary()
+    mutable std::uint64_t wait_summary_revision_ = 1;
+    void invalidate_wait_sources() const
     {
+        ++wait_summary_revision_;
         cached_sources_.reset();
+    }
+    void invalidate_wait_deadline() const
+    {
+        ++wait_summary_revision_;
+        deadline_dirty_ = true;
+    }
+    void invalidate_wait_summary() const
+    {
+        invalidate_wait_sources();
         deadline_dirty_ = true;
     }
 

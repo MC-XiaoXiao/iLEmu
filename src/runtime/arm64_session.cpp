@@ -241,6 +241,7 @@ namespace {
         Cpu64 cpu;
         Arm64ThreadContexts threads;
         Arm64GlesBridge gles;
+        std::uint64_t observed_wait_revision {};
         std::unique_ptr<UserlandHleRegistry64> public_api;
         std::set<std::pair<PublicStateReadSource, std::string_view>>
             public_read_sources;
@@ -296,7 +297,7 @@ namespace {
         void run();
 
     private:
-        void execute_slice(const XnuScheduledSlice& slice,
+        std::chrono::steady_clock::time_point execute_slice(const XnuScheduledSlice& slice,
             std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start);
         void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
         void release_vfork_caller(Arm64Process& child);
@@ -313,7 +314,7 @@ namespace {
         void synchronize_realtime_scheduler(std::uint64_t now);
         bool service_next_idle_deadline();
         [[nodiscard]] bool has_pending_task_wakes() const;
-        void wake_threads(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+        bool wake_threads(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
             bool coalesce = false,
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
@@ -377,6 +378,7 @@ namespace {
         std::uint64_t host_idle_fraction_ { };
         std::optional<std::chrono::steady_clock::time_point> next_wait_poll_;
         Arm64WaitIndex waits_;
+        std::vector<Arm64ThreadWake> wake_buffer_;
         std::chrono::steady_clock::time_point next_wait_refresh_ {};
         std::chrono::steady_clock::time_point next_input_ {};
         std::chrono::steady_clock::time_point next_control_ {};
@@ -580,7 +582,7 @@ namespace {
             pending_task_wakes_->pending.load(std::memory_order_acquire);
     }
 
-    void Arm64Session::wake_threads(std::chrono::steady_clock::time_point now, bool coalesce,
+    bool Arm64Session::wake_threads(std::chrono::steady_clock::time_point now, bool coalesce,
         std::optional<XnuThreadId> preferred)
     {
         // The scheduler timestamp can precede advance_device_time(). Start
@@ -626,50 +628,53 @@ namespace {
                 });
             }
         }
-        if (!realtime_pacer_ || now >= next_device_ || !coalesce) {
-            {
-                std::lock_guard lock { shared_->mach_mutex };
-                mach_timer::deliver_due_locked(
-                    *shared_, device_now, output_);
-                deliver_due_clock_alarms_locked(*shared_, device_now);
-                kernel_iokit::display::deliver_due_vsync_locked(*shared_, device_now);
-                kernel_iokit::display::deliver_due_arm64_swap_waits_locked(
-                    *shared_, device_now);
-                kernel_iokit::hid::deliver_arm64_ambient_light_locked(
-                    *shared_, timestamp,
-                    [&](std::uint32_t pid) -> AddressSpace64* {
-                        const auto process = processes_.find(pid);
-                        return process == processes_.end()
-                                   ? nullptr
-                                   : process->second->memory.get();
-                    });
-                update_vm_pressure_locked(scheduler_now);
-                if (realtime_pacer_) {
-                    next_device_ = now + fallback_poll_interval;
-                    const auto consider = [&](std::optional<std::uint64_t> deadline) {
-                        if (deadline)
-                            next_device_ = std::min(next_device_,
-                                realtime_pacer_->host_deadline_for(*deadline));
-                    };
-                    consider(shared_->mach_timer_deadlines.next_deadline());
-                    consider(next_clock_alarm_deadline_locked(*shared_));
-                    if (!shared_->iokit_display_vsync_deadlines.empty())
-                        consider(shared_->iokit_display_vsync_deadlines.begin()->first);
-                    consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(*shared_));
-                    consider(shared_->ambient_light_input.next_deadline());
-                }
-            }
+        const bool deliver = !realtime_pacer_ || now >= next_device_ || !coalesce;
+        // Publish socket events before the readiness snapshot, outside the IPC lock.
+        if (deliver)
             kernel_network::deliver_due_arm64_wifi_scan(*shared_, device_now);
+        std::unique_lock lock { shared_->mach_mutex, std::defer_lock };
+        if (deliver) {
+            lock.lock();
+            mach_timer::deliver_due_locked(
+                *shared_, device_now, output_);
+            deliver_due_clock_alarms_locked(*shared_, device_now);
+            kernel_iokit::display::deliver_due_vsync_locked(*shared_, device_now);
+            kernel_iokit::display::deliver_due_arm64_swap_waits_locked(
+                *shared_, device_now);
+            kernel_iokit::hid::deliver_arm64_ambient_light_locked(
+                *shared_, timestamp,
+                [&](std::uint32_t pid) -> AddressSpace64* {
+                    const auto process = processes_.find(pid);
+                    return process == processes_.end()
+                               ? nullptr
+                               : process->second->memory.get();
+                });
+            update_vm_pressure_locked(scheduler_now);
+            if (realtime_pacer_) {
+                next_device_ = now + fallback_poll_interval;
+                const auto consider = [&](std::optional<std::uint64_t> deadline) {
+                    if (deadline)
+                        next_device_ = std::min(next_device_,
+                            realtime_pacer_->host_deadline_for(*deadline));
+                };
+                consider(shared_->mach_timer_deadlines.next_deadline());
+                consider(next_clock_alarm_deadline_locked(*shared_));
+                if (!shared_->iokit_display_vsync_deadlines.empty())
+                    consider(shared_->iokit_display_vsync_deadlines.begin()->first);
+                consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(*shared_));
+                consider(shared_->ambient_light_input.next_deadline());
+            }
         }
         // Recovery must include direct-only and unindexed waits. A sweep of
         // sources alone cannot repair a missing registration.
         bool scan_all = !realtime_pacer_ || now >= next_wait_refresh_;
         ready_tasks_.clear();
         const bool targeted = has_pending_task_wakes();
-        const bool snapshot_due = realtime_pacer_ && (scan_all || periodic || !coalesce ||
+        const bool snapshot_due = realtime_pacer_ && (scan_all || periodic || deliver ||
             shared_->mach_queue_generation_snapshot() != waits_.observed.mach);
         if (targeted || snapshot_due) {
-            const std::lock_guard lock { shared_->mach_mutex };
+            if (!lock.owns_lock())
+                lock.lock();
             if (targeted) {
                 targeted_tasks_.clear();
                 scan_all |= pending_task_wakes_->take(targeted_tasks_);
@@ -697,6 +702,8 @@ namespace {
             // Draining the session-owned list requires no IPC lock.
             waits_.collect_registered(ready_tasks_);
         }
+        if (lock.owns_lock())
+            lock.unlock();
         if (scan_all) {
             next_wait_refresh_ = now + std::chrono::milliseconds { 64 };
             for (auto& [pid, process] : processes_)
@@ -732,6 +739,7 @@ namespace {
             if (waits_.host_count || !gles_waiting_tasks_.empty())
                 *next_wait_poll_ = std::min(*next_wait_poll_, now + host_poll_interval);
         }
+        return scan_all || !ready_tasks_.empty();
     }
 
     bool Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
@@ -763,7 +771,8 @@ namespace {
         if (!realtime_pacer_ && (process.gles.has_pending_host_call() || process.gles.has_pipelined_work()) &&
             !poll_host_graphics(pid, process))
             std::erase(gles_waiting_tasks_, pid);
-        for (const auto& wake : process.kernel->collect_ready_threads(timestamp, mask)) {
+        process.kernel->collect_ready_threads(timestamp, mask, wake_buffer_);
+        for (const auto& wake : wake_buffer_) {
             const XnuThreadId thread { pid, wake.slot };
             if (!scheduler_.contains(thread))
                 continue;
@@ -777,9 +786,11 @@ namespace {
             else
                 process.threads.add(*start);
         }
-        if (realtime_pacer_)
+        if (realtime_pacer_) {
             waits_.update(pid, process.kernel->wait_sources(),
                 process.kernel->next_thread_deadline(), Arm64WaitIndex::Update::AfterProbe);
+            process.observed_wait_revision = process.kernel->wait_summary_revision();
+        }
     }
 
     void Arm64Session::clear_cpu_limits(std::uint32_t pid)
@@ -1418,6 +1429,7 @@ namespace {
     {
         file_sync_.abandon(pid);
         waits_.update(pid, {}, std::nullopt);
+        process.observed_wait_revision = process.kernel->wait_summary_revision();
         std::erase(gles_waiting_tasks_, pid);
         auto& kernel = *process.kernel;
         process.gles.flush_shared_publications();
@@ -1483,6 +1495,7 @@ namespace {
             return error;
         file_sync_.abandon(caller.process);
         waits_.update(caller.process, {}, std::nullopt);
+        parent.observed_wait_revision = parent.kernel->wait_summary_revision();
         parent.public_api.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
@@ -1510,7 +1523,7 @@ namespace {
         return 0;
     }
 
-    void Arm64Session::execute_slice(const XnuScheduledSlice& slice,
+    std::chrono::steady_clock::time_point Arm64Session::execute_slice(const XnuScheduledSlice& slice,
         std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start)
     {
         const auto [pid, slot] = slice.thread;
@@ -1561,6 +1574,8 @@ namespace {
         }
         unsigned local_calls = 0;
         unsigned local_gl = 0;
+        bool check_time_next = false;
+        bool gles_dispatched = false;
         bool tried_leaf = false;
         bool first_run = true;
         auto guard_epoch = observed_gles_completion_;
@@ -1627,7 +1642,7 @@ namespace {
                     (svc == 0x80U && arm64_slice_local_syscall(state));
                 if (!eligible)
                     return false;
-                if (!guard((local_calls & 15U) == 0U))
+                if (!guard(std::exchange(check_time_next, false) || (local_calls & 7U) == 0U))
                     return false;
                 if (svc == 0x80U) {
                     const auto number = static_cast<std::int32_t>(state.x[16]);
@@ -1655,9 +1670,12 @@ namespace {
                 }
                 if (svc != Arm64HostGles::gateway_svc)
                     return false;
-                if (!process.gles.dispatch_slice_local(*process.memory, state,
-                        svc, slot, *shared_->arm64_display))
+                const auto local = process.gles.dispatch_slice_local(*process.memory, state,
+                    svc, slot, *shared_->arm64_display, kernel.gpu_denied(), &check_time_next);
+                if (local != Arm64HostGles::SliceLocalResult::Completed) {
+                    gles_dispatched = local == Arm64HostGles::SliceLocalResult::Blocked;
                     return false;
+                }
                 ++local_calls;
                 ++local_gl;
                 return true;
@@ -1684,7 +1702,6 @@ namespace {
         if (arm64_perf) {
             ++arm64_perf->slices;
             arm64_perf->local_gl += local_gl;
-            arm64_perf->samples[static_cast<unsigned>(Arm64Phase::OtherGl)].calls += local_gl;
             arm64_perf->faults += result.fault.has_value();
             if (!result.svc)
                 ++arm64_perf_detail->no_svc;
@@ -1726,7 +1743,7 @@ namespace {
         std::optional<Arm64ForkKind> fork_request;
         std::optional<Arm64ProcessRequest> request;
         std::optional<Arm64ThreadSchedule> schedule_request;
-        if (result.svc && !kernel.exited()) {
+        if (result.svc && !gles_dispatched && !kernel.exited()) {
             const Arm64Timer svc { Arm64Phase::Svc };
             if (!(process.public_api && process.public_api->dispatch(*result.svc, slot, tried_leaf)) &&
                 !process.gles.dispatch(*process.memory, state, *result.svc, pid,
@@ -1767,8 +1784,12 @@ namespace {
                 // publish completions through the target list or IPC journal.
                 // BSD calls can also change another thread's descriptors.
                 if (realtime_pacer_ && !kernel.exited() &&
-                    (thread_blocked || thread_exited || number >= 0))
+                    (thread_blocked || thread_exited ||
+                        process.observed_wait_revision != kernel.wait_summary_revision() ||
+                        kernel.has_pending_workitems())) {
                     waits_.update(pid, kernel.wait_sources(), kernel.next_thread_deadline());
+                    process.observed_wait_revision = kernel.wait_summary_revision();
+                }
             }
         }
         const auto terminate = thread_exited || kernel.exited();
@@ -1799,7 +1820,7 @@ namespace {
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
         if (realtime_pacer_ && (completion == XnuSliceCompletion::HostAwait ||
-                (result.svc == Arm64HostGles::gateway_svc && process.gles.has_pipelined_work()))) {
+                ((result.svc == Arm64HostGles::gateway_svc || local_gl != 0) && process.gles.has_pipelined_work()))) {
             // Keep the same task order as a full scan when several calls finish.
             const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
             const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
@@ -1833,7 +1854,7 @@ namespace {
             ledger->second.charged += consumed;
         }
         if (progress.shutdown)
-            return;
+            return round_start;
         if (const auto signal = kernel.take_process_signal()) {
             for (const auto target : signal->targets) {
                 const auto recipient = processes_.find(target);
@@ -1869,7 +1890,11 @@ namespace {
             if (pid != initial_pid)
                 progress.active = nullptr;
         }
-        wake_threads(std::chrono::steady_clock::now(), true, progress.preferred);
+        const auto now = std::chrono::steady_clock::now();
+        const bool swept = wake_threads(now, true, progress.preferred);
+        if (!realtime_pacer_)
+            return {};
+        return swept ? std::chrono::steady_clock::now() : now;
     }
 
     void Arm64Session::run()
@@ -1898,13 +1923,17 @@ namespace {
                    !progress.shutdown && !host_.stop_requested() &&
                    !root.kernel->exited();
         };
+        const auto sample_round = [&] {
+            return realtime_pacer_ ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point {};
+        };
+        auto next_round = sample_round();
         while (should_run()) {
             // A command can start or destroy the window. Keep all timing
             // scopes outside the control handler's lifetime.
-            const auto round_start = realtime_pacer_ ? std::chrono::steady_clock::now()
-                                                     : std::chrono::steady_clock::time_point {};
-            for (const auto& command : poll_input(round_start)) {
+            for (const auto& command : poll_input(next_round)) {
                 control_command(command);
+                next_round = sample_round();
                 if (control_quit_)
                     break;
             }
@@ -1917,17 +1946,16 @@ namespace {
                 std::exchange(progress.preferred, std::nullopt), remaining,
                 arm64_run_quantum(realtime_pacer_.has_value()));
             if (slices.empty()) {
-                if (!realtime_pacer_ && scheduler_.host_await_count() &&
-                    wait_for_host_input())
+                if ((!realtime_pacer_ && scheduler_.host_await_count() && wait_for_host_input()) ||
+                    service_next_idle_deadline() || wait_for_host_input()) {
+                    next_round = sample_round();
                     continue;
-                if (service_next_idle_deadline())
-                    continue;
-                if (wait_for_host_input())
-                    continue;
+                }
                 threads_exhausted = true;
                 break;
             }
 
+            const auto round_start = next_round;
             const auto origin = execution_clock_;
             progress.continued_lanes.clear();
             for (const auto& slice : slices) {
@@ -1942,7 +1970,7 @@ namespace {
                         continue;
                     }
                 }
-                execute_slice(slice, origin, progress, round_start);
+                next_round = execute_slice(slice, origin, progress, round_start);
             }
         }
 

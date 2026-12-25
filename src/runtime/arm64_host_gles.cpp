@@ -332,28 +332,131 @@ Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
     return row;
 }
 
-bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
-    std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources& display)
+bool Arm64HostGles::needs_gpu(Gl operation)
+{
+    return operation == Gl::Clear ||
+        operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
+        operation == Gl::Finish || operation == Gl::ReadPixels ||
+        operation == Gl::DrawArrays || operation == Gl::DrawElements ||
+        operation == Gl::TexImage2D || operation == Gl::TexSubImage2D ||
+        operation == Gl::FenceSync || operation == Gl::WaitSync ||
+        operation == Gl::FinishObjectApple;
+}
+
+Arm64Phase Arm64HostGles::gl_phase(Gl operation)
+{
+    switch (operation) {
+    case Gl::DrawArrays:
+    case Gl::DrawElements: return Arm64Phase::Draw;
+    case Gl::ReadPixels:
+    case Gl::ClientWaitSync: return Arm64Phase::Readback;
+    case Gl::TexSubImage2D:
+    case Gl::TexImage2D: return Arm64Phase::Upload;
+    case Gl::CompileShader:
+    case Gl::LinkProgram: return Arm64Phase::Compile;
+    case Gl::Flush:
+    case Gl::Finish:
+    case Gl::FinishObjectApple: return Arm64Phase::Flush;
+    default: return Arm64Phase::OtherGl;
+    }
+}
+
+bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
+    Context& current, Gl operation, std::uint32_t thread, Arm64DisplayResources& display)
+{
+    try {
+        // Clear and draw check at the actual CPU fallback or
+        // sampling boundary so native packets can keep queuing.
+        if (current.server_wait && (operation == Gl::TexImage2D ||
+                operation == Gl::TexSubImage2D || operation == Gl::ReadPixels ||
+                operation == Gl::DeleteTextures || operation == Gl::DeleteRenderbuffers ||
+                operation == Gl::RenderbufferStorage || operation == Gl::FinishObjectApple ||
+                operation == Gl::Finish) &&
+            wait_before_cpu_access(current, thread)) {
+            return true;
+        }
+        auto& group = sharegroups_.at(current.sharegroup);
+        if (operation == Gl::TexSubImage2D && static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::texture_2d &&
+            static_cast<std::uint32_t>(cpu.x[2]) == 0) {
+            const auto& texture = current.bindings()[0];
+            if (texture && texture->storage) {
+                const auto reader = texture->storage->last_sample.lock();
+                if (reader && !reader->ready()) {
+                    wait_for_program(thread, current, [reader] { return reader->ready(); });
+                    host_call_->blocked_on = reader;
+                    return true;
+                }
+            }
+        }
+        if (!group.pending_private_draws.empty()) {
+            reap_private(group);
+            if (!group.pending_private_draws.empty() &&
+                needs_private_barrier(memory, cpu, current, group, operation) &&
+                settle_pending_private_draw(group, current, thread, operation == Gl::GetError)) {
+                if (arm64_perf_detail && (operation == Gl::DrawArrays || operation == Gl::DrawElements))
+                    ++arm64_perf_detail->draw_producer_waits;
+                return true;
+            }
+        }
+        // Flush queues native submission below. Only observers wait
+        // for the preceding FIFO work and consume its errors.
+        if ((operation == Gl::Flush || operation == Gl::GetError) &&
+            settle_pending_deferred_flush(current, thread, operation == Gl::GetError)) {
+            return true;
+        }
+        if (operation == Gl::Finish && !publish_context(current))
+            record_gpu_failure(current);
+        if ((operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) ||
+            operation == Gl::WaitSync || operation == Gl::Finish) {
+            const bool parked = sync_gles(memory, cpu, current, operation, thread);
+            return parked;
+        }
+        const auto query = static_cast<std::uint32_t>(cpu.x[1]);
+        const bool queries_program_support =
+            (operation == Gl::GetString && query == shading_language_version) ||
+            (operation == Gl::GetIntegerv && queries_program_limits(query));
+        if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
+                operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
+            initialize_programs(current, thread)) {
+            return true;
+        }
+        gl(memory, cpu, current, operation, thread, display);
+        if (host_call_ && host_call_->retry_instruction) {
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        set_error(current, gles_abi::out_of_memory);
+    } catch (const std::length_error&) {
+        set_error(current, gles_abi::out_of_memory);
+    }
+    return false;
+}
+
+Arm64HostGles::SliceLocalResult Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu,
+    std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources& display, bool gpu_denied, bool* check_time_next)
 {
     if (svc != host_svc || !gateway_ || host_call_)
-        return false;
+        return SliceLocalResult::Declined;
     const auto pc = cpu.pc - 4U;
     if (pc < gateway_ || pc - gateway_ >= table_length * 4U ||
         (pc - gateway_) % 4U != 0 || std::ranges::find(entries_, pc) != entries_.end())
-        return false;
+        return SliceLocalResult::Declined;
 
-    Arm64Timer timer { Arm64Phase::OtherGl };
     const auto operation = operations_[(pc - gateway_) / 4U];
+    const auto phase = gl_phase(operation);
+    Arm64Timer timer { phase };
     auto* detail = arm64_perf_detail ? &perf_gl(static_cast<std::size_t>(operation)) : nullptr;
     if (detail)
         timer.attribute(detail->declined);
+    if (gpu_denied && needs_gpu(operation))
+        return SliceLocalResult::Declined;
     const auto context = contexts_.find(cpu.x[0]);
     if (context == contexts_.end())
-        return false;
+        return SliceLocalResult::Declined;
     auto& local = context->second;
     const auto sharegroup = sharegroups_.find(local.sharegroup);
     if (sharegroup == sharegroups_.end())
-        return false;
+        return SliceLocalResult::Declined;
     auto& group = sharegroup->second;
     // Match full dispatch's error conversion, including guest copy and
     // name allocation failures. Never retry after a partial mutation.
@@ -370,12 +473,33 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         }
     };
     switch (operation) {
+    case Gl::Clear:
+    case Gl::Flush:
+    case Gl::DrawArrays:
+    case Gl::DrawElements: {
+        dispatch_operation_ = static_cast<std::uint8_t>(operation);
+        dispatch_phase_ = phase;
+        local.id = context->first;
+        const bool retry = dispatch_gl(memory, cpu, local, operation, thread, display);
+        if (host_call_) {
+            host_call_->retry_instruction = retry;
+            cpu.pc = pc;
+            if (detail)
+                timer.attribute(detail->dispatch);
+            if (arm64_perf)
+                ++arm64_perf->samples[static_cast<unsigned>(phase)].calls;
+            return SliceLocalResult::Blocked;
+        }
+        if (check_time_next)
+            *check_time_next = true;
+        break;
+    }
     case Gl::BindTexture: {
         const auto target = static_cast<std::uint32_t>(cpu.x[1]);
         const auto name = static_cast<std::uint32_t>(cpu.x[2]);
         const auto binding = texture_binding(target);
         if (!binding)
-            return false;
+            return SliceLocalResult::Declined;
         auto& current = local.bindings()[*binding];
         const auto& textures = group.textures;
         if (current) {
@@ -384,7 +508,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
             // binding cannot destroy storage, even after name reuse.
             const auto old = textures.find(current->name);
             if (old == textures.end() || old->second != current)
-                return false;
+                return SliceLocalResult::Declined;
         }
         if (name) {
             const auto next = textures.find(name);
@@ -403,18 +527,18 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::UseProgram: {
         const auto name = static_cast<std::uint32_t>(cpu.x[1]);
         if (!group.probed_programs || !group.programmable() || !group.worker)
-            return false;
+            return SliceLocalResult::Declined;
         if (name) {
             const auto* program = group.programs.program(name);
             if (!program || !program->linked || !group.worker->contains(name))
-                return false;
+                return SliceLocalResult::Declined;
         }
         // delete_unused_program can enqueue worker maintenance when
         // the last context leaves a delete-pending program.
         if (local.program != name) {
             const auto* previous = group.programs.program(local.program);
             if (previous && previous->delete_pending)
-                return false;
+                return SliceLocalResult::Declined;
             local.program = name;
         }
         break;
@@ -450,7 +574,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
                     (attachments.color.use_count() == 1 || attachments.color_texture.use_count() == 1)) ||
                 (point == gles_abi::depth_attachment && attachments.depth.use_count() == 1) ||
                 (point == gles_abi::stencil_attachment && attachments.stencil.use_count() == 1))
-                return false;
+                return SliceLocalResult::Declined;
         }
         invoke();
         break;
@@ -459,9 +583,9 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         reap_completed_pipelined_work();
         if (std::ranges::any_of(group.pending_private_draws,
                 [&](const auto& entry) { return entry.context_id == context->first; }))
-            return false;
+            return SliceLocalResult::Declined;
         if (!local.program_flushes.empty() || has_pending_deferred_draw(local))
-            return false;
+            return SliceLocalResult::Declined;
         cpu.x[0] = local.error->take();
         break;
     }
@@ -474,31 +598,31 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::GenRenderbuffers: {
         // Bound both the output loop and the free-name search.
         if (static_cast<std::uint32_t>(cpu.x[1]) != 1)
-            return false;
+            return SliceLocalResult::Declined;
         const auto occupied = [](const auto& names, auto next) {
             return !next || names.contains(next);
         };
         if ((operation == Gl::GenTextures && occupied(group.textures, group.next_texture)) ||
             (operation == Gl::GenFramebuffers && occupied(local.framebuffers, local.next_framebuffer)) ||
             (operation == Gl::GenRenderbuffers && occupied(group.renderbuffers, group.next_renderbuffer)))
-            return false;
+            return SliceLocalResult::Declined;
         invoke();
         break;
     }
     case Gl::GetString: {
         const bool shading = static_cast<std::uint32_t>(cpu.x[1]) == shading_language_version;
         if (shading && !group.probed_programs)
-            return false;
+            return SliceLocalResult::Declined;
         // First use builds and maps a page of strings outside the slice.
         if (!string_addresses_[shading && group.programmable()][0])
-            return false;
+            return SliceLocalResult::Declined;
         invoke();
         break;
     }
     case Gl::GetIntegerv:
         if (queries_program_limits(static_cast<std::uint32_t>(cpu.x[1])) &&
             !group.probed_programs)
-            return false;
+            return SliceLocalResult::Declined;
         [[fallthrough]];
     case Gl::RenderbufferParameter:
     case Gl::TexParameter:
@@ -522,7 +646,7 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
     case Gl::DisableVertexAttribArray:
         // First use may initialize the programmable renderer and park.
         if (!group.probed_programs)
-            return false;
+            return SliceLocalResult::Declined;
         [[fallthrough]];
     case Gl::ClearColor:
     case Gl::ClearDepth:
@@ -541,12 +665,14 @@ bool Arm64HostGles::dispatch_slice_local(AddressSpace64& memory, Arm64State& cpu
         invoke();
         break;
     default:
-        return false;
+        return SliceLocalResult::Declined;
     }
+    if (arm64_perf)
+        ++arm64_perf->samples[static_cast<unsigned>(phase)].calls;
     if (detail)
         timer.attribute(detail->local);
     cpu.pc = cpu.x[30];
-    return true;
+    return SliceLocalResult::Completed;
 }
 
 bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
@@ -591,20 +717,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
     {
         auto phase = Arm64Phase::OtherGl;
         if (entry == entries_.end()) {
-            switch (operations_[(pc - gateway_) / 4U]) {
-            case Gl::DrawArrays:
-            case Gl::DrawElements: phase = Arm64Phase::Draw; break;
-            case Gl::ReadPixels:
-            case Gl::ClientWaitSync: phase = Arm64Phase::Readback; break;
-            case Gl::TexSubImage2D:
-            case Gl::TexImage2D: phase = Arm64Phase::Upload; break;
-            case Gl::CompileShader:
-            case Gl::LinkProgram: phase = Arm64Phase::Compile; break;
-            case Gl::Flush:
-            case Gl::Finish:
-            case Gl::FinishObjectApple: phase = Arm64Phase::Flush; break;
-            default: break;
-            }
+            phase = gl_phase(operations_[(pc - gateway_) / 4U]);
         } else if (static_cast<Entry>(entry - entries_.begin()) == Entry::SetInteger &&
             static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment) {
             phase = Arm64Phase::Upload;
@@ -665,91 +778,15 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             report_slot(pid, slot);
         const auto context = contexts_.find(cpu.x[0]);
         if (context != contexts_.end()) {
-            const bool needs_gpu = operation == Gl::Clear ||
-                operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
-                operation == Gl::Finish || operation == Gl::ReadPixels ||
-                operation == Gl::DrawArrays || operation == Gl::DrawElements ||
-                operation == Gl::TexImage2D || operation == Gl::TexSubImage2D ||
-                operation == Gl::FenceSync || operation == Gl::WaitSync ||
-                operation == Gl::FinishObjectApple;
-            if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
+            if (operation == Gl::Count || (gpu_denied && needs_gpu(operation))) {
                 set_error(context->second, gles_abi::invalid_operation);
                 cpu.x[0] = 0;
                 cpu.v[0] = { };
             } else {
-                try {
-                    auto& current = context->second;
-                    current.id = context->first;
-                    // Clear and draw check at the actual CPU fallback or
-                    // sampling boundary so native packets can keep queuing.
-                    if (current.server_wait && (operation == Gl::TexImage2D ||
-                            operation == Gl::TexSubImage2D || operation == Gl::ReadPixels ||
-                            operation == Gl::DeleteTextures || operation == Gl::DeleteRenderbuffers ||
-                            operation == Gl::RenderbufferStorage || operation == Gl::FinishObjectApple ||
-                            operation == Gl::Finish) &&
-                        wait_before_cpu_access(current, thread)) {
-                        cpu.pc = pc;
-                        return true;
-                    }
-                    auto& group = sharegroups_.at(current.sharegroup);
-                    if (operation == Gl::TexSubImage2D && static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::texture_2d &&
-                        static_cast<std::uint32_t>(cpu.x[2]) == 0) {
-                        const auto& texture = current.bindings()[0];
-                        if (texture && texture->storage) {
-                            const auto reader = texture->storage->last_sample.lock();
-                            if (reader && !reader->ready()) {
-                                wait_for_program(thread, current, [reader] { return reader->ready(); });
-                                host_call_->blocked_on = reader;
-                                cpu.pc = pc;
-                                return true;
-                            }
-                        }
-                    }
-                    if (!group.pending_private_draws.empty()) {
-                        reap_private(group);
-                        if (!group.pending_private_draws.empty() &&
-                            needs_private_barrier(memory, cpu, current, group, operation) &&
-                            settle_pending_private_draw(group, current, thread, operation == Gl::GetError)) {
-                            if (arm64_perf_detail && (operation == Gl::DrawArrays || operation == Gl::DrawElements))
-                                ++arm64_perf_detail->draw_producer_waits;
-                            cpu.pc = pc;
-                            return true;
-                        }
-                    }
-                    // Flush queues native submission below. Only observers wait
-                    // for the preceding FIFO work and consume its errors.
-                    if ((operation == Gl::Flush || operation == Gl::GetError) &&
-                        settle_pending_deferred_flush(current, thread, operation == Gl::GetError)) {
-                        cpu.pc = pc;
-                        return true;
-                    }
-                    if (operation == Gl::Finish && !publish_context(current))
-                        record_gpu_failure(current);
-                    if ((operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) ||
-                        operation == Gl::WaitSync || operation == Gl::Finish) {
-                        const bool parked = sync_gles(memory, cpu, context->second, operation, thread);
-                        cpu.pc = parked ? pc : cpu.x[30];
-                        return true;
-                    }
-                    const auto query = static_cast<std::uint32_t>(cpu.x[1]);
-                    const bool queries_program_support =
-                        (operation == Gl::GetString && query == shading_language_version) ||
-                        (operation == Gl::GetIntegerv && queries_program_limits(query));
-                    if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
-                            operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
-                        initialize_programs(context->second, thread)) {
-                        cpu.pc = pc;
-                        return true;
-                    }
-                    gl(memory, cpu, context->second, operation, thread, display);
-                    if (host_call_ && host_call_->retry_instruction) {
-                        cpu.pc = pc;
-                        return true;
-                    }
-                } catch (const std::bad_alloc&) {
-                    set_error(context->second, gles_abi::out_of_memory);
-                } catch (const std::length_error&) {
-                    set_error(context->second, gles_abi::out_of_memory);
+                context->second.id = context->first;
+                if (dispatch_gl(memory, cpu, context->second, operation, thread, display)) {
+                    cpu.pc = pc;
+                    return true;
                 }
             }
         } else {

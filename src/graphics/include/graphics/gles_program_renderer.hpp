@@ -444,6 +444,8 @@ public:
     ~GlesProgramWorker();
     [[nodiscard]] bool contains(std::uint32_t program) const;
     class PreparedDraw;
+    // Only a single FIFO transaction can omit the target snapshot credit.
+    enum class TargetCapture { Retained, PrivateFifo };
     // Freeze once before a capacity wait. No driver or guest reference is
     // retained; the backend control block and issuer epoch identify admission.
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw(
@@ -451,7 +453,7 @@ public:
         const GlesProgramDraw& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
-        const SurfaceStore& surfaces);
+        const SurfaceStore& surfaces, TargetCapture capture = TargetCapture::Retained);
     // A CPU-owned input remains available to the caller on a capacity wait.
     // On success the prepared packet takes its pixels without copying them.
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_cpu_draw(
@@ -568,7 +570,7 @@ private:
         const GlesProgramDraw& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
-        const SurfaceStore& surfaces, std::vector<std::uint32_t>* owned_pixels,
+        TargetCapture capture, const SurfaceStore& surfaces, std::vector<std::uint32_t>* owned_pixels,
         std::uint64_t previous_sequence = 0,
         std::shared_ptr<const DisplayFrame> retained_frame = {});
     struct State;

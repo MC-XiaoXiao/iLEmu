@@ -161,11 +161,15 @@ int main()
     const auto request = [&](std::uint32_t priority) {
         std::optional<std::uint32_t> target;
         shared->task_wait_handler = [&](auto task) { target = task; };
+        const auto before = kernel.wait_summary_revision();
         assert(call(workqueue_return, { request_dispatch_threads, 0, 1, priority }) == 0);
+        const auto pending = kernel.wait_summary_revision();
+        assert(pending > before && kernel.has_pending_workitems());
         shared->task_wait_handler = {};
         assert(target == pid && !kernel.take_thread_block());
         const auto start = kernel.take_workqueue_start(scheduler);
         assert(start && start->state.pc == trampoline);
+        assert(kernel.wait_summary_revision() > pending && !kernel.has_pending_workitems());
         assert((start->state.x[4] & 0xffffU) == priority);
         assert(((start->state.x[4] & reuse_flag) != 0) == start->reuse);
         return *start;
@@ -267,7 +271,17 @@ int main()
     assert(call(darwin::syscall::pid_resume, { pid }) == 0);
     assert(!kernel.take_workqueue_start(scheduler));
     task.signal_stopped = false;
+    // Force port creation to fail after the request was dequeued. The
+    // rollback must leave it visible and the next attempt must start it once.
+    const auto occupied = shared->next_mach_object;
+    assert(shared->mach_port_objects.create(occupied));
+    const auto before_rollback = kernel.wait_summary_revision();
+    assert(!kernel.take_workqueue_start(scheduler));
+    assert(kernel.wait_summary_revision() > before_rollback && kernel.has_pending_workitems() &&
+        kernel.wait_sources().host);
+    assert(shared->mach_port_objects.erase(occupied));
     const auto worker = kernel.take_workqueue_start(scheduler);
+    assert(!kernel.has_pending_workitems() && !kernel.take_workqueue_start(scheduler));
     assert(worker && !worker->reuse);
     threads.add(*worker);
     threads.activate(worker->slot, cpu);

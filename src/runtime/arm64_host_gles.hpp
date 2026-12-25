@@ -90,10 +90,11 @@ public:
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
         std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources&,
         bool gpu_denied = false, KernelSharedState* = nullptr);
-    // This dispatcher accepts only bounded synchronous GLI state updates.
+    enum class SliceLocalResult { Declined, Completed, Blocked };
     static constexpr std::uint32_t gateway_svc = 0xa8;
-    [[nodiscard]] bool dispatch_slice_local(AddressSpace64&, Arm64State&,
-        std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
+    [[nodiscard]] SliceLocalResult dispatch_slice_local(AddressSpace64&, Arm64State&,
+        std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&, bool gpu_denied,
+        bool* check_time_next = nullptr);
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
     [[nodiscard]] bool has_pipelined_work() const { return pipeline_tail_.has_value(); }
@@ -113,6 +114,7 @@ public:
 
 private:
     friend struct Arm64HostGlesSamplingCheck;
+    friend class Arm64GlesBridge;
 
     enum class Entry : std::size_t { Choose, DestroyFormat, Create, CreateWithShared,
         Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, Count };
@@ -331,6 +333,11 @@ private:
     [[nodiscard]] static std::optional<std::size_t> texture_binding(std::uint32_t target);
     static void set_texture_parameter(Context&, Texture&, std::uint32_t parameter,
         std::uint32_t value);
+    static bool needs_gpu(Gl);
+    static Arm64Phase gl_phase(Gl);
+    // True when the guest must retry the instruction after the wait.
+    bool dispatch_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread,
+        Arm64DisplayResources&);
     void gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread,
         Arm64DisplayResources&);
     [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);

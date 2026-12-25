@@ -210,7 +210,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_fsevents(
     if (watch->dropped || !watch->queue.empty())
         return copy_fsevents_locked(*watch, address, length);
 
-    cached_sources_.reset();
+    invalidate_wait_sources();
     fsevent_read_waits_.emplace(current_thread_slot_, FseventReadWait {
         watch, address, length });
     watch->reader = { pid(), current_thread_slot_ };
@@ -262,7 +262,7 @@ void Arm64DarwinKernel::collect_ready_fsevents(std::vector<Arm64ThreadWake>& rea
         if (watch)
             watch->reader.reset();
         ready.push_back({ slot, value.error ? value.error : value.first, value.error != 0 });
-        cached_sources_.reset();
+        invalidate_wait_sources();
         entry = fsevent_read_waits_.erase(entry);
     }
 }
@@ -276,7 +276,7 @@ void Arm64DarwinKernel::clear_fsevent_waits()
         if (const auto watch = wait.watch.lock())
             watch->reader.reset();
     }
-    cached_sources_.reset();
+    invalidate_wait_sources();
     fsevent_read_waits_.clear();
 }
 

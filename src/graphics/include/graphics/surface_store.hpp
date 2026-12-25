@@ -344,6 +344,9 @@ public:
         unsigned rotation, bool mirror = false) const;
 
 private:
+    [[nodiscard]] static bool publish_deferred_argb_impl(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned);
     [[nodiscard]] static bool write_shared_argb_impl(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         std::span<std::uint64_t> expected_generations, ArgbSource source,

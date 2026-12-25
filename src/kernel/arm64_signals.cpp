@@ -475,7 +475,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::suspend_for_signal(
     signals_.suspend(current_thread_slot_, static_cast<std::uint32_t>(args[0]));
     apply_default_signal_actions();
     if (!exited()) {
-        cached_sources_.reset();
+        invalidate_wait_sources();
         signal_suspends_.insert(current_thread_slot_);
         thread_blocked_ = true;
     }
@@ -491,7 +491,7 @@ void Arm64DarwinKernel::collect_ready_signal_suspends(
             continue;
         }
         ready.push_back({ *wait, error::interrupted, true });
-        cached_sources_.reset();
+        invalidate_wait_sources();
         wait = signal_suspends_.erase(wait);
     }
 }
@@ -500,7 +500,7 @@ void Arm64DarwinKernel::retire_thread_signals(std::uint32_t slot)
 {
     signals_.retire_thread(slot);
     sandbox_audit_senders_.erase(slot);
-    cached_sources_.reset();
+    invalidate_wait_sources();
     signal_suspends_.erase(slot);
     std::erase_if(signal_sources_,
         [slot](const auto& pending) { return pending.first.first == slot; });

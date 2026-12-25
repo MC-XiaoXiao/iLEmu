@@ -130,7 +130,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
     if (number == posix_semaphore_try_wait)
         return ReturnValue::failure(error::would_block);
 
-    deadline_dirty_ = true;
+    invalidate_wait_deadline();
     const auto [wait, inserted] = semaphore_waits_.emplace(current_thread_slot_,
         SemaphoreWait { 0, std::nullopt, true, false, semaphore });
     if (!inserted)
@@ -138,7 +138,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
     try {
         semaphore->waiters.emplace_back(process_->pid, current_thread_slot_);
     } catch (const std::bad_alloc&) {
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         semaphore_waits_.erase(wait);
         return ReturnValue::failure(error::no_memory);
     }
@@ -275,7 +275,7 @@ std::uint32_t Arm64DarwinKernel::wait_semaphore_locked(std::uint32_t wait_name,
                                                     std::uint64_t>::max() -
                                                     now) }
                     : std::nullopt;
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         const auto inserted = semaphore_waits_.emplace(current_thread_slot_,
             SemaphoreWait { *wait, deadline, bsd_result, truncated });
         if (!inserted.second)
@@ -337,7 +337,7 @@ std::uint32_t Arm64DarwinKernel::mach_clock_wait(
         return mach::success;
     }
 
-    deadline_dirty_ = true;
+    invalidate_wait_deadline();
     const auto [unused, inserted] = clock_waits_.emplace(current_thread_slot_,
         ClockWait { deadline, wakeup_address, frequency });
     if (!inserted)
@@ -395,8 +395,31 @@ std::optional<std::uint64_t> Arm64DarwinKernel::compute_wait_deadline() const
 std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     std::uint64_t now, Arm64WakeMask mask)
 {
-    const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::vector<Arm64ThreadWake> ready;
+    collect_ready_threads(now, mask, ready);
+    return ready;
+}
+
+void Arm64DarwinKernel::collect_ready_threads(
+    std::uint64_t now, Arm64WakeMask mask, std::vector<Arm64ThreadWake>& ready)
+{
+    ready.clear();
+    using M = Arm64WakeMask;
+    const bool direct = intersects(mask, M::Direct | M::Deadline);
+    // The wait containers are task-local. Policy type is atomic, but
+    // importance and scheduler updates still require the IPC lock.
+    if ((!scheduler_ || process_->execution_policy->type() != DarwinProcessType::AdaptiveDaemon) &&
+        (!direct || (clock_waits_.empty() && semaphore_waits_.empty() &&
+            psynch_waits_.empty() && mach_receive_waits_.empty() && workqueue_idle_threads_.empty())) &&
+        (!(direct || intersects(mask, M::Mach)) || mach_send_waits_.empty()) &&
+        (mask == M::None || (kevent_waits_.empty() && select_waits_.empty())) &&
+        (!intersects(mask, M::Io | M::Host) || socket_read_waits_.empty()) &&
+        (!intersects(mask, M::Host) || socket_connect_waits_.empty()) &&
+        (!intersects(mask, M::Io) || (fsevent_read_waits_.empty() && socket_message_waits_.empty() &&
+            socket_accept_waits_.empty() && file_lock_waits_.empty() && record_lock_waits_.empty() &&
+            child_waits_.empty() && signal_suspends_.empty())))
+        return;
+    const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::lock_guard lock { shared_state_->mach_mutex };
     // A queued message may boost an adaptive daemon before its thread wakes.
     // Apply the current task policy as the scheduler collects that thread.
@@ -407,8 +430,6 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
                 policy.darwin_backgrounded() || !policy.importance()->boosted());
         }
     }
-    using M = Arm64WakeMask;
-    const bool direct = intersects(mask, M::Direct | M::Deadline);
     if (direct)
         collect_direct_waits_locked(now, ready);
     // A granted send may transition straight into receive.
@@ -433,7 +454,6 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         collect_ready_psynch_waits(now, ready);
     if (intersects(mask, M::Io))
         collect_ready_signal_suspends(ready);
-    return ready;
 }
 
 void Arm64DarwinKernel::collect_direct_waits_locked(
@@ -449,7 +469,7 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         if (wait.wakeup_address != 0U)
             copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
         ready.push_back({ slot, mach::success, std::nullopt });
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         entry = clock_waits_.erase(entry);
     }
     for (auto entry = semaphore_waits_.begin();
@@ -478,7 +498,7 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         } else {
             ready.push_back({ slot, result, std::nullopt });
         }
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         entry = semaphore_waits_.erase(entry);
     }
 }

@@ -254,12 +254,55 @@ void check_published_frame_cache()
     require(!SurfaceStore::find_published_argb_frame(mismatch, 1) &&
             !SurfaceStore::find_published_argb_frame(retained.front(), 1),
         "cache ignored publication or eviction");
+    const auto publish = [](const SurfaceStore::SharedPages& target,
+                             std::vector<std::uint32_t> pixels, HostRectangle area) {
+        auto* gate = SurfaceStore::shared_page_publication_gate(target);
+        auto draw = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
+        require(bool(draw), "reserve ROI publication");
+        draw.accept([&, area](const auto& authority) {
+            return SurfaceStore::publish_deferred_shared_argb(target, std::move(pixels), area, authority);
+        });
+        require(bool(gate->cpu_access()), "drain ROI publication");
+    };
+    std::vector<std::uint32_t> full(side * side, 7);
+    const auto* original = full.data();
+    publish(shared, std::move(full), { 0, 0, side, side });
+    publish(shared, { 1, 2, 3, 4 }, { 5, 6, 2, 2 });
+    const auto patched = SurfaceStore::find_published_argb_frame(shared, 3);
+    require(patched && patched->pixels.data() == original &&
+            SurfaceStore::read_shared_argb(shared) == patched->pixels,
+        "ROI did not update the exclusive cache in place");
+    const std::weak_ptr<const DisplayFrame> previous = patched;
+    publish(shared, { 8 }, { 5, 6, 1, 1 });
+    const auto updated = SurfaceStore::find_published_argb_frame(shared, 4);
+    require(patched->pixels[6 * side + 5] == 1 && previous.lock() == patched &&
+            previous.lock()->pixels[6 * side + 5] == 1 && updated && updated != patched &&
+            updated->pixels[6 * side + 5] == 8 && SurfaceStore::read_shared_argb(shared) == updated->pixels,
+        "ROI changed an exposed snapshot or lost the new generation");
+    publish(shared, std::vector<std::uint32_t>(side * side, 9), { 0, 0, side, side });
+    SurfaceStore::Backing padded {
+        .id = store.allocate_identifier(), .allocation_size = 60,
+        .width = 3, .height = 3, .bytes_per_row = 20, .pixel_format = surface_pixel_format_rgba
+    };
+    const auto lease = store.publish_shared_pages(padded, 13, { std::make_shared<GuestPageBacking>() },
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    require(bool(lease), "publish padded RGBA fixture");
+    const auto rgba = *store.shared_pages(padded.id);
+    publish(rgba, std::vector<std::uint32_t>(9, 0xff102030), { 0, 0, 3, 3 });
+    const auto first = SurfaceStore::find_published_argb_frame(rgba, 1);
+    const std::weak_ptr<const DisplayFrame> weak = first;
+    publish(rgba, { 0xffaabbcc, 0xff112233, 0xff445566, 0xff778899 }, { 1, 1, 2, 2 });
+    const auto second = SurfaceStore::find_published_argb_frame(rgba, 2);
+    require(first && weak.lock() == first && first->pixels == std::vector<std::uint32_t>(9, 0xff102030) &&
+            second && second->pixels[4] == 0xffaabbcc && second->pixels[8] == 0xff778899 &&
+            SurfaceStore::read_shared_argb(rgba) == second->pixels,
+        "padded RGBA ROI lost its offset, pitch, pixel order or immutable baseline");
     AddressSpace64 memory;
     require(memory.map_page_backings(0x20000, shared.pages,
                 MemoryPermission::Read | MemoryPermission::Write) &&
             memory.write32(0x20000, 0x12345678) &&
-            !SurfaceStore::find_published_argb_frame(shared, 1) &&
-            !SurfaceStore::find_published_argb_frame(shared, 2),
+            !SurfaceStore::find_published_argb_frame(shared, 5) &&
+            !SurfaceStore::find_published_argb_frame(shared, 6),
         "CPU alias write left a stale frame available");
 }
 
@@ -1084,6 +1127,31 @@ void check()
     }
 
     {
+        // A native OpenGlesHle target can capture CPU pixels after preparation.
+        // Two 2048² targets plus their readback scratch exceed the 64 MiB cap.
+        const DisplayFrame empty { 2048, 2048, 0, {} };
+        std::size_t bytes {};
+        const auto prepare = [&] {
+            return worker->prepare_draw(empty, {}, draw, 0, {}, 1, bytes, true, true, surfaces);
+        };
+        auto reserved = prepare();
+        require(reserved && bytes >= 2 * 2048 * 2048 * sizeof(std::uint32_t) && !prepare(),
+            "native target bypassed retained snapshot credit");
+        auto fifo = worker->prepare_draw(empty, {}, draw, 0, {}, 2, bytes, true, true, surfaces,
+            GlesProgramWorker::TargetCapture::PrivateFifo);
+        require(fifo && bytes < 2048 * 2048 * sizeof(std::uint32_t),
+            "in-place FIFO target reserved a retained snapshot");
+        // An existing CPU image makes fused capture ineligible even if requested.
+        auto split = empty;
+        split.pixels.resize(std::size_t { split.width } * split.height);
+        require(!worker->prepare_draw(split, {}, draw, 0, {}, 3, bytes, true, true, surfaces,
+                    GlesProgramWorker::TargetCapture::PrivateFifo),
+            "split capture kept the private FIFO discount");
+        reserved.reset();
+        require(bool(prepare()), "native target did not release preparation credit");
+    }
+
+    {
         constexpr std::uint32_t extent = 3000;
         HostSurface surface({}, { .width = extent, .height = extent });
         auto frame = surface.replace_cpu_retained(
@@ -1455,7 +1523,7 @@ void check_resident_egl(bool vulkan)
 namespace ilemu::runtime_detail {
 
 struct Arm64HostGlesSamplingCheck {
-    static void check_fifo()
+    static void check_fifo(bool slice_local)
     {
         using namespace gles_abi;
         using Gl = Arm64HostGles::Gl;
@@ -1473,7 +1541,53 @@ struct Arm64HostGlesSamplingCheck {
         require(memory.map_page_backings(base, std::vector { std::make_shared<GuestPageBacking>() },
             MemoryPermission::Read | MemoryPermission::Write) && memory.write32(base, 0x00020100),
             "map indexed draw inputs");
-        Arm64HostGles gles;
+        // First-use renderer initialization is a retry barrier. Compare
+        // the parked instruction and the single wake with full dispatch.
+        for (auto op : { Gl::DrawArrays, Gl::DrawElements }) {
+            using Result = Arm64HostGles::SliceLocalResult;
+            constexpr auto svc = Arm64HostGles::gateway_svc;
+            Arm64HostGles host;
+            host.renderer_ = std::make_shared<FixedRenderer>(true);
+            host.programmable_slots_ = true;
+            host.gateway_ = 0x40000;
+            host.operations_[0] = op;
+            auto& current = host.contexts_[1];
+            auto& owner = host.sharegroups_[current.sharegroup];
+            Arm64State state {};
+            state.pc = host.gateway_ + 4;
+            state.x[0] = 1;
+            state.x[30] = base;
+            if (slice_local) {
+                require(host.dispatch_slice_local(memory, state, svc, 1, display, false) == Result::Blocked,
+                    "first local draw bypassed renderer initialization");
+            } else {
+                require(host.dispatch(memory, state, svc, 1, 1, display), "dispatch first draw");
+            }
+            require(state.pc == host.gateway_ && state.x[0] == 1 && !current.error->load() &&
+                    host.waiting_for_host(1) && host.host_call_->phase == Arm64Phase::Draw &&
+                    host.host_call_->operation == static_cast<unsigned>(op),
+                "initialization did not park the draw at its gateway");
+            for (auto next : { Gl::Flush, Gl::Clear, Gl::DrawArrays, Gl::DrawElements }) {
+                host.operations_[0] = next;
+                state.pc = host.gateway_ + 4;
+                require(host.dispatch_slice_local(memory, state, svc, 2, display, false) == Result::Declined &&
+                        state.pc == host.gateway_ + 4 && host.host_waiters_.empty() &&
+                        host.host_call_->operation == static_cast<unsigned>(op),
+                    "local call mutated an outstanding draw");
+            }
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            std::vector<std::uint32_t> ready;
+            while (ready.empty() && std::chrono::steady_clock::now() < end) {
+                ready = host.complete_host_calls();
+                std::this_thread::yield();
+            }
+            require(ready == std::vector<std::uint32_t> { 1 } && owner.probed_programs &&
+                    !host.has_pending_host_call() && host.complete_host_calls().empty(),
+                "initialization did not wake exactly once");
+        }
+        Arm64GlesBridge local_bridge;
+        local_bridge.host_ = std::make_shared<Arm64HostGles>();
+        auto& gles = *local_bridge.host_;
         gles.renderer_ = std::make_shared<FixedRenderer>(true);
         gles.gateway_ = 0x40000;
         auto& context = gles.contexts_[1];
@@ -1524,11 +1638,43 @@ struct Arm64HostGlesSamplingCheck {
         Arm64State cpu {};
         auto* active_display = &display;
         unsigned active_context = 1;
+        if (slice_local) {
+            bool check_time = false;
+            gles.operations_[0] = Gl::ClearColor;
+            cpu.pc = gles.gateway_ + 4;
+            cpu.x[0] = active_context;
+            cpu.x[30] = base;
+            require(local_bridge.dispatch_slice_local(memory, cpu, Arm64HostGles::gateway_svc,
+                        1, display, false, &check_time) == Arm64HostGles::SliceLocalResult::Completed &&
+                    !check_time && cpu.pc == base, "cheap setter forced an extra clock sample");
+        }
         const auto dispatch = [&](Gl op) {
             gles.operations_[0] = op;
             cpu.pc = gles.gateway_ + 4;
             cpu.x[30] = cpu.pc + 4;
             cpu.x[0] = active_context;
+            if (slice_local && (op == Gl::Clear || op == Gl::Flush ||
+                    op == Gl::DrawArrays || op == Gl::DrawElements)) {
+                using Result = Arm64HostGles::SliceLocalResult;
+                constexpr auto svc = Arm64HostGles::gateway_svc;
+                const auto phase = Arm64HostGles::gl_phase(op);
+                const auto& calls = arm64_perf->samples[static_cast<unsigned>(phase)].calls;
+                const auto before = calls;
+                bool check_time = false;
+                const auto result = local_bridge.dispatch_slice_local(memory, cpu, svc, 1, *active_display,
+                    false, &check_time);
+                require(calls == before + 1 && result == (gles.host_call_ ? Result::Blocked : Result::Completed),
+                    "local FIFO dispatch failed or counted twice");
+                if (gles.host_call_) {
+                    require(gles.host_call_->operation == static_cast<unsigned>(op) &&
+                            gles.host_call_->phase == phase && gles.host_waiters_.empty() &&
+                            cpu.pc == (gles.host_call_->retry_instruction ? gles.gateway_ : cpu.x[30]),
+                        "parked FIFO command was redispatched or lost its resume PC");
+                } else {
+                    require(check_time && cpu.pc == cpu.x[30], "local FIFO command skipped the time check or return");
+                }
+                return;
+            }
             require(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, *active_display),
                 "dispatch CPU FIFO command");
         };
@@ -1760,18 +1906,18 @@ struct Arm64HostGlesSamplingCheck {
         // A full private queue must retry only the unadmitted command.
         std::promise<void> capacity;
         blocker = block(capacity);
-        for (unsigned n = 0; n < 32; ++n)
+        for (unsigned n = 0; n < 64; ++n)
             clear(100 + n);
-        context.color = 132;
+        context.color = 164;
         dispatch(Gl::Clear);
-        require(gles.has_pending_host_call() && group.pending_private_draws.size() == 32 &&
+        require(gles.has_pending_host_call() && group.pending_private_draws.size() == 64 &&
                 gles.complete_host_calls().empty(), "private clear exceeded its credit limit");
         capacity.set_value();
         await(blocker);
         complete(Gl::Clear);
         flush_and_wait();
         require(group.pending_private_draws.empty() && !context.error->load() &&
-                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels.front() == 132,
+                surface.snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels.front() == 164,
             "private admission retry lost the last clear or leaked a ticket");
 
         std::promise<void> first_draw;
@@ -1830,7 +1976,7 @@ struct Arm64HostGlesSamplingCheck {
         color(0.0F);
         context.vertices[1].enabled = true;
         require(memory.write32(base + 192, 0x08070605), "replace client array");
-        for (unsigned n = 3; n < 32; ++n)
+        for (unsigned n = 3; n < 64; ++n)
             draw(20);
         auto through_batch = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; });
         std::promise<void> admitted;
@@ -1851,7 +1997,7 @@ struct Arm64HostGlesSamplingCheck {
         stall_admitted.reset();
         flush_and_wait();
         const auto& inputs = DeferredRenderer::inputs;
-        require(!context.error->load() && inputs.size() == 33 &&
+        require(!context.error->load() && inputs.size() == 65 &&
                 inputs[0].snapshot == inputs[1].snapshot && inputs[1].snapshot != inputs[2].snapshot &&
                 inputs[0].color.at(0) == 1 && std::signbit(inputs[2].color.at(0)) &&
                 !std::signbit(inputs[3].color.at(0)), "uniform snapshots were stale or aliased");
@@ -2330,7 +2476,7 @@ struct Arm64HostGlesSamplingCheck {
                     SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t>(4, 0xff112233),
                 "stale producer damaged the deferred publication");
         }
-        // A confirmed batch backpressures the thirteenth command. Once
+        // A confirmed batch backpressures the 65th command. Once
         // admitted, the retried draw must fence its own sampled generation.
         const auto first_seed = seed->load();
         const auto confirmation_waits = arm64_perf_detail->draw_confirmation_waits;
@@ -2340,7 +2486,7 @@ struct Arm64HostGlesSamplingCheck {
         std::promise<void> delayed, delayed_last;
         blocker = block(delayed);
         clear(0xff111111);
-        for (unsigned n = 0; n < 31; ++n)
+        for (unsigned n = 0; n < 63; ++n)
             draw(17);
         require(arm64_perf_detail->draw_confirmation_waits == confirmation_waits,
             "clear-first pipeline waited for confirmation");
@@ -2356,14 +2502,14 @@ struct Arm64HostGlesSamplingCheck {
         const auto reader = source->storage->last_sample.lock();
         require(reader && !reader->ready() && !stall_admitted->ready() && pending() &&
                 arm64_perf_detail->draw_deferred == deferred_before_retry + 1 &&
-                seed->load() == first_seed + 32 && surface.pixel_generation() == source_version,
+                seed->load() == first_seed + 64 && surface.pixel_generation() == source_version,
             "deferred retry completed early or waited past admission");
         delayed_last.set_value();
         await(stall_admitted);
         stall_admitted.reset();
         through_batch.reset();
         flush_and_wait();
-        require(reader->succeeded() && seed->load() == first_seed + 33 && pending() &&
+        require(reader->succeeded() && seed->load() == first_seed + 65 && pending() &&
                 SurfaceStore::read_shared_argb(backing) == std::vector<std::uint32_t> {
                     0xff123456, 0xff111111, 0xff111111, 0xff111111 } && !context.error->load(),
             "deferred pressure lost a draw, published early or dropped the sampler");
@@ -2582,7 +2728,7 @@ struct Arm64HostGlesSamplingCheck {
         init.reset();
         blocker.reset();
         later.reset();
-        // Hold all 128 result credits, then release them separately from the
+        // Hold all 256 result credits, then release them separately from the
         // worker. Neither path may spin, consume a sync name or set GL errors.
         for (auto op : { Gl::FenceSync, Gl::Clear }) {
             std::promise<void> pressure;
@@ -2590,7 +2736,7 @@ struct Arm64HostGlesSamplingCheck {
             jobs.push_back(block(pressure));
             while (auto job = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }))
                 jobs.push_back(std::move(job));
-            require(jobs.size() == 128, "executor result credits leaked before saturation");
+            require(jobs.size() == 256, "executor result credits leaked before saturation");
             const auto next = gles.next_sync_name_;
             context.color = 0xff445566;
             cpu.x[1] = op == Gl::Clear ? color_buffer_bit : 0x9117;
@@ -2871,9 +3017,9 @@ struct Arm64HostGlesSamplingCheck {
                 texture->storage = peer.make_storage(2, 2, surface_pixel_format_bgra);
                 std::promise<void> first, entered, last;
                 blocker = block(first);
-                for (unsigned i = 0; i != 32; ++i)
+                for (unsigned i = 0; i != 64; ++i)
                     call(peer.gateway_, color_buffer_bit);
-                require(owner.pending_private_draws.size() == 32 && !bridge.has_pending_host_call(),
+                require(owner.pending_private_draws.size() == 64 && !bridge.has_pending_host_call(),
                     "PID 2 did not own all private credits");
                 fb.color_texture = source;
                 cpu.x[1] = color_buffer_bit;
@@ -2975,7 +3121,7 @@ struct Arm64HostGlesSamplingCheck {
         flush_and_wait();
         {
             std::vector<std::shared_ptr<GlesWorkResult>> held;
-            for (unsigned i = 0; i < 128; ++i) {
+            for (unsigned i = 0; i < 256; ++i) {
                 held.push_back(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
                 await(held.back());
             }
@@ -3910,9 +4056,9 @@ struct Arm64HostGlesSamplingCheck {
         immediate(Gl::FenceSync);
         const auto fence = cpu.x[0];
         require(fence != 0, "private fence admission failed");
-        for (unsigned pass = 1; pass < 32; ++pass)
+        for (unsigned pass = 1; pass < 64; ++pass)
             immediate_draw(18);
-        require(group.pending_private_draws.size() == 32, "private pipeline did not fill");
+        require(group.pending_private_draws.size() == 64, "private pipeline did not fill");
         cpu.x[1] = fence;
         cpu.x[2] = cpu.x[3] = 0;
         immediate(Gl::ClientWaitSync);
@@ -3926,9 +4072,9 @@ struct Arm64HostGlesSamplingCheck {
         require(memory.read32(base + 128) == 0x9118, "pending fence reported signaled");
         release.set_value();
         await(blocker);
-        for (unsigned pass = 32; pass < 80; ++pass) {
+        for (unsigned pass = 64; pass < 80; ++pass) {
             draw(18);
-            require(group.pending_private_draws.size() <= 32, "private ticket limit exceeded");
+            require(group.pending_private_draws.size() <= 64, "private ticket limit exceeded");
         }
         context.texture_units.back()[0].reset();
         require(group.programs.create_shader(vertex_shader, 70) == 70 &&
@@ -4214,8 +4360,10 @@ int main(int argc, char** argv)
     check_deferred_surface_publication();
     check_deferred_arm32_import_order();
     check();
-    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_fifo();
-    ilemu::shutdown_gles_program_worker();
+    for (bool slice_local : { false, true }) {
+        ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_fifo(slice_local);
+        ilemu::shutdown_gles_program_worker();
+    }
     const bool vulkan = argc == 2 && std::string_view(argv[1]) == "--vulkan";
     require(argc == 1 || vulkan || (argc == 2 && std::string_view(argv[1]) == "--egl"),
         "usage: ilemu_gles_draw_readback_check [--egl|--vulkan]");

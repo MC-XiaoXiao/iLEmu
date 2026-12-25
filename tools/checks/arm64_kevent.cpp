@@ -264,20 +264,28 @@ void check_bulk_waits(Fixture& f)
 {
     const auto fd = f.queue();
     const auto ms = f.cpu.counter_frequency() / 1'000U;
+    const auto initial = f.kernel.wait_summary_revision();
     for (unsigned slot = 256; slot; --slot) {
         f.kernel.select_thread(slot);
         require(f.memory.write64(timeout_address + 8, (1 + slot % 2) * 1'000'000U) &&
             f.kevent(fd, {}, 1) == 0 && f.kernel.take_thread_block(), "park bulk kevent");
     }
+    require(f.kernel.wait_summary_revision() > initial, "wait insertion changed no revision");
+    std::vector<Arm64ThreadWake> ready;
     for (unsigned batch = 0; batch < 2; ++batch) {
         const auto due = f.ticks + (batch + 1) * ms;
         require(f.kernel.next_thread_deadline() == due, "retain the next kevent deadline");
-        const auto ready = f.kernel.collect_ready_threads(due);
+        const auto revision = f.kernel.wait_summary_revision();
+        f.kernel.collect_ready_threads(due, Arm64WakeMask::Deadline, ready);
+        require(f.kernel.wait_summary_revision() > revision, "deadline retirement changed no revision");
         require(ready.size() == 128, "retire exactly the due kevent slots");
         for (unsigned i = 0; i < ready.size(); ++i)
             require(ready[i].slot == 2 * (i + 1) - batch && !ready[i].x0,
                 "stable kevent compaction");
     }
+    const auto capacity = ready.capacity();
+    f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::All, ready);
+    require(ready.empty() && ready.capacity() == capacity, "empty probe did not reuse cleared output");
     require(!f.kernel.next_thread_deadline() && !f.kernel.wait_sources() &&
         f.memory.write64(timeout_address + 8, 0), "all kevent waits retired");
     f.kernel.select_thread(0);
@@ -318,7 +326,7 @@ void check_wait_deadlines(Fixture& f)
     require(f.kernel.next_thread_deadline() == 20 * millisecond,
         "one-shot delivery exposes the next deadline");
     f.ticks = 20 * millisecond;
-    const auto ready = f.kernel.collect_ready_threads(f.ticks);
+    const auto ready = f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Deadline);
     require(ready.size() == 1 && ready.front().slot == 0, "due child wakes parent");
     require(!f.kernel.wait_sources() && !f.kernel.next_thread_deadline(),
         "unindex last ready event waiter");
@@ -347,10 +355,13 @@ void check_wait_deadlines(Fixture& f)
             f.kernel.take_thread_block() && f.kernel.wait_sources().host,
         "park select on a dynamic queue");
     f.kernel.select_thread(1);
+    const auto before_close = f.kernel.wait_summary_revision();
     f.call(6, std::array { watched });
-    require(!f.kernel.wait_sources().host && !f.kernel.next_thread_deadline(),
+    const auto closed_revision = f.kernel.wait_summary_revision();
+    require(closed_revision > before_close && !f.kernel.wait_sources().host && !f.kernel.next_thread_deadline(),
         "select kept closed descriptor dependencies");
-    require(f.queue() == watched && f.kernel.wait_sources().host,
+    require(f.queue() == watched && f.kernel.wait_summary_revision() > closed_revision &&
+            f.kernel.wait_sources().host,
         "select ignored a reused descriptor");
     f.add(watched, { 4, filter_timer, event_add | event_one_shot, 0, 5 });
     require(f.kernel.next_thread_deadline() == f.ticks + 5 * millisecond,

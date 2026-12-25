@@ -17,7 +17,7 @@ struct Arm64SliceRun {
 // Realtime reservations may span several native runs. Keep the original
 // interrupt polling interval even on a compute-only guest loop.
 inline constexpr std::uint64_t arm64_poll_quantum = 16'384;
-inline constexpr unsigned maximum_slice_local_calls = 96;
+inline constexpr unsigned maximum_slice_local_calls = 256;
 constexpr std::uint64_t arm64_run_quantum(bool realtime)
 {
     return realtime ? 4 * arm64_poll_quantum : arm64_poll_quantum;

@@ -30,10 +30,10 @@
 namespace ilemu::runtime_detail {
 namespace {
     using namespace gles_abi;
-    // Leave at least 48 slots of the 128-command FIFO for barriers,
+    // Leave at least 96 slots of the 256-command FIFO for barriers,
     // readbacks, flushes and other tasks. Independent byte caps still apply.
-    constexpr unsigned private_limit = 32, deferred_limit = 48, batch_limit = 32;
-    static_assert(batch_limit <= deferred_limit && private_limit + deferred_limit <= 80);
+    constexpr unsigned private_limit = 64, deferred_limit = 96, batch_limit = 64;
+    static_assert(batch_limit <= deferred_limit && private_limit + deferred_limit <= 160);
     std::atomic<unsigned> active_private {}, active_deferred {};
 
     bool reserve_ticket(std::atomic<unsigned>& count, unsigned limit)
@@ -2644,7 +2644,8 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         std::size_t bytes {};
         try {
             initial_prepared = group.worker->prepare_draw(frame, target->key, draw, mode,
-                raster, thread, bytes, true, true, display.surface_store());
+                raster, thread, bytes, true, true, display.surface_store(),
+                GlesProgramWorker::TargetCapture::PrivateFifo);
         } catch (const std::length_error&) {
             try_native = false;
         }
@@ -2785,7 +2786,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 std::size_t bytes {};
                 try {
                     prepared = group.worker->prepare_draw(frame, target->key, draw, mode,
-                        raster, thread, bytes, true, true, display.surface_store());
+                        raster, thread, bytes, true, true, display.surface_store(),
+                        pipeline_native ? GlesProgramWorker::TargetCapture::PrivateFifo
+                                        : GlesProgramWorker::TargetCapture::Retained);
                     if (!prepared)
                         return false;
                 } catch (const std::length_error&) {

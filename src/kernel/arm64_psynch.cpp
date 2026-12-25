@@ -72,7 +72,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
                           std::optional<std::uint64_t> deadline = std::nullopt) {
         const auto result = notify(outcome);
         if (outcome.blocked) {
-            deadline_dirty_ = true;
+            invalidate_wait_deadline();
             psynch_waits_.insert_or_assign(slot, deadline);
             thread_blocked_ = true;
         }
@@ -183,7 +183,7 @@ void Arm64DarwinKernel::collect_ready_psynch_waits(
             ++it;
             continue;
         }
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         it = psynch_waits_.erase(it);
     }
 }
@@ -191,7 +191,7 @@ void Arm64DarwinKernel::collect_ready_psynch_waits(
 void Arm64DarwinKernel::clear_psynch_waits()
 {
     static_cast<void>(shared_state_->psynch_runtime->clear_process(pid()));
-    deadline_dirty_ = true;
+    invalidate_wait_deadline();
     psynch_waits_.clear();
 }
 

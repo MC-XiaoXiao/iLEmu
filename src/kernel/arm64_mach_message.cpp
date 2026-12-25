@@ -1291,7 +1291,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
         deadline = tick_deadline(now, timeout, frequency);
         pending.deadline = send_receive_deadline(*shared_state_, timeout);
     }
-    deadline_dirty_ = true;
+    invalidate_wait_deadline();
     const auto [entry, inserted] = mach_receive_waits_.try_emplace(
         slot, MachReceiveWait { address, ticket, deadline });
     if (!inserted)
@@ -1397,7 +1397,7 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
         ready.push_back({ slot, *result, std::nullopt });
     }
     if (ready.size() != first_wake) {
-        deadline_dirty_ = true;
+        invalidate_wait_deadline();
         erase_woken_slots(mach_receive_waits_, std::span { ready }.subspan(first_wake));
     }
 }
@@ -1413,7 +1413,7 @@ void Arm64DarwinKernel::clear_mach_waits()
     }
     for (const auto& [slot, wait] : mach_receive_waits_)
         shared_state_->cancel_mach_receives_locked(process_->pid, slot);
-    deadline_dirty_ = true;
+    invalidate_wait_deadline();
     mach_receive_waits_.clear();
 }
 

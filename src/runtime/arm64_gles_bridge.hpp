@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "graphics/eagl_dispatch_profile.hpp"
+#include "arm64_host_gles.hpp"
 
 #include <array>
 #include <chrono>
@@ -20,8 +20,6 @@ struct Arm64State;
 struct KernelSharedState;
 
 namespace runtime_detail {
-    class Arm64HostGles;
-
     // Selectively route a verified context-first GLI dispatch table to the
     // host. Native entries remain callable for everything outside the supported
     // path.
@@ -47,8 +45,9 @@ namespace runtime_detail {
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
             Arm64DisplayResources&, bool gpu_denied = false,
             KernelSharedState* = nullptr);
-        [[nodiscard]] bool dispatch_slice_local(AddressSpace64&, Arm64State&,
-            std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&);
+        [[nodiscard]] Arm64HostGles::SliceLocalResult dispatch_slice_local(AddressSpace64&, Arm64State&,
+            std::uint32_t svc, std::uint32_t thread, Arm64DisplayResources&, bool gpu_denied,
+            bool* check_time_next = nullptr);
 
     private:
         friend struct Arm64HostGlesSamplingCheck;

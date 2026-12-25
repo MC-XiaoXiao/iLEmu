@@ -916,13 +916,14 @@ struct Arm64HostGlesSamplingCheck {
         auto& group = gles.sharegroups_[context.sharegroup];
         gles.gateway_ = app;
         Arm64State cpu {};
-        const auto issue = [&](Gl operation) {
+        const auto issue = [&](Gl operation, bool denied = false) {
             gles.operations_[0] = operation;
             cpu.x[0] = 1;
             cpu.x[30] = app + 32;
             cpu.pc = app + 4;
             const bool handled = gles.dispatch_slice_local(memory, cpu,
-                Arm64HostGles::gateway_svc, 1, display);
+                Arm64HostGles::gateway_svc, 1, display, denied) ==
+                Arm64HostGles::SliceLocalResult::Completed;
             assert(cpu.pc == (handled ? cpu.x[30] : app + 4));
             return handled;
         };
@@ -931,7 +932,7 @@ struct Arm64HostGlesSamplingCheck {
             cpu.x[1] = gles_abi::framebuffer;
             cpu.x[2] = 0;
             assert(issue(Gl::BindFramebuffer));
-            assert(!issue(Gl::DrawArrays));
+            assert(!issue(Gl::DrawArrays, true));
             // No renderer is needed for full dispatch of a state-only call.
             gles.operations_[0] = Gl::BindFramebuffer;
             assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
@@ -967,6 +968,21 @@ struct Arm64HostGlesSamplingCheck {
             Arm64PerfWindow perf { "completion" };
             assert(gles.complete_host_calls() == std::vector<std::uint32_t> { 1 });
             assert(perf.finish().find("gl_op=_glBindFramebuffer local=0 declined=0 dispatch=0 continuation=1") != std::string::npos);
+        }
+        for (auto op : { Gl::Flush, Gl::Clear, Gl::DrawArrays, Gl::DrawElements }) {
+            // No framebuffer. Compare both immediate validation and policy
+            // rejection with a normal gateway invocation.
+            cpu.x[1] = gles_abi::color_buffer_bit;
+            assert(!issue(op, true) && cpu.x[0] == 1 && !context.error->load());
+            assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display, true));
+            assert(cpu.pc == cpu.x[30] && !cpu.x[0] && context.error->take() == gles_abi::invalid_operation);
+            assert(issue(op));
+            const auto error = context.error->take();
+            const auto local = cpu;
+            cpu.pc = app + 4;
+            cpu.x[0] = 1;
+            assert(gles.dispatch(memory, cpu, Arm64HostGles::gateway_svc, 1, 1, display));
+            assert(cpu.pc == local.pc && cpu.x == local.x && context.error->take() == error);
         }
         // A completed draw failure precedes this query's invalid enum.
         auto failed = std::make_shared<GlesWorkResult>();

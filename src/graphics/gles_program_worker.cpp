@@ -39,7 +39,7 @@ struct GlesWorkResult::Credits {
 
 namespace {
     using Credits = GlesWorkResult::Credits;
-    constexpr std::size_t command_limit = 128;
+    constexpr std::size_t command_limit = 256;
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
     std::atomic_uint64_t completion_generation { 1 };
@@ -825,7 +825,7 @@ namespace {
     // the bounded queued/running set; neither can grow without a fixed limit.
     std::size_t payload_bytes(const DisplayFrame& frame,
         const GlesProgramDraw& draw, const GlesRasterState& raster,
-        bool read_target, bool private_target, const UniformSnapshot* cached,
+        bool read_target, GlesProgramWorker::TargetCapture capture, const UniformSnapshot* cached,
         std::size_t& uniform_bytes)
     {
         std::size_t bytes = sizeof(DrawPacket);
@@ -845,7 +845,7 @@ namespace {
                 };
             // Private FIFO targets retain zero output pixels on CPU (result_bytes=0)
             // and execute serially on the worker, so only charge actual input pixels.
-            if (private_target) {
+            if (capture == GlesProgramWorker::TargetCapture::PrivateFifo) {
                 add(sizeof(std::uint32_t), frame.pixels.size());
             } else {
                 add(sizeof(std::uint32_t), std::max(frame.pixels.size(),
@@ -1209,6 +1209,7 @@ class GlesProgramWorker::PreparedDraw {
     std::shared_ptr<GlesWorkResult> input_readback;
     bool inputs_ready { };
     bool read_target { };
+    TargetCapture capture { TargetCapture::Retained };
     std::size_t bytes { }, issuer { };
     std::uint64_t epoch { };
     std::shared_ptr<GlesWorkResult> accepted;
@@ -1514,10 +1515,20 @@ std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
-    bool read_target, bool native_target, const SurfaceStore& surfaces)
+    bool read_target, bool native_target, const SurfaceStore& surfaces, TargetCapture capture)
 {
-    return prepare_draw_impl(frame, target, draw, mode, raster, issuer,
-        bytes, read_target, native_target, surfaces, nullptr);
+    if (capture == TargetCapture::PrivateFifo && !(read_target && native_target))
+        throw std::invalid_argument { "private FIFO requires a native read target" };
+    auto prepared = prepare_draw_impl(frame, target, draw, mode, raster, issuer,
+        bytes, read_target, native_target, capture, surfaces, nullptr);
+    // Texture capture requirements are known only after freezing inputs.
+    // A split readback must hold full credit before the packet escapes.
+    if (capture == TargetCapture::PrivateFifo && prepared && !can_capture_private_target(*prepared)) {
+        prepared.reset();
+        return prepare_draw_impl(frame, target, draw, mode, raster, issuer,
+            bytes, read_target, native_target, TargetCapture::Retained, surfaces, nullptr);
+    }
+    return prepared;
 }
 
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
@@ -1528,7 +1539,7 @@ GlesProgramWorker::prepare_cpu_draw(DisplayFrame& frame,
 {
     std::size_t bytes {};
     return prepare_draw_impl(frame, target, draw, mode, raster, issuer,
-        bytes, false, false, surfaces, &frame.pixels, previous_sequence);
+        bytes, false, false, TargetCapture::Retained, surfaces, &frame.pixels, previous_sequence);
 }
 
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
@@ -1541,7 +1552,7 @@ GlesProgramWorker::prepare_cpu_draw(const std::shared_ptr<const DisplayFrame>& f
         throw std::invalid_argument { "invalid retained GLES image" };
     std::size_t bytes {};
     return prepare_draw_impl(*frame, target, draw, mode, raster, issuer,
-        payload_size ? *payload_size : bytes, false, false, surfaces, nullptr, previous_sequence, frame);
+        payload_size ? *payload_size : bytes, false, false, TargetCapture::Retained, surfaces, nullptr, previous_sequence, frame);
 }
 
 std::span<const std::uint32_t> GlesProgramWorker::cpu_draw_baseline(
@@ -1574,7 +1585,7 @@ std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
-    bool read_target, bool native_target, const SurfaceStore& surfaces,
+    bool read_target, bool native_target, TargetCapture capture, const SurfaceStore& surfaces,
     std::vector<std::uint32_t>* owned_pixels, std::uint64_t previous_sequence,
     std::shared_ptr<const DisplayFrame> retained_frame)
 {
@@ -1583,7 +1594,7 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     auto* cached = draw.cache_uniforms && draw.state
         ? &state_->uniform_cache[draw.program % state_->uniform_cache.size()] : nullptr;
     std::size_t uniform_bytes {};
-    bytes = payload_bytes(frame, draw, raster, read_target, native_target, cached, uniform_bytes);
+    bytes = payload_bytes(frame, draw, raster, read_target, capture, cached, uniform_bytes);
     auto credit = state_->executor->reserve_preparation(bytes);
     if (!credit)
         return { };
@@ -1593,6 +1604,7 @@ GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
     prepared->epoch = state_->epochs[issuer];
     prepared->bytes = bytes;
     prepared->read_target = read_target;
+    prepared->capture = capture;
     prepared->packet = snapshot(
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface,
@@ -1625,6 +1637,8 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
     std::shared_ptr<GlesRenderer> renderer,
     std::shared_ptr<HostSurface> surface, bool reuse_private_target)
 {
+    if (draw->capture == TargetCapture::PrivateFifo)
+        throw std::invalid_argument { "private FIFO packet cannot retain a readback" };
     if (draw->input_readback)
         return draw->input_readback;
     const auto epoch = state_->epochs.find(draw->issuer);

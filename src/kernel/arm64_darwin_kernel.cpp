@@ -624,8 +624,7 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
             // A parked select can still name a closed descriptor. Its summary
             // may have been queried between close and reuse of this number.
             if (!select_waits_.empty()) {
-                cached_sources_.reset();
-                deadline_dirty_ = true;
+                invalidate_wait_summary();
             }
             return fd;
         }

@@ -399,7 +399,7 @@ private:
         config.optimizations &= ~Dynarmic::OptimizationFlag::MiscIROpt;
         // Growing tasks otherwise repeatedly evict their entire translations
         // while loading frameworks and composing the SpringBoard interface.
-        config.code_cache_size = (cache_ ? 32 : 64) * 1024 * 1024;
+        config.code_cache_size = 64 * 1024 * 1024;
         if (cache_)
             config.shared_slab = cache_->impl_->slab;
         return config;

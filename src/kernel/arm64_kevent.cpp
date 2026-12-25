@@ -1207,8 +1207,8 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
     const auto first_wake = ready.size();
     for (const auto& [slot, wait] : kevent_waits_) {
         const auto queue = wait.queue.lock();
-        if (queue && !intersects(mask, M::Deadline | M::Direct)) {
-            const auto& scan = queue->negative;
+        if (queue && !queue->may_watch_queues && !intersects(mask, M::Direct)) {
+            auto& scan = queue->negative;
             // Dynamic descriptors and child queues are always probed. A
             // complete negative scan describes every other enabled filter.
             if (scan.timers_current(pid(), now, wait.frequency) && scan.dynamic_notes.empty() &&
@@ -1216,7 +1216,9 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
                 !(scan.tracks_guest_io && intersects(mask, M::Io)) &&
                 !(scan.tracks_notifications && intersects(mask, M::Notes)) &&
                 !(scan.tracks_vnode && intersects(mask, M::Files)) &&
-                (!wait.deadline || *wait.deadline > now)) {
+                (!wait.deadline || *wait.deadline > now) &&
+                (!intersects(mask, M::Deadline) ||
+                    scan.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot()))) {
                 continue;
             }
         }

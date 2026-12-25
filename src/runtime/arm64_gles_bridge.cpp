@@ -153,11 +153,19 @@ void Arm64GlesBridge::install(
     std::ranges::copy(functions.slots, slots_.begin());
 }
 
-bool Arm64GlesBridge::dispatch_slice_local(AddressSpace64& memory,
+Arm64HostGles::SliceLocalResult Arm64GlesBridge::dispatch_slice_local(AddressSpace64& memory,
     Arm64State& state, std::uint32_t svc, std::uint32_t thread,
-    Arm64DisplayResources& display)
+    Arm64DisplayResources& display, bool gpu_denied, bool* check_time_next)
 {
-    return host_ && host_->dispatch_slice_local(memory, state, svc, thread, display);
+    using Result = Arm64HostGles::SliceLocalResult;
+    if (!host_)
+        return Result::Declined;
+    const auto result = host_->dispatch_slice_local(memory, state, svc, thread, display, gpu_denied, check_time_next);
+    // An accepted command completes in its continuation. Only a barrier
+    // or initialization wait should execute the guest instruction again.
+    if (result == Result::Blocked && !host_->host_call_->retry_instruction)
+        state.pc = state.x[30];
+    return result;
 }
 
 bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,

@@ -279,7 +279,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_message(
     if ((flags & abi::message_dont_wait) != 0 ||
         (socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
-    cached_sources_.reset();
+    invalidate_wait_sources();
     socket_message_waits_.emplace(current_thread_slot_, SocketMessageWait {
         socket, std::make_shared<SocketMessage>(std::move(message)) });
     thread_blocked_ = true;
@@ -424,7 +424,7 @@ void Arm64DarwinKernel::collect_ready_socket_messages(
         }
         ready.push_back({ entry->first,
             result->error != 0 ? result->error : result->first, result->error != 0 });
-        cached_sources_.reset();
+        invalidate_wait_sources();
         entry = socket_message_waits_.erase(entry);
     }
 }

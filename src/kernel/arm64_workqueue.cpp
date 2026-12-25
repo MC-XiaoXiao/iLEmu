@@ -93,6 +93,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
             }
         }
         signals_.reset_workqueue_thread(current_thread_slot_);
+        ++wait_summary_revision_;
         pthread_runtime_.park_worker(current_thread_slot_);
         thread_blocked_ = true;
         return { };
@@ -108,6 +109,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
     if (!pthread_runtime_.request_dispatch_threads(
             count, priority, (encoded & overcommit) != 0, priority))
         return ReturnValue::failure(no_memory);
+    ++wait_summary_revision_;
     // Dispatch can request work without parking its caller. Start eligible
     // workers at the slice boundary, before the session considers sleeping.
     const std::lock_guard lock { shared_state_->mach_mutex };
@@ -129,13 +131,15 @@ void Arm64DarwinKernel::expire_workqueue_idle_locked(std::uint64_t now)
         static_cast<void>(scheduler_->wake_thread({ pid(), entry->slot }));
         pthread_runtime_.remove_worker(entry->slot);
     }
+    ++wait_summary_revision_;
     workqueue_idle_threads_.erase(workqueue_idle_threads_.begin(), due);
 }
 
 void Arm64DarwinKernel::cancel_workqueue_idle(std::uint32_t slot)
 {
-    std::erase_if(workqueue_idle_threads_,
-        [slot](const auto& thread) { return thread.slot == slot; });
+    if (std::erase_if(workqueue_idle_threads_,
+            [slot](const auto& thread) { return thread.slot == slot; }))
+        ++wait_summary_revision_;
 }
 
 std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
@@ -165,6 +169,7 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
     const bool reuse = worker.has_value();
     if (!reuse && next_thread_slot_ == 0)
         return std::nullopt;
+    ++wait_summary_revision_;
     const auto item = pthread_runtime_.take_workitem(active, std::nullopt, !reuse);
     if (!item)
         return std::nullopt;
