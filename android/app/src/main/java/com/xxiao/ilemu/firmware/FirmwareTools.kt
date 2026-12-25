@@ -1,6 +1,7 @@
 package com.xxiao.ilemu.firmware
 
 import android.content.Context
+import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.RootfsArchive
 import java.io.File
 import java.io.FilterInputStream
@@ -9,12 +10,13 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 internal class FirmwareTools(context: Context, private val work: File, private val canceled: () -> Boolean) {
-    private val libraries = File(context.applicationInfo.nativeLibraryDir)
+    private val context = context.applicationContext
+    private val libraries = File(this.context.applicationInfo.nativeLibraryDir)
     private val errorLog = File(work, "tool-error.log")
 
     private fun launch(tool: String, arguments: List<String>, output: File? = null): Process {
         val executable = File(libraries, "lib$tool.so")
-        check(executable.canExecute()) { "固件工具未安装：$tool" }
+        check(executable.canExecute()) { context.getString(R.string.firmware_tool_not_installed, tool) }
         val builder = ProcessBuilder(listOf(executable.path) + arguments).directory(work)
             .redirectError(errorLog)
         if (output != null) builder.redirectOutput(output)
@@ -55,7 +57,16 @@ internal class FirmwareTools(context: Context, private val work: File, private v
         val process = launch("firmware_hfstar", listOf("-e", "-s", "--rsrc-ext", ".ilemu-rsrc",
             "--format", "pax", "--options", "xattrheader=LIBARCHIVE", volume.path, "-"))
         try {
-            RootfsArchive.extract(TarProgressInputStream(process.inputStream, canceled, estimate, onProgress), target)
+            RootfsArchive.extract(
+                TarProgressInputStream(
+                    process.inputStream,
+                    canceled,
+                    context.getString(R.string.firmware_preparation_paused),
+                    estimate,
+                    onProgress,
+                ),
+                target,
+            )
             await(process)
             if (estimate != null) onProgress(100)
         } finally {
@@ -65,13 +76,13 @@ internal class FirmwareTools(context: Context, private val work: File, private v
 
     private fun await(process: Process, onTick: () -> Unit = {}) {
         while (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
-            check(!canceled()) { "已暂停固件准备" }
-            check(work.usableSpace > 64L * 1024 * 1024) { "存储空间不足" }
+            check(!canceled()) { context.getString(R.string.firmware_preparation_paused) }
+            check(work.usableSpace > 64L * 1024 * 1024) { context.getString(R.string.error_insufficient_storage) }
             onTick()
         }
         check(process.exitValue() == 0) {
             val raw = runCatching { errorLog.readText().takeLast(16384) }.getOrDefault("")
-            "固件工具失败 (${process.exitValue()})：" + cleanErrorOutput(raw).takeLast(4096)
+            context.getString(R.string.firmware_tool_failed, process.exitValue(), cleanErrorOutput(raw).takeLast(4096))
         }
     }
 
@@ -80,6 +91,7 @@ internal class FirmwareTools(context: Context, private val work: File, private v
     private class TarProgressInputStream(
         input: InputStream,
         private val canceled: () -> Boolean,
+        private val pausedMessage: String,
         private val estimate: HfsEstimate?,
         private val onProgress: (Int) -> Unit
     ) : FilterInputStream(input) {
@@ -102,7 +114,7 @@ internal class FirmwareTools(context: Context, private val work: File, private v
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
-            check(!canceled()) { "已暂停固件准备" }
+            check(!canceled()) { pausedMessage }
             val n = super.read(b, off, len)
             if (n > 0 && estimate != null) {
                 totalBytes += n

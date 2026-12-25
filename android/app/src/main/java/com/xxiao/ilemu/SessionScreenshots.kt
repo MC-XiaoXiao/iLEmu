@@ -26,14 +26,14 @@ internal class SessionScreenshots(context: Context, private val command: (String
         val pending = File(app.cacheDir, "screenshots/${UUID.randomUUID()}.png")
         pending.parentFile?.mkdirs()
         if (!command("snapshot ${pending.path}")) {
-            completed(Result.failure(IllegalStateException("模拟器尚未就绪，请稍候"))); return
+            completed(Result.failure(IllegalStateException(app.getString(R.string.emulator_not_ready)))); return
         }
         busy = true
         executor.execute {
             val result = runCatching {
                 val deadline = SystemClock.elapsedRealtime() + 10000
                 while (!pending.isFile) {
-                    check(NativeBridge.isRunning() && SystemClock.elapsedRealtime() < deadline) { "未能取得画面，请稍后重试" }
+                    check(NativeBridge.isRunning() && SystemClock.elapsedRealtime() < deadline) { app.getString(R.string.screenshot_capture_timeout) }
                     Thread.sleep(50)
                 }
                 publish(pending)
@@ -53,18 +53,18 @@ internal class SessionScreenshots(context: Context, private val command: (String
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/iLEmu")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("无法创建截图")
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error(app.getString(R.string.screenshot_create_failed))
             try {
-                val output = resolver.openOutputStream(uri) ?: error("无法保存截图")
+                val output = resolver.openOutputStream(uri) ?: error(app.getString(R.string.screenshot_save_failed))
                 output.use { target -> file.inputStream().use { it.copyTo(target) } }
                 resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
             } catch (error: Exception) { resolver.delete(uri, null, null); throw error }
-            return "截图已保存到相册 iLEmu"
+            return app.getString(R.string.screenshot_saved_gallery)
         }
         // Legacy Android can save without asking for broad storage access.
         val directory = app.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: File(app.filesDir, "pictures")
         directory.mkdirs(); file.copyTo(File(directory, name))
-        return "截图已保存到 App 图片目录"
+        return app.getString(R.string.screenshot_saved_app_dir)
     }
     fun close() { executor.shutdown() }
 }

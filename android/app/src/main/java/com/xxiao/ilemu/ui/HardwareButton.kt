@@ -12,6 +12,7 @@ import android.view.MotionEvent
 import android.widget.Toast
 import androidx.appcompat.widget.AppCompatButton
 import com.xxiao.ilemu.AppSettings
+import com.xxiao.ilemu.R
 
 internal enum class KeyShape { Home, Side, Top, RockerUpper, RockerLower }
 
@@ -82,7 +83,7 @@ internal class HardwareButton(context: Context, label: String, private val key: 
         isPressed = pressed; invalidate()
         highlight.set(pressed)
     }
-    private fun unavailable() { Toast.makeText(context, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show() }
+    private fun unavailable() { Toast.makeText(context, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show() }
     fun release() {
         if (down) send("button $key up")
         down = false; feedback(false)

@@ -29,7 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -51,6 +53,7 @@ internal fun LogsScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val entry = remember(containerId) {
         ContainerRepository.cached(containerId)
@@ -109,7 +112,7 @@ internal fun LogsScreen(
                     title = {
                         Column {
                             Text(
-                                text = "运行日志",
+                                text = stringResource(R.string.logs_title),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -126,7 +129,7 @@ internal fun LogsScreen(
                         IconButton(onClick = onBack) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_back),
-                                contentDescription = "返回",
+                                contentDescription = stringResource(R.string.action_back),
                             )
                         }
                     },
@@ -134,38 +137,40 @@ internal fun LogsScreen(
                         IconButton(onClick = { controller?.refresh(force = true, scrollToBottom = false) }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_refresh),
-                                contentDescription = "刷新日志",
+                                contentDescription = stringResource(R.string.refresh),
                             )
                         }
                         IconButton(onClick = { controller?.scrollToBottom() }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_scroll_bottom),
-                                contentDescription = "滚到底部",
+                                contentDescription = stringResource(R.string.logs_scroll_to_bottom),
                             )
                         }
                         IconButton(enabled = loaded, onClick = {
                             val content = logTextView?.text?.toString().orEmpty()
                             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                                ClipData.newPlainText("${entry.name} 运行日志", content),
+                                ClipData.newPlainText(resources.getString(R.string.logs_clipboard_label, entry.name), content),
                             )
-                            Toast.makeText(context, "已复制日志到剪贴板", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, R.string.logs_copied, Toast.LENGTH_SHORT).show()
                         }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_copy),
-                                contentDescription = "复制日志",
+                                contentDescription = stringResource(R.string.logs_copy_action),
                             )
                         }
                         IconButton(enabled = loaded, onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "iLEmu 运行日志 - ${entry.name}")
+                                putExtra(Intent.EXTRA_SUBJECT, resources.getString(R.string.logs_share_subject, entry.name))
                                 putExtra(Intent.EXTRA_TEXT, logTextView?.text?.toString().orEmpty())
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "分享运行日志"))
+                            context.startActivity(
+                                Intent.createChooser(shareIntent, resources.getString(R.string.logs_share_chooser_title)),
+                            )
                         }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_share),
-                                contentDescription = "分享日志",
+                                contentDescription = stringResource(R.string.logs_share_action),
                             )
                         }
                     },

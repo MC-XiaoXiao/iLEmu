@@ -1,5 +1,6 @@
 package com.xxiao.ilemu.ui.compose
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -71,6 +72,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.R
+import com.xxiao.ilemu.SessionExecutor
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerLogo
 import com.xxiao.ilemu.containers.JsonObjectValue
@@ -86,7 +89,7 @@ import com.xxiao.ilemu.containers.ContainerOperation
 import com.xxiao.ilemu.containers.ContainerRepository
 import com.xxiao.ilemu.containers.ContainerStorage
 import com.xxiao.ilemu.containers.ContainerTasks
-import com.xxiao.ilemu.firmware.DownloadState
+import com.xxiao.ilemu.firmware.DownloadPhase
 import com.xxiao.ilemu.firmware.DownloadedFirmwareStore
 import com.xxiao.ilemu.firmware.FirmwareCatalog
 import com.xxiao.ilemu.firmware.FirmwareDownloadService
@@ -100,8 +103,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val JitSizes = listOf(8, 16, 32, 64, 128)
-private const val DefaultLocalSourceHint = "可导入 rootfs、解包的 IPSW 或容器快照，自动识别版本。"
+private val CoreOverrideOptions = listOf(Container.AUTO_CORES, 1, 2, 4)
+
+private fun formatCoresLabel(context: Context, cores: Int, deviceCores: Int?, recommendAuto: Boolean = false): String = when {
+    cores <= Container.AUTO_CORES -> when {
+        deviceCores != null && recommendAuto -> context.getString(R.string.container_editor_cores_auto_device_recommended, deviceCores)
+        deviceCores != null -> context.getString(R.string.container_editor_cores_auto_device, deviceCores)
+        recommendAuto -> context.getString(R.string.container_editor_cores_auto_recommended)
+        else -> context.getString(R.string.container_editor_cores_auto)
+    }
+    else -> context.getString(R.string.container_editor_cores_count, cores)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,6 +124,7 @@ internal fun ContainerEditorScreen(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val app = context.applicationContext
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -125,14 +138,14 @@ internal fun ContainerEditorScreen(
     val editing = containerId != null
     val opState = operation.state
 
-    var initError by remember { mutableStateOf<String?>(null) }
+    var initError by remember(containerId) { mutableStateOf<String?>(null) }
     var original by remember(containerId) {
         mutableStateOf(
             runCatching {
-                val loaded = containerId?.let { ContainerRepository.cached(it) ?: error("容器不存在") }
-                loaded?.let { check(!ContainerTasks.isBusy(it.id) || opState.working) { "容器正在使用中" } }
+                val loaded = containerId?.let { ContainerRepository.cached(it) ?: error(resources.getString(R.string.error_container_not_found)) }
+                loaded?.let { check(!ContainerTasks.isBusy(it.id) || opState.working) { resources.getString(R.string.error_container_in_use) } }
                 loaded
-            }.onFailure { initError = it.message ?: "无法读取容器" }.getOrNull(),
+            }.onFailure { initError = it.message ?: resources.getString(R.string.container_editor_load_failed) }.getOrNull(),
         )
     }
 
@@ -156,34 +169,27 @@ internal fun ContainerEditorScreen(
     val working = opState.working || resolvingSource || resolvingStorage
     var savedReleaseBuild by rememberSaveable(containerId) { mutableStateOf<String?>(null) }
     var savedReleaseUrl by rememberSaveable(containerId) { mutableStateOf<String?>(null) }
-    var releases by remember { mutableStateOf<List<FirmwareRelease>>(emptyList()) }
-    var catalogLoading by remember { mutableStateOf(false) }
-    var selectedReleaseIndex by remember { mutableIntStateOf(0) }
+    var releases by remember(containerId) { mutableStateOf<List<FirmwareRelease>>(emptyList()) }
+    var catalogLoading by remember(containerId) { mutableStateOf(false) }
+    var catalogFailed by remember(containerId) { mutableStateOf(false) }
+    var selectedReleaseIndex by remember(containerId) { mutableIntStateOf(0) }
     var firmwareMenuExpanded by remember { mutableStateOf(false) }
     var catalogReloadTick by remember { mutableIntStateOf(0) }
 
-    var identity by remember { mutableStateOf<FirmwareIdentity?>(null) }
-    var sourceInfoText by remember {
-        mutableStateOf(
-            initialEntry?.let {
-                "iOS ${it.version} (${it.build})，" + if (it.ready) "已就绪" else "等待导入运行固件"
-            } ?: DefaultLocalSourceHint,
-        )
+    var identity by remember(containerId) { mutableStateOf<FirmwareIdentity?>(null) }
+    var localSourceInfoText by remember(containerId) {
+        mutableStateOf(resources.getString(R.string.container_editor_local_source_hint))
     }
 
     var cores by rememberSaveable(containerId) {
-        mutableIntStateOf((initialEntry?.cores ?: defaults.defaultCores).coerceIn(1, 8))
-    }
-    var jitCacheMiB by rememberSaveable(containerId) {
-        val raw = initialEntry?.jitCacheMiB ?: defaults.defaultJit
-        mutableIntStateOf(raw.takeIf { it in JitSizes } ?: JitSizes.first())
+        mutableIntStateOf((initialEntry?.cores ?: Container.AUTO_CORES).coerceIn(Container.AUTO_CORES, Container.MAX_CORES))
     }
     var headless by rememberSaveable(containerId) { mutableStateOf(initialEntry?.headless ?: false) }
     var decryptionKey by rememberSaveable(containerId) { mutableStateOf(initialEntry?.decryptionKey.orEmpty()) }
     var keyError by remember { mutableStateOf<String?>(null) }
     var advancedExpanded by rememberSaveable(containerId) { mutableStateOf(false) }
 
-    var statusText by remember { mutableStateOf(initError.orEmpty()) }
+    var statusText by remember(containerId) { mutableStateOf(initError.orEmpty()) }
     var logoSummary by remember { mutableStateOf("") }
     var canResetLogo by remember { mutableStateOf(false) }
     var logoPreview by remember { mutableStateOf<Bitmap?>(null) }
@@ -194,15 +200,22 @@ internal fun ContainerEditorScreen(
     var showStorageDialog by remember { mutableStateOf(false) }
     var pendingStorageConfirm by remember { mutableStateOf<Pair<Boolean, Uri?>?>(null) } // Pair(isSet, uri)
     var showCoresDialog by remember { mutableStateOf(false) }
-    var showJitDialog by remember { mutableStateOf(false) }
     var showLogoDialog by rememberSaveable(containerId) { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+
+    val selectedExecutor = defaults.sessionExecutor
+    var usingNativeExecutor by remember(selectedExecutor) { mutableStateOf(false) }
+    LaunchedEffect(app, selectedExecutor) {
+        usingNativeExecutor = selectedExecutor == SessionExecutor.NATIVE_A32 &&
+            withContext(Dispatchers.IO) { SessionExecutor.nativeUnavailableReason(app) == null }
+    }
 
     val folderNames = remember { mutableMapOf<Uri, String>() }
     suspend fun folderName(uri: Uri): String {
         folderNames[uri]?.let { return it }
         val name = withContext(Dispatchers.IO) {
-            runCatching { DocumentFile.fromTreeUri(app, uri)?.name }.getOrNull() ?: "所选文件夹"
+            runCatching { DocumentFile.fromTreeUri(app, uri)?.name }.getOrNull()
+                ?: app.getString(R.string.container_editor_selected_folder)
         }
         folderNames[uri] = name
         return name
@@ -226,10 +239,21 @@ internal fun ContainerEditorScreen(
         }
     }
 
+    fun busyWaitMessageRes(): Int = when {
+        resolvingSource -> R.string.container_editor_inspecting_wait
+        resolvingStorage || (opState.working && opState.kind == ContainerOperation.Kind.SYNC_STORAGE) ->
+            R.string.container_editor_syncing_wait
+        opState.working && opState.kind == ContainerOperation.Kind.IMPORT ->
+            R.string.container_editor_importing_wait
+        opState.working && opState.kind == ContainerOperation.Kind.DELETE ->
+            R.string.firmware_manager_deleting_wait
+        else -> R.string.container_editor_saving_wait
+    }
+
     fun updateExisting(change: (Container) -> Container) {
         val current = original ?: return
         if (working) {
-            Toast.makeText(context, "正在保存，请稍候", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, busyWaitMessageRes(), Toast.LENGTH_SHORT).show()
             return
         }
         statusText = ""
@@ -243,7 +267,7 @@ internal fun ContainerEditorScreen(
             val model = models.first { it.identifier == entry.device }
             statusText = ""
             operation.start(entry.id, {
-                ContainerLogo(repository.home(entry)).select(app.contentResolver, uri, model.width, model.height)
+                ContainerLogo(app, repository.home(entry)).select(app.contentResolver, uri, model.width, model.height)
             })
         }
     }
@@ -277,15 +301,16 @@ internal fun ContainerEditorScreen(
         }
         if (!opState.working) {
             original?.let { current ->
-                val latest = runCatching { ContainerRepository.cached(current.id) ?: error("容器不存在") }.getOrElse { error ->
-                    showError("无法读取容器：${error.message}")
+                val latest = runCatching {
+                    ContainerRepository.cached(current.id) ?: error(resources.getString(R.string.error_container_not_found))
+                }.getOrElse { error ->
+                    showError(resources.getString(R.string.container_editor_load_failed_detail, error.message))
                     onClose()
                     return@LaunchedEffect
                 }
                 original = latest
                 name = latest.name
                 cores = latest.cores
-                jitCacheMiB = latest.jitCacheMiB
                 headless = latest.headless
                 decryptionKey = latest.decryptionKey
                 if (storageTree != latest.storageTree) {
@@ -294,7 +319,13 @@ internal fun ContainerEditorScreen(
                 }
             }
             opState.error?.let { err ->
-                showError("保存失败：${err.message}")
+                val errorRes = when (opState.kind) {
+                    ContainerOperation.Kind.IMPORT -> R.string.container_editor_import_failed
+                    ContainerOperation.Kind.SYNC_STORAGE -> R.string.container_editor_storage_change_failed
+                    ContainerOperation.Kind.DELETE -> R.string.container_delete_failed
+                    ContainerOperation.Kind.SAVE -> R.string.container_editor_save_failed
+                }
+                showError(resources.getString(errorRes, err.message))
                 operation.consumeError()
             }
         }
@@ -308,7 +339,7 @@ internal fun ContainerEditorScreen(
         val sizePx = with(density) { 48.dp.roundToPx() }
         val result = withContext(Dispatchers.IO) {
             runCatching {
-                val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
+                val logo = ContainerLogo(app, repository.home(entry), firmwareStore.firmwareFile(entry))
                 logo.preview(entry.ready, model, sizePx)
             }
         }
@@ -317,25 +348,35 @@ internal fun ContainerEditorScreen(
             canResetLogo = it.canReset
             logoPreview = it.thumbnail.getOrNull()
         }
-        if (result.isFailure || result.getOrNull()?.thumbnail?.isFailure == true) showError("无法预览启动 Logo")
+        if (result.isFailure || result.getOrNull()?.thumbnail?.isFailure == true) {
+            showError(resources.getString(R.string.container_editor_logo_preview_failed))
+        }
     }
 
     // Load online firmware catalog when needed
     val fixedDeviceModel = original?.takeIf { it.ready || it.firmware != null }?.let { current ->
         models.firstOrNull { it.identifier == current.device }?.toString() ?: current.device
     }
+    val activeDeviceCores = (
+        original?.takeIf { fixedDeviceModel != null }?.let { current ->
+            models.firstOrNull { it.identifier == current.device }
+        } ?: models.getOrNull(selectedDeviceIndex)
+    )?.cores
     val needsOnlineCatalog = original?.ready != true && original?.firmware == null && !localMode && initError == null
 
     LaunchedEffect(selectedDeviceIndex, needsOnlineCatalog, catalogReloadTick) {
         if (!needsOnlineCatalog) return@LaunchedEffect
         val device = models.getOrNull(selectedDeviceIndex)?.identifier ?: return@LaunchedEffect
         catalogLoading = true
+        catalogFailed = false
+        if (!working) statusText = ""
         releases = emptyList()
         selectedReleaseIndex = 0
         val result = withContext(Dispatchers.IO) {
             runCatching { FirmwareCatalog(app).releases(device) }
         }
         catalogLoading = false
+        catalogFailed = result.isFailure
         val loaded = result.getOrDefault(emptyList())
         releases = loaded
         val matchedIndex = savedReleaseBuild?.let { build ->
@@ -347,7 +388,9 @@ internal fun ContainerEditorScreen(
         selectedReleaseIndex = matchedIndex
         suggestName(rels = loaded, relIdx = matchedIndex)
         if (result.isFailure && !working) {
-            statusText = "获取固件失败：${result.exceptionOrNull()?.message}；可切换至「本地导入」。"
+            statusText = resources.getString(R.string.container_editor_catalog_fetch_failed, result.exceptionOrNull()?.message)
+        } else if (!working) {
+            statusText = ""
         }
     }
 
@@ -357,12 +400,12 @@ internal fun ContainerEditorScreen(
         val uriStr = sourceUriString
         if (uriStr == null) {
             identity = null
-            sourceInfoText = DefaultLocalSourceHint
+            localSourceInfoText = resources.getString(R.string.container_editor_local_source_hint)
             return@LaunchedEffect
         }
         val uri = Uri.parse(uriStr)
         identity = null
-        sourceInfoText = "正在识别所选文件夹中的固件 plist…"
+        localSourceInfoText = resources.getString(R.string.container_editor_inspecting_folder)
         statusText = ""
         resolvingSource = true
         try {
@@ -373,8 +416,12 @@ internal fun ContainerEditorScreen(
                 runCatching { FirmwareImporter(app).identity(uri) }
             }
             val parsed = result.getOrNull()
-            sourceInfoText = parsed?.let { "已识别：iOS ${it.version} (${it.build})\n文件夹：${folderName(uri)}" }
-                ?: "目录识别失败：${result.exceptionOrNull()?.message ?: "未找到有效的固件信息"}"
+            localSourceInfoText = parsed?.let {
+                resources.getString(R.string.container_editor_folder_identified, it.version, it.build, folderName(uri))
+            } ?: resources.getString(
+                R.string.container_editor_folder_inspect_failed,
+                result.exceptionOrNull()?.message ?: resources.getString(R.string.container_editor_folder_no_valid_info),
+            )
             identity = parsed
             var nextDeviceIdx = selectedDeviceIndex
             parsed?.devices?.firstOrNull()?.let { device ->
@@ -388,7 +435,7 @@ internal fun ContainerEditorScreen(
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             sourceUriString = null
-            showError(error.message ?: "无法访问所选文件夹")
+            showError(error.message ?: resources.getString(R.string.container_editor_folder_access_failed))
         } finally {
             resolvingSource = false
         }
@@ -403,7 +450,7 @@ internal fun ContainerEditorScreen(
 
     fun handleBack() {
         if (working) {
-            Toast.makeText(context, "正在保存，请稍候", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, busyWaitMessageRes(), Toast.LENGTH_SHORT).show()
         } else {
             operation.reset()
             onClose()
@@ -413,11 +460,11 @@ internal fun ContainerEditorScreen(
     BackHandler(enabled = active) { handleBack() }
 
     fun validateName(value: String): String? =
-        if (value.length in 1..80) null else "请输入容器名称（1–80 个字符）"
+        if (value.length in 1..80) null else resources.getString(R.string.container_editor_name_validation_error)
 
     fun validateKey(value: String): String? =
         if (value.isEmpty() || value.matches(Regex("[a-fA-F0-9]{72}"))) null
-        else "RootFS 密钥应为 72 位十六进制字符串"
+        else resources.getString(R.string.container_editor_key_validation_error)
 
     fun prepareFirmware() {
         if (operation.state.working || resolvingSource || resolvingStorage || original?.ready == true || initError != null) return
@@ -439,13 +486,15 @@ internal fun ContainerEditorScreen(
             }
             val source = if (localMode) sourceUriString?.let(Uri::parse) else null
             if (localMode) {
-                require(source != null) { "请先选择要导入的固件文件夹" }
-                require(identity != null && identity!!.accepts(device)) { "请先完成目录识别，并选择匹配的设备" }
+                require(source != null) { resources.getString(R.string.container_editor_select_folder_first) }
+                require(identity != null && identity!!.accepts(device)) { resources.getString(R.string.container_editor_complete_inspection_first) }
             }
             val selected = if (!localMode && original?.firmware == null && original?.ready != true) {
                 releases.getOrNull(selectedReleaseIndex)
             } else null
-            require(original?.firmware != null || source != null || selected != null) { "请选择固件版本或切换到本地导入" }
+            require(original?.firmware != null || source != null || selected != null) {
+                resources.getString(R.string.container_editor_select_firmware_or_local)
+            }
 
             val entry = (original ?: Container(name = trimmedName, device = device)).copy(
                 name = trimmedName,
@@ -454,14 +503,16 @@ internal fun ContainerEditorScreen(
                 decryptionKey = key,
                 headless = headless,
                 cores = cores,
-                jitCacheMiB = jitCacheMiB,
                 version = selected?.version ?: original?.version ?: "",
                 build = selected?.build ?: original?.build ?: "",
                 firmware = original?.firmware ?: selected?.json()?.let(JsonObjectValue::of),
             )
-            statusText = if (source != null) "正在导入固件，请保持此页面打开…" else "正在保存容器…"
+            statusText = resources.getString(
+                if (source != null) R.string.container_editor_importing_keep_open
+                else R.string.container_editor_saving_container,
+            )
             var lastImportPublishAt = 0L
-            var lastImportPhase = ""
+            var lastImportPhase: DownloadPhase? = null
             var lastImportPercent: Int? = null
             operation.start(
                 entry.id,
@@ -474,8 +525,8 @@ internal fun ContainerEditorScreen(
                             lastImportPhase = phase
                             lastImportPercent = percent
                             lastImportPublishAt = now
-                            val label = if (phase == "固件已就绪") phase else DownloadState.formatStage(phase, percent)
-                            operation.updateProgress("$label，请保持此页面打开")
+                            val label = phase.formatStage(app, percent)
+                            operation.updateProgress(app.getString(R.string.container_editor_import_progress_keep_open, label))
                         }
                     } else {
                         repository.save(entry)
@@ -486,22 +537,38 @@ internal fun ContainerEditorScreen(
                         FirmwareDownloadService.start(app, entry.id)
                     }
                 },
+                kind = if (source != null) ContainerOperation.Kind.IMPORT else ContainerOperation.Kind.SAVE,
             )
         } catch (error: Exception) {
-            showError(error.message ?: "无法准备固件")
+            showError(error.message ?: resources.getString(R.string.container_editor_prepare_failed))
         }
     }
 
     val isReady = original?.ready == true
     val hasExistingFirmware = original?.firmware != null
-    val prepareLabel = when {
-        editing && localMode -> "导入固件"
-        editing -> "准备固件"
-        localMode -> "创建并导入"
-        else -> "创建并下载"
-    }
+    val existingFirmwareSummary = original?.let { entry ->
+        stringResource(
+            if (entry.ready) R.string.container_editor_firmware_ready
+            else R.string.container_editor_firmware_pending_prepare,
+            entry.version,
+            entry.build,
+        )
+    }.orEmpty()
+    val prepareLabel = stringResource(
+        when {
+            editing && localMode -> R.string.container_editor_action_import
+            editing -> R.string.container_editor_action_prepare
+            localMode -> R.string.container_editor_action_create_import
+            else -> R.string.container_editor_action_create_download
+        },
+    )
     var storageSummary by remember(storageTree) {
-        mutableStateOf(if (storageTree.isEmpty()) "App 存储" else "所选文件夹")
+        mutableStateOf(
+            resources.getString(
+                if (storageTree.isEmpty()) R.string.container_editor_storage_app
+                else R.string.container_editor_selected_folder,
+            ),
+        )
     }
     LaunchedEffect(storageTree) {
         if (storageTree.isNotEmpty()) storageSummary = folderName(Uri.parse(storageTree))
@@ -513,12 +580,12 @@ internal fun ContainerEditorScreen(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text(if (editing) "容器设置" else "添加容器") },
+                title = { Text(stringResource(if (editing) R.string.container_editor_title_edit else R.string.container_editor_title_add)) },
                 navigationIcon = {
                     IconButton(onClick = ::handleBack) {
                         Icon(
                             painter = painterResource(R.drawable.ic_back),
-                            contentDescription = "返回",
+                            contentDescription = stringResource(R.string.action_back),
                         )
                     }
                 },
@@ -571,12 +638,12 @@ internal fun ContainerEditorScreen(
                 return@LazyColumn
             }
             item(key = "basic", contentType = "header") {
-                SettingsSectionHeader(title = "基本信息", isFirst = true)
+                SettingsSectionHeader(title = stringResource(R.string.container_editor_section_basic), isFirst = true)
             }
             item(key = "name", contentType = "name") {
                 if (editing) {
                     SettingsItem(
-                        title = "容器名称",
+                        title = stringResource(R.string.container_editor_name),
                         summary = name,
                         enabled = !working,
                         onClick = { showRenameDialog = true },
@@ -592,8 +659,8 @@ internal fun ContainerEditorScreen(
                                 userEditedName = trimmed.isNotEmpty() && trimmed != lastSuggestedName
                             }
                         },
-                        label = { Text("容器名称") },
-                        placeholder = { Text("例如：我的 iPhone") },
+                        label = { Text(stringResource(R.string.container_editor_name)) },
+                        placeholder = { Text(stringResource(R.string.container_editor_name_placeholder)) },
                         singleLine = true,
                         isError = nameError != null,
                         supportingText = nameError?.let { msg -> { Text(msg) } },
@@ -607,7 +674,7 @@ internal fun ContainerEditorScreen(
             item(key = "device", contentType = "device") {
                 if (fixedDeviceModel != null) {
                     SettingsItem(
-                        title = "设备型号",
+                        title = stringResource(R.string.container_editor_device_model),
                         summary = fixedDeviceModel,
                     )
                 } else {
@@ -622,7 +689,7 @@ internal fun ContainerEditorScreen(
                             value = models.getOrNull(selectedDeviceIndex)?.toString().orEmpty(),
                             onValueChange = {},
                             readOnly = true,
-                            label = { Text("设备型号") },
+                            label = { Text(stringResource(R.string.container_editor_device_model)) },
                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceMenuExpanded) },
                             enabled = !working,
                             modifier = Modifier
@@ -654,8 +721,8 @@ internal fun ContainerEditorScreen(
             if (isReady) {
                 item(key = "firmware", contentType = "setting") {
                     SettingsItem(
-                        title = "运行固件",
-                        summary = sourceInfoText,
+                        title = stringResource(R.string.container_editor_running_firmware),
+                        summary = existingFirmwareSummary,
                     )
                 }
             } else {
@@ -672,7 +739,7 @@ internal fun ContainerEditorScreen(
                                     localMode = false
                                     sourceUriString = null
                                     identity = null
-                                    sourceInfoText = DefaultLocalSourceHint
+                                    localSourceInfoText = resources.getString(R.string.container_editor_local_source_hint)
                                     statusText = ""
                                     suggestName(local = false)
                                 }
@@ -680,7 +747,12 @@ internal fun ContainerEditorScreen(
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                             enabled = !working,
                         ) {
-                            Text(if (hasExistingFirmware) "已有在线固件" else "在线下载")
+                            Text(
+                                stringResource(
+                                    if (hasExistingFirmware) R.string.container_editor_source_existing_online
+                                    else R.string.container_editor_source_online,
+                                ),
+                            )
                         }
                         SegmentedButton(
                             selected = localMode,
@@ -688,7 +760,7 @@ internal fun ContainerEditorScreen(
                                 if (!localMode) {
                                     localMode = true
                                     if (sourceUriString == null) {
-                                        sourceInfoText = DefaultLocalSourceHint
+                                        localSourceInfoText = resources.getString(R.string.container_editor_local_source_hint)
                                         statusText = ""
                                     }
                                     suggestName(local = true)
@@ -697,7 +769,7 @@ internal fun ContainerEditorScreen(
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                             enabled = !working,
                         ) {
-                            Text("本地导入")
+                            Text(stringResource(R.string.container_editor_source_local))
                         }
                     }
                 }
@@ -705,16 +777,17 @@ internal fun ContainerEditorScreen(
                     if (!localMode) {
                         if (hasExistingFirmware) {
                             Text(
-                                text = sourceInfoText,
+                                text = existingFirmwareSummary,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
                             )
                         } else {
                             val firmwareFieldText = when {
-                                catalogLoading -> "正在获取固件版本…"
-                                releases.isEmpty() -> "暂无可校验的固件"
-                                else -> releases.getOrNull(selectedReleaseIndex)?.toString().orEmpty()
+                                catalogLoading -> stringResource(R.string.container_editor_catalog_loading)
+                                catalogFailed -> stringResource(R.string.container_editor_catalog_load_failed)
+                                releases.isEmpty() -> stringResource(R.string.container_editor_catalog_empty)
+                                else -> releases.getOrNull(selectedReleaseIndex)?.formatLabel(context).orEmpty()
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -740,7 +813,7 @@ internal fun ContainerEditorScreen(
                                         value = firmwareFieldText,
                                         onValueChange = {},
                                         readOnly = true,
-                                        label = { Text("在线固件版本") },
+                                        label = { Text(stringResource(R.string.container_editor_online_firmware_version)) },
                                         trailingIcon = {
                                             ExposedDropdownMenuDefaults.TrailingIcon(expanded = firmwareMenuExpanded)
                                         },
@@ -758,14 +831,14 @@ internal fun ContainerEditorScreen(
                                 ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_refresh),
-                                        contentDescription = "刷新版本列表",
+                                        contentDescription = stringResource(R.string.container_editor_refresh_releases),
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(22.dp),
                                     )
                                 }
                             }
                             Text(
-                                text = "在线下载后自动校验并解包运行固件。",
+                                text = stringResource(R.string.container_editor_online_hint),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 4.dp),
@@ -780,7 +853,12 @@ internal fun ContainerEditorScreen(
                                 .padding(horizontal = SettingsHorizontalInset, vertical = 4.dp)
                                 .height(48.dp),
                         ) {
-                            Text(if (sourceUriString != null) "重新选择固件文件夹" else "选择固件文件夹")
+                            Text(
+                                stringResource(
+                                    if (sourceUriString != null) R.string.container_editor_reselect_folder
+                                    else R.string.container_editor_select_folder,
+                                ),
+                            )
                         }
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -790,7 +868,7 @@ internal fun ContainerEditorScreen(
                                 .padding(horizontal = SettingsHorizontalInset, vertical = 6.dp),
                         ) {
                             Text(
-                                text = sourceInfoText,
+                                text = localSourceInfoText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -801,38 +879,22 @@ internal fun ContainerEditorScreen(
             }
             item(key = "storage", contentType = "setting") {
                 SettingsItem(
-                    title = "存储位置",
+                    title = stringResource(R.string.container_editor_storage_location),
                     summary = storageSummary,
                     enabled = !working,
                     onClick = { showStorageDialog = true },
                 )
             }
-            item(key = "runtime", contentType = "header") {
-                SettingsSectionHeader(title = "运行参数")
-            }
-            item(key = "cores", contentType = "setting") {
-                SettingsItem(
-                    title = stringResource(R.string.session_jit_cores),
-                    summary = cores.toString(),
-                    enabled = !working,
-                    onClick = { showCoresDialog = true },
-                )
-            }
-            item(key = "jit", contentType = "setting") {
-                SettingsItem(
-                    title = "每执行器 JIT 缓存",
-                    summary = "$jitCacheMiB MiB",
-                    enabled = !working,
-                    onClick = { showJitDialog = true },
-                )
-            }
             item(key = "advanced", contentType = "setting") {
                 SettingsItem(
-                    title = "高级选项",
+                    title = stringResource(R.string.container_editor_advanced_options),
                     trailing = {
                         Icon(
                             painter = painterResource(R.drawable.ic_expand_more),
-                            contentDescription = if (advancedExpanded) "已展开" else "已收起",
+                            contentDescription = stringResource(
+                                if (advancedExpanded) R.string.container_editor_state_expanded
+                                else R.string.container_editor_state_collapsed,
+                            ),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.rotate(chevronRotation),
                         )
@@ -843,8 +905,22 @@ internal fun ContainerEditorScreen(
             item(key = "advancedOptions", contentType = "advancedOptions") {
                 AnimatedVisibility(visible = advancedExpanded) {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsItem(
+                            title = stringResource(R.string.session_jit_cores),
+                            summary = if (usingNativeExecutor) {
+                                stringResource(R.string.container_editor_cores_native_disabled)
+                            } else {
+                                stringResource(
+                                    R.string.container_editor_cores_summary,
+                                    formatCoresLabel(context, cores, activeDeviceCores),
+                                )
+                            },
+                            enabled = !working && !usingNativeExecutor,
+                            onClick = { showCoresDialog = true },
+                        )
+
                         SwitchSettingsItem(
-                            title = "无画面诊断",
+                            title = stringResource(R.string.headless),
                             checked = headless,
                             enabled = !working,
                             onCheckedChange = { checked ->
@@ -855,7 +931,7 @@ internal fun ContainerEditorScreen(
 
                         if (editing) {
                             SettingsItem(
-                                title = "启动 Logo",
+                                title = stringResource(R.string.container_editor_boot_logo),
                                 summary = logoSummary,
                                 enabled = !working,
                                 trailing = {
@@ -884,8 +960,11 @@ internal fun ContainerEditorScreen(
                         if (!isReady) {
                             if (editing) {
                                 SettingsItem(
-                                    title = "RootFS 解密密钥",
-                                    summary = if (decryptionKey.isEmpty()) "自动获取" else "已设置",
+                                    title = stringResource(R.string.container_editor_rootfs_key),
+                                    summary = stringResource(
+                                        if (decryptionKey.isEmpty()) R.string.container_editor_rootfs_key_auto
+                                        else R.string.container_editor_rootfs_key_set,
+                                    ),
                                     enabled = !working,
                                     onClick = { showKeyDialog = true },
                                 )
@@ -898,8 +977,8 @@ internal fun ContainerEditorScreen(
                                             keyError = null
                                         }
                                     },
-                                    label = { Text("RootFS 解密密钥（可选）") },
-                                    placeholder = { Text("自动获取失败时填写") },
+                                    label = { Text(stringResource(R.string.container_editor_rootfs_key_optional)) },
+                                    placeholder = { Text(stringResource(R.string.container_editor_rootfs_key_placeholder)) },
                                     singleLine = true,
                                     isError = keyError != null,
                                     supportingText = keyError?.let { msg -> { Text(msg) } },
@@ -930,18 +1009,17 @@ internal fun ContainerEditorScreen(
 
             if (editing) {
                 item(key = "actions", contentType = "header") {
-                    SettingsSectionHeader(title = "容器操作")
+                    SettingsSectionHeader(title = stringResource(R.string.container_editor_section_actions))
                 }
                 item(key = "delete", contentType = "setting") {
                     SettingsItem(
-                        title = "删除容器",
-                        summary = "移除此容器及其运行固件和数据",
+                        title = stringResource(R.string.container_editor_delete_container),
                         titleColor = MaterialTheme.colorScheme.error,
                         enabled = !working,
                         onClick = {
                             val entry = original ?: return@SettingsItem
                             if (working || ContainerTasks.isBusy(entry.id)) {
-                                showError("容器正在使用中，暂不可删除")
+                                showError(resources.getString(R.string.container_editor_delete_in_use))
                             } else {
                                 showDeleteDialog = true
                             }
@@ -956,7 +1034,7 @@ internal fun ContainerEditorScreen(
     if (firmwareMenuExpanded) {
         AlertDialog(
             onDismissRequest = { firmwareMenuExpanded = false },
-            title = { Text("在线固件版本") },
+            title = { Text(stringResource(R.string.container_editor_online_firmware_version)) },
             text = {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                     itemsIndexed(
@@ -965,7 +1043,7 @@ internal fun ContainerEditorScreen(
                         contentType = { _, _ -> "release" },
                     ) { index, release ->
                         DropdownMenuItem(
-                            text = { Text(release.toString()) },
+                            text = { Text(release.formatLabel(context)) },
                             onClick = {
                                 firmwareMenuExpanded = false
                                 selectedReleaseIndex = index
@@ -979,15 +1057,15 @@ internal fun ContainerEditorScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { firmwareMenuExpanded = false }) { Text("取消") }
+                TextButton(onClick = { firmwareMenuExpanded = false }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
 
     if (showRenameDialog && editing) {
         EditTextDialog(
-            title = "修改容器名称",
-            label = "容器名称",
+            title = stringResource(R.string.container_editor_rename_title),
+            label = stringResource(R.string.container_editor_name),
             initialValue = name,
             maxLength = 80,
             validate = ::validateName,
@@ -1003,9 +1081,9 @@ internal fun ContainerEditorScreen(
 
     if (showKeyDialog && editing) {
         EditTextDialog(
-            title = "修改 RootFS 解密密钥",
-            label = "RootFS 解密密钥",
-            placeholder = "留空自动获取",
+            title = stringResource(R.string.container_editor_edit_key_title),
+            label = stringResource(R.string.container_editor_rootfs_key),
+            placeholder = stringResource(R.string.container_editor_edit_key_placeholder),
             initialValue = decryptionKey,
             maxLength = 72,
             secret = true,
@@ -1022,8 +1100,11 @@ internal fun ContainerEditorScreen(
 
     if (showStorageDialog) {
         SingleChoiceDialog(
-            title = "存储位置",
-            options = listOf("App 存储", "选择文件夹…"),
+            title = stringResource(R.string.container_editor_storage_location),
+            options = listOf(
+                stringResource(R.string.container_editor_storage_app),
+                stringResource(R.string.container_editor_storage_choose_folder),
+            ),
             selectedIndex = if (storageTree.isEmpty()) 0 else 1,
             onSelect = { which ->
                 if (which == 1) {
@@ -1037,17 +1118,19 @@ internal fun ContainerEditorScreen(
     }
 
     pendingStorageConfirm?.let { (_, uri) ->
-        var folder by remember(uri) { mutableStateOf(folderNames[uri] ?: "所选文件夹") }
+        var folder by remember(uri) {
+            mutableStateOf(folderNames[uri] ?: resources.getString(R.string.container_editor_selected_folder))
+        }
         LaunchedEffect(uri) { if (uri != null) folder = folderName(uri) }
         val message = if (uri == null) {
-            "切换后将停止同步到原文件夹。卸载 App 会同时删除 App 内的容器。"
+            stringResource(R.string.container_editor_storage_change_to_app_message)
         } else {
-            "将固件和数据同步到「$folder」。停止运行后会自动同步，文件夹和 App 内的运行副本都会占用空间。"
+            stringResource(R.string.container_editor_storage_change_to_folder_message, folder)
         }
         ConfirmDialog(
-            title = "更改存储位置？",
+            title = stringResource(R.string.container_editor_storage_change_title),
             message = message,
-            confirmText = "确定",
+            confirmText = stringResource(R.string.action_confirm),
             onConfirm = {
                 resolvingStorage = true
                 scope.launch {
@@ -1064,18 +1147,25 @@ internal fun ContainerEditorScreen(
                         if (entry == null) {
                             storageTree = tree
                         } else {
-                            if (entry.ready && tree.isNotEmpty()) statusText = "正在同步到所选文件夹…"
-                            operation.start(entry.id, {
-                                val latest = repository.get(entry.id)
-                                if (latest.ready && tree.isNotEmpty()) {
-                                    ContainerStorage(app).checkpoint(latest.copy(storageTree = tree))
-                                }
-                                repository.update(entry.id) { it.copy(storageTree = tree) }
-                            })
+                            if (entry.ready && tree.isNotEmpty()) {
+                                statusText = resources.getString(R.string.container_editor_storage_syncing)
+                            }
+                            operation.start(
+                                entry.id,
+                                {
+                                    val latest = repository.get(entry.id)
+                                    if (latest.ready && tree.isNotEmpty()) {
+                                        ContainerStorage(app).checkpoint(latest.copy(storageTree = tree))
+                                    }
+                                    repository.update(entry.id) { it.copy(storageTree = tree) }
+                                },
+                                kind = if (entry.ready && tree.isNotEmpty()) ContainerOperation.Kind.SYNC_STORAGE
+                                else ContainerOperation.Kind.SAVE,
+                            )
                         }
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
-                        showError("无法更改存储位置：${error.message}")
+                        showError(resources.getString(R.string.container_editor_storage_change_failed, error.message))
                     } finally {
                         resolvingStorage = false
                     }
@@ -1086,10 +1176,13 @@ internal fun ContainerEditorScreen(
     }
 
     if (showCoresDialog) {
-        val options = (1..8).toList()
+        val options = remember(cores) {
+            if (cores in CoreOverrideOptions) CoreOverrideOptions
+            else (CoreOverrideOptions + cores).sorted()
+        }
         SingleChoiceDialog(
             title = stringResource(R.string.session_jit_cores),
-            options = options.map { it.toString() },
+            options = options.map { formatCoresLabel(context, it, activeDeviceCores, recommendAuto = true) },
             selectedIndex = options.indexOf(cores).coerceAtLeast(0),
             onSelect = { idx ->
                 val value = options[idx]
@@ -1100,28 +1193,14 @@ internal fun ContainerEditorScreen(
         )
     }
 
-    if (showJitDialog) {
-        SingleChoiceDialog(
-            title = "每执行器 JIT 缓存",
-            options = JitSizes.map { "$it MiB" },
-            selectedIndex = JitSizes.indexOf(jitCacheMiB).coerceAtLeast(0),
-            onSelect = { idx ->
-                val value = JitSizes[idx]
-                jitCacheMiB = value
-                if (editing) updateExisting { it.copy(jitCacheMiB = value) }
-            },
-            onDismiss = { showJitDialog = false },
-        )
-    }
-
     if (showLogoDialog && editing) {
         AlertDialog(
             onDismissRequest = { showLogoDialog = false },
-            title = { Text("启动 Logo") },
+            title = { Text(stringResource(R.string.container_editor_boot_logo)) },
             text = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "选择本地图像",
+                        text = stringResource(R.string.container_editor_logo_choose_local),
                         style = SettingsTitleStyle,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier
@@ -1133,7 +1212,7 @@ internal fun ContainerEditorScreen(
                             .padding(vertical = 14.dp, horizontal = 4.dp),
                     )
                     Text(
-                        text = "重置",
+                        text = stringResource(R.string.action_reset),
                         style = SettingsTitleStyle,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (canResetLogo) 1f else 0.38f),
                         modifier = Modifier
@@ -1144,7 +1223,7 @@ internal fun ContainerEditorScreen(
                                 if (!working) {
                                     statusText = ""
                                     operation.start(entry.id, {
-                                        val logo = ContainerLogo(repository.home(entry), firmwareStore.firmwareFile(entry))
+                                        val logo = ContainerLogo(app, repository.home(entry), firmwareStore.firmwareFile(entry))
                                         if (entry.ready && logo.canRecover) FirmwarePreparation(app).recoverLogo(entry)
                                         logo.reset()
                                     })
@@ -1157,7 +1236,7 @@ internal fun ContainerEditorScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { showLogoDialog = false }) {
-                    Text("取消")
+                    Text(stringResource(R.string.action_cancel))
                 }
             },
         )
@@ -1167,10 +1246,12 @@ internal fun ContainerEditorScreen(
         val entry = original
         if (entry != null) {
             ConfirmDialog(
-                title = "删除“${entry.name}”？",
-                message = if (entry.legacy) "移除列表项，保留原有固件目录。"
-                else "此容器的运行固件和数据将被删除，已下载的固件包会保留。",
-                confirmText = "删除",
+                title = stringResource(R.string.container_delete_dialog_title, entry.name),
+                message = stringResource(
+                    if (entry.legacy) R.string.container_delete_legacy_message
+                    else R.string.container_delete_message,
+                ),
+                confirmText = stringResource(R.string.action_delete),
                 isDestructive = true,
                 onConfirm = {
                     operation.start(
@@ -1180,8 +1261,9 @@ internal fun ContainerEditorScreen(
                             repository.removeOwned(entry.id)
                         },
                         {
-                            Toast.makeText(app, "已删除 ${entry.name}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(app, app.getString(R.string.container_deleted, entry.name), Toast.LENGTH_SHORT).show()
                         },
+                        kind = ContainerOperation.Kind.DELETE,
                     )
                 },
                 onDismiss = { showDeleteDialog = false },
@@ -1237,12 +1319,12 @@ private fun EditTextDialog(
                     onConfirm(trimmed)
                 }
             }) {
-                Text("确定")
+                Text(stringResource(R.string.action_confirm))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )

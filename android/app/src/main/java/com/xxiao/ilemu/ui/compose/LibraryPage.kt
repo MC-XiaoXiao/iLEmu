@@ -88,15 +88,18 @@ internal fun LibraryPage(
     }
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
-    val sortLabel = when (sortOrder) {
-        1 -> "按名称"
-        2 -> "按系统"
-        else -> "默认排序"
-    }
+    val sortLabel = stringResource(
+        when (sortOrder) {
+            1 -> R.string.library_sort_name
+            2 -> R.string.library_sort_os
+            else -> R.string.library_sort_default
+        },
+    )
     val activeCount = cards.count { it.busy }
-    val countText = buildString {
-        append("${cards.size} 个容器")
-        if (activeCount > 0) append("（$activeCount 个进行中）")
+    val countText = if (activeCount > 0) {
+        stringResource(R.string.library_container_count_with_active, cards.size, activeCount)
+    } else {
+        stringResource(R.string.library_container_count, cards.size)
     }
 
     Scaffold(
@@ -126,7 +129,7 @@ internal fun LibraryPage(
                     .padding(horizontal = 24.dp),
             ) {
                 Text(
-                    text = "暂无容器",
+                    text = stringResource(R.string.library_empty),
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -159,13 +162,14 @@ internal fun LibraryPage(
                             modifier = Modifier.weight(1f),
                         )
                         if (cards.size > 1) {
+                            val sortContentDescription = stringResource(R.string.library_sort_content_description, sortLabel)
                             Box {
                                 TextButton(
                                     onClick = { sortMenuExpanded = true },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                     modifier = Modifier
                                         .height(40.dp)
-                                        .semantics { contentDescription = "容器排序：$sortLabel" },
+                                        .semantics { contentDescription = sortContentDescription },
                                 ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_sort),
@@ -183,7 +187,11 @@ internal fun LibraryPage(
                                     expanded = sortMenuExpanded,
                                     onDismissRequest = { sortMenuExpanded = false },
                                 ) {
-                                    val options = listOf("默认排序", "按名称", "按系统版本")
+                                    val options = listOf(
+                                        stringResource(R.string.library_sort_default),
+                                        stringResource(R.string.library_sort_name),
+                                        stringResource(R.string.library_sort_os),
+                                    )
                                     options.forEachIndexed { index, title ->
                                         DropdownMenuItem(
                                             text = {

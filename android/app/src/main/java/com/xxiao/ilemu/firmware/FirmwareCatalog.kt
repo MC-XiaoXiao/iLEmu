@@ -2,6 +2,7 @@ package com.xxiao.ilemu.firmware
 
 import android.content.Context
 import android.util.AtomicFile
+import com.xxiao.ilemu.R
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -9,7 +10,9 @@ import java.net.URL
 
 internal data class FirmwareRelease(val device: String, val version: String, val build: String,
     val url: String, val size: Long, val algorithm: String, val digest: String) {
-    override fun toString() = "iOS $version ($build)，${size / (1024 * 1024)} MB"
+    fun formatLabel(context: Context): String =
+        context.getString(R.string.firmware_release_label, version, build, DownloadedFirmwareStore.formatSize(size))
+    override fun toString() = "iOS $version ($build), ${DownloadedFirmwareStore.formatSize(size)}"
     fun json() = JSONObject().put("device", device).put("version", version).put("build", build)
         .put("url", url).put("size", size).put("algorithm", algorithm).put("digest", digest)
 
@@ -30,17 +33,18 @@ internal data class FirmwareRelease(val device: String, val version: String, val
 }
 
 internal class FirmwareCatalog(context: Context) {
-    private val cache = File(context.cacheDir, "firmware-catalog").apply { mkdirs() }
+    private val context = context.applicationContext
+    private val cache = File(this.context.cacheDir, "firmware-catalog").apply { mkdirs() }
     fun releases(device: String): List<FirmwareRelease> {
-        require(FirmwareMetadata.models().any { it.identifier == device }) { "设备未被模拟器支持" }
+        require(FirmwareMetadata.models().any { it.identifier == device }) { context.getString(R.string.firmware_device_unsupported) }
         val file = AtomicFile(File(cache, "$device.json"))
         val json = try {
             val connection = URL("https://api.ipsw.me/v4/device/$device?type=ipsw").openConnection() as HttpURLConnection
             connection.connectTimeout = 15000
             connection.readTimeout = 30000
             try {
-                check(connection.responseCode == 200) { "固件目录请求失败：HTTP ${connection.responseCode}" }
-                val bytes = com.xxiao.ilemu.containers.PosixFiles.readLimited(connection.inputStream, 4 * 1024 * 1024)
+                check(connection.responseCode == 200) { context.getString(R.string.firmware_catalog_http_error, connection.responseCode) }
+                val bytes = com.xxiao.ilemu.containers.PosixFiles.readLimited(context, connection.inputStream, 4 * 1024 * 1024)
                 JSONObject(bytes.toString(Charsets.UTF_8)).also {
                     val output = file.startWrite()
                     try { output.write(bytes); file.finishWrite(output) } catch (e: Exception) { file.failWrite(output); throw e }

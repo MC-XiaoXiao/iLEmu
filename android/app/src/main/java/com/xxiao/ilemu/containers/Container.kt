@@ -39,8 +39,7 @@ internal data class Container(
     val legacy: Boolean = false,
     val storageTree: String = "",
     val headless: Boolean = false,
-    val cores: Int = 1,
-    val jitCacheMiB: Int = 16,
+    val cores: Int = AUTO_CORES,
     val dirty: Boolean = false,
     val error: String = "",
     val decryptionKey: String = "",
@@ -62,9 +61,8 @@ internal data class Container(
         field("legacy", legacy, false)
         field("storageTree", storageTree)
         field("headless", headless, false)
-        field("cores", cores, 1)
+        field("cores", cores, AUTO_CORES)
         field("decryptionKey", decryptionKey)
-        field("jitCacheMiB", jitCacheMiB, 16)
         field("dirty", dirty, false)
         field("error", error)
         firmware?.let { result.put("firmware", it.json()) }
@@ -72,8 +70,11 @@ internal data class Container(
     }
 
     companion object {
+        const val AUTO_CORES = 0
+        const val MAX_CORES = 8
+
         private val fields = setOf("id", "name", "device", "version", "build", "ready", "legacy",
-            "storageTree", "headless", "cores", "jitCacheMiB", "dirty", "error", "decryptionKey", "firmware")
+            "storageTree", "headless", "cores", "dirty", "error", "decryptionKey", "firmware")
 
         private fun JSONObject.text(key: String): String = if (!isNull(key)) getString(key) else ""
 
@@ -82,7 +83,7 @@ internal data class Container(
             device = j.text("device"), version = j.text("version"), build = j.text("build"),
             ready = j.optBoolean("ready"), legacy = j.optBoolean("legacy"),
             storageTree = j.text("storageTree"), headless = j.optBoolean("headless"),
-            cores = j.optInt("cores", 1), jitCacheMiB = j.optInt("jitCacheMiB", 16),
+            cores = j.optInt("cores", AUTO_CORES).takeIf { it in AUTO_CORES..MAX_CORES } ?: AUTO_CORES,
             dirty = j.optBoolean("dirty"), error = j.text("error"), decryptionKey = j.text("decryptionKey"),
             firmware = j.optJSONObject("firmware")?.let(JsonObjectValue::of),
             extras = JSONObject().apply {

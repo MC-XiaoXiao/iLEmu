@@ -1,5 +1,6 @@
 package com.xxiao.ilemu
 
+import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.system.Os
@@ -40,8 +41,8 @@ internal object NativeBridge {
     // restore the application directory before another session can start.
     private val appTemp = Os.getenv("TMPDIR")
 
-    fun useContainerCache(directory: File) {
-        check(directory.isDirectory || directory.mkdirs()) { "无法创建容器缓存目录" }
+    fun useContainerCache(context: Context, directory: File) {
+        check(directory.isDirectory || directory.mkdirs()) { context.getString(R.string.error_container_cache_dir_create) }
         Os.setenv("TMPDIR", directory.absolutePath, true)
     }
 

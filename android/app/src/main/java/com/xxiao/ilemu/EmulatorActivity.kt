@@ -153,13 +153,13 @@ class EmulatorActivity : SDLActivity() {
         }
         screenshots = SessionScreenshots(this, ::sendCommand)
         val toolbar = MaterialToolbar(this).apply {
-            title = intent.getStringExtra("title") ?: "iLEmu"
+            title = intent.getStringExtra("title") ?: getString(R.string.app_name)
             subtitle = intent.getStringExtra("subtitle")?.takeIf { it.isNotEmpty() }
             setTitleTextColor(chromeTitleColor)
             setSubtitleTextColor(chromeMutedColor)
             setNavigationIcon(R.drawable.ic_close)
             setNavigationIconTint(chromeMutedColor)
-            navigationContentDescription = "关闭模拟器"
+            navigationContentDescription = getString(R.string.emulator_close)
             setNavigationOnClickListener { confirmStop() }
 
             fun addAction(icon: Int, label: String, action: () -> Unit): MenuItem =
@@ -175,19 +175,19 @@ class EmulatorActivity : SDLActivity() {
 
             modeMenuItem = addAction(
                 if (settings.emulatorBorderless) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen,
-                if (settings.emulatorBorderless) "恢复经典机身" else "无边框铺满",
+                getString(if (settings.emulatorBorderless) R.string.emulator_mode_classic else R.string.emulator_mode_borderless),
                 ::toggleDisplayMode
             )
-            addAction(R.drawable.ic_camera, "截图") {
+            addAction(R.drawable.ic_camera, getString(R.string.emulator_screenshot)) {
                 screenshots?.capture { result ->
                     if (!isFinishing && !isDestroyed) Toast.makeText(
                         this@EmulatorActivity,
-                        result.getOrElse { "截图失败：${it.message}" },
+                        result.getOrElse { getString(R.string.emulator_screenshot_failed, it.message) },
                         Toast.LENGTH_LONG
                     ).show()
                 }
             }
-            addAction(R.drawable.ic_more, "更多操作", ::showMenu)
+            addAction(R.drawable.ic_more, getString(R.string.emulator_more_actions), ::showMenu)
         }
         root.addView(toolbar, LinearLayout.LayoutParams(-1, resources.getDimensionPixelSize(com.google.android.material.R.dimen.m3_appbar_size_compact)))
 
@@ -243,7 +243,7 @@ class EmulatorActivity : SDLActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     if (!view.isEnabled) return@setOnTouchListener false
                     if (!controls.command("button $key down")) {
-                        Toast.makeText(this, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
                         return@setOnTouchListener true
                     }
                     down = true
@@ -309,32 +309,33 @@ class EmulatorActivity : SDLActivity() {
 
         val leftViews = mutableListOf<View>()
         if (deviceChassis.volumeDown != null) {
-            leftViews += createBarButton(R.drawable.ic_volume_down, "音量减小").also {
+            leftViews += createBarButton(R.drawable.ic_volume_down, getString(R.string.hardware_key_volume_down)).also {
                 bindHoldKey(it, "volume-down", borderlessKeyReleasers)
             }
         }
         if (deviceChassis.volumeUp != null) {
-            leftViews += createBarButton(R.drawable.ic_volume_up, "音量增加").also {
+            leftViews += createBarButton(R.drawable.ic_volume_up, getString(R.string.hardware_key_volume_up)).also {
                 bindHoldKey(it, "volume-up", borderlessKeyReleasers)
             }
         }
 
-        val homeBtn = createBarButton(R.drawable.ic_home, "Home 键", prominent = true).also {
+        val homeBtn = createBarButton(R.drawable.ic_home, getString(R.string.hardware_key_home), prominent = true).also {
             bindHoldKey(it, "home", borderlessKeyReleasers)
         }
 
         val rightViews = mutableListOf<View>()
         if (deviceChassis.ringer != null) {
-            borderlessRingerBtn = createBarButton(R.drawable.ic_ring, "静音开关").apply {
-                tooltipText = "静音开关"
+            val ringerLabel = getString(R.string.hardware_key_ringer_switch)
+            borderlessRingerBtn = createBarButton(R.drawable.ic_ring, ringerLabel).apply {
+                tooltipText = ringerLabel
                 setOnClickListener {
                     if (AppSettings(this@EmulatorActivity).haptics)
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    if (!controls.toggleRinger()) Toast.makeText(this@EmulatorActivity, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+                    if (!controls.toggleRinger()) Toast.makeText(this@EmulatorActivity, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
                 }
             }.also { rightViews += it }
         }
-        rightViews += createBarButton(R.drawable.ic_lock, "电源 / 锁屏键").also {
+        rightViews += createBarButton(R.drawable.ic_lock, getString(R.string.hardware_key_power)).also {
             bindHoldKey(it, "lock", borderlessKeyReleasers)
         }
 
@@ -357,19 +358,19 @@ class EmulatorActivity : SDLActivity() {
 
     private fun updateRingerButtons(silent: Boolean) {
         val icon = if (silent) R.drawable.ic_mute else R.drawable.ic_ring
-        val label = if (silent) "静音" else "响铃"
+        val label = getString(if (silent) R.string.audio_mute else R.string.audio_ring)
         val tint = ContextCompat.getColor(this, if (silent) R.color.ringer_silent else R.color.ringer_ring)
         borderlessRingerBtn?.apply {
             setIconResource(icon)
             iconTint = ColorStateList.valueOf(tint)
-            contentDescription = "静音开关，$label"
+            contentDescription = getString(R.string.hardware_key_ringer_switch_state, label)
             tooltipText = label
         }
     }
 
     private fun sendKeyPress(key: String) {
         if (!controls.command(key)) {
-            Toast.makeText(this, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -382,7 +383,7 @@ class EmulatorActivity : SDLActivity() {
         borderlessBar?.visibility = if (next) View.VISIBLE else View.GONE
         modeMenuItem?.apply {
             val iconRes = if (next) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen
-            val label = if (next) "恢复经典机身" else "无边框铺满"
+            val label = getString(if (next) R.string.emulator_mode_classic else R.string.emulator_mode_borderless)
             icon = ContextCompat.getDrawable(this@EmulatorActivity, iconRes)?.mutate()?.apply {
                 setTint(chromeMutedColor)
             }
@@ -412,12 +413,12 @@ class EmulatorActivity : SDLActivity() {
             bottomMargin = dp(8)
         })
 
-        ui.settingsRow(container, "查看运行日志").root.setOnClickListener {
+        ui.settingsRow(container, getString(R.string.emulator_view_logs)).root.setOnClickListener {
             sheet.dismiss()
             showLog()
         }
 
-        val stopRow = ui.settingsRow(container, "关闭模拟器")
+        val stopRow = ui.settingsRow(container, getString(R.string.emulator_close))
         val errorColor = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
         stopRow.settingTitle.setTextColor(errorColor)
         stopRow.root.setOnClickListener {
@@ -457,11 +458,11 @@ class EmulatorActivity : SDLActivity() {
         controller.setAutoRefresh(true)
 
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("运行日志")
+            .setTitle(R.string.logs_title)
             .setView(scroll)
-            .setPositiveButton("关闭", null)
-            .setNegativeButton("到底部", null)
-            .setNeutralButton("刷新", null)
+            .setPositiveButton(R.string.action_close, null)
+            .setNegativeButton(R.string.logs_scroll_to_bottom, null)
+            .setNeutralButton(R.string.action_refresh, null)
             .create()
         dialog.setOnShowListener {
             controller.start(refreshNow = false)
@@ -496,8 +497,11 @@ class EmulatorActivity : SDLActivity() {
     private fun confirmStop() {
         if (stopDialog?.isShowing == true) return
         releaseAllControls()
-        stopDialog = MaterialAlertDialogBuilder(this).setTitle("关闭模拟器？").setMessage("结束当前运行并保存容器数据。")
-            .setNegativeButton("继续运行", null).setPositiveButton("关闭") { _, _ -> sendCommand("quit") }
+        stopDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.emulator_stop_dialog_title)
+            .setMessage(R.string.emulator_stop_dialog_message)
+            .setNegativeButton(R.string.emulator_continue_running, null)
+            .setPositiveButton(R.string.action_close) { _, _ -> sendCommand("quit") }
             .show().also { dialog ->
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(
                     MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
