@@ -869,6 +869,77 @@ void check_incremental_dispatch(Fixture& f)
     require(f.kevent(child, {}, 1) == 1 && f.event().ident == 22, "capacity hid timer");
 }
 
+void check_mach_journal(Fixture& f)
+{
+    using Generation = xnu::ipc::ReceiveQueueGeneration;
+    std::array<std::uint32_t, Generation::bucket_count> seen {};
+    std::uint32_t a = 0, b = 0;
+    while (!a) {
+        b = f.port(Right::Receive);
+        auto& previous = seen[Generation::bucket(f.object(b))];
+        a = previous;
+        previous = b;
+    }
+    const auto fd = f.queue();
+    const auto other = f.port(Right::Receive);
+    const auto last = f.port(Right::Receive);
+    f.add(fd, { a, filter_mach_port, event_add | event_dispatch });
+    for (unsigned i = 0; i < 20; ++i)
+        f.add(fd, { f.port(Right::Receive), filter_mach_port, event_add | event_dispatch });
+    f.add(fd, { b, filter_mach_port, event_add | event_dispatch });
+    f.add(fd, { last, filter_mach_port, event_add | event_dispatch });
+    f.wait(fd, 3);
+    const auto post = [&](auto port) {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(port));
+    };
+    post(other);
+    require(f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Mach).empty(),
+        "unrelated journal entry woke a Mach waiter");
+    post(last);
+    post(b);
+    post(a);
+    const auto wake = f.kernel.collect_ready_threads(f.ticks, Arm64WakeMask::Mach);
+    require(wake.size() == 1 && wake.front().slot == 3 && f.event().ident == a,
+        "journal wake lost registration order");
+    f.kernel.select_thread(0);
+    require(f.kevent(fd, {}, 4) == 2 && f.event().ident == b && f.event(1).ident == last,
+        "truncated dispatch lost colliding or later note");
+    f.expect_empty(fd);
+
+    // EV_DISPATCH left both messages queued. Drain them before taking an
+    // independent empty observation of the two colliding receive rights.
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        for (auto port : { a, b }) {
+            f.shared->mach_queues.at(f.object(port)).pop_front();
+            f.shared->note_mach_message_dequeued_locked(f.object(port));
+        }
+    }
+    const auto collision = f.queue();
+    f.add(collision, { a, filter_mach_port, event_add | event_dispatch });
+    f.add(collision, { b, filter_mach_port, event_add | event_dispatch });
+    f.expect_empty(collision);
+    post(b);
+    post(a);
+    require(f.kevent(collision, {}, 4) == 2 && f.event().ident == a && f.event(1).ident == b,
+        "same-bucket journal entries lost a dispatch or changed its order");
+    f.expect_empty(collision);
+
+    const auto set = f.port(Right::PortSet);
+    const auto topology = f.queue();
+    f.add(topology, { set, filter_mach_port, event_add | event_dispatch }, true);
+    f.expect_empty(topology, true);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        require(f.shared->insert_mach_port_set_member_locked(f.object(set), f.object(other)),
+            "attach already populated member");
+        f.shared->mach_queue_generation.note_topology_change();
+    }
+    require(f.kevent(topology, {}, 1, true, true) == 1 && f.event(0, true).data == other,
+        "topology change reused the empty Mach index");
+}
+
 void check_mach_timer(Fixture& f)
 {
     const auto fd = f.queue();
@@ -1096,5 +1167,6 @@ int main()
     check_clean_receive(fixture);
     check_incremental_dispatch(fixture);
     check_mach_timer(fixture);
+    check_mach_journal(fixture);
     std::cout << "ARM64 kqueue negative cache checks passed\n";
 }

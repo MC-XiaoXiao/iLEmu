@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "egl_program_renderer.hpp"
+#include "readback_pixels.hpp"
 #include "egl_framebuffer_fetch.hpp"
 #include "egl_program_target.hpp"
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <bit>
 #include <bitset>
+#include <tuple>
 #include <unordered_map>
 #include <cmath>
 #include <cstring>
@@ -418,12 +420,61 @@ namespace {
         GLenum active_texture_unit_ { GL_TEXTURE0 };
         std::array<GLuint, 4 * units> bound_textures_ {};
         std::bitset<4 * units> known_bindings_ {};
+        std::array<std::uint32_t, 4> bound_texture_mask_ {}, known_texture_mask_ {};
         GLuint current_program_ {};
+        GLuint bound_framebuffer_ {}, bound_array_buffer_ {}, bound_element_buffer_ {};
+        bool error_clean_ {}, raster_state_valid_ {};
+
+        struct Stream {
+            std::size_t cursor {}, capacity {};
+        } vertices_, elements_;
+
+        std::size_t stream(GLenum target, GLuint buffer, Stream& ring,
+            std::size_t capacity, std::span<const std::byte> bytes)
+        {
+            auto& bound = target == GL_ARRAY_BUFFER ? bound_array_buffer_ : bound_element_buffer_;
+            if (bound != buffer) {
+                glBindBuffer(target, buffer);
+                bound = buffer;
+            }
+            if (bytes.size() > capacity) {
+                ring = {};
+                glBufferData(target, static_cast<GLsizeiptr>(bytes.size()), bytes.data(), GL_STREAM_DRAW);
+                return 0;
+            }
+            if (ring.cursor + bytes.size() > ring.capacity || !ring.capacity) {
+                glBufferData(target, static_cast<GLsizeiptr>(capacity), nullptr, GL_STREAM_DRAW);
+                ring = { 0, capacity };
+            }
+            const auto start = ring.cursor;
+            if (!bytes.empty())
+                glBufferSubData(target, static_cast<GLintptr>(start),
+                    static_cast<GLsizeiptr>(bytes.size()), bytes.data());
+            ring.cursor += (bytes.size() + 15U) & ~std::size_t { 15 };
+            return start;
+        }
+
+        void bind_framebuffer(GLuint framebuffer)
+        {
+            if (!framebuffer || bound_framebuffer_ != framebuffer) {
+                glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+                bound_framebuffer_ = framebuffer;
+            }
+        }
+
+        void invalidate_draw_state()
+        {
+            error_clean_ = raster_state_valid_ = false;
+            bound_framebuffer_ = bound_array_buffer_ = bound_element_buffer_ = 0;
+        }
 
         void invalidate_texture_bindings()
         {
             active_texture_unit_ = 0;
             known_bindings_.reset();
+            bound_textures_.fill(0);
+            bound_texture_mask_.fill(0);
+            known_texture_mask_.fill(0);
         }
         // Cross-context sampling can leave the producer current on failure.
         // Only the outer Binding owns release, including after a cleanup retry.
@@ -431,10 +482,16 @@ namespace {
         {
             if (eglGetCurrentContext() == context_)
                 return true;
+            invalidate_draw_state();
             invalidate_texture_bindings();
             current_program_ = 0;
-            return eglMakeCurrent(display_, surface_, surface_, context_) == EGL_TRUE &&
-                eglGetCurrentContext() == context_;
+            if (eglMakeCurrent(display_, surface_, surface_, context_) == EGL_TRUE &&
+                eglGetCurrentContext() == context_)
+                return true;
+            vertices_ = elements_ = {};
+            for (auto& [key, target] : targets_)
+                target.fbo_complete = false;
+            return false;
         }
         void set_active_texture(GLenum unit)
         {
@@ -454,13 +511,22 @@ namespace {
                 glBindTexture(target, object);
                 bound_textures_[slot] = object;
                 known_bindings_.set(slot);
+                const auto bit = 1U << (slot % units);
+                known_texture_mask_[bank] |= bit;
+                if (object)
+                    bound_texture_mask_[bank] |= bit;
+                else
+                    bound_texture_mask_[bank] &= ~bit;
             }
         }
         void forget_texture(GLuint object)
         {
-            for (auto& bound : bound_textures_)
-                if (bound == object)
-                    bound = 0;
+            for (std::size_t slot = 0; slot < bound_textures_.size(); ++slot) {
+                if (bound_textures_[slot] == object) {
+                    bound_textures_[slot] = 0;
+                    bound_texture_mask_[slot / units] &= ~(1U << (slot % units));
+                }
+            }
         }
         void delete_texture(GLuint object)
         {
@@ -496,6 +562,27 @@ namespace {
         struct Program {
             GLuint object { };
             std::unordered_map<std::string, Uniform, UniformHash, std::equal_to<>> uniforms;
+            // Reflection is immutable until relink replaces the whole Program.
+            using Entry = decltype(uniforms)::value_type;
+            std::vector<const Entry*> locations;
+            const Uniform* resolve(std::int32_t location, std::string_view name)
+            {
+                const auto index = static_cast<std::size_t>(location);
+                if (index < locations.size()) {
+                    const auto* hit = locations[index];
+                    if (hit && hit->first == name)
+                        return &hit->second;
+                }
+                const auto it = uniforms.find(name);
+                if (it == uniforms.end())
+                    return nullptr;
+                if (index < 256) {
+                    if (index >= locations.size())
+                        locations.resize(index + 1);
+                    locations[index] = &*it;
+                }
+                return &it->second;
+            }
             GLint fetch_sampler { -1 }, fetch_inverse_size { -1 };
             std::optional<ClipPosition> clip_position;
             bool deferred_cpu_compatible { };
@@ -516,7 +603,7 @@ namespace {
             std::shared_ptr<Export> exported;
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
-            bool stencil { };
+            bool fbo_complete {}, stencil {};
             std::weak_ptr<const void> stencil_identity, depth_identity;
             std::uint64_t stencil_generation { };
             std::uint64_t depth_generation {
@@ -537,7 +624,8 @@ namespace {
             const Es3Functions& api;
             const GlesProgramDraw& draw;
             GLuint attribute_count;
-            bool complete {};
+            Target& target;
+            bool complete {}, has_samplers {};
 #if defined(__ANDROID__)
             std::array<GLuint, gles_abi::programmable_texture_unit_count> imports { };
 #endif
@@ -546,6 +634,9 @@ namespace {
             {
                 const bool current = renderer.ensure_current();
                 if (!complete || !current) {
+                    target.fbo_complete = false;
+                    renderer.invalidate_draw_state();
+                    renderer.vertices_ = renderer.elements_ = {};
                     renderer.invalidate_texture_bindings();
                     renderer.current_program_ = 0;
                     // A failed upload or parameter change may have left the
@@ -566,7 +657,7 @@ namespace {
                     if (texture)
                         renderer.delete_texture(texture);
 #endif
-                if (api.BindSampler)
+                if (has_samplers && api.BindSampler)
                     for (GLuint i = 0; i < draw.samplers.size(); ++i)
                         if (draw.samplers[i])
                             api.BindSampler(i, 0);
@@ -576,10 +667,15 @@ namespace {
                             api.BindBufferBase(GL_UNIFORM_BUFFER, block.binding, 0);
                 if (api.VertexAttribDivisor)
                     for (const auto& attribute : draw.attributes)
-                        if (attribute.divisor && attribute.location < attribute_count)
+                        if (attribute.divisor && attribute.location < attribute_count) {
                             api.VertexAttribDivisor(attribute.location, 0);
+                            renderer.error_clean_ = false;
+                        }
+                if (has_samplers || !draw.uniform_buffers.empty())
+                    renderer.error_clean_ = false;
                 renderer.set_active_texture(GL_TEXTURE0);
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                if (!complete)
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
             }
         };
         // The cached primary image always occupies slot zero between draws.
@@ -587,7 +683,7 @@ namespace {
         struct DrawBuffers {
             EglProgramRenderer& renderer;
             const Es3Functions& api;
-            const Target& target;
+            Target& target;
             std::array<GLuint, gles_abi::draw_buffer_count> textures { };
             std::uint32_t primary { };
             bool active { };
@@ -596,7 +692,9 @@ namespace {
             {
                 if (!active || !renderer.ensure_current())
                     return;
-                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                renderer.bind_framebuffer(target.framebuffer);
+                renderer.bound_framebuffer_ = 0;
+                renderer.error_clean_ = renderer.raster_state_valid_ = target.fbo_complete = false;
                 for (auto i = 1U; i < textures.size(); ++i) {
                     if (textures[i] || i == primary)
                         glFramebufferTexture2D(GL_FRAMEBUFFER,
@@ -629,7 +727,9 @@ namespace {
             explicit Binding(EglProgramRenderer& renderer)
                 : renderer_ { renderer }
             {
-                valid_ = renderer_.ensure_current();
+                already_current = eglGetCurrentContext() == renderer_.context_;
+                renderer_.error_clean_ = false;
+                valid_ = already_current || renderer_.ensure_current();
             }
             ~Binding()
             {
@@ -637,6 +737,7 @@ namespace {
                     eglMakeCurrent(renderer_.display_, EGL_NO_SURFACE,
                         EGL_NO_SURFACE, EGL_NO_CONTEXT);
             }
+            bool already_current {};
             explicit operator bool() const { return valid_; }
 
         private:
@@ -834,6 +935,7 @@ namespace {
                     uniform_buffers_.data());
                 glDeleteBuffers(1, &attribute_buffer_);
                 glDeleteBuffers(1, &index_buffer_);
+                glDeleteBuffers(1, &fetch_buffer_);
                 eglMakeCurrent(
                     display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             }
@@ -845,9 +947,11 @@ namespace {
         std::optional<CompileResult> compile(
             std::uint32_t type, std::string_view source) override
         {
-            if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER)
-                return std::nullopt;
             std::lock_guard lock { mutex_ };
+            if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER) {
+                error_clean_ = false;
+                return std::nullopt;
+            }
             Binding binding { *this };
             if (!binding)
                 return std::nullopt;
@@ -1191,6 +1295,17 @@ namespace {
             std::lock_guard lock { mutex_ };
             // Independent private passes do not consume or replace the
             // pending CPU batch. Only its own key requires deferred ordering.
+            // Preflight can fail before DrawBindings owns the GL unwind.
+            struct Preflight {
+                EglProgramRenderer& renderer;
+                bool pending { true };
+                ~Preflight()
+                {
+                    if (pending)
+                        renderer.invalidate_draw_state();
+                }
+            } preflight { *this };
+            const bool was_clean = std::exchange(error_clean_, false);
             const bool dependent = deferred && previous_sequence && deferred_cpu_ &&
                 deferred_cpu_->target == key;
             const auto existing = targets_.find(key);
@@ -1287,8 +1402,11 @@ namespace {
                     }
                 }
             } mutation { target, deferred_cpu_, deferred, sequence };
-            while (glGetError() != GL_NO_ERROR) { }
-            DrawBindings bindings { *this, es3_, draw, attribute_count_ };
+            if (!was_clean || !binding.already_current) {
+                while (glGetError() != GL_NO_ERROR) { }
+            }
+            DrawBindings bindings { *this, es3_, draw, attribute_count_, target };
+            preflight.pending = false;
             if (target.exported && !prepare_write(target))
                 return false;
             const bool replaced =
@@ -1348,7 +1466,7 @@ namespace {
                                    : GL_DEPTH_COMPONENT16,
                     static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height));
-                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                bind_framebuffer(target.framebuffer);
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                     GL_TEXTURE_2D, target.color, 0);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
@@ -1366,13 +1484,14 @@ namespace {
                     GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(
                     GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                bind_framebuffer(target.framebuffer);
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                     GL_TEXTURE_2D, target.color, 0);
             };
             // Both FD and Android imports install storage on the currently
             // bound 2D name. Neither changes the active unit or the binding.
             if (captured) {
+                target.fbo_complete = false;
                 set_active_texture(GL_TEXTURE0);
                 bind_texture(GL_TEXTURE_2D, target.color);
 #if defined(__ANDROID__)
@@ -1388,6 +1507,7 @@ namespace {
                     target.color, std::move(input));
 #endif
             } else if ((full_clear || !frame.pixels.empty()) && target.shared_target) {
+                target.fbo_complete = false;
                 const bool immutable =
                     target.shared_target->immutable_storage();
                 target.shared_target.reset();
@@ -1401,10 +1521,12 @@ namespace {
                     static_cast<GLsizei>(frame.height), 0, texture_format_,
                     GL_UNSIGNED_BYTE, nullptr);
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) !=
-                GL_FRAMEBUFFER_COMPLETE)
-                return false;
+            bind_framebuffer(target.framebuffer);
+            if (!target.fbo_complete) {
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                    return false;
+                target.fbo_complete = true;
+            }
             if (replaced || captured) {
                 GLint read_format { }, read_type { };
                 glGetIntegerv(
@@ -1415,12 +1537,13 @@ namespace {
                     read_format == GL_BGRA_EXT && read_type == GL_UNSIGNED_BYTE;
             }
             const auto complete = [&] {
-                bindings.complete = true;
+                error_clean_ = true;
                 // Drivers without release control previously submitted every
                 // call. Keep their GPU fed without detaching the worker context.
                 if (dedicated_thread_ && flush_on_release_ &&
                     ++draws_since_flush_ == maximum_draws_per_submission) {
                     glFlush();
+                    error_clean_ = false;
                     draws_since_flush_ = 0;
                 }
                 target.cpu_frame_sequence = sequence;
@@ -1440,6 +1563,7 @@ namespace {
                     }
                     *deferred = GlesDeferredDrawStatus::Drawn;
                 }
+                bindings.complete = true;
             };
             if (!full_clear && !resident && !frame.pixels.empty()) {
                 const auto* pixels =
@@ -1480,6 +1604,7 @@ namespace {
                     return false;
             }
             if (is_clear) {
+                raster_state_valid_ = false;
                 const auto argb = *draw.clear_argb;
                 const auto channel = [argb](unsigned shift) {
                     return static_cast<float>((argb >> shift) & 255U) / 255.0F;
@@ -1505,27 +1630,29 @@ namespace {
                     return false;
             }
             use_program(program->second.object);
-            set_enabled(GL_DITHER, draw.dither_enabled);
-            glViewport(state.viewport_x, state.viewport_y,
-                static_cast<GLsizei>(state.viewport_width),
-                static_cast<GLsizei>(state.viewport_height));
-            set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
-            glScissor(state.scissor_box[0], state.scissor_box[1],
-                state.scissor_box[2], state.scissor_box[3]);
-            glLineWidth(state.line_width);
+            auto& r = raster_;
+            capability(GL_DITHER, r.dither, draw.dither_enabled);
+            if (changed_state(r.viewport, { state.viewport_x, state.viewport_y,
+                    static_cast<GLsizei>(state.viewport_width), static_cast<GLsizei>(state.viewport_height) }))
+                glViewport(r.viewport[0], r.viewport[1], r.viewport[2], r.viewport[3]);
+            capability(GL_SCISSOR_TEST, r.scissor_test, state.scissor_enabled);
+            if (changed_state(r.scissor, state.scissor_box))
+                glScissor(r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+            if (changed_state(r.line_width, state.line_width))
+                glLineWidth(state.line_width);
             const auto& color = state.blend_color;
-            if (blend_constant_ != color) {
+            if (changed_state(r.blend_color, color))
                 glBlendColor(color[0], color[1], color[2], color[3]);
-                blend_constant_ = color;
-            }
-            set_enabled(GL_BLEND, state.blend_enabled);
+            capability(GL_BLEND, r.blend, state.blend_enabled);
             const auto alpha = state.blend_alpha.value_or(
                 std::array { state.blend_source, state.blend_destination });
-            glBlendFuncSeparate(state.blend_source, state.blend_destination,
-                alpha[0], alpha[1]);
-            set_enabled(GL_POLYGON_OFFSET_FILL,
+            if (changed_state(r.blend_func, { state.blend_source, state.blend_destination,
+                    alpha[0], alpha[1] }))
+                glBlendFuncSeparate(state.blend_source, state.blend_destination, alpha[0], alpha[1]);
+            capability(GL_POLYGON_OFFSET_FILL, r.offset_fill,
                 state.polygon_factor != 0 || state.polygon_units != 0);
-            glPolygonOffset(state.polygon_factor, state.polygon_units);
+            if (changed_state(r.polygon_offset, { state.polygon_factor, state.polygon_units }))
+                glPolygonOffset(state.polygon_factor, state.polygon_units);
             const auto clear_box = [&](const auto& box) {
                 set_enabled(GL_SCISSOR_TEST, box.has_value());
                 if (box)
@@ -1564,31 +1691,44 @@ namespace {
                     glClearStencil(static_cast<GLint>(draw.stencil_clear));
                     glClear(GL_STENCIL_BUFFER_BIT);
                 }
+                // glStencilMask changed both faces. Force their restoration.
+                raster_state_valid_ = false;
                 target.stencil_generation = draw.stencil_generation;
                 restore_scissor();
             }
-            set_enabled(GL_STENCIL_TEST, state.stencil_test && target.stencil);
-            glStencilFuncSeparate(GL_FRONT, state.stencil_func_front,
-                state.stencil_ref_front, state.stencil_value_mask_front);
-            glStencilFuncSeparate(GL_BACK, state.stencil_func_back,
-                state.stencil_ref_back, state.stencil_value_mask_back);
-            glStencilOpSeparate(GL_FRONT, state.stencil_fail_front,
-                state.stencil_zfail_front, state.stencil_zpass_front);
-            glStencilOpSeparate(GL_BACK, state.stencil_fail_back,
-                state.stencil_zfail_back, state.stencil_zpass_back);
-            glStencilMaskSeparate(GL_FRONT, state.stencil_writemask_front);
-            glStencilMaskSeparate(GL_BACK, state.stencil_writemask_back);
-            glBlendEquationSeparate(
-                state.blend_equation_rgb, state.blend_equation_alpha);
-            set_enabled(GL_CULL_FACE, state.cull_enabled);
-            glCullFace(state.cull_mode);
-            glFrontFace(state.front_face);
-            glColorMask(state.color_mask[0], state.color_mask[1],
-                state.color_mask[2], state.color_mask[3]);
-            glDepthRangef(state.depth.range_near, state.depth.range_far);
-            glDepthMask(draw.depth_write);
-            glDepthFunc(draw.depth_function);
-            set_enabled(GL_DEPTH_TEST, draw.depth_test);
+            capability(GL_STENCIL_TEST, r.stencil_test, state.stencil_test && target.stencil);
+            const auto stencil = [&](GLenum face, auto& cached, GLenum func, GLint ref, GLuint mask,
+                                     GLenum fail, GLenum zfail, GLenum zpass, GLuint write_mask) {
+                if (changed_state(cached.func, { func, ref, mask }))
+                    glStencilFuncSeparate(face, func, ref, mask);
+                if (changed_state(cached.op, { fail, zfail, zpass }))
+                    glStencilOpSeparate(face, fail, zfail, zpass);
+                if (changed_state(cached.mask, write_mask))
+                    glStencilMaskSeparate(face, write_mask);
+            };
+            stencil(GL_FRONT, r.front, state.stencil_func_front, state.stencil_ref_front,
+                state.stencil_value_mask_front, state.stencil_fail_front, state.stencil_zfail_front,
+                state.stencil_zpass_front, state.stencil_writemask_front);
+            stencil(GL_BACK, r.back, state.stencil_func_back, state.stencil_ref_back,
+                state.stencil_value_mask_back, state.stencil_fail_back, state.stencil_zfail_back,
+                state.stencil_zpass_back, state.stencil_writemask_back);
+            if (changed_state(r.blend_equation, { state.blend_equation_rgb, state.blend_equation_alpha }))
+                glBlendEquationSeparate(state.blend_equation_rgb, state.blend_equation_alpha);
+            capability(GL_CULL_FACE, r.cull, state.cull_enabled);
+            if (changed_state(r.cull_mode, state.cull_mode))
+                glCullFace(state.cull_mode);
+            if (changed_state(r.front_face, state.front_face))
+                glFrontFace(state.front_face);
+            if (changed_state(r.color_mask, state.color_mask))
+                glColorMask(r.color_mask[0], r.color_mask[1], r.color_mask[2], r.color_mask[3]);
+            if (changed_state(r.depth_range, { state.depth.range_near, state.depth.range_far }))
+                glDepthRangef(state.depth.range_near, state.depth.range_far);
+            if (changed_state(r.depth_mask, draw.depth_write))
+                glDepthMask(draw.depth_write);
+            if (changed_state(r.depth_func, draw.depth_function))
+                glDepthFunc(draw.depth_function);
+            capability(GL_DEPTH_TEST, r.depth_test, draw.depth_test);
+            raster_state_valid_ = true;
             const auto depth_generation =
                 state.depth.attachment
                     ? (state.depth.clears && !state.depth.clears->empty()
@@ -1624,14 +1764,13 @@ namespace {
             const bool use_projection = program->second.clip_position &&
                 program->second.clip_position->matrix_position;
             for (const auto& [location, uniform] : draw.state->uniforms) {
-                static_cast<void>(location);
-                const auto active = program->second.uniforms.find(uniform.name);
-                if (active == program->second.uniforms.end())
+                const auto* active = program->second.resolve(location, uniform.name);
+                if (!active)
                     continue;
-                upload_uniform(active->second, uniform);
+                upload_uniform(*active, uniform);
                 if (use_projection && uniform.name == "vertex_matrix") {
                     // Certify only the matrix actually uploaded for this draw.
-                    projection = active->second.type == GL_FLOAT_MAT4 &&
+                    projection = active->type == GL_FLOAT_MAT4 &&
                             uniform.value_count == 16 && !uniform.integer
                         ? std::span<const float> { uniform.values } : std::span<const float> {};
                 }
@@ -1720,10 +1859,8 @@ namespace {
                 attributes_.resize(
                     (attributes_.size() + 3U) & ~std::size_t { 3U });
             }
-            glBindBuffer(GL_ARRAY_BUFFER, attribute_buffer_);
-            glBufferData(GL_ARRAY_BUFFER,
-                static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
-                GL_STREAM_DRAW);
+            const auto vertex_offset = stream(GL_ARRAY_BUFFER, attribute_buffer_, vertices_,
+                4U << 20, attributes_);
             // Array enables belong to this EGL context. Readback and target
             // changes leave them intact.
             auto arrays_to_disable = enabled_vertex_arrays_ & ~enabled_arrays;
@@ -1742,13 +1879,10 @@ namespace {
                      : std::as_bytes(std::span { draw.indices });
             const auto type =
                 static_cast<GLenum>(wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT);
-            if (!indices.empty()) {
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer_);
-                glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                    static_cast<GLsizeiptr>(indices.size()), indices.data(),
-                    GL_STREAM_DRAW);
-            }
             const bool fetch = program->second.fetch_sampler >= 0;
+            const auto index_offset = fetch || indices.empty() ? 0 :
+                stream(GL_ELEMENT_ARRAY_BUFFER, index_buffer_, elements_, 1U << 20, indices);
+            const auto* index_pointer = reinterpret_cast<const void*>(index_offset);
             const bool instanced =
                 draw.instance_count > 1 && !fetch && es3_.VertexAttribDivisor &&
                 es3_.DrawArraysInstanced && es3_.DrawElementsInstanced;
@@ -1816,7 +1950,7 @@ namespace {
                     }
                     const auto size = static_cast<GLint>(attribute.size);
                     const auto stride = static_cast<GLsizei>(attribute.stride);
-                    const auto* pointer = reinterpret_cast<const void*>(start);
+                    const auto* pointer = reinterpret_cast<const void*>(vertex_offset + start);
                     if (attribute.integer) {
                         if (!es3_.VertexAttribIPointer)
                             return false;
@@ -1836,10 +1970,15 @@ namespace {
                     glUniform2f(program->second.fetch_inverse_size,
                         1.0F / static_cast<float>(frame.width),
                         1.0F / static_cast<float>(frame.height));
-                    // Fetch binds only its reserved unit, outside the guest banks.
+                    // Fetch rewrites a scratch EBO at offset zero and binds its
+                    // reserved texture unit. It leaves the vertex array intact.
+                    bound_element_buffer_ = bound_framebuffer_ = 0;
+                    raster_state_valid_ = false;
+                    if (!fetch_buffer_)
+                        glGenBuffers(1, &fetch_buffer_);
                     active_texture_unit_ = 0;
                     if (!target.fetch.draw(mode, draw.vertex_count,
-                            draw.indices, draw.indices_u32, index_buffer_,
+                            draw.indices, draw.indices_u32, fetch_buffer_,
                             static_cast<GLuint>(fetch_texture_unit_),
                             frame.width, frame.height, state.scissor_enabled,
                             state.scissor_box, uint_indices_))
@@ -1851,9 +1990,9 @@ namespace {
                         glDrawArrays(mode, 0, count);
                 } else if (instanced) {
                     es3_.DrawElementsInstanced(
-                        mode, count, type, nullptr, instances);
+                        mode, count, type, index_pointer, instances);
                 } else {
-                    glDrawElements(mode, count, type, nullptr);
+                    glDrawElements(mode, count, type, index_pointer);
                 }
             }
             if (!samples.finish() || glGetError() != GL_NO_ERROR)
@@ -1878,6 +2017,7 @@ namespace {
             std::uint64_t sequence, HostRectangle& area) override
         {
             std::lock_guard lock { mutex_ };
+            error_clean_ = false;
             if (!deferred_cpu_ || deferred_cpu_->target != key ||
                 deferred_cpu_->sequence != sequence)
                 return false;
@@ -1901,6 +2041,7 @@ namespace {
         bool discard_deferred_cpu(GlesRenderTargetKey key, std::uint64_t sequence) override
         {
             std::lock_guard lock { mutex_ };
+            error_clean_ = false;
             // A failed first draw may already have installed or modified an
             // FBO. Match its quarantine or the live batch of an abandoned readback.
             const auto found = targets_.find(key);
@@ -1938,6 +2079,7 @@ namespace {
             std::optional<HostRectangle>* region)
         {
             std::lock_guard lock { mutex_ };
+            error_clean_ = false;
             if (deferred_cpu_ && deferred_cpu_->target == key)
                 return false;
             Binding binding { *this };
@@ -1984,19 +2126,17 @@ namespace {
             frame.width = area.width;
             frame.height = area.height;
             if (!area.width || !area.height) {
+                bound_framebuffer_ = 0;
                 frame.coverage.reset();
                 // No CPU pixels depend on this submission.
                 glFlush();
                 return glGetError() == GL_NO_ERROR;
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+            bind_framebuffer(target.framebuffer);
             const bool success = read_pixels(frame, target.inverted_vertical,
-                target.native_argb_readback, area);
+                target.native_argb_readback, area, deferred);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            // Only deferred results go straight to the drain. Other callers
-            // may still composite or otherwise mutate their frames.
-            if (success && deferred)
-                frame.coverage = framebuffer_coverage(frame.pixels, { frame.width, frame.height });
+            bound_framebuffer_ = 0;
             return success;
         }
 
@@ -2190,209 +2330,221 @@ namespace {
             };
             const auto deferred = mask(draw.deferred_samples);
             const auto sampled = deferred | mask(draw.feedback_samples) | mask(draw.resident_samples);
-            for (GLuint i = 0; i < draw.samplers.size(); ++i) {
-                if (!draw.samplers[i])
-                    continue;
-                if (deferred & (1U << i))
-                    return false;
-                if (!es3_.GenSamplers || !es3_.BindSampler ||
-                    !es3_.DeleteSamplers || !es3_.SamplerParameteri ||
-                    !es3_.SamplerParameterf)
-                    return false;
-                if (!samplers_[i])
-                    es3_.GenSamplers(1, &samplers_[i]);
-                sampling(0, samplers_[i], *draw.samplers[i]);
-                es3_.BindSampler(i, samplers_[i]);
-            }
-            for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-                if (unit < units && (sampled & (1U << unit)))
-                    continue;
-                const auto target = targets[unit / units];
-                const bool layered = unit >= 2 * units;
-                if (layered && !es3_.TexImage3D) {
-                    if (draw.textures[unit])
+            bindings.has_samplers = std::ranges::any_of(draw.samplers,
+                [](const auto& sampler) { return sampler.has_value(); });
+            if (bindings.has_samplers) {
+                for (GLuint i = 0; i < draw.samplers.size(); ++i) {
+                    if (!draw.samplers[i])
+                        continue;
+                    if (deferred & (1U << i))
                         return false;
-                    continue;
+                    if (!es3_.GenSamplers || !es3_.BindSampler ||
+                        !es3_.DeleteSamplers || !es3_.SamplerParameteri ||
+                        !es3_.SamplerParameterf)
+                        return false;
+                    if (!samplers_[i])
+                        es3_.GenSamplers(1, &samplers_[i]);
+                    sampling(0, samplers_[i], *draw.samplers[i]);
+                    es3_.BindSampler(i, samplers_[i]);
                 }
-                const auto active = GL_TEXTURE0 + static_cast<GLenum>(unit % units);
-                const auto* texture =
-                    draw.textures[unit] && state.resources
-                        ? state.resources->texture(draw.textures[unit])
-                        : nullptr;
-                if (!texture) {
-                    if (known_bindings_[unit] && !bound_textures_[unit])
+            }
+            constexpr auto all_units = UINT32_MAX >> (32 - units);
+            for (std::size_t bank = 0; bank < 4; ++bank) {
+                std::uint32_t active_mask = 0;
+                for (std::size_t i = 0; i < units; ++i)
+                    active_mask |= static_cast<std::uint32_t>(draw.textures[bank * units + i] != 0) << i;
+                const auto skip = bank == 0 ? sampled : 0U;
+                auto pending = (active_mask | bound_texture_mask_[bank] |
+                    ~known_texture_mask_[bank]) & all_units & ~skip;
+                const auto target = targets[bank];
+                for (; pending; pending &= pending - 1U) {
+                    const auto unit = bank * units + static_cast<std::size_t>(std::countr_zero(pending));
+                    const bool layered = unit >= 2 * units;
+                    if (layered && !es3_.TexImage3D) {
+                        if (draw.textures[unit])
+                            return false;
+                        continue;
+                    }
+                    const auto active = GL_TEXTURE0 + static_cast<GLenum>(unit % units);
+                    const auto* texture =
+                        draw.textures[unit] && state.resources
+                            ? state.resources->texture(draw.textures[unit])
+                            : nullptr;
+                    if (!texture) {
+                        if (known_bindings_[unit] && !bound_textures_[unit])
+                            continue;
+                        set_active_texture(active);
+                        bind_texture(target, 0);
+                        continue;
+                    }
+#if defined(__ANDROID__)
+                    if (unit < units && draw.sampled_images[unit]) {
+                        set_active_texture(active);
+                        // Use draw-local names, independent of the revision cache.
+                        // The imported image owns its fence until the first bind.
+                        const auto& image = draw.sampled_images[unit];
+                        if (image->identity() != program_target_identity())
+                            return false;
+                        std::size_t first = 0;
+                        while (first < unit && draw.sampled_images[first] != image)
+                            ++first;
+                        auto& object = bindings.imports[first];
+                        if (object) {
+                            bind_texture(GL_TEXTURE_2D, object);
+                        } else {
+                            glGenTextures(1, &object);
+                            bind_texture(GL_TEXTURE_2D, object);
+                            EglAndroidProgramTarget imported {
+                                display_, display_owner_, image };
+                            texture_parameters(target, *texture);
+                        }
+                        continue;
+                    }
+#endif
+                    auto& host = textures_[texture->name];
+                    host.last_used = use_sequence_;
+                    const auto& parameters = static_cast<const GlesResourceStore::TextureParameters&>(*texture);
+                    const bool single = target == GL_TEXTURE_2D && texture->levels.size() == 1 &&
+                        texture->levels.begin()->first == 0;
+                    const auto* level0 = single ? &texture->levels.begin()->second : nullptr;
+                    if (level0 && level0->pixels().size() != std::size_t { level0->width } * level0->height)
+                        return false;
+                    const bool unchanged = level0 && host.level0_revision == level0->revision;
+                    if (unchanged && host.parameters == parameters && known_bindings_[unit] &&
+                        bound_textures_[unit] == host.object)
                         continue;
                     set_active_texture(active);
-                    bind_texture(target, 0);
-                    continue;
-                }
-#if defined(__ANDROID__)
-                if (unit < units && draw.sampled_images[unit]) {
-                    set_active_texture(active);
-                    // Use draw-local names, independent of the revision cache.
-                    // The imported image owns its fence until the first bind.
-                    const auto& image = draw.sampled_images[unit];
-                    if (image->identity() != program_target_identity())
-                        return false;
-                    std::size_t first = 0;
-                    while (first < unit && draw.sampled_images[first] != image)
-                        ++first;
-                    auto& object = bindings.imports[first];
-                    if (object) {
-                        bind_texture(GL_TEXTURE_2D, object);
-                    } else {
-                        glGenTextures(1, &object);
-                        bind_texture(GL_TEXTURE_2D, object);
-                        EglAndroidProgramTarget imported {
-                            display_, display_owner_, image };
-                        texture_parameters(target, *texture);
+                    if (unchanged) {
+                        bind_texture(target, host.object);
+                        if (host.parameters != parameters) {
+                            texture_parameters(target, *texture);
+                            host.parameters = parameters;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-#endif
-                auto& host = textures_[texture->name];
-                host.last_used = use_sequence_;
-                const auto& parameters = static_cast<const GlesResourceStore::TextureParameters&>(*texture);
-                const bool single = target == GL_TEXTURE_2D && texture->levels.size() == 1 &&
-                    texture->levels.begin()->first == 0;
-                const auto* level0 = single ? &texture->levels.begin()->second : nullptr;
-                if (level0 && level0->pixels().size() != std::size_t { level0->width } * level0->height)
-                    return false;
-                const bool unchanged = level0 && host.level0_revision == level0->revision;
-                if (unchanged && host.parameters == parameters && known_bindings_[unit] &&
-                    bound_textures_[unit] == host.object)
-                    continue;
-                set_active_texture(active);
-                if (unchanged) {
+                    host.level0_revision.reset();
+                    if (std::ranges::any_of(host.levels, [&](const auto& entry) {
+                            return !texture->levels.contains(entry.first);
+                        })) {
+                        delete_texture(host.object);
+                        host.object = 0;
+                        host.levels.clear();
+                        host.parameters.reset();
+                        texture_bytes_ -= host.bytes;
+                        host.bytes = 0;
+                    }
+                    if (!host.object)
+                        glGenTextures(1, &host.object);
                     bind_texture(target, host.object);
+                    for (const auto& [key, image] : texture->levels) {
+                        if (layered && key >= gles_abi::cube_face_stride)
+                            continue;
+                        const auto depth = layered ? image.depth : 1U;
+                        bool dirty = false;
+                        bool typed_pixels = false, cpu_pixels = false;
+                        for (auto z = 0U; z < depth; ++z) {
+                            const auto slice = key + z * gles_abi::cube_face_stride;
+                            const auto it = texture->levels.find(slice);
+                            if (it == texture->levels.end() ||
+                                it->second.pixels().size() !=
+                                    static_cast<std::size_t>(image.width) *
+                                        image.height)
+                                return false;
+                            typed_pixels |= static_cast<bool>(it->second.texels);
+                            cpu_pixels |=
+                                !it->second.texels &&
+                                (it->second.host_surface || it->second.pixel_type);
+                            const auto previous = host.levels.find(slice);
+                            dirty |= previous == host.levels.end() ||
+                                     previous->second.revision != it->second.revision;
+                        }
+                        if (!dirty)
+                            continue;
+                        const auto face = target == GL_TEXTURE_CUBE_MAP
+                                              ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
+                                                    key / gles_abi::cube_face_stride
+                                              : target;
+                        const auto mip =
+                            static_cast<GLint>(key % gles_abi::cube_face_stride);
+                        const auto width = static_cast<GLsizei>(image.width),
+                                   height = static_cast<GLsizei>(image.height);
+                        const auto* sized =
+                            host_es_major_version_ >= 3
+                                ? GlesTextureFormat::find(image.internal_format)
+                                : nullptr;
+                        const bool typed =
+                            sized && ((typed_pixels && !cpu_pixels) ||
+                                         sized->external == GL_RED_INTEGER ||
+                                         sized->external == GL_RG_INTEGER ||
+                                         sized->external == GL_RGB_INTEGER ||
+                                         sized->external == GL_RGBA_INTEGER ||
+                                         sized->external == GL_DEPTH_COMPONENT ||
+                                         sized->external == GL_DEPTH_STENCIL);
+                        const bool srgb =
+                            image.internal_format == GL_SRGB8_ALPHA8 ||
+                            image.internal_format == GL_SRGB8 ||
+                            image.internal_format == 0x9275 ||
+                            image.internal_format == 0x9277 ||
+                            image.internal_format == 0x9279;
+                        const bool bgra = !typed && !layered && !srgb &&
+                                          texture_format_ == GL_BGRA_EXT;
+                        const auto internal = typed ? sized->internal
+                                              : srgb && host_es_major_version_ >= 3
+                                                  ? GL_SRGB8_ALPHA8
+                                              : bgra ? GL_BGRA_EXT
+                                                     : GL_RGBA;
+                        const auto format = typed  ? sized->external
+                                            : bgra ? GL_BGRA_EXT
+                                                   : GL_RGBA;
+                        const auto type = typed ? sized->type : GL_UNSIGNED_BYTE;
+                        if (layered) {
+                            if (!es3_.TexSubImage3D)
+                                return false;
+                            es3_.TexImage3D(target, mip,
+                                static_cast<GLint>(internal), width, height,
+                                static_cast<GLsizei>(depth), 0, format, type,
+                                nullptr);
+                        }
+                        for (auto z = 0U; z < depth; ++z) {
+                            const auto slice = key + z * gles_abi::cube_face_stride;
+                            const auto& part = texture->levels.at(slice);
+                            const void* pixels = nullptr;
+                            auto input_type = type;
+                            if (typed) {
+                                if (part.texels) {
+                                    pixels = part.texels->data();
+                                    input_type = part.pixel_type;
+                                }
+                            } else if (bgra) {
+                                pixels = part.pixels().data();
+                            } else {
+                                texture_rgba_.resize(part.pixels().size_bytes());
+                                convert(part.pixels(), texture_rgba_, part.width,
+                                    part.height, false);
+                                pixels = texture_rgba_.data();
+                            }
+                            if (!layered)
+                                glTexImage2D(face, mip,
+                                    static_cast<GLint>(internal), width, height, 0,
+                                    format, input_type, pixels);
+                            else if (pixels)
+                                es3_.TexSubImage3D(target, mip, 0, 0,
+                                    static_cast<GLint>(z), width, height, 1, format,
+                                    input_type, pixels);
+                            auto& cached = host.levels[slice];
+                            const auto bytes = part.texels ? part.texels->size()
+                                                           : part.pixels().size_bytes();
+                            texture_bytes_ = texture_bytes_ - cached.bytes + bytes;
+                            host.bytes = host.bytes - cached.bytes + bytes;
+                            cached = { part.revision, bytes };
+                        }
+                    }
+                    if (level0)
+                        host.level0_revision = level0->revision;
                     if (host.parameters != parameters) {
                         texture_parameters(target, *texture);
                         host.parameters = parameters;
                     }
-                    continue;
-                }
-                host.level0_revision.reset();
-                if (std::ranges::any_of(host.levels, [&](const auto& entry) {
-                        return !texture->levels.contains(entry.first);
-                    })) {
-                    delete_texture(host.object);
-                    host.object = 0;
-                    host.levels.clear();
-                    host.parameters.reset();
-                    texture_bytes_ -= host.bytes;
-                    host.bytes = 0;
-                }
-                if (!host.object)
-                    glGenTextures(1, &host.object);
-                bind_texture(target, host.object);
-                for (const auto& [key, image] : texture->levels) {
-                    if (layered && key >= gles_abi::cube_face_stride)
-                        continue;
-                    const auto depth = layered ? image.depth : 1U;
-                    bool dirty = false;
-                    bool typed_pixels = false, cpu_pixels = false;
-                    for (auto z = 0U; z < depth; ++z) {
-                        const auto slice = key + z * gles_abi::cube_face_stride;
-                        const auto it = texture->levels.find(slice);
-                        if (it == texture->levels.end() ||
-                            it->second.pixels().size() !=
-                                static_cast<std::size_t>(image.width) *
-                                    image.height)
-                            return false;
-                        typed_pixels |= static_cast<bool>(it->second.texels);
-                        cpu_pixels |=
-                            !it->second.texels &&
-                            (it->second.host_surface || it->second.pixel_type);
-                        const auto previous = host.levels.find(slice);
-                        dirty |= previous == host.levels.end() ||
-                                 previous->second.revision != it->second.revision;
-                    }
-                    if (!dirty)
-                        continue;
-                    const auto face = target == GL_TEXTURE_CUBE_MAP
-                                          ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
-                                                key / gles_abi::cube_face_stride
-                                          : target;
-                    const auto mip =
-                        static_cast<GLint>(key % gles_abi::cube_face_stride);
-                    const auto width = static_cast<GLsizei>(image.width),
-                               height = static_cast<GLsizei>(image.height);
-                    const auto* sized =
-                        host_es_major_version_ >= 3
-                            ? GlesTextureFormat::find(image.internal_format)
-                            : nullptr;
-                    const bool typed =
-                        sized && ((typed_pixels && !cpu_pixels) ||
-                                     sized->external == GL_RED_INTEGER ||
-                                     sized->external == GL_RG_INTEGER ||
-                                     sized->external == GL_RGB_INTEGER ||
-                                     sized->external == GL_RGBA_INTEGER ||
-                                     sized->external == GL_DEPTH_COMPONENT ||
-                                     sized->external == GL_DEPTH_STENCIL);
-                    const bool srgb =
-                        image.internal_format == GL_SRGB8_ALPHA8 ||
-                        image.internal_format == GL_SRGB8 ||
-                        image.internal_format == 0x9275 ||
-                        image.internal_format == 0x9277 ||
-                        image.internal_format == 0x9279;
-                    const bool bgra = !typed && !layered && !srgb &&
-                                      texture_format_ == GL_BGRA_EXT;
-                    const auto internal = typed ? sized->internal
-                                          : srgb && host_es_major_version_ >= 3
-                                              ? GL_SRGB8_ALPHA8
-                                          : bgra ? GL_BGRA_EXT
-                                                 : GL_RGBA;
-                    const auto format = typed  ? sized->external
-                                        : bgra ? GL_BGRA_EXT
-                                               : GL_RGBA;
-                    const auto type = typed ? sized->type : GL_UNSIGNED_BYTE;
-                    if (layered) {
-                        if (!es3_.TexSubImage3D)
-                            return false;
-                        es3_.TexImage3D(target, mip,
-                            static_cast<GLint>(internal), width, height,
-                            static_cast<GLsizei>(depth), 0, format, type,
-                            nullptr);
-                    }
-                    for (auto z = 0U; z < depth; ++z) {
-                        const auto slice = key + z * gles_abi::cube_face_stride;
-                        const auto& part = texture->levels.at(slice);
-                        const void* pixels = nullptr;
-                        auto input_type = type;
-                        if (typed) {
-                            if (part.texels) {
-                                pixels = part.texels->data();
-                                input_type = part.pixel_type;
-                            }
-                        } else if (bgra) {
-                            pixels = part.pixels().data();
-                        } else {
-                            texture_rgba_.resize(part.pixels().size_bytes());
-                            convert(part.pixels(), texture_rgba_, part.width,
-                                part.height, false);
-                            pixels = texture_rgba_.data();
-                        }
-                        if (!layered)
-                            glTexImage2D(face, mip,
-                                static_cast<GLint>(internal), width, height, 0,
-                                format, input_type, pixels);
-                        else if (pixels)
-                            es3_.TexSubImage3D(target, mip, 0, 0,
-                                static_cast<GLint>(z), width, height, 1, format,
-                                input_type, pixels);
-                        auto& cached = host.levels[slice];
-                        const auto bytes = part.texels ? part.texels->size()
-                                                       : part.pixels().size_bytes();
-                        texture_bytes_ = texture_bytes_ - cached.bytes + bytes;
-                        host.bytes = host.bytes - cached.bytes + bytes;
-                        cached = { part.revision, bytes };
-                    }
-                }
-                if (level0)
-                    host.level0_revision = level0->revision;
-                if (host.parameters != parameters) {
-                    texture_parameters(target, *texture);
-                    host.parameters = parameters;
                 }
             }
             return true;
@@ -2407,6 +2559,9 @@ namespace {
                 primary >= buffers.size())
                 return false;
             outputs.active = true;
+            outputs.target.fbo_complete = false;
+            bound_framebuffer_ = 0;
+            raster_state_valid_ = false;
             outputs.primary = primary;
             buffers[primary] = GL_COLOR_ATTACHMENT0 + primary;
             if (primary) {
@@ -2456,8 +2611,10 @@ namespace {
 
         bool read_pixels(
             DisplayFrame& frame, bool inverted_vertical, bool native_argb,
-            HostRectangle area = { })
+            HostRectangle area = { }, bool deferred = false)
         {
+            bound_framebuffer_ = 0;
+            const DisplayGeometry size { frame.width, frame.height };
             frame.coverage.reset();
             const auto count = static_cast<std::size_t>(frame.width) * frame.height;
             if (frame.pixels.capacity() < count)
@@ -2470,20 +2627,10 @@ namespace {
                     GL_UNSIGNED_BYTE, frame.pixels.data());
                 if (glGetError() != GL_NO_ERROR)
                     return false;
-                if (!inverted_vertical) {
-                    const auto pixels = std::span { frame.pixels };
-                    for (std::uint32_t y = 0; y < frame.height / 2U; ++y) {
-                        auto row = pixels.subspan(
-                            static_cast<std::size_t>(y) * frame.width,
-                            frame.width);
-                        auto opposite = pixels.subspan(
-                            static_cast<std::size_t>(frame.height - 1U - y) *
-                                frame.width,
-                            frame.width);
-                        std::swap_ranges(
-                            row.begin(), row.end(), opposite.begin());
-                    }
-                }
+                if (deferred)
+                    frame.coverage = readback::native<true>(frame.pixels, size, inverted_vertical);
+                else
+                    readback::native<false>(frame.pixels, size, inverted_vertical);
                 return true;
             }
             rgba_.resize(frame.pixels.size() * 4U);
@@ -2492,27 +2639,10 @@ namespace {
                 rgba_.data());
             if (glGetError() != GL_NO_ERROR)
                 return false;
-            for (std::uint32_t y = 0; y < frame.height; ++y) {
-                const auto source_y =
-                    inverted_vertical ? y : frame.height - 1U - y;
-                for (std::uint32_t x = 0; x < frame.width; ++x) {
-                    const auto offset_bytes =
-                        (static_cast<std::size_t>(source_y) * frame.width + x) *
-                        4U;
-                    auto& pixel = frame.pixels[static_cast<std::size_t>(y) * frame.width + x];
-                    if constexpr (std::endian::native == std::endian::little) {
-                        std::uint32_t word;
-                        std::memcpy(&word, rgba_.data() + offset_bytes, sizeof(word));
-                        pixel = (word & 0xff00ff00U) | ((word & 0xffU) << 16U) |
-                                ((word >> 16U) & 0xffU);
-                    } else {
-                        pixel = (std::uint32_t { rgba_[offset_bytes + 3] } << 24U) |
-                                (std::uint32_t { rgba_[offset_bytes] } << 16U) |
-                                (std::uint32_t { rgba_[offset_bytes + 1] } << 8U) |
-                                rgba_[offset_bytes + 2];
-                    }
-                }
-            }
+            if (deferred)
+                frame.coverage = readback::rgba<true>(frame.pixels, rgba_, size, inverted_vertical);
+            else
+                readback::rgba<false>(frame.pixels, rgba_, size, inverted_vertical);
             return true;
         }
         std::string_view name() const override { return name_; }
@@ -2550,7 +2680,7 @@ namespace {
             // A prepared reader has not necessarily reached the FIFO yet.
             // Preserve its exact incarnation, including untouched baseline rows.
             GLuint fresh {};
-            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+            bind_framebuffer(target.framebuffer);
             glGenTextures(1, &fresh);
             bind_texture(GL_TEXTURE_2D, fresh);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -2565,6 +2695,7 @@ namespace {
                 return false;
             }
             retired_.push_back(std::move(target.exported));
+            target.fbo_complete = false;
             target.color = fresh;
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                 GL_TEXTURE_2D, fresh, 0);
@@ -2716,7 +2847,8 @@ namespace {
             while (texture_bytes_ > texture_budget && textures_.size() > 1U) {
                 const auto oldest = std::min_element(textures_.begin(),
                     textures_.end(), [](const auto& a, const auto& b) {
-                        return a.second.last_used < b.second.last_used;
+                        return a.second.last_used == b.second.last_used ? a.first < b.first
+                            : a.second.last_used < b.second.last_used;
                     });
                 texture_bytes_ -= oldest->second.bytes;
                 delete_texture(oldest->second.object);
@@ -2732,6 +2864,9 @@ namespace {
         }
         void destroy(Target& target)
         {
+            target.fbo_complete = false;
+            bound_framebuffer_ = 0;
+            error_clean_ = false;
             if (target.exported) {
                 wait_reader(*target.exported);
                 if (target.exported.use_count() > 1) {
@@ -2954,7 +3089,7 @@ namespace {
         EGLContext context_ { EGL_NO_CONTEXT };
         EGLSurface surface_ { EGL_NO_SURFACE };
         GLuint attribute_buffer_ { };
-        GLuint index_buffer_ { };
+        GLuint index_buffer_ {}, fetch_buffer_ {};
         static_assert(gles_abi::maximum_vertex_attributes <=
             std::numeric_limits<std::uint32_t>::digits);
         std::uint32_t enabled_vertex_arrays_ { };
@@ -2968,8 +3103,8 @@ namespace {
         GLint fetch_texture_unit_ { -1 };
         std::string name_;
         mutable std::mutex mutex_;
-        std::map<std::uint32_t, Program> programs_;
-        std::map<std::uint32_t, Texture> textures_;
+        std::unordered_map<std::uint32_t, Program> programs_;
+        std::unordered_map<std::uint32_t, Texture> textures_;
         std::size_t texture_bytes_ { };
         std::map<GlesRenderTargetKey, Target> targets_;
         std::optional<DeferredCpuBatch> deferred_cpu_;
@@ -2979,7 +3114,37 @@ namespace {
         };
         GlesProgramTarget::DeviceIdentity program_device_ { };
         bool dedicated_thread_ { };
-        std::array<float, 4> blend_constant_ {};
+        struct TrackedRasterState {
+            bool dither, scissor_test, blend, offset_fill, stencil_test, cull, depth_test, depth_mask;
+            std::array<GLint, 4> viewport, scissor;
+            float line_width;
+            std::array<float, 4> blend_color;
+            std::array<GLenum, 4> blend_func;
+            std::array<GLenum, 2> blend_equation;
+            std::array<float, 2> polygon_offset, depth_range;
+            struct Stencil {
+                std::tuple<GLenum, GLint, GLuint> func;
+                std::array<GLenum, 3> op;
+                GLuint mask;
+            } front, back;
+            GLenum cull_mode, front_face, depth_func;
+            std::array<bool, 4> color_mask;
+        } raster_ {};
+
+        template<class T>
+        bool changed_state(T& cached, const T& value)
+        {
+            if (raster_state_valid_ && cached == value)
+                return false;
+            cached = value;
+            return true;
+        }
+
+        void capability(GLenum name, bool& cached, bool enabled)
+        {
+            if (changed_state(cached, enabled))
+                set_enabled(name, enabled);
+        }
         bool flush_on_release_ { true };
         std::uint32_t draws_since_flush_ { };
         std::vector<std::uint8_t> rgba_, texture_rgba_;

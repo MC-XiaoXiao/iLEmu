@@ -1578,23 +1578,6 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
     return SharedMemoryIdentity { page->backing, offset };
 }
 
-bool AddressSpace64::read_page_locked(const Page* page,
-    std::uint32_t offset, std::span<std::byte> data, bool verified)
-{
-    if (!page) {
-        if (verified)
-            return false;
-        std::fill(data.begin(), data.end(), std::byte { });
-        return true;
-    }
-    if (page->may_have_external_writers())
-        return read_shared_page_locked(*page, offset, data, verified);
-    if (verified && !page->backing->verified_code(offset, data.size()))
-        return false;
-    std::copy_n(page->backing->bytes.data() + offset, data.size(), data.data());
-    return true;
-}
-
 bool AddressSpace64::read_shared_page_locked(const Page& page,
     std::uint32_t offset, std::span<std::byte> data, bool verified)
 {
@@ -1607,8 +1590,20 @@ bool AddressSpace64::read_shared_page_locked(const Page& page,
     const auto lock = page.backing->lock_instruction_read();
     if (verified && !page.backing->verified_code(offset, data.size()))
         return false;
-    std::copy_n(page.backing->bytes.data() + offset, data.size(), data.data());
+    std::memcpy(data.data(), page.backing->bytes.data() + offset, data.size());
     return true;
+}
+
+// The mapping lease protects shared_mappings and the local resident tree.
+// Only SharedPages::resident and its lookup cache cross fork map boundaries.
+// Keep a single lease across mixed reads to preserve their snapshot.
+std::unique_lock<std::mutex> AddressSpace64::lock_read_range(
+    std::uint64_t address, std::size_t size) const
+{
+    if (!size || mappings_->shared_mappings.empty() ||
+        (page_chunk(address, size) == size && !shared_pages_locked(page_base(address))))
+        return {};
+    return lock_shared_pages();
 }
 
 template <bool ResidentOnly>
@@ -1929,7 +1924,7 @@ bool AddressSpace64::copy_out_locked(std::uint64_t address,
         record_vm_fault();
         return false;
     }
-    const auto shared_lock = lock_shared_pages();
+    const auto shared_lock = lock_read_range(address, data.size());
     return read_locked(address, data, verified_execution_required_ &&
         has_permission(access, MemoryPermission::Execute));
 }
@@ -1940,7 +1935,7 @@ bool AddressSpace64::copy_resident(
     const auto lock = lock_mappings();
     if (!accessible_locked(address, data.size(), MemoryPermission::Read))
         return false;
-    const auto shared_lock = lock_shared_pages();
+    const auto shared_lock = lock_read_range(address, data.size());
     return read_locked<true>(address, data);
 }
 

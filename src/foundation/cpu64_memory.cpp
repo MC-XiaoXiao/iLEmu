@@ -219,12 +219,14 @@ void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
     if (!tables_ || size == 0)
         return;
     constexpr auto page_size = AddressSpace64::page_size;
-    const auto shared_lock = memory_.lock_shared_pages();
+    std::unique_lock<std::mutex> shared_lock;
     // A split store can detach either previously readable page.
     for (auto index = address / page_size;
         index < pages && index <= (address + size - 1) / page_size; ++index) {
         const auto base = index * page_size;
         auto* shared = memory_.shared_pages_locked(base);
+        if (shared && !shared_lock)
+            shared_lock = memory_.lock_shared_pages();
         const auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
         const auto it = shared ? shared->lower_bound(base)
                                : memory_.mappings_->local_page_lower_bound(base);
@@ -268,8 +270,8 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
             events->fault();
         return std::nullopt;
     }
-    const auto shared_lock = memory_.lock_shared_pages();
     auto* shared = memory_.shared_pages_locked(base);
+    const auto shared_lock = shared ? memory_.lock_shared_pages() : std::unique_lock<std::mutex> {};
     const auto* resolved = memory_.find_or_fault_page_locked(base,
         shared ? shared->resident : memory_.mappings_->pages);
     if (!AddressSpace64::read_page_locked(resolved, offset,
@@ -321,7 +323,10 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     if (cached_read_pages_[cache_index] && cached.index == index) {
         // COW can replace the backing within a slice. Read the current page
         // and use the same physical read lock as the checked callback path.
-        const auto shared_lock = memory_.lock_shared_pages();
+        if (cached.direct_serial) {
+            std::memcpy(bytes.data(), cached.page->backing->bytes.data() + offset, bytes.size());
+            return true;
+        }
         return AddressSpace64::read_page_locked(cached.page, offset, bytes);
     }
 
@@ -331,15 +336,16 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
         !has_permission(region->permissions, MemoryPermission::Read))
         return false;
 
-    const auto shared_lock = memory_.lock_shared_pages();
     auto* shared = memory_.shared_pages_locked(base);
+    const auto shared_lock = shared ? memory_.lock_shared_pages() : std::unique_lock<std::mutex> {};
     auto& resident = shared ? shared->resident : memory_.mappings_->pages;
     const auto before = memory_.mappings_->read_page_table_generation;
     bool anonymous_hole = false;
     const auto* page = memory_.find_or_fault_page_locked(base, resident, nullptr, &anonymous_hole);
-    if (serial_ && region->purgable && !shared && page && !page->file_cached &&
+    const bool direct_serial = serial_ && region->purgable && !shared && page && !page->file_cached &&
         page->backing.use_count() == 1 && !page->backing->file_backed() &&
-        !page->backing->surface_publication_gate()) {
+        !page->backing->surface_publication_gate();
+    if (direct_serial) {
         // Purge control cannot run inside serial guest execution. Other
         // callers of read_page_locked still need the physical read lock.
         std::memcpy(bytes.data(), page->backing->bytes.data() + offset, bytes.size());
@@ -361,7 +367,7 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     }
     if (!shared) {
         // Only local map nodes are pinned by the slice's mapping lock.
-        read_pages_[cache_index] = { index, page };
+        read_pages_[cache_index] = { index, page, direct_serial };
         cached_read_pages_.set(cache_index);
     }
     if (tables_ && index < pages)
@@ -386,6 +392,7 @@ bool Cpu64Memory::write(std::uint64_t address, std::span<const std::byte> bytes)
         bytes.size() <= std::numeric_limits<std::uint64_t>::max() - address &&
         write_single_page(address, bytes))
         return true;
+    cached_read_pages_.reset(); // Split stores can detach more than one page.
     if (!memory_.write_checked_locked(address, bytes, MemoryPermission::Write))
         return false;
     publish(address, bytes.size(), true);
@@ -408,6 +415,7 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
     const auto before = memory_.mappings_->read_page_table_generation;
     bool faulted = false;
+    cached_read_pages_.reset(index % read_cache_size);
     auto* page = memory_.find_or_fault_page_locked(base, pages_map, &faulted);
     page = memory_.write_page_locked(address, bytes, pages_map, page, faulted, true);
     if (!page)
@@ -439,10 +447,12 @@ bool Cpu64Memory::write_exclusive(std::uint64_t address,
             auto* target = host_address(entry, address);
             if (std::memcmp(target, expected.data(), bytes.size()) != 0)
                 return false;
+            cached_read_pages_.reset(index % read_cache_size);
             std::memcpy(target, bytes.data(), bytes.size());
             return true;
         }
     }
+    cached_read_pages_.reset();
     if (!memory_.compare_exchange_locked(address, expected, bytes))
         return false;
     publish(address, bytes.size(), true);

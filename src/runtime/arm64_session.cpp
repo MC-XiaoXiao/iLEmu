@@ -366,6 +366,20 @@ namespace {
             arm64_minimum_user_base_priority };
         std::shared_ptr<SharedA64CodeCache> code_cache_ = std::make_shared<SharedA64CodeCache>();
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
+        std::array<Arm64Process*, 256> small_pids_ {};
+        Arm64Process* lookup_process(std::uint32_t pid) const
+        {
+            if (pid < small_pids_.size())
+                return small_pids_[pid];
+            const auto it = processes_.find(pid);
+            return it == processes_.end() ? nullptr : it->second.get();
+        }
+        void erase_process(std::uint32_t pid)
+        {
+            if (pid < small_pids_.size())
+                small_pids_[pid] = nullptr;
+            processes_.erase(pid);
+        }
         Arm64FileSync file_sync_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
@@ -468,7 +482,7 @@ namespace {
         record.arguments = options.initial_arguments();
         record.has_executed = true;
         process->threads.activate(0, process->cpu);
-        processes_.emplace(initial_pid, std::move(process));
+        small_pids_[initial_pid] = processes_.emplace(initial_pid, std::move(process)).first->second.get();
         if (options.control_enabled) {
             control_ = host_.create_control(device_);
             if (!control_)
@@ -622,9 +636,8 @@ namespace {
                 graphics_deadline_ = std::chrono::steady_clock::time_point::max();
                 observed_gles_completion_ = epoch;
                 std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
-                    const auto process = processes_.find(pid);
-                    return process == processes_.end() ||
-                        !poll_host_graphics(pid, *process->second);
+                    auto* process = lookup_process(pid);
+                    return !process || !poll_host_graphics(pid, *process);
                 });
             }
         }
@@ -644,10 +657,8 @@ namespace {
             kernel_iokit::hid::deliver_arm64_ambient_light_locked(
                 *shared_, timestamp,
                 [&](std::uint32_t pid) -> AddressSpace64* {
-                    const auto process = processes_.find(pid);
-                    return process == processes_.end()
-                               ? nullptr
-                               : process->second->memory.get();
+                    auto* process = lookup_process(pid);
+                    return process ? process->memory.get() : nullptr;
                 });
             update_vm_pressure_locked(scheduler_now);
             if (realtime_pacer_) {
@@ -729,8 +740,8 @@ namespace {
                 auto [task, mask] = ready_tasks_[i++];
                 while (i < ready_tasks_.size() && ready_tasks_[i].pid == task)
                     mask = mask | ready_tasks_[i++].mask;
-                if (const auto process = processes_.find(task); process != processes_.end())
-                    wake_process(task, *process->second, timestamp, mask);
+                if (auto* process = lookup_process(task))
+                    wake_process(task, *process, timestamp, mask);
             }
         }
         // A slice or a probe can install the first host wait while a slower
@@ -759,7 +770,7 @@ namespace {
             const auto scheduled = scheduler_.info(thread);
             if (!scheduled || scheduled->state != XnuThreadState::Waiting)
                 continue;
-            auto& process = *processes_.at(wake->pid);
+            auto& process = *lookup_process(wake->pid);
             process.threads.complete_wait(wake->slot, process.cpu,
                 wake->error, wake->error != 0U);
             static_cast<void>(scheduler_.wake_thread(thread));
@@ -1325,7 +1336,7 @@ namespace {
         const auto pid = next_pid_++;
         const auto discard = [&](std::uint32_t error) {
             scheduler_.remove_process(pid);
-            processes_.erase(pid);
+            erase_process(pid);
             return error;
         };
 
@@ -1334,6 +1345,8 @@ namespace {
             entry->second = std::make_unique<Arm64Process>(
                 scheduler_, pid, std::move(memory), initial_state(mapped),
                 execution_frequency_, code_cache_);
+            if (pid < small_pids_.size())
+                small_pids_[pid] = entry->second.get();
             if (request.start_suspended)
                 scheduler_.suspend_process(pid);
             auto& child = *entry->second;
@@ -1376,7 +1389,7 @@ namespace {
         const auto pid = next_pid_++;
         const auto discard = [&](std::uint32_t error) {
             scheduler_.remove_process(pid);
-            processes_.erase(pid);
+            erase_process(pid);
             fail(error);
         };
         auto state = parent.cpu.state();
@@ -1391,6 +1404,8 @@ namespace {
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
                 scheduler_, pid, std::move(memory), state, execution_frequency_, code_cache_);
+            if (pid < small_pids_.size())
+                small_pids_[pid] = entry->second.get();
             auto& child = *entry->second;
             auto inherited = parent.kernel->fork_process(*child.memory, pid, kind);
             if (inherited.error != 0) {
@@ -1451,7 +1466,7 @@ namespace {
         else
             line += " status=" + std::to_string(kernel.exit_status());
         output_.marker(line);
-        processes_.erase(pid);
+        erase_process(pid);
     }
 
     std::uint32_t Arm64Session::launch_image(Arm64Process& parent,
@@ -1529,7 +1544,7 @@ namespace {
         std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start)
     {
         const auto [pid, slot] = slice.thread;
-        auto& process = *processes_.at(pid);
+        auto& process = *lookup_process(pid);
         if (progress.active && progress.active != &process)
             progress.active->threads.deactivate(progress.active->cpu);
         else if (progress.processor != slice.processor)
@@ -1585,8 +1600,8 @@ namespace {
             const auto before = guard_epoch;
             const bool progress = arm64_graphics_may_progress(guard_epoch,
                 gles_completion_generation(), gles_waiting_tasks_, [&](std::uint32_t task) {
-                    const auto owner = processes_.find(task);
-                    return owner == processes_.end() || owner->second->gles.host_call_may_progress();
+                    auto* owner = lookup_process(task);
+                    return !owner || owner->gles.host_call_may_progress();
                 });
             if (arm64_perf_detail && guard_epoch != before)
                 ++arm64_perf_detail->guard_graphics_filtered;
@@ -1866,10 +1881,10 @@ namespace {
             return round_start;
         if (const auto signal = kernel.take_process_signal()) {
             for (const auto target : signal->targets) {
-                const auto recipient = processes_.find(target);
-                if (recipient == processes_.end())
+                auto* recipient = lookup_process(target);
+                if (!recipient)
                     continue;
-                auto& task = *recipient->second;
+                auto& task = *recipient;
                 task.kernel->post_process_signal(
                     signal->number, pid, signal->target_thread);
                 if (realtime_pacer_ && !task.kernel->exited()) {

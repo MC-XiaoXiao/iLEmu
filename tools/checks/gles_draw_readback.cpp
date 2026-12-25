@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "../../src/host/graphics/readback_pixels.hpp"
 #include "../../src/runtime/arm64_host_gles.hpp"
 #include "../../src/runtime/arm64_gles_bridge.hpp"
 #include "../../src/runtime/lazy_shared_drain.hpp"
@@ -77,6 +78,45 @@ void check_perf_window()
     const auto report = empty.finish(arm64_perf->since);
     require(report.find("frames=0 wall_ms=0.000 fps=0.000 active_ms=0.000 active_fps=0.000") != std::string::npos,
         "empty perf window reported a spurious frame rate");
+}
+
+void check_readback_pixels()
+{
+    for (unsigned height : { 0U, 1U, 4U, 5U }) {
+        const DisplayGeometry size { 7, height };
+        for (auto fill : { 0U, 0xffaabbccU, 0x00123456U, 0x80402010U }) {
+            std::vector<std::uint32_t> source(size.pixel_count(), fill);
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                if (pass && height) {
+                    std::ranges::fill(source, 0U);
+                    source[size.pixel_count() / 2] = fill;
+                }
+                std::vector<std::uint8_t> bytes;
+                for (auto pixel : source)
+                    for (auto shift : { 16, 8, 0, 24 })
+                        bytes.push_back(static_cast<std::uint8_t>(pixel >> shift));
+                for (bool inverted : { false, true }) {
+                    auto expected = source;
+                    if (!inverted)
+                        for (unsigned y = 0; y < height; ++y)
+                            std::copy_n(source.begin() + y * size.width, size.width,
+                                expected.begin() + (height - 1 - y) * size.width);
+                    const auto reference = framebuffer_coverage(expected, size);
+                    const auto matches = [&](FramebufferCoverage got) {
+                        return got.all_opaque == reference.all_opaque &&
+                            got.first_nonzero_row == reference.first_nonzero_row &&
+                            got.last_nonzero_row_exclusive == reference.last_nonzero_row_exclusive;
+                    };
+                    auto pixels = source;
+                    require(matches(readback::native<true>(pixels, size, inverted)) &&
+                        pixels == expected, "BGRA row flip and coverage");
+                    std::ranges::fill(pixels, 0U);
+                    require(matches(readback::rgba<true>(pixels, bytes, size, inverted)) &&
+                        pixels == expected, "RGBA swizzle and coverage");
+                }
+            }
+        }
+    }
 }
 
 void check_chunked_layers()
@@ -4561,6 +4601,7 @@ void check_sampling_egl(const std::shared_ptr<GlesProgramWorker>& worker, bool v
 int main(int argc, char** argv)
 {
     check_perf_window();
+    check_readback_pixels();
     check_chunked_layers();
     check_framebuffer_background();
     check_texture_unpack();

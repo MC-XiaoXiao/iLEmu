@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "multiply_rows64.hpp"
 #include "cpu64_memory.hpp"
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -374,8 +375,14 @@ void check_platform_routines(const char* path)
     for (unsigned n = 0; n <= 128; ++n) {
         for (unsigned trial = 0; trial < 12; ++trial) {
             std::array<std::uint64_t, 4 * page_size / 8> words, expected, actual;
-            for (auto& word : words)
-                word = trial == 0 ? 0 : trial == 1 ? UINT64_MAX : random();
+            for (std::size_t i = 0; i < words.size(); ++i)
+                words[i] = trial == 0 ? 0 : trial == 1 ? UINT64_MAX :
+                    trial == 3 ? (i % 2 ? UINT64_MAX : 0) : random();
+            auto fallback = words;
+            auto dispatched = words;
+            const auto carry = multiply64::portable(fallback.data(), words.data() + 128, words[256], n);
+            require(carry == multiply64::row_function()(dispatched.data(), words.data() + 128,
+                        words[256], n) && fallback == dispatched, "multiply row differential");
             const auto bytes = std::as_bytes(std::span(words));
             require(memory.write(base, bytes) && reference->write(base, bytes), "multiply buffers");
             Arm64State initial {};
@@ -1183,6 +1190,17 @@ void check_retained_file_and_purgable_pages()
                 "publish only the immutable file PTE");
     }
 
+    // Above the JIT table, repeated reads necessarily exercise read_pages_.
+    constexpr auto high = std::uint64_t { 1 } << Cpu64Memory::address_bits;
+    require(space.map(high, page_size, writable, AddressSpace64::MappingMode::Exclusive,
+                {}, purgable) && space.write64(high, 71), "populate high purgeable page");
+    {
+        const Cpu64Memory::Slice slice { memory, Cpu64Memory::Execution::Serial };
+        require(read_word(memory, high) == 71 && read_word(memory, high) == 71,
+            "serial purgeable cache hit");
+        write_word(memory, high, 72);
+        require(read_word(memory, high) == 72, "serial purgeable write invalidation");
+    }
     const std::array replacement {std::byte { 56 }};
     require(pwrite(fd, replacement.data(), replacement.size(), 0) ==
         static_cast<ssize_t>(replacement.size()), "update live file");
@@ -1197,7 +1215,8 @@ void check_retained_file_and_purgable_pages()
                 "external file updates and purge preserve only the snapshot PTE");
         require(read_word(memory, base) == 42, "snapshot ignores file modification");
         require(read_word(memory, live_address) == 56, "live file sees current bytes");
-        require(read_word(memory, purgable_address) == 0, "purge is visible");
+        require(read_word(memory, purgable_address) == 0 && read_word(memory, high) == 0,
+            "purge is visible");
     }
     require(second.read64(base) == 42 && space.write64(base, 73),
         "copy on write from a cached immutable page");

@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "arm64_wait_compaction.hpp"
 #include "bsd/named_semaphore.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -462,21 +463,17 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
     std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
 {
     expire_workqueue_idle_locked(now);
-    for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {
-        const auto& [slot, wait] = *entry;
-        if (wait.deadline > now) {
-            ++entry;
+    const auto clocks = ready.size();
+    for (const auto& [slot, wait] : clock_waits_) {
+        if (wait.deadline > now)
             continue;
-        }
         if (wait.wakeup_address != 0U)
             copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
         ready.push_back({ slot, mach::success, std::nullopt });
-        invalidate_wait_deadline();
-        entry = clock_waits_.erase(entry);
     }
-    for (auto entry = semaphore_waits_.begin();
-        entry != semaphore_waits_.end();) {
-        const auto& [slot, wait] = *entry;
+    erase_woken_slots(clock_waits_, std::span { ready }.subspan(clocks));
+    const auto semaphores = ready.size();
+    for (const auto& [slot, wait] : semaphore_waits_) {
         const std::pair key { process_->pid, slot };
         const auto signaled = shared_state_->semaphore_wakeups.erase(key) != 0U;
         const auto destroyed =
@@ -484,10 +481,8 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         auto* semaphore = semaphore_for_wait_locked(wait);
         const auto terminated = destroyed || semaphore == nullptr;
         if (!signaled && !terminated &&
-            (!wait.deadline || *wait.deadline > now)) {
-            ++entry;
+            (!wait.deadline || *wait.deadline > now))
             continue;
-        }
 
         const auto result = signaled     ? mach::success
                             : terminated ? mach::terminated
@@ -500,9 +495,10 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
         } else {
             ready.push_back({ slot, result, std::nullopt });
         }
-        invalidate_wait_deadline();
-        entry = semaphore_waits_.erase(entry);
     }
+    erase_woken_slots(semaphore_waits_, std::span { ready }.subspan(semaphores));
+    if (ready.size() != clocks)
+        invalidate_wait_deadline();
 }
 
 void Arm64DarwinKernel::clear_semaphore_waits()

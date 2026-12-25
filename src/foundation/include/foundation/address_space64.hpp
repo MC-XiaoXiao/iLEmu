@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 
 namespace ilemu {
@@ -392,13 +393,29 @@ private:
     void detach_page(std::uint64_t base, Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
+    [[nodiscard]] std::unique_lock<std::mutex> lock_read_range(
+        std::uint64_t address, std::size_t size) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     [[nodiscard]] std::size_t resident_page_count_locked() const;
     [[nodiscard]] bool volatile_mapping_at_locked(std::uint64_t address,
         std::optional<MappingRegion>& region) const;
     void preserve_resident_peak_locked() const;
     [[nodiscard]] static bool read_page_locked(const Page* page,
-        std::uint32_t offset, std::span<std::byte> data, bool verified = false);
+        std::uint32_t offset, std::span<std::byte> data, bool verified = false)
+    {
+        if (!page) {
+            if (verified)
+                return false;
+            std::fill(data.begin(), data.end(), std::byte { });
+            return true;
+        }
+        if (page->may_have_external_writers())
+            return read_shared_page_locked(*page, offset, data, verified);
+        if (verified && !page->backing->verified_code(offset, data.size()))
+            return false;
+        std::memcpy(data.data(), page->backing->bytes.data() + offset, data.size());
+        return true;
+    }
     [[nodiscard]] static bool read_shared_page_locked(const Page& page,
         std::uint32_t offset, std::span<std::byte> data, bool verified);
     template <bool ResidentOnly = false>

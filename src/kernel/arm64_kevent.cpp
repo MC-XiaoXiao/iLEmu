@@ -37,7 +37,7 @@ namespace ilemu {
 struct Arm64DarwinKernel::KqueueProbe {
     std::uint64_t mach_generation;
     bool timers_clean, reuse;
-    static constexpr std::size_t capacity = 8;
+    static constexpr std::size_t capacity = 16;
     std::array<std::size_t, capacity> changed {};
     std::size_t changed_count {};
 
@@ -97,13 +97,23 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint32_t timer_frequency {};
         std::vector<std::size_t> dynamic_notes;
 
+        // Sorted (bucket, registration) pairs keep collisions contiguous.
+        std::vector<std::pair<std::size_t, std::size_t>> mach_bucket_notes;
+        bool mach_bucket_index_valid {};
+
+        void drop_index()
+        {
+            mach_bucket_notes.clear();
+            mach_bucket_index_valid = false;
+        }
+
         bool timers_current(std::uint32_t task, std::uint64_t now, std::uint32_t frequency) const
         {
             return valid && pid == task &&
                 (!timer_deadline || (timer_frequency == frequency && now < timer_tick));
         }
 
-        bool sources_current(const KernelSharedState& shared, std::uint64_t global_mach_gen)
+        bool other_sources_current(const KernelSharedState& shared) const
         {
             if ((tracks_vnode && file_generation !=
                     shared.guest_file_generation_registry->mutation_generation()) ||
@@ -111,6 +121,13 @@ struct Arm64DarwinKernel::Kqueue {
                     shared.guest_io_event_generation_snapshot()) ||
                 (tracks_notifications && (!shared.kevent_notifications ||
                     notification_generation != shared.kevent_notifications->generation())))
+                return false;
+            return true;
+        }
+
+        bool sources_current(const KernelSharedState& shared, std::uint64_t global_mach_gen)
+        {
+            if (!other_sources_current(shared))
                 return false;
             if (tracks_mach && mach_generation != global_mach_gen) {
                 // A long gap between probes need not force a full knote
@@ -130,6 +147,8 @@ struct Arm64DarwinKernel::Kqueue {
         void begin(const KernelSharedState& shared, std::uint32_t task, std::uint64_t global_mach_gen)
         {
             valid = false;
+            drop_index();
+            mach_bucket_index_valid = true;
             tracks_mach = false;
             tracks_notifications = false;
             tracks_vnode = false;
@@ -165,6 +184,7 @@ struct Arm64DarwinKernel::Kqueue {
 
     void reindex(std::size_t start = 0)
     try {
+        negative.drop_index();
         if (!start || registrations.size() <= 16)
             indices.clear();
         if (registrations.size() <= 16)
@@ -180,6 +200,7 @@ struct Arm64DarwinKernel::Kqueue {
 
     auto erase_registration(std::vector<Registration>::iterator note)
     {
+        negative.drop_index();
         const Key removed { note->ident, note->filter };
         const auto next = registrations.erase(note);
         if (registrations.size() <= 16) {
@@ -208,6 +229,33 @@ struct Arm64DarwinKernel::Kqueue {
     {
         const auto mach = shared.mach_queue_generation_snapshot();
         const bool timers = negative.timers_current(task, now, frequency);
+        if (timers && negative.tracks_mach && negative.mach_bucket_index_valid &&
+            negative.dynamic_notes.empty() && negative.mach_generation != mach &&
+            negative.other_sources_current(shared)) {
+            std::array<std::uint16_t, 256> buckets;
+            std::size_t count;
+            if (!shared.mach_queue_generation.collect_changed_buckets_since(
+                    negative.mach_generation, buckets, count))
+                return KqueueProbe { mach, true, false };
+            KqueueProbe probe { mach, true, false };
+            const auto& notes = negative.mach_bucket_notes;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto bucket = buckets[i];
+                if (!negative.mach_dependencies.test(bucket))
+                    continue;
+                auto it = std::lower_bound(notes.begin(), notes.end(), bucket,
+                    [](auto entry, auto key) { return entry.first < key; });
+                for (; it != notes.end() && it->first == bucket; ++it) {
+                    if (probe.changed_count == KqueueProbe::capacity)
+                        return KqueueProbe { mach, true, false };
+                    probe.include(it->second);
+                }
+            }
+            if (probe.changed_count)
+                return probe;
+            negative.mach_generation = mach;
+            return std::nullopt;
+        }
         const bool reuse = timers && negative.sources_current(shared, mach);
         if (reuse && negative.dynamic_notes.empty())
             return std::nullopt;
@@ -734,6 +782,35 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         if (timers_clean)
             negative.timer_deadline = deadline;
     }
+    // A truncated scan or copyout fault must never acknowledge the journal.
+    if (changed_count)
+        negative.valid = false;
+    const auto observe_mach = [&](std::uint32_t object, auto note) {
+        using Generation = Kqueue::NegativeScan::Generation;
+        const auto bucket = Generation::bucket(object);
+        if (changed_count && !negative.mach_dependencies.test(bucket))
+            invalidate_wait_summary();
+        negative.mach_dependencies.set(bucket);
+        negative.tracks_mach = true;
+        if (negative.mach_bucket_index_valid) {
+            try {
+                const auto entry = std::pair { bucket,
+                    static_cast<std::size_t>(note - queue.registrations.begin()) };
+                auto& notes = negative.mach_bucket_notes;
+                if (!changed_count) {
+                    notes.push_back(entry);
+                } else {
+                    // Re-enabling a dispatch note normally keeps its bucket.
+                    // A newly enabled right can add a dependency in-place.
+                    const auto pos = std::lower_bound(notes.begin(), notes.end(), entry);
+                    if (pos == notes.end() || *pos != entry)
+                        notes.insert(pos, entry);
+                }
+            } catch (const std::bad_alloc&) {
+                negative.drop_index();
+            }
+        }
+    };
     std::optional<std::uint64_t> process_generation;
     auto cursor = negative.dynamic_notes.cbegin();
     const auto next_dynamic = [&] {
@@ -767,11 +844,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 note->empty_mach_queue_generation ==
                     shared_state_->mach_receive_generation_snapshot(note->empty_mach_queue_object))) {
             note->empty_mach_global_generation = global_mach_gen;
-            if (observe) {
-                Kqueue::NegativeScan::Generation::add_dependency(
-                    negative.mach_dependencies, note->empty_mach_queue_object);
-                negative.tracks_mach = true;
-            }
+            if (observe)
+                observe_mach(note->empty_mach_queue_object, note);
             note->clear_delivered = false;
             note->activation.reset();
             note = advance(note);
@@ -780,6 +854,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         const auto remember_dynamic = [&] {
             if (!observe)
                 return;
+            if (changed_count)
+                invalidate_wait_summary();
             try {
                 negative.dynamic_notes.push_back(static_cast<std::size_t>(
                     note - queue.registrations.begin()));
@@ -987,9 +1063,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 switch (note->filter) {
                 case filter_mach_port:
                     if (empty_mach_object != 0) {
-                        Kqueue::NegativeScan::Generation::add_dependency(
-                            negative.mach_dependencies, empty_mach_object);
-                        negative.tracks_mach = true;
+                        observe_mach(empty_mach_object, note);
                     } else {
                         remember_dynamic();
                     }
@@ -1086,12 +1160,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto generation = shared_state_->mach_queue_generation_snapshot();
             // A plain dequeue only removes readiness. Queue posts, sender
             // wakes and topology changes all advance the global stamp.
-            if (generation != global_mach_gen) {
+            const bool partial_scan = changed_count != 0;
+            const bool generation_changed = generation != global_mach_gen;
+            if (generation_changed) {
                 abandon();
                 global_mach_gen = generation;
             }
             if (!result) {
                 abandon();
+                if (partial_scan && generation_changed && !count) {
+                    // A failed receive on a partial scan may have posted a
+                    // notification to an earlier skipped registration.
+                    note = queue.registrations.begin();
+                    continue;
+                }
                 ++note;
                 continue;
             }
@@ -1149,6 +1231,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 nanoseconds_per_second, frequency, true);
             negative.timer_frequency = frequency;
         }
+        if (!changed_count && negative.mach_bucket_index_valid)
+            std::ranges::sort(negative.mach_bucket_notes);
         negative.mach_generation = global_mach_gen;
         negative.valid = true;
     }

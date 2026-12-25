@@ -122,6 +122,7 @@ private:
     struct ReadPage {
         std::uint64_t index;
         const AddressSpace64::Page* page;
+        bool direct_serial;
     };
     static constexpr std::size_t read_cache_size = 64;
     [[nodiscard]] bool read_single_page(std::uint64_t address,
@@ -143,7 +144,7 @@ private:
     std::uint64_t purgable_discard_epoch_ {};
     std::optional<PageTables> tables_;
     std::uint64_t code_generation_ {};
-    std::array<CodePage, 64> code_pages_ {};
+    std::array<CodePage, 256> code_pages_ {};
     std::array<ReadPage, read_cache_size> read_pages_ { };
     std::bitset<read_cache_size> cached_read_pages_;
 };

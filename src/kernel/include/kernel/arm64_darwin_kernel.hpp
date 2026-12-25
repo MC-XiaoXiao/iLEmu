@@ -19,7 +19,7 @@
 #include "mach/mach_namespace.hpp"
 #include "network/host_network.hpp"
 
-#include <boost/container/flat_map.hpp>
+#include "kernel/flat_slot_map.hpp"
 
 #include <array>
 #include <cstdint>
@@ -603,8 +603,8 @@ private:
     };
     // Short, frequently scanned wait lists. No references escape a probe.
     // Preserve slot order for multiple consumers of one edge or Mach queue.
-    boost::container::flat_map<std::uint32_t, KeventWait> kevent_waits_;
-    std::map<std::uint32_t, SelectWait> select_waits_;
+    FlatSlotMap<KeventWait> kevent_waits_;
+    FlatSlotMap<SelectWait> select_waits_;
     struct SocketReadWait {
         std::shared_ptr<NetworkSocket> socket;
         std::uint64_t address;
@@ -658,20 +658,20 @@ private:
     };
     ReturnValue bsd_named_semaphore(std::uint32_t number, const Arguments& args);
     SemaphoreState* semaphore_for_wait_locked(const SemaphoreWait& wait);
-    std::map<std::uint32_t, SemaphoreWait> semaphore_waits_;
+    FlatSlotMap<SemaphoreWait> semaphore_waits_;
     struct MachReceiveWait {
         std::uint64_t address;
         std::uint64_t ticket;
         std::optional<std::uint64_t> deadline;
     };
-    boost::container::flat_map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
+    FlatSlotMap<MachReceiveWait> mach_receive_waits_;
     std::map<std::uint32_t, SandboxAuditSenders> sandbox_audit_senders_;
     struct ClockWait {
         std::uint64_t deadline;
         std::uint64_t wakeup_address;
         std::uint32_t frequency;
     };
-    std::map<std::uint32_t, ClockWait> clock_waits_;
+    FlatSlotMap<ClockWait> clock_waits_;
     struct IdleWorkqueueThread {
         std::uint64_t deadline;
         std::uint32_t slot;
@@ -695,10 +695,10 @@ private:
     std::optional<Arm64ProcessSignal> pending_process_signal_;
     std::map<int, DarwinFileGuard> descriptor_guards_;
     std::map<int, std::uint32_t> extra_descriptor_flags_;
-    std::map<std::uint32_t, std::optional<std::uint64_t>> psynch_waits_;
+    FlatSlotMap<std::optional<std::uint64_t>> psynch_waits_;
     std::function<bool(XnuThreadId)> thread_signal_query_;
     struct MachSendWait;
-    std::map<std::uint32_t, std::shared_ptr<MachSendWait>> mach_send_waits_;
+    FlatSlotMap<std::shared_ptr<MachSendWait>> mach_send_waits_;
     struct RecordLockWait {
         std::shared_ptr<bsd::RegularFileOpenDescription> description;
         bsd::RecordLockRange range;

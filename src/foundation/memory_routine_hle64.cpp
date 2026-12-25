@@ -2,6 +2,7 @@
 #include "foundation/memory_routine_hle64.hpp"
 
 #include <cstring>
+#include "multiply_rows64.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/content_identity.hpp"
@@ -122,16 +123,16 @@ struct Arm64MultiplyLeaf {
         if (n > limit)
             return Result::Declined;
         auto lock = memory.lock_mappings();
-        auto shared = memory.lock_shared_pages();
+        // plain() rejects SharedPages before accessing resident nodes. The
+        // mapping lease pins local nodes (including vfork), and private COW
+        // backings remain immutable while another map owns a reference.
         if (code.generation != memory.executable_generation_locked() || !code.verified) {
             // Release in reverse order while the facade still pins the map.
-            shared = {};
             lock.vfork = {};
             lock.facade.unlock();
             if (!code.verify(memory, size, digest))
                 return Result::Declined;
             lock = memory.lock_mappings();
-            shared = memory.lock_shared_pages();
             if (code.generation != memory.executable_generation_locked())
                 return Result::Declined;
         }
@@ -189,25 +190,15 @@ struct Arm64MultiplyLeaf {
         read(right, b, rhs);
         // Each full row initializes its own new high limb. Only the last
         // (short) row needs to add its carry to an existing limb.
+        const auto row = multiply64::row_function();
         if (n > 1) {
-            std::uint64_t carry = 0;
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto sum = __uint128_t(lhs[i]) * rhs[0] + carry;
-                product[i] = static_cast<std::uint64_t>(sum);
-                carry = static_cast<std::uint64_t>(sum >> 64);
-            }
-            product[n] = carry;
+            std::fill_n(product.begin(), n, 0);
+            product[n] = row(product.data(), lhs.data(), rhs[0], n);
         }
-        // Stop before the last partial product. Its two addends are still
-        // visible in x7 and x13 at RET, including any carry from below.
+        // Keep the last partial product separate for x7 and x13 at RET.
         for (std::size_t j = 1; j < n; ++j) {
-            std::uint64_t carry = 0;
             const auto count = j + 1 == n ? n - 1 : n;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto sum = __uint128_t(lhs[i]) * rhs[j] + product[i + j] + carry;
-                product[i + j] = static_cast<std::uint64_t>(sum);
-                carry = static_cast<std::uint64_t>(sum >> 64);
-            }
+            const auto carry = row(product.data() + j, lhs.data(), rhs[j], count);
             if (j + 1 < n) {
                 product[j + n] = carry;
             } else {
