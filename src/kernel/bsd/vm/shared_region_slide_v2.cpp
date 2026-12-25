@@ -11,10 +11,12 @@
 #include "foundation/file_page_transform.hpp"
 #include "foundation/memory_permission.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -139,21 +141,79 @@ namespace {
         return invalid_argument;
     }
 
+    [[nodiscard]] bool validate_tables(
+        std::span<const std::byte> metadata, const SlideInfo& info)
+    {
+        constexpr auto last_pointer = AddressSpace::page_size - 4U;
+        for (std::uint32_t page = 0; page < info.page_starts_count; ++page) {
+            const auto entry =
+                table_entry(metadata, info.page_starts_offset + page * 2U);
+            if (entry == no_rebase)
+                continue;
+            if ((entry & extra_chain) == 0U) {
+                if ((static_cast<std::uint32_t>(entry) << 2U) > last_pointer)
+                    return false;
+                continue;
+            }
+            auto index = static_cast<std::uint32_t>(entry & chain_value);
+            bool terminated = false;
+            while (index < info.page_extras_count) {
+                const auto extra =
+                    table_entry(metadata, info.page_extras_offset + index * 2U);
+                if ((static_cast<std::uint32_t>(extra & chain_value) << 2U) >
+                    last_pointer)
+                    return false;
+                if ((extra & extra_chain) != 0U) {
+                    terminated = true;
+                    break;
+                }
+                ++index;
+            }
+            if (!terminated)
+                return false;
+        }
+        return true;
+    }
+
     class SharedRegionSlideV2 final : public FilePageTransform {
     public:
         SharedRegionSlideV2(std::vector<std::byte> metadata, SlideInfo info,
-            std::uint64_t file_offset, std::uint32_t slide)
+            std::uint64_t file_offset, std::uint32_t slide,
+            std::shared_ptr<const ImmutableFileView> view)
             : metadata_ { std::move(metadata) }
             , info_ { info }
             , file_offset_ { file_offset }
             , slide_ { slide }
+            , view_ { std::move(view) }
+            , relocated_(view_ ? info.page_starts_count : 0)
         {
+        }
+
+        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const
+        {
+            return std::ranges::equal(metadata_, metadata);
+        }
+
+        std::shared_ptr<GuestPageBacking> try_resident_page(
+            const ImmutableFileView& view, std::uint64_t offset) const override
+        {
+            if (&view != view_.get() || offset < file_offset_ ||
+                (offset & (AddressSpace::page_size - 1U)) != 0U)
+                return { };
+            const auto page =
+                (offset - file_offset_) / AddressSpace::page_size;
+            if (page >= relocated_.size())
+                return { };
+            std::unique_lock lock { mutex_, std::try_to_lock };
+            return lock ? relocated_[page].lock() : nullptr;
         }
 
         std::shared_ptr<GuestPageBacking> apply(FilePageCache& cache,
             std::shared_ptr<GuestPageBacking> source,
             std::uint64_t file_offset) const override
         {
+            if (file_offset < file_offset_)
+                return source;
             const auto page =
                 (file_offset - file_offset_) / AddressSpace::page_size;
             // The mapping can extend beyond the firmware's rebase table.
@@ -164,10 +224,27 @@ namespace {
                                static_cast<std::uint32_t>(page) * 2U);
             if (entry == no_rebase)
                 return source;
+            const bool cacheable = view_ &&
+                (file_offset & (AddressSpace::page_size - 1U)) == 0U &&
+                source->bytes().size() == AddressSpace::page_size &&
+                source->bytes().data() ==
+                    view_->range(file_offset, AddressSpace::page_size).data();
+            if (cacheable) {
+                const std::lock_guard lock { mutex_ };
+                if (auto existing = relocated_[page].lock())
+                    return existing;
+            }
             auto bytes = source->copy_bytes();
             if (decode_page(metadata_, bytes, entry, info_, slide_) != 0U)
                 return { };
-            return cache.intern_immutable_page(bytes);
+            auto result = cache.intern_immutable_page(bytes);
+            // Only remember full pages borrowed from the pinned cache. A
+            // mutable descriptor or a zero-padded tail must fault normally.
+            if (cacheable) {
+                const std::lock_guard lock { mutex_ };
+                relocated_[page] = result;
+            }
+            return result;
         }
 
     private:
@@ -175,13 +252,17 @@ namespace {
         SlideInfo info_;
         std::uint64_t file_offset_;
         std::uint32_t slide_;
+        std::shared_ptr<const ImmutableFileView> view_;
+        mutable std::mutex mutex_;
+        mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
     };
 } // namespace
 
 std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     const AddressSpace& memory, std::uint32_t mapping_size,
     std::uint64_t file_offset, std::uint32_t slide,
-    std::uint32_t slide_info_address, std::uint32_t slide_info_size)
+    std::uint32_t slide_info_address, std::uint32_t slide_info_size,
+    std::shared_ptr<const ImmutableFileView> view)
 {
     if (mapping_size == 0U)
         return { };
@@ -190,9 +271,16 @@ std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     if (!info)
         return { };
     auto metadata = memory.read_bytes(slide_info_address, slide_info_size);
-    if (!metadata)
+    if (!metadata || !validate_tables(*metadata, *info))
         return { };
     return std::make_shared<SharedRegionSlideV2>(
-        std::move(*metadata), *info, file_offset, slide);
+        std::move(*metadata), *info, file_offset, slide, std::move(view));
+}
+
+bool shared_region_slide_v2_matches(
+    const FilePageTransform& transform, std::span<const std::byte> metadata)
+{
+    const auto* v2 = dynamic_cast<const SharedRegionSlideV2*>(&transform);
+    return v2 != nullptr && v2->matches(metadata);
 }
 } // namespace ilemu

@@ -259,6 +259,15 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     MachPollDependencies nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
+    const auto process_generation = poll_gate_.attached()
+        ? shared_state_->io_generations->process.load(std::memory_order_acquire) + 1U
+        : io_generation;
+    const auto source_generation = [&](const KeventRegistration& registration) {
+        if (poll_gate_.attached() &&
+            registration.filter == darwin::kqueue::filter_process)
+            return process_generation;
+        return io_generation;
+    };
     const auto query_source = [&](const KeventRegistration& registration) {
         // Quiet Mach observations and untimed sources do not need to sample
         // the host-mapped Guest clock. Timers share the outer poll's lazy
@@ -269,7 +278,8 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (const auto source = kevent_source_state(registration, sampled_guest_time)) {
             if (!source->ready &&
                 registration.filter != darwin::kqueue::filter_timer)
-                registration.inactive_source_io_generation = io_generation;
+                registration.inactive_source_io_generation =
+                    source_generation(registration);
             return !source->ready ||
                 workqueue_kevent_bucket_active(
                     workqueue_kevent_qos(registration, { }).bucket);
@@ -300,18 +310,26 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (registration.filter == darwin::kqueue::filter_mach_port) {
             if (mach_kevent_observation_current(registration))
                 return true;
-            // A stale empty observation need not redrive every knote. Recheck
-            // its actual queue, retaining the normal request path for messages
-            // and for names that cannot establish a new empty observation.
-            if (registration.empty_mach_queue_pid == process_.pid &&
-                registration.empty_mach_queue_object != 0U &&
-                registration.empty_mach_queue_generation != 0U &&
+            // A stale or cold empty observation need not redrive every knote.
+            // Recheck its actual queue, retaining the normal request path for
+            // messages and for names that cannot establish an empty observation.
+            if ((poll_gate_.attached() ||
+                    (registration.empty_mach_queue_pid == process_.pid &&
+                     registration.empty_mach_queue_object != 0U &&
+                     registration.empty_mach_queue_generation != 0U)) &&
                 !ready_mach_kevent_name(registration) &&
                 mach_kevent_observation_current(registration))
                 return true;
             return false;
         }
-        if (registration.inactive_source_io_generation == io_generation &&
+        if (registration.filter == darwin::kqueue::filter_user &&
+            !registration.user_triggered)
+            return true;
+        if (registration.filter == darwin::kqueue::filter_signal &&
+            poll_gate_.attached() && registration.data <= 0)
+            return true;
+        if (registration.inactive_source_io_generation ==
+                source_generation(registration) &&
             !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
                 registration.filter == darwin::kqueue::filter_write)))
             return true;
@@ -456,6 +474,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     overrides.clear();
     WorkqueueQosProbe qos_probe { workqueue_qos_buckets_ };
     for (const auto& registration : registrations) {
+        if (!registration.enabled && !registration.workqueue_servicer)
+            continue;
         MachMessageQos message_qos;
         bool mach_ready = false;
         const auto registered_bucket =
@@ -465,7 +485,6 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                 PthreadPriorityEncoding::QueueIndex &&
             registered_bucket != 0U &&
             registered_bucket != darwin::kqueue::event_manager_qos_flag &&
-            (registration.enabled || registration.workqueue_servicer) &&
             !registration.deferred_delete &&
             registration.filter == darwin::kqueue::filter_mach_port &&
             (registration.filter_flags &
@@ -475,8 +494,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             mach_ready =
                 ready_mach_kevent_name(registration, &message_qos).has_value();
         }
-        const auto qos = workqueue_kevent_qos(
-            registration, mach_ready ? message_qos : MachMessageQos { });
+        const auto qos = mach_ready
+            ? workqueue_kevent_qos(registration, message_qos)
+            : WorkqueueKeventQos { registered_bucket, std::nullopt };
         if (registration.workqueue_servicer &&
             !boost_workqueue_qos(
                 *registration.workqueue_servicer, qos.override_priority))

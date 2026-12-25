@@ -66,6 +66,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1424,7 +1425,7 @@ struct KernelSharedState {
     // receive, so a busy timer port cannot starve an input port in the same
     // set. Keep this ready-member order separate from the membership order
     // returned by mach_port_get_set_status.
-    std::map<std::uint32_t, std::vector<std::uint32_t>>
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
         mach_port_set_preposts;
     std::uint64_t next_mach_wait_queue_sequence { 1 };
 
@@ -1656,7 +1657,7 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage& message);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    std::unordered_map<std::uint32_t, std::deque<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.

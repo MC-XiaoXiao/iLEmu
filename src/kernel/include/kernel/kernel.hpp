@@ -1357,7 +1357,14 @@ private:
         const IoSample* probe_start = nullptr) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
-        const KeventRegistration& registration) const;
+        const KeventRegistration& registration) const noexcept
+    {
+        return registration.empty_mach_queue_pid == process_.pid &&
+            registration.empty_mach_queue_object != 0U &&
+            registration.empty_mach_queue_generation ==
+                shared_state_->mach_receive_generation_snapshot(
+                    registration.empty_mach_queue_object);
+    }
     void consider_queue_deadline_locked(std::uint32_t fd,
         std::optional<std::uint64_t>& deadline) const;
     [[nodiscard]] bool kevent_mach_poll_required(std::uint32_t queue_fd,
@@ -1466,7 +1473,9 @@ private:
     bool workqueue_kevent_queued_ { };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
-    std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;
+    boost::container::flat_map<std::uint32_t,
+        boost::container::flat_set<std::uint32_t>>
+        workqueue_kevent_processors_;
     // Knote changes key the timer view; workqueue slot changes invalidate it.
     std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;

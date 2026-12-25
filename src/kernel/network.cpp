@@ -1699,16 +1699,6 @@ std::uint16_t CompatibilityKernel::descriptor_poll_revents(
     return revents;
 }
 
-bool CompatibilityKernel::mach_kevent_observation_current(
-    const KeventRegistration& registration) const
-{
-    return registration.empty_mach_queue_pid == process_.pid &&
-        registration.empty_mach_queue_object != 0U &&
-        registration.empty_mach_queue_generation ==
-            shared_state_->mach_receive_generation_snapshot(
-                registration.empty_mach_queue_object);
-}
-
 bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     MachPollDependencies* dependencies) const
 {
@@ -1795,8 +1785,8 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
-    const auto entry =
-        shared_state_->mach_namespaces.lookup(process_.pid, name);
+    const auto* entry =
+        shared_state_->mach_namespaces.lookup_ptr(process_.pid, name);
     if (!entry)
         return std::nullopt;
 
@@ -1939,8 +1929,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     KeventDataBuffer* data_buffer,
     std::optional<std::uint32_t> required_qos_bucket)
 {
-    // Delivery can erase or disable registrations and install a servicer.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+    // Invalidate workqueue poll cache only when delivery can actually mutate
+    // registrations (erase/disable/install servicer), not on read-only probes.
+    if (queue_fd == darwin::kqueue::workqueue_descriptor && event_count != 0U) {
         ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
     }
@@ -1965,9 +1956,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready_mach_kevent_name(*registration, &message_qos);
         const auto bucket =
             (qos_probe || required_qos_bucket)
-                ? workqueue_kevent_qos(*registration,
-                      ready_mach_name ? message_qos : MachMessageQos { })
-                      .bucket
+                ? (ready_mach_name
+                          ? workqueue_kevent_qos(*registration, message_qos).bucket
+                          : darwin::kqueue::workqueue_qos_bucket(registration->qos))
                 : 0U;
         if (required_qos_bucket && bucket != *required_qos_bucket) {
             ++registration;

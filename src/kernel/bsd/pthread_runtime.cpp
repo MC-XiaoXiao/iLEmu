@@ -169,9 +169,10 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         workqueue_active_workers(), std::nullopt, !idle_worker);
     if (!next_item)
         return true;
-    note_workqueue_kevent_transition();
-    if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
+    if (next_item->delivery == DarwinWorkqueueDelivery::Kevent) {
+        note_workqueue_kevent_transition();
         workqueue_kevent_queued_ = false;
+    }
     const auto requeue = [&] {
         static_cast<void>(pthread_runtime_.enqueue_workitem(*next_item, true));
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
@@ -385,11 +386,21 @@ void CompatibilityKernel::notify_thread_blocked(std::size_t processor)
     if (!state || *state != XnuThreadState::Waiting)
         return;
 
-    note_workqueue_kevent_transition();
-
-    // Readiness observed while a bucket was occupied need not publish a
-    // second generation when its worker blocks. Reconsider those knotes now.
-    const auto kevents_serviced = request_workqueue_kevents(nullptr);
+    bool kevent_worker = false;
+    for (const auto& [bucket, processors] : workqueue_kevent_processors_) {
+        static_cast<void>(bucket);
+        if (processors.contains(worker_processor)) {
+            kevent_worker = true;
+            break;
+        }
+    }
+    bool kevents_serviced = true;
+    if (kevent_worker) {
+        note_workqueue_kevent_transition();
+        // Readiness observed while a bucket was occupied need not publish a
+        // second generation when its worker blocks. Reconsider those knotes now.
+        kevents_serviced = request_workqueue_kevents(nullptr);
+    }
     const auto workitems_serviced = service_bsd_workqueue(nullptr);
     if (!kevents_serviced || !workitems_serviced) {
         output_.write(
@@ -880,7 +891,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             const auto next_item =
                 pthread_runtime_.take_workitem(workqueue_active_workers(processor), processor);
             if (next_item) {
-                note_workqueue_kevent_transition();
+                if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
+                    note_workqueue_kevent_transition();
                 if (!apply_workqueue_qos_policy(processor, *next_item)) {
                     static_cast<void>(pthread_runtime_.enqueue_workitem(*next_item, true));
                     bsd_error(cpu, darwin::error::no_such_process);

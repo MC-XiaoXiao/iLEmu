@@ -800,6 +800,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 .vm_events = task_vm_events_,
                 .execution_policy = process_.execution_policy,
             };
+        userland_hle_.set_process_incarnation(
+            shared_state_->processes[process_.pid].incarnation);
         process_.execution_policy->importance()->set_donor(true);
     }
     memory_.set_task_vm_events(task_vm_events_);
@@ -1690,6 +1692,7 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         record.children_resource_usage = { };
         record.exit_resource_usage = { };
     }
+    userland_hle_.set_process_incarnation(record.incarnation);
     record.exited = false;
     record.in_vfork = false;
     record.has_executed = true;
@@ -3272,7 +3275,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     using namespace darwin::kqueue;
     // Only computed when installing a negative observation. Visit nested
     // queues iteratively so cyclic descriptor graphs cannot grow the stack.
-    DescriptorPollVisited visited;
+    // Lazily allocate the visited set only if traversal leaves the root queue.
+    std::optional<DescriptorPollVisited> visited;
     boost::container::small_vector<std::uint32_t, 8> pending { fd };
     std::uint8_t interest = 0;
     while (!pending.empty()) {
@@ -3291,14 +3295,22 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
                 interest |= EventPollGate::Fsevents;
             else if (const auto dup = duplicated_descriptors_.find(current);
                      dup != duplicated_descriptors_.end()) {
-                if (visited.try_emplace(current, true).second)
+                if (!visited)
+                    visited.emplace();
+                if (visited->try_emplace(current, true).second)
                     pending.push_back(dup->second);
             } else
                 interest |= EventPollGate::Io;
             continue;
         }
-        if (!visited.try_emplace(current, true).second)
-            continue;
+        if (visited || current != fd) {
+            if (!visited) {
+                visited.emplace();
+                visited->try_emplace(fd, true);
+            }
+            if (!visited->try_emplace(current, true).second)
+                continue;
+        }
         for (const auto& event : queue->second) {
             if (!event.enabled && !event.workqueue_servicer)
                 continue;
@@ -5372,6 +5384,7 @@ void CompatibilityKernel::inherit_process_state(
         child_record.incarnation = shared_state_->next_process_incarnation++;
     if (child_record.command.empty())
         child_record.command = "unknown";
+    userland_hle_.set_process_incarnation(child_record.incarnation);
     shared_state_->processes[child_pid] = std::move(child_record);
     if (parent.poll_gate_.attached())
         shared_state_->note_process_event_transition();
@@ -5411,11 +5424,6 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        userland_hle_.set_process_incarnation(
-            shared_state_->processes.at(process_.pid).incarnation);
-    }
     static_cast<void>(hid_event_system_hle_.prepare_pending_event(
         memory_, cpu, process_.pid, svc_immediate));
     if (apple80211_hle_.deliver_pending_event(

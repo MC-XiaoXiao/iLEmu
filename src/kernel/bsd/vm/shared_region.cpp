@@ -765,10 +765,10 @@ namespace {
     [[nodiscard]] std::shared_ptr<LegacySharedRegionPlan>
     make_legacy_region_plan(std::shared_ptr<const DyldSharedCache> generation,
         std::uint32_t slide, std::uint32_t data_address,
-        std::shared_ptr<const SharedRegionSlideV1> transform,
+        std::shared_ptr<const FilePageTransform> transform,
         DarwinAddressBounds bounds)
     {
-        if (generation->files().size() != 1)
+        if (!transform || generation->files().size() != 1)
             return { };
         const auto file = generation->files()[0];
         const auto view = generation->immutable_file_view_at(0);
@@ -784,13 +784,18 @@ namespace {
         auto signature_size = little_endian_field<std::uint64_t>(header, 48);
         const auto info_offset = little_endian_field<std::uint64_t>(header, 56);
         const auto info_size = little_endian_field<std::uint64_t>(header, 64);
-        if (mapping_offset < header.size() || signature_offset > file.file_size ||
-            !transform->matches(view->range(info_offset, info_size)))
+        const auto slide_metadata = view->range(info_offset, info_size);
+        const auto* v1 = dynamic_cast<const SharedRegionSlideV1*>(transform.get());
+        const bool metadata_matches = v1
+            ? v1->matches(slide_metadata)
+            : shared_region_slide_v2_matches(*transform, slide_metadata);
+        if (mapping_offset < header.size() || !metadata_matches)
             return { };
         auto plan = std::make_shared<LegacySharedRegionPlan>();
         plan->generation = std::move(generation);
         plan->data_address = data_address;
         plan->transform = std::move(transform);
+        bool found_data_mapping = false;
         for (const auto& range : file.mappings) {
             if (range.address > UINT32_MAX - slide || range.size > UINT32_MAX ||
                 (range.initial_protection & ~7U) != 0 ||
@@ -801,20 +806,24 @@ namespace {
                 range.maximum_protection, range.initial_protection };
             if (!valid_mapping(mapping, file.file_size, bounds))
                 return { };
+            if (mapping.address == data_address &&
+                (mapping.initial_protection & 2U) != 0U)
+                found_data_mapping = true;
             plan->mappings.push_back(mapping);
         }
-        if (!signature_size)
-            signature_size = file.file_size - signature_offset;
-        if (signature_size) {
-            if (signature_size > UINT32_MAX)
-                return { };
-            const auto& last = plan->mappings.back();
-            Mapping tail { last.address + last.size,
-                static_cast<std::uint32_t>(signature_size), signature_offset,
-                1U, 1U };
-            if (!valid_mapping(tail, file.file_size, bounds))
-                return { };
-            plan->mappings.push_back(tail);
+        if (!found_data_mapping)
+            return { };
+        if (signature_offset <= file.file_size) {
+            if (!signature_size)
+                signature_size = file.file_size - signature_offset;
+            if (signature_size && signature_size <= UINT32_MAX) {
+                const auto& last = plan->mappings.back();
+                Mapping tail { last.address + last.size,
+                    static_cast<std::uint32_t>(signature_size), signature_offset,
+                    1U, 1U };
+                if (valid_mapping(tail, file.file_size, bounds))
+                    plan->mappings.push_back(tail);
+            }
         }
         return plan;
     }
@@ -825,16 +834,26 @@ namespace {
     [[nodiscard]] bool validate_fixed_region(LegacySharedRegionPlan& plan,
         std::span<const Mapping> requested, std::uint32_t slide)
     {
+        const auto cache_mapping_count =
+            plan.generation->files()[0].mappings.size();
+        if (requested.size() == cache_mapping_count &&
+            plan.mappings.size() == cache_mapping_count + 1U) {
+            // Newer dyld releases (iOS 10+) map only the declared cache
+            // segments without appending the code-signature tail.
+            plan.mappings.pop_back();
+        }
         if (requested.size() != plan.mappings.size())
             return false;
         for (std::size_t i = 0; i < requested.size(); ++i) {
             const auto& actual = requested[i];
             auto& expected = plan.mappings[i];
             const auto slide_flag = expected.address == plan.data_address ? vm_protection_slide : 0U;
+            const auto actual_init = actual.initial_protection & ~vm_protection_copy_on_write;
+            const auto actual_max = actual.maximum_protection & ~(slide_flag | vm_protection_copy_on_write);
             if (actual.address != expected.address ||
                 actual.file_offset != expected.file_offset ||
-                actual.initial_protection != (expected.initial_protection | slide_flag) ||
-                (actual.maximum_protection & ~slide_flag) != expected.maximum_protection)
+                actual_init != (expected.initial_protection | slide_flag) ||
+                actual_max != expected.maximum_protection)
                 return false;
             if (actual.size == expected.size)
                 continue;
@@ -842,7 +861,7 @@ namespace {
             const auto rounded = (std::uint64_t { expected.size } + alignment - 1U) &
                                  ~std::uint64_t { alignment - 1U };
             if (i + 1 != requested.size() || actual.size != rounded ||
-                i != plan.generation->files()[0].mappings.size())
+                i != cache_mapping_count)
                 return false;
             // Preserve all pages of the validated signature, including
             // complete zero pages after the file-backed portion.
@@ -947,7 +966,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     const auto bounds = darwin_address_bounds(shared_state_->darwin_version);
     if (number == 294) { // shared_region_check_np
         auto start_address = first_mapped_shared_region_page(memory_, bounds);
-        if (!start_address && native_thread_execution_ &&
+        if (!start_address &&
             !dyld_shared_cache_attempted_ &&
             memory_.accessible(registers[0], sizeof(std::uint64_t),
                 MemoryPermission::Write)) {
@@ -1021,17 +1040,15 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                     const auto error = apply_slide_info_v1(memory_,
                         Mapping { address, size, range.file_offset }, slide,
                         registers[3], registers[4], &transform,
-                        native_thread_execution_ ? dyld_shared_cache_.get() : nullptr);
+                        dyld_shared_cache_.get());
                     if (error) {
                         bsd_error(cpu, error);
                         return true;
                     }
-                    if (native_thread_execution_) {
-                        if (auto plan = make_legacy_region_plan(
-                                dyld_shared_cache_, slide, address,
-                                std::move(transform), bounds)) {
-                            publish_region(std::move(plan));
-                        }
+                    if (auto plan = make_legacy_region_plan(
+                            dyld_shared_cache_, slide, address,
+                            std::move(transform), bounds)) {
+                        publish_region(std::move(plan));
                     }
                     bsd_success(cpu, 0);
                     return true;
@@ -1318,23 +1335,34 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             });
         std::uint32_t slide_error;
         if (version && *version == 2U && slide_mapping != mappings->end()) {
+            auto pinned_view =
+                shared_cache && shared_cache->files().size() == 1
+                    ? shared_cache->immutable_file_view_at(0)
+                    : nullptr;
             auto transform = prepare_shared_region_slide_v2(memory_,
                 slide_mapping->size, slide_mapping->file_offset, content_slide,
-                slide_info_address, slide_info_size);
+                slide_info_address, slide_info_size, std::move(pinned_view));
             slide_error =
                 transform && memory_.transform_file_mapping(
                                  slide_mapping->address + *address_slide,
-                                 std::move(transform))
+                                 transform)
                     ? 0U
                     : bsd_support::invalid_argument;
+            if (!slide_error && shared_cache && *address_slide == 0U &&
+                page_aligned(content_slide)) {
+                auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
+                    slide_mapping->address, std::move(transform), bounds);
+                if (plan && validate_fixed_region(*plan, *mappings, content_slide))
+                    publish_region(std::move(plan));
+            }
         } else if (content_slide == 0U) {
             slide_error = 0U;
         } else if (slide_mapping != mappings->end()) {
             std::shared_ptr<const SharedRegionSlideV1> transform;
             slide_error = apply_slide_info_v1(memory_, *slide_mapping,
                 content_slide, slide_info_address, slide_info_size, &transform,
-                native_thread_execution_ ? shared_cache : nullptr);
-            if (!slide_error && native_thread_execution_ && shared_cache &&
+                shared_cache);
+            if (!slide_error && shared_cache && *address_slide == 0U &&
                 page_aligned(content_slide)) {
                 auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
                     slide_mapping->address, std::move(transform), bounds);
