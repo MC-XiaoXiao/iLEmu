@@ -18,6 +18,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1772,6 +1773,78 @@ struct UserlandHleRegistry::PreparedSharedCache {
     }
 };
 
+class UserlandHleRegistry::ImageSymbolBindings {
+public:
+    ImageSymbolBindings(const UserlandHleRegistry& registry,
+        std::string_view image_path)
+    {
+        for (const auto& registration : registry.registrations_) {
+            if (registration.virtual_address ||
+                registration.objc_instance_method ||
+                !path_has_suffix(image_path, registration.image_suffix)) {
+                continue;
+            }
+            if (registration.prefix)
+                prefixes_.push_back(&registration);
+            else
+                exact_.emplace(registration.symbol, &registration);
+        }
+        for (const auto& [suffix, symbol] : registry.guest_functions_) {
+            if (path_has_suffix(image_path, suffix))
+                guest_functions_.insert(symbol);
+        }
+        for (const auto& [suffix, symbol] : registry.guest_data_symbols_) {
+            if (path_has_suffix(image_path, suffix))
+                guest_data_symbols_.insert(symbol);
+        }
+    }
+
+    [[nodiscard]] bool has_symbol_rules() const noexcept
+    {
+        return !exact_.empty() || !prefixes_.empty() || !guest_functions_.empty();
+    }
+
+    [[nodiscard]] const Registration* select_registration(
+        std::string_view symbol) const
+    {
+        if (const auto exact = exact_.find(symbol); exact != exact_.end())
+            return exact->second;
+        const Registration* match = nullptr;
+        for (const auto* prefix : prefixes_) {
+            if (symbol.starts_with(prefix->symbol) &&
+                (match == nullptr ||
+                    prefix->symbol.size() > match->symbol.size())) {
+                match = prefix;
+            }
+        }
+        return match;
+    }
+
+    [[nodiscard]] bool guest_function(std::string_view symbol) const
+    {
+        return guest_functions_.contains(symbol);
+    }
+
+    [[nodiscard]] bool guest_data_symbol(std::string_view symbol) const
+    {
+        return guest_data_symbols_.contains(symbol);
+    }
+
+private:
+    struct StringViewHash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept
+        {
+            return std::hash<std::string_view> { }(value);
+        }
+    };
+
+    std::unordered_map<std::string_view, const Registration*, StringViewHash, std::equal_to<>> exact_;
+    std::vector<const Registration*> prefixes_;
+    std::unordered_set<std::string_view, StringViewHash, std::equal_to<>> guest_functions_;
+    std::unordered_set<std::string_view, StringViewHash, std::equal_to<>> guest_data_symbols_;
+};
+
 void UserlandHleRegistry::prepare_shared_cache_plan(
     const DyldSharedCache& cache, ArmArchitectureVersion architecture)
 {
@@ -1926,52 +1999,51 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         }
 
         FrontendPatchExtents extents { *parsed };
-        for (const auto& location : parsed->symbol_file_locations()) {
-            if (location.symbol_index >= parsed->symbols().size())
-                continue;
-            const auto& symbol = parsed->symbols()[location.symbol_index];
-            const auto* registration =
-                select_registration(image.path, symbol.name);
-            if (symbol.cache_local && registration &&
-                registration->lookup != SymbolLookup::ImageAndCacheLocals)
-                registration = nullptr;
-            auto guest_function = std::any_of(guest_functions_.begin(),
-                guest_functions_.end(), [&](const auto& dependency) {
-                    return path_has_suffix(image.path, dependency.first) &&
-                           dependency.second == symbol.name;
-                });
-            if (registration && !installs_registration(*registration)) {
-                // Keep callable symbols available to other HLE handlers.
-                guest_function |= registration->thumb_instructions.empty();
-                registration = nullptr;
-            }
-            if (registration && !registration->thumb_instructions.empty()) {
-                for (const auto& site : registration->thumb_instructions) {
-                    const auto offset = thumb_instruction_offset(
-                        site, *parsed, symbol, architecture);
-                    if (offset) {
-                        add_patch(image, location.file_offset + *offset,
-                            thumb_patch_size(
-                                *parsed, symbol.value + *offset, architecture),
-                            true, symbol.name, rule_key(*registration), false);
-                    }
+        const ImageSymbolBindings bindings { *this, image.path };
+        if (bindings.has_symbol_rules()) {
+            for (const auto& location : parsed->symbol_file_locations()) {
+                if (location.symbol_index >= parsed->symbols().size())
+                    continue;
+                const auto& symbol = parsed->symbols()[location.symbol_index];
+                const auto* registration =
+                    bindings.select_registration(symbol.name);
+                if (symbol.cache_local && registration &&
+                    registration->lookup != SymbolLookup::ImageAndCacheLocals)
+                    registration = nullptr;
+                auto guest_function = bindings.guest_function(symbol.name);
+                if (registration && !installs_registration(*registration)) {
+                    // Keep callable symbols available to other HLE handlers.
+                    guest_function |= registration->thumb_instructions.empty();
+                    registration = nullptr;
                 }
-                // Keep a callable dependency at the function entry, if any.
-                registration = nullptr;
+                if (registration && !registration->thumb_instructions.empty()) {
+                    for (const auto& site : registration->thumb_instructions) {
+                        const auto offset = thumb_instruction_offset(
+                            site, *parsed, symbol, architecture);
+                        if (offset) {
+                            add_patch(image, location.file_offset + *offset,
+                                thumb_patch_size(
+                                    *parsed, symbol.value + *offset, architecture),
+                                true, symbol.name, rule_key(*registration), false);
+                        }
+                    }
+                    // Keep a callable dependency at the function entry, if any.
+                    registration = nullptr;
+                }
+                if (registration == nullptr && !guest_function)
+                    continue;
+                const auto patch_size =
+                    registration == nullptr ? std::size_t { 0 }
+                    : symbol.thumb_definition()
+                        ? thumb_patch_size(*parsed, symbol.value, architecture)
+                        : sizeof(std::uint32_t);
+                add_patch(image, location.file_offset, patch_size,
+                    symbol.thumb_definition(), symbol.name,
+                    registration ? std::optional { rule_key(*registration) }
+                                 : std::nullopt,
+                    guest_function, registration &&
+                        extents.allows_eight_bytes(symbol.value));
             }
-            if (registration == nullptr && !guest_function)
-                continue;
-            const auto patch_size =
-                registration == nullptr ? std::size_t { 0 }
-                : symbol.thumb_definition()
-                    ? thumb_patch_size(*parsed, symbol.value, architecture)
-                    : sizeof(std::uint32_t);
-            add_patch(image, location.file_offset, patch_size,
-                symbol.thumb_definition(), symbol.name,
-                registration ? std::optional { rule_key(*registration) }
-                             : std::nullopt,
-                guest_function, registration &&
-                    extents.allows_eight_bytes(symbol.value));
         }
 
         for (const auto& registration : registrations_) {
@@ -2065,65 +2137,6 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     }
     hle_generation_plan_builds.fetch_add(1, std::memory_order_relaxed);
 }
-
-class UserlandHleRegistry::ImageSymbolBindings {
-public:
-    ImageSymbolBindings(const UserlandHleRegistry& registry,
-        std::string_view image_path)
-    {
-        for (const auto& registration : registry.registrations_) {
-            if (registration.virtual_address ||
-                registration.objc_instance_method ||
-                !path_has_suffix(image_path, registration.image_suffix)) {
-                continue;
-            }
-            if (registration.prefix)
-                prefixes_.push_back(&registration);
-            else
-                exact_.emplace(registration.symbol, &registration);
-        }
-        for (const auto& [suffix, symbol] : registry.guest_functions_) {
-            if (path_has_suffix(image_path, suffix))
-                guest_functions_.insert(symbol);
-        }
-        for (const auto& [suffix, symbol] : registry.guest_data_symbols_) {
-            if (path_has_suffix(image_path, suffix))
-                guest_data_symbols_.insert(symbol);
-        }
-    }
-
-    [[nodiscard]] const Registration* select_registration(
-        std::string_view symbol) const
-    {
-        if (const auto exact = exact_.find(symbol); exact != exact_.end())
-            return exact->second;
-        const Registration* match = nullptr;
-        for (const auto* prefix : prefixes_) {
-            if (symbol.starts_with(prefix->symbol) &&
-                (match == nullptr ||
-                    prefix->symbol.size() > match->symbol.size())) {
-                match = prefix;
-            }
-        }
-        return match;
-    }
-
-    [[nodiscard]] bool guest_function(std::string_view symbol) const
-    {
-        return guest_functions_.contains(symbol);
-    }
-
-    [[nodiscard]] bool guest_data_symbol(std::string_view symbol) const
-    {
-        return guest_data_symbols_.contains(symbol);
-    }
-
-private:
-    std::map<std::string_view, const Registration*, std::less<>> exact_;
-    std::vector<const Registration*> prefixes_;
-    std::set<std::string_view, std::less<>> guest_functions_;
-    std::set<std::string_view, std::less<>> guest_data_symbols_;
-};
 
 UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
     std::string_view logical_image_path,

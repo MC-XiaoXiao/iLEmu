@@ -56,7 +56,11 @@ struct SharedImmutableCodeDomain {
 };
 
 struct SharedImmutableCodeCache {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
+    static constexpr std::size_t capacity = 768U * 1024U * 1024U;
+#else
     static constexpr std::size_t capacity = 128U * 1024U * 1024U;
+#endif
     std::shared_ptr<Dynarmic::A32::NativeCodeSlab> slab;
     [[nodiscard]] bool contains_block(std::uint64_t descriptor) const noexcept;
     std::shared_ptr<JitCodeCacheReservation> reservation;
