@@ -499,10 +499,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical) override;
-        std::shared_ptr<VulkanFdSemaphore> publish_program_target(
-            HostSurface& surface,
+        void publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
-            std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical);
+            bool inverted_vertical);
 #endif
 
         VulkanGlesRenderer(const VulkanGlesRenderer&) = delete;
@@ -964,11 +963,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool native_program_target_ { };
 #if defined(__linux__) && !defined(__ANDROID__)
         GlesProgramTarget::DeviceIdentity program_device_ { };
+        std::shared_ptr<VulkanFdProgramAllocationPool> fd_allocation_pool_;
 #endif
         VulkanPresenterConfiguration presenter_;
         VkSurfaceKHR presentation_surface_ { };
         VkSwapchainKHR presentation_swapchain_ { };
         VkFormat presentation_format_ { };
+        VkPresentModeKHR presentation_mode_ { VK_PRESENT_MODE_FIFO_KHR };
         VkRenderPass panel_pass_ { };
         VkSampler panel_sampler_ { };
         VkSemaphore acquire_semaphore_ { };
@@ -2042,9 +2043,28 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 #endif
         info.compositeAlpha = composite_alpha;
+#if defined(__ANDROID__)
         // Coalesce live frames in SDL before submission. FIFO preserves
         // lifecycle and panel transitions already accepted by the driver.
         info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+#else
+        // Prefer MAILBOX on desktop compositors so Wayland/X11 presentation
+        // does not stall vkAcquireNextImageKHR across display refresh boundaries.
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        std::uint32_t present_mode_count { };
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_,
+                presentation_surface_, &present_mode_count, nullptr) == VK_SUCCESS &&
+            present_mode_count != 0) {
+            std::vector<VkPresentModeKHR> modes(present_mode_count);
+            if (vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_,
+                    presentation_surface_, &present_mode_count,
+                    modes.data()) == VK_SUCCESS) {
+                if (std::ranges::find(modes, VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
+                    info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+                }
+            }
+        }
+#endif
         info.clipped = VK_TRUE;
         info.oldSwapchain = presentation_swapchain_;
         info.flags =
@@ -2097,6 +2117,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         presentation_swapchain_ = std::exchange(pending.handle, VK_NULL_HANDLE);
         presentation_format_ = selected.format;
+        presentation_mode_ = info.presentMode;
         presentation_extent_ = extent;
         presentation_images_ = std::move(images);
         presentation_render_finished_.swap(pending.semaphores);
@@ -2112,7 +2133,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw;
         }
         if (renderer_name_.find("present-mode=") == std::string::npos) {
-            renderer_name_ += "; present-mode=fifo";
+            const char* mode_name = "fifo";
+            switch (presentation_mode_) {
+            case VK_PRESENT_MODE_MAILBOX_KHR:
+                mode_name = "mailbox";
+                break;
+            case VK_PRESENT_MODE_IMMEDIATE_KHR:
+                mode_name = "immediate";
+                break;
+            case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+                mode_name = "fifo-relaxed";
+                break;
+            default:
+                break;
+            }
+            renderer_name_ += std::string { "; present-mode=" } + mode_name;
 #if defined(__ANDROID__)
             renderer_name_ += "; swapchain-min=" +
                 std::to_string(capabilities.minImageCount) + " max=" +
@@ -2385,6 +2420,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 slot.fence.reset();
             }
             last_submission_.reset();
+#if defined(__linux__) && !defined(__ANDROID__)
+            if (fd_allocation_pool_) {
+                fd_allocation_pool_->shutdown();
+                fd_allocation_pool_.reset();
+            }
+#endif
             if (command_pool_ != VK_NULL_HANDLE) {
                 vkDestroyCommandPool(device_, command_pool_, nullptr);
             }
@@ -4245,9 +4286,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkResult acquired;
         {
             const PerformanceLatencyScope latency { PerfLatencyKind::Acquire };
+            const std::uint64_t acquire_timeout_ns =
+                presentation_mode_ == VK_PRESENT_MODE_MAILBOX_KHR
+                    ? 16'000'000ULL
+                    : 35'000'000ULL;
             lock.unlock();
             acquired = vkAcquireNextImageKHR(device_, presentation_swapchain_,
-                16'000'000ULL, acquire_semaphore_, VK_NULL_HANDLE,
+                acquire_timeout_ns, acquire_semaphore_, VK_NULL_HANDLE,
                 &image_index);
             lock.lock();
         }
@@ -4728,11 +4773,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<HostSurface> surface, bool inverted_vertical)
     {
         const auto descriptor = surface->descriptor();
-        auto allocation = std::make_shared<VulkanFdProgramAllocation>(
-            physical_device_, device_, descriptor.width, descriptor.height);
-        auto ready = std::make_shared<VulkanFdSemaphore>(device_);
         auto preparation = capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
+        if (!fd_allocation_pool_)
+            fd_allocation_pool_ =
+                std::make_shared<VulkanFdProgramAllocationPool>(device_);
+        auto allocation = fd_allocation_pool_->acquire(
+            physical_device_, descriptor.width, descriptor.height);
+        const bool wait_release = allocation->consume_gl_to_vk_armed();
         auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
             preparation.cpu_generation, preparation.gpu_generation,
             std::move(preparation.cpu_damage));
@@ -4744,7 +4792,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         snapshot_guest_target(target);
         auto& slot = command_slot();
         slot.program_targets.push_back(allocation);
-        slot.program_targets.push_back(ready);
         end_render_pass();
         transition_image(slot.command, target.image.image, target.layout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4753,21 +4800,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         allocation->encode(slot.command, target.image.image, queue_family_,
             inverted_vertical, false);
-        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
+        submit_commands(false, PerfSubmitReason::GlesSync,
+            wait_release ? allocation->gl_to_vk_handle() : VK_NULL_HANDLE,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, allocation->vk_to_gl_handle());
         return make_fd_program_target(shared_from_this(), surface,
-            program_device_, allocation, std::move(ready),
-            [this, surface, allocation, inverted_vertical](auto written) {
-                return publish_program_target(*surface, allocation,
-                    std::move(written), inverted_vertical);
+            program_device_, allocation,
+            [this, surface, allocation, inverted_vertical]() {
+                publish_program_target(*surface, allocation, inverted_vertical);
             });
     }
-    std::shared_ptr<VulkanFdSemaphore>
-    VulkanGlesRenderer::publish_program_target(HostSurface& surface,
+    void VulkanGlesRenderer::publish_program_target(HostSurface& surface,
         std::shared_ptr<VulkanFdProgramAllocation> allocation,
-        std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical)
+        bool inverted_vertical)
     {
-        auto ready = std::make_shared<VulkanFdSemaphore>(device_);
         std::lock_guard lock { mutex_ };
         const auto descriptor = surface.descriptor();
         auto& target =
@@ -4776,8 +4821,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         snapshot_guest_target(target);
         auto& slot = command_slot();
         slot.program_targets.push_back(allocation);
-        slot.program_targets.push_back(written);
-        slot.program_targets.push_back(ready);
         end_render_pass();
         transition_image(slot.command, target.image.image, target.layout,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -4787,15 +4830,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         allocation->encode(slot.command, target.image.image, queue_family_,
             inverted_vertical, true);
-        submit_commands(false, PerfSubmitReason::GlesSync, written->handle(),
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
+        submit_commands(false, PerfSubmitReason::GlesSync,
+            allocation->gl_to_vk_handle(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+            allocation->vk_to_gl_handle());
         target.valid = true;
         target.cpu_generation = surface.cpu_generation();
         const HostRectangle damage { 0, 0, descriptor.width,
             descriptor.height };
         record_damage(target, damage);
         static_cast<void>(surface.mark_gpu_write(damage));
-        return ready;
     }
 #endif
 

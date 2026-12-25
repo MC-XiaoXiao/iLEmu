@@ -187,13 +187,24 @@ namespace {
             const Es3Functions& api;
             const GlesProgramDraw& draw;
             GLuint attribute_count;
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
+            std::array<std::unique_ptr<EglProgramTarget>,
+                gles_abi::programmable_texture_unit_count>
+                import_targets { };
             std::array<GLuint, gles_abi::programmable_texture_unit_count> imports { };
 #endif
 
             ~DrawBindings()
             {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
+                bool flushed = false;
+                for (auto& target : import_targets)
+                    if (target && target->queue_release())
+                        flushed = true;
+                if (flushed)
+                    glFlush();
+                for (auto& target : import_targets)
+                    target.reset();
                 for (const auto texture : imports)
                     if (texture)
                         glDeleteTextures(1, &texture);
@@ -235,9 +246,14 @@ namespace {
                     if (textures[i])
                         glDeleteTextures(1, &textures[i]);
                 }
-                if (primary)
+                if (primary) {
+                    const GLuint primary_color =
+                        target.shared_target && target.shared_target->cached_texture()
+                            ? target.shared_target->cached_texture()
+                            : target.color;
                     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                        GL_TEXTURE_2D, target.color, 0);
+                        GL_TEXTURE_2D, primary_color, 0);
+                }
                 constexpr GLenum first = GL_COLOR_ATTACHMENT0;
                 api.DrawBuffers(1, &first);
                 api.ReadBuffer(first);
@@ -416,6 +432,9 @@ namespace {
                     static_cast<void>(key);
                     destroy(target);
                 }
+#if defined(__linux__) && !defined(__ANDROID__)
+                fd_import_cache_.clear();
+#endif
                 if (es3_.DeleteSamplers)
                     es3_.DeleteSamplers(static_cast<GLsizei>(samplers_.size()),
                         samplers_.data());
@@ -717,27 +736,42 @@ namespace {
             };
             if (input) {
                 glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, target.color);
 #if defined(__ANDROID__)
+                glBindTexture(GL_TEXTURE_2D, target.color);
                 target.shared_target =
                     std::make_unique<EglAndroidProgramTarget>(
                         display_, display_owner_, std::move(input));
 #elif defined(__linux__)
-                // EXT_memory_object textures have immutable storage. A new
-                // owned allocation requires a new texture, even at equal size.
+                // Reuse the cached GL texture/memory/semaphores imported from
+                // the pooled Vulkan allocation instead of re-importing per draw.
                 target.shared_target.reset();
-                replace_color();
                 target.shared_target = std::make_unique<EglFdProgramTarget>(
-                    target.color, std::move(input));
+                    fd_import_cache_, std::move(input));
+                const GLuint attached = target.shared_target->cached_texture();
+                glBindTexture(GL_TEXTURE_2D, attached);
+                glTexParameteri(
+                    GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(
+                    GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D, attached, 0);
 #endif
             } else if (!frame.pixels.empty() && target.shared_target) {
                 const bool immutable =
                     target.shared_target->immutable_storage();
+                const bool used_cached =
+                    target.shared_target->cached_texture() != 0U;
                 target.shared_target.reset();
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
-                if (immutable)
+                if (used_cached) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D, target.color, 0);
+                } else if (immutable) {
                     replace_color();
+                }
                 glTexImage2D(GL_TEXTURE_2D, 0,
                     static_cast<GLint>(texture_format_),
                     static_cast<GLsizei>(frame.width),
@@ -1282,7 +1316,7 @@ namespace {
                     glBindTexture(target, 0);
                     continue;
                 }
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
                 if (unit < units && draw.sampled_images[unit]) {
                     // Use draw-local names, independent of the revision cache.
                     // The imported image owns its fence until the first bind.
@@ -1292,16 +1326,31 @@ namespace {
                     std::size_t first = 0;
                     while (first < unit && draw.sampled_images[first] != image)
                         ++first;
+#if defined(__ANDROID__)
                     auto& object = bindings.imports[first];
                     if (object) {
                         glBindTexture(GL_TEXTURE_2D, object);
                     } else {
                         glGenTextures(1, &object);
                         glBindTexture(GL_TEXTURE_2D, object);
-                        EglAndroidProgramTarget imported {
-                            display_, display_owner_, image };
+                        bindings.import_targets[first] =
+                            std::make_unique<EglAndroidProgramTarget>(
+                                display_, display_owner_, image);
                         texture_parameters(target, *texture);
                     }
+#else
+                    if (bindings.import_targets[first]) {
+                        glBindTexture(GL_TEXTURE_2D,
+                            bindings.import_targets[first]->cached_texture());
+                    } else {
+                        bindings.import_targets[first] =
+                            std::make_unique<EglFdProgramTarget>(
+                                fd_import_cache_, image);
+                        glBindTexture(GL_TEXTURE_2D,
+                            bindings.import_targets[first]->cached_texture());
+                        texture_parameters(target, *texture);
+                    }
+#endif
                     continue;
                 }
 #endif
@@ -1576,13 +1625,13 @@ namespace {
         static void destroy(Target& target)
         {
             target.fetch.release();
+            target.shared_target.reset();
             if (target.framebuffer)
                 glDeleteFramebuffers(1, &target.framebuffer);
             if (target.color)
                 glDeleteTextures(1, &target.color);
             if (target.depth)
                 glDeleteRenderbuffers(1, &target.depth);
-            target.shared_target.reset();
         }
         void erase_bound(std::uint32_t name)
         {
@@ -1746,6 +1795,9 @@ namespace {
         std::map<std::uint32_t, Program> programs_;
         std::map<std::uint32_t, Texture> textures_;
         std::map<GlesRenderTargetKey, Target> targets_;
+#if defined(__linux__) && !defined(__ANDROID__)
+        EglFdImportCache fd_import_cache_;
+#endif
         GlesProgramTarget::Api native_program_target_ {
             GlesProgramTarget::Api::None
         };
