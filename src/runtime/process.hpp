@@ -259,6 +259,8 @@ struct Runtime {
 
 class RuntimeIndex {
 public:
+    static constexpr std::size_t fast_pid_limit = 1024U;
+
     RuntimeIndex() = default;
     RuntimeIndex(const RuntimeIndex&) = delete;
     RuntimeIndex& operator=(const RuntimeIndex&) = delete;
@@ -266,6 +268,13 @@ public:
     void insert(Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
+        if (pid < fast_pid_limit) {
+            if (fast_[pid] != nullptr && fast_[pid] != &runtime) {
+                throw std::logic_error { "duplicate Runtime process id" };
+            }
+            fast_[pid] = &runtime;
+            return;
+        }
         const auto [entry, inserted] = runtimes_.emplace(pid, &runtime);
         if (!inserted && entry->second != &runtime) {
             throw std::logic_error { "duplicate Runtime process id" };
@@ -275,18 +284,26 @@ public:
     void erase(const Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
+        if (pid < fast_pid_limit) {
+            if (fast_[pid] == &runtime)
+                fast_[pid] = nullptr;
+            return;
+        }
         const auto entry = runtimes_.find(pid);
         if (entry != runtimes_.end() && entry->second == &runtime)
             runtimes_.erase(entry);
     }
 
-    [[nodiscard]] Runtime* find(std::uint32_t pid) const
+    [[nodiscard]] Runtime* find(std::uint32_t pid) const noexcept
     {
+        if (pid < fast_pid_limit)
+            return fast_[pid];
         const auto entry = runtimes_.find(pid);
         return entry == runtimes_.end() ? nullptr : entry->second;
     }
 
 private:
+    std::array<Runtime*, fast_pid_limit> fast_ { };
     std::unordered_map<std::uint32_t, Runtime*> runtimes_;
 };
 
