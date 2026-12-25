@@ -4,8 +4,12 @@
 
 #include "graphics/framebuffer_composition.hpp"
 
+#include "graphics/display.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <type_traits>
 #include <utility>
 
 namespace ilemu {
@@ -19,8 +23,40 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
         source, destination, 0);
 }
 
-void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
-    DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
+bool framebuffer_opaque(std::span<const std::uint32_t> pixels)
+{
+    const auto opaque = [](auto pixel) { return (pixel >> 24U) == 255U; };
+    if (pixels.empty() || !opaque(pixels.front()) || !opaque(pixels.back()) ||
+        !opaque(pixels[pixels.size() / 2]))
+        return false;
+    // Keep early exit for sparse overlays and let opaque runs vectorize.
+    while (pixels.size() >= 256) {
+        auto mask = 0xff000000U;
+        for (auto pixel : pixels.first<256>())
+            mask &= pixel;
+        if (!opaque(mask))
+            return false;
+        pixels = pixels.subspan(256);
+    }
+    return std::ranges::all_of(pixels, opaque);
+}
+
+static constexpr unsigned scale_channel(unsigned product)
+{
+    const auto biased = product + 128U;
+    return (biased + (biased >> 8U)) >> 8U;
+}
+
+static_assert([] {
+    for (unsigned i = 0; i <= 255U * 255U; ++i)
+        if (scale_channel(i) != (i + 127U) / 255U)
+            return false;
+    return true;
+}());
+
+template<class Source>
+static void blend_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, Source& source_pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination, std::uint32_t background)
 {
@@ -30,7 +66,7 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
                                    std::uint32_t destination_channel,
                                    std::uint32_t inverse_alpha) {
         return std::min(
-            255U, foreground + (destination_channel * inverse_alpha + 127U) / 255U);
+            255U, foreground + scale_channel(destination_channel * inverse_alpha));
     };
     const auto clipped_edge = [](double value, std::uint32_t maximum) {
         return static_cast<int>(std::clamp(
@@ -49,15 +85,32 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
         source == FramebufferRectangle { 0, 0, static_cast<float>(geometry.width),
             static_cast<float>(geometry.height) } &&
         destination == source;
+    // A translated or scaled self-blit can overwrite a later source
+    // sample. Compare half-open ranges even for interior source spans.
+    if (!pixels.empty()) {
+        const std::less<const void*> before;
+        if (before(source_pixels.data(), pixels.data() + pixels.size()) &&
+            before(pixels.data(), source_pixels.data() + source_pixels.size()) &&
+            !(full_layer && pixels.data() == source_pixels.data())) {
+            std::vector<std::uint32_t> snapshot(source_pixels.begin(), source_pixels.end());
+            blend_layer(pixels, geometry, snapshot, source_geometry, source, destination, background);
+            return;
+        }
+    }
     if (pixels.empty()) {
         // Premultiplied source-over against transparent black is the source.
         // Against opaque black it has exactly the same RGB and full alpha.
         if (full_layer && (background == 0 || background == 0xff000000U)) {
-            if (background == 0xff000000U) {
-                for (auto& pixel : source_pixels)
-                    pixel |= 0xff000000U;
+            if constexpr (std::is_same_v<Source, std::vector<std::uint32_t>>) {
+                if (background)
+                    for (auto& pixel : source_pixels)
+                        pixel |= background;
+                pixels = std::move(source_pixels);
+            } else {
+                pixels = acquire_pixel_buffer(source_pixels.size());
+                std::transform(source_pixels.begin(), source_pixels.end(), pixels.begin(),
+                    [background](auto pixel) { return pixel | background; });
             }
-            pixels = std::move(source_pixels);
             return;
         }
         pixels.assign(geometry.pixel_count(), background);
@@ -65,11 +118,13 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     if (destination_right <= destination_left ||
         destination_bottom <= destination_top)
         return;
-    if (full_layer && std::all_of(source_pixels.begin(), source_pixels.end(),
-            [](std::uint32_t pixel) { return (pixel >> 24U) == 255U; })) {
-        if (&pixels == &source_pixels)
+    if (full_layer && framebuffer_opaque(source_pixels)) {
+        if (pixels.data() == source_pixels.data())
             return;
-        pixels = std::move(source_pixels);
+        if constexpr (std::is_same_v<Source, std::vector<std::uint32_t>>)
+            pixels = std::move(source_pixels);
+        else
+            std::copy(source_pixels.begin(), source_pixels.end(), pixels.begin());
         return;
     }
     std::vector<std::uint32_t> source_columns(
@@ -100,7 +155,7 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
         auto* output = pixels.data() + static_cast<std::size_t>(y) * geometry.width + destination_left;
         const auto* first = row + source_columns.front();
         const auto width = source_columns.size();
-        if (contiguous && width >= 16 && &pixels != &source_pixels) {
+        if (contiguous && width >= 16 && pixels.data() != source_pixels.data()) {
             if (!*first && std::all_of(first, first + width, [](auto pixel) { return !pixel; }))
                 continue;
             if ((*first >> 24U) == 255U &&
@@ -134,6 +189,22 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
                                 (output_green << 8U) | output_blue;
         }
     }
+}
+
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination, std::uint32_t background)
+{
+    blend_layer(pixels, geometry, source_pixels, source_geometry, source, destination, background);
+}
+
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::span<const std::uint32_t> source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination, std::uint32_t background)
+{
+    blend_layer(pixels, geometry, source_pixels, source_geometry, source, destination, background);
 }
 
 } // namespace ilemu

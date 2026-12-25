@@ -2314,8 +2314,11 @@ namespace {
             DisplayFrame& frame, bool inverted_vertical, bool native_argb,
             HostRectangle area = { })
         {
-            frame.pixels.resize(
-                static_cast<std::size_t>(frame.width) * frame.height);
+            const auto count = static_cast<std::size_t>(frame.width) * frame.height;
+            if (frame.pixels.capacity() < count)
+                frame.pixels = acquire_pixel_buffer(count);
+            else
+                frame.pixels.resize(count);
             if (native_argb) {
                 glReadPixels(area.x, area.y, static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height), GL_BGRA_EXT,

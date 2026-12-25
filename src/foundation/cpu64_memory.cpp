@@ -123,7 +123,8 @@ void Cpu64Memory::begin_slice()
     invalidate_table(true, read_page_table_generation_, read_generation);
     invalidate_table(false, write_page_table_generation_, write_generation);
     sync_code_pages(exec_generation);
-    read_mapping_ = mapping;
+    if (!same_mapping)
+        read_mapping_ = mapping;
     read_page_table_generation_ = read_generation;
     write_page_table_generation_ = write_generation;
     shared_write_tracking_epoch_ = shared_epoch;

@@ -7,6 +7,7 @@
 #include "foundation/display_geometry.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace ilemu {
@@ -32,5 +33,12 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination, std::uint32_t background);
+
+bool framebuffer_opaque(std::span<const std::uint32_t> pixels);
+
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::span<const std::uint32_t> source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination, std::uint32_t background = 0);
 
 } // namespace ilemu

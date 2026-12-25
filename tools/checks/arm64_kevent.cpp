@@ -12,6 +12,7 @@
 #include "kernel/kevent_notifications.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "mach/port/lifecycle.hpp"
+#include "mach/support.hpp"
 #include "network/darwin_network_abi.hpp"
 #include "network/darwin_socket_abi.hpp"
 
@@ -738,6 +739,34 @@ void check_process(Fixture& f)
     idle();
 }
 
+void check_incremental_dispatch(Fixture& f)
+{
+    const auto child = f.queue(), parent = f.queue();
+    const auto port = f.port(Right::Receive);
+    f.add(child, { port, filter_mach_port, event_add | event_dispatch | event_disable });
+    f.add(child, { 21, filter_user, event_add | event_clear });
+    f.add(child, { 22, filter_timer, event_add | event_one_shot, 0, 10 });
+    f.add(parent, { child, filter_read, event_add | event_clear });
+    f.expect_empty(parent);
+    const std::array enable { KeventValue { port, filter_mach_port, event_enable } };
+    require(!f.kevent(child, enable, 1), "re-enable empty Mach port");
+    const std::array trigger { KeventValue { 21, filter_user, 0, user_note_trigger } };
+    require(f.kevent(child, trigger, 1) == 1 && f.event().ident == 21, "incremental user trigger");
+    f.expect_empty(parent);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(port));
+    }
+    require(f.kevent(parent, {}, 1) == 1 && f.event().ident == child, "nested dispatch peek");
+    require(f.kevent(child, {}, 4) == 1 && f.event().ident == port, "dispatch Mach port");
+    f.expect_empty(parent);
+    require(f.kevent(child, enable, 1) == 1 && f.event().ident == port, "re-enable pending port");
+    f.expect_empty(child);
+    f.ticks += f.cpu.counter_frequency() / 100;
+    require(f.kevent(child, trigger, 1) == 1 && f.event().ident == 21, "ordered trigger at deadline");
+    require(f.kevent(child, {}, 1) == 1 && f.event().ident == 22, "capacity hid timer");
+}
+
 void check_mach_timer(Fixture& f)
 {
     const auto fd = f.queue();
@@ -784,6 +813,48 @@ void check_mach_timer(Fixture& f)
     require(second.size() == 1 && second[0].slot == 3 && f.event().ident == sibling,
         "cached empty sibling lost its Mach dependency");
     f.kernel.select_thread(0);
+}
+
+void check_receive_activates_sibling(Fixture& f)
+{
+    const auto fd = f.queue(), leaf = f.queue(), left = f.queue(), right = f.queue();
+    const auto a = f.port(Right::PortSet), b = f.port(Right::PortSet);
+    const auto input = f.port(Right::Receive), notify = f.port(Right::Receive);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        const auto source = f.object(input);
+        const auto target = f.object(notify);
+        require(f.shared->insert_mach_port_set_member_locked(f.object(a), source) &&
+            f.shared->insert_mach_port_set_member_locked(f.object(b), target), "attach port sets");
+        // The queued message holds the last send right to its destination.
+        f.shared->mach_notifications[{ source, mach_support::mach_notify_no_senders }] =
+            { target, 0 };
+        f.shared->mach_inflight_send_rights[source] = 1;
+        KernelSharedState::MachMessage message;
+        message.destination = source;
+        message.destination_send_object = source;
+        message.bytes.resize(24);
+        message.bytes[4] = std::byte { 24 };
+        f.shared->enqueue_mach_message_locked(source, std::move(message));
+    }
+    // Both branches peek the same leaf. The first sees an empty set before
+    // the receive, the second must see the new notification in this scan.
+    f.add(leaf, { b, filter_mach_port, event_add }, true);
+    f.add(left, { leaf, filter_read, event_add });
+    f.add(right, { leaf, filter_read, event_add });
+    f.add(fd, { left, filter_read, event_add }, true);
+    f.add(fd, { a, filter_mach_port, event_add | event_disable }, true);
+    f.add(fd, { b, filter_mach_port, event_add }, true);
+    f.add(fd, { right, filter_read, event_add }, true);
+    f.expect_empty(fd, true);
+    const std::array enable { KeventValue { a, filter_mach_port, event_enable,
+        darwin::mach_message::option_receive, 0, 0, { message_bytes, 1 } } };
+    const auto count = f.kevent(fd, enable, 4, true, true);
+    require(count == 3 && f.event(0, true).ident == a &&
+            f.event(0, true).filter_flags == darwin::mach_message::receive_too_large &&
+            f.event(1, true).ident == b && f.event(1, true).data == notify &&
+            f.event(2, true).ident == right && f.event(2, true).data == 1,
+        "discarding a send right must wake sibling and nested port sets in the same scan");
 }
 
 void check_mach(Fixture& f)
@@ -886,6 +957,8 @@ int main()
     check_system_events(fixture);
     check_process(fixture);
     check_mach(fixture);
+    check_receive_activates_sibling(fixture);
+    check_incremental_dispatch(fixture);
     check_mach_timer(fixture);
     std::cout << "ARM64 kqueue negative cache checks passed\n";
 }

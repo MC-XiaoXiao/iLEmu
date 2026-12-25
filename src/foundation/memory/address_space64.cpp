@@ -738,6 +738,7 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
     if (!child->mappings_->shared_mappings.empty()) {
         if (!mappings_->fork_mutex)
             mappings_->fork_mutex = std::make_shared<std::mutex>();
+        child->mappings_->recent_shared = {};
         child->mappings_->fork_mutex = mappings_->fork_mutex;
         for (const auto& [start, mapping] : child->mappings_->shared_mappings) {
             mappings_->erase_local_pages(start, mapping.end);
@@ -1292,11 +1293,18 @@ AddressSpace64::SharedPages* AddressSpace64::shared_pages_locked(
     if (base >= hit.start && base < hit.end)
         return hit.pages;
     const auto after = mappings_->shared_mappings.upper_bound(base);
-    if (after == mappings_->shared_mappings.begin())
+    // Private gaps are intervals too. The same unmap/fork invalidations
+    // cover both kinds of hit. Never cache page contents or permissions.
+    if (after == mappings_->shared_mappings.begin()) {
+        hit = { 0, after->first, nullptr };
         return nullptr;
+    }
     const auto mapping = std::prev(after);
-    if (base >= mapping->second.end)
+    if (base >= mapping->second.end) {
+        hit = { mapping->second.end, after == mappings_->shared_mappings.end()
+                ? user_address_end : after->first, nullptr };
         return nullptr;
+    }
     hit = { mapping->first, mapping->second.end, mapping->second.backing.get() };
     return hit.pages;
 }

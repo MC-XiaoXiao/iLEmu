@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "app/sdl_display.hpp"
 #include "foundation/cpu64.hpp"
+#include "graphics/display.hpp"
+#include "graphics/framebuffer_composition.hpp"
+#include <thread>
 #include "kernel/darwin_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_display.hpp"
@@ -145,10 +149,158 @@ void wait_for(KernelSharedState& state, std::uint64_t ticket, bool too_small = f
     state.mach_receive_waiters.wait(pid, receive);
 }
 
+void check_sdl_retirement()
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!SdlDisplay::available())
+        return;
+    check(setenv("SDL_VIDEODRIVER", "dummy", 1) == 0, "select dummy SDL video");
+    std::atomic<unsigned> retired {};
+    {
+        SdlDisplay display({ 8, 8 }, { 8, 8 });
+        const auto submit = [&](unsigned sequence, unsigned owner) {
+            DisplayFrame frame { 8, 8, sequence, {} };
+            frame.owner_process_id = owner;
+            frame.nominal_period = std::chrono::milliseconds(16);
+            frame.shared_pixels = DisplayFrame::SharedPixels(
+                new std::vector<std::uint32_t>(64, 0xffabcdefU), [&](const auto* pixels) {
+                    static_cast<void>(display.has_pending_presentation());
+                    static_cast<void>(display.needs_event_pump_after_present());
+                    ++retired;
+                    delete pixels;
+                });
+            display.present(std::move(frame));
+        };
+        submit(1, 1);
+        submit(2, 1);
+        check(retired == 1, "SDL mailbox did not retire superseded frame");
+        for (unsigned i = 3; i <= 10; ++i)
+            submit(i, i);
+        check(retired == 2, "SDL mailbox did not evict oldest frame");
+        display.flush_presentation();
+        check(display.presented_frames() == 8, "dummy SDL presentation failed");
+    }
+    check(retired == 10, "SDL shutdown retained shared frames");
+#endif
+}
+
+void check_overlap()
+{
+    using Pixels = std::vector<std::uint32_t>;
+    constexpr DisplayGeometry panel { 32, 4 };
+    const auto compare = [&](std::size_t offset, DisplayGeometry input,
+                             FramebufferRectangle from, FramebufferRectangle to,
+                             bool translucent, bool vector_source) {
+        Pixels pixels(panel.pixel_count());
+        for (unsigned i = 0; i < pixels.size(); ++i)
+            pixels[i] = (translucent ? 0x80000000U : 0xff000000U) | (i * 0x010101U);
+        auto expected = pixels;
+        auto view = std::span<const std::uint32_t>(pixels).subspan(offset, input.pixel_count());
+        const Pixels saved(view.begin(), view.end());
+        blend_framebuffer_layer(expected, panel, std::span<const std::uint32_t>(saved), input, from, to);
+        if (vector_source)
+            blend_framebuffer_layer(pixels, panel, pixels, input, from, to);
+        else
+            blend_framebuffer_layer(pixels, panel, view, input, from, to);
+        check(pixels == expected, "overlapping framebuffer read modified a later source sample");
+    };
+    compare(1, { 30, 1 }, { 0, 0, 30, 1 }, { 2, 0, 30, 1 }, false, false);
+    compare(2, { 30, 1 }, { 0, 0, 30, 1 }, { 1, 0, 30, 1 }, false, false);
+    compare(32, { 32, 2 }, { 0, 0, 32, 2 }, { 0, 2, 32, 2 }, false, false);
+    compare(0, panel, { 0, 0, 31, 4 }, { 1, 0, 31, 4 }, true, true);
+    compare(0, panel, { 0, 0, 16, 2 }, { 0, 0, 32, 4 }, true, true);
+    for (bool translucent : { false, true })
+        compare(0, panel, { 0, 0, 32, 4 }, { 0, 0, 32, 4 }, translucent, true);
+}
+
+void check_shared_frames()
+{
+    using Pixels = std::vector<std::uint32_t>;
+    DisplayState display({ 8, 8 });
+    DisplayFrame presented;
+    display.set_presenter([&](DisplayFrame frame) { presented = std::move(frame); });
+    const auto pixels = std::make_shared<const Pixels>(64, 0xff010203U);
+    display.replace_shared_pixels(pixels, 42);
+    display.present();
+    check(presented.pixel_span().data() == pixels->data(), "presentation copied scanout");
+    const auto revision = display.content_revision();
+    display.replace_shared_pixels(pixels, 42);
+    display.replace_pixels(*pixels, 42);
+    check(display.content_revision() == revision, "equal scanout advanced revision");
+    auto changed = *pixels;
+    changed[60] ^= 1;
+    display.replace_pixels(changed, 42);
+    check(display.content_revision() == revision + 1 && presented.pixel_span()[60] == (*pixels)[60],
+        "unprobed bottom row or retained frame changed");
+    check(display.snapshot().pixels == changed && display.capture_frame().pixels == changed,
+        "capture lost owned pixels");
+    display.set_powered_on(false);
+    check(presented.pixel_span()[0] == 0xff000000U && display.snapshot().pixels[0] == 0xff000000U,
+        "dark scanout exposed content");
+    const auto black = presented.shared_pixels;
+    display.present();
+    check(black && black == presented.shared_pixels, "black scanout was reallocated");
+    display.set_powered_on(true);
+    check(presented.pixel_span()[60] == changed[60], "dark commit missing on wake");
+
+    bool retired = false;
+    display.replace_shared_pixels(DisplayFrame::SharedPixels(new Pixels(changed),
+        [&](const Pixels* storage) {
+            retired = display.content_owner_process_id() == 43;
+            delete storage;
+        }), 42);
+    display.replace_shared_pixels(pixels, 43);
+    check(retired, "retired shared owner saw a partial display update");
+    const auto committed = display.content_revision();
+    display.replace_shared_pixels({}, 44);
+    display.replace_shared_pixels(std::make_shared<const Pixels>(63), 44);
+    check(display.content_revision() == committed && display.content_owner_process_id() == 43,
+        "invalid shared publication changed state");
+
+    constexpr FramebufferRectangle full { 0, 0, 256, 1 };
+    for (unsigned alpha = 0; alpha < 256; ++alpha) {
+        Pixels src(256), dst(256);
+        for (unsigned i = 0; i < 256; ++i) {
+            src[i] = (alpha << 24) | (255 - i) * 0x010101U;
+            dst[i] = i * 0x01010101U;
+        }
+        blend_framebuffer_layer(dst, { 256, 1 }, std::span<const std::uint32_t>(src),
+            { 256, 1 }, full, full);
+        for (unsigned i = 0; i < 256; ++i) {
+            const auto scaled = (i * (255 - alpha) + 127) / 255;
+            check(dst[i] == (((alpha + scaled) << 24) |
+                std::min(255U, 255 - i + scaled) * 0x010101U), "source-over rounding");
+        }
+    }
+    const FramebufferRectangle panel { 0, 0, 32, 32 };
+    Pixels translucent(1024, 0xff001234);
+    translucent[900] = 0x77001234;
+    check(!framebuffer_opaque(translucent), "opaque scan missed transparent pixel");
+    Pixels composed;
+    blend_framebuffer_layer(composed, { 32, 32 }, std::span<const std::uint32_t>(translucent),
+        { 32, 32 }, panel, panel, 0xff000000U);
+    check(framebuffer_opaque(composed) && composed[900] == 0xff001234 &&
+        translucent[900] == 0x77001234, "black composite modified published source");
+    Pixels buffer(8192, 123);
+    const auto* storage = buffer.data();
+    std::thread retire([owned = DisplayFrame { 128, 64, 0, std::move(buffer) }] {});
+    retire.join();
+    auto recycled = acquire_pixel_buffer(8192);
+    check(recycled.data() == storage && recycled.back() == 123, "cross-thread frame recycling");
+    recycle_pixel_buffer(std::move(recycled));
+}
+
 } // namespace
 
 int main()
 {
+    // Before the first acquisition a return must drop the buffer, without
+    // creating a pool and making the old contents available for reuse.
+    recycle_pixel_buffer(std::vector<std::uint32_t>(8192, 0xdeadbeefU));
+    check(acquire_pixel_buffer(8192).front() == 0, "first retirement initialized the pool");
+    check_shared_frames();
+    check_overlap();
+    check_sdl_retirement();
     KernelSharedState state { DarwinGeneration::Ios7, "13.0.0" };
     std::lock_guard lock { state.mach_mutex };
     ProcessContext process;

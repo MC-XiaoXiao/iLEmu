@@ -1749,7 +1749,7 @@ void EmulatorSession::run()
                 performance_counters().record_cpu_present_fallback(
                     (frame.panel_refresh ? 0U : frame.sequence), frame.submitted_at);
                 if (diagnostic_window) {
-                    const auto pixels = frame.pixels;
+                    const auto pixels = frame.pixel_span();
                     performance_counters().record_diagnostic_frame_content(
                         (frame.panel_refresh ? 0U : frame.sequence), frame.owner_process_id,
                         frame.submitted_at, frame.width, frame.height, pixels);
@@ -1757,11 +1757,9 @@ void EmulatorSession::run()
                 }
                 if (!file_output_enabled)
                     return;
-                const auto pixels =
-                    !frame.pixels.empty()
-                        ? frame.pixels
-                        : (frame.read_pixels ? frame.read_pixels()
-                                             : std::vector<std::uint32_t> { });
+                if (frame.pixel_span().empty() && frame.read_pixels)
+                    frame.pixels = frame.read_pixels();
+                const auto pixels = frame.pixel_span();
                 // A content-diagnostic window is part of the measured presenter
                 // path. Do not turn it into a per-frame stdout-flush benchmark:
                 // the in-memory content record above already retains the

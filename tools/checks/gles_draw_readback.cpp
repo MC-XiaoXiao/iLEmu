@@ -279,7 +279,22 @@ void check_published_frame_cache()
             previous.lock()->pixels[6 * side + 5] == 1 && updated && updated != patched &&
             updated->pixels[6 * side + 5] == 8 && SurfaceStore::read_shared_argb(shared) == updated->pixels,
         "ROI changed an exposed snapshot or lost the new generation");
-    publish(shared, std::vector<std::uint32_t>(side * side, 9), { 0, 0, side, side });
+    // A single non-probe pixel must disqualify both exclusive and exposed
+    // publications from opaque scanout, even on an otherwise opaque panel.
+    std::vector<std::uint32_t> opaque(side * side, 0xff123456U);
+    const auto* exclusive = opaque.data();
+    publish(shared, std::move(opaque), { 0, 0, side, side });
+    publish(shared, { 0x80123456U }, { 17, 11, 1, 1 });
+    const auto translucent = SurfaceStore::find_published_argb_frame(shared, 6);
+    require(translucent && translucent->pixels.data() == exclusive &&
+        !framebuffer_opaque(translucent->pixels), "exclusive ROI lost translucent alpha");
+    publish(shared, { 0xff123456U }, { 17, 11, 1, 1 });
+    const auto restored = SurfaceStore::find_published_argb_frame(shared, 7);
+    require(restored && framebuffer_opaque(restored->pixels), "ROI failed to restore opacity");
+    publish(shared, { 0x40112233U }, { 31, 23, 1, 1 });
+    const auto cow = SurfaceStore::find_published_argb_frame(shared, 8);
+    require(cow && cow != restored && !framebuffer_opaque(cow->pixels) &&
+        framebuffer_opaque(restored->pixels), "COW ROI lost alpha or changed the retained frame");
     SurfaceStore::Backing padded {
         .id = store.allocate_identifier(), .allocation_size = 60,
         .width = 3, .height = 3, .bytes_per_row = 20, .pixel_format = surface_pixel_format_rgba
@@ -301,8 +316,8 @@ void check_published_frame_cache()
     require(memory.map_page_backings(0x20000, shared.pages,
                 MemoryPermission::Read | MemoryPermission::Write) &&
             memory.write32(0x20000, 0x12345678) &&
-            !SurfaceStore::find_published_argb_frame(shared, 5) &&
-            !SurfaceStore::find_published_argb_frame(shared, 6),
+            !SurfaceStore::find_published_argb_frame(shared, 8) &&
+            !SurfaceStore::find_published_argb_frame(shared, 9),
         "CPU alias write left a stale frame available");
 }
 

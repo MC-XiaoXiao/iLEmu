@@ -430,10 +430,12 @@ void Arm64DarwinKernel::collect_ready_threads(
                 policy.darwin_backgrounded() || !policy.importance()->boosted());
         }
     }
-    if (direct)
+    if (direct && (!clock_waits_.empty() || !semaphore_waits_.empty() ||
+                      !workqueue_idle_threads_.empty()))
         collect_direct_waits_locked(now, ready);
     // A granted send may transition straight into receive.
-    if (direct || (intersects(mask, M::Mach) && !mach_send_waits_.empty()))
+    if ((direct && (!mach_receive_waits_.empty() || !mach_send_waits_.empty())) ||
+        (intersects(mask, M::Mach) && !mach_send_waits_.empty()))
         collect_ready_mach_messages_locked(now, ready);
     // Select and nested queues can depend on any indexed source.
     if (mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty()))
@@ -450,7 +452,7 @@ void Arm64DarwinKernel::collect_ready_threads(
         collect_ready_file_locks(ready);
         collect_ready_child_waits_locked(ready);
     }
-    if (direct)
+    if (direct && !psynch_waits_.empty())
         collect_ready_psynch_waits(now, ready);
     if (intersects(mask, M::Io))
         collect_ready_signal_suspends(ready);

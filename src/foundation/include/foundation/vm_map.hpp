@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "foundation/memory_permission.hpp"
 
@@ -40,6 +41,21 @@ struct VmMappingAttributes {
 template <typename Address>
 class BasicVmMap {
 public:
+    BasicVmMap() = default;
+    BasicVmMap(const BasicVmMap&) = default;
+    BasicVmMap& operator=(const BasicVmMap&) = default;
+    BasicVmMap(BasicVmMap&& other) noexcept { *this = std::move(other); }
+    BasicVmMap& operator=(BasicVmMap&& other) noexcept
+    {
+        if (this != &other) {
+            clear();
+            regions_.swap(other.regions_);
+            purgable_regions_ = std::exchange(other.purgable_regions_, 0);
+            other.invalidate_cache();
+        }
+        return *this;
+    }
+
     struct MappingRegion {
         Address address { };
         std::uint64_t end { };
@@ -105,7 +121,7 @@ private:
     void invalidate_cache() const noexcept
     {
         valid_summaries_ = 0;
-        recent_summary_ = {};
+        recent_count_ = 0;
     }
     // Index by the requested page, not the region base. Real maps contain
     // large aligned ranges, so mix page strides into the top six bits.
@@ -117,7 +133,16 @@ private:
     {
         const auto index = summary_index(address);
         valid_summaries_ |= std::uint64_t { 1 } << index;
-        summary_cache_[index] = recent_summary_ = summary;
+        summary_cache_[index] = summary;
+        remember(summary);
+    }
+    void remember(const RegionSummary& summary) const noexcept
+    {
+        if (recent_count_ < recent_.size())
+            ++recent_count_;
+        for (auto i = recent_count_ - 1; i > 0; --i)
+            recent_[i] = recent_[i - 1];
+        recent_[0] = summary;
     }
 
     std::map<Address, Region> regions_;
@@ -128,16 +153,22 @@ private:
             return address >= region.address && address < region.end;
         };
         // The last interval also covers sequential reads crossing pages.
-        if (contains(recent_summary_))
-            return &recent_summary_;
+        for (std::size_t i = 0; i < recent_count_; ++i) {
+            if (contains(recent_[i])) {
+                if (i)
+                    std::swap(recent_[0], recent_[i]);
+                return &recent_[0];
+            }
+        }
         const auto index = summary_index(address);
         if (!(valid_summaries_ & (std::uint64_t { 1 } << index)) ||
             !contains(summary_cache_[index]))
             return nullptr;
-        recent_summary_ = summary_cache_[index];
-        return &recent_summary_;
+        remember(summary_cache_[index]);
+        return &recent_[0];
     }
-    mutable RegionSummary recent_summary_ {};
+    mutable std::array<RegionSummary, 8> recent_ {};
+    mutable std::size_t recent_count_ {};
     mutable std::uint64_t valid_summaries_ {};
     mutable std::array<RegionSummary, 64> summary_cache_ {};
 };

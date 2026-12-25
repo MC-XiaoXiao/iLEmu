@@ -50,7 +50,7 @@ target_compile_definitions(ilemu_arm64_keybag_state_check PRIVATE
     "ILEMU_KEYBAG_VOLUME=\"${CMAKE_CURRENT_BINARY_DIR}/arm64_keybag_volume\"")
 
 add_executable(ilemu_display_vsync_check display_vsync.cpp)
-target_link_libraries(ilemu_display_vsync_check PRIVATE iLEmu::kernel)
+target_link_libraries(ilemu_display_vsync_check PRIVATE iLEmu::kernel iLEmu::app_sdl)
 
 add_executable(ilemu_arm64_mach_importance_check arm64_mach_importance.cpp)
 target_link_libraries(ilemu_arm64_mach_importance_check PRIVATE iLEmu::kernel)

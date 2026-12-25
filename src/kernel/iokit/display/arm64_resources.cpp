@@ -942,38 +942,55 @@ try
     }
     const auto geometry = display_.geometry();
     std::vector<std::uint32_t> pixels;
+    DisplayFrame::SharedPixels shared;
+    const bool single = std::ranges::count_if(layers,
+        [](const auto& layer) { return bool(layer.surface); }) == 1;
     for (const auto& layer : layers) {
         if (!layer.surface)
             continue;
         // A full deferred publication already owns the exact CPU-oriented
         // pixels. Pin *before* consulting its generation: an outstanding GPU
-        // draw has not changed the CPU version yet. Give the compositor its
-        // own mutable copy (it may replace alpha or move the whole layer).
-        std::optional<std::vector<std::uint32_t>> source;
+        // draw has not changed the CPU version yet.
+        std::shared_ptr<const DisplayFrame> frame;
         if (auto* gate = SurfaceStore::shared_page_publication_gate(*layer.surface)) {
             auto pin = gate->cpu_access();
             if (!pin)
                 return abi::ipc_error;
             const auto* tracker = SurfaceStore::shared_page_tracker(*layer.surface);
             if (const auto generation = tracker->generation()) {
-                if (auto frame = SurfaceStore::find_published_argb_frame(*layer.surface, *generation))
-                    source.emplace(frame->pixels);
+                frame = SurfaceStore::find_published_argb_frame(*layer.surface, *generation);
             }
         }
-        if (!source)
-            source = SurfaceStore::read_shared_argb(*layer.surface);
+        const auto& backing = layer.surface->mapping.metadata;
+        if (frame) {
+            const FramebufferRectangle full { 0, 0, static_cast<float>(geometry.width),
+                static_cast<float>(geometry.height) };
+            if (single && backing.width == geometry.width && backing.height == geometry.height &&
+                layer.source == full && layer.destination == full &&
+                (!background || (background == 0xff000000U && framebuffer_opaque(frame->pixels)))) {
+                shared = { frame, &frame->pixels };
+                break;
+            }
+            blend_framebuffer_layer(pixels, geometry, frame->pixel_span(),
+                { backing.width, backing.height }, layer.source, layer.destination, background);
+            continue;
+        }
+        auto source = SurfaceStore::read_shared_argb(*layer.surface);
         if (!source)
             return abi::ipc_error;
-        const auto& backing = layer.surface->mapping.metadata;
         blend_framebuffer_layer(pixels, geometry, *source,
             { backing.width, backing.height }, layer.source, layer.destination,
             background);
+        recycle_pixel_buffer(std::move(*source));
     }
-    if (pixels.empty())
+    if (!shared && pixels.empty())
         pixels.assign(geometry.pixel_count(), background);
+    if (shared)
+        display_.replace_shared_pixels(std::move(shared), swap.pid);
+    else
+        display_.replace_pixels(std::move(pixels), swap.pid);
     layers_ = std::move(layers);
     background_argb_ = background;
-    display_.replace_pixels(std::move(pixels), swap.pid);
     display_.present(swap.pid);
     if (display_.powered_on())
         current_swap_token_ = swap.token;

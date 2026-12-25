@@ -1671,7 +1671,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
             const auto width = packet->frame.width;
             const auto height = packet->frame.height;
             if (surface) {
-                std::vector<std::uint32_t>().swap(packet->frame.pixels);
+                recycle_pixel_buffer(std::exchange(packet->frame.pixels, {}));
                 const auto api = renderer->program_target_api();
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==

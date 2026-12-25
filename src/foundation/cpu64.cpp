@@ -228,8 +228,13 @@ public:
         jit_.SetSP(state.sp);
         jit_.SetPC(state.pc);
         jit_.SetPstate(state.pstate);
-        jit_.SetFpcr(state.fpcr);
-        jit_.SetFpsr(state.fpsr);
+        // Only a completed export describes live JIT state. An exceptional
+        // exit must force a reload, including after a vector fallback.
+        if (!fp_exported_ || state.fpcr != live_fpcr_)
+            jit_.SetFpcr(state.fpcr);
+        if (!fp_exported_ || state.fpsr != live_fpsr_)
+            jit_.SetFpsr(state.fpsr);
+        fp_exported_ = false;
         translation_started_ = true;
 
         if (next_fetch_bypass_ && *next_fetch_bypass_ == canonical_pc(state.pc) &&
@@ -273,8 +278,9 @@ public:
         state.sp = jit_.GetSP();
         state.pc = jit_.GetPC();
         state.pstate = jit_.GetPstate();
-        state.fpcr = jit_.GetFpcr();
-        state.fpsr = jit_.GetFpsr();
+        state.fpcr = live_fpcr_ = jit_.GetFpcr();
+        state.fpsr = live_fpsr_ = jit_.GetFpsr();
+        fp_exported_ = true;
         if (result_.svc || result_.fault || result_.exception)
             clear_exclusive_state();
         return result_;
@@ -732,6 +738,8 @@ private:
     std::function<std::uint64_t()> counter_source_;
     std::uint64_t executable_generation_;
     bool translation_started_ {};
+    bool fp_exported_ {};
+    std::uint32_t live_fpcr_ {}, live_fpsr_ {};
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
     Cpu64RunResult result_;
     std::uint32_t sqrshl_instruction_ { };

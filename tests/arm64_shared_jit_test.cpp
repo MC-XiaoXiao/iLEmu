@@ -9,6 +9,8 @@
 #include "kernel/arm64_shared_region.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/vm_map.hpp"
+#include "foundation/vm_purgable.hpp"
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/backend/x64/a64_emit_x64.h>
@@ -68,6 +70,18 @@ void map_code(AddressSpace64& memory, bool different = false)
     words[61] = 0x14000001; // b +4, yield on cycle budget (SVC clears reservations)
     words[62] = 0xc8087c27; // stxr w8,x7,[x1]
     words[63] = svc8;
+    // Forty distinct BL sites wrap the A64 return stack. Pause at the
+    // innermost call so a test can invalidate a live return descriptor.
+    for (unsigned i = 0; i < 40; ++i) {
+        auto* code = words.data() + 256 + i * 5;
+        code[0] = 0xa9bf7bfd; // stp x29,x30,[sp,#-16]!
+        code[1] = 0x94000004; // bl next
+        code[2] = 0x91000400; // add x0,x0,#1
+        code[3] = 0xa8c17bfd; // ldp x29,x30,[sp],#16
+        code[4] = i ? 0xd65f03c0 : svc7;
+    }
+    words[456] = svc9;
+    words[457] = 0xd65f03c0;
     words.back() = 0xd503201f; // fall through to private page
 
     auto path = (std::filesystem::temp_directory_path() / "ilemu-slab-XXXXXX").string();
@@ -110,6 +124,150 @@ void run(Cpu64& cpu, std::uint64_t pc, unsigned svc)
     cpu.state().pc = pc;
     const auto result = cpu.run(100);
     assert(!result.fault && !result.exception && result.svc == svc);
+}
+
+void check_region_cache()
+{
+    VmMap64 map;
+    for (unsigned i = 0; i < 12; ++i)
+        map.map_or(base + i * 32 * page, base + (i * 32 + 16) * page, rw);
+    for (unsigned j = 0; j < 16; ++j)
+        for (unsigned i = 0; i < 8; ++i)
+            assert(map.region_summary_at(base + (i * 32 + j) * page)->permissions == rw);
+    const auto mid = base + page;
+    assert(map.protect(mid, mid + page, MemoryPermission::Read).error ==
+        VmMap64::ProtectionError::None);
+    assert(map.region_summary_at(mid)->permissions == MemoryPermission::Read);
+    map.map_or(mid, mid + page, MemoryPermission::Write);
+    assert(map.region_summary_at(mid)->permissions == rw);
+    assert(map.inherit(mid, mid + page, VmInheritance::Share));
+    assert(map.region_summary_at(mid)->end == mid + page);
+    assert(map.region_at_or_after(mid)->inheritance == VmInheritance::Share);
+    map.unmap(mid, mid + page);
+    assert(!map.region_summary_at(mid) && map.region_summary_at(base)->end == mid);
+    map.map_or(data, data + page, rw, {}, std::make_shared<VmPurgableObject>());
+    assert(map.region_summary_at(data)->purgable);
+    const auto empty = [](const VmMap64& source) {
+        assert(!source.region_count() && !source.has_purgable_regions());
+        assert(!source.region_summary_at(data) && !source.region_summary_at(base));
+        assert(!source.accessible(base, base + 1, MemoryPermission::Read));
+        assert(!source.overlaps(data, data + page));
+    };
+    VmMap64 moved(std::move(map));
+    empty(map);
+    assert(moved.has_purgable_regions() && moved.region_summary_at(data)->purgable);
+    map.map_or(app, app + page, rx);
+    assert(map.region_summary_at(app));
+    map = std::move(moved);
+    empty(moved);
+    assert(!map.region_summary_at(app) && map.region_summary_at(base));
+    auto* alias = &map;
+    map = std::move(*alias);
+    assert(map.has_purgable_regions() && map.region_summary_at(data)->purgable);
+    map.clear();
+    empty(map);
+}
+
+void check_range_reservation()
+{
+    using Ranges = Dynarmic::Backend::BlockRangeInformation<u64>;
+    for (unsigned reserve : { 0U, 49152U }) {
+        Ranges ranges(reserve);
+        const auto initial = ranges.DescriptorCapacity();
+        assert(initial >= reserve);
+        for (unsigned i = 0; i < 256; ++i) {
+            const auto pc = base + 4 * i;
+            ranges.AddRange(boost::icl::discrete_interval<u64>::closed(pc, pc + 3),
+                Dynarmic::IR::LocationDescriptor { pc });
+        }
+        assert(ranges.GetStats().descriptor_count == 256);
+        if (!reserve)
+            assert(ranges.DescriptorCapacity() > initial);
+        ranges.ClearCache();
+        assert(!ranges.GetStats().descriptor_count && !ranges.GetStats().range_count);
+        assert(ranges.DescriptorCapacity() == initial);
+    }
+}
+
+void check_wrapped_returns()
+{
+    AddressSpace64 memory;
+    map_code(memory);
+    assert(memory.map(data, page, rw));
+    auto cache = std::make_shared<SharedA64CodeCache>();
+    Cpu64 cpu(memory, arm64_counter_frequency, cache);
+    constexpr auto entry = base + 1024;
+    constexpr auto target = entry + 35 * 20 + 8;
+    for (unsigned pass = 0; pass < 5; ++pass) {
+        auto& state = cpu.state();
+        state.sp = data + page;
+        state.pc = entry;
+        state.x[0] = 0;
+        assert(cpu.run(1000).svc == 9 && state.sp == data + page - 40 * 16);
+        if (pass == 2)
+            cpu.clear_cache();
+        if (pass == 3) {
+            assert(cpu.set_instruction_fetch_override(target, svc8));
+            assert(cache->stats().excluded_pcs == 1);
+            assert(cpu.run(1000).svc == 8 && state.x[0] == 4 && state.pc == target + 4);
+            cpu.remove_instruction_fetch_override(target);
+        }
+        assert(cpu.run(1000).svc == 7 && state.x[0] == (pass == 3 ? 39 : 40));
+        assert(state.sp == data + page);
+    }
+}
+
+void check_deep_returns_and_fp()
+{
+    using State = Dynarmic::Backend::X64::A64JitState;
+    static_assert(State::RSBSize >= 24);
+    State state;
+    state.rsb_codeptrs.fill(1);
+    state.rsb_location_descriptors.fill(0);
+    state.ResetRSB();
+    for (unsigned i = 0; i < State::RSBSize; ++i)
+        assert(!state.rsb_codeptrs[i] && state.rsb_location_descriptors[i] == UINT64_MAX);
+
+    AddressSpace64 memory;
+    assert(memory.map(app, page, rw));
+    // Save each distinct link in a separate register, call the next
+    // function, count the return and restore the caller's link.
+    for (unsigned i = 0; i < 24; ++i) {
+        const auto pc = app + i * 20;
+        assert(memory.write32(pc, 0xaa1e03e0U | (i + 1))); // mov Xi,x30
+        assert(memory.write32(pc + 4, 0x94000004U)); // bl next
+        assert(memory.write32(pc + 8, 0x91000400U)); // add x0,x0,#1
+        assert(memory.write32(pc + 12, 0xaa0003feU | ((i + 1) << 16)));
+        assert(memory.write32(pc + 16, i ? 0xd65f03c0U : svc7));
+    }
+    assert(memory.write32(app + 480, 0xd65f03c0U));
+    assert(memory.write32(app + 484, 0x4e225c20U)); // sqrshl v0.16b,v1.16b,v2.16b
+    assert(memory.write32(app + 488, svc8));
+    assert(memory.protect(app, page, rx));
+    Cpu64 cpu(memory);
+    for (unsigned pass = 0; pass < 5; ++pass) {
+        if (pass == 3)
+            cpu.clear_cache();
+        cpu.state().pc = app;
+        cpu.state().x[0] = 0;
+        const auto result = cpu.run(1000);
+        assert(result.svc == 7 && cpu.state().x[0] == 24);
+    }
+    cpu.state().fpcr = 0x00400000;
+    cpu.state().fpsr = 1;
+    cpu.state().v[1][0] = 127;
+    cpu.state().v[2][0] = 1;
+    run(cpu, app + 484, 8);
+    assert(cpu.state().fpsr == 0x08000001 && cpu.state().fpcr == 0x00400000);
+    const auto saved = cpu.state();
+    cpu.state() = {};
+    for (unsigned i = 0; i < 3; ++i) {
+        run(cpu, app + 488, 8);
+        assert(!cpu.state().fpcr && !cpu.state().fpsr);
+    }
+    cpu.state() = saved;
+    run(cpu, app + 488, 8);
+    assert(cpu.state().fpsr == saved.fpsr && cpu.state().fpcr == saved.fpcr);
 }
 
 void check_vertex_packing()
@@ -434,6 +592,23 @@ void check_fast_terminal(Dynarmic::A64::UserCallbacks& callbacks)
         static_cast<void>(code.RunCode(&state, entry));
         assert(state.pc == base && lookup.calls == 1);
     }
+    // Prove hits above depth eight enter the saved target directly. A miss
+    // would call the lookup hook because every descriptor is distinct.
+    IR::Block pop { IR::LocationDescriptor { app + 8 } };
+    pop.SetEndLocation(IR::LocationDescriptor { app + 12 });
+    pop.SetTerminal(IR::Term::PopRSBHint {});
+    const auto pop_entry = emitter->Emit(pop).entrypoint;
+    state.rsb_ptr = 24;
+    for (unsigned i = 0; i < 24; ++i) {
+        state.rsb_location_descriptors[i] = base + 4 * (i + 1);
+        state.rsb_codeptrs[i] = reinterpret_cast<std::uintptr_t>(lookup.exit);
+    }
+    for (unsigned i = 24; i; --i) {
+        state.pc = base + 4 * i;
+        static_cast<void>(code.RunCode(&state, pop_entry));
+        assert(state.rsb_ptr == i - 1 && lookup.calls == 1);
+    }
+    state.ResetRSB();
     // These descriptor deltas collide in bits 4..19 but not 4..23.
     // CRC32C(0, 0x310f0 as u64) = 0x0f900007.
     const auto delta = code.HasHostFeature(HostFeature::SSE42) ? 0x310f0U : 0x100000U;
@@ -1210,6 +1385,10 @@ struct Arm64HostGlesSamplingCheck {
 int main()
 {
     ilemu::runtime_detail::Arm64HostGlesSamplingCheck::check_slice();
+    check_region_cache();
+    check_range_reservation();
+    check_wrapped_returns();
+    check_deep_returns_and_fp();
     check_vertex_packing();
     check_pending_slice_ticks();
     check_gate_translations();

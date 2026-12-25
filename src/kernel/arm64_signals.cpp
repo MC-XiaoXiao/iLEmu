@@ -509,6 +509,8 @@ void Arm64DarwinKernel::retire_thread_signals(std::uint32_t slot)
 void Arm64DarwinKernel::prepare_signal_delivery(Cpu64& cpu)
 {
     using namespace darwin::arm64_signal_context;
+    if (!signals_.pending(current_thread_slot_))
+        return;
     const auto caught = signals_.take_caught_signal(current_thread_slot_);
     if (!caught)
         return;

@@ -35,6 +35,7 @@ namespace ilemu {
 struct Arm64DarwinKernel::KqueueProbe {
     std::uint64_t mach_generation;
     bool timers_clean, reuse;
+    std::optional<std::size_t> changed {};
 };
 
 struct Arm64DarwinKernel::Kqueue {
@@ -132,6 +133,8 @@ struct Arm64DarwinKernel::Kqueue {
     bool may_have_timers {};
     bool may_watch_queues {};
     std::vector<Registration> registrations;
+    // A hint only. Erasure can shift indices, so verify both keys on every hit.
+    std::size_t last_change {};
     std::optional<darwin::kqueue::WireFormat> wire_format;
     std::uint32_t level { };
     std::uint64_t activation_generation { };
@@ -323,6 +326,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         return ReturnValue::failure(error::invalid_argument);
     kqueue.wire_format = format;
     auto& notes = kqueue.registrations;
+    // A single in-place edit cannot shift indices or change the timer minimum.
+    // Only specialize a complete negative scan with no dynamic descriptors.
+    std::optional<KqueueProbe> incremental;
+    if (changes.size() == 1 && capacity && kqueue.negative.dynamic_notes.empty() &&
+        (changes.front().filter == filter_mach_port || changes.front().filter == filter_user) &&
+        !(changes.front().flags & (event_add | event_delete | event_receipt)) &&
+        !kqueue.probe(*shared_state_, pid(), now, frequency)) {
+        incremental = KqueueProbe { shared_state_->mach_queue_generation_snapshot(), true, false };
+    }
     if (!changes.empty()) {
         invalidate_wait_summary();
         kqueue.negative.valid = false;
@@ -333,10 +345,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
         const auto ident = static_cast<std::uint32_t>(event.ident);
-        auto note = std::ranges::find_if(notes, [&](const auto& current) {
-            return current.ident == event.ident &&
-                   current.filter == event.filter;
-        });
+        const auto matches = [&](const auto& current) {
+            return current.ident == event.ident && current.filter == event.filter;
+        };
+        auto note = kqueue.last_change < notes.size() && matches(notes[kqueue.last_change])
+            ? notes.begin() + static_cast<std::ptrdiff_t>(kqueue.last_change)
+            : std::ranges::find_if(notes, matches);
         if ((flags & event_delete) != 0) {
             if (note == notes.end())
                 return error::no_entry;
@@ -527,6 +541,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                 break;
             }
         }
+        kqueue.last_change = static_cast<std::size_t>(note - notes.begin());
+        if (incremental)
+            incremental->changed = kqueue.last_change;
         if ((flags & event_disable) != 0) {
             note->enabled = false;
             note->activation.reset();
@@ -559,9 +576,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     }
     if (receipts != 0 || capacity == 0)
         return { .first = receipts };
-    const auto result =
-        collect_kevents(kqueue, args[3], capacity, now, frequency, false,
+    const auto result = [&] {
+        if (incremental && incremental->changed) {
+            KqueueScan scan;
+            return scan_kevents(kqueue, args[3], capacity, now, frequency, false,
+                current_thread_slot_, scan, *incremental);
+        }
+        return collect_kevents(kqueue, args[3], capacity, now, frequency, false,
             current_thread_slot_);
+    }();
     if (result.error != 0 || result.first != 0 || deadline == now)
         return result;
     invalidate_wait_summary();
@@ -620,10 +643,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     };
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
-    // Registration changes and deliveries always invalidate the whole scan.
-    auto [global_mach_gen, timers_clean, reuse] = probe;
+    // An in-place probe adds dependencies to the previous conservative set.
+    auto [global_mach_gen, timers_clean, reuse, changed] = probe;
     bool observe = negative.has_cacheable_notes && !reuse;
-    if (observe) {
+    if (observe && !changed) {
         invalidate_wait_summary();
         const auto deadline = negative.timer_deadline;
         negative.begin(*shared_state_, task, global_mach_gen);
@@ -636,10 +659,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
             : queue.registrations.begin() + static_cast<std::ptrdiff_t>(*cursor++);
     };
-    const auto advance = [&](auto note) { return reuse ? next_dynamic() : std::next(note); };
+    const auto advance = [&](auto note) {
+        if (changed)
+            return queue.registrations.end();
+        return reuse ? next_dynamic() : std::next(note);
+    };
     std::uint32_t count = 0;
-    for (auto note = reuse ? next_dynamic() : queue.registrations.begin();
-        note != queue.registrations.end() && count < capacity;) {
+    auto note = changed ? queue.registrations.begin() + static_cast<std::ptrdiff_t>(*changed)
+                        : reuse ? next_dynamic() : queue.registrations.begin();
+    while (note != queue.registrations.end() && count < capacity) {
         if (!note->enabled || (timers_clean && note->filter == filter_timer)) {
             note = advance(note);
             continue;
@@ -931,12 +959,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             continue;
         }
 
-        // Delivery may change readiness (including another Mach object)
-        // and erase/disable registrations. Resume the ordinary suffix walk.
+        // Dispatch without receive only disables this note. A cleared user
+        // trigger is also quiescent. Neither can activate a sibling. Keep
+        // observing the suffix, but never publish a truncated observation.
         invalidate_wait_summary();
-        negative.valid = false;
-        reuse = false;
-        observe = false;
+        const bool local = !peek && !(event.flags & event_one_shot) &&
+            ((note->filter == filter_user && (clear || (event.flags & event_dispatch))) ||
+             (note->filter == filter_mach_port && (event.flags & event_dispatch) &&
+                !(extended && (note->filter_flags & mach_message::option_receive))));
+        if (!local) {
+            negative.valid = false;
+            reuse = false;
+            observe = false;
+            changed.reset();
+        }
         const Kqueue::Activation activity { source_generation,
             note->watched_queue ? 0 : event.data, event.filter_flags, event.flags };
         if (note->activation != activity) {
@@ -955,6 +991,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto result = receive_kevent_mach_message_locked(ident,
                 note->extension[0], note->extension[1], note->filter_flags,
                 event.extension[1], senders);
+            // Even failed copyout can discard the last send right and
+            // enqueue a notification on a later (possibly nested) note.
+            const auto generation = shared_state_->mach_queue_generation_snapshot();
+            if (generation != global_mach_gen) {
+                global_mach_gen = generation;
+                scan = {};
+            }
             if (!result) {
                 ++note;
                 continue;
@@ -1003,9 +1046,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 note->clear_available = available;
             }
         }
-        ++note;
+        note = advance(note);
     }
-    if (observe && capacity != 0) {
+    if (observe && capacity != 0 && note == queue.registrations.end()) {
         if (!timers_clean && negative.timer_deadline) {
             // First counter tick whose floor-converted time reaches the
             // deadline. Saturation merely requests a last conservative scan.

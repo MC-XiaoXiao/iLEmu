@@ -678,8 +678,10 @@ namespace {
             if (targeted) {
                 targeted_tasks_.clear();
                 scan_all |= pending_task_wakes_->take(targeted_tasks_);
-                for (const auto pid : targeted_tasks_)
-                    ready_tasks_.push_back({ pid, Arm64WakeMask::All });
+                if (!scan_all) {
+                    for (const auto pid : targeted_tasks_)
+                        ready_tasks_.push_back({ pid, Arm64WakeMask::All });
+                }
             }
             // A handoff and the queue mutation that caused it can use one
             // lock acquisition. Snapshot before any task can publish again.
@@ -1597,7 +1599,11 @@ namespace {
                 waiter, graphics_changed,
                 [&] { return scheduler_.preemption_for(slice.thread, slice.processor,
                     progress.continued_lanes, &equal_peer) != XnuPreemption::None; },
-                [&] { return check_time && std::chrono::steady_clock::now() >= local_deadline; });
+                [&] {
+                    // round_start is already a lower bound for this sample.
+                    return check_time && (round_start >= local_deadline ||
+                        std::chrono::steady_clock::now() >= local_deadline);
+                });
             if (reason == Arm64GuardExit::None)
                 return true;
             if (auto* detail = arm64_perf_detail) {

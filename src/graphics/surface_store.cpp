@@ -815,7 +815,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
     const auto rows_per_copy = native_bgra &&
         std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
         ? metadata.height : 1U;
-    std::vector<std::uint32_t> pixels(
+    auto pixels = acquire_pixel_buffer(
         std::size_t { metadata.width } * metadata.height);
     std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { metadata.width } * 4U);
     std::shared_lock<std::shared_mutex> page_lock;
