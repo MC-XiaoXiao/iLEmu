@@ -277,7 +277,7 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     registry.replay_register_calls(cpu, 1, 1);
     assert(seen.back() == 77 && cpu.registers() == registers);
     // Exercise the last guarded slot and promote its matrix ABI with it.
-    static_assert(batch.capacity == 32);
+    static_assert(execution::RegisterCallBatch::capacity == 32);
     std::swap(batch.entries[0], batch.entries[30]);
     std::swap(batch.stack_words[0], batch.stack_words[30]);
     batch.calls[0].index = 30;
