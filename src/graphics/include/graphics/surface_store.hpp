@@ -260,7 +260,8 @@ public:
         const SharedPages& surface, std::uint64_t generation);
     [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
         std::vector<std::uint32_t>&& pixels, const HostRectangle& area,
-        const SurfacePublicationGate::Publication& authority);
+        const SurfacePublicationGate::Publication& authority,
+        std::optional<FramebufferCoverage> coverage = {});
     [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         const SurfacePublicationGate::Publication& authority);
@@ -356,7 +357,8 @@ private:
     static std::optional<std::vector<std::uint32_t>> gather_argb(const SharedPages& surface);
     [[nodiscard]] static bool publish_deferred_argb_impl(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
-        const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned);
+        const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned,
+        std::optional<FramebufferCoverage> coverage = {});
     [[nodiscard]] static bool write_shared_argb_impl(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         std::span<std::uint64_t> expected_generations, ArgbSource source,

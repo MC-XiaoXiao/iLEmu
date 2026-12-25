@@ -2,6 +2,7 @@
 #pragma once
 #include "egl_program_target.hpp"
 #include "fd_program_target.hpp"
+#include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <optional>
 namespace ilemu {
@@ -32,6 +33,7 @@ public:
     }
 
 private:
+    EGLContext context_ { eglGetCurrentContext() };
     GLuint texture_, memory_ { };
     std::shared_ptr<FdProgramTarget> input_;
     bool reusable_ {}, pin_selected_ {};

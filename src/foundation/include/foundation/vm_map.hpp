@@ -122,7 +122,8 @@ private:
     void invalidate_cache() const noexcept
     {
         valid_summaries_.reset();
-        last_region_ = {};
+        recent_regions_ = {};
+        recent_next_ = 0;
     }
     // Index by the requested page, not the region base. Real maps contain
     // large aligned ranges, so mix page strides into the top eight bits.
@@ -135,7 +136,7 @@ private:
         const auto index = summary_index(address);
         valid_summaries_.set(index);
         summary_cache_[index] = summary;
-        last_region_ = summary;
+        recent_regions_[recent_next_++ % recent_regions_.size()] = summary;
     }
 
     std::map<Address, Region> regions_;
@@ -145,16 +146,18 @@ private:
         const auto contains = [address](const RegionSummary& region) {
             return address >= region.address && address < region.end;
         };
-        // The last interval also covers sequential reads crossing pages.
-        if (contains(last_region_))
-            return &last_region_;
+        for (const auto& region : recent_regions_)
+            if (contains(region))
+                return &region;
         const auto index = summary_index(address);
         if (!valid_summaries_[index] || !contains(summary_cache_[index]))
             return nullptr;
-        last_region_ = summary_cache_[index];
-        return &last_region_;
+        auto& slot = recent_regions_[recent_next_++ % recent_regions_.size()];
+        slot = summary_cache_[index];
+        return &slot;
     }
-    mutable RegionSummary last_region_ {};
+    mutable std::array<RegionSummary, 4> recent_regions_ {};
+    mutable std::size_t recent_next_ {};
     mutable std::bitset<256> valid_summaries_;
     mutable std::array<RegionSummary, 256> summary_cache_ {};
 };

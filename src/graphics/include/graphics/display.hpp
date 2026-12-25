@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "foundation/display_geometry.hpp"
+#include "graphics/framebuffer_composition.hpp"
 
 namespace ilemu {
 
@@ -70,6 +71,8 @@ struct DisplayFrame {
     // Host-endian 0xAARRGGBB pixels. Backends perform any required upload
     // format conversion without exposing it to the guest graphics HLE.
     std::vector<std::uint32_t> pixels;
+    // Set only on the final, owned deferred readback until the drain consumes it.
+    std::optional<FramebufferCoverage> coverage;
     SharedPixels shared_pixels;
     [[nodiscard]] std::span<const std::uint32_t> pixel_span() const noexcept
     {

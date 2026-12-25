@@ -319,6 +319,7 @@ namespace {
             return std::nullopt;
 
         std::vector<std::byte> source;
+        std::size_t batch_rows = 1;
         if constexpr (legacy) {
             auto contents = pixel_bytes(memory, unpack_buffer, static_cast<Address>(start),
                 static_cast<std::size_t>(total));
@@ -326,27 +327,73 @@ namespace {
                 return std::nullopt;
             source = std::move(*contents);
         } else {
-            // A client's padding or skipped columns need not be resident.
-            source.resize(static_cast<std::size_t>(row_bytes));
+            // Padding and skipped columns need not be resident.
+            if (stride == row_bytes) {
+                if (format == gles_abi::bgra_apple && type == gles_abi::unsigned_byte &&
+                    !raw && std::endian::native == std::endian::little) {
+                    if (!memory.copy_out(start, std::as_writable_bytes(std::span { result })))
+                        return std::nullopt;
+                    return result;
+                }
+                batch_rows = std::min<std::size_t>(height,
+                    std::max<std::size_t>(1, 65536 / row_bytes));
+            }
+            source.resize(batch_rows * row_bytes);
         }
-        for (std::uint32_t y = 0; y < height; ++y) {
-            const auto offset = static_cast<std::size_t>(y * stride);
-            std::span<const std::byte> row { source };
+        for (std::size_t y = 0; y < height; y += batch_rows) {
+            const auto rows = std::min<std::size_t>(batch_rows, height - y);
+            auto input = std::span { source }.first(rows * row_bytes);
             if constexpr (legacy) {
-                row = row.subspan(offset, static_cast<std::size_t>(row_bytes));
-            } else if (!memory.copy_out(start + offset, source)) {
+                input = std::span { source }.subspan(y * stride, row_bytes);
+            } else if (!memory.copy_out(start + y * stride, input)) {
                 return std::nullopt;
             }
             if (raw)
-                std::copy(row.begin(), row.end(), raw->data() + row_bytes * y);
-            for (std::uint32_t x = 0; x < width; ++x) {
-                const auto pixel = decode_pixel(row.subspan(
-                    std::size_t { x } * layout->bytes_per_pixel, layout->bytes_per_pixel),
-                    format, type);
-                // The ES2 shader samples zero RGB from alpha-only storage.
-                // Keep the legacy fixed-function mask's white RGB expansion.
-                result[std::size_t { y } * width + x] =
-                    !legacy && format == gles_abi::alpha ? pixel & 0xff000000U : pixel;
+                std::copy(input.begin(), input.end(), raw->data() + row_bytes * y);
+            auto* out = result.data() + y * width;
+            const auto count = rows * width;
+            if (type == gles_abi::unsigned_byte) {
+                const auto decode = [&](unsigned components, auto unpack_pixel) {
+                    const auto* data = reinterpret_cast<const unsigned char*>(input.data());
+                    for (std::size_t i = 0; i < count; ++i)
+                        out[i] = unpack_pixel(data + components * i);
+                };
+                using namespace gles_abi;
+                switch (format) {
+                case bgra_apple:
+                    decode(4, [](auto p) {
+                        return (unsigned(p[3]) << 24) | (unsigned(p[2]) << 16) | (unsigned(p[1]) << 8) | p[0];
+                    });
+                    continue;
+                case rgba:
+                    decode(4, [](auto p) {
+                        return (unsigned(p[3]) << 24) | (unsigned(p[0]) << 16) | (unsigned(p[1]) << 8) | p[2];
+                    });
+                    continue;
+                case rgb:
+                    decode(3, [](auto p) {
+                        return 0xff000000U | (unsigned(p[0]) << 16) | (unsigned(p[1]) << 8) | p[2];
+                    });
+                    continue;
+                case alpha:
+                    decode(1, [](auto p) {
+                        return (unsigned(p[0]) << 24) | (legacy ? 0xffffffU : 0U);
+                    });
+                    continue;
+                case luminance:
+                    decode(1, [](auto p) { return 0xff000000U | p[0] * 0x10101U; });
+                    continue;
+                case luminance_alpha:
+                    decode(2, [](auto p) {
+                        return (unsigned(p[1]) << 24) | p[0] * 0x10101U;
+                    });
+                    continue;
+                }
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto pixel = decode_pixel(input.subspan(
+                    i * layout->bytes_per_pixel, layout->bytes_per_pixel), format, type);
+                out[i] = !legacy && format == gles_abi::alpha ? pixel & 0xff000000U : pixel;
             }
         }
         return result;

@@ -89,8 +89,11 @@ inline bool drain_lazy_shared_draw(std::uint64_t sequence, std::uint64_t failed_
     const auto& area = ticket->value;
     if (area.width == 0 && area.height == 0 && ticket->completion->frame.pixels.empty())
         return true;
-    if (!SurfaceStore::publish_deferred_shared_argb(shared, std::move(ticket->completion->frame.pixels),
-            area, authority))
+    auto& frame = ticket->completion->frame;
+    const auto coverage = frame.width == area.width && frame.height == area.height
+        ? frame.coverage : std::nullopt;
+    if (!SurfaceStore::publish_deferred_shared_argb(shared, std::move(frame.pixels),
+            area, authority, coverage))
         return false;
     if (published_sequence)
         *published_sequence = sequence;

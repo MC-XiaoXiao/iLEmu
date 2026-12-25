@@ -120,6 +120,7 @@ public:
         std::shared_ptr<const std::vector<std::uint32_t>> immutable_;
     };
     struct Sampler {
+        bool operator==(const Sampler&) const = default;
         std::uint32_t min_filter { gles_abi::nearest_mipmap_linear };
         std::uint32_t mag_filter { gles_abi::linear };
         std::uint32_t wrap_s { gles_abi::repeat }, wrap_t { gles_abi::repeat },
@@ -131,6 +132,7 @@ public:
         [[nodiscard]] std::optional<double> get(std::uint32_t parameter) const;
     };
     struct TextureParameters : Sampler {
+        bool operator==(const TextureParameters&) const = default;
         // Rectangle defaults differ from 2D for exactly these three fields.
         // Explicitly setting a 2D default must still override a rectangle default.
         bool min_filter_set { }, wrap_s_set { }, wrap_t_set { };

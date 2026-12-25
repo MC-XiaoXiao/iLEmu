@@ -145,8 +145,9 @@ EglFdProgramTarget::EglFdProgramTarget(
 }
 EglFdProgramTarget::~EglFdProgramTarget()
 {
-    functions().glDeleteMemoryObjectsEXT(
-        1, &memory_);
+    // Snapshot teardown may follow a failed consumer context restore.
+    if (eglGetCurrentContext() == context_)
+        functions().glDeleteMemoryObjectsEXT(1, &memory_);
 }
 std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
     const GlesRenderer& renderer, const HostSurface& surface)

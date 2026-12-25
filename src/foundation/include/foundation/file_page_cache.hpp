@@ -894,6 +894,7 @@ private:
         std::shared_ptr<GuestPageBacking> page;
         std::weak_ptr<GuestPageBacking> backing;
         PageList::iterator position;
+        std::size_t path_index {};
     };
 
     struct MutablePageKey {
@@ -926,7 +927,9 @@ private:
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
+    void erase_indexed_page_locked(PageList::value_type entry);
     std::unordered_map<Key, PageRecord, KeyHash> pages_;
+    std::unordered_map<std::string, std::vector<PageList::value_type>> pages_by_path_;
     PageList lru_;
     // Eviction drops only our strong reference. A live mapping can still
     // supply the original physical page for this exact generation.

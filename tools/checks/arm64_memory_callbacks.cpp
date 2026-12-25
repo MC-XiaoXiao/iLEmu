@@ -3,6 +3,7 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include "foundation/dyld_shared_cache.hpp"
+#include "foundation/file_page_cache.hpp"
 #include "foundation/memory_routine_hle64.hpp"
 #include <random>
 #include "foundation/userland_hle64.hpp"
@@ -397,6 +398,8 @@ void check_platform_routines(const char* path)
             initial.sp = stack;
             initial.pc = functions.back();
             initial.pstate = static_cast<std::uint32_t>(random()) & 0xf0000000;
+            const bool check_naive = trial == 2 && (n <= 4 || n == 32 || n == 64 || n == 128);
+            auto sibling = check_naive ? memory.clone() : nullptr;
             real.state() = cpu.state() = initial;
             require(real.run(1000000).svc == 1 && cpu.run(8).svc == registry.call_svc &&
                     registry.try_dispatch_leaf(registry.call_svc), "execute multiply differential");
@@ -408,6 +411,47 @@ void check_platform_routines(const char* path)
                     memory.copy_out(base, std::as_writable_bytes(std::span(actual))) &&
                     reference->copy_out(base, std::as_writable_bytes(std::span(expected))) &&
                     expected == actual, "multiply register or memory differential");
+            if (sibling) {
+                require(sibling->copy_out(base, std::as_writable_bytes(std::span(expected))) &&
+                        expected == words, "multiply changed a COW sibling");
+                auto regs = initial.x;
+                auto flags = initial.pstate;
+                if (n) {
+                    const auto dst = (regs[1] - base) / 8;
+                    const auto a = (regs[2] - base) / 8, b = (regs[3] - base) / 8;
+                    std::fill_n(expected.begin() + dst, 2 * n, 0);
+                    // Add each partial product separately, propagating carries
+                    // through the remaining words before the next pair.
+                    for (unsigned j = 0; j < n; ++j) {
+                        for (unsigned i = 0; i < n; ++i) {
+                            if (i == n - 1 && j == n - 1) {
+                                regs[7] = expected[dst + 2 * n - 2];
+                                if (n > 1)
+                                    regs[13] = expected[dst + 2 * n - 1];
+                            }
+                            auto add = __uint128_t(words[a + i]) * words[b + j];
+                            for (auto k = dst + i + j; add; ++k) {
+                                add += expected[k];
+                                expected[k] = static_cast<std::uint64_t>(add);
+                                add >>= 64;
+                            }
+                        }
+                    }
+                    regs[4] = expected[dst + 2 * n - 2];
+                    regs[5] = expected[dst + 2 * n - 1];
+                    regs[6] = words[b + n - 1];
+                    if (n > 1) {
+                        regs[11] = regs[1] + 16 * (n - 1);
+                        regs[1] += 8 * (n - 1);
+                        regs[8] = regs[9] = n;
+                        regs[10] = 0;
+                        regs[12] = regs[2] + 8 * (n - 1);
+                        flags = 0x60000000;
+                    }
+                }
+                require(expected == actual && result.x == regs && result.pstate == flags &&
+                        result.pc == ret, "naive multiply or return state mismatch");
+            }
         }
     }
     auto& mul = cpu.state();
@@ -592,9 +636,55 @@ void check_platform_routines(const char* path)
         "changed identity accepted or restored code failed revalidation");
 }
 
+void check_file_page_paths()
+{
+    struct File {
+        std::string path = (std::filesystem::temp_directory_path() / "ilemu-pages-XXXXXX").string();
+        int fd = mkstemp(path.data());
+        ~File() { close(fd); unlink(path.c_str()); }
+    } target, sibling;
+    constexpr auto size = 4 * page_size;
+    require(target.fd >= 0 && sibling.fd >= 0 && !ftruncate(target.fd, size) &&
+            !ftruncate(sibling.fd, size), "initialize page cache files");
+    FilePageCache cache({ .maximum_pages = 2 });
+    const auto other = cache.load_pages(sibling.path, 0, size);
+    require(other.has_value(), "populate sibling cache");
+    for (unsigned round = 0; round < 12; ++round) {
+        const auto mapping = cache.open_mapping(target.path, 0, size);
+        require(mapping.has_value(), "open target cache mapping");
+        const auto old = cache.load_pages(target.path, 0, size);
+        require(old && cache.page_count() == 2, "populate weak and resident pages");
+        require(!ftruncate(target.fd, size + round + 1) &&
+                cache.open_mapping(target.path, 0, size) && cache.page_count() == 0,
+            "generation change left target LRU entries");
+        for (unsigned i = 0; i < 4; ++i)
+            require(cache.load_page(*mapping, i * page_size, page_size) != (*old)[i],
+                "old target generation survived path erasure");
+        require(cache.load_pages(sibling.path, 0, size) == other,
+            "path erasure removed a live sibling");
+    }
+}
+
 void check_vm_map_summary_cache()
 {
     VmMap64 map;
+    constexpr auto span = 16 * page_size;
+    for (unsigned i = 0; i < 4; ++i)
+        map.map_or(base + i * span, base + (i + 1) * span, i % 2 ? writable : read_only);
+    for (unsigned j = 0; j < 16; ++j) {
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto address = base + i * span + ((j * 7) % 16) * page_size;
+            const auto region = map.region_summary_at(address);
+            require(region && region->address == base + i * span &&
+                    map.accessible(address, address + 1, writable) == bool(i % 2) &&
+                    map.overlaps(address, address + 1, MemoryPermission::Write) == bool(i % 2),
+                "interleaved VM interval mismatch");
+        }
+    }
+    require(map.accessible(base, base + 4 * span, read_only) &&
+            !map.accessible(base, base + 4 * span, writable) &&
+            map.overlaps(base, base + 4 * span, MemoryPermission::Write), "multi-region VM access");
+    map.clear();
     map.map_or(base, base + 2 * page_size, writable);
     require(map.region_summary_at(base + 8).has_value(), "summary cache initial lookup");
     require(map.accessible(base + 8, base + 32, MemoryPermission::Write), "summary cache accessible");
@@ -1518,6 +1608,7 @@ int main(int argc, char** argv)
         check_platform_routines(cache);
         std::cout << "N51 platform memory routine differentials passed\n";
     }
+    check_file_page_paths();
     check_vm_map_summary_cache();
     check_retained_pte_invalidation();
     check_retained_pte_native_read();

@@ -1884,7 +1884,8 @@ bool GuestPageBacking::verified_code(
 
 void GuestPageBacking::invalidate_verified_code() noexcept
 {
-    verified_code_range_.store(0, std::memory_order_release);
+    if (verified_code_range_.load(std::memory_order_relaxed))
+        verified_code_range_.store(0, std::memory_order_release);
 }
 
 GuestPageBytes GuestPageBacking::copy_bytes() const
@@ -2163,14 +2164,28 @@ void FilePageCache::erase_path_locked(const std::string& path)
         identity != identities_.end()) {
         erase_identity_locked(identity);
     }
-    for (auto page = pages_.begin(); page != pages_.end();) {
-        if (page->first.path != path) {
-            ++page;
-            continue;
-        }
+    const auto found = pages_by_path_.find(path);
+    if (found == pages_by_path_.end())
+        return;
+    for (auto* page : found->second) {
         (page->second.page ? lru_ : evicted_).erase(page->second.position);
-        page = pages_.erase(page);
+        pages_.erase(page->first);
     }
+    pages_by_path_.erase(found);
+}
+
+// Caller has unlinked the list node. Hash-table rehash preserves entry pointers.
+void FilePageCache::erase_indexed_page_locked(PageList::value_type entry)
+{
+    const auto found = pages_by_path_.find(entry->first.path);
+    auto& group = found->second;
+    const auto index = entry->second.path_index;
+    group[index] = group.back();
+    group[index]->second.path_index = index;
+    group.pop_back();
+    if (group.empty())
+        pages_by_path_.erase(found);
+    pages_.erase(entry->first);
 }
 
 void FilePageCache::evict_locked()
@@ -2185,7 +2200,7 @@ void FilePageCache::evict_locked()
             auto* entry = evicted_.front();
             if (entry->second.backing.expired()) {
                 evicted_.pop_front();
-                pages_.erase(entry->first);
+                erase_indexed_page_locked(entry);
             } else {
                 evicted_.splice(evicted_.end(), evicted_, evicted_.begin());
             }
@@ -2195,7 +2210,7 @@ void FilePageCache::evict_locked()
         victim->second.page.reset();
         if (victim->second.backing.expired()) {
             lru_.pop_front();
-            pages_.erase(victim->first);
+            erase_indexed_page_locked(victim);
         } else {
             evicted_.splice(evicted_.end(), lru_, lru_.begin());
         }
@@ -2224,7 +2239,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
         record.page = record.backing.lock();
         if (!record.page) {
             evicted_.erase(record.position);
-            pages_.erase(cached);
+            erase_indexed_page_locked(&*cached);
             return {};
         }
         lru_.splice(lru_.end(), evicted_, record.position);
@@ -2250,19 +2265,32 @@ void FilePageCache::insert_page_locked(const Key& key,
     page->reflects_file_writes_ = !key.immutable_snapshot;
     const auto entry = pages_.try_emplace(key).first;
     auto& record = entry->second;
+    auto group = pages_by_path_.end();
+    record.position = lru_.end();
     try {
+        group = pages_by_path_.try_emplace(key.path).first;
+        record.path_index = group->second.size();
+        group->second.push_back(&*entry);
         record.position = lru_.insert(lru_.end(), &*entry);
+        if (page->reflects_file_writes()) {
+            mutable_pages_.emplace(MutablePageKey { key.generation.device,
+                                       key.generation.inode, key.file_offset }, page);
+            ++mutable_page_insertions_since_prune_;
+        }
     } catch (...) {
+        if (record.position != lru_.end())
+            lru_.erase(record.position);
+        if (group != pages_by_path_.end()) {
+            if (group->second.size() > record.path_index)
+                group->second.pop_back();
+            if (group->second.empty())
+                pages_by_path_.erase(group);
+        }
         pages_.erase(entry);
         throw;
     }
     record.page = page;
     record.backing = page;
-    if (page->reflects_file_writes()) {
-        mutable_pages_.emplace(MutablePageKey { key.generation.device,
-                                   key.generation.inode, key.file_offset }, page);
-        ++mutable_page_insertions_since_prune_;
-    }
 }
 
 void FilePageCache::maintain_pages_locked()

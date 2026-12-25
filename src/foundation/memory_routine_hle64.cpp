@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/memory_routine_hle64.hpp"
 
+#include <cstring>
+
 #include "foundation/address_space64.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/dyld_shared_cache.hpp"
@@ -117,45 +119,88 @@ struct Arm64MultiplyLeaf {
         const auto& x = state.x;
         const auto n = x[0], dst = x[1], a = x[2], b = x[3];
         constexpr std::size_t limit = 128;
-        if (n > limit || !code.verify(memory, size, digest))
+        if (n > limit)
             return Result::Declined;
+        auto lock = memory.lock_mappings();
+        auto shared = memory.lock_shared_pages();
+        if (code.generation != memory.executable_generation_locked() || !code.verified) {
+            // Release in reverse order while the facade still pins the map.
+            shared = {};
+            lock.vfork = {};
+            lock.facade.unlock();
+            if (!code.verify(memory, size, digest))
+                return Result::Declined;
+            lock = memory.lock_mappings();
+            shared = memory.lock_shared_pages();
+            if (code.generation != memory.executable_generation_locked())
+                return Result::Declined;
+        }
         if (!n) {
             state.pc = x[30];
             return Result::Completed;
         }
-        const auto lock = memory.lock_mappings();
-        const auto shared = memory.lock_shared_pages();
-        // Only private resident RAM can be staged without observing a gate,
-        // a file fault or a writable alias. Validate every page before writing.
-        const auto plain = [&](std::uint64_t address, std::size_t bytes, bool output) {
-            if (address > AddressSpace64::user_address_end - bytes ||
-                !memory.accessible_locked(address, bytes, MemoryPermission::Read) ||
-                (output && (!memory.accessible_locked(address, bytes, MemoryPermission::Write) ||
-                    memory.mappings_->map.overlaps(address, address + bytes, MemoryPermission::Execute))))
+        constexpr auto page_size = AddressSpace64::page_size;
+        static_assert(16 * limit <= page_size);
+        using Pages = std::array<AddressSpace64::Page*, 2>;
+        auto& mappings = *memory.mappings_;
+        // Resolve all private resident RAM under the map lease before any COW.
+        const auto plain = [&](std::uint64_t address, std::size_t bytes, bool output, Pages& pages) {
+            if (address > AddressSpace64::user_address_end - bytes)
                 return false;
-            constexpr auto page = AddressSpace64::page_size;
-            for (auto base = address & ~(page - 1); base < address + bytes; base += page) {
+            const auto access = output ? MemoryPermission::Read | MemoryPermission::Write
+                                       : MemoryPermission::Read;
+            const auto end = address + bytes;
+            const auto summary = mappings.map.region_summary_at(address);
+            if (!summary || !has_permission(summary->permissions, access) ||
+                has_permission(summary->permissions, MemoryPermission::Execute))
+                return false;
+            if (end > summary->end && (!memory.accessible_locked(address, bytes, access) ||
+                    mappings.map.overlaps(address, end, MemoryPermission::Execute)))
+                return false;
+            unsigned index = 0;
+            for (auto base = address & ~(page_size - 1); base < end; base += page_size) {
                 if (memory.shared_pages_locked(base))
                     return false;
-                const auto it = memory.mappings_->pages.find(base);
-                if (it == memory.mappings_->pages.end() || it->second.may_have_external_writers() ||
-                    it->second.backing->file_backed() || it->second.backing->surface_publication_gate())
+                const auto it = mappings.local_page_lower_bound(base);
+                if (it == mappings.pages.end() || it->first != base ||
+                    it->second.may_have_external_writers() || it->second.backing->file_backed() ||
+                    it->second.backing->surface_publication_gate())
                     return false;
+                pages[index++] = &it->second;
             }
             return true;
         };
-        if (memory.executable_generation_locked() != code.generation ||
-            !plain(dst, 16 * n, true) || !plain(a, 8 * n, false) || !plain(b, 8 * n, false) ||
+        Pages out, left, right;
+        if (!plain(dst, 16 * n, true, out) || !plain(a, 8 * n, false, left) ||
+            !plain(b, 8 * n, false, right) ||
             (dst < a + 8 * n && a < dst + 16 * n) || (dst < b + 8 * n && b < dst + 16 * n))
             return Result::Declined;
         std::array<std::uint64_t, limit> lhs, rhs;
-        std::array<std::uint64_t, 2 * limit> product {};
-        if (!memory.read_locked(a, std::as_writable_bytes(std::span(lhs).first(n))) ||
-            !memory.read_locked(b, std::as_writable_bytes(std::span(rhs).first(n))))
-            return Result::Declined;
+        std::array<std::uint64_t, 2 * limit> product;
+        const auto read = [&](const Pages& pages, std::uint64_t address, auto& words) {
+            const auto offset = address & (page_size - 1);
+            const auto first = std::min(page_size - offset, 8 * n);
+            auto* data = reinterpret_cast<std::byte*>(words.data());
+            std::memcpy(data, pages[0]->backing->bytes.data() + offset, first);
+            if (first < 8 * n)
+                std::memcpy(data + first, pages[1]->backing->bytes.data(), 8 * n - first);
+        };
+        read(left, a, lhs);
+        read(right, b, rhs);
+        // Each full row initializes its own new high limb. Only the last
+        // (short) row needs to add its carry to an existing limb.
+        if (n > 1) {
+            std::uint64_t carry = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto sum = __uint128_t(lhs[i]) * rhs[0] + carry;
+                product[i] = static_cast<std::uint64_t>(sum);
+                carry = static_cast<std::uint64_t>(sum >> 64);
+            }
+            product[n] = carry;
+        }
         // Stop before the last partial product. Its two addends are still
         // visible in x7 and x13 at RET, including any carry from below.
-        for (std::size_t j = 0; j < n; ++j) {
+        for (std::size_t j = 1; j < n; ++j) {
             std::uint64_t carry = 0;
             const auto count = j + 1 == n ? n - 1 : n;
             for (std::size_t i = 0; i < count; ++i) {
@@ -163,17 +208,35 @@ struct Arm64MultiplyLeaf {
                 product[i + j] = static_cast<std::uint64_t>(sum);
                 carry = static_cast<std::uint64_t>(sum >> 64);
             }
-            const auto sum = __uint128_t(product[j + count]) + carry;
-            product[j + count] = static_cast<std::uint64_t>(sum);
-            if (j + 1 == n)
+            if (j + 1 < n) {
+                product[j + n] = carry;
+            } else {
+                const auto sum = __uint128_t(product[2 * n - 2]) + carry;
+                product[2 * n - 2] = static_cast<std::uint64_t>(sum);
                 product[2 * n - 1] = static_cast<std::uint64_t>(sum >> 64);
+            }
         }
-        const auto low = product[2 * n - 2], high = product[2 * n - 1];
+        const auto low = n == 1 ? 0 : product[2 * n - 2];
+        const auto high = n == 1 ? 0 : product[2 * n - 1];
         const auto last = __uint128_t(lhs[n - 1]) * rhs[n - 1] + low + (__uint128_t(high) << 64);
         product[2 * n - 2] = static_cast<std::uint64_t>(last);
         product[2 * n - 1] = static_cast<std::uint64_t>(last >> 64);
-        if (!memory.write_locked(dst, std::as_bytes(std::span(product).first(2 * n))))
-            return Result::Declined;
+        auto bytes = std::as_bytes(std::span(product).first(2 * n));
+        auto address = dst;
+        for (unsigned i = 0; !bytes.empty(); ++i) {
+            const auto base = address & ~(page_size - 1);
+            const auto offset = address - base;
+            const auto count = std::min<std::size_t>(page_size - offset, bytes.size());
+            auto* page = out[i];
+            if (page->file_cached || page->backing.use_count() > 1)
+                memory.detach_page(base, *page, false);
+            if (!mappings.immutable_code_regions.empty())
+                memory.revoke_immutable_code_locked(base, base + page_size);
+            page->backing->invalidate_verified_code();
+            std::memcpy(page->backing->bytes.data() + offset, bytes.data(), count);
+            bytes = bytes.subspan(count);
+            address += count;
+        }
         state.x[4] = product[2 * n - 2];
         state.x[5] = product[2 * n - 1];
         state.x[6] = rhs[n - 1];

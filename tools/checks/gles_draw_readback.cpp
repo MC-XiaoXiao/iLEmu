@@ -162,6 +162,67 @@ void check_framebuffer_background()
     }
 }
 
+void check_texture_unpack()
+{
+    using namespace gles_abi;
+    constexpr unsigned width = 257, height = 259;
+    constexpr std::uint64_t address = 0x100001000ULL;
+    AddressSpace64 memory;
+    require(memory.map(address, 0x50000, MemoryPermission::Read | MemoryPermission::Write),
+        "map unpack source");
+    AddressSpace legacy;
+    GlesResourceStore store;
+    store.ensure_texture(1);
+    for (const auto format : { bgra_apple, rgba, rgb, alpha, luminance, luminance_alpha }) {
+        const auto components = format == rgb ? 3U : format == alpha || format == luminance ? 1U :
+            format == luminance_alpha ? 2U : 4U;
+        for (unsigned padding : { 0U, 7U }) {
+            const auto stride = width * components + padding;
+            GlesPixelUnpack unpack { .alignment = 1, .row_bytes = stride };
+            GlesResourceStore::Buffer buffer {};
+            buffer.bytes.resize(stride * height, std::byte { 0xcd });
+            std::vector<std::byte> raw;
+            std::vector<std::uint32_t> expected;
+            for (unsigned y = 0; y < height; ++y) {
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto index = y * width + x;
+                    const auto r = index & 255U, g = (index >> 8) & 255U;
+                    const auto b = (index * 13) & 255U, a = (index * 7 + 9) & 255U;
+                    const std::array channels { format == bgra_apple ? b : format == alpha ? a : r,
+                        format == luminance_alpha ? a : g, format == bgra_apple ? r : b, a };
+                    for (unsigned c = 0; c < components; ++c) {
+                        const auto byte = static_cast<std::byte>(channels[c]);
+                        buffer.bytes[y * stride + x * components + c] = byte;
+                        raw.push_back(byte);
+                    }
+                    const auto opacity = format == rgb || format == luminance ? 255U : a;
+                    const auto color = format == alpha ? 0U : components < 3 ? r * 0x10101U :
+                        (r << 16) | (g << 8) | b;
+                    expected.push_back((opacity << 24) | color);
+                }
+            }
+            const auto internal = format == bgra_apple ? rgba : format;
+            std::vector<std::uint32_t> actual;
+            require(memory.write(address, buffer.bytes) &&
+                    unpack_gles_texture_2d(memory, width, height, internal, format, unsigned_byte,
+                        address, unpack, true, actual) == no_error && actual == expected,
+                "ARM64 tightly packed or padded texture decode");
+            // Sized sRGB storage keeps an exact copy of unpadded RGBA bytes.
+            require(store.upload_texture_2d(legacy, 1, 0, format == rgba ? 0x8c43U : internal,
+                        width, height, format, unsigned_byte, 0, unpack,
+                        GlesClientBitmapProfile::Standard, &buffer) == no_error,
+                "legacy texture upload");
+            const auto& image = store.texture(1)->levels.at(0);
+            if (format == alpha)
+                for (auto& pixel : expected)
+                    pixel |= 0xffffffU;
+            require(std::ranges::equal(image.pixels(), expected), "legacy texture decode");
+            if (format == rgba)
+                require(image.texels && *image.texels == raw, "raw upload retained padding or lost bytes");
+        }
+    }
+}
+
 void check_shared_surface_rows()
 {
     constexpr std::uint32_t page_size = guest_memory_page_size;
@@ -224,6 +285,15 @@ void check_shared_surface_rows()
         require(surface.pages[0]->shared_write_generation() == expected_generations[0] &&
                 second_page.shared_write_generation() == expected_generations[1] + 1,
             "writeback lost or adopted another writer's generation");
+        expected_generations[1] = second_page.shared_write_generation();
+        const auto prior = expected_generations;
+        require(SurfaceStore::write_shared_argb(surface, compact, rectangle,
+                    expected_generations, SurfaceStore::ArgbSource::Rectangle),
+            "repeat cropped write");
+        for (unsigned i = 0; i < 2; ++i)
+            require(expected_generations[i] == prior[i] + 1 &&
+                    surface.pages[i]->shared_write_generation() == expected_generations[i],
+                "cropped rows must publish once per locked page");
         const auto before = second_page.shared_write_generation();
         require(SurfaceStore::fill_shared_argb(surface, 0x10203040, { 0, 0, width, height }) &&
                 second_page.shared_write_generation() > before &&
@@ -254,9 +324,29 @@ void check_shared_surface_rows()
         0, { page, page }, { }
     };
     const std::array rows { 0x12345678U, 0x90abcdefU };
-    require(SurfaceStore::write_shared_argb(aliased, rows, { 0, 0, 1, 2 }) &&
+    std::array<std::uint64_t, 2> untracked {};
+    require(SurfaceStore::write_shared_argb(aliased, rows, { 0, 0, 1, 2 }, untracked) &&
+            untracked[0] == page->shared_write_generation() && untracked[1] == untracked[0] &&
             SurfaceStore::read_shared_argb(aliased) == std::vector(2, rows.back()),
         "logical page transition failed when the next row shares its backing");
+
+    require(page->enable_shared_write_tracking(), "enable aliased page tracking");
+    {
+        const auto lock = page->lock_instruction_write();
+        page->mark_shared_write();
+    }
+    const auto initial = page->shared_write_generation();
+    std::array tracked { initial, initial };
+    require(initial != 0 && SurfaceStore::write_shared_argb(aliased, rows, { 0, 0, 1, 2 }, tracked) &&
+            page->shared_write_generation() == initial + 2 &&
+            tracked[0] == aliased.pages[0]->shared_write_generation() &&
+            tracked[1] == aliased.pages[1]->shared_write_generation(),
+        "each physical write must advance both logical aliases");
+    --tracked[1];
+    require(SurfaceStore::write_shared_argb(aliased, rows, { 0, 0, 1, 1 }, tracked) &&
+            tracked[0] == initial + 3 && tracked[0] == page->shared_write_generation() &&
+            tracked[1] + 1 == tracked[0],
+        "cropped alias write lost or adopted a previous generation mismatch");
 }
 
 void check_published_frame_cache()
@@ -310,12 +400,13 @@ void check_published_frame_cache()
             !SurfaceStore::find_published_argb_frame(retained.front(), 1),
         "cache ignored publication or eviction");
     const auto publish = [](const SurfaceStore::SharedPages& target,
-                             std::vector<std::uint32_t> pixels, HostRectangle area) {
+                             std::vector<std::uint32_t> pixels, HostRectangle area,
+                             std::optional<FramebufferCoverage> coverage = {}) {
         auto* gate = SurfaceStore::shared_page_publication_gate(target);
         auto draw = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
         require(bool(draw), "reserve ROI publication");
         draw.accept([&, area](const auto& authority) {
-            return SurfaceStore::publish_deferred_shared_argb(target, std::move(pixels), area, authority);
+            return SurfaceStore::publish_deferred_shared_argb(target, std::move(pixels), area, authority, coverage);
         });
         require(bool(gate->cpu_access()), "drain ROI publication");
     };
@@ -338,7 +429,8 @@ void check_published_frame_cache()
     // publications from opaque scanout, even on an otherwise opaque panel.
     std::vector<std::uint32_t> opaque(side * side, 0xff123456U);
     const auto* exclusive = opaque.data();
-    publish(shared, std::move(opaque), { 0, 0, side, side });
+    const auto coverage = framebuffer_coverage(opaque, { side, side });
+    publish(shared, std::move(opaque), { 0, 0, side, side }, coverage);
     publish(shared, { 0x80123456U }, { 17, 11, 1, 1 });
     const auto translucent = SurfaceStore::find_published_argb_frame(shared, 6);
     require(SurfaceStore::find_published_argb_frame_info(shared, 6).coverage.all_opaque == false &&
@@ -407,6 +499,20 @@ void check_published_frame_cache()
     const auto wider = SurfaceStore::find_published_argb_frame_info(rgba, 5);
     require(wider.frame && wider.coverage.first_nonzero_row == 0 &&
             wider.coverage.last_nonzero_row_exclusive == 3, "copy patch clipped a nonzero row");
+    // Conservative bounds are valid but distinguish pass-through from a rescan.
+    std::vector<std::uint32_t> sparse_pixels(side * side);
+    sparse_pixels[50 * side] = 0xff123456U;
+    const auto generation = *SurfaceStore::shared_page_tracker(shared)->generation() + 1;
+    publish(shared, std::move(sparse_pixels), { 0, 0, side, side }, FramebufferCoverage { false, 40, 60 });
+    const auto info = SurfaceStore::find_published_argb_frame_info(shared, generation);
+    require(info.frame && info.coverage.all_opaque == false &&
+            info.coverage.first_nonzero_row == 40 && info.coverage.last_nonzero_row_exclusive == 60,
+        "precomputed full-frame coverage was discarded");
+    publish(shared, { 0xffffffffU }, { 0, 80, 1, 1 }, FramebufferCoverage { true, 0, 1 });
+    const auto changed = SurfaceStore::find_published_argb_frame_info(shared, generation + 1);
+    require(changed.frame && changed.coverage.all_opaque == false &&
+            changed.coverage.first_nonzero_row == 40 && changed.coverage.last_nonzero_row_exclusive == 81,
+        "rectangle coverage replaced or failed to update full-frame coverage");
 }
 
 void check_owned_surface_generation()
@@ -4457,6 +4563,7 @@ int main(int argc, char** argv)
     check_perf_window();
     check_chunked_layers();
     check_framebuffer_background();
+    check_texture_unpack();
     check_shared_surface_rows();
     check_published_frame_cache();
     check_owned_surface_generation();
