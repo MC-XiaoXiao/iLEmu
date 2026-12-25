@@ -84,6 +84,8 @@ public:
     [[nodiscard]] std::optional<MachName> copyout_at_name(TaskId task,
         MachObject object, MachTypeMask type, MachName preferred_name);
 
+    [[nodiscard]] const NameEntry* lookup_ptr(
+        TaskId task, MachName name) const noexcept;
     [[nodiscard]] std::optional<NameEntry> lookup(
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
@@ -133,6 +135,11 @@ private:
         std::unordered_map<MachObject, ObjectNames> names_by_object;
     };
 
+    static constexpr std::size_t fast_task_limit = 1024U;
+    [[nodiscard]] Space& ensure_space(TaskId task);
+    [[nodiscard]] Space* find_space(TaskId task) noexcept;
+    [[nodiscard]] const Space* find_space(TaskId task) const noexcept;
+
     void index_name(Space& space, MachObject object, MachName name);
     void unindex_name(Space& space, MachObject object, MachName name);
     void refresh_indexed_rights(Space& space, MachObject object);
@@ -141,6 +148,7 @@ private:
     [[nodiscard]] static bool valid_name(MachName name);
     void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
+    std::array<Space*, fast_task_limit> fast_spaces_ { };
     std::unordered_map<TaskId, Space> spaces_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;

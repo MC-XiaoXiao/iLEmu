@@ -169,6 +169,7 @@ std::size_t XnuScheduler::remove_process(std::uint32_t process)
     }
     task_history_.erase(process);
     task_qos_policies_.erase(process);
+    process_queued_threads_.erase(process);
     return process_threads.size();
 }
 
@@ -209,12 +210,12 @@ void XnuScheduler::queued_threads_by_age(
     std::uint32_t process, std::vector<XnuThreadId>& result) const
 {
     result.clear();
-    const auto owned = process_threads_.find(process);
-    if (owned == process_threads_.end())
+    const auto owned = process_queued_threads_.find(process);
+    if (owned == process_queued_threads_.end() || owned->second.empty())
         return;
-    for (const auto thread : owned->second) {
-        if (threads_.at(thread).queued)
-            result.push_back(thread);
+    result.reserve(owned->second.size());
+    for (const auto* record : owned->second) {
+        result.push_back(record->id);
     }
     // Use the same FIFO age as oldest_runnable_thread. A priority change
     // can move a ready thread between queues without renewing its age.
@@ -271,18 +272,15 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread(
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
     for (const auto process : processes) {
-        const auto process_iterator = process_threads_.find(process);
-        if (process_iterator == process_threads_.end())
+        const auto process_iterator = process_queued_threads_.find(process);
+        if (process_iterator == process_queued_threads_.end())
             continue;
-        for (const auto thread : process_iterator->second) {
-            if (excluded && thread == *excluded)
+        for (const auto* record : process_iterator->second) {
+            if (excluded && record->id == *excluded)
                 continue;
-            const auto iterator = threads_.find(thread);
-            if (iterator == threads_.end() || !iterator->second.queued)
-                continue;
-            if (!oldest || iterator->second.runnable_enqueue_sequence < oldest_enqueue_sequence) {
-                oldest = thread;
-                oldest_enqueue_sequence = iterator->second.runnable_enqueue_sequence;
+            if (!oldest || record->runnable_enqueue_sequence < oldest_enqueue_sequence) {
+                oldest = record->id;
+                oldest_enqueue_sequence = record->runnable_enqueue_sequence;
             }
         }
     }
@@ -354,19 +352,17 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread_except(
 std::optional<XnuThreadId> XnuScheduler::highest_priority_runnable_thread(
     std::uint32_t process, std::optional<XnuThreadId> excluded) const
 {
-    const auto process_iterator = process_threads_.find(process);
-    if (process_iterator == process_threads_.end())
+    const auto process_iterator = process_queued_threads_.find(process);
+    if (process_iterator == process_queued_threads_.end() ||
+        process_iterator->second.empty())
         return std::nullopt;
 
     const ThreadRecord* best_record = nullptr;
     std::optional<XnuThreadId> best;
-    for (const auto thread : process_iterator->second) {
-        if (excluded && thread == *excluded)
+    for (const auto* candidate_ptr : process_iterator->second) {
+        const auto& candidate = *candidate_ptr;
+        if (excluded && candidate.id == *excluded)
             continue;
-        const auto iterator = threads_.find(thread);
-        if (iterator == threads_.end() || !iterator->second.queued)
-            continue;
-        const auto& candidate = iterator->second;
         const auto better = [&] {
             if (best_record == nullptr)
                 return true;
@@ -389,7 +385,7 @@ std::optional<XnuThreadId> XnuScheduler::highest_priority_runnable_thread(
                    best_record->enqueue_sequence;
         }();
         if (better) {
-            best = thread;
+            best = candidate.id;
             best_record = &candidate;
         }
     }
@@ -1341,6 +1337,20 @@ void XnuScheduler::synchronize_time(std::uint64_t elapsed_ticks)
 bool XnuScheduler::contains(XnuThreadId thread) const
 {
     return threads_.contains(thread);
+}
+
+bool XnuScheduler::is_runnable(XnuThreadId thread) const
+{
+    const auto iterator = threads_.find(thread);
+    return iterator != threads_.end() &&
+           iterator->second.info.state == XnuThreadState::Runnable;
+}
+
+const XnuThreadSchedulingInfo* XnuScheduler::find_info(
+    XnuThreadId thread) const
+{
+    const auto iterator = threads_.find(thread);
+    return iterator == threads_.end() ? nullptr : &iterator->second.info;
 }
 
 std::optional<XnuThreadSchedulingInfo> XnuScheduler::info(

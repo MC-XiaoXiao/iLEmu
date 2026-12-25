@@ -44,7 +44,7 @@ GuestExecutionPolicy::Budget GuestExecutionPolicy::plan_budget(
 {
     PerformanceLatencyScope latency { PerfLatencyKind::GuestExecutionBudget,
         performance_counters().cpu_source_diagnostics_enabled() };
-    const auto scheduling_info = scheduler.info(request.thread);
+    const auto* scheduling_info = scheduler.find_info(request.thread);
     if (!scheduling_info) {
         throw std::invalid_argument {
             "guest execution budget requires a registered XNU thread"
@@ -141,6 +141,8 @@ void GuestExecutionPolicy::commit_budget(XnuThreadId thread, const Budget& budge
 
 bool GuestExecutionPolicy::needs_progress_step(XnuThreadId thread) const
 {
+    if (progress_step_threads_ == 0U)
+        return false;
     const auto history = histories_.find(thread);
     return history != histories_.end() &&
         history->second.empty_cooperations >= maximum_empty_cooperations;
@@ -162,7 +164,7 @@ std::optional<XnuThreadId> GuestExecutionPolicy::host_continuation(
         return std::nullopt;
     const auto thread = *host_continuation_;
     const auto history = histories_.find(thread);
-    const auto info = scheduler.info(thread);
+    const auto* info = scheduler.find_info(thread);
     if (interrupted || history == histories_.end() ||
         history->second.deadline <= now || !info ||
         info->state != XnuThreadState::Runnable ||
@@ -228,13 +230,19 @@ XnuSliceCompletion GuestExecutionPolicy::observe(
         if (history == histories_.end())
             history = histories_.try_emplace(thread).first;
         auto& empty = history->second.empty_cooperations;
-        if (empty < maximum_empty_cooperations)
+        if (empty < maximum_empty_cooperations) {
             ++empty;
+            if (empty == maximum_empty_cooperations)
+                ++progress_step_threads_;
+        }
         // An empty return is not a throughput sample.
         return completion;
     }
-    if (history != histories_.end())
+    if (history != histories_.end()) {
+        if (history->second.empty_cooperations >= maximum_empty_cooperations)
+            --progress_step_threads_;
         history->second.empty_cooperations = 0;
+    }
     if (translated_code) {
         if (history == histories_.end())
             history = histories_.try_emplace(thread).first;
@@ -264,7 +272,11 @@ XnuSliceCompletion GuestExecutionPolicy::observe(
 
 void GuestExecutionPolicy::forget(XnuThreadId thread)
 {
-    histories_.erase(thread);
+    if (const auto it = histories_.find(thread); it != histories_.end()) {
+        if (it->second.empty_cooperations >= maximum_empty_cooperations)
+            --progress_step_threads_;
+        histories_.erase(it);
+    }
     if (host_continuation_ == thread)
         host_continuation_.reset();
 }
@@ -273,8 +285,12 @@ void GuestExecutionPolicy::forget_process(std::uint32_t process_id)
 {
     if (host_continuation_ && host_continuation_->process == process_id)
         host_continuation_.reset();
-    std::erase_if(histories_, [process_id](const auto& entry) {
-        return entry.first.process == process_id;
+    std::erase_if(histories_, [this, process_id](const auto& entry) {
+        if (entry.first.process != process_id)
+            return false;
+        if (entry.second.empty_cooperations >= maximum_empty_cooperations)
+            --progress_step_threads_;
+        return true;
     });
 }
 

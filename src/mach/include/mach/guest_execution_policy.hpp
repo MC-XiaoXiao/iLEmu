@@ -8,9 +8,10 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
+#include <unordered_map>
 
 #include "mach/xnu_scheduler.hpp"
 
@@ -83,7 +84,8 @@ private:
     std::chrono::nanoseconds initial_budget_;
     std::chrono::nanoseconds latency_budget_;
     std::chrono::nanoseconds throughput_budget_;
-    std::map<XnuThreadId, ThreadHistory> histories_;
+    std::unordered_map<XnuThreadId, ThreadHistory, XnuThreadIdHash> histories_;
+    std::size_t progress_step_threads_ { };
     std::optional<XnuThreadId> host_continuation_;
 };
 

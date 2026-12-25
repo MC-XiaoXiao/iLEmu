@@ -69,6 +69,9 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
             &record);
     }
     record.queued = true;
+    auto& process_queued = process_queued_threads_[thread.process];
+    record.queued_process_index = process_queued.size();
+    process_queued.push_back(&record);
     record.queued_priority = priority;
     if (position != QueuePosition::Restore)
         record.front_continuation = position == QueuePosition::Front;
@@ -219,6 +222,20 @@ void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
         record.realtime_queue_key.reset();
     }
     record.queued = false;
+    if (record.queued_process_index != no_usage_index) {
+        if (const auto pq = process_queued_threads_.find(record.id.process);
+            pq != process_queued_threads_.end()) {
+            auto& queued_list = pq->second;
+            const auto idx = record.queued_process_index;
+            if (idx < queued_list.size()) {
+                auto* const back = queued_list.back();
+                queued_list[idx] = back;
+                back->queued_process_index = idx;
+                queued_list.pop_back();
+            }
+        }
+        record.queued_process_index = no_usage_index;
+    }
     record.queued_processor.reset();
     --runnable_count_;
     --run_queue.count;

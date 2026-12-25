@@ -16,18 +16,17 @@ namespace {
     [[nodiscard]] bool outranked_by_run_queue(
         const XnuScheduler& scheduler, XnuThreadId thread)
     {
-        const auto info = scheduler.info(thread);
+        const auto* info = scheduler.find_info(thread);
         const auto head = scheduler.peek_next_for_processor(
             info->bound_processor.value_or(0U));
-        return head && scheduler.info(*head)->scheduled_priority >
+        return head && scheduler.find_info(*head)->scheduled_priority >
                            info->scheduled_priority;
     }
 
     [[nodiscard]] bool runnable(
         const XnuScheduler& scheduler, XnuThreadId thread)
     {
-        const auto info = scheduler.info(thread);
-        return info && info->state == XnuThreadState::Runnable;
+        return scheduler.is_runnable(thread);
     }
 
 } // namespace
@@ -272,10 +271,12 @@ void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,
 
 GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
     const XnuScheduler& scheduler, std::uint32_t process,
-    GuestDispatchReason reason, bool boost_ui)
+    GuestDispatchReason reason, bool boost_ui,
+    std::optional<XnuThreadId> preselected)
 {
-    const auto candidate =
-        scheduler.highest_priority_runnable_thread(process);
+    const auto candidate = preselected
+        ? preselected
+        : scheduler.highest_priority_runnable_thread(process);
     if (!candidate) {
         preferred_process_.reset();
         preferred_process_burst_ = 0U;
@@ -506,8 +507,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     if (observation.realtime_callback_thread && observation.realtime_process &&
         (observation.realtime_notification_pending ||
             observation.realtime_lease_active)) {
-        const auto callback_info =
-            scheduler.info(*observation.realtime_callback_thread);
+        const auto* callback_info =
+            scheduler.find_info(*observation.realtime_callback_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (observation.realtime_receiver_thread &&
                 runnable(scheduler, *observation.realtime_receiver_thread)) {
@@ -526,8 +527,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
 
     if (observation.realtime_inflight && observation.realtime_inflight_thread &&
         observation.realtime_process) {
-        const auto callback_info =
-            scheduler.info(*observation.realtime_inflight_thread);
+        const auto* callback_info =
+            scheduler.find_info(*observation.realtime_inflight_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (const auto dependency =
                     scheduler.highest_priority_runnable_thread(
@@ -569,9 +570,11 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         // fall through to the active process; if it remains runnable, the
         // existing burst limit still yields every fourth selection to XNU's
         // ordinary queue.
-        if (scheduler.highest_priority_runnable_thread(*input_process_)) {
+        if (const auto candidate =
+                scheduler.highest_priority_runnable_thread(*input_process_)) {
             auto decision = decide_interactive_process(scheduler,
-                *input_process_, GuestDispatchReason::InputProcess);
+                *input_process_, GuestDispatchReason::InputProcess, false,
+                candidate);
             decision.explicit_handoff_stale = result.explicit_handoff_stale;
             return decision;
         }
@@ -588,10 +591,13 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         ? 0U : static_cast<std::size_t>(previous - foreground.begin()) + 1U;
     for (std::size_t offset = 0; offset < foreground.size(); ++offset) {
         const auto process = foreground[(start + offset) % foreground.size()];
-        if (!scheduler.highest_priority_runnable_thread(process))
+        const auto candidate =
+            scheduler.highest_priority_runnable_thread(process);
+        if (!candidate)
             continue;
         auto decision = decide_interactive_process(scheduler,
-            process, GuestDispatchReason::ForegroundProcess, observation.boost_ui);
+            process, GuestDispatchReason::ForegroundProcess,
+            observation.boost_ui, candidate);
         decision.explicit_handoff_stale = result.explicit_handoff_stale;
         return decision;
     }

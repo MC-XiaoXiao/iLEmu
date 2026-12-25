@@ -86,9 +86,12 @@ struct XnuThreadWakeResult {
 struct XnuThreadIdHash {
     [[nodiscard]] std::size_t operator()(XnuThreadId thread) const noexcept
     {
-        const auto value = (static_cast<std::uint64_t>(thread.process) << 32U) |
-                           static_cast<std::uint64_t>(thread.thread);
-        return std::hash<std::uint64_t> { }(value);
+        auto value = (static_cast<std::uint64_t>(thread.process) << 32U) |
+                     static_cast<std::uint64_t>(thread.thread);
+        value ^= value >> 33U;
+        value *= 0xff51afd7ed558ccdULL;
+        value ^= value >> 33U;
+        return static_cast<std::size_t>(value);
     }
 };
 
@@ -309,38 +312,42 @@ public:
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>
     [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
-        std::size_t processor, Eligible eligible) const
+        std::size_t processor, Eligible eligible,
+        bool include_global = true) const
     {
         if (processor >= processor_run_queues_.size())
             return std::nullopt;
-        const auto first = [&](const RunQueue& queue, bool local)
-            -> std::optional<QueueCandidate> {
-            const auto candidate = [local](const ThreadRecord& record) {
-                return QueueCandidate { record.id, record.info.scheduled_priority,
-                    record.info.realtime_deadline, record.enqueue_sequence,
-                    record.info.realtime, record.front_continuation, local };
-            };
-            for (const auto& key : queue.realtime_order)
-                if (eligible(key.thread))
-                    return candidate(threads_.at(key.thread));
-            for (auto word = queue.bitmap.size(); word-- > 0;) {
-                for (auto bits = queue.bitmap[word]; bits;) {
-                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
-                    bits &= ~(std::uint32_t { 1 } << bit);
-                    for (const auto& record : queue.queues[word * 32U + bit])
-                        if (!record.realtime_queue_key && eligible(record.id))
-                            return candidate(record);
-                }
-            }
-            return std::nullopt;
-        };
-        const auto local = first(processor_run_queues_[processor], true);
-        const auto global = first(processor_set_run_queue_, false);
+        const auto local =
+            peek_matching_in_queue(processor_run_queues_[processor], true, eligible);
+        const auto global = include_global
+            ? peek_matching_in_queue(processor_set_run_queue_, false, eligible)
+            : std::nullopt;
         // On equal ordinary priority keep the unbound candidate available
         // for a later lane. A bound peer has only this opportunity.
         if (local && (!global || candidate_is_better(*local, *global) ||
                 (!local->realtime && !global->realtime && local->priority == global->priority)))
             return local->thread;
+        return global ? std::optional { global->thread } : std::nullopt;
+    }
+
+    // Search the shared global queue once and each non-empty per-processor
+    // local queue, preserving the same per-processor precedence order.
+    template <class Eligible>
+    [[nodiscard]] std::optional<XnuThreadId> peek_matching_any_processor(
+        Eligible eligible) const
+    {
+        if (runnable_count_ == 0U)
+            return std::nullopt;
+        const auto global =
+            peek_matching_in_queue(processor_set_run_queue_, false, eligible);
+        for (const auto& queue : processor_run_queues_) {
+            const auto local = peek_matching_in_queue(queue, true, eligible);
+            if (local && (!global || candidate_is_better(*local, *global) ||
+                    (!local->realtime && !global->realtime && local->priority == global->priority)))
+                return local->thread;
+            if (global)
+                return global->thread;
+        }
         return global ? std::optional { global->thread } : std::nullopt;
     }
 
@@ -367,6 +374,9 @@ public:
     void synchronize_time(std::uint64_t elapsed_ticks);
 
     [[nodiscard]] bool contains(XnuThreadId thread) const;
+    [[nodiscard]] bool is_runnable(XnuThreadId thread) const;
+    [[nodiscard]] const XnuThreadSchedulingInfo* find_info(
+        XnuThreadId thread) const;
     [[nodiscard]] std::optional<XnuThreadSchedulingInfo> info(
         XnuThreadId thread) const;
     [[nodiscard]] std::optional<XnuThreadStatistics> statistics(
@@ -502,8 +512,35 @@ private:
         // serve the run queue and compact periodic-accounting index.
         XnuThreadId id;
         std::size_t usage_index { no_usage_index };
+        std::size_t queued_process_index { no_usage_index };
         RealtimeQueue::node_type realtime_node;
     };
+
+    template <class Eligible>
+    [[nodiscard]] std::optional<QueueCandidate> peek_matching_in_queue(
+        const RunQueue& queue, bool local, Eligible& eligible) const
+    {
+        if (queue.count == 0U)
+            return std::nullopt;
+        const auto candidate = [local](const ThreadRecord& record) {
+            return QueueCandidate { record.id, record.info.scheduled_priority,
+                record.info.realtime_deadline, record.enqueue_sequence,
+                record.info.realtime, record.front_continuation, local };
+        };
+        for (const auto& key : queue.realtime_order)
+            if (eligible(key.thread))
+                return candidate(threads_.at(key.thread));
+        for (auto word = queue.bitmap.size(); word-- > 0;) {
+            for (auto bits = queue.bitmap[word]; bits;) {
+                const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
+                bits &= ~(std::uint32_t { 1 } << bit);
+                for (const auto& record : queue.queues[word * 32U + bit])
+                    if (!record.realtime_queue_key && eligible(record.id))
+                        return candidate(record);
+            }
+        }
+        return std::nullopt;
+    }
 
     enum class QueuePosition { Front, Back, Restore };
     enum class Selection { Immediate, Native, Reserve };
@@ -559,6 +596,10 @@ private:
     std::unordered_map<std::uint32_t,
         std::unordered_set<XnuThreadId, XnuThreadIdHash>>
         process_threads_;
+    // Compact per-process index of currently queued threads so process-scoped
+    // priority and FIFO queries avoid scanning sleeping siblings.
+    std::unordered_map<std::uint32_t, std::vector<ThreadRecord*>>
+        process_queued_threads_;
     struct TaskHistory {
         std::uint64_t terminated_user_ticks { };
         // Task lifetime aggregate: ordinary thread exit/exec cannot discard it.
