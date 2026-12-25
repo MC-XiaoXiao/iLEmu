@@ -242,11 +242,11 @@ private:
     struct SharedPages {
         // Fork-family lock protects these nodes. Unmapping drops an interval,
         // never a resident node. Both arrays and nodes die with this backing.
-        std::array<RecentPage, 1024> recent_pages {};
+        std::array<RecentPage, 4096> recent_pages {};
         RecentPage& recent_page(std::uint64_t base)
         {
             const auto page = base / page_size;
-            return recent_pages[(page ^ (page >> 10)) & (recent_pages.size() - 1)];
+            return recent_pages[(page ^ (page >> 12)) & (recent_pages.size() - 1)];
         }
         PageMap::iterator lower_bound(std::uint64_t base);
         PageMap resident;
@@ -271,19 +271,40 @@ private:
             std::uint64_t end, bool synchronous) const;
         VmMap64 map;
         std::map<std::uint64_t, FileMapping> files;
+        struct FileInterval {
+            std::uint64_t start {}, end {};
+            decltype(files)::const_iterator mapping {};
+        };
+        mutable FileInterval file_interval;
         [[nodiscard]] auto file_mapping_at(std::uint64_t base) const
         {
-            auto it = files.upper_bound(base);
-            if (it == files.begin() || base >= (--it)->second.end)
-                return files.end();
-            return it;
+            if (base >= file_interval.start && base < file_interval.end)
+                return file_interval.mapping;
+            const auto next = files.upper_bound(base);
+            std::uint64_t start = 0;
+            if (next != files.begin()) {
+                const auto prev = std::prev(next);
+                if (base < prev->second.end) {
+                    file_interval = { prev->first, prev->second.end, prev };
+                    return prev;
+                }
+                start = prev->second.end;
+            }
+            file_interval = { start, next == files.end() ? user_address_end : next->first, files.end() };
+            return files.end();
         }
         mutable PageMap pages;
 
         // Cache exact resident tree nodes. The mapping lock owns both the
         // iterator lifetime and the cache, including across vfork facades.
-        mutable std::array<RecentPage, 8192> recent_pages {};
-        [[nodiscard]] RecentPage& recent_page(std::uint64_t base) const;
+        mutable std::array<std::array<RecentPage, 2>, 4096> recent_pages {};
+        [[nodiscard]] auto& recent_set(std::uint64_t base) const
+        {
+            const auto page = base / page_size;
+            return recent_pages[(page ^ (page >> 12)) & (recent_pages.size() - 1)];
+        }
+        [[nodiscard]] const RecentPage& recent_page(std::uint64_t base) const;
+        void remember_page(RecentPage entry) const;
 
         // Accessed under the map lease shared by all vfork facades. Advance
         // this when a readable page loses its permission or its backing.
@@ -366,7 +387,7 @@ private:
         std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr,
         bool* anonymous_hole = nullptr) const;
     [[nodiscard]] Page* resolve_uncached_page_locked(
-        std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted,
+        std::uint64_t base, PageMap& pages, bool* faulted,
         bool* anonymous_hole) const;
     void detach_page(std::uint64_t base, Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);

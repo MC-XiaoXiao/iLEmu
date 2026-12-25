@@ -1540,11 +1540,11 @@ struct KernelSharedState {
     std::map<std::uint32_t, std::array<std::uint32_t, 3>> mach_registered_ports;
     // Send rights captured by queued messages count as extant for no-senders
     // even though they no longer need a sender-local ipc_entry.
-    std::map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
     // Kernel-owned task metadata (for example task special ports) retains a
     // Send-like reference independently of every guest ipc_space. Keep that
     // reference visible to no-senders and transient-object reclaimers.
-    std::map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
     // Port teardown can discard a queued right that points back to the same
     // object. Keep removal idempotent while that recursive ipc_right path is
     // unwinding; otherwise the queue sidecar is visited after its owner has
@@ -1554,19 +1554,19 @@ struct KernelSharedState {
         std::uint32_t set_object { };
         std::uint64_t wait_queue_sequence { };
     };
-    std::map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
     // XNU links a port's wait queue to every containing port-set wait
     // queue. The links share FIFO order with direct receive waiters, so the
     // reverse topology and its insertion sequence are semantic state rather
     // than a derived lookup cache.
-    std::map<std::uint32_t, std::vector<MachPortSetLink>>
+    std::unordered_map<std::uint32_t, std::vector<MachPortSetLink>>
         mach_port_set_links_by_member;
     // XNU keeps a prepost queue for each port set. A member is linked
     // while its message queue is non-empty and is moved to the tail after a
     // receive, so a busy timer port cannot starve an input port in the same
     // set. Keep this ready-member order separate from the membership order
     // returned by mach_port_get_set_status.
-    std::map<std::uint32_t, std::vector<std::uint32_t>>
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
         mach_port_set_preposts;
     std::uint64_t next_mach_wait_queue_sequence { 1 };
 
@@ -1811,7 +1811,7 @@ struct KernelSharedState {
     void handoff_queued_mach_messages_locked(std::uint32_t destination);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    std::unordered_map<std::uint32_t, std::deque<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
@@ -2252,7 +2252,7 @@ struct KernelSharedState {
     // successful signal. Keep that result distinct from ordinary wakeups while
     // the owning CompatibilityKernel instances finish their blocked traps.
     std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_terminations;
-    std::map<std::uint32_t, IOKitIterator> iokit_iterators;
+    std::unordered_map<std::uint32_t, IOKitIterator> iokit_iterators;
     std::map<std::uint32_t, IOKitService> iokit_services;
     std::uint32_t iokit_registry_root_object {
         mach_task_identity::initial_io_registry_options_name

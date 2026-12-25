@@ -79,6 +79,61 @@ void check_perf_window()
         "empty perf window reported a spurious frame rate");
 }
 
+void check_chunked_layers()
+{
+    const auto over = [](std::uint32_t src, std::uint32_t dst) {
+        std::uint32_t result = 0;
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            const auto channel = ((src >> shift) & 255U) +
+                (((dst >> shift) & 255U) * (255U - (src >> 24)) + 127U) / 255U;
+            result |= std::min(255U, channel) << shift;
+        }
+        return result;
+    };
+    for (unsigned width = 0; width <= 129; ++width) {
+        const DisplayGeometry geometry { width, 5 };
+        const FramebufferRectangle full { 0, 0, static_cast<float>(width), 5 };
+        std::vector<std::uint32_t> image(geometry.pixel_count());
+        for (unsigned y = 1; y < 4; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                const auto kind = (y + x / 32) % 3;
+                image[y * width + x] = !kind ? 0 : kind == 1 ? 0xff335577U :
+                    (x % 2 ? 0x80406070U : 0x000201ffU);
+            }
+        }
+        const auto coverage = framebuffer_coverage(image, geometry);
+        constexpr auto background = 0xff345678U;
+        std::vector<std::uint32_t> expected(image.size(), background), actual;
+        for (std::size_t i = 0; i < image.size(); ++i)
+            expected[i] = over(image[i], background);
+        for (int layer = 0; layer < 2; ++layer) {
+            blend_framebuffer_layer(actual, geometry, std::span { image }, geometry,
+                full, full, background, &coverage);
+            require(actual == expected, "chunk or clipped row differs from scalar source-over");
+            actual.assign(image.size(), background);
+        }
+        actual = image;
+        blend_framebuffer_layer(actual, geometry, actual, geometry, full, full);
+        for (std::size_t i = 0; i < image.size(); ++i)
+            require(actual[i] == over(image[i], image[i]), "self-blend changed source sampling");
+        if (width > 1) {
+            actual = image;
+            const FramebufferRectangle shifted { 1, 0, static_cast<float>(width), 5 };
+            blend_framebuffer_layer(actual, geometry, actual, geometry, full, shifted);
+            for (std::size_t i = 0; i < image.size(); ++i)
+                require(actual[i] == (i % width ? over(image[i - 1], image[i]) : image[i]),
+                    "translated self-blend read an overwritten pixel");
+        }
+        std::fill(image.begin(), image.end(), 0);
+        const auto empty = framebuffer_coverage(image, geometry);
+        actual.clear();
+        blend_framebuffer_layer(actual, geometry, std::span { image }, geometry,
+            full, full, background, &empty);
+        require(actual == std::vector<std::uint32_t>(image.size(), background),
+            "empty band skipped the background");
+    }
+}
+
 void check_framebuffer_background()
 {
     constexpr DisplayGeometry geometry { 2, 2 };
@@ -286,14 +341,17 @@ void check_published_frame_cache()
     publish(shared, std::move(opaque), { 0, 0, side, side });
     publish(shared, { 0x80123456U }, { 17, 11, 1, 1 });
     const auto translucent = SurfaceStore::find_published_argb_frame(shared, 6);
-    require(translucent && translucent->pixels.data() == exclusive &&
+    require(SurfaceStore::find_published_argb_frame_info(shared, 6).coverage.all_opaque == false &&
+        translucent && translucent->pixels.data() == exclusive &&
         !framebuffer_opaque(translucent->pixels), "exclusive ROI lost translucent alpha");
     publish(shared, { 0xff123456U }, { 17, 11, 1, 1 });
     const auto restored = SurfaceStore::find_published_argb_frame(shared, 7);
-    require(restored && framebuffer_opaque(restored->pixels), "ROI failed to restore opacity");
+    require(SurfaceStore::find_published_argb_frame_info(shared, 7).coverage.all_opaque == true &&
+        restored && framebuffer_opaque(restored->pixels), "ROI failed to restore opacity");
     publish(shared, { 0x40112233U }, { 31, 23, 1, 1 });
     const auto cow = SurfaceStore::find_published_argb_frame(shared, 8);
-    require(cow && cow != restored && !framebuffer_opaque(cow->pixels) &&
+    require(SurfaceStore::find_published_argb_frame_info(shared, 8).coverage.all_opaque == false &&
+        cow && cow != restored && !framebuffer_opaque(cow->pixels) &&
         framebuffer_opaque(restored->pixels), "COW ROI lost alpha or changed the retained frame");
     SurfaceStore::Backing padded {
         .id = store.allocate_identifier(), .allocation_size = 60,
@@ -319,6 +377,36 @@ void check_published_frame_cache()
             !SurfaceStore::find_published_argb_frame(shared, 8) &&
             !SurfaceStore::find_published_argb_frame(shared, 9),
         "CPU alias write left a stale frame available");
+    const auto read = [&] {
+        auto pin = SurfaceStore::shared_page_publication_gate(shared)->cpu_access();
+        return SurfaceStore::read_frame_pinned(shared, pin);
+    };
+    const auto cpu = read();
+    require(cpu.frame && cpu.frame->pixels.front() == 0x12345678 &&
+            read().frame == cpu.frame && memory.write32(0x20000, 0xff123456) &&
+            !SurfaceStore::find_published_argb_frame(shared, 9), "CPU frame reuse or invalidation");
+    const auto refreshed = read();
+    require(refreshed.frame && refreshed.frame != cpu.frame &&
+            refreshed.frame->pixels.front() == 0xff123456 && cpu.frame->pixels.front() == 0x12345678,
+        "guest write mutated the cached CPU snapshot");
+    auto* tracker = SurfaceStore::shared_page_tracker(shared);
+    {
+        const GuestSurfaceWriteTracker::Write writer { tracker };
+        const auto transient = read();
+        require(transient.frame && transient.frame != refreshed.frame &&
+                transient.frame != read().frame, "in-flight CPU write reused a frame");
+    }
+    require(!SurfaceStore::find_published_argb_frame(shared, *tracker->generation()),
+        "in-flight CPU gather was cached for the completed write");
+    publish(rgba, std::vector<std::uint32_t>(9), { 0, 0, 3, 3 });
+    publish(rgba, { 1 }, { 1, 2, 1, 1 });
+    const auto sparse = SurfaceStore::find_published_argb_frame_info(rgba, 4);
+    require(sparse.frame && sparse.coverage.first_nonzero_row <= 2 &&
+            sparse.coverage.last_nonzero_row_exclusive == 3, "exclusive patch outside zero band");
+    publish(rgba, { 0xff111111 }, { 1, 0, 1, 1 });
+    const auto wider = SurfaceStore::find_published_argb_frame_info(rgba, 5);
+    require(wider.frame && wider.coverage.first_nonzero_row == 0 &&
+            wider.coverage.last_nonzero_row_exclusive == 3, "copy patch clipped a nonzero row");
 }
 
 void check_owned_surface_generation()
@@ -4367,6 +4455,7 @@ void check_sampling_egl(const std::shared_ptr<GlesProgramWorker>& worker, bool v
 int main(int argc, char** argv)
 {
     check_perf_window();
+    check_chunked_layers();
     check_framebuffer_background();
     check_shared_surface_rows();
     check_published_frame_cache();

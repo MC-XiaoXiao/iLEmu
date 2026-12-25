@@ -438,10 +438,14 @@ namespace mach_support {
     {
         if (!state.task_resume_port_pids.empty())
             task_mig::Suspension::no_senders_locked(state, object);
+        if (state.mach_notifications.empty())
+            return false;
         const auto key = std::pair { object, mach_notify_no_senders };
         const auto request = state.mach_notifications.find(key);
+        if (request == state.mach_notifications.end())
+            return false;
         const auto port_object = state.mach_port_objects.lookup(object);
-        if (request == state.mach_notifications.end() || !port_object ||
+        if (!port_object ||
             request->second.notify_object == xnu::ipc::null_name ||
             port_has_send_rights_locked(state, object) ||
             port_object->make_send_count < request->second.sync) {
@@ -1023,13 +1027,17 @@ namespace mach_support {
         std::uint32_t object)
     {
         if (state.iokit_iterators.contains(object) ||
-            state.iokit_interest_notifications.contains(object) ||
-            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object) ||
-            kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr)
+            (!state.iokit_interest_notifications.empty() &&
+                state.iokit_interest_notifications.contains(object)) ||
+            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object))
             return true;
         const auto connection = state.iokit_connections.find(object);
         if (connection == state.iokit_connections.end())
             return false;
+        // A graphics data owner also requires a live IOKit connection.
+        if (!state.iokit_graphics_connections.empty() &&
+            kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object))
+            return true;
         if (state.arm64_display &&
             state.arm64_display->has_surface_client(connection->second.owner_pid, object))
             return true;

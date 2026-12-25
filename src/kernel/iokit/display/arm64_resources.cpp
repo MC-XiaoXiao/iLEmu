@@ -951,28 +951,28 @@ try
         // A full deferred publication already owns the exact CPU-oriented
         // pixels. Pin *before* consulting its generation: an outstanding GPU
         // draw has not changed the CPU version yet.
-        std::shared_ptr<const DisplayFrame> frame;
-        if (auto* gate = SurfaceStore::shared_page_publication_gate(*layer.surface)) {
-            auto pin = gate->cpu_access();
-            if (!pin)
-                return abi::ipc_error;
-            const auto* tracker = SurfaceStore::shared_page_tracker(*layer.surface);
-            if (const auto generation = tracker->generation()) {
-                frame = SurfaceStore::find_published_argb_frame(*layer.surface, *generation);
-            }
-        }
         const auto& backing = layer.surface->mapping.metadata;
-        if (frame) {
+        if (auto* gate = SurfaceStore::shared_page_publication_gate(*layer.surface)) {
+            SurfaceStore::PublishedFrameInfo info;
+            {
+                auto pin = gate->cpu_access();
+                if (!pin)
+                    return abi::ipc_error;
+                info = SurfaceStore::read_frame_pinned(*layer.surface, pin);
+            }
+            const auto& frame = info.frame;
+            if (!frame)
+                return abi::ipc_error;
             const FramebufferRectangle full { 0, 0, static_cast<float>(geometry.width),
                 static_cast<float>(geometry.height) };
             if (single && backing.width == geometry.width && backing.height == geometry.height &&
                 layer.source == full && layer.destination == full &&
-                (!background || (background == 0xff000000U && framebuffer_opaque(frame->pixels)))) {
+                (!background || info.coverage.all_opaque == true)) {
                 shared = { frame, &frame->pixels };
                 break;
             }
             blend_framebuffer_layer(pixels, geometry, frame->pixel_span(),
-                { backing.width, backing.height }, layer.source, layer.destination, background);
+                { backing.width, backing.height }, layer.source, layer.destination, background, &info.coverage);
             continue;
         }
         auto source = SurfaceStore::read_shared_argb(*layer.surface);
@@ -983,8 +983,10 @@ try
             background);
         recycle_pixel_buffer(std::move(*source));
     }
-    if (!shared && pixels.empty())
-        pixels.assign(geometry.pixel_count(), background);
+    if (!shared && pixels.empty()) {
+        pixels = acquire_pixel_buffer(geometry.pixel_count());
+        std::fill(pixels.begin(), pixels.end(), background);
+    }
     if (shared)
         display_.replace_shared_pixels(std::move(shared), swap.pid);
     else

@@ -20,6 +20,7 @@
 #include "foundation/camera_input.hpp"
 #include "foundation/file_page_cache.hpp"
 #include "graphics/surface_plane.hpp"
+#include "graphics/framebuffer_composition.hpp"
 
 namespace ilemu {
 
@@ -245,6 +246,14 @@ public:
     [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         std::span<std::uint64_t> expected_generations, ArgbSource source);
+    struct PublishedFrameInfo {
+        std::shared_ptr<const DisplayFrame> frame;
+        FramebufferCoverage coverage;
+    };
+    [[nodiscard]] static PublishedFrameInfo find_published_argb_frame_info(
+        const SharedPages& surface, std::uint64_t generation);
+    [[nodiscard]] static PublishedFrameInfo read_frame_pinned(
+        const SharedPages& surface, const SurfacePublicationGate::CpuAccess& pin);
     static void cache_published_argb_frame(const SharedPages& surface,
         std::uint64_t generation, std::shared_ptr<const DisplayFrame> frame);
     [[nodiscard]] static std::shared_ptr<const DisplayFrame> find_published_argb_frame(
@@ -344,6 +353,7 @@ public:
         unsigned rotation, bool mirror = false) const;
 
 private:
+    static std::optional<std::vector<std::uint32_t>> gather_argb(const SharedPages& surface);
     [[nodiscard]] static bool publish_deferred_argb_impl(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned);

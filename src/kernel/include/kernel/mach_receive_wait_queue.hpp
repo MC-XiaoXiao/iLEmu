@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -90,7 +91,7 @@ public:
         Discard discard)
     {
         // Rights destruction can reenter IPC. Detach first, then destroy.
-        std::vector<Message> messages;
+        std::map<std::uint64_t, Message> messages;
         for (auto it = tickets_.begin(); it != tickets_.end();) {
             auto& ticket = it->second;
             if (ticket.task != task ||
@@ -100,10 +101,10 @@ public:
             }
             detach(ticket);
             if (ticket.message)
-                messages.push_back(std::move(*ticket.message));
+                messages.emplace(it->first, std::move(*ticket.message));
             it = tickets_.erase(it);
         }
-        for (auto& message : messages)
+        for (auto& [sequence, message] : messages)
             discard(message);
     }
 
@@ -118,7 +119,7 @@ private:
             waiting_.erase(it);
     }
     std::function<void(std::uint32_t)> completion_handler_;
-    std::map<std::uint64_t, Ticket> tickets_;
-    std::map<std::uint32_t, std::map<std::uint64_t, Ticket*>> waiting_;
+    std::unordered_map<std::uint64_t, Ticket> tickets_;
+    std::unordered_map<std::uint32_t, std::map<std::uint64_t, Ticket*>> waiting_;
 };
 } // namespace ilemu

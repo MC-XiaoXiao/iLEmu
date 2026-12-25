@@ -30,6 +30,12 @@
 
 namespace ilemu {
 struct AddressSpace64CacheCheck {
+    static bool local_mru(const AddressSpace64& space, std::uint64_t base)
+    {
+        const auto lock = space.lock_mappings();
+        return space.mappings_->recent_set(base)[0].base == base;
+    }
+
     static bool cached(const AddressSpace64& space, std::uint64_t base)
     {
         const auto lock = space.lock_mappings();
@@ -604,6 +610,16 @@ void check_vm_map_summary_cache()
     require(!map.region_summary_at(base + 8), "unmap invalidates summary cache");
     map.clear();
     require(!map.overlaps(base, base + page_size, MemoryPermission::None), "clear invalidates summary cache");
+    VmMap64 source;
+    source.map_or(base, base + page_size, writable);
+    require(source.region_summary_at(base).has_value(), "prime move source");
+    VmMap64 moved(std::move(source));
+    map.map_or(base, base + page_size, read_only);
+    require(map.region_summary_at(base).has_value(), "prime move destination");
+    map = std::move(moved);
+    require(!source.region_summary_at(base) && !moved.region_summary_at(base) &&
+            map.accessible(base, base + 1, MemoryPermission::Write), "move retained stale summary");
+    map.clear();
     // Exercise direct-mapped collisions, sparse holes and non-recent hits.
     for (unsigned n = 0; n < 160; ++n) {
         const auto address = base + 2 * n * page_size;
@@ -830,6 +846,13 @@ void check_file_backed_pages()
 
     AddressSpace64 space;
     AddressSpace64 reader;
+    require(reader.map(base, page_size, writable) && reader.read64(base) == 0 &&
+            reader.unmap(base, page_size) &&
+            reader.map_file(base, page_size, read_only, "arm64-memory-callbacks", 0,
+                AddressSpace64::MappingMode::Exclusive, fileno(file.get())) &&
+            reader.read64(base) == 42 && reader.unmap(base, page_size) &&
+            reader.map(base, page_size, writable) && reader.read64(base) == 0 &&
+            reader.unmap(base, page_size), "file interval reused a stale gap or removed mapping");
     require(space.map_file(base, page_size, writable, "arm64-memory-callbacks", 0,
                 AddressSpace64::MappingMode::Exclusive, fileno(file.get())),
         "map a demand-paged file");
@@ -1351,9 +1374,39 @@ void check_code_page_cache_permission_revocation()
       require(!memory.read_code(page1), "aliased code bypassed verification"); }
 }
 
+void check_recent_page_promotion()
+{
+    AddressSpace64 space;
+    constexpr auto second = base ^ (4097ULL * page_size);
+    constexpr auto third = base ^ (8194ULL * page_size);
+    require(space.map(base, page_size, writable) && space.map(second, page_size, writable) &&
+            space.map(third, page_size, writable) && space.write64(base, 11) &&
+            space.write64(second, 22) && space.read64(base) == 11, "promote first colliding page");
+    require(AddressSpace64CacheCheck::local_mru(space, base) &&
+            !AddressSpace64CacheCheck::cached(space, third) &&
+            AddressSpace64CacheCheck::local_mru(space, base), "miss reordered the colliding pages");
+    require(space.write64(third, 33) && AddressSpace64CacheCheck::local_mru(space, third) &&
+            AddressSpace64CacheCheck::cached(space, base) &&
+            !AddressSpace64CacheCheck::cached(space, second) &&
+            AddressSpace64CacheCheck::cached(space, third) && space.read64(second) == 22,
+        "cache miss displaced the hot way or evicted resident data");
+}
+
 void check_recent_pages_outside_slice()
 {
     AddressSpace64 space;
+    // Toggle corresponding bits of the page and its folded high part.
+    constexpr auto collision = base ^ (4097ULL * page_size);
+    require(space.map(collision, page_size, writable) && space.write64(collision, 77) &&
+            space.map(base, 256 * page_size, writable), "map colliding pages");
+    for (unsigned i = 0; i < 256; ++i)
+        require(space.write64(base + i * page_size, i + 1), "populate medium mapping");
+    require(AddressSpace64CacheCheck::cached(space, base) &&
+            AddressSpace64CacheCheck::cached(space, collision) &&
+            space.unmap(base, 256 * page_size) &&
+            !AddressSpace64CacheCheck::cached(space, base) &&
+            AddressSpace64CacheCheck::cached(space, collision) &&
+            space.read64(collision) == 77, "two-way eviction dropped or retained the wrong page");
     require(space.map(base, 2 * page_size, writable), "map recent pages");
     require(space.write64(base, 11) && space.read64(base) == 11, "initial direct access");
     require(space.write64(base + page_size, 33) && space.unmap(base, page_size) &&
@@ -1483,6 +1536,7 @@ int main(int argc, char** argv)
     check_multi_range_executable_invalidation();
     check_shared_executable_isolation();
     check_code_page_cache_permission_revocation();
+    check_recent_page_promotion();
     check_recent_pages_outside_slice();
     check_copy_resident_rejects_lower_bound_miss();
     std::cout << "ARM64 memory callback checks passed\n";

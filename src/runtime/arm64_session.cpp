@@ -741,7 +741,7 @@ namespace {
             if (waits_.host_count || !gles_waiting_tasks_.empty())
                 *next_wait_poll_ = std::min(*next_wait_poll_, now + host_poll_interval);
         }
-        return scan_all || !ready_tasks_.empty();
+        return scan_all || !ready_tasks_.empty() || deliver;
     }
 
     bool Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
@@ -1601,8 +1601,8 @@ namespace {
                     progress.continued_lanes, &equal_peer) != XnuPreemption::None; },
                 [&] {
                     // round_start is already a lower bound for this sample.
-                    return check_time && (round_start >= local_deadline ||
-                        std::chrono::steady_clock::now() >= local_deadline);
+                    return round_start >= local_deadline ||
+                        (check_time && std::chrono::steady_clock::now() >= local_deadline);
                 });
             if (reason == Arm64GuardExit::None)
                 return true;
@@ -1648,7 +1648,10 @@ namespace {
                     (svc == 0x80U && arm64_slice_local_syscall(state));
                 if (!eligible)
                     return false;
-                if (!guard(std::exchange(check_time_next, false) || (local_calls & 7U) == 0U))
+                if (!guard(std::exchange(check_time_next, false) ||
+                        (local_calls == 0 && (prior_slice_ticks >= 16384 ||
+                            local_deadline - round_start < std::chrono::microseconds { 150 })) ||
+                        (local_calls & 7U) == 7U))
                     return false;
                 if (svc == 0x80U) {
                     const auto number = static_cast<std::int32_t>(state.x[16]);
@@ -1896,10 +1899,12 @@ namespace {
             if (pid != initial_pid)
                 progress.active = nullptr;
         }
+        if (!realtime_pacer_) {
+            wake_threads({}, true, progress.preferred);
+            return {};
+        }
         const auto now = std::chrono::steady_clock::now();
         const bool swept = wake_threads(now, true, progress.preferred);
-        if (!realtime_pacer_)
-            return {};
         return swept ? std::chrono::steady_clock::now() : now;
     }
 

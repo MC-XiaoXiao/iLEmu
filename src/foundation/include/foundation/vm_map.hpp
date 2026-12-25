@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <bitset>
 #include <map>
 #include <memory>
 #include <optional>
@@ -120,29 +121,21 @@ private:
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
     {
-        valid_summaries_ = 0;
-        recent_count_ = 0;
+        valid_summaries_.reset();
+        last_region_ = {};
     }
     // Index by the requested page, not the region base. Real maps contain
-    // large aligned ranges, so mix page strides into the top six bits.
+    // large aligned ranges, so mix page strides into the top eight bits.
     static constexpr std::size_t summary_index(Address address) noexcept
     {
-        return ((std::uint64_t { address } >> 12) * 0x9e3779b97f4a7c15ULL) >> 58;
+        return ((std::uint64_t { address } >> 12) * 0x9e3779b97f4a7c15ULL) >> 56;
     }
     void cache_summary(Address address, const RegionSummary& summary) const noexcept
     {
         const auto index = summary_index(address);
-        valid_summaries_ |= std::uint64_t { 1 } << index;
+        valid_summaries_.set(index);
         summary_cache_[index] = summary;
-        remember(summary);
-    }
-    void remember(const RegionSummary& summary) const noexcept
-    {
-        if (recent_count_ < recent_.size())
-            ++recent_count_;
-        for (auto i = recent_count_ - 1; i > 0; --i)
-            recent_[i] = recent_[i - 1];
-        recent_[0] = summary;
+        last_region_ = summary;
     }
 
     std::map<Address, Region> regions_;
@@ -153,24 +146,17 @@ private:
             return address >= region.address && address < region.end;
         };
         // The last interval also covers sequential reads crossing pages.
-        for (std::size_t i = 0; i < recent_count_; ++i) {
-            if (contains(recent_[i])) {
-                if (i)
-                    std::swap(recent_[0], recent_[i]);
-                return &recent_[0];
-            }
-        }
+        if (contains(last_region_))
+            return &last_region_;
         const auto index = summary_index(address);
-        if (!(valid_summaries_ & (std::uint64_t { 1 } << index)) ||
-            !contains(summary_cache_[index]))
+        if (!valid_summaries_[index] || !contains(summary_cache_[index]))
             return nullptr;
-        remember(summary_cache_[index]);
-        return &recent_[0];
+        last_region_ = summary_cache_[index];
+        return &last_region_;
     }
-    mutable std::array<RegionSummary, 8> recent_ {};
-    mutable std::size_t recent_count_ {};
-    mutable std::uint64_t valid_summaries_ {};
-    mutable std::array<RegionSummary, 64> summary_cache_ {};
+    mutable RegionSummary last_region_ {};
+    mutable std::bitset<256> valid_summaries_;
+    mutable std::array<RegionSummary, 256> summary_cache_ {};
 };
 
 using VmMap = BasicVmMap<std::uint32_t>;

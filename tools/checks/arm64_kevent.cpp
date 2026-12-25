@@ -739,6 +739,108 @@ void check_process(Fixture& f)
     idle();
 }
 
+void check_namespace_aliases()
+{
+    xnu::ipc::MachNamespaceTable table;
+    constexpr auto send = type_mask(Right::Send);
+    table.create_task(7);
+    require(table.install(7, 90, 51, send, 3) && table.install(7, 20, 51, send) &&
+            table.install(7, 40, 51, type_mask(Right::SendOnce)) &&
+            table.name_for(7, 51) == 20 && table.name_for(7, 51, Right::SendOnce) == 40 &&
+            table.destroy_name(7, 20) && table.name_for(7, 51) == 40 &&
+            table.rename(7, 90, 10) && table.name_for(7, 51) == 10, "sorted namespace aliases");
+    require(table.install(0, 11, 51, send) && table.install(4096, 12, 51, send),
+        "index low and high task IDs");
+    for (unsigned i = 100; i < 1200; ++i)
+        table.create_task(i);
+    table.destroy_task(0);
+    require(!table.lookup(0, 11) && table.install(0, 11, 52, send), "reuse task slot");
+    require(table.rename(0, 11, 17) && !table.lookup(0, 11) && table.name_for(0, 52) == 17 &&
+            table.rename(7, 10, 80) && table.name_for(7, 51) == 40 &&
+            !table.rename(7, 80, 40) && table.rename(7, 80, 10),
+        "singleton or alias rename changed an unrelated index");
+    const auto dead = table.mark_object_dead(51);
+    require(dead.size() == 3 && dead[0].task == 7 && dead[0].name == 10 &&
+            dead[1].name == 40 && dead[2].task == 4096 &&
+            table.user_references(7, 10, Right::DeadName) == 3 &&
+            !table.has_send_rights(51) && table.has_send_rights(52) &&
+            table.mark_object_dead(51).empty(), "dead-name conversion crossed task boundaries");
+    table.destroy_task(7);
+    table.destroy_task(4096);
+    require(table.mark_object_dead(51).empty(), "destroy left a stale reverse index");
+}
+
+void check_incremental_batch(Fixture& f)
+{
+    const auto fd = f.queue();
+    for (unsigned id = 1; id <= 24; ++id)
+        f.add(fd, { id, filter_user, event_add | event_clear });
+    f.expect_empty(fd);
+    const auto port = f.port(Right::Receive);
+    const std::array batch {
+        KeventValue { 25, filter_user, event_add | event_clear, user_note_trigger },
+        KeventValue { 22, filter_user, event_add | event_clear, user_note_trigger },
+        KeventValue { 2, filter_user, 0, user_note_trigger },
+        KeventValue { 22, filter_user, 0, user_note_trigger },
+        KeventValue { port, filter_mach_port, event_add | event_dispatch },
+        KeventValue { 30, filter_timer, event_add | event_one_shot, 0, 10 }
+    };
+    require(f.kevent(fd, batch, 8) == 3 && f.event().ident == 2 &&
+            f.event(1).ident == 22 && f.event(2).ident == 25, "batch order or duplicate trigger");
+    f.expect_empty(fd);
+    f.add(fd, { 3, filter_user, event_delete });
+    f.expect_empty(fd);
+    const std::array shots {
+        KeventValue { 4, filter_user, event_add | event_one_shot, user_note_trigger },
+        KeventValue { 5, filter_user, event_add | event_one_shot, user_note_trigger }
+    };
+    require(f.kevent(fd, shots, 2) == 2 && f.event().ident == 4 && f.event(1).ident == 5,
+        "consecutive one-shot erasures skipped a shifted note");
+    const std::array trigger { KeventValue { 24, filter_user, 0, user_note_trigger } };
+    require(f.kevent(fd, trigger, 1) == 1 && f.event().ident == 24, "shifted registration index");
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(port));
+    }
+    require(f.kevent(fd, {}, 1) == 1 && f.event().ident == port, "appended Mach dependency");
+    f.ticks += f.cpu.counter_frequency() / 100;
+    require(f.kevent(fd, {}, 1) == 1 && f.event().ident == 30, "appended timer deadline");
+}
+
+void check_clean_receive(Fixture& f)
+{
+    const auto fd = f.queue();
+    const auto port = f.port(Right::Receive), sibling = f.port(Right::Receive);
+    const auto input = f.port(Right::PortSet), other = f.port(Right::PortSet);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        require(f.shared->insert_mach_port_set_member_locked(f.object(input), f.object(port)) &&
+                f.shared->insert_mach_port_set_member_locked(f.object(other), f.object(sibling)),
+            "attach clean receive members");
+    }
+    f.add(fd, { other, filter_mach_port, event_add | event_dispatch }, true);
+    f.expect_empty(fd, true);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(port));
+        f.shared->mach_queues.at(f.object(port)).front().bytes[4] = std::byte { 24 };
+    }
+    const auto before = f.shared->mach_queue_generation_snapshot();
+    const std::array receive { KeventValue { input, filter_mach_port, event_add | event_dispatch,
+        darwin::mach_message::option_receive, 0, 0, { message_bytes, 128 } } };
+    require(f.kevent(fd, receive, 1, true, true) == 1 && f.event(0, true).ident == input &&
+            !f.event(0, true).filter_flags && before == f.shared->mach_queue_generation_snapshot(),
+        "clean dispatch receive changed queue stamps");
+    f.expect_empty(fd, true);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        f.post_locked(f.object(port));
+        f.post_locked(f.object(sibling));
+    }
+    require(f.kevent(fd, {}, 2, true, true) == 1 && f.event(0, true).ident == other,
+        "dispatch reactivated or cached sibling was lost");
+}
+
 void check_incremental_dispatch(Fixture& f)
 {
     const auto child = f.queue(), parent = f.queue();
@@ -815,6 +917,36 @@ void check_mach_timer(Fixture& f)
     f.kernel.select_thread(0);
 }
 
+void check_receive_drains_nested_watch(Fixture& f)
+{
+    const auto parent = f.queue(), left = f.queue(), right = f.queue(), leaf = f.queue();
+    const auto set = f.port(Right::PortSet), port = f.port(Right::Receive);
+    {
+        const std::lock_guard lock { f.shared->mach_mutex };
+        require(f.shared->insert_mach_port_set_member_locked(f.object(set), f.object(port)),
+            "attach shared leaf member");
+        f.post_locked(f.object(port));
+        f.shared->mach_queues.at(f.object(port)).front().bytes[4] = std::byte { 24 };
+    }
+    f.add(leaf, { set, filter_mach_port, event_add }, true);
+    f.add(left, { leaf, filter_read, event_add });
+    f.add(right, { leaf, filter_read, event_add });
+    f.add(parent, { left, filter_read, event_add }, true);
+    f.add(parent, { set, filter_mach_port, event_add | event_dispatch,
+        darwin::mach_message::option_receive, 0, 0, { message_bytes, 128 } }, true);
+    f.add(parent, { right, filter_read, event_add }, true);
+
+    // Left memoizes a readable leaf. The intervening receive drains the
+    // only message, so Right must probe the same leaf again in this scan.
+    const auto before = f.shared->mach_queue_generation_snapshot();
+    require(f.kevent(parent, {}, 3, true, true) == 2 &&
+            f.event(0, true).ident == left && f.event(0, true).data == 1 &&
+            f.event(1, true).ident == set && !f.event(1, true).filter_flags &&
+            f.shared->mach_queue_generation_snapshot() == before,
+        "clean dequeue left stale readability in the right branch");
+    f.expect_empty(parent, true);
+}
+
 void check_receive_activates_sibling(Fixture& f)
 {
     const auto fd = f.queue(), leaf = f.queue(), left = f.queue(), right = f.queue();
@@ -843,7 +975,7 @@ void check_receive_activates_sibling(Fixture& f)
     f.add(left, { leaf, filter_read, event_add });
     f.add(right, { leaf, filter_read, event_add });
     f.add(fd, { left, filter_read, event_add }, true);
-    f.add(fd, { a, filter_mach_port, event_add | event_disable }, true);
+    f.add(fd, { a, filter_mach_port, event_add | event_disable | event_dispatch }, true);
     f.add(fd, { b, filter_mach_port, event_add }, true);
     f.add(fd, { right, filter_read, event_add }, true);
     f.expect_empty(fd, true);
@@ -957,7 +1089,11 @@ int main()
     check_system_events(fixture);
     check_process(fixture);
     check_mach(fixture);
+    check_receive_drains_nested_watch(fixture);
     check_receive_activates_sibling(fixture);
+    check_namespace_aliases();
+    check_incremental_batch(fixture);
+    check_clean_receive(fixture);
     check_incremental_dispatch(fixture);
     check_mach_timer(fixture);
     std::cout << "ARM64 kqueue negative cache checks passed\n";

@@ -16,6 +16,7 @@
 #include <memory_resource>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -442,6 +443,7 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
                 mappings_->immutable_code_regions.push_back(
                     { start, start + length, offset, verified->view->content_identity() });
         }
+        mappings_->file_interval = {};
         mappings_->files.emplace(
             start, FileMapping { end, offset, std::move(file), std::move(verified), shared_vnode });
     }
@@ -519,6 +521,7 @@ bool AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
 
 void AddressSpace64::unmap_file_locked(std::uint64_t start, std::uint64_t end)
 {
+    mappings_->file_interval = {};
     auto iter = mappings_->files.lower_bound(start);
     if (iter != mappings_->files.begin()) {
         auto previous = std::prev(iter);
@@ -648,6 +651,7 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
     const auto lock = lock_mappings();
     const auto shared_lock = lock_shared_pages();
     child->mappings_->map = mappings_->map;
+    child->mappings_->file_interval = {};
     child->mappings_->files = mappings_->files;
     child->mappings_->immutable_code_regions = mappings_->immutable_code_regions;
     child->mappings_->pages = mappings_->pages;
@@ -935,6 +939,7 @@ void AddressSpace64::clear()
     const auto lock = lock_mappings();
     preserve_resident_peak_locked();
     mappings_->map.clear();
+    mappings_->file_interval = {};
     mappings_->files.clear();
     mappings_->immutable_code_regions.clear();
     mappings_->clear_local_pages();
@@ -1326,11 +1331,25 @@ std::unique_lock<std::mutex> AddressSpace64::lock_shared_pages() const
                                  : std::unique_lock<std::mutex> { };
 }
 
-AddressSpace64::RecentPage& AddressSpace64::MappingState::recent_page(
+const AddressSpace64::RecentPage& AddressSpace64::MappingState::recent_page(
     std::uint64_t base) const
 {
-    const auto page = base / page_size;
-    return recent_pages[(page ^ (page >> 13)) & (recent_pages.size() - 1)];
+    auto& ways = recent_set(base);
+    if (ways[1].base == base)
+        std::swap(ways[0], ways[1]);
+    return ways[0];
+}
+
+void AddressSpace64::MappingState::remember_page(RecentPage entry) const
+{
+    auto& ways = recent_set(entry.base);
+    if (ways[0].base != entry.base) {
+        if (ways[1].base == entry.base)
+            std::swap(ways[0], ways[1]);
+        else
+            ways[1] = ways[0];
+    }
+    ways[0] = entry;
 }
 
 AddressSpace64::PageMap::iterator AddressSpace64::MappingState::local_page_lower_bound(
@@ -1341,7 +1360,7 @@ AddressSpace64::PageMap::iterator AddressSpace64::MappingState::local_page_lower
         return entry.iterator;
     const auto found = pages.lower_bound(base);
     if (found != pages.end() && found->first == base)
-        entry = { base, found };
+        remember_page({ base, found });
     return found;
 }
 
@@ -1356,13 +1375,15 @@ void AddressSpace64::MappingState::erase_local_pages(
         invalidate_write_pte_range(start, end);
         unsigned erased = 0;
         for (auto it = first; it != last; ++it) {
-            if (++erased > 64) {
+            if (++erased > 1024) {
                 recent_pages.fill({});
                 break;
             }
-            auto& slot = recent_page(it->first);
-            if (slot.base == it->first)
-                slot = {};
+            auto& ways = recent_set(it->first);
+            if (ways[0].base == it->first)
+                ways[0] = std::exchange(ways[1], RecentPage {});
+            else if (ways[1].base == it->first)
+                ways[1] = {};
         }
         pages.erase(first, last);
     }
@@ -1387,18 +1408,24 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     std::uint64_t base, PageMap& pages, bool* faulted, bool* anonymous_hole) const
 {
-    auto& recent = &pages == &mappings_->pages ? mappings_->recent_page(base)
-                                              : shared_pages_locked(base)->recent_page(base);
+    const auto& recent = &pages == &mappings_->pages ? mappings_->recent_page(base)
+                                                    : shared_pages_locked(base)->recent_page(base);
     if (recent.base == base)
         return &recent.iterator->second;
-    return resolve_uncached_page_locked(base, pages, recent, faulted, anonymous_hole);
+    return resolve_uncached_page_locked(base, pages, faulted, anonymous_hole);
 }
 
 // Keep file I/O, verification and page-in accounting off the resident hit path.
 AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
-    std::uint64_t base, PageMap& pages, RecentPage& recent, bool* faulted,
+    std::uint64_t base, PageMap& pages, bool* faulted,
     bool* anonymous_hole) const
 {
+    const auto remember = [&](PageMap::iterator it) {
+        if (&pages == &mappings_->pages)
+            mappings_->remember_page({ base, it });
+        else
+            shared_pages_locked(base)->recent_page(base) = { base, it };
+    };
     // Sequential reads often cross a cold page boundary. An exact cached
     // predecessor gives the lower bound even across holes. Only use a node
     // from this map, under the same lock as erase_local_pages.
@@ -1411,7 +1438,7 @@ AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
         return pages.lower_bound(base);
     }();
     if (resident != pages.end() && resident->first == base) {
-        recent = { base, resident };
+        remember(resident);
         return &resident->second;
     }
     const auto mapping = mappings_->file_mapping_at(base);
@@ -1466,7 +1493,7 @@ AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
     const auto entry = pages.emplace_hint(resident, base,
         Page { std::move(backing), !shared, shared });
     mappings_->invalidate_read_pte_range(base, base + page_size);
-    recent = { base, entry };
+    remember(entry);
     if (auto* events = TaskVmEvents::current()) {
         events->fault();
         if (page_in)
@@ -1514,7 +1541,7 @@ AddressSpace64::Page* AddressSpace64::allocate_page_locked(
     auto [entry, inserted] =
         pages.try_emplace(base, Page { std::move(backing), false, purgable });
     if (&pages == &mappings_->pages)
-        mappings_->recent_page(base) = { base, entry };
+        mappings_->remember_page({ base, entry });
     else
         shared_pages_locked(base)->recent_page(base) = { base, entry };
     if (inserted) {

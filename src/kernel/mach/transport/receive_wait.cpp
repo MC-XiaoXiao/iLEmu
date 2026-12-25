@@ -10,6 +10,8 @@ namespace ilemu {
 KernelSharedState::MachReceiveWaiters::Ticket*
 KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destination)
 {
+    if (mach_receive_waiters.empty())
+        return nullptr;
     auto* selected = mach_receive_waiters.first(destination);
     auto position =
         selected ? selected->receive.wait_queue_sequence : UINT64_MAX;

@@ -19,7 +19,9 @@
 #include "mach/support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <unordered_map>
 #include <iterator>
 #include <limits>
 #include <new>
@@ -35,7 +37,21 @@ namespace ilemu {
 struct Arm64DarwinKernel::KqueueProbe {
     std::uint64_t mach_generation;
     bool timers_clean, reuse;
-    std::optional<std::size_t> changed {};
+    static constexpr std::size_t capacity = 8;
+    std::array<std::size_t, capacity> changed {};
+    std::size_t changed_count {};
+
+    void include(std::size_t index)
+    {
+        // Preserve registration order even for reversed or repeated changes.
+        const auto end = changed.begin() + static_cast<std::ptrdiff_t>(changed_count);
+        const auto pos = std::lower_bound(changed.begin(), end, index);
+        if (pos != end && *pos == index)
+            return;
+        std::move_backward(pos, end, end + 1);
+        *pos = index;
+        ++changed_count;
+    }
 };
 
 struct Arm64DarwinKernel::Kqueue {
@@ -133,6 +149,52 @@ struct Arm64DarwinKernel::Kqueue {
     bool may_have_timers {};
     bool may_watch_queues {};
     std::vector<Registration> registrations;
+    struct Key {
+        std::uint64_t ident;
+        std::int16_t filter;
+        bool operator==(const Key&) const = default;
+    };
+    struct Hash {
+        std::size_t operator()(Key key) const noexcept
+        {
+            return std::hash<std::uint64_t> {}(key.ident ^
+                (std::uint64_t { static_cast<std::uint16_t>(key.filter) } << 48));
+        }
+    };
+    std::unordered_map<Key, std::size_t, Hash> indices;
+
+    void reindex(std::size_t start = 0)
+    try {
+        if (!start || registrations.size() <= 16)
+            indices.clear();
+        if (registrations.size() <= 16)
+            return;
+        if (indices.empty())
+            start = 0;
+        for (auto i = start; i < registrations.size(); ++i)
+            indices[{ registrations[i].ident, registrations[i].filter }] = i;
+    } catch (const std::bad_alloc&) {
+        // The registration change has already committed. Fall back to linear search.
+        indices.clear();
+    }
+
+    auto erase_registration(std::vector<Registration>::iterator note)
+    {
+        const Key removed { note->ident, note->filter };
+        const auto next = registrations.erase(note);
+        if (registrations.size() <= 16) {
+            indices.clear();
+        } else if (!indices.empty()) {
+            indices.erase(removed);
+            // Every remaining key already has a slot. Update only shifted
+            // registrations, without allocating even on the one-shot path.
+            for (auto it = next; it != registrations.end(); ++it)
+                indices.at({ it->ident, it->filter }) =
+                    static_cast<std::size_t>(it - registrations.begin());
+        }
+        return next;
+    }
+
     // A hint only. Erasure can shift indices, so verify both keys on every hit.
     std::size_t last_change {};
     std::optional<darwin::kqueue::WireFormat> wire_format;
@@ -326,12 +388,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         return ReturnValue::failure(error::invalid_argument);
     kqueue.wire_format = format;
     auto& notes = kqueue.registrations;
-    // A single in-place edit cannot shift indices or change the timer minimum.
-    // Only specialize a complete negative scan with no dynamic descriptors.
+    // Updates and appends leave untouched indices and dependencies intact.
+    // Timer replacement needs a full scan to recover a possibly later minimum.
     std::optional<KqueueProbe> incremental;
-    if (changes.size() == 1 && capacity && kqueue.negative.dynamic_notes.empty() &&
-        (changes.front().filter == filter_mach_port || changes.front().filter == filter_user) &&
-        !(changes.front().flags & (event_add | event_delete | event_receipt)) &&
+    if (!changes.empty() && changes.size() <= KqueueProbe::capacity &&
+        capacity && kqueue.negative.dynamic_notes.empty() &&
+        std::ranges::all_of(changes, [](const auto& change) {
+            return !(change.flags & (event_delete | event_receipt)) &&
+                (change.filter == filter_mach_port || change.filter == filter_user ||
+                    (change.filter == filter_timer && (change.flags & event_add)));
+        }) &&
         !kqueue.probe(*shared_state_, pid(), now, frequency)) {
         incremental = KqueueProbe { shared_state_->mach_queue_generation_snapshot(), true, false };
     }
@@ -350,11 +416,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         };
         auto note = kqueue.last_change < notes.size() && matches(notes[kqueue.last_change])
             ? notes.begin() + static_cast<std::ptrdiff_t>(kqueue.last_change)
-            : std::ranges::find_if(notes, matches);
+            : notes.end();
+        if (note == notes.end()) {
+            if (kqueue.indices.empty()) {
+                note = std::ranges::find_if(notes, matches);
+            } else if (const auto it = kqueue.indices.find({ event.ident, event.filter });
+                       it != kqueue.indices.end()) {
+                note = notes.begin() + static_cast<std::ptrdiff_t>(it->second);
+            }
+        }
         if ((flags & event_delete) != 0) {
             if (note == notes.end())
                 return error::no_entry;
-            notes.erase(note);
+            kqueue.erase_registration(note);
             return 0;
         }
         if ((flags & event_add) != 0) {
@@ -482,6 +556,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                 break;
             }
             case filter_timer: {
+                if (incremental) {
+                    if (note != notes.end())
+                        incremental.reset();
+                    else
+                        incremental->timers_clean = false;
+                }
                 if (event.data < 0)
                     return error::invalid_argument;
                 const auto now_ns =
@@ -513,6 +593,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             kqueue.may_watch_queues |= static_cast<bool>(update.watched_queue);
             if (note == notes.end()) {
                 notes.push_back(std::move(update));
+                kqueue.reindex(notes.size() - 1);
                 note = std::prev(notes.end());
             } else {
                 update.enabled = note->enabled;
@@ -543,7 +624,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         }
         kqueue.last_change = static_cast<std::size_t>(note - notes.begin());
         if (incremental)
-            incremental->changed = kqueue.last_change;
+            incremental->include(kqueue.last_change);
         if ((flags & event_disable) != 0) {
             note->enabled = false;
             note->activation.reset();
@@ -577,7 +658,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     if (receipts != 0 || capacity == 0)
         return { .first = receipts };
     const auto result = [&] {
-        if (incremental && incremental->changed) {
+        if (incremental && incremental->changed_count) {
             KqueueScan scan;
             return scan_kevents(kqueue, args[3], capacity, now, frequency, false,
                 current_thread_slot_, scan, *incremental);
@@ -644,9 +725,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
     // An in-place probe adds dependencies to the previous conservative set.
-    auto [global_mach_gen, timers_clean, reuse, changed] = probe;
+    auto& [global_mach_gen, timers_clean, reuse, changed, changed_count] = probe;
     bool observe = negative.has_cacheable_notes && !reuse;
-    if (observe && !changed) {
+    if (observe && !changed_count) {
         invalidate_wait_summary();
         const auto deadline = negative.timer_deadline;
         negative.begin(*shared_state_, task, global_mach_gen);
@@ -659,14 +740,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
             : queue.registrations.begin() + static_cast<std::ptrdiff_t>(*cursor++);
     };
+    std::size_t position = 0;
+    const auto next_change = [&] {
+        return position == changed_count ? queue.registrations.end()
+            : queue.registrations.begin() + static_cast<std::ptrdiff_t>(changed[position++]);
+    };
     const auto advance = [&](auto note) {
-        if (changed)
-            return queue.registrations.end();
+        if (changed_count)
+            return next_change();
         return reuse ? next_dynamic() : std::next(note);
     };
     std::uint32_t count = 0;
-    auto note = changed ? queue.registrations.begin() + static_cast<std::ptrdiff_t>(*changed)
-                        : reuse ? next_dynamic() : queue.registrations.begin();
+    auto note = changed_count ? next_change()
+                              : reuse ? next_dynamic() : queue.registrations.begin();
     while (note != queue.registrations.end() && count < capacity) {
         if (!note->enabled || (timers_clean && note->filter == filter_timer)) {
             note = advance(note);
@@ -959,20 +1045,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             continue;
         }
 
-        // Dispatch without receive only disables this note. A cleared user
+        // Dispatch disables this note. Check receive side effects below. A cleared user
         // trigger is also quiescent. Neither can activate a sibling. Keep
         // observing the suffix, but never publish a truncated observation.
         invalidate_wait_summary();
         const bool local = !peek && !(event.flags & event_one_shot) &&
             ((note->filter == filter_user && (clear || (event.flags & event_dispatch))) ||
-             (note->filter == filter_mach_port && (event.flags & event_dispatch) &&
-                !(extended && (note->filter_flags & mach_message::option_receive))));
-        if (!local) {
+             (note->filter == filter_mach_port && (event.flags & event_dispatch)));
+        const auto abandon = [&] {
             negative.valid = false;
             reuse = false;
             observe = false;
-            changed.reset();
-        }
+            changed_count = 0;
+        };
+        if (!local)
+            abandon();
         const Kqueue::Activation activity { source_generation,
             note->watched_queue ? 0 : event.data, event.filter_flags, event.flags };
         if (note->activation != activity) {
@@ -991,14 +1078,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto result = receive_kevent_mach_message_locked(ident,
                 note->extension[0], note->extension[1], note->filter_flags,
                 event.extension[1], senders);
+            // A plain dequeue can drain a nested watch without changing
+            // the enqueue generation. Discard all memoized positive counts.
+            scan = {};
             // Even failed copyout can discard the last send right and
             // enqueue a notification on a later (possibly nested) note.
             const auto generation = shared_state_->mach_queue_generation_snapshot();
+            // A plain dequeue only removes readiness. Queue posts, sender
+            // wakes and topology changes all advance the global stamp.
             if (generation != global_mach_gen) {
+                abandon();
                 global_mach_gen = generation;
-                scan = {};
             }
             if (!result) {
+                abandon();
                 ++note;
                 continue;
             }
@@ -1014,7 +1107,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         ++count;
         if ((event.flags & event_one_shot) != 0) {
-            note = queue.registrations.erase(note);
+            note = queue.erase_registration(note);
             continue;
         }
         if ((event.flags & event_dispatch) != 0) {
@@ -1056,6 +1149,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 nanoseconds_per_second, frequency, true);
             negative.timer_frequency = frequency;
         }
+        negative.mach_generation = global_mach_gen;
         negative.valid = true;
     }
     return { .first = count };
@@ -1357,8 +1451,10 @@ void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
                 return note.ident == static_cast<std::uint64_t>(fd) &&
                        (note.filter == filter_read || note.filter == filter_write ||
                            note.filter == filter_vnode);
-            }) != 0)
+            }) != 0) {
+            queue->reindex();
             queue->negative.valid = false;
+        }
     }
 }
 

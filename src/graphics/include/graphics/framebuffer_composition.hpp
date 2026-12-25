@@ -7,6 +7,7 @@
 #include "foundation/display_geometry.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -34,11 +35,20 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination, std::uint32_t background);
 
+struct FramebufferCoverage {
+    std::optional<bool> all_opaque;
+    // Conservative half-open bounds on rows containing nonzero ARGB words.
+    std::uint32_t first_nonzero_row {}, last_nonzero_row_exclusive {};
+};
+
+FramebufferCoverage framebuffer_coverage(std::span<const std::uint32_t> pixels,
+    DisplayGeometry geometry);
 bool framebuffer_opaque(std::span<const std::uint32_t> pixels);
 
 void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry geometry, std::span<const std::uint32_t> source_pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
-    const FramebufferRectangle& destination, std::uint32_t background = 0);
+    const FramebufferRectangle& destination, std::uint32_t background = 0,
+    const FramebufferCoverage* coverage = nullptr);
 
 } // namespace ilemu
