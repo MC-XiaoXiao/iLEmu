@@ -102,11 +102,17 @@ bool GlesPreparedTextures::capture(
     [[maybe_unused]] GlesProgramDraw* shared_draw)
 {
     for (auto& input : sources_) {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
         // Small inputs cost less to copy than to allocate and import a
         // hardware buffer. The ordinary CPU path also covers typed images,
         // mip chains, and callers that explicitly need a readable snapshot.
+        // Desktop Linux pools ExternalMemoryFd images, so keep smaller blur
+        // pyramid and UI layers on the GPU to avoid synchronous CPU readbacks.
+#if defined(__linux__) && !defined(__ANDROID__)
+        constexpr std::size_t minimum_pixels = 32U * 32U;
+#else
         constexpr std::size_t minimum_pixels = 128U * 128U;
+#endif
         const auto& texture = *textures_.texture(input.name);
         const auto& level = texture.levels.at(input.level);
         const auto& surface = input.readback.surface;

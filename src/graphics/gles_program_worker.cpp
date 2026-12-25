@@ -446,7 +446,7 @@ namespace {
         };
         void run()
         {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
             pthread_setname_np(pthread_self(), "ilemu-gles");
 #endif
             // Driver/display initialization can take several display periods.
@@ -1271,8 +1271,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         [backend = state_->backend, packet = draw->packet,
             read_target = draw->read_target, renderer = std::move(renderer),
             surface = std::move(surface)](DisplayFrame&) {
-            const bool share_images = renderer->program_target_api() ==
-                    GlesProgramTarget::Api::AndroidHardwareBuffer &&
+            const auto target_api = renderer->program_target_api();
+            const bool share_images =
+                (target_api == GlesProgramTarget::Api::AndroidHardwareBuffer ||
+                    target_api == GlesProgramTarget::Api::ExternalMemoryFd) &&
                 renderer->program_target_identity() ==
                     backend->renderer->program_target_identity();
             if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr))
