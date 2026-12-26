@@ -55,6 +55,12 @@ bool AddressSpace::copy_in_immutable_page(std::uint32_t address,
     if (!page.backing)
         record_resident_page_locked();
     note_canonical_page_change_locked(address);
+    atlas_pages_.erase(address);
+    if (page.copy_may_observe_shared) {
+        page.copy_may_observe_shared = false;
+        --native_shared_page_count_;
+        publish_native_aliases_locked();
+    }
     page.backing = std::move(backing);
     page.file_cached = true;
     page.copy_on_write_possible = true;

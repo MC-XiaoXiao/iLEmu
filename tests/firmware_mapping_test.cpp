@@ -101,10 +101,10 @@ static void check_identity(const std::filesystem::path& root)
 
     std::filesystem::resize_file(path, 256 * 1024);
     const auto mapped = MachOImage::parse(path);
-    auto view = ImmutableFileView::snapshot(*mapped.file_generation(), mapped.content_identity());
-    assert(view && view->read_only_descriptor() == -1);
+    auto view = ImmutableFileView::open(path, *mapped.file_generation(), mapped.content_identity(), 256 * 1024);
+    assert(view && view->acquire_read_only_descriptor());
     const auto again = MachOImage::parse(path);
-    assert(ImmutableFileView::snapshot(*again.file_generation(), again.content_identity()) == view);
+    assert(ImmutableFileView::open(path, *again.file_generation(), again.content_identity(), 256 * 1024) == view);
     write_image(path);
     assert(view->bytes().size() == 256 * 1024 && view->bytes().back() == std::byte {});
     assert(MachOImage::parse(path).content_identity() != mapped.content_identity());

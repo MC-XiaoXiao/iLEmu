@@ -300,6 +300,11 @@ public:
     bool map_anonymous(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, AnonymousMappingMode mode,
         VmMappingAttributes attributes = {});
+    // Replace only pristine, full RX pages from the specified file slice.
+    bool install_immutable_patched_pages(std::uint32_t base,
+        const ImmutableFileView& source, std::uint64_t offset,
+        const std::shared_ptr<GuestFileBacking>& atlas, std::uint32_t page_index,
+        std::uint32_t count);
     bool unmap(std::uint32_t address, std::uint32_t size);
     enum class FileSyncResult { Success, Unmapped, IoError };
     // Writes shared file pages through their retained backing descriptors.
@@ -817,7 +822,7 @@ private:
     [[nodiscard]] static std::byte read_byte_locked(
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
-        Page& page, bool* jit_eligibility_changed = nullptr,
+        std::uint32_t address, Page& page, bool* jit_eligibility_changed = nullptr,
         bool guest_write = false, const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
@@ -895,6 +900,11 @@ private:
     // File-backed vm_map entries remain range metadata until a guest access
     // faults an individual page into pages_. This mirrors XNU's vnode pager and
     // avoids constructing thousands of page objects during mmap.
+    struct AtlasPageOverride {
+        std::shared_ptr<const ImmutableFileView> view;
+        std::uint32_t page_index;
+    };
+    std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
     std::map<std::uint32_t, FileMapping> file_mappings_;
     // Sparse two-level lookup for resident pages. Tree ownership preserves
     // efficient range unmap while CPU callbacks avoid a tree search.
@@ -983,6 +993,13 @@ private:
     std::optional<NativeReleaseStore> native_release_store_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
+    std::size_t native_shared_file_mapping_count_ {};
+    std::size_t native_shared_page_count_ {};
+    void publish_native_aliases_locked() noexcept
+    {
+        native_has_writable_aliases_.store(native_shared_file_mapping_count_ ||
+            native_shared_page_count_, std::memory_order_release);
+    }
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>,

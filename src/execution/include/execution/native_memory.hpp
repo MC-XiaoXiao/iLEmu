@@ -173,12 +173,12 @@ public:
         std::uint32_t address, NativeAccess access) = 0;
     // Refresh a cached mapping without preparing a speculative access.
     // Empty tells the runner to discard the mapping.
-    // A pinned, untransformed private file interval. The descriptor is
-    // borrowed from bytes and remains valid until the last pin is dropped.
+    // The descriptor is pinned by descriptor_pin or by the transformed bytes.
     struct ImmutableExtent {
         std::shared_ptr<const std::byte> bytes;
         int descriptor;
         std::uint32_t base, size, permissions, offset_pages;
+        std::shared_ptr<const int> descriptor_pin {};
     };
     virtual std::optional<ImmutableExtent> immutable_extent(
         std::uint32_t, NativeAccess, std::uint32_t) { return {}; }

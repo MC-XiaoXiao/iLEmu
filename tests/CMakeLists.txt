@@ -23,6 +23,16 @@ target_link_libraries(hid_accelerometer_test PRIVATE iLEmu::foundation)
 add_test(NAME hid.accelerometer COMMAND hid_accelerometer_test)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(runner_transfer_test runner_transfer_test.c)
+    target_compile_options(runner_transfer_test PRIVATE -UNDEBUG -Wall -Wextra)
+    add_test(NAME native.runner_transfer COMMAND runner_transfer_test)
+
+    add_executable(native_memory_test native_memory_test.cpp)
+    target_compile_options(native_memory_test PRIVATE -UNDEBUG -fno-access-control)
+    target_include_directories(native_memory_test PRIVATE ../src/runtime)
+    target_link_libraries(native_memory_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME native.memory COMMAND native_memory_test)
+
     find_package(LibArchive REQUIRED)
     add_executable(firmware_mapping_test firmware_mapping_test.cpp)
     target_compile_options(firmware_mapping_test PRIVATE -UNDEBUG)

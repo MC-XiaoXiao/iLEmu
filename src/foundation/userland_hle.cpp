@@ -765,7 +765,7 @@ std::vector<std::string> UserlandHleCall::installed_functions(
     for (auto it = std::ranges::lower_bound(symbols, prefix, {},
              &UserlandHleRegistry::InstalledSymbol::name);
         it != symbols.end() && (*it)->name.starts_with(prefix); ++it) {
-        if (registry_.installed_calls_.contains((*it)->binding.address))
+        if (registry_.has_call((*it)->binding.address))
             result.push_back((*it)->name);
     }
     return result;
@@ -780,9 +780,8 @@ std::optional<std::vector<std::byte>> UserlandHleCall::original_function_code(
     auto bytes = memory_.read_bytes(*address, size);
     if (!bytes)
         return std::nullopt;
-    if (const auto installed = registry_.installed_calls_.find(*address);
-        installed != registry_.installed_calls_.end()) {
-        const auto& original = installed->second.original;
+    if (const auto installed = registry_.installed_call(*address)) {
+        const auto& original = installed->original;
         std::copy_n(original.begin(), std::min(original.size(), bytes->size()),
             bytes->begin());
     }
@@ -795,10 +794,10 @@ std::optional<std::uint32_t> UserlandHleCall::callable_alias(
     const auto source = symbol_address(symbol);
     if (!source)
         return std::nullopt;
-    const auto installed = registry_.installed_calls_.find(*source);
-    if (installed == registry_.installed_calls_.end())
+    const auto installed = registry_.installed_call(*source);
+    if (!installed)
         return std::nullopt;
-    return callable_entry(installed->second.id, symbol, prefix_arguments);
+    return callable_entry(installed->id, symbol, prefix_arguments);
 }
 
 std::optional<std::uint32_t> UserlandHleCall::callable_handler(
@@ -952,10 +951,10 @@ bool UserlandHleCall::tail_call_registered(std::string_view symbol)
     const auto address = registry_.symbol_address(symbol);
     if (!address)
         return false;
-    const auto installed = registry_.installed_calls_.find(*address);
-    if (installed == registry_.installed_calls_.end())
+    const auto installed = registry_.installed_call(*address);
+    if (!installed)
         return false;
-    tail_call_address_ = *address | (installed->second.thumb ? 1U : 0U);
+    tail_call_address_ = *address | (installed->thumb ? 1U : 0U);
     return true;
 }
 
@@ -1747,8 +1746,66 @@ UserlandHleRegistry::prepare_shared_cache_data_symbols(
     return symbols;
 }
 
-// Only immutable file offsets and configuration metadata are shared. Handler
-// objects, installed addresses, original instructions and trampolines stay local.
+// Canonicalize the complete registration layout once at the end of kernel
+// setup. A template hit then needs only a token and generation comparison.
+// Handlers remain task-local. The key is length-delimited, so equality
+// never relies on a hash collision being unlikely.
+void UserlandHleRegistry::compact_registrations()
+{
+    registrations_.shrink_to_fit();
+    std::string key;
+    const auto scalar = [&](auto value) {
+        key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    const auto string = [&](std::string_view value) {
+        scalar(value.size());
+        key.append(value);
+    };
+    scalar(routine_policy_);
+    scalar(registrations_.size());
+    for (const auto& r : registrations_) {
+        scalar(r.id);
+        string(r.image_suffix);
+        string(r.symbol);
+        scalar(r.prefix);
+        scalar(r.virtual_address.has_value());
+        scalar(r.virtual_address.value_or(0));
+        const auto& metadata = r.details();
+        scalar(metadata.objc_instance_method.has_value());
+        if (metadata.objc_instance_method) {
+            string(metadata.objc_instance_method->first);
+            string(metadata.objc_instance_method->second);
+        }
+        scalar(r.objc_class_method);
+        scalar(r.lookup);
+        scalar(r.patch);
+        scalar(r.kind);
+        scalar(r.state_abi);
+        scalar(bool(metadata.matches_image));
+        scalar(metadata.thumb_instructions.size());
+        for (const auto& site : metadata.thumb_instructions) {
+            scalar(site.size);
+            scalar(site.digest);
+        }
+    }
+    for (const auto* dependencies : { &guest_functions_, &guest_data_symbols_ }) {
+        scalar(dependencies->size());
+        for (const auto& [image, symbol] : *dependencies) {
+            string(image);
+            string(symbol);
+        }
+    }
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::weak_ptr<const void>> tokens;
+    std::lock_guard lock { mutex };
+    std::erase_if(tokens, [](const auto& item) { return item.second.expired(); });
+    auto& token = tokens[std::move(key)];
+    configuration_ = token.lock();
+    if (!configuration_)
+        token = configuration_ = std::make_shared<const int>(0);
+    configuration_generation_ = registration_generation_;
+}
+
 struct UserlandHleRegistry::PreparedSharedCache {
     struct Rule {
         std::uint16_t id;
@@ -1789,12 +1846,111 @@ struct UserlandHleRegistry::PreparedSharedCache {
     std::vector<SharedCacheDataSymbol> symbols;
     std::vector<std::uint16_t> registration_ids;
 
+    struct RxPatchAtlas {
+        struct Member {
+            std::shared_ptr<const ImmutableFileView> source;
+            std::vector<SharedInstalledCall> calls;
+        };
+        std::vector<Member> members;
+        std::shared_ptr<GuestFileBacking> backing;
+        // The plan already has dense indices and is ordered by member/offset.
+        std::vector<std::uint32_t> page_by_patch;
+    } atlas;
+    std::shared_ptr<const void> configuration;
+
+    void build_atlas(const DyldSharedCache& cache, const UserlandHleRegistry& registry)
+    {
+        constexpr auto page = AddressSpace::page_size;
+        atlas.members.resize(cache.files().size());
+        atlas.page_by_patch.resize(plan->patch_count(), UINT32_MAX);
+        std::vector<std::byte> bytes;
+        // Reject whole pages with overlapping sites, mixed images or dynamic
+        // rules. Installing one image must never pre-patch another image.
+        std::uint32_t last_file = UINT32_MAX;
+        std::uint64_t previous_end = 0;
+        for (std::size_t first = 0; first < plan->patch_count();) {
+            const auto head = plan->patch_view(first);
+            const auto offset = head.file_offset - head.file_offset % page;
+            if (last_file != head.file_index) {
+                last_file = head.file_index;
+                previous_end = 0;
+            }
+            bool eligible = previous_end <= offset && last_file < atlas.members.size();
+            std::size_t after = first;
+            std::size_t count = 0;
+            while (after < plan->patch_count()) {
+                const auto patch = plan->patch_view(after);
+                if (patch.file_index != last_file || patch.file_offset / page != offset / page)
+                    break;
+                const auto* r = registry.find_registration(registration_ids[after++]);
+                if (!r || !patch.patch_size)
+                    continue;
+                ++count;
+                // Objective-C methods already have a fixed implementation
+                // offset and instruction width in this generation's plan.
+                if (patch.image_index != head.image_index || patch.file_offset < previous_end ||
+                    patch.file_offset % page + patch.patch_size > page ||
+                    (patch.patch_size != 4 && !(patch.thumb && patch.patch_size == 2)) ||
+                    r->patch != EntryPatch::Memory || r->details().matches_image ||
+                    !r->details().thumb_instructions.empty())
+                    eligible = false;
+                previous_end = std::max(previous_end, patch.file_offset + patch.patch_size);
+            }
+            const auto begin = first;
+            first = after;
+            if (!eligible || !count)
+                continue;
+            auto& member = atlas.members[last_file];
+            if (!member.source)
+                member.source = cache.immutable_file_view_at(last_file);
+            if (!member.source)
+                continue;
+            const auto original = member.source->range(offset, page);
+            if (original.size() != page)
+                continue;
+            const auto index = static_cast<std::uint32_t>(bytes.size() / page);
+            bytes.insert(bytes.end(), original.begin(), original.end());
+            for (auto i = begin; i < after; ++i) {
+                const auto patch = plan->patch_view(i);
+                const auto id = registration_ids[i];
+                if (!id || !patch.patch_size)
+                    continue;
+                const auto delta = patch.file_offset - offset;
+                // patch.symbol is owned by plan (including mmap artifact plans).
+                auto& call = member.calls.emplace_back(SharedInstalledCall {
+                    patch.file_offset, id, patch.thumb, patch.patchable_8,
+                    patch.patch_size, {}, patch.symbol });
+                std::copy_n(original.data() + delta, patch.patch_size, call.original.begin());
+                auto* dest = bytes.data() + bytes.size() - page + delta;
+                if (patch.thumb)
+                    std::ranges::copy(make_thumb_hle_patch(patch.patch_size), dest);
+                else
+                    std::ranges::copy(little_endian_word(
+                        arm_svc_opcode | userland_hle_svc_namespace | id), dest);
+                atlas.page_by_patch[i] = index;
+            }
+        }
+        if (auto view = ImmutableFileView::publish(bytes)) {
+            atlas.backing = std::make_shared<GuestFileBacking>(view->backing_path(), 0, view->size());
+            atlas.backing->immutable_file_view = view;
+            atlas.backing->generation = view->generation();
+            atlas.backing->file_size = view->size();
+            atlas.backing->content_identity = view->content_identity();
+        } else {
+            atlas = {};
+        }
+    }
+
     using Slice = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t>;
     mutable std::mutex installation_mutex;
     mutable std::map<Slice, std::weak_ptr<const Installation>> installations;
 
     bool matches_configuration(const UserlandHleRegistry& registry) const
     {
+        if (configuration && configuration == registry.configuration_ &&
+            registry.configuration_generation_ == registry.registration_generation_ &&
+            rules.size() == registry.registrations_.size())
+            return true;
         return policy == registry.routine_policy_ && functions == registry.guest_functions_ &&
             data == registry.guest_data_symbols_ &&
             std::ranges::equal(rules, registry.registrations_,
@@ -1813,6 +1969,59 @@ struct UserlandHleRegistry::PreparedSharedCache {
         return true;
     }
 };
+
+const UserlandHleRegistry::SharedInstalledCall*
+UserlandHleRegistry::shared_call(std::uint32_t address) const
+{
+    if (removed_calls_.contains(address))
+        return nullptr;
+    auto it = std::ranges::upper_bound(shared_calls_, address, {}, &SharedCallExtent::base);
+    if (it == shared_calls_.begin())
+        return nullptr;
+    const auto& extent = *--it;
+    if (address - extent.base >= extent.size)
+        return nullptr;
+    const auto offset = extent.offset + (address - extent.base);
+    const auto& calls = extent.prepared->atlas.members[extent.file].calls;
+    const auto call = std::ranges::lower_bound(calls, offset, {}, &SharedInstalledCall::file_offset);
+    return call != calls.end() && call->file_offset == offset ? &*call : nullptr;
+}
+
+bool UserlandHleRegistry::has_call(std::uint32_t address) const
+{
+    return installed_calls_.contains(address) || shared_call(address);
+}
+
+std::optional<UserlandHleRegistry::InstalledCall>
+UserlandHleRegistry::installed_call(std::uint32_t address) const
+{
+    if (auto it = installed_calls_.find(address); it != installed_calls_.end())
+        return it->second;
+    if (auto* call = shared_call(address))
+        return InstalledCall { call->id, std::string { call->symbol }, call->thumb,
+            { call->original.begin(), call->original.begin() + call->original_size },
+            0, 0, {}, call->thumb_patchable_8 };
+    return {};
+}
+
+void UserlandHleRegistry::remove_call(std::uint32_t address)
+{
+    installed_calls_.erase(address);
+    if (shared_call(address))
+        removed_calls_.insert(address);
+}
+
+void UserlandHleRegistry::inherit_prepared_cache(const UserlandHleRegistry& parent)
+{
+    if (configuration_ && configuration_ == parent.configuration_ &&
+        configuration_generation_ == registration_generation_ &&
+        parent.configuration_generation_ == parent.registration_generation_ &&
+        parent.shared_hle_plan_registration_generation_ == parent.registration_generation_ &&
+        parent.prepared_cache_ && parent.prepared_cache_->complete) {
+        prepared_cache_ = parent.prepared_cache_;
+        shared_hle_plan_registration_generation_ = registration_generation_;
+    }
+}
 
 std::shared_ptr<const UserlandHleRegistry::Installation>
 UserlandHleRegistry::prepare_installation(const DyldSharedCache& cache,
@@ -1855,6 +2064,38 @@ UserlandHleRegistry::prepare_installation(const DyldSharedCache& cache,
     return result;
 }
 
+std::shared_ptr<UserlandHleRegistry::PreparedSharedCache>
+UserlandHleRegistry::build_prepared_cache(const DyldSharedCache& cache,
+    std::shared_ptr<const SharedHlePlan> plan, bool& complete)
+{
+    const auto architecture = plan->architecture;
+    auto prepared = std::make_shared<PreparedSharedCache>();
+    prepared->plan = std::move(plan);
+    prepared->policy = routine_policy_;
+    prepared->functions = guest_functions_;
+    prepared->data = guest_data_symbols_;
+    for (const auto& file : cache.files())
+        prepared->members.emplace_back(file.path);
+    prepared->rules.reserve(registrations_.size());
+    for (const auto& r : registrations_)
+        prepared->rules.push_back(PreparedSharedCache::Rule::from(*this, r));
+    prepared->symbols = prepare_shared_cache_data_symbols(cache, architecture, complete);
+    prepared->complete = complete;
+    // IDs are ordinal slots in the exact configuration checked above.
+    // Never retain a pointer into another registry's registration table.
+    prepared->registration_ids.reserve(prepared->plan->patch_count());
+    for (std::size_t i = 0; i < prepared->plan->patch_count(); ++i) {
+        const auto patch = prepared->plan->patch_view(i);
+        const auto* r = patch.rule ? find_registration(*patch.rule) : nullptr;
+        prepared->registration_ids.push_back(r ? r->id : 0U);
+    }
+    if (configuration_generation_ == registration_generation_)
+        prepared->configuration = configuration_;
+    if (complete)
+        prepared->build_atlas(cache, *this);
+    return prepared;
+}
+
 void UserlandHleRegistry::prepare_shared_cache_plan(
     const DyldSharedCache& cache, ArmArchitectureVersion architecture)
 {
@@ -1863,8 +2104,8 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         prepared_cache_->current(cache, architecture))
         return;
 
-    // Compare immutable configuration directly on first use in a new registry.
-    // Equal registration counts alone do not imply equal rules or ordering.
+    // Compacted registries compare canonical configuration tokens. Fall back
+    // to exact rules for callers that still register handlers incrementally.
     static std::mutex shared_plan_mutex;
     static std::vector<std::weak_ptr<const PreparedSharedCache>> templates;
     std::lock_guard plan_lock { shared_plan_mutex };
@@ -1883,26 +2124,7 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     // this registry. Neither the in-memory nor disk cache may retain them.
     bool complete = true;
     const auto prepare = [&](std::shared_ptr<const SharedHlePlan> plan) {
-        auto prepared = std::make_shared<PreparedSharedCache>();
-        prepared->plan = std::move(plan);
-        prepared->policy = routine_policy_;
-        prepared->functions = guest_functions_;
-        prepared->data = guest_data_symbols_;
-        for (const auto& file : cache.files())
-            prepared->members.emplace_back(file.path);
-        prepared->rules.reserve(registrations_.size());
-        for (const auto& r : registrations_)
-            prepared->rules.push_back(PreparedSharedCache::Rule::from(*this, r));
-        prepared->symbols = prepare_shared_cache_data_symbols(cache, architecture, complete);
-        prepared->complete = complete;
-        // IDs are ordinal slots in the exact configuration checked above.
-        // Never retain a pointer into another registry's registration table.
-        prepared->registration_ids.reserve(prepared->plan->patch_count());
-        for (std::size_t i = 0; i < prepared->plan->patch_count(); ++i) {
-            const auto patch = prepared->plan->patch_view(i);
-            const auto* r = patch.rule ? find_registration(*patch.rule) : nullptr;
-            prepared->registration_ids.push_back(r ? r->id : 0U);
-        }
+        auto prepared = build_prepared_cache(cache, std::move(plan), complete);
         if (complete)
             templates.emplace_back(prepared);
         prepared_cache_ = std::move(prepared);
@@ -2446,12 +2668,14 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 arm_svc_opcode | userland_hle_svc_namespace | registration.id);
             instruction.assign(svc.begin(), svc.end());
         }
-        if (const auto previous = installed_calls_.find(address);
-            previous != installed_calls_.end()) {
-            auto& old = previous->second;
+        if (auto previous = installed_call(address)) {
+            auto& old = *previous;
             if (old.id == registration.id && old.thumb == thumb &&
                 old.symbol == symbol && !old.prefix_arguments) {
-                old.thumb_patchable_8 = patchable_8;
+                if (old.thumb_patchable_8 != patchable_8) {
+                    old.thumb_patchable_8 = patchable_8;
+                    installed_calls_.insert_or_assign(address, old);
+                }
                 // A guard covers more than the entry instruction. Only the
                 // original site can reuse it, after validating the whole routine.
                 if (const auto& guard = old.argument_guard_patch) {
@@ -2486,6 +2710,44 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                        site.matches(memory_, address);
             });
     };
+    // Activate metadata only for pages actually accepted by this VM. Keep
+    // extents sorted, with no overlap even after a repeated installation.
+    const auto install_atlas_page = [&](std::uint64_t offset, std::uint32_t index) {
+        constexpr auto page = AddressSpace::page_size;
+        if (mapping_address % page || file_offset % page || offset < file_offset ||
+            mapping_file_end - offset < page || offset - file_offset > UINT32_MAX - mapping_address)
+            return false;
+        const auto base = mapping_address + static_cast<std::uint32_t>(offset - file_offset);
+        const auto file = *cache_file_index;
+        const auto& atlas = prepared_cache_->atlas;
+        auto next = std::ranges::upper_bound(shared_calls_, base, {}, &SharedCallExtent::base);
+        auto prev = next == shared_calls_.begin() ? shared_calls_.end() : std::prev(next);
+        const bool covered = prev != shared_calls_.end() && base - prev->base < prev->size;
+        if (covered && (prev->prepared != prepared_cache_ || prev->file != file ||
+                prev->offset + (base - prev->base) != offset))
+            return false;
+        const auto local = installed_calls_.lower_bound(base);
+        if (local != installed_calls_.end() && local->first - base < page)
+            return false;
+        if (!memory_.install_immutable_patched_pages(base, *atlas.members[file].source,
+                offset, atlas.backing, index, 1))
+            return false;
+        if (!covered) {
+            if (prev != shared_calls_.end() && prev->prepared == prepared_cache_ &&
+                prev->file == file && prev->base + prev->size == base &&
+                prev->offset + prev->size == offset)
+                prev->size += page;
+            else
+                shared_calls_.insert(next, { base, page, file, offset, prepared_cache_ });
+        }
+        removed_calls_.erase(removed_calls_.lower_bound(base), removed_calls_.lower_bound(base + page));
+        dispatch_cache_ = {};
+        register_calls_image_.clear();
+        cpu.invalidate_cache_range(base, page);
+        return true;
+    };
+    std::uint32_t active_page = UINT32_MAX;
+    bool active = false;
     if (use_shared_plan) {
         const auto* image_patches = shared_image_patches;
         if (image_patches != nullptr) {
@@ -2543,6 +2805,19 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                     !instruction_site_matches(*registration, runtime_address,
                         patch.file_offset))
                     continue;
+                const auto& atlas = prepared_cache_->atlas;
+                if (atlas.backing && atlas.page_by_patch[patch_index] != UINT32_MAX) {
+                    const auto index = atlas.page_by_patch[patch_index];
+                    if (index != active_page) {
+                        active_page = index;
+                        active = install_atlas_page(patch.file_offset -
+                            patch.file_offset % AddressSpace::page_size, index);
+                    }
+                    if (active) {
+                        ++patched;
+                        continue;
+                    }
+                }
                 queue_entry(runtime_address, *registration, patch.symbol,
                     patch.thumb, patch.patch_size, patch.patchable_8);
             }
@@ -2697,11 +2972,9 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
         std::vector<Cpu::CacheInvalidationRange> invalidations;
         invalidations.reserve(pending_patches.size());
         for (const auto& pending : pending_patches) {
-            const auto existing = installed_calls_.find(pending.address);
-            const auto* installed =
-                pending.installed_call               ? &*pending.installed_call
-                : existing != installed_calls_.end() ? &existing->second
-                                                     : nullptr;
+            const auto existing = pending.installed_call ? std::nullopt : installed_call(pending.address);
+            const auto* installed = pending.installed_call ? &*pending.installed_call
+                                                         : existing ? &*existing : nullptr;
             const auto* registration =
                 installed ? find_registration(installed->id) : nullptr;
             auto& target = registration && uses_instruction_overlay(registration->patch)
@@ -2768,11 +3041,10 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
             }
             if (!pending.installed_call)
                 continue;
-            if (const auto old = installed_calls_.find(pending.address);
-                old != installed_calls_.end()) {
+            if (const auto old = installed_call(pending.address)) {
                 // A remapped instruction site may have a different first
                 // instruction. Its fallback must not reuse the old trampoline.
-                const auto& previous = old->second;
+                const auto& previous = *old;
                 persistent_trampolines_.erase(previous.original_entry
                                                   ? previous.original_entry
                                                   : pending.address);
@@ -3005,21 +3277,26 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
     const bool hit = slot.id && slot.address == entry && slot.thumb == thumb &&
         (thumb || slot.id == encoded);
     const auto installed = hit ? installed_calls_.end() : installed_calls_.find(entry);
-    const bool mapped = installed != installed_calls_.end();
-    if (!hit && thumb && (!mapped || !installed->second.thumb))
+    const auto* local = installed == installed_calls_.end() ? nullptr : &installed->second;
+    const auto* shared = hit || local ? nullptr : shared_call(entry);
+    const bool mapped = local || shared;
+    const auto mapped_id = local ? local->id : shared ? shared->id : std::uint16_t {};
+    const bool mapped_thumb = local ? local->thumb : shared && shared->thumb;
+    if (!hit && thumb && !mapped_thumb)
         return false;
-    const auto id = hit ? slot.id : thumb ? installed->second.id : encoded;
+    const auto id = hit ? slot.id : thumb ? mapped_id : encoded;
     const auto* registration = find_registration(id);
     if (!registration)
         return false;
 
-    // Prefix registrations still need the mapping's concrete symbol. ARM
-    // traps may also encode a valid ID without an installed entry.
-    const auto symbol = std::string_view { mapped ? std::string_view { installed->second.symbol } : registration->symbol };
+    // Prefix registrations still need the concrete symbol. Borrow it directly
+    // from the immutable plan on dispatch, without materializing a local call.
+    const auto symbol = local ? std::string_view { local->symbol }
+                              : shared ? shared->symbol : registration->symbol;
     const auto prefix = hit ? slot.prefix_arguments
-                            : mapped ? installed->second.prefix_arguments : std::uint8_t {};
-    const bool exact_id = hit || (mapped && installed->second.id == id);
-    if (mapped && exact_id && installed->second.thumb == thumb && symbol == registration->symbol)
+                            : local ? local->prefix_arguments : std::uint8_t {};
+    const bool exact_id = hit || (mapped && mapped_id == id);
+    if (mapped && exact_id && mapped_thumb == thumb && symbol == registration->symbol)
         slot = { entry, id, prefix, thumb };
     UserlandHleCall call { *this, cpu, memory_, output_, process_id, symbol, prefix };
     call.entry_address_ = entry;
@@ -3099,9 +3376,8 @@ execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
         registration.kind == RoutineKind::Bridge && registration.patch == EntryPatch::Memory &&
         std::none_of(entries.begin(), entries.end(),
             [entry](const auto& item) { return item.address == entry; })) {
-        const auto found = installed_calls_.find(entry);
-        if (found != installed_calls_.end()) {
-            const auto& installed = found->second;
+        if (const auto found = installed_call(entry)) {
+            const auto& installed = *found;
             const bool exact = required_r0
                 ? installed.prefix_arguments == 1 && installed.original.empty()
                 : !installed.prefix_arguments && installed.original.size() == sizeof(std::uint32_t);
@@ -3215,33 +3491,33 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
         return true;
     }
     const auto entry = call.entry_address_;
-    const auto installed = installed_calls_.find(entry);
+    const auto installed = installed_call(entry);
     const auto original_entry =
-        installed != installed_calls_.end() && installed->second.original_entry
-            ? installed->second.original_entry
+        installed && installed->original_entry
+            ? installed->original_entry
             : entry;
     if (call.resume_original_persistently_) {
-        if (installed == installed_calls_.end()) {
+        if (!installed) {
             return false;
         }
         auto trampoline = persistent_trampolines_.find(original_entry);
         if (trampoline == persistent_trampolines_.end() ||
             !owns_trampoline(trampoline->second)) {
-            const auto original_size = installed->second.original.size();
+            const auto original_size = installed->original.size();
             if (original_size != sizeof(std::uint32_t) &&
-                !(installed->second.thumb &&
+                !(installed->thumb &&
                     original_size == sizeof(std::uint16_t))) {
                 return false;
             }
             const auto code =
-                installed->second.thumb
+                installed->thumb
                     ? make_persistent_thumb_trampoline(
                           std::span<const std::byte> {
-                              installed->second.original.data(),
-                              installed->second.original.size() },
+                              installed->original.data(),
+                              installed->original.size() },
                           original_entry)
                     : make_persistent_arm_trampoline(
-                          installed->second.original, original_entry);
+                          installed->original, original_entry);
             const auto address = allocate_trampoline(
                 cpu, persistent_trampoline_cursor_, 0x61000000U, code);
             if (!address)
@@ -3258,7 +3534,7 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
             registers[14] = *continuation;
         }
         auto cpsr = cpu.cpsr();
-        if (installed->second.thumb) {
+        if (installed->thumb) {
             cpsr |= arm_thumb_state_bit;
         } else {
             cpsr &= ~arm_thumb_state_bit;
@@ -3266,31 +3542,31 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
         cpu.set_cpsr(cpsr);
         return true;
     }
-    if (installed == installed_calls_.end())
+    if (!installed)
         return false;
     const auto* registration = find_registration(call.registration_id_);
     if (registration && uses_instruction_overlay(registration->patch)) {
         // A new mapping can occupy this address. Instruction overlays
         // always expose its current data-visible bytes when removed.
         const auto bytes =
-            memory_.read_bytes(original_entry, installed->second.original.size());
+            memory_.read_bytes(original_entry, installed->original.size());
         if (!bytes)
             return false;
         const AddressSpace::CopyInOperation original { original_entry, *bytes };
         if (!memory_.overlay_instructions({ &original, 1U }))
             return false;
-    } else if (!memory_.copy_in(original_entry, installed->second.original)) {
+    } else if (!memory_.copy_in(original_entry, installed->original)) {
         return false;
     }
-    const bool original_thumb = installed->second.thumb;
+    const bool original_thumb = installed->thumb;
     cpu.invalidate_cache_range(
-        original_entry, installed->second.original.size());
+        original_entry, installed->original.size());
     register_calls_image_.clear();
     dispatch_cache_ = {};
-    installed_calls_.erase(installed);
+    remove_call(entry);
     persistent_trampolines_.erase(original_entry);
     if (original_entry != entry)
-        installed_calls_.erase(original_entry);
+        remove_call(original_entry);
     const auto target = call.tail_call_address_.value_or(
         original_entry | static_cast<std::uint32_t>(original_thumb));
     registers[15] = target & ~1U;
@@ -3730,6 +4006,8 @@ void UserlandHleRegistry::reset_mappings()
     register_calls_image_.clear();
     dispatch_cache_ = {};
     installed_calls_.clear();
+    shared_calls_.clear();
+    removed_calls_.clear();
     callable_aliases_.clear();
     installed_symbols_.reset();
     arm_call_images_.clear();
@@ -3777,6 +4055,8 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     register_calls_image_.clear();
     dispatch_cache_ = {};
     installed_calls_ = parent.installed_calls_;
+    shared_calls_ = parent.shared_calls_;
+    removed_calls_ = parent.removed_calls_;
     callable_aliases_ = parent.callable_aliases_;
     installed_symbols_ = parent.installed_symbols_;
     arm_call_images_ = parent.arm_call_images_;

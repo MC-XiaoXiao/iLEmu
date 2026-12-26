@@ -610,8 +610,15 @@ public:
                 // in the window leaves the original demand path authoritative.
                 auto [it, inserted] = extents_.emplace(offer->base, Extent { *offer });
                 if (inserted) {
-                    if (runner.map_immutable(it->second))
+                    if (runner.map_immutable(it->second)) {
+                        // SCM_RIGHTS has transferred the file. Keep the byte
+                        // view, but don't turn session extents into FD pins.
+                        if (it->second.descriptor_pin) {
+                            it->second.descriptor_pin.reset();
+                            it->second.descriptor = -1;
+                        }
                         return {};
+                    }
                     extents_.erase(it);
                 }
             }

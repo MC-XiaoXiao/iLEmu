@@ -184,7 +184,7 @@ public:
                 !mutable_file_source(*page->backing);
             if (demand_zero || private_cow || (page && page->copy_may_observe_shared)) {
                 auto* target = memory_.ensure_page_locked(base);
-                static_cast<void>(memory_.writable_backing_locked(*target, nullptr, true));
+                static_cast<void>(memory_.writable_backing_locked(base, *target, nullptr, true));
                 memory_.refresh_jit_page_locked(base);
             }
         }
@@ -200,12 +200,47 @@ public:
         if (access == execution::NativeAccess::Write || base < 0x10000 ||
             base % page_size || !limit || limit % page_size)
             return {};
+        if (const auto found = memory_.atlas_pages_.find(base);
+            found != memory_.atlas_pages_.end()) {
+            const auto& atlas = found->second;
+            const auto eligible = [&](std::uint32_t va) {
+                const auto it = memory_.atlas_pages_.find(va);
+                if (it == memory_.atlas_pages_.end() || it->second.view != atlas.view ||
+                    std::uint64_t { it->second.page_index } + base / page_size !=
+                        std::uint64_t { atlas.page_index } + va / page_size ||
+                    (memory_.page_permission_locked(va / page_size) & 7U) != 5U ||
+                    (memory_.native_release_store_ &&
+                        native_page_base(memory_.native_release_store_->entry) == va))
+                    return false;
+                const auto* page = memory_.find_page_locked(va);
+                return page && page->file_cached && page->backing && !page->instructions &&
+                    !has_writable_aliases(*page) && page->backing->bytes().data() ==
+                        atlas.view->bytes().data() + std::uint64_t { it->second.page_index } * page_size;
+            };
+            if (!eligible(base))
+                return {};
+            auto pin = atlas.view->acquire_read_only_descriptor();
+            if (!pin)
+                return {};
+            const auto window = base - base % limit;
+            auto first = base;
+            while (first > std::max(window, 0x10000U) && eligible(first - page_size))
+                first -= page_size;
+            auto end = base + page_size;
+            while (end - window < limit && eligible(end))
+                end += page_size;
+            for (auto va = first; va < end; va += page_size)
+                memory_.native_write_tracked_pages_.insert(va);
+            const auto index = atlas.page_index - (base - first) / page_size;
+            return ImmutableExtent { { atlas.view, atlas.view->bytes().data() +
+                std::uint64_t { index } * page_size }, *pin, first, end - first, 5U, index, pin };
+        }
         const auto* file = memory_.find_file_mapping_locked(base);
         if (!file || file->mode != PageMappingMode::CopyOnWrite ||
             file->needs_copy || !file->backing || file->backing->immutable_snapshot)
             return {};
         const auto& view = file->backing->immutable_file_view;
-        if (!view || view->read_only_descriptor() < 0 || file->file_offset % page_size)
+        if (!view || view->backing_path().empty() || file->file_offset % page_size)
             return {};
         const auto start = std::prev(memory_.file_mappings_.upper_bound(base))->first;
         const auto flags = memory_.page_permission_locked(base / page_size);
@@ -229,7 +264,7 @@ public:
         // overlays, detached COW pages, release stores and partial tails.
         const auto eligible = [&](std::uint32_t va) {
             const auto offset = file->file_offset + (va - start);
-            if (std::uint64_t { va } + page_size > file->end ||
+            if (memory_.atlas_pages_.contains(va) || std::uint64_t { va } + page_size > file->end ||
                 std::uint64_t { va } + page_size > UINT32_MAX ||
                 offset / page_size > UINT32_MAX ||
                 offset + page_size > file->backing->end_offset ||
@@ -267,9 +302,12 @@ public:
                 transformed.descriptor, first, end - first, permissions,
                 static_cast<std::uint32_t>(relative / page_size) };
         }
+        auto pin = view->acquire_read_only_descriptor();
+        if (!pin)
+            return {};
         return ImmutableExtent { { view, view->bytes().data() + offset },
-            view->read_only_descriptor(), first, end - first, permissions,
-            static_cast<std::uint32_t>(offset / page_size) };
+            *pin, first, end - first, permissions,
+            static_cast<std::uint32_t>(offset / page_size), pin };
     }
 
     std::optional<execution::NativePage> refresh_page(std::uint32_t base) override
@@ -650,7 +688,7 @@ public:
 
         TaskVmEvents::Scope actor { memory_.task_vm_events() };
         const bool private_page = private_write_safe(*page, translated_permissions(base, page));
-        auto& backing = memory_.writable_backing_locked(*page, nullptr, true);
+        auto& backing = memory_.writable_backing_locked(base, *page, nullptr, true);
         auto lock = backing.lock_instruction_write(page->shared_writable);
         auto& bytes = backing.writable_bytes();
         if (private_page) {

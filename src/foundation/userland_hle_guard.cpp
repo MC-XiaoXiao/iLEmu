@@ -253,6 +253,7 @@ namespace {
 
 std::optional<std::uint32_t> UserlandHleCall::argument_guard_entry() const
 {
+    // Only local instruction overlays can own mutable guard state.
     const auto call = registry_.installed_calls_.find(entry_address_);
     if (call == registry_.installed_calls_.end() ||
         !call->second.original_entry)
@@ -286,7 +287,7 @@ bool UserlandHleCall::guard_unsigned_argument(
         return false;
     for (auto offset = instruction_size; offset < patch_size;
         offset += instruction_size) {
-        if (registry_.installed_calls_.contains(entry + offset))
+        if (registry_.has_call(entry + offset))
             return false;
     }
     auto original = memory_.read_bytes(entry, patch_size);

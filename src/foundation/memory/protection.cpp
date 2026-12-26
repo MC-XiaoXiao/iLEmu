@@ -80,6 +80,8 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
         if (point <= entry->first || point >= entry->second.end)
             return;
         auto right = entry->second;
+        if (right.mode != PageMappingMode::CopyOnWrite)
+            ++native_shared_file_mapping_count_;
         right.file_offset += point - entry->first;
         entry->second.end = point;
         file_mappings_.emplace(static_cast<std::uint32_t>(point), std::move(right));

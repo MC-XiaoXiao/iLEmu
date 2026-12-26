@@ -156,7 +156,9 @@ static bool immutable_page(uint32_t index)
 {
     return (immutable_bits[index / 8] & (1U << (index % 8))) != 0;
 }
-static uint8_t transfer[ILEMU_A32_MAX_RANGE];
+static _Alignas(ILEMU_A32_PAGE_SIZE) uint8_t transfer[ILEMU_A32_MAX_RANGE];
+_Static_assert(sizeof(transfer) % ILEMU_A32_PAGE_SIZE == 0, "transfer size");
+static bool transfer_dirty;
 
 // The guest low VMA is never mapped. Each helper-private slot begins and
 // ends protected, and only its command loop temporarily enables writes.
@@ -196,6 +198,8 @@ extern const unsigned char runner_sigreturn_return[];
 
 #define CALL(number, a, b, c) \
     runner_syscall((number), (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c), 0, 0, 0)
+
+#include "transfer.h"
 
 static int syscall_error(long value)
 {
@@ -1467,6 +1471,8 @@ static int install_svc_filter(const struct Carrier *carrier)
         ALLOW_NUMBER(__ARM_NR_set_tls),
         ALLOW_NUMBER(__ARM_NR_cacheflush),
 
+        TRANSFER_DISCARD_FILTER,
+
         MATCH(__NR_clock_gettime, 0, 7),
         REQUIRE_WORD(args[0], CLOCK_MONOTONIC),
         REQUIRE_WORD(args[1], (uintptr_t)&carrier->monotonic_stamp),
@@ -1590,7 +1596,11 @@ static bool mapped_prefix(uint32_t base, uint32_t page_count)
 {
     // mincore returns ENOMEM across a hole. Residency bits are irrelevant.
     // One byte per 4 KiB page fits in transfer for the whole ARM32 range.
-    return CALL(__NR_mincore, base, page_count * ILEMU_A32_PAGE_SIZE, transfer) == 0;
+    transfer_dirty = true;
+    const long status = CALL(__NR_mincore, base, page_count * ILEMU_A32_PAGE_SIZE, transfer);
+    if (page_count > 65536)
+        discard_transfer();
+    return status == 0;
 }
 
 static uint32_t blocking_run_end(uint32_t base, uint32_t limit)
@@ -1966,6 +1976,8 @@ static void handle_range(const IlemuA32Header *header)
     const bool map = opcode == ILEMU_A32_MAP || initialize;
     const bool push = opcode == ILEMU_A32_PUSH || initialize;
     const uint32_t transfer_size = header->payload_size - sizeof(range);
+    if (push || opcode == ILEMU_A32_PULL)
+        transfer_dirty = true;
     if (transfer_size != (push ? range.size : 0) ||
         (push && !read_all(transfer, transfer_size)))
         finish(1);
@@ -2005,6 +2017,8 @@ static void handle_range(const IlemuA32Header *header)
         }
     }
     reply(opcode, error, transfer, opcode == ILEMU_A32_PULL ? range.size : 0);
+    if (range.size > 65536)
+        discard_transfer();
 }
 
 static int request_entry(const struct Carrier *carrier)
@@ -2297,9 +2311,12 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
 
     const size_t result_bytes = count * sizeof(*results);
     const size_t journal_bytes = (size_t)dirty_count * sizeof(uint32_t);
+    transfer_dirty = true;
     memcpy(transfer, results, result_bytes);
     memcpy(transfer + result_bytes, run_output.dirty_pages, journal_bytes);
     reply(header->opcode, 0, transfer, result_bytes + journal_bytes);
+    if (result_bytes + journal_bytes > 65536)
+        discard_transfer();
 }
 
 static bool valid_inline_request(uint32_t policy, uint32_t previous_page)
@@ -2387,9 +2404,13 @@ static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t
 
 static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint32_t *bases, size_t count)
 {
+    transfer_dirty = true;
     memcpy(transfer, &run_output, result_size);
     capture_inline_pages(transfer + result_size, bases, count);
-    reply(opcode, 0, transfer, result_size + (uint32_t)(count * sizeof(IlemuA32InlineDirtyPage)));
+    const uint32_t bytes = result_size + (uint32_t)(count * sizeof(IlemuA32InlineDirtyPage));
+    reply(opcode, 0, transfer, bytes);
+    if (bytes > 65536)
+        discard_transfer();
 }
 
 static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, size_t limit)
@@ -2474,9 +2495,12 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
             return;
         }
     } else if (repair) {
+        transfer_dirty |= data_size != 0;
         if (data_size && !read_all(transfer, data_size))
             finish(1);
         const int error = repair_run_page(repair, transfer, data_size);
+        if (data_size > 65536)
+            discard_transfer();
         if (error) {
             reply(ILEMU_A32_RUN_AFTER_REPAIR, error, NULL, 0);
             return;
@@ -2633,6 +2657,7 @@ static void handle_read_shadow(const IlemuA32Header *header)
 {
     const bool install = header->opcode == ILEMU_A32_READ_SHADOW_INSTALL;
     IlemuA32ReadShadow request;
+    transfer_dirty |= install;
     if (header->payload_size != sizeof(request) + (install ? ILEMU_A32_PAGE_SIZE : 0U) ||
         !read_all(&request, sizeof(request)) || (install && !read_all(transfer, ILEMU_A32_PAGE_SIZE)))
         finish(1);
@@ -2695,7 +2720,7 @@ static int reset_image(void)
     last_pair_peer = NULL;
     memset(&run_request, 0, sizeof(run_request));
     memset(&run_output, 0, sizeof(run_output));
-    memset(transfer, 0, sizeof(transfer));
+    discard_transfer();
     for (size_t i = 0; i < ILEMU_A32_MAX_THREAD_SLOTS; ++i) {
         const uint32_t state = __atomic_load_n(&worker_states[i], __ATOMIC_ACQUIRE);
         if (state != PARKED && state != DISPATCH)

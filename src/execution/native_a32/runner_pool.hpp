@@ -96,8 +96,8 @@ private:
     std::mutex mutex_;
     std::condition_variable work_;
     std::array<std::unique_ptr<RunnerSession>, 3> ready_;
-    std::size_t count_ = 0, target_ = 1;
-    Clock::time_point idle_at_ {};
+    std::size_t count_ = 0, target_ = ready_.size();
+    Clock::time_point idle_at_ = Clock::now() + burst_window;
     std::atomic_bool stopping_ = false;
     bool retry_ = true;
     std::thread worker_;

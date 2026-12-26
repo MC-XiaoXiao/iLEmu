@@ -5257,6 +5257,8 @@ void CompatibilityKernel::inherit_process_state(
     ProcessInheritance inheritance, std::size_t parent_processor)
 {
     const auto inherit_fork_state = inheritance == ProcessInheritance::Fork;
+    if (!inherit_fork_state)
+        userland_hle_.inherit_prepared_cache(parent.userland_hle_);
     shared_state_ = parent.shared_state_;
     hfs_metadata_ = parent.hfs_metadata_;
     memory_.share_file_page_cache(parent.memory_);

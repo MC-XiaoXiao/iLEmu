@@ -265,7 +265,7 @@ public:
         return routine_policy_;
     }
 
-    void compact_registrations() { registrations_.shrink_to_fit(); }
+    void compact_registrations();
 
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
@@ -438,6 +438,7 @@ public:
     }
 
     void reset_mappings();
+    void inherit_prepared_cache(const UserlandHleRegistry& parent);
     void inherit_mappings(const UserlandHleRegistry& parent);
 
 private:
@@ -687,6 +688,30 @@ private:
     };
 
     struct PreparedSharedCache;
+    struct SharedInstalledCall {
+        std::uint64_t file_offset;
+        std::uint16_t id;
+        bool thumb, thumb_patchable_8;
+        std::uint8_t original_size;
+        std::array<std::byte, 4> original;
+        std::string_view symbol;
+    };
+    struct SharedCallExtent {
+        std::uint32_t base, size, file;
+        std::uint64_t offset;
+        std::shared_ptr<const PreparedSharedCache> prepared;
+    };
+    std::vector<SharedCallExtent> shared_calls_;
+    std::set<std::uint32_t> removed_calls_;
+    const SharedInstalledCall* shared_call(std::uint32_t address) const;
+    std::optional<InstalledCall> installed_call(std::uint32_t address) const;
+    bool has_call(std::uint32_t address) const;
+    void remove_call(std::uint32_t address);
+    std::shared_ptr<PreparedSharedCache> build_prepared_cache(const DyldSharedCache& cache,
+        std::shared_ptr<const SharedHlePlan> plan, bool& complete);
+    std::shared_ptr<const void> configuration_;
+    std::uint64_t configuration_generation_ {};
+
     [[nodiscard]] std::vector<SharedCacheDataSymbol> prepare_shared_cache_data_symbols(
         const DyldSharedCache& cache, ArmArchitectureVersion architecture, bool& complete);
 

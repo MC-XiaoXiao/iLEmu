@@ -92,7 +92,10 @@ public:
         const GuestFileGeneration& generation, const ContentIdentity& identity,
         std::span<const std::byte> bytes = {});
 
-    [[nodiscard]] int read_only_descriptor() const noexcept { return file_descriptor_; }
+    [[nodiscard]] static std::shared_ptr<const ImmutableFileView> publish(
+        std::span<const std::byte> bytes);
+    // Hold the returned pin until the descriptor has been sent to the runner.
+    [[nodiscard]] std::shared_ptr<const int> acquire_read_only_descriptor() const;
     [[nodiscard]] std::uint64_t size() const noexcept { return byte_size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
     [[nodiscard]] std::span<const std::byte> range(
@@ -111,12 +114,15 @@ public:
     }
 
 private:
-    ImmutableFileView(int file_descriptor, void* mapping,
+    static std::shared_ptr<const ImmutableFileView> open_impl(
+        const std::filesystem::path& source_path, const GuestFileGeneration& generation,
+        const ContentIdentity& identity, std::span<const std::byte> generated);
+    ImmutableFileView(std::uint64_t device, std::uint64_t inode, void* mapping,
         std::uint64_t byte_size, std::filesystem::path backing_path,
         std::filesystem::path lease_path, GuestFileGeneration generation,
         ContentIdentity content_identity) noexcept;
 
-    int file_descriptor_ { -1 };
+    std::uint64_t device_, inode_;
     void* mapping_ { };
     std::uint64_t byte_size_ { };
     std::filesystem::path backing_path_;

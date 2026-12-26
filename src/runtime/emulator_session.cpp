@@ -321,11 +321,13 @@ void EmulatorSession::run()
             std::string { error.what() });
     }
     const auto native_thread_qos = resolve_pthread_contract(darwin_version).supports_bsdthread_ctl;
-    SessionCatalog session_catalog { rootfs,
-        arm_architecture_for_model(device.processor.model), catalog_manifest,
-        output, options.catalog || options.jit_profile_mode != JitProfileMode::Off
-                    ? SessionCatalog::Population::FullTree
-                    : SessionCatalog::Population::OnDemand };
+    std::optional<SessionCatalog> session_catalog;
+    if (use_session_catalog(native_a32, options.catalog.has_value()))
+        session_catalog.emplace(rootfs,
+            arm_architecture_for_model(device.processor.model), catalog_manifest,
+            output, options.catalog || options.jit_profile_mode != JitProfileMode::Off
+                        ? SessionCatalog::Population::FullTree
+                        : SessionCatalog::Population::OnDemand);
     if (host.stop_requested())
         return;
     const auto gles_backend = options.gles_backend;
@@ -787,7 +789,7 @@ void EmulatorSession::run()
     initial_memory->set_parallel_access(native_a32 || guest_processor_count > 1);
     const auto pie_floor = native_a32 ? execution::native_a32::low_address_limit : 0U;
     ProcessLoader loader { rootfs, *initial_memory, guest_architecture,
-        session_catalog.index(), darwin_version, pie_floor };
+        session_catalog ? session_catalog->index() : nullptr, darwin_version, pie_floor };
     std::vector<std::string> initial_environment {
         "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "SHELL=/bin/sh"
     };
@@ -1817,8 +1819,9 @@ void EmulatorSession::run()
                 runtime.precompile_phase, profile_recording_enabled, profile_background_warming_enabled);
         }
     };
-    CatalogMaintenance catalog_maintenance {
-        session_catalog, guest_architecture, host_resources };
+    std::optional<CatalogMaintenance> catalog_maintenance;
+    if (session_catalog)
+        catalog_maintenance.emplace(*session_catalog, guest_architecture, host_resources);
     runtimes.push_back(std::move(initial));
     runtime_index.insert(*initial_runtime);
     if (network_policy == HostNetworkPolicy::Disabled) {
@@ -1920,25 +1923,27 @@ void EmulatorSession::run()
         if (poll_dirty)
             runtime.kernel->attach_event_poll_signal(poll_dirty);
         runtime.kernel->enable_graphics_fast_paths();
-        runtime.kernel->set_mapped_executable_handler(
-            [runtime_ptr, &session_catalog, &catalog_mapped_executable_ranges,
-                &catalog_mapped_entry_hints,
-                &catalog_mapped_entry_hints_by_phase](
-                const std::filesystem::path& path,
-                std::uint32_t mapping_address, std::uint32_t mapping_size,
-                std::uint64_t file_offset) {
-                if (session_catalog.index() == nullptr)
-                    return;
-                auto entry_points =
-                    session_catalog.index()->fixed_mapping_entry_points(
-                        path, mapping_address, mapping_size, file_offset);
-                if (entry_points.empty())
-                    return;
-                ++catalog_mapped_executable_ranges;
-                catalog_mapped_entry_hints += entry_points.size();
-                catalog_mapped_entry_hints_by_phase[static_cast<std::size_t>(
-                    runtime_ptr->precompile_phase)] += entry_points.size();
-            });
+        if (session_catalog) {
+            runtime.kernel->set_mapped_executable_handler(
+                [runtime_ptr, &session_catalog, &catalog_mapped_executable_ranges,
+                    &catalog_mapped_entry_hints,
+                    &catalog_mapped_entry_hints_by_phase](
+                    const std::filesystem::path& path,
+                    std::uint32_t mapping_address, std::uint32_t mapping_size,
+                    std::uint64_t file_offset) {
+                    if (session_catalog->index() == nullptr)
+                        return;
+                    auto entry_points =
+                        session_catalog->index()->fixed_mapping_entry_points(
+                            path, mapping_address, mapping_size, file_offset);
+                    if (entry_points.empty())
+                        return;
+                    ++catalog_mapped_executable_ranges;
+                    catalog_mapped_entry_hints += entry_points.size();
+                    catalog_mapped_entry_hints_by_phase[static_cast<std::size_t>(
+                        runtime_ptr->precompile_phase)] += entry_points.size();
+                });
+        }
         if (!runtime.kernel->set_virtual_processor_count(
                 guest_processor_count)) {
             throw std::runtime_error { "invalid virtual processor topology" };
@@ -2341,7 +2346,8 @@ void EmulatorSession::run()
             std::erase(preparing_runtimes, child_runtime);
             jit_classes_dirty = true;
             try {
-                catalog_maintenance.poll(*initial_runtime->kernel, true);
+                if (catalog_maintenance)
+                    catalog_maintenance->poll(*initial_runtime->kernel, true);
                 debug_target.notify_exec(child_pid);
                 if (!child_runtime->fresh_spawn_address_space) {
                     PerformanceLatencyScope latency {
@@ -2355,7 +2361,7 @@ void EmulatorSession::run()
                         PerfLatencyKind::SpawnImageLoad
                     };
                     ProcessLoader child_loader { rootfs, *child_runtime->memory,
-                        guest_architecture, session_catalog.index(),
+                        guest_architecture, session_catalog ? session_catalog->index() : nullptr,
                         darwin_version, pie_floor };
                     loaded =
                         child_loader.load(std::move(image), environment);
@@ -3755,13 +3761,13 @@ void EmulatorSession::run()
             pending_button_input_completion.reset();
         }
         serial_phase.detail("frontend");
-        const auto catalog_now = std::chrono::steady_clock::now();
-        if (catalog_now >= next_catalog_poll) {
+        if (catalog_maintenance && std::chrono::steady_clock::now() >= next_catalog_poll) {
+            const auto catalog_now = std::chrono::steady_clock::now();
             const bool quiet =
                 (!physical_input || physical_input->generation.generation() == input_observed) &&
                 catalog_now - std::max(last_display_submission,
                     last_interactive_host_activity) >= std::chrono::seconds { 1 };
-            catalog_maintenance.poll(*initial_runtime->kernel,
+            catalog_maintenance->poll(*initial_runtime->kernel,
                 scheduler.runnable_count() == 0, quiet ? CatalogMaintenance::PollMode::Quiet
                                                        : CatalogMaintenance::PollMode::Interactive);
             next_catalog_poll = catalog_now + std::chrono::milliseconds { 16 };
@@ -5961,11 +5967,12 @@ void EmulatorSession::run()
                 std::erase(preparing_runtimes, &runtime);
                 jit_classes_dirty = true;
                 try {
-                    catalog_maintenance.poll(*initial_runtime->kernel, true);
+                    if (catalog_maintenance)
+                        catalog_maintenance->poll(*initial_runtime->kernel, true);
                     debug_target.notify_exec(runtime.kernel->process().pid);
                     runtime_reaper.retire_exec_image(*runtime.memory);
                     ProcessLoader exec_loader { rootfs, *runtime.memory,
-                        guest_architecture, session_catalog.index(),
+                        guest_architecture, session_catalog ? session_catalog->index() : nullptr,
                         darwin_version, pie_floor };
                     auto loaded = exec_loader.load(
                         std::move(pending.image), pending.environment);
@@ -6963,8 +6970,10 @@ void EmulatorSession::run()
     // instead of leaving it permanently ineligible behind a stale deadline.
     host_resources.set_next_deadline(std::nullopt);
     host_resources.wait_idle();
-    catalog_maintenance.poll(*initial_runtime->kernel, true, CatalogMaintenance::PollMode::Drain);
-    catalog_maintenance.publish_stable(*initial_runtime->kernel);
+    if (catalog_maintenance) {
+        catalog_maintenance->poll(*initial_runtime->kernel, true, CatalogMaintenance::PollMode::Drain);
+        catalog_maintenance->publish_stable(*initial_runtime->kernel);
+    }
     host_resources.wait_idle();
     report_tiered_statistics();
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -7030,7 +7039,8 @@ void EmulatorSession::run()
                 initial_runtime->memory->cached_file_page_count()) *
             AddressSpace::page_size;
     }
-    catalog_maintenance.report_watch_stats();
+    if (catalog_maintenance)
+        catalog_maintenance->report_watch_stats();
     output.line(
         "[host-maintenance] artifact-compaction-admitted=" +
         std::to_string(artifact_compaction_telemetry.admitted.load(
@@ -7292,8 +7302,9 @@ void EmulatorSession::run()
         " zero-budget=" + schedule_skip(PrecompileScheduleSkip::ZeroBudget) +
         " host-rejected=" +
         schedule_skip(PrecompileScheduleSkip::HostRejected));
-    catalog_maintenance.report_refresh_stats();
-    if (session_catalog.available()) {
+    if (catalog_maintenance)
+        catalog_maintenance->report_refresh_stats();
+    if (session_catalog && session_catalog->available()) {
         output.line("[catalog] mapped-executable-ranges=" +
                     std::to_string(catalog_mapped_executable_ranges) +
                     " mapped-entry-hints=" +
@@ -7309,7 +7320,8 @@ void EmulatorSession::run()
                     ",remaining:" +
                     std::to_string(catalog_mapped_entry_hints_by_phase[4]));
     }
-    session_catalog.save();
+    if (session_catalog)
+        session_catalog->save();
     if (runtime_jit_memory) {
         observe_all_runtime_jit_memory();
         concurrent_live_current_at_stop =
@@ -7774,7 +7786,7 @@ void EmulatorSession::run()
             " profile-portable-ready-nodes-est-bytes=" +
             std::to_string(profile_stats.portable_ready_set_node_bytes) +
             " catalog-bytes-est=" +
-            std::to_string(session_catalog.resident_bytes_estimate()) +
+            std::to_string(session_catalog ? session_catalog->resident_bytes_estimate() : 0) +
             " runtime-count=" +
             std::to_string(runtime_jit_memory->runtime_count) + " " +
             format_queue_memory(

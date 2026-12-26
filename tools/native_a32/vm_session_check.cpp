@@ -508,7 +508,7 @@ int main()
         {
             const auto identity = sha256(data);
             auto view = ImmutableFileView::snapshot(*generation, identity, data);
-            assert(view && view->read_only_descriptor() < 0);
+            assert(view && !view->acquire_read_only_descriptor());
             assert(ImmutableFileView::snapshot(*generation, identity) == view);
             AddressSpace mapped;
             assert(mapped.map_file(code, file_size, rw, file, 0, *generation, identity, {}, view));
