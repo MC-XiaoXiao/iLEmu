@@ -315,6 +315,32 @@ public:
         return mirror_page(base, false);
     }
 
+    std::optional<execution::NativePageState> refresh_page_state(std::uint32_t base) override
+    {
+        const auto* page = memory_.find_page_locked(base);
+        if (!page || !page->backing || page->instructions)
+            return {};
+        execution::NativePageState result;
+        result.permissions = translated_permissions(base, page);
+        auto& backing = *page->backing;
+        auto lock = backing.lock_instruction_read();
+        if (has_writable_aliases(*page)) {
+            if (!can_track_external_writes(backing) || !backing.shared_write_tracking_enabled())
+                return {};
+            result.shared_storage = backing.storage_identity();
+            result.external_write_token = backing.pin_shared_write_generation();
+            result.external_write_generation = result.external_write_token->load(std::memory_order_acquire);
+        } else if (!private_write_safe(*page, result.permissions)) {
+            return {};
+        }
+        result.storage = backing.storage_identity();
+        result.write_generation = page->write_generation;
+        result.shared_write_generation = backing.shared_write_generation();
+        result.private_write_safe = !result.shared_storage;
+        result.private_read_safe = private_read_safe(*page, base, result.permissions);
+        return result;
+    }
+
     std::optional<execution::NativePage> mirror_page(std::uint32_t base, bool speculative,
         std::shared_ptr<GuestPageBacking> cached = {})
     {
@@ -521,6 +547,11 @@ public:
         return native_tracked_write_generation();
     }
 
+    RefreshStamps refresh_stamps() const noexcept override
+    {
+        return { canonical_observer_stamp(), 0, native_tracked_write_generation() };
+    }
+
     bool tracked_writes(std::uint64_t from, std::uint64_t to,
         std::span<std::uint64_t> storage) const noexcept override
     {
@@ -667,17 +698,33 @@ public:
     bool commit_private_page(std::uint32_t base,
         const execution::NativePageBytes& incoming) override
     {
-        const auto* page = memory_.find_page_locked(base);
+        if (base != native_page_base(base))
+            return false;
+        auto* page = memory_.find_page_locked(base);
         if (!page || !private_write_safe(*page, translated_permissions(base, page)))
             return false;
-        // The lease keeps the mapping private through publication. The
-        // full-page branch never consults the merge baseline.
-        return commit_dirty_page(base, incoming, incoming);
+        TaskVmEvents::Scope actor { memory_.task_vm_events() };
+        auto& backing = *page->backing;
+        auto lock = backing.lock_instruction_write(false);
+        std::memcpy(backing.writable_bytes().data(), incoming.data(), page_size);
+        memory_.mark_shared_backing_written_locked(*page, 0, page_size);
+        memory_.release_exclusive_write_tracking_locked(base, page_size);
+        if (memory_.jit_read_page_table_ || memory_.jit_write_page_table_ ||
+            memory_.jit_instruction_page_table_)
+            memory_.refresh_jit_page_locked(base);
+        if (memory_.guard_storage_)
+            memory_.immutable_change_locked(base, std::uint64_t { base } + page_size, true);
+        // The committing session already owns these bytes. Keep independent
+        // write observers current without queuing a refresh of our own page.
+        page->write_generation = ++memory_.write_generation_;
+        return true;
     }
 
     bool commit_dirty_page(std::uint32_t base,
         const execution::NativePageBytes& original,
-        const execution::NativePageBytes& incoming) override
+        const execution::NativePageBytes& incoming,
+        std::optional<std::uint64_t> expected_shared_write_generation = {},
+        std::optional<std::uint64_t>* incoming_generation = nullptr) override
     {
         if (base != native_page_base(base) ||
             !memory_.range_accessible_locked(base, page_size, MemoryPermission::Write))
@@ -688,11 +735,18 @@ public:
 
         TaskVmEvents::Scope actor { memory_.task_vm_events() };
         const bool private_page = private_write_safe(*page, translated_permissions(base, page));
+        const auto original_storage = page->backing ? page->backing->storage_identity() : 0;
         auto& backing = memory_.writable_backing_locked(base, *page, nullptr, true);
         auto lock = backing.lock_instruction_write(page->shared_writable);
         auto& bytes = backing.writable_bytes();
-        if (private_page) {
-            std::ranges::copy(incoming, bytes.begin());
+        // A detached copy can start at generation zero even when the file
+        // changed after the runner took its snapshot. Merge in that case.
+        const bool direct = private_page || (expected_shared_write_generation &&
+            original_storage == backing.storage_identity() &&
+            (!backing.file_backed() || can_track_external_writes(backing)) &&
+            backing.shared_write_generation() == *expected_shared_write_generation);
+        if (direct) {
+            std::memcpy(bytes.data(), incoming.data(), page_size);
         } else {
             // Merge into the live backing under its write lock. Most
             // cache lines were either untouched by the runner or have no
@@ -721,6 +775,8 @@ public:
         memory_.release_exclusive_write_tracking_locked(base, page_size);
         memory_.refresh_jit_page_locked(base);
         memory_.mark_written_locked(base, page_size);
+        if (incoming_generation)
+            *incoming_generation = direct ? std::optional { backing.shared_write_generation() } : std::nullopt;
         return true;
     }
 
@@ -959,6 +1015,13 @@ void AddressSpace::set_native_release_store(std::uint32_t entry,
     // An image can be identified after its header has already been mirrored.
     note_native_page_change_locked(base);
     native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
+}
+
+void AddressSpace::with_native_memory(std::optional<MemoryFault>& fault, void* context,
+    execution::NativeMemory::LeaseCallback callback)
+{
+    NativeLease lease(*this, fault);
+    callback(context, lease);
 }
 
 std::unique_ptr<execution::NativeMemoryLease> AddressSpace::acquire_native_memory(

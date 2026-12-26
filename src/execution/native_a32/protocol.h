@@ -237,6 +237,7 @@ enum {
     ILEMU_A32_EXT_TIMEOFDAY_COPYOUT = 16,
     ILEMU_A32_EXT_CALL_INLINE = 512,
     ILEMU_A32_EXT_COMPACT_CALLS = 1024,
+    ILEMU_A32_EXT_REPLY_FUTEX = 2048U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.

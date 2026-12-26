@@ -8,7 +8,7 @@
 static IlemuA32RunExchange *exchange;
 static bool exchange_active;
 static bool request_wait_enabled;
-static const struct timespec request_timeout = { .tv_nsec = 8000000 };
+static const struct timespec request_timeout = { .tv_sec = 0, .tv_nsec = 500000000 };
 static enum { NO_OFFER, OFFERED, SHARED_REPLY } request_offer;
 static bool shared_request;
 static size_t request_offset;
@@ -110,9 +110,26 @@ static void offer_next_request(void)
     request_offer = OFFERED;
 }
 
+static bool publish_reply_frame(IlemuA32FrameSlot *slot, uint32_t size)
+{
+    if (publish_frame(slot, size))
+        return true;
+    uint32_t expected = ILEMU_A32_WAITING;
+    if (!__atomic_compare_exchange_n(&slot->state, &expected, size, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return false;
+    (void)CALL(__NR_futex, &slot->state, FUTEX_WAKE, 1);
+    return true;
+}
+
+static void publish_reply_stream(IlemuA32FrameSlot *slot)
+{
+    (void)publish_reply_frame(slot, ILEMU_A32_STREAM);
+}
+
 static bool publish_reply(uint32_t size)
 {
-    if (!publish_frame(&exchange->reply, size))
+    if (!publish_reply_frame(&exchange->reply, size))
         return false;
     request_offer = SHARED_REPLY;
     return true;
@@ -123,14 +140,18 @@ static void wait_for_request(IlemuA32FrameSlot *slot)
     // A client that hasn't taken our reply may need this very CPU. Only
     // extend the probe through host work if the client is already running.
     // The final take_frame acquires the payload, so probes need no barrier.
-    enum { reply_probes = 1024, max_request_probes = 65536 };
+    enum { reply_probes = 8192, max_request_probes = 65536 };
     for (unsigned i = 0; i < max_request_probes; ++i) {
         if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
             return;
         if (i == reply_probes && (request_offer != SHARED_REPLY ||
-                frame_state(&exchange->reply) > ILEMU_A32_LISTENING))
+                frame_state(&exchange->reply) > ILEMU_A32_WAITING))
             break;
+#if defined(__arm__) || defined(__aarch64__)
         __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
     }
     if (!request_wait_enabled)
         return;
@@ -193,7 +214,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         return false;
 
     IlemuA32FrameSlot *slot = &exchange->reply;
-    if (fits && frame_state(slot) == ILEMU_A32_LISTENING) {
+    if (fits && reply_offered(slot)) {
         memcpy(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
         if (header->payload_size)
             memcpy(exchange->reply_bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
@@ -207,7 +228,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
     // No response bytes have been published. Send the complete batch
     // over the original stream, preserving any earlier receipts in order.
     streaming_reply = true;
-    publish_frame(slot, ILEMU_A32_STREAM);
+    publish_reply_stream(slot);
     if (reply_bytes) {
         struct iovec prefix = { .iov_base = exchange->reply_bytes, .iov_len = reply_bytes };
         write_stream(&prefix, 1);

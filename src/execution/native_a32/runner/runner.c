@@ -663,7 +663,7 @@ static bool next_shared_run(struct Carrier *carrier)
         expose_frame(REQUEST_PAGE, ILEMU_A32_PAGE_SIZE);
     else
         expose_frame(REPLY_PAGE, inline_count * sizeof(IlemuA32InlineDirtyPage));
-    if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+    if (!reply_offered(&exchange->reply))
         return false;
     uint8_t *records = exchange->reply_bytes + sizeof(IlemuA32Header) + sizeof(run_output.result);
     // Previously granted pages are already known to the parent. Only
@@ -1420,6 +1420,16 @@ static int install_svc_filter(const struct Carrier *carrier)
     REQUIRE_WORD(args[3], (uintptr_t)&request_timeout), \
     BPF_STMT(BPF_RET | BPF_K, (enabled) ? SECCOMP_RET_ALLOW : \
         (SECCOMP_RET_TRAP | SECCOMP_GUEST_SVC))
+    // Dispatch by operation, then require the exact slot and arguments.
+#define EXCHANGE_FILTER(frames, enabled) \
+    LOAD_WORD(args[1]), MATCH(FUTEX_WAKE, 0, reply_wake_rules), \
+    REPLY_WAKE_FILTER(frames), \
+    REQUEST_WAIT_FILTER((frames) ? (uintptr_t)&(frames)->request.state : 0, enabled)
+#define REPLY_WAKE_FILTER(frames) \
+    REQUIRE_WORD(args[0], (frames) ? (uintptr_t)&(frames)->reply.state : 0), \
+    REQUIRE_WORD(args[2], 1), REQUIRE_WORD(args[3], 0), \
+    BPF_STMT(BPF_RET | BPF_K, (frames) ? SECCOMP_RET_ALLOW : \
+        (SECCOMP_RET_TRAP | SECCOMP_GUEST_SVC))
     // Restrict private futex operations to the fixed mailbox array.
 #define WORKER_FILTER \
     LOAD_WORD(nr), \
@@ -1438,7 +1448,8 @@ static int install_svc_filter(const struct Carrier *carrier)
     enum {
         immutable_rules = sizeof((struct sock_filter[]){ IMMUTABLE_FILTER }) / sizeof(struct sock_filter),
         canonical_rules = sizeof((struct sock_filter[]){ CANONICAL_FILTER }) / sizeof(struct sock_filter),
-        request_wait_rules = sizeof((struct sock_filter[]){ REQUEST_WAIT_FILTER(0, false) }) / sizeof(struct sock_filter),
+        reply_wake_rules = sizeof((struct sock_filter[]){ REPLY_WAKE_FILTER((IlemuA32RunExchange *)0) }) / sizeof(struct sock_filter),
+        exchange_rules = sizeof((struct sock_filter[]){ EXCHANGE_FILTER((IlemuA32RunExchange *)0, false) }) / sizeof(struct sock_filter),
         worker_rules = sizeof((struct sock_filter[]){ WORKER_FILTER }) / sizeof(struct sock_filter),
     };
     const uintptr_t syscall_pc = (uintptr_t)runner_syscall_return;
@@ -1460,8 +1471,8 @@ static int install_svc_filter(const struct Carrier *carrier)
         LOAD_WORD(nr),
         ALLOW_CHANNEL(__NR_read, ILEMU_A32_SOCKET_FD),
         ALLOW_CHANNEL(__NR_writev, reply_fd),
-        MATCH(__NR_futex, 0, request_wait_rules),
-        REQUEST_WAIT_FILTER(exchange ? (uintptr_t)&exchange->request.state : 0, request_wait_enabled),
+        MATCH(__NR_futex, 0, exchange_rules),
+        EXCHANGE_FILTER(exchange, request_wait_enabled),
         ALLOW_NUMBER(__NR_exit_group),
         ALLOW_NUMBER(__NR_munmap),
         ALLOW_NUMBER(__NR_mprotect),
@@ -1506,6 +1517,8 @@ static int install_svc_filter(const struct Carrier *carrier)
         ACCEPT, TRAP,
     };
 #undef WORKER_FILTER
+#undef EXCHANGE_FILTER
+#undef REPLY_WAKE_FILTER
 #undef REQUEST_WAIT_FILTER
 #undef IMMUTABLE_FILTER
 #undef CANONICAL_FILTER
@@ -2909,7 +2922,7 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
+        ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
             (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)

@@ -6,6 +6,8 @@
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
 #include "session_catalog.hpp"
+#include "../src/execution/native_a32/runner_client.hpp"
+#include "../src/execution/native_a32/mirror_page_map.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -438,11 +440,135 @@ static void check_atlas()
     assert(registry.removed_calls_.empty() && registry.installed_calls_.empty());
 }
 
+static void check_mirror_table()
+{
+    using namespace execution::native_a32;
+    MirrorPageMap pages;
+    constexpr std::array keys { 0U, 0x3f000U, 0x40000U, 0x3ff000U, 0x400000U,
+        0x80000000U, 0xffc00000U, 0xfffff000U };
+    auto make = [] {
+        execution::NativePage data;
+        data.private_write_safe = true;
+        data.permissions = 3;
+        return MirrorPage(std::move(data));
+    };
+    for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+        assert(!pages.contains(*it));
+        assert(pages.emplace(*it, make()).second);
+        assert(!pages.emplace(*it, make()).second);
+    }
+    auto stable = pages.find(keys.back());
+    auto it = pages.begin();
+    for (auto key : keys) {
+        assert(it != pages.end() && it->first == key);
+        assert(pages.lower_bound(key) == it && pages.find(key) == it);
+        assert(pages.find(key + 1) == pages.end());
+        ++it;
+        assert(pages.lower_bound(key + 1) == it);
+    }
+    assert(it == pages.end() && pages.lower_bound(UINT32_MAX) == it);
+    for (auto key : std::span(keys).first(keys.size() - 1))
+        pages.erase(key);
+    assert(stable == pages.begin() && stable->first == keys.back());
+    pages.erase(stable);
+    assert(!pages.size() && pages.begin() == pages.end());
+    pages.emplace(0, make());
+    pages.clear();
+    assert(!pages.contains(0));
+}
+
+static void check_canonical_writes()
+{
+    using Lease = execution::NativeMemoryLease;
+    for (unsigned operation = 0; operation < 3; ++operation) {
+        AddressSpace vm;
+        vm.set_parallel_access(true);
+        ExecutionMemory memory(vm, default_arm_cpu_model());
+        assert(vm.map(base, page, rw) && vm.write8(base, 7));
+        auto lease = memory.acquire_native_memory();
+        assert(lease->snapshot_page(base, Access::Write).page);
+        auto mapping = lease->offer_unobserved_canonical_page(base);
+        assert(mapping);
+        const auto stamp = lease->canonical_observer_stamp();
+        assert(stamp);
+        lease.reset();
+        const std::byte bytes[] { std::byte { 19 }, std::byte { 23 } };
+        assert(vm.copy_in(base + 12, bytes));
+        lease = memory.acquire_native_memory();
+        assert(lease->refresh_stamps().canonical == stamp);
+        std::span<Lease::CanonicalPage> batch { &*mapping, 1 };
+        lease->validate_unobserved_canonical_pages(batch);
+        assert(mapping->permitted);
+        lease.reset();
+        if (operation == 0)
+            assert(vm.protect(base, page, MemoryPermission::Read));
+        else if (operation == 1)
+            assert(vm.unmap(base, page));
+        else
+            assert(vm.share_pages(base, page));
+        lease = memory.acquire_native_memory();
+        assert(lease->canonical_observer_stamp() != stamp);
+        lease->validate_unobserved_canonical_pages(batch);
+        assert(!mapping->permitted);
+    }
+}
+
+static void check_exchange()
+{
+    using namespace std::chrono_literals;
+    using execution::native_a32::RunnerClient;
+    using Clock = std::chrono::steady_clock;
+    std::array<std::unique_ptr<RunnerClient>, 4> runners;
+    CpuThreadState state {};
+    state.extension_registers[63] = 0x76543210;
+    for (auto& runner : runners) {
+        runner = std::make_unique<RunnerClient>(ILEMU_A32_TEST_HELPER);
+        assert(runner->reply_futex_);
+    }
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (auto& runner : runners) {
+            state.registers[0] = pass % 3;
+            const auto outcome = runner->run(state, 100, RunnerClient::InlineRequest {});
+            assert(runner->exchange_active_ && outcome.result.reason == ILEMU_A32_SVC);
+            assert(outcome.result.state.d[31] == 0x7654321000000000ULL);
+            const unsigned count = pass == 1 ? 1 : pass == 2 ? 9 : 0;
+            assert(outcome.dirty_count == count && outcome.inline_pages.size() == count);
+            if (count)
+                assert(runner->last_reply_parked_);
+            for (unsigned i = 0; i < count; ++i) {
+                assert(outcome.promoted_pages()[i] == (i + 1) * page);
+                assert(outcome.inline_pages[i].bytes.front() == std::byte(42 + i));
+            }
+            if (pass == 1) {
+                assert(!runner->inline_pages_ && &outcome.result != &runner->stream_result_);
+                runner->protect(page, ILEMU_A32_READ);
+                assert(outcome.result.reason == ILEMU_A32_SVC &&
+                    outcome.inline_pages[0].bytes.front() == std::byte { 42 });
+            }
+            if (pass == 2)
+                assert(outcome.inline_pages.data() == runner->inline_pages_.get());
+        }
+        std::this_thread::sleep_for(12ms);
+    }
+    state.registers[0] = 3;
+    const auto start = Clock::now();
+    try {
+        runners.front()->run(state, 100);
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(std::strstr(error.what(), "closed its reply pipe"));
+        assert(Clock::now() - start < 100ms);
+    }
+}
+
 int main()
 {
     char root[] = "/tmp/ilemu-native-memory-XXXXXX";
     assert(mkdtemp(root) && setenv("TMPDIR", root, 1) == 0);
     assert(setenv("ILEMU_SHARED_CACHE_DIR", root, 1) == 0);
+    check_mirror_table();
+    check_canonical_writes();
+    check_exchange();
     check_publication(root);
     check_macho(std::filesystem::path(root) / "image");
     check_descriptors();

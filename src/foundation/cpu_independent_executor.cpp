@@ -219,6 +219,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             : ExecutionMemory::WriteObserver { });
     CpuRunResult result;
     const auto started = std::chrono::steady_clock::now();
+    auto first_sample = started;
     const auto max_deadline = std::chrono::steady_clock::time_point::max();
     const auto budget = std::max(host_budget, std::chrono::nanoseconds::zero());
     const auto deadline =
@@ -247,7 +248,8 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.reason = result.reason | cpu.requested_halt_reason_;
             break;
         }
-        const auto execution_started = std::chrono::steady_clock::now();
+        const auto execution_started = first_sample == decltype(started){}
+            ? std::chrono::steady_clock::now() : std::exchange(first_sample, {});
         const auto run = executor_->run(cpu.state_, source_,
             { .tick_budget = ticks - std::min(ticks, result.ticks_consumed),
                 .mode = single_step ? execution::ExecutionMode::SingleStep
@@ -256,7 +258,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 .block_end_pc = std::nullopt,
                 .guest_thread_incarnation = cpu.independent_thread_incarnation_,
                 .svc_batch = offer.complete && !offer.calls ? &offer.batch : nullptr,
-                .register_calls = offer.calls });
+                .register_calls = offer.calls, .sampled_at = execution_started });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)

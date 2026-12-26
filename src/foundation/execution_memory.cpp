@@ -34,6 +34,14 @@ std::optional<std::uint32_t> ExecutionMemory::native_runner_pid(const AddressSpa
     return session ? session->host_process_id() : std::nullopt;
 }
 
+void ExecutionMemory::with_native_memory(void* context, LeaseCallback callback)
+{
+    impl_->require_checked();
+    if (impl_->write_observer_)
+        throw std::runtime_error("native A32 cannot report individual write watchpoints");
+    impl_->memory_.with_native_memory(impl_->last_fault_, context, callback);
+}
+
 std::unique_ptr<execution::NativeMemoryLease>
 ExecutionMemory::acquire_native_memory()
 {

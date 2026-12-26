@@ -27,7 +27,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_compile_options(runner_transfer_test PRIVATE -UNDEBUG -Wall -Wextra)
     add_test(NAME native.runner_transfer COMMAND runner_transfer_test)
 
-    add_executable(native_memory_test native_memory_test.cpp)
+    # Exercise Android's pipe/memfd transport with a native Linux helper.
+    add_executable(native_memory_test native_memory_test.cpp ../src/execution/native_a32/runner_client.cpp)
+    target_compile_definitions(native_memory_test PRIVATE ILEMU_A32_TEST_EXCHANGE
+        ILEMU_A32_TEST_HELPER="$<TARGET_FILE:runner_transfer_test>")
+    add_dependencies(native_memory_test runner_transfer_test)
     target_compile_options(native_memory_test PRIVATE -UNDEBUG -fno-access-control)
     target_include_directories(native_memory_test PRIVATE ../src/runtime)
     target_link_libraries(native_memory_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)

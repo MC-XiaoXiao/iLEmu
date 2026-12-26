@@ -116,6 +116,7 @@ struct RunRequest {
     std::uint64_t guest_thread_incarnation = 0;
     SvcBatch* svc_batch = nullptr;
     RegisterCallBatch* register_calls = nullptr;
+    std::chrono::steady_clock::time_point sampled_at {};
 };
 struct RunResult {
     StopReason reason = StopReason::None;

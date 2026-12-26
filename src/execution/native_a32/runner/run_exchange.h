@@ -16,7 +16,7 @@
 enum {
     ILEMU_A32_STREAM = 0,
     ILEMU_A32_LISTENING = 1,
-    ILEMU_A32_WAITING = 2, /* request slot only */
+    ILEMU_A32_WAITING = 2,
 };
 
 /* Old clients use "1". Old runners only check that the variable exists. */
@@ -75,6 +75,12 @@ static inline void offer_frame(IlemuA32FrameSlot *slot)
 static inline uint32_t frame_state(const IlemuA32FrameSlot *slot)
 {
     return __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+}
+
+static inline bool reply_offered(const IlemuA32FrameSlot *slot)
+{
+    const uint32_t state = frame_state(slot);
+    return state == ILEMU_A32_LISTENING || state == ILEMU_A32_WAITING;
 }
 
 static inline bool publish_frame(IlemuA32FrameSlot *slot, uint32_t size)

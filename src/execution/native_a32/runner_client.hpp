@@ -83,7 +83,7 @@ public:
     struct ReplyBuffers {
         std::unique_ptr<InlinePage[]> pages;
         std::size_t capacity = 0;
-        std::vector<std::byte> receive;
+        std::vector<std::byte> receive, control;
     };
 
     void swap_idle_buffers(ReplyBuffers& spare) noexcept
@@ -93,18 +93,21 @@ public:
         if (received_.empty()) {
             received_ = {};
             receive_buffer_.swap(spare.receive);
+            control_buffer_.swap(spare.control);
         }
     }
 
     struct RunOutcome {
-        IlemuA32RunResult result;
-        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
+        // All views refer to private host storage until the next RUN or turn end.
+        static inline constexpr IlemuA32RunResult empty_result {};
+        const IlemuA32RunResult& result = empty_result;
+        std::span<const std::uint32_t> dirty_pages {};
         std::size_t dirty_count = 0;
-        std::span<const InlinePage> inline_pages; // Until the next run or end of the turn.
+        std::span<const InlinePage> inline_pages {}; // Until the next run or end of the turn.
 
         [[nodiscard]] std::span<const std::uint32_t> promoted_pages() const noexcept
         {
-            return { dirty_pages.data(), dirty_count };
+            return dirty_pages.first(dirty_count);
         }
     };
 
@@ -191,7 +194,8 @@ public:
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
         const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr,
-        SvcBatch* svc_batch = nullptr, RegisterCallBatch* batch = nullptr);
+        SvcBatch* svc_batch = nullptr, RegisterCallBatch* batch = nullptr,
+        std::chrono::steady_clock::time_point sampled_at = {});
     // A declined request has not entered any thread. One promotion journal
     // covers the whole address space, including writes by the leader.
     std::optional<RunOutcome> run_threads(std::span<const CpuThreadState* const> threads,
@@ -235,13 +239,16 @@ private:
     bool receive_writeback_range(std::span<const PageRearm>, const PageCommit& publish,
         std::exception_ptr& first_error, Clock::time_point deadline);
     Clock::time_point send_command(std::uint32_t opcode, std::span<const std::byte> body,
-        std::span<const std::byte> data, const SvcBatch::Sample* sample = nullptr);
+        std::span<const std::byte> data, const SvcBatch::Sample* sample = nullptr,
+        Clock::time_point sampled_at = {});
     void command(std::uint32_t opcode, std::span<const std::byte> body,
         std::span<const std::byte> data, std::span<std::byte> reply);
 
     class RunExchange;
     std::shared_ptr<RunExchange> exchange_;
     bool exchange_active_ = false;
+    bool reply_futex_ = false;
+    bool last_reply_parked_ = false;
     bool stream_run_reply_supported_ = false;
     bool stream_push_reply_supported_ = false;
     int channel_ = -1;
@@ -290,7 +297,10 @@ private:
     // releases the loan after consuming the last RunOutcome of a turn.
     std::unique_ptr<InlinePage[]> inline_pages_;
     std::size_t inline_capacity_ = 0;
-    std::vector<std::byte> receive_buffer_;
+    // Control commands during writeback must not invalidate RUN views.
+    std::vector<std::byte> receive_buffer_, control_buffer_;
+    IlemuA32RunResult stream_result_;
+    std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> stream_dirty_;
     std::span<const std::byte> received_;
 };
 

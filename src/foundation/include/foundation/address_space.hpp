@@ -649,6 +649,7 @@ public:
 private:
     friend class ExecutionMemory;
     class NativeLease;
+    void with_native_memory(std::optional<MemoryFault>&, void*, execution::NativeMemory::LeaseCallback);
     [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
     acquire_native_memory(std::optional<MemoryFault>& fault);
     [[nodiscard]] std::unique_ptr<execution::NativeSoftwareAssistLease>

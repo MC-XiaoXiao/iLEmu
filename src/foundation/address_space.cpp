@@ -2805,7 +2805,13 @@ void AddressSpace::mark_written_batch_locked(
             auto* page = find_page_locked(current);
             if (page != nullptr)
                 page->write_generation = write_generation_;
-            note_native_page_change_locked(current);
+            if (!range_executable && page && page->backing && page->backing->native_slot()) {
+                if (auto* session = native_memory_session_.get();
+                    session && native_write_tracked_pages_.contains(current))
+                    session->record_changed_page(current);
+            } else {
+                note_native_page_change_locked(current);
+            }
         }
     }
     if (executable_write)

@@ -56,9 +56,12 @@ struct NativeHostLoad {
     std::uint64_t end;
 };
 
+namespace native_a32 { class RunnerSession; }
+
 class NativeMemorySession {
 public:
     static constexpr std::size_t change_capacity = 256;
+    virtual native_a32::RunnerSession* a32_session() noexcept { return nullptr; }
     virtual ~NativeMemorySession() = default;
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
@@ -184,6 +187,10 @@ public:
         std::uint32_t, NativeAccess, std::uint32_t) { return {}; }
 
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
+    virtual std::optional<NativePageState> refresh_page_state(std::uint32_t base)
+    {
+        return refresh_page(base);
+    }
     // Offer a clean neighbor from resident storage. A lease may install a
     // read or RX translation, but must never page in a file or charge a guest fault.
     virtual std::optional<NativePage> read_ahead_page(
@@ -232,6 +239,14 @@ public:
     {
         return {};
     }
+    struct RefreshStamps {
+        std::optional<CanonicalObserverStamp> canonical;
+        std::optional<std::uint64_t> descriptor, tracked;
+    };
+    virtual RefreshStamps refresh_stamps() const noexcept
+    {
+        return { canonical_observer_stamp(), descriptor_write_generation(), tracked_write_generation() };
+    }
     // When available, report one NativePage::storage identity per token
     // publication in (from, to]. An incomplete history requires a full scan.
     virtual bool tracked_writes(std::uint64_t, std::uint64_t,
@@ -242,7 +257,9 @@ public:
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,
-        const NativePageBytes& original, const NativePageBytes& incoming) = 0;
+        const NativePageBytes& original, const NativePageBytes& incoming,
+        std::optional<std::uint64_t> expected_shared_write_generation = {},
+        std::optional<std::uint64_t>* incoming_generation = nullptr) = 0;
     // Publish the bytes of one shared physical page, recording the writes of
     // each distinct, sorted guest VA that actually hit its write guard.
     virtual bool commit_dirty_aliases(std::span<const std::uint32_t> writers,
@@ -261,6 +278,12 @@ public:
 
 class NativeMemory {
 public:
+    using LeaseCallback = void (*)(void*, NativeMemoryLease&);
+    virtual void with_native_memory(void* context, LeaseCallback callback)
+    {
+        if (auto lease = acquire_native_memory())
+            callback(context, *lease);
+    }
     virtual ~NativeMemory() = default;
     virtual std::unique_ptr<NativeMemoryLease> acquire_native_memory() = 0;
     virtual std::unique_ptr<NativeSoftwareAssistLease> acquire_native_software_assist()

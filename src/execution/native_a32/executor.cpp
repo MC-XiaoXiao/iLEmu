@@ -8,6 +8,7 @@
 #include "execution/native_memory.hpp"
 
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -80,10 +81,8 @@ void import_state(CpuThreadState& thread, const IlemuA32State& state)
     thread.cpsr = state.cpsr;
     thread.fpscr = state.fpscr;
     thread.thread_pointer_user_rw = state.thread_pointer_user_rw;
-    for (std::size_t i = 0; i < std::size(state.d); ++i) {
-        thread.extension_registers[2 * i] = static_cast<std::uint32_t>(state.d[i]);
-        thread.extension_registers[2 * i + 1] = static_cast<std::uint32_t>(state.d[i] >> 32U);
-    }
+    static_assert(sizeof(state.d) == sizeof(thread.extension_registers));
+    std::memcpy(thread.extension_registers.data(), state.d, sizeof(state.d));
 }
 
 RunResult stopped(StopReason reason, std::uint32_t pc)
@@ -322,7 +321,7 @@ GuestExit run_guest(CpuThreadState& thread,
                     return *group;
             }
             return session.run(thread, timeout_ms, repair,
-                std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr));
+                std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checked_at);
         });
         if (auto* dispatch = NativeDispatchScope::current()) {
             ++dispatch->runs;
@@ -601,6 +600,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             "native-a32 does not support single-step or control-flow stops");
     constexpr bool timed = !std::is_same_v<Timing, std::nullptr_t>;
     auto assist_deadline = Clock::time_point::max();
+    auto entry_sample = request.sampled_at;
     const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr) {
         const auto requested = stop_.consume();
         if (requested != StopReason::None)
@@ -608,7 +608,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         if (GuestCooperationScope::requested())
             return StopReason::HostDeadline;
         const auto deadline = std::min(request.deadline, assist_deadline);
-        const auto now = Clock::now();
+        const auto now = entry_sample == Clock::time_point {} ? Clock::now() : std::exchange(entry_sample, {});
         if (checked_at)
             *checked_at = now;
         // Give the first instruction a small, finite repair allowance. A
@@ -626,10 +626,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         throw NativeA32Error("native-a32 requires a compatible guest address space");
     auto* svc_batch = request.svc_batch;
     auto* calls = request.register_calls;
-    const auto native_attempt = [&](bool allow_setup_overrun) -> GuestExit {
-        auto memory = native->acquire_native_memory();
-        if (!memory)
-            throw std::runtime_error("native-a32 requires a compatible guest address space");
+    const auto native_attempt = [&](bool allow_setup_overrun, NativeMemoryLease* memory) -> GuestExit {
         if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
             return stopped(reason, thread.registers[15]);
         auto& session = memory->session();
@@ -647,7 +644,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 try {
                     session = measure(timing, &NativeTurnTiming::startup, [&] {
                         return native_a32::open_initial_runner(runner_, memory->image_probe_address(),
-                            memory->allows_initial_image_retry(), startup, runner_pool_.get(), memory.get()).session;
+                            memory->allows_initial_image_retry(), startup, runner_pool_.get(), memory).session;
                     });
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
@@ -655,7 +652,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                     return stopped(reason, thread.registers[15]);
             }
-            auto* active = dynamic_cast<RunnerSession*>(session.get());
+            auto* active = session ? session->a32_session() : nullptr;
             // Most resumptions use the identical spelling. Only parse path
             // components for other spellings (e.g. repeated separators).
             if (!active || (active->path.native() != runner_.native() &&
@@ -713,7 +710,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         } catch (...) {
             // A failed exchange may still be executing. Confirm death under
             // the lease before another owner can touch canonical memory.
-            if (auto* active = dynamic_cast<RunnerSession*>(session.get()))
+            if (auto* active = session ? session->a32_session() : nullptr)
                 active->runner.retire();
             session.reset();
             throw;
@@ -737,7 +734,16 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return finish(stopped(reason, thread.registers[15]));
             }
-            const auto outcome = native_attempt(allow_setup_overrun);
+            std::optional<GuestExit> exit;
+            auto attempt = [&](NativeMemoryLease& memory) {
+                exit.emplace(native_attempt(allow_setup_overrun, &memory));
+            };
+            native->with_native_memory(&attempt, [](void* context, NativeMemoryLease& memory) {
+                (*static_cast<decltype(attempt)*>(context))(memory);
+            });
+            if (!exit)
+                throw std::runtime_error("native-a32 requires a compatible guest address space");
+            const auto& outcome = *exit;
             if (const auto* result = std::get_if<RunResult>(&outcome))
                 return finish(*result);
 

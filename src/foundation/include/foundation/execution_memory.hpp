@@ -34,6 +34,7 @@ public:
         std::uint32_t pc, bool thumb) override;
     execution::MemoryAccess* data_memory() noexcept override { return this; }
     execution::NativeMemory* native_memory() noexcept override { return this; }
+    void with_native_memory(void*, LeaseCallback) override;
     std::unique_ptr<execution::NativeMemoryLease> acquire_native_memory() override;
     std::unique_ptr<execution::NativeSoftwareAssistLease>
     acquire_native_software_assist() override;

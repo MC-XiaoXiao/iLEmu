@@ -33,6 +33,8 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto transport_timeout = 2s;
+constexpr auto reply_padding = (alignof(IlemuA32RunResult) -
+    sizeof(IlemuA32Header) % alignof(IlemuA32RunResult)) % alignof(IlemuA32RunResult);
 constexpr auto receive_wait = 20ms;
 constexpr unsigned required_capabilities = ILEMU_A32_CAP_VFP |
     ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC | ILEMU_A32_CAP_TIMEOUT;
@@ -177,10 +179,8 @@ void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
     std::ranges::copy(thread.registers, request.state.regs);
     request.state.cpsr = thread.cpsr;
     request.state.fpscr = thread.fpscr;
-    for (std::size_t i = 0; i < std::size(request.state.d); ++i) {
-        request.state.d[i] = std::uint64_t(thread.extension_registers[2 * i]) |
-            (std::uint64_t(thread.extension_registers[2 * i + 1]) << 32U);
-    }
+    static_assert(sizeof(request.state.d) == sizeof(thread.extension_registers));
+    std::memcpy(request.state.d, std::data(thread.extension_registers), sizeof(request.state.d));
     request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
     request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
     request.timeout_ms = timeout_ms;
@@ -277,29 +277,32 @@ public:
 
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
-    void receive_batch(std::vector<std::byte>& buffer, std::span<const std::byte>& received,
+    void receive_batch(RunnerClient& owner, bool skip_spin,
+        std::vector<std::byte>& buffer, std::span<const std::byte>& received,
         Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample)
     {
         auto& reply = frames_->reply;
-        // Poll for short handoffs only. Spinning through a compute-bound
-        // guest's entire quantum competes with it for a fast host core.
-        // A later reply uses the stream with the same absolute deadline.
-        if (frame_state(&reply) == ILEMU_A32_LISTENING)
+        if (owner.reply_futex_ && !sample) {
+            owner.last_reply_parked_ = park_for_reply(owner, reply, deadline, skip_spin);
+        } else if (frame_state(&reply) == ILEMU_A32_LISTENING) {
             wait_for_reply(reply, deadline, 140us, sample);
+        }
         const auto length = take_frame(&reply);
-        if (!length)
+        if (!length || length == ILEMU_A32_WAITING)
             return;
         if (length < sizeof(IlemuA32Header) ||
             length > sizeof(frames_->reply_bytes) || length > ILEMU_A32_SLOT_BYTES)
             protocol_error("returned an invalid shared batch length");
-        if (buffer.size() < length)
-            buffer.resize(length);
-        std::memcpy(buffer.data(), frames_->reply_bytes, length);
+        // The 20-byte header precedes an eight-byte-aligned RUN result.
+        if (buffer.size() < length + reply_padding)
+            buffer.resize(length + reply_padding);
+        auto* snapshot = buffer.data() + reply_padding;
+        std::memcpy(snapshot, frames_->reply_bytes, length);
         for (std::size_t offset = 0; offset != length;) {
             IlemuA32Header header;
             if (length - offset < sizeof(header))
                 protocol_error("returned an incomplete shared header");
-            std::memcpy(&header, buffer.data() + offset, sizeof(header));
+            std::memcpy(&header, snapshot + offset, sizeof(header));
             offset += sizeof(header);
             if (header.payload_size > length - offset)
                 protocol_error("returned an incomplete shared reply");
@@ -310,10 +313,71 @@ public:
         }
         if (expected_replies)
             protocol_error("returned an incomplete shared batch");
-        received = std::span(buffer).first(length);
+        received = { snapshot, length };
     }
 
 private:
+    static bool park_for_reply(RunnerClient& owner, IlemuA32FrameSlot& reply,
+        Clock::time_point deadline, bool skip_spin)
+    {
+        if (frame_state(&reply) != ILEMU_A32_LISTENING)
+            return false;
+        if (!skip_spin) {
+#if defined(__aarch64__)
+            static const std::uint64_t spin_ticks = [] {
+                std::uint64_t frequency = 0;
+                asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+                return frequency / 12500; // ~80 us bounded hardware-counter spin (0 VDSO calls)
+            }();
+            std::uint64_t now;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+            const auto until = now + spin_ticks;
+            do {
+                for (unsigned i = 0; i < 64; ++i) {
+                    if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
+                        return false;
+                    asm volatile("yield");
+                }
+                asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+            } while (now < until);
+#elif defined(__x86_64__) || defined(__i386__)
+            for (unsigned i = 0; i < 512; ++i) {
+                if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
+                    return false;
+                __builtin_ia32_pause();
+            }
+#endif
+        }
+        std::uint32_t expected = ILEMU_A32_LISTENING;
+        if (!__atomic_compare_exchange_n(&reply.state, &expected, ILEMU_A32_WAITING,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return false;
+        while (frame_state(&reply) == ILEMU_A32_WAITING) {
+            owner.check_startup();
+            const auto remaining = deadline - Clock::now();
+            if (remaining <= Clock::duration::zero())
+                protocol_error("did not respond within the transport timeout");
+            const auto slice = std::min<Clock::duration>(remaining, owner.startup_ ? 1ms : 20ms);
+            const timespec timeout { 0, static_cast<long>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(slice).count()) };
+            if (syscall(SYS_futex, &reply.state, FUTEX_WAIT, ILEMU_A32_WAITING,
+                    &timeout, nullptr, 0) == 0 || errno == EINTR || errno == EAGAIN)
+                continue;
+            if (errno != ETIMEDOUT)
+                system_error("wait for runner reply", errno);
+            owner.check_startup();
+            check_deadline(deadline);
+            pollfd pipe { owner.reply_pipe_, POLLIN, 0 };
+            if (poll(&pipe, 1, 0) < 0 && errno != EINTR)
+                system_error("check runner reply pipe", errno);
+            if (pipe.revents & (POLLHUP | POLLERR | POLLNVAL))
+                protocol_error("closed its reply pipe");
+            if (pipe.revents & POLLIN)
+                break;
+        }
+        return true;
+    }
+
     void wait_for_reply(const IlemuA32FrameSlot& reply,
         Clock::time_point deadline, Clock::duration window, const SvcBatch::Sample* sample)
     {
@@ -371,7 +435,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     Descriptor channel { fds[0] };
     Descriptor reply_pipe;
     Descriptor reply_peer;
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(ILEMU_A32_TEST_EXCHANGE)
     // Keep MSG_NOSIGNAL for commands. A dedicated reply pipe avoids the
     // extra socket wakeups observed on Android during synchronous RUNs.
     int reply_fds[2];
@@ -417,7 +481,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         alias_channel.reset(-1);
 
     Descriptor exchange_peer;
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(ILEMU_A32_TEST_EXCHANGE)
     if (use_reply_pipe)
         exchange_ = RunExchange::prepare(exchange_peer);
 #endif
@@ -477,6 +541,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             protocol_error("returned an invalid HELLO size");
         receive_bytes(writable_bytes_of(greeting).first(size), deadline);
         const auto& hello = greeting.hello;
+        reply_futex_ = (greeting.extensions & ILEMU_A32_EXT_REPLY_FUTEX) != 0;
         immutable_supported_ = (greeting.extensions & ILEMU_A32_EXT_IMMUTABLE) != 0;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
@@ -1023,13 +1088,17 @@ void RunnerClient::set_leader_background(bool background) noexcept
 
 void RunnerClient::prepare_run_exchange()
 {
+    if (!exchange_ || exchange_active_)
+        return;
 #if defined(__ANDROID__)
-    if (auto* scope = ExchangeScope::current(); exchange_ && !exchange_active_ && scope) {
+    if (auto* scope = ExchangeScope::current())
         scope->place_runner(pid_);
-        command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
-        exchange_active_ = true;
-    }
+    else
 #endif
+    if (!reply_futex_)
+        return;
+    command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
+    exchange_active_ = true;
 }
 
 std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
@@ -1085,22 +1154,22 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         return std::nullopt;
     }
 
-    RunOutcome outcome {};
+    RunOutcome outcome { results.front(), stream_dirty_ };
     if (header.payload_size < results.size_bytes())
         protocol_error("returned an incomplete thread group");
     const auto dirty_bytes = header.payload_size - results.size_bytes();
-    if (dirty_bytes > sizeof(outcome.dirty_pages) || dirty_bytes % sizeof(std::uint32_t))
+    if (dirty_bytes > sizeof(stream_dirty_) || dirty_bytes % sizeof(std::uint32_t))
         protocol_error("returned an invalid thread group journal");
     receive_bytes(std::as_writable_bytes(results), deadline);
-    receive_bytes(writable_bytes_of(outcome.dirty_pages).first(dirty_bytes), deadline);
+    receive_bytes(writable_bytes_of(stream_dirty_).first(dirty_bytes), deadline);
     outcome.dirty_count = dirty_bytes / sizeof(std::uint32_t);
     active_slots_ |= occupied;
-    outcome.result = results.front();
     return outcome;
 }
 
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcBatch* svc_batch, RegisterCallBatch* batch)
+    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcBatch* svc_batch, RegisterCallBatch* batch,
+    Clock::time_point sampled_at)
 {
     prepare_run_exchange();
     if (repair && !run_repair_supported_)
@@ -1115,14 +1184,13 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (!active_slots_[ilemu_a32_run_slot(run_slot_flags_)])
         ++layout_generation_;
     export_run(request, thread, timeout_ms, run_slot_flags_);
-    RunOutcome outcome {};
     if (batch)
         batch->completed = 0;
     if (svc_batch)
         svc_batch->completed = 0;
     if (!write_guards_) {
-        command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(outcome.result));
-        return outcome;
+        command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(stream_result_));
+        return { stream_result_ };
     }
 
     const std::size_t previous_count = inline_request ? inline_request->previous_count : 0;
@@ -1229,7 +1297,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     try {
         deadline = [&] {
             if (!repair)
-                return send_command(opcode, body, {}, sample);
+                return send_command(opcode, body, {}, sample, sampled_at);
             if (canonical_repair) {
                 if (!supports_canonical_run() || repair->count < 2 || !repair->data.empty())
                     throw std::invalid_argument("invalid native-a32 canonical RUN");
@@ -1260,7 +1328,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                 { const_cast<std::byte*>(body.data()), body.size() },
                 { const_cast<std::byte*>(repair->data.data()), data_size },
             };
-            const auto end = Clock::now() + transport_timeout;
+            const auto end = (sampled_at == Clock::time_point {} ? Clock::now() : sampled_at) + transport_timeout;
             // A cold multi-page repair can still miss the slot. Block on its
             // stream reply instead of spinning while the helper reads and
             // populates the range. Single-page repairs retain the fast slot.
@@ -1274,8 +1342,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         canonical_cleanup.armed = false;
         throw;
     }
-    constexpr auto result_size = sizeof(outcome.result);
-    static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
+    constexpr auto result_size = sizeof(IlemuA32RunResult);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
     if (header.payload_size < result_size)
@@ -1289,23 +1356,38 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (inline_count > limit)
         protocol_error("too many inline dirty pages");
     const auto bytes = tail_size - inline_count * sizeof(InlinePage);
+    // Only lend a complete, aligned, host-private snapshot. Stream reads
+    // can be partial and must retain their own storage across refills.
+    const bool direct = received_.size() == header.payload_size && !receive_buffer_.empty() &&
+        received_.data() == receive_buffer_.data() + sizeof(IlemuA32Header) + reply_padding;
+    const auto* snapshot = direct ? received_.data() : nullptr;
+    if (direct)
+        received_ = {};
+    else
+        receive_bytes(writable_bytes_of(stream_result_), deadline);
+    RunOutcome outcome { direct ? *reinterpret_cast<const IlemuA32RunResult*>(snapshot) : stream_result_,
+        stream_dirty_ };
+    if (direct)
+        outcome.dirty_pages = { reinterpret_cast<const std::uint32_t*>(snapshot + result_size), bytes / 4 };
     if (journal) {
         using Call = RegisterCallBatch::Call;
         static_assert(sizeof(Call) == ILEMU_A32_RECORD_WORDS * sizeof(std::uint32_t));
-        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
-        if (bytes < 4 || bytes > sizeof(tail) || bytes % 4)
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1> storage;
+        if (bytes < 4 || bytes > sizeof(storage) || bytes % 4)
             protocol_error("invalid register call length");
-        receive_bytes(writable_bytes_of(outcome.result), deadline);
-        receive_bytes(writable_bytes_of(tail).first(bytes), deadline);
+        if (!direct)
+            receive_bytes(writable_bytes_of(storage).first(bytes), deadline);
+        const auto tail = direct ? outcome.dirty_pages : std::span<const std::uint32_t>(storage).first(bytes / 4);
         const auto count = tail[bytes / 4 - 1];
         const auto n = count & 0xffffU;
         const auto words = count >> 16;
         if (n > batch->calls.size() || words + 1 > bytes / 4)
             protocol_error("invalid register call count");
         outcome.dirty_count = bytes / 4 - words - 1;
-        if (outcome.dirty_count > outcome.dirty_pages.size())
+        if (outcome.dirty_count > stream_dirty_.size())
             protocol_error("invalid register call promotions");
-        std::copy_n(tail.begin(), outcome.dirty_count, outcome.dirty_pages.begin());
+        if (!direct)
+            std::copy_n(tail.begin(), outcome.dirty_count, stream_dirty_.begin());
         auto records = std::span { tail }.subspan(outcome.dirty_count, words);
         for (unsigned i = 0; i < n; ++i) {
             if (records.size() < 5)
@@ -1334,15 +1416,19 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         batch->completed = n;
     } else {
         const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
-        if (bytes < count_bytes || bytes - count_bytes > sizeof(outcome.dirty_pages) ||
+        if (bytes < count_bytes || bytes - count_bytes > sizeof(stream_dirty_) ||
             bytes % sizeof(std::uint32_t))
             protocol_error("returned an invalid guarded run reply size");
         const auto address_bytes = bytes - count_bytes;
-        receive_bytes(writable_bytes_of(outcome).first(result_size + address_bytes), deadline);
+        if (!direct)
+            receive_bytes(writable_bytes_of(stream_dirty_).first(address_bytes), deadline);
         outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
         if (repeat) {
             std::uint32_t count;
-            receive_bytes(writable_bytes_of(count), deadline);
+            if (direct)
+                count = outcome.dirty_pages.back();
+            else
+                receive_bytes(writable_bytes_of(count), deadline);
             const auto max_calls = opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
                 ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
             if (count > max_calls)
@@ -1356,12 +1442,15 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         if (inline_count != previous_count + outcome.dirty_count)
             protocol_error("returned an invalid inline dirty page count");
 
-        if (inline_count > inline_capacity_) {
+        if (!direct && inline_count > inline_capacity_) {
             inline_pages_ = std::make_unique_for_overwrite<InlinePage[]>(inline_count);
             inline_capacity_ = inline_count;
         }
-        auto pages = std::span(inline_pages_.get(), inline_count);
-        receive_bytes(std::as_writable_bytes(pages), deadline);
+        if (!direct)
+            receive_bytes(std::as_writable_bytes(std::span(inline_pages_.get(), inline_count)), deadline);
+        const std::span<const InlinePage> pages { direct
+            ? reinterpret_cast<const InlinePage*>(snapshot + result_size + bytes)
+            : inline_pages_.get(), inline_count };
         for (std::size_t i = 0; i < inline_count; ++i) {
             const auto expected = i < previous_count ? inline_request->previous_pages[i]
                                                      : outcome.dirty_pages[i - previous_count];
@@ -1456,9 +1545,10 @@ void RunnerClient::receive_bytes(std::span<std::byte> bytes, Clock::time_point d
 
 ssize_t RunnerClient::read_response(std::span<std::byte> buffer, Clock::time_point deadline)
 {
-    // A pipe has no SO_RCVTIMEO. Poll first and keep the read nonblocking
-    // so both startup cancellation and the absolute deadline stay effective.
     if (reply_pipe_ >= 0) {
+        const auto count = read(reply_pipe_, buffer.data(), buffer.size());
+        if (count >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+            return count;
         wait_ready(reply_pipe_, POLLIN, deadline);
         return read(reply_pipe_, buffer.data(), buffer.size());
     }
@@ -1489,9 +1579,9 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
         // headers/bodies and for multiple small pipelined replies.
         constexpr std::size_t stream_window = ILEMU_A32_PAGE_SIZE + sizeof(IlemuA32Header);
         const bool direct = bytes.size() >= stream_window;
-        if (!direct && receive_buffer_.size() < stream_window)
-            receive_buffer_.resize(stream_window);
-        const auto destination = direct ? bytes : std::span(receive_buffer_);
+        if (!direct && control_buffer_.size() < stream_window)
+            control_buffer_.resize(stream_window);
+        const auto destination = direct ? bytes : std::span(control_buffer_);
         const auto count = read_response(destination, deadline);
         if (count > 0) {
             const auto received = static_cast<std::size_t>(count);
@@ -1555,18 +1645,19 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
     std::size_t expected_replies, StreamFallback fallback, const SvcBatch::Sample* sample)
 {
+    bool run = false;
     bool offered_reply = false;
+    bool skip_spin = fallback == StreamFallback::StreamReply;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
     if (auto* scope = ExchangeScope::current(); use_exchange && scope) {
-        auto* slot = exchange_->request_slot();
-        scope->track({ exchange_, slot });
+        scope->track();
     }
 #endif
     if (use_exchange) {
         check_startup();
-        check_deadline(deadline);
-        bool run = false;
+        if (startup_ || expected_replies != 1)
+            check_deadline(deadline);
         bool push = false;
         bool stream_group = false;
         if (expected_replies == 1 && pending.front().iov_len == sizeof(IlemuA32Header)) {
@@ -1575,6 +1666,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             run = is_run_frame(header.opcode);
             push = header.opcode == ILEMU_A32_PUSH;
             if (header.opcode == ILEMU_A32_RUN_SLOTS) {
+                skip_spin = true;
                 // The reply can outgrow its slot before the request does.
                 // Keep the whole transaction on the stream in that case.
                 constexpr auto fixed = sizeof(IlemuA32Header) +
@@ -1587,13 +1679,9 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
+            exchange_->receive_batch(*this, skip_spin, run ? receive_buffer_ : control_buffer_, received_, deadline, expected_replies, sample);
             return true;
         }
-#if defined(__ANDROID__)
-        if (auto* scope = ExchangeScope::current())
-            scope->on_stream_request();
-#endif
         // A cold handoff can start with a page refresh. Keep pipelined
         // stream replies together and offer the slot only for one command.
         if (!stream_group && fallback == StreamFallback::Allow &&
@@ -1631,13 +1719,13 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
+        exchange_->receive_batch(*this, skip_spin, run ? receive_buffer_ : control_buffer_, received_, deadline, expected_replies, sample);
     return true;
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
     std::span<const std::byte> body, std::span<const std::byte> data,
-    const SvcBatch::Sample* sample)
+    const SvcBatch::Sample* sample, Clock::time_point sampled_at)
 {
     const auto size = static_cast<std::uint32_t>(body.size() + data.size());
     IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
@@ -1647,7 +1735,8 @@ RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
         { const_cast<std::byte*>(body.data()), body.size() },
         { const_cast<std::byte*>(data.data()), data.size() }
     };
-    const auto deadline = transport_deadline();
+    const auto deadline = sampled_at == Clock::time_point {} || startup_
+        ? transport_deadline() : sampled_at + transport_timeout;
     send_frames(segments, deadline, 1, StreamFallback::Allow, sample);
     return deadline;
 }
