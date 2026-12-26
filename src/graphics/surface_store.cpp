@@ -1456,11 +1456,26 @@ bool SurfaceStore::synchronize_from_guest(
 SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     AddressSpace& memory, std::uint32_t id) const
 {
-    const auto backing = find(id);
+    std::optional<Backing> backing;
+    std::shared_ptr<HostSurface> surface;
+    std::shared_ptr<SyncState> sync_state;
+    {
+        std::scoped_lock lock { mutex_, registry_->mutex };
+        const auto local = backings_.find(id);
+        if (local == backings_.end())
+            return CpuImportResult::Failed;
+        backing = local->second;
+        const auto object = registry_->objects.find(id);
+        if (object != registry_->objects.end() &&
+            can_lookup_surface(object->second.metadata, backings_)) {
+            surface = object->second.host_surface;
+            sync_state = object->second.sync_state;
+        }
+    }
     if (!backing || (!surface_is_32bit(backing->pixel_format) &&
                         !surface_is_packed_555(backing->pixel_format)))
         return backing ? CpuImportResult::Completed : CpuImportResult::Failed;
-    if (const auto surface = host_surface(id)) {
+    if (surface) {
         const auto reader = surface->reader();
         if (reader && !reader->ready())
             return CpuImportResult::PendingGpu;
@@ -1469,7 +1484,6 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             return writer->ready() ? CpuImportResult::Failed
                                    : CpuImportResult::PendingGpu;
     }
-    const auto sync_state = shared_sync_state(id);
     if (!sync_state)
         return CpuImportResult::Failed;
     std::unique_lock sync_lock { sync_state->mutex };
@@ -1480,15 +1494,15 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             backing->base, backing->allocation_size)) {
         return CpuImportResult::Failed;
     }
-    const auto shared_changes =
+    auto shared_changes =
         memory.shared_write_generation_changes(backing->base,
             backing->allocation_size, sync_state->shared_page_generations);
     if (!shared_changes)
         return CpuImportResult::Failed;
-    auto written_ranges = shared_changes->ranges;
+    auto& written_ranges = shared_changes->ranges;
     normalize_written_ranges(written_ranges);
     if (written_ranges.empty()) {
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
 
@@ -1515,7 +1529,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             written_ranges.front().size >= snapshot.size() &&
             snapshot.size() <= std::numeric_limits<std::uint32_t>::max() - backing->base &&
             memory.matches_resident_bytes(backing->base, snapshot)) {
-            sync_state->shared_page_generations = shared_changes->page_generations;
+            sync_state->shared_page_generations = std::move(shared_changes->page_generations);
             return CpuImportResult::Completed;
         }
     }
@@ -1583,7 +1597,6 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     const auto expected_pixels =
         static_cast<std::size_t>(backing->width) * backing->height;
     if (sync_state->guest_pixel_snapshot.size() != expected_pixels) {
-        const auto surface = host_surface(id);
         const auto pixels = read_guest_argb(memory, *backing);
         if (!pixels)
             return CpuImportResult::Failed;
@@ -1598,11 +1611,10 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
     if (incremental_imports_) {
-        const auto surface = host_surface(id);
         if (!surface)
             return CpuImportResult::Failed;
         auto mapping = surface->try_map_current_cpu(true, PerfCpuMapReason::CoreSurface);
@@ -1661,7 +1673,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         } else if (mapping) {
             mapping->cancel_unmodified_write();
         }
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
     for (const auto& region : guest_regions) {
@@ -1709,7 +1721,6 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         }
     }
 
-    const auto surface = host_surface(id);
     if (!changed_runs.empty()) {
         if (!surface)
             return CpuImportResult::Failed;
@@ -1758,7 +1769,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             sync_state->guest_pixel_snapshot.begin() +
                 static_cast<std::ptrdiff_t>(destination));
     }
-    sync_state->shared_page_generations = shared_changes->page_generations;
+    sync_state->shared_page_generations = std::move(shared_changes->page_generations);
     return CpuImportResult::Completed;
 }
 

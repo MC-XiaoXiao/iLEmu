@@ -3,6 +3,7 @@
 #include "egl_program_target.hpp"
 #include "fd_program_target.hpp"
 #include <GLES2/gl2.h>
+#include <EGL/egl.h>
 #include <optional>
 namespace ilemu {
 class EglFdProgramTarget final : public EglProgramTarget {
@@ -16,6 +17,7 @@ public:
     bool immutable_storage() const override { return true; }
 
 private:
+    EGLContext context_ { eglGetCurrentContext() };
     GLuint texture_, memory_ { };
     std::shared_ptr<FdProgramTarget> input_;
 };

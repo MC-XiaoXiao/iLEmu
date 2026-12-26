@@ -924,6 +924,9 @@ namespace {
 #if defined(__ANDROID__)
             const auto initial_color = input
                 ? static_cast<AndroidProgramTarget&>(*input).initial_color() : std::nullopt;
+#elif defined(__linux__)
+            const auto initial_color = input
+                ? static_cast<FdProgramTarget&>(*input).initial_color() : std::nullopt;
 #endif
             if (size_changed) {
                 destroy(target);
@@ -1030,7 +1033,7 @@ namespace {
                 if (!target.complete)
                     return false;
             }
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
             if (initial_color) {
                 const auto component = [&](unsigned shift) {
                     return static_cast<float>((*initial_color >> shift) & 255U) / 255.0F;
@@ -1220,20 +1223,14 @@ namespace {
             if (!bind_uniform_buffers(program.object, draw) ||
                 !bind_textures(draw, state, target))
                 return false;
-            const auto attribute_bytes = [](const GlesProgramDraw::Attribute& attribute) {
-                return attribute.buffer.empty() ? std::span<const std::byte> { attribute.client }
-                                                : attribute.buffer;
-            };
-            const auto aligned = [](std::size_t size) { return (size + 3U) & ~std::size_t { 3U }; };
-            std::size_t total_attr_bytes = 0;
+            const auto packed = draw.packed_attributes();
+            const auto total_attr_bytes = packed.size();
             // This private context owns the default VAO. Keep its enable
             // bits across draws, including partial draws that return early.
             std::uint32_t arrays = 0;
             for (const auto& attribute : draw.attributes) {
                 if (attribute.location >= attribute_count_)
                     return false;
-                if (attribute.size)
-                    total_attr_bytes += aligned(attribute_bytes(attribute).size());
                 if (attribute.size && (!attribute.divisor || es3_.VertexAttribDivisor))
                     arrays |= 1U << attribute.location;
             }
@@ -1259,17 +1256,6 @@ namespace {
                 es3_.DrawArraysInstanced && es3_.DrawElementsInstanced;
             const bool client = !fetch && !instanced && total_attr_bytes <= 4096 &&
                 indices.size() <= 1024;
-            const auto pack = [&](std::byte* destination) {
-                for (const auto& attribute : draw.attributes) {
-                    if (!attribute.size)
-                        continue;
-                    const auto bytes = attribute_bytes(attribute);
-                    if (!bytes.empty()) {
-                        std::memcpy(destination, bytes.data(), bytes.size());
-                        destination += aligned(bytes.size());
-                    }
-                }
-            };
             std::size_t attr_offset {}, index_offset {};
             if (client) {
                 bind_buffer(GL_ARRAY_BUFFER, 0);
@@ -1278,17 +1264,16 @@ namespace {
                            reserve_stream(total_attr_bytes + indices.size())) {
                 bind_buffer(GL_ARRAY_BUFFER, persistent_.buffer);
                 attr_offset = *offset;
-                pack(persistent_.mapping + attr_offset);
+                if (!packed.empty())
+                    std::memcpy(persistent_.mapping + attr_offset, packed.data(), packed.size());
                 if (!indices.empty()) {
                     bind_buffer(GL_ELEMENT_ARRAY_BUFFER, persistent_.buffer);
                     index_offset = attr_offset + total_attr_bytes;
                     std::memcpy(persistent_.mapping + index_offset, indices.data(), indices.size());
                 }
             } else {
-                attributes_.resize(total_attr_bytes);
-                pack(attributes_.data());
                 bind_buffer(GL_ARRAY_BUFFER, attribute_buffer_);
-                attr_offset = attribute_ring_.upload(GL_ARRAY_BUFFER, attributes_,
+                attr_offset = attribute_ring_.upload(GL_ARRAY_BUFFER, packed,
                     1024U * 1024U, es3_, needs_error_check_);
                 if (fetch) {
                     // Fetch generates its own index data for each primitive.
@@ -1305,7 +1290,6 @@ namespace {
             const auto instances = static_cast<GLsizei>(draw.instance_count);
             for (auto instance = 0U;
                 instance < (instanced ? 1U : draw.instance_count); ++instance) {
-                std::size_t offset { };
                 for (const auto& attribute : draw.attributes) {
                     const auto location = attribute.location;
                     if (location >= attribute_count_)
@@ -1325,7 +1309,7 @@ namespace {
                             return false;
                         continue;
                     }
-                    const auto bytes = attribute_bytes(attribute);
+                    const auto bytes = draw.bytes_for(attribute);
                     if (bytes.empty())
                         return false;
                     if (attribute.divisor && !es3_.VertexAttribDivisor) {
@@ -1344,11 +1328,9 @@ namespace {
                                 attribute.type, attribute.normalized))
                             return false;
                         glVertexAttrib4fv(location, value.data());
-                        offset =
-                            (offset + bytes.size() + 3U) & ~std::size_t { 3U };
                         continue;
                     }
-                    auto start = client ? std::size_t {} : offset;
+                    auto start = client ? std::size_t {} : attribute.offset;
                     if (attribute.divisor) {
                         if (!instanced)
                             start += static_cast<std::size_t>(
@@ -1372,7 +1354,6 @@ namespace {
                             attribute.normalized ? GL_TRUE : GL_FALSE, stride,
                             pointer);
                     }
-                    offset = (offset + bytes.size() + 3U) & ~std::size_t { 3U };
                 }
                 if (fetch) {
                     glUniform1i(program.fetch_sampler, fetch_texture_unit_);
@@ -2344,11 +2325,11 @@ namespace {
             target.fetch.release();
             if (target.framebuffer)
                 delete_framebuffer(target.framebuffer);
+            target.shared_target.reset();
             if (target.color)
                 delete_texture(target.color);
             if (target.depth)
                 glDeleteRenderbuffers(1, &target.depth);
-            target.shared_target.reset();
         }
         void erase_bound(std::uint32_t name)
         {
@@ -2558,7 +2539,6 @@ namespace {
         bool flush_on_release_ { true };
         std::uint32_t draws_since_flush_ { };
         std::vector<std::uint8_t> rgba_, texture_rgba_;
-        std::vector<std::byte> attributes_;
         std::uint64_t use_sequence_ { };
     };
 

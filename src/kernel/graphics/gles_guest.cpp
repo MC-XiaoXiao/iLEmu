@@ -176,6 +176,7 @@ constexpr OpenGlesHle::GuestFrontend::Command
         { "_glUniformMatrix2fv", 7, &OpenGlesHle::set_uniform_data },
         { "_glUniformMatrix3fv", 12, &OpenGlesHle::set_uniform_data },
         { "_glUniformMatrix4fv", 19, &OpenGlesHle::set_uniform_data },
+        { "_glClear", 1, nullptr },
         { "_glDrawArrays", 3, nullptr },
         { "_glDrawElements", 4, nullptr },
     };
@@ -753,7 +754,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
                     ~Scope() { current = nullptr; }
                 } scope { guest_draw_ };
                 guest_draw_ = &snapshot;
-                if (!draw_command) {
+                if (!draw_command && !resume) {
                     if (!dispatch_hle_->replay_setter(nested, guest.registrations[opcode]))
                         return malformed();
                 } else if (resume)

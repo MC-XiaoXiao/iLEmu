@@ -182,7 +182,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         for (const auto name : { context->texture_2d(unit), unit.bound_texture_rectangle }) {
             if (!name)
                 continue;
-            if (const auto* texture = resources_.texture(name)) {
+            if (const auto* texture = std::as_const(resources_).texture(name)) {
                 for (const auto& [index, image] : texture->levels) {
                     static_cast<void>(index);
                     if (image.host_surface == target || (image.surface_id &&

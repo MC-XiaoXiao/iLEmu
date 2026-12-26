@@ -172,7 +172,9 @@ public:
         std::vector<UniformBlock> uniform_blocks;
         FragmentLocations fragment_locations;
         using SampledUnits = std::array<bool, gles_abi::programmable_texture_unit_count>;
-        [[nodiscard]] SampledUnits sampled_units() const;
+        SampledUnits sampled_units_ {};
+        void refresh_sampled_units();
+        [[nodiscard]] const SampledUnits& sampled_units() const { return sampled_units_; }
         [[nodiscard]] std::vector<std::byte> binary() const;
         [[nodiscard]] bool load_binary(
             std::span<const std::byte> data, BinaryState& saved);

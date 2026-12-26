@@ -199,7 +199,7 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     if (has_textures) {
         state->textures = raster.resources->snapshot_textures(names, content);
         for (const auto name : names) {
-            const auto* texture = state->textures.texture(name);
+            const auto* texture = std::as_const(state->textures).texture(name);
             if (!texture)
                 continue;
             for (const auto& [level, image] : texture->levels) {
@@ -291,7 +291,7 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
         // enter between acceptance and this registration. One FIFO executes
         // every accepted reader, so the newest ready reader covers earlier ones.
         for (const auto name : state_->sampled.view()) {
-            const auto* texture = state_->textures.texture(name);
+            const auto* texture = std::as_const(state_->textures).texture(name);
             if (!texture)
                 continue;
             for (const auto& [level, image] : texture->levels) {

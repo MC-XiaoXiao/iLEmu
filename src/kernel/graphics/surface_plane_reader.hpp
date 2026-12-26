@@ -22,6 +22,8 @@ public:
     using Completion =
         std::function<void(UserlandHleCall&, std::vector<SurfacePlane>)>;
     static void register_symbols(UserlandHleRegistry& registry);
+    static void read_array(UserlandHleCall& call, std::uint32_t array,
+        std::uint32_t number_output, Completion completion);
     static void read(UserlandHleCall& call, std::uint32_t dictionary,
         std::uint32_t number_output, Completion completion);
 

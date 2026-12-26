@@ -112,11 +112,11 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
                 extent > (std::uint64_t { 1 } << 32U) - start)
                 return false;
             attribute.stride = element_size;
-            attribute.client.resize(
+            auto client = draw.append_attribute(attribute,
                 static_cast<std::size_t>(count) * element_size);
             if (referenced.empty() && stride == element_size) {
                 if (!call.memory().copy_out(
-                        static_cast<std::uint32_t>(start), attribute.client))
+                        static_cast<std::uint32_t>(start), client))
                     return false;
                 continue;
             }
@@ -125,7 +125,7 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             for (std::uint32_t index = 0; index < count; ++index) {
                 if (!array.divisor && !referenced.empty() && !referenced[index])
                     continue;
-                const auto out = std::span { attribute.client }.subspan(
+                const auto out = client.subspan(
                     static_cast<std::size_t>(index) * element_size, element_size);
                 if (!call.memory().copy_out(static_cast<std::uint32_t>(
                         start + static_cast<std::uint64_t>(index) * stride), out))
@@ -281,7 +281,7 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
 
 void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     const RenderTargetBinding& binding, DisplayFrame frame,
-    const GlesProgramDraw& draw, std::uint32_t mode,
+    GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
     if (pending_program_targets_.contains(binding.key)) {
@@ -291,7 +291,7 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
     std::size_t bytes = 0;
     try {
-        prepared = program_renderer_->prepare_draw(frame, binding.key, draw,
+        prepared = program_renderer_->prepare_draw(frame, binding.key, std::move(draw),
             mode, state, draw_issuer(call), bytes,
             !pending_program_targets_.contains(binding.key), binding.host_surface != nullptr,
             *surface_store_);

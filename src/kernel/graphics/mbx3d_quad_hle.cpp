@@ -128,6 +128,15 @@ namespace {
             return std::nullopt;
         }
         std::array<float, 4> result { };
+        if (std::endian::native == std::endian::little &&
+            address % AddressSpace::page_size <= AddressSpace::page_size - sizeof(result)) {
+            if (!memory.copy_out(address, std::as_writable_bytes(std::span { result })))
+                return std::nullopt;
+            for (float value : result)
+                if (!std::isfinite(value) || std::abs(value) <= 1.0e-6F)
+                    return std::nullopt;
+            return result;
+        }
         for (std::size_t index = 0; index < result.size(); ++index) {
             const auto value =
                 memory.read32(address + static_cast<std::uint32_t>(

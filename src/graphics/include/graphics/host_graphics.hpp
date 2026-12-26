@@ -224,6 +224,7 @@ public:
     [[nodiscard]] std::uint64_t mark_gpu_write(HostRectangle damage);
     [[nodiscard]] std::uint64_t mark_gpu_write(
         std::span<const HostRectangle> damage);
+    [[nodiscard]] bool opaque_alpha() const;
     void mark_cpu_synchronized(std::uint64_t gpu_generation);
     void mark_gpu_synchronized(std::uint64_t cpu_generation);
 
@@ -239,6 +240,7 @@ private:
         return static_cast<std::size_t>(descriptor_.width) * descriptor_.height;
     }
     void ensure_cpu_pixels_locked();
+    void update_opacity_locked(HostRectangle rectangle);
     void mark_cpu_write_locked(
         std::optional<HostRectangle> damage = std::nullopt);
     void record_damage_locked(
@@ -253,6 +255,7 @@ private:
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
     std::shared_ptr<const CameraScanout> camera_scanout_;
+    bool opaque_alpha_ {};
     std::uint64_t next_generation_ { 1 };
     std::uint64_t cpu_generation_ { 1 };
     std::uint64_t gpu_generation_ { };

@@ -15,6 +15,7 @@
 #include "foundation/output.hpp"
 #include "foundation/macho.hpp"
 #include "kernel/kernel.hpp"
+#include "../src/kernel/graphics/mobile_framebuffer_composition.hpp"
 #include "../src/kernel/graphics/opengles_dispatch_hle.hpp"
 
 #ifdef GLES_TEST_VULKAN
@@ -61,6 +62,72 @@ static void check_vulkan_queue()
     assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff12340d; }));
     assert(renderer->read_surface(*source, pixels));
     assert(std::ranges::all_of(pixels.pixels, [](auto p) { return p == 0xff000000; }));
+    namespace gl = gles_abi;
+    GlesResourceStore resources;
+    for (unsigned n : { 1U, 2U }) {
+        resources.ensure_texture(n);
+        auto& texture = *resources.texture(n);
+        texture.min_filter = texture.mag_filter = gl::nearest;
+        texture.levels[0] = { 1, 1, gl::rgba,
+            { n == 1 ? 0xffffff00U : 0xff00ffffU }, {}, n };
+    }
+    DisplayFrame frame { 8, 1, 0, std::vector<unsigned>(8, 0xff000000) };
+    const GlesRenderTargetKey key { 2, 9 };
+    GlesRasterState state;
+    state.resources = &resources;
+    state.viewport_width = 8;
+    state.viewport_height = 1;
+    state.scissor_enabled = true;
+    std::array<GlesRasterVertex, 3> triangle {};
+    triangle[0].position = { -1, -1, 0, 1 };
+    triangle[1].position = { 3, -1, 0, 1 };
+    triangle[2].position = { -1, 3, 0, 1 };
+    const auto draw = [&](int x) {
+        state.scissor_box = { x, 0, 1, 1 };
+        assert(renderer->draw(frame, key, triangle, gl::triangles, state));
+    };
+    auto& u = state.texture_units;
+    for (unsigned j = 0; j < 2; ++j) {
+        u[j].enabled = true;
+        u[j].texture = j + 1;
+    }
+    draw(2); // Warm both textures before the alternating pass.
+    u[0].enabled = u[1].enabled = false;
+    draw(0);
+    u[0].enabled = true;
+    draw(1);
+    draw(1);
+    u[1].enabled = true;
+    draw(2);
+    state.filter.operation = GlesFilterProfile::Operation::WeightedSamples;
+    state.filter.texture_unit = 1;
+    state.filter.tap_count = 1;
+    state.filter.taps[0][2] = 1;
+    draw(3);
+    state.filter = {};
+    u = {};
+    for (auto& vertex : triangle)
+        vertex.color = { 1, 0, 0, 1 };
+    draw(4);
+    draw(5);
+    u[0].enabled = u[0].framebuffer_fetch = u[0].samples_render_target = true;
+    state.fragment_operation = GlesFragmentOperation::AdditiveSourceOver;
+    for (auto& vertex : triangle)
+        vertex.color = { 0, 0, 1, 1 };
+    draw(5);
+    draw(5);
+    u = {};
+    state.fragment_operation = GlesFragmentOperation::TextureEnvironment;
+    state.stencil_identity = std::make_shared<int>(1);
+    state.stencil_test = true;
+    state.stencil_generation = 1;
+    state.stencil_clear_mask = 0x0f;
+    draw(6);
+    state.stencil_test = false;
+    draw(7);
+    assert(renderer->synchronize(frame, key));
+    assert((frame.pixels == std::vector<unsigned> { 0xffffffff, 0xffffff00, 0xff00ff00,
+        0xff00ffff, 0xffff0000, 0xffff00ff, 0xff0000ff, 0xff0000ff }));
     std::cout << "PASS Vulkan slot reuse, retained fence and ordered readback\n";
 }
 #endif
@@ -415,15 +482,73 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     assert(!registry.register_calls(registry.registrations_.back(), 0, context));
 }
 
+static void check_draw_snapshots()
+{
+    GlesResourceStore resources;
+    resources.ensure_texture(7);
+    resources.texture(7)->levels[0] = { 1, 1, gles_abi::rgba, { 0xffffffff }, {}, 1 };
+    const auto snapshot = resources.snapshot_textures(std::array { 7U, 7U });
+    assert(snapshot.texture(7) == std::as_const(resources).texture(7));
+    auto* live = resources.texture(7);
+    live->levels[0].writable_pixels()[0] = 0;
+    live->levels[1] = {};
+    assert(snapshot.texture(7)->levels.size() == 1);
+    assert(snapshot.texture(7)->levels.at(0).pixels()[0] == 0xffffffff);
+
+    GlesProgramDraw draw;
+    std::array<std::byte, 3> bytes { std::byte { 7 } };
+    draw.attributes.resize(2);
+    for (auto& attribute : draw.attributes)
+        attribute.buffer = bytes;
+    draw.freeze_attributes();
+    bytes[0] = {};
+    auto packet = std::move(draw);
+    assert(packet.spill.empty() && packet.packed_attributes().size() == 8);
+    for (unsigned j = 0; j < 2; ++j) {
+        const auto& attribute = packet.attributes[j];
+        assert(attribute.buffer.empty() && attribute.offset == j * 4);
+        assert(packet.bytes_for(attribute).size() == 3 &&
+            packet.bytes_for(attribute).front() == std::byte { 7 });
+    }
+
+    const HostRectangle full { 0, 0, 2, 1 };
+    const auto surface = make_host_surface({ 3, 1 }, { 2, 1, 8, 0x42475241 },
+        std::array { 0xff000000U, 0xffffffffU });
+    const auto mode = [&](unsigned background, bool camera = false) {
+        return panel_layer_mode(*surface, full, full, full, HostRotation::Identity,
+            background, true, camera);
+    };
+    assert(mode(0xff000000) == HostCompositeMode::Copy);
+    assert(mode(0xff000001) == HostCompositeMode::PremultipliedSourceOver);
+    assert(mode(0xff000000, true) == HostCompositeMode::PremultipliedSourceOver);
+    surface->replace_cpu_region({ 1, 0, 1, 1 }, std::array { 0x80000000U });
+    assert(mode(0xff000000) == HostCompositeMode::PremultipliedSourceOver);
+    surface->replace_cpu(std::array { 0xff000000U, 0xffffffffU });
+    assert(surface->opaque_alpha());
+    static_cast<void>(surface->mark_gpu_write());
+    assert(!surface->opaque_alpha());
+}
+
 static void check_worker_credits()
 {
+    std::atomic_uint wakes {};
+    set_gles_completion_wake([&] { ++wakes; });
+    const auto before = gles_completion_generation();
+    auto idle = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; });
+    assert(idle);
+    const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (gles_completion_generation() == before)
+        assert(std::chrono::steady_clock::now() < timeout);
+    assert(idle->succeeded() && !wakes);
+    idle.reset();
     // A failed probe must arm the release wake, even with no queued commands.
     constexpr std::size_t limit = 64U * 1024 * 1024;
     auto payload = reserve_gles_host_preparation(limit);
     assert(payload && !gles_host_preparation_capacity(1));
     const auto generation = gles_completion_generation();
     payload.reset();
-    assert(gles_completion_generation() != generation);
+    assert(gles_completion_generation() != generation && wakes == 1);
+    set_gles_completion_wake({});
     assert(gles_host_preparation_capacity(limit));
 
     auto result = enqueue_gles_host_work(limit, [](DisplayFrame&) { return true; });
@@ -706,6 +831,19 @@ static void check_gli(Output& output)
     }
     assert(hle.drain_guest_records(memory, &swap));
     assert(hle.threads_[0].gl_error == gles_abi::invalid_operation);
+    hle.threads_[0].gl_error = 0;
+    assert(memory.write32(data+24,0));
+    run("_glClear", {0x4500}, 0);
+    assert(memory.write32(data+24,1));
+    run("_glClear", {0x500}, 8);
+    assert(hle.drain_guest_records(memory, &swap));
+    assert(!hle.threads_[0].gl_error);
+    assert(memory.write32(data+24,1));
+    run("_glClear", {0x4501}, 0);
+    UserlandHleCall invalid_clear(registry, cpu, memory, output, 1, "_glClear", 1);
+    registry.invoke(invalid_clear, *registry.select_registration(
+        "/OpenGLES.framework/OpenGLES", "_glClear"));
+    assert(hle.threads_[0].gl_error == gles_abi::invalid_value);
     assert(memory.write32(data+24,1));
     run("_glBindBuffer", {0x8892,1}, 12);
     run("_glVertexAttribPointer", {15,4,0x1406,0,16,0}, 28);
@@ -1298,6 +1436,12 @@ static void check_resident_commands(OpenGlesHle& hle, UserlandHleRegistry& regis
     sampler.sampler = true;
     sampler.count = 1;
     sampler.integers = { 0 };
+    program.refresh_sampled_units();
+    for (const auto unit : { 1U, 0U }) {
+        assert(hle.programs_.set_uniform(id, 2, GlesProgramState::Scalar::Int,
+            1, 1, std::array { unit }, false));
+        assert(program.sampled_units()[unit] && !program.sampled_units()[1 - unit]);
+    }
     for (auto name : { "color_dodge", "color_lighten" }) {
         const auto location = static_cast<int>(program.uniforms.size());
         program.uniform_locations[name] = location;
@@ -1680,7 +1824,13 @@ static void check_egl_streaming(GlesProgramRenderer& renderer)
     attr.stride = 8;
     const std::array<float, 6> vertices { -1, -1, 3, -1, -1, 3 };
     const auto bytes = std::as_bytes(std::span { vertices });
-    attr.client.assign(bytes.begin(), bytes.end());
+    const auto set_vertices = [&](std::size_t size) {
+        draw.packed_size = 0;
+        draw.spill.clear();
+        auto storage = draw.append_attribute(attr, size);
+        std::ranges::copy(bytes, storage.begin());
+    };
+    set_vertices(bytes.size());
     GlesRasterState state;
     state.viewport_width = state.viewport_height = 2;
     state.render_target_inverted_vertical = true;
@@ -1710,11 +1860,11 @@ static void check_egl_streaming(GlesProgramRenderer& renderer)
         expect(0xffff0000);
     }
     // Cross every slice boundary and reuse the first slice before readback.
-    attr.client.resize(300 * 1024);
+    set_vertices(300 * 1024);
     for (unsigned i = 0; i < 6; ++i)
         submit(i % 2 ? a : b);
     expect(0xffff0000);
-    attr.client.resize(bytes.size());
+    set_vertices(bytes.size());
     draw.instance_count = 2;
     submit(b);
     expect(0xff00ff00);
@@ -1796,9 +1946,43 @@ static void check_egl_ping_pong()
     attr.type = gl::float_type;
     attr.stride = 8;
     attr.buffer = std::as_bytes(std::span { vertices });
+    draw.freeze_attributes();
     draw.textures[0] = name;
     const std::vector<std::uint32_t> colors { 0xffff0000, 0xff00ff00, 0xff123456, 0xff0000ff };
     texture.levels[0] = { 2, 2, gl::rgba, colors, {}, 1 };
+#if defined(GLES_TEST_VULKAN) && defined(__linux__) && !defined(__ANDROID__)
+    if (renderer->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd) {
+        std::shared_ptr<GlesRenderer> vk = create_vulkan_gles_renderer(
+            {}, nullptr, GlesDeviceSelection::PreferHardware);
+        if (vk && vk->program_target_identity() == renderer->program_target_identity()) {
+            const GlesRenderTargetKey key { 7, 800 };
+            const auto surface = vk->create_surface(key, { 2, 2, 8, 0x42475241 });
+            const auto encoder = vk->create_command_encoder();
+            assert(encoder->fill(surface, { 0, 0, 2, 2 }, 0xffabcdef));
+            assert(encoder->submit(PerfSubmitReason::GlesSync));
+            for (unsigned j = 0; j < 16; ++j) {
+                using Load = GlesRenderer::ProgramTargetLoad;
+                const auto load = j % 3 == 1 ? Load::Overwrite : Load::Preserve;
+                auto input = vk->capture_program_target(surface, true, load);
+                raster.scissor_enabled = j == 0;
+                raster.scissor_box = { 0, 0, 1, 1 };
+                assert(renderer->draw_shared_target({ 2, 2, 0, {} }, key,
+                    draw, gl::triangles, raster, std::move(input)));
+                DisplayFrame published;
+                assert(renderer->readback(published, key) && published.host_surface == surface);
+                DisplayFrame pixels;
+                assert(vk->read_surface(*surface, pixels));
+                if (!j)
+                    assert((pixels.pixels == std::vector<unsigned> {
+                        colors[0], 0xffabcdef, 0xffabcdef, 0xffabcdef }));
+                else
+                    assert(pixels.pixels == colors);
+            }
+            renderer->discard_target(key);
+            std::cout << "PASS Vulkan/EGL external allocation reuse and publication\n";
+        }
+    }
+#endif
     const GlesRenderTargetKey a { 7, 1 }, b { 7, 2 };
     DisplayFrame initial { 2, 2, 0, { 0, 0, 0, 0 } };
     assert(renderer->draw(initial, a, draw, gl::triangles, raster));
@@ -1874,6 +2058,7 @@ int main(int argc, char** argv)
     check_egl_ping_pong();
     configure_gles_program_renderer_factory(create_egl_program_renderer);
 #endif
+    check_draw_snapshots();
     check_worker_credits();
     enable_jit_gles_worker();
     check_worker_credits();

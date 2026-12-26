@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -70,20 +71,28 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
     const GlesProgramDraw* draw)
     : textures_ { source.snapshot_textures(names) }
 {
+    const auto sampled = std::span { textures_.frozen_ }.first(textures_.frozen_count_);
     std::size_t count = 0;
-    // Reserve only surface entries, matching the pre-allocation budget.
-    for (const auto& [name, texture] : textures_.textures_)
-        for (const auto& [level, copied] : texture.levels) {
-            static_cast<void>(copied);
-            if (!resident(draw, name) && source.texture(name)->levels.at(level).host_surface)
-                ++count;
+    for (auto& texture : sampled) {
+        if (resident(draw, texture->name)) {
+            // The ordered EGL queue owns the resident image. Retaining its
+            // native backing here would force a fork on the next write.
+            auto params = std::make_shared<GlesResourceStore::Texture>();
+            static_cast<GlesResourceStore::TextureParameters&>(*params) = *texture;
+            params->name = texture->name;
+            params->target = texture->target;
+            params->crop_rect = texture->crop_rect;
+            texture = std::move(params);
+            continue;
         }
+        for (const auto& entry : texture->levels)
+            count += entry.second.host_surface != nullptr;
+    }
     sources_.reserve(count);
-    for (const auto& [name, texture] : textures_.textures_)
-        for (const auto& [level, copied] : texture.levels) {
-            static_cast<void>(copied);
-            const auto& image = source.texture(name)->levels.at(level);
-            if (!image.host_surface || resident(draw, name))
+    for (const auto& texture : sampled)
+        for (const auto& [level, image] : texture->levels) {
+            const auto name = texture->name;
+            if (!image.host_surface)
                 continue;
             const auto generation =
                 std::max(image.host_surface->cpu_generation(),
@@ -155,7 +164,7 @@ void ProgramSampleCache::erase(const HostSurface* surface)
 bool GlesPreparedTextures::gpu_inputs_only(const GlesProgramDraw& draw) const
 {
     for (const auto& input : sources_) {
-        const auto& texture = *textures_.texture(input.name);
+        const auto& texture = *std::as_const(textures_).texture(input.name);
         const auto& level = texture.levels.at(input.level);
         const auto& surface = input.readback.surface;
         const auto descriptor = surface->descriptor();
@@ -190,7 +199,7 @@ bool GlesPreparedTextures::capture(
         // Even a small GPU-newer texture can stall the entire queue on
         // download. Import its independent snapshot using the same native
         // fence as larger textures. CPU readers still use capture() below.
-        const auto& texture = *textures_.texture(input.name);
+        const auto& texture = *std::as_const(textures_).texture(input.name);
         const auto& level = texture.levels.at(input.level);
         const auto& surface = input.readback.surface;
         if (shared_draw && texture.target == gles_abi::texture_2d &&
@@ -237,7 +246,7 @@ bool GlesPreparedTextures::capture(
         if (!input.readback.capture(PerfCpuMapReason::SoftwareFallback))
             return false;
         const auto& image =
-            textures_.texture(input.name)->levels.at(input.level);
+            std::as_const(textures_).texture(input.name)->levels.at(input.level);
         const auto& frame = input.readback.snapshot.frame;
         if (frame.width != image.width || frame.height != image.height ||
             frame.pixels.size() !=

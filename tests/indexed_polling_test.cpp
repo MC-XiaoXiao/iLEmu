@@ -690,7 +690,7 @@ static void check_admission(Output& output)
             assert(batch.back().thread.process == 12);
         return batch.size();
     };
-    assert(count(false) == 2);
+    assert(count(false) == 1);
     assert(count(true) == 1);
     leader.reported_native_runner = peer.reported_native_runner = true;
     assert(count(false) == 1);

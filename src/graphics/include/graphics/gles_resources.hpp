@@ -250,7 +250,11 @@ private:
 
     std::map<std::uint32_t, Sampler> samplers_;
     std::uint32_t next_sampler_ { 1 };
-    std::map<std::uint32_t, Texture> textures_;
+    std::map<std::uint32_t, std::shared_ptr<Texture>> textures_;
+    // Four binding banks, deduplicated by object name. Only a readback
+    // completing into a frozen image needs a private mutable copy.
+    std::array<std::shared_ptr<const Texture>, 4 * gles_abi::programmable_texture_unit_count> frozen_ {};
+    std::size_t frozen_count_ {};
     // Mapping tokens are local to the owning task's VM.
     AddressSpace* mapping_memory_ { };
     std::map<std::uint32_t, Buffer> buffers_;

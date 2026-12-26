@@ -355,11 +355,14 @@ std::optional<std::uint32_t> OpenGlesDispatchHle::context_for_object(
 
 bool OpenGlesDispatchHle::replay_setter(UserlandHleCall& call, std::uint16_t id) const
 {
-    // Only synchronous, scalar state handlers from the installed directory.
+    // Use the installed handler. The ring retains any suspended clear.
     const auto* rule = call.registry_.find_registration(id);
     if (!rule || rule->symbol != call.symbol())
         return false;
-    rule->handler(call);
+    if (call.symbol() == "_glClear")
+        owner_.await_graphics_call(call, rule->handler);
+    else
+        rule->handler(call);
     return true;
 }
 

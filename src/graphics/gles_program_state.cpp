@@ -172,6 +172,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->active_attributes.clear();
     program_value->feedback_varyings.clear();
     program_value->uniforms.clear();
+    program_value->sampled_units_ = {};
     program_value->uniform_locations.clear();
     program_value->draw_uniforms = { };
     const auto has_compiled = [&](std::uint32_t type) {
@@ -317,24 +318,23 @@ std::optional<std::uint32_t> GlesProgramState::attribute(
                : std::optional<std::uint32_t> { found->second };
 }
 
-GlesProgramState::Program::SampledUnits
-GlesProgramState::Program::sampled_units() const
+void GlesProgramState::Program::refresh_sampled_units()
 {
     // Only active sampler values consume bindings. A stale binding on another
     // unit must not force a CPU readback of an unrelated framebuffer.
-    SampledUnits sampled { };
+    auto& sampled = sampled_units_;
+    sampled.fill(false);
     for (const auto& [location, uniform] : uniforms) {
         if (!uniform.sampler)
             continue;
         for (const auto index : uniform.integers) {
             if (static_cast<std::size_t>(index) >= sampled.size()) {
                 sampled.fill(true);
-                return sampled;
+                return;
             }
             sampled[static_cast<std::size_t>(index)] = true;
         }
     }
-    return sampled;
 }
 
 void GlesProgramState::initialize_uniforms(Program& object)
@@ -408,6 +408,7 @@ void GlesProgramState::initialize_uniforms(Program& object)
         object.uniforms[location] = std::move(value);
         location += static_cast<std::int32_t>(active.size);
     }
+    object.refresh_sampled_units();
     const auto lookup = [&](std::string_view name) -> Program::DrawUniforms::Location {
         const auto it = object.uniform_locations.find(name);
         if (it == object.uniform_locations.end())
@@ -540,6 +541,8 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
         else
             value.unsigned_values[index] = word;
     }
+    if (value.sampler)
+        object->refresh_sampled_units();
     value.revision = entries.revision = ++uniform_revision_;
     if (!value.type) {
         value.value_count = value.values.size();

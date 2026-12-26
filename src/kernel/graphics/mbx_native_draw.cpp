@@ -37,18 +37,21 @@ struct Mbx2dHle::NativeDraw {
                     target, *positions, rectangle, color, mode, alpha);
             if (!source)
                 return encoder->fill(target, rectangle, color, mode, alpha);
-            const auto started = std::chrono::steady_clock::now();
+            const bool diagnostic = performance_counters().enabled();
+            const auto started = diagnostic ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point {};
             const auto encoded = vertices
                 ? encoder->copy_quad(source, target, *vertices, source_rectangle,
                       rectangle, mode, alpha, HostFilter::Nearest)
                 : encoder->copy(source, target, source_rectangle,
                       rectangle, mode, alpha, HostFilter::Nearest, rotation);
-            performance_counters().record_diagnostic_graphics_hle(
-                vertices ? PerfDiagnosticGraphicsHleKind::HostQuadEncode
-                         : PerfDiagnosticGraphicsHleKind::HostCopyEncode,
-                static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - started).count()));
+            if (diagnostic)
+                performance_counters().record_diagnostic_graphics_hle(
+                    vertices ? PerfDiagnosticGraphicsHleKind::HostQuadEncode
+                             : PerfDiagnosticGraphicsHleKind::HostCopyEncode,
+                    static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - started).count()));
             if (encoded && quad_rectangle)
                 performance_counters().record_hle("QuadCopy.NativeRectangle", 0);
             return encoded;

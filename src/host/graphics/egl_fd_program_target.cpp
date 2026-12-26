@@ -101,6 +101,22 @@ EglFdProgramTarget::EglFdProgramTarget(
 }
 EglFdProgramTarget::~EglFdProgramTarget()
 {
+    // A GL wait queued by publish is not proof that later sampling has
+    // finished. Signal after the final use, or leave the allocation unpooled.
+    if (context_ == eglGetCurrentContext()) {
+        try {
+            const auto semaphore = import_semaphore(input_->begin_publication());
+            const GLenum layout = GL_LAYOUT_GENERAL_EXT;
+            proc<PFNGLSIGNALSEMAPHOREEXTPROC>("glSignalSemaphoreEXT")(
+                semaphore, 0, nullptr, 1, &texture_, &layout);
+            glFlush();
+            proc<PFNGLDELETESEMAPHORESEXTPROC>("glDeleteSemaphoresEXT")(1, &semaphore);
+            if (glGetError() == GL_NO_ERROR)
+                input_->released();
+        } catch (...) {
+            // Destruction must remain non-throwing on device loss.
+        }
+    }
     proc<PFNGLDELETEMEMORYOBJECTSEXTPROC>("glDeleteMemoryObjectsEXT")(
         1, &memory_);
 }

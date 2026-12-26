@@ -625,7 +625,7 @@ private:
         };
         // The original single-page setter queue is a prefix of the
         // extended producer directory. Draw capture needs its own shadow.
-        static const Command gli_commands[67];
+        static const Command gli_commands[68];
         static std::span<const std::uint8_t> gli_image();
         static const Command commands[63];
         static const Command extensions[13];
@@ -946,7 +946,7 @@ private:
         GlesProgramDraw& draw) const;
     void execute_program_draw(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayFrame frame,
-        const GlesProgramDraw& draw, std::uint32_t mode,
+        GlesProgramDraw&& draw, std::uint32_t mode,
         const GlesRasterState& state, bool indexed);
     void prepare_program_inputs(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayGeometry dimensions,

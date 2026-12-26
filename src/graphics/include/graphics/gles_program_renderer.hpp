@@ -10,6 +10,7 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_resources.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -39,8 +40,53 @@ struct GlesProgramDraw : GlesFragmentState {
         // Preparation-only view. The command publisher snapshots buffer storage
         // before returning; host code never dereferences guest memory.
         std::span<const std::byte> buffer;
-        std::vector<std::byte> client;
+        std::size_t offset {}, byte_count {};
     };
+
+    // Offsets survive moving inline storage and growing the spill buffer.
+    std::array<std::byte, 512> inline_bytes {};
+    std::vector<std::byte> spill;
+    std::size_t packed_size {};
+    std::span<const std::byte> packed_attributes() const
+    {
+        return spill.empty() ? std::span { inline_bytes }.first(packed_size)
+                             : std::span<const std::byte> { spill };
+    }
+    std::span<const std::byte> bytes_for(const Attribute& attribute) const
+    {
+        return attribute.buffer.empty()
+            ? packed_attributes().subspan(attribute.offset, attribute.byte_count)
+            : attribute.buffer;
+    }
+    std::span<std::byte> append_attribute(Attribute& attribute, std::size_t size)
+    {
+        attribute.offset = packed_size;
+        attribute.byte_count = size;
+        const auto end = (packed_size + size + 3U) & ~std::size_t { 3U };
+        if (end > inline_bytes.size()) {
+            if (spill.empty())
+                spill.assign(inline_bytes.begin(), inline_bytes.begin() + static_cast<std::ptrdiff_t>(packed_size));
+            spill.resize(end);
+        }
+        packed_size = end;
+        auto data = spill.empty() ? std::span<std::byte> { inline_bytes } : std::span { spill };
+        return data.subspan(attribute.offset, size);
+    }
+    void freeze_attributes()
+    {
+        std::size_t total = packed_size;
+        for (const auto& attribute : attributes)
+            total += (attribute.buffer.size() + 3U) & ~std::size_t { 3U };
+        if (total > inline_bytes.size())
+            spill.reserve(total);
+        for (auto& attribute : attributes) {
+            if (attribute.buffer.empty())
+                continue;
+            auto destination = append_attribute(attribute, attribute.buffer.size());
+            std::ranges::copy(attribute.buffer, destination.begin());
+            attribute.buffer = {};
+        }
+    }
     // Additional fragment outputs are captured on the render FIFO and
     // consumed on the core only after the draw ticket has completed.
     struct ColorOutput {
@@ -312,7 +358,7 @@ public:
     // retained; the backend control block and issuer epoch identify admission.
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw(
         const DisplayFrame& frame, GlesRenderTargetKey target,
-        const GlesProgramDraw& program, std::uint32_t mode,
+        GlesProgramDraw&& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
         const SurfaceStore& surfaces);

@@ -633,6 +633,7 @@ HostSurface::HostSurface(HostSurfaceKey key, HostSurfaceDescriptor descriptor,
 {
     if (initial_pixels.size() == pixel_count())
         cpu_frame_.pixels.assign(initial_pixels.begin(), initial_pixels.end());
+    update_opacity_locked(cpu_damage_.front());
     record_damage_locked(cpu_generation_, cpu_damage_);
 }
 
@@ -827,6 +828,7 @@ void HostSurface::replace_cpu_region(
     }
     camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
+    update_opacity_locked(rectangle);
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
     record_damage_locked(cpu_generation_, damage);
@@ -899,6 +901,7 @@ std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
     camera_scanout_.reset();
+    opaque_alpha_ = false;
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -935,12 +938,40 @@ void HostSurface::release_presentation_lease()
         --presentation_lease_count_;
 }
 
+bool HostSurface::opaque_alpha() const
+{
+    std::lock_guard lock { mutex_ };
+    return opaque_alpha_ && cpu_generation_ >= gpu_generation_;
+}
+
+void HostSurface::update_opacity_locked(HostRectangle rectangle)
+{
+    const HostRectangle full { 0, 0, descriptor_.width, descriptor_.height };
+    if (!opaque_alpha_ && rectangle != full)
+        return;
+    opaque_alpha_ = false;
+    if (cpu_frame_.pixels.size() != pixel_count() || rectangle.x < 0 || rectangle.y < 0 ||
+        rectangle.width > full.width || rectangle.height > full.height ||
+        static_cast<unsigned>(rectangle.x) > full.width - rectangle.width ||
+        static_cast<unsigned>(rectangle.y) > full.height - rectangle.height)
+        return;
+    for (unsigned row = 0; row < rectangle.height; ++row) {
+        const auto offset = (std::size_t(row) + static_cast<unsigned>(rectangle.y)) *
+            full.width + static_cast<unsigned>(rectangle.x);
+        const auto pixels = std::span { cpu_frame_.pixels }.subspan(offset, rectangle.width);
+        if (!std::ranges::all_of(pixels, [](auto pixel) { return (pixel >> 24) == 255; }))
+            return;
+    }
+    opaque_alpha_ = true;
+}
+
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
     camera_scanout_.reset();
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });
+    update_opacity_locked(rectangle);
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array rectangles { rectangle };
     record_damage_locked(cpu_generation_, rectangles);

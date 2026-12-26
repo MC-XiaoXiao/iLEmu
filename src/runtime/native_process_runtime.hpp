@@ -178,7 +178,7 @@ public:
         if (interactive_window)
             return;
         const auto eligible = [&](const Runtime& runtime, std::size_t slot) {
-            return runtime.native_compute_credits[slot] != 0 || !runtime.reported_native_runner;
+            return runtime.native_compute_credits[slot] != 0;
         };
         if (!eligible(*first, thread->thread))
             return;

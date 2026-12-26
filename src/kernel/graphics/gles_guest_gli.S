@@ -29,7 +29,7 @@
 .equ scratch_stack_page, 464
 .equ header_size, 468
 .equ slot_count, 16
-.equ draw_arrays, 65
+.equ draw_arrays, 66
 .equ draw_elements, draw_arrays + 1
 .equ ring_size, 65536
 .equ page_size, 4096
@@ -104,8 +104,9 @@
     \emit UniformMatrix2fv, 62, m2
     \emit UniformMatrix3fv, 63, m3
     \emit UniformMatrix4fv, 64, m4
-    \emit DrawArrays, 65, draw
-    \emit DrawElements, 66, draw
+    \emit Clear, 65, 1
+    \emit DrawArrays, 66, draw
+    \emit DrawElements, 67, draw
 .endm
 #include "gles_guest_entry.inc"
 
@@ -174,6 +175,8 @@ gles_enqueue_\kind:
     bne .Lfallback
 
 .Lcheck_source:
+    cmp ip, #65                 /* Clear is a scalar, not a uniform. */
+    beq .Llock
     cmp ip, #draw_arrays
     bhs .Ldraw
     cmp ip, #54
@@ -289,6 +292,15 @@ gles_enqueue_\kind:
     bne .Lunlock_fallback
     b .Lrecord
 .Lsetter:
+    cmp ip, #65
+    bne .Lprogram_check
+    ldr r6, [r4, #draws]
+    cmp r6, #0
+    beq .Lunlock_fallback
+    bics r6, r1, #0x4500
+    bne .Lunlock_fallback
+    b .Lrecord
+.Lprogram_check:
     /* Bit zero is always clear. Unknown names require host validation. */
     cmp ip, #9
     bne .Lrecord

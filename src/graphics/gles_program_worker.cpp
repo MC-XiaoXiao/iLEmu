@@ -37,7 +37,7 @@ struct GlesWorkResult::Credits {
     std::mutex mutex;
     std::size_t count { }, bytes { }, results { }, result_bytes { };
     std::size_t preparations { }, preparation_bytes { };
-    bool result_capacity_blocked { }, preparation_capacity_blocked { };
+    bool command_capacity_blocked {}, result_capacity_blocked { }, preparation_capacity_blocked { };
 };
 
 namespace {
@@ -50,14 +50,16 @@ namespace {
     thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
-    std::size_t host_activity_waiters { };
+    std::atomic_size_t host_activity_waiters { };
     std::function<void()> completion_wake;
-    void notify_completion()
+    void notify_completion(bool force = true)
     {
-        // Serialize the generation transition with idle wait's predicate and
-        // atomic unlock-and-wait. No queue or backend lock is held here.
+        // In the SC order either the waiter observes our generation, or we
+        // see its registration and serialize with its unlock-and-wait.
+        ++completion_generation;
+        if (!force && !host_activity_waiters.load())
+            return;
         std::lock_guard lock { wake_mutex };
-        completion_generation.fetch_add(1, std::memory_order_release);
         if (host_activity_waiters)
             host_activity.notify_all();
         // Only host wake primitives are allowed here, never kernel callbacks.
@@ -364,7 +366,10 @@ namespace {
                 bytes <= payload_limit - credits_->result_bytes &&
                 command_bytes <= payload_limit - credits_->bytes)
                 return true;
-            credits_->result_capacity_blocked = true;
+            if (credits_->count >= command_limit || command_bytes > payload_limit - credits_->bytes)
+                credits_->command_capacity_blocked = true;
+            if (credits_->results >= command_limit || bytes > payload_limit - credits_->result_bytes)
+                credits_->result_capacity_blocked = true;
             return false;
         }
         bool preparation_capacity_locked(std::size_t bytes)
@@ -536,7 +541,7 @@ namespace {
 
         bool execute_command(Command& command, bool assisted)
         {
-            bool retiring;
+            bool retiring, blocked;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
             ++frame_work.commands;
@@ -558,6 +563,7 @@ namespace {
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                                                         : commands_.front().sequence - 1U;
                 retiring = owners_retiring_ != 0;
+                blocked = std::exchange(credits_->command_capacity_blocked, false);
                 --credits_->count;
                 credits_->bytes -= command.bytes;
                 if (assisted) {
@@ -568,7 +574,7 @@ namespace {
             for (const auto& weak : command.wakes)
                 if (const auto wake = weak.lock())
                     wake->notify();
-            notify_completion();
+            notify_completion(blocked || !command.wakes.empty());
             return retiring;
         }
 
@@ -761,8 +767,9 @@ namespace {
         add(sizeof(std::uint32_t), draw.indices_u32.size());
         for (const auto& attribute : draw.attributes) {
             add(sizeof(attribute));
-            add(1, attribute.buffer.empty() ? attribute.client.size()
-                                            : attribute.buffer.size());
+            const auto size = attribute.buffer.empty() ? attribute.byte_count : attribute.buffer.size();
+            add(1, size);
+            add(1, (4U - (size & 3U)) & 3U);
         }
         for (const auto& buffer : draw.uniform_buffers) {
             add(sizeof(buffer));
@@ -784,7 +791,7 @@ namespace {
     }
 
     std::shared_ptr<DrawPacket> snapshot(const DisplayFrame& frame,
-        GlesRenderTargetKey target, const GlesProgramDraw& draw,
+        GlesRenderTargetKey target, GlesProgramDraw&& draw,
         std::uint32_t mode, const GlesRasterState& raster,
         std::shared_ptr<PayloadCredit> credit, const SurfaceStore& surfaces,
         bool native_display_input)
@@ -804,24 +811,16 @@ namespace {
         packet->frame.pixels = frame.pixels;
         packet->target = target;
         packet->mode = mode;
-        packet->draw = draw;
-        for (auto& attribute : packet->draw.attributes) {
-            if (!attribute.buffer.empty()) {
-                attribute.client.assign(
-                    attribute.buffer.begin(), attribute.buffer.end());
-                // Preserve the VBO stride; the executor distinguishes packed
-                // guest client arrays from strided VBO snapshots by this view.
-                attribute.buffer = attribute.client;
-            }
-        }
+        draw.freeze_attributes();
+        packet->draw = std::move(draw);
         // Preparation has consumed attributes/link metadata. Execution uses
         // only uniform values; never copy declarations or guest object stores.
-        packet->program.uniforms = draw.state->uniforms;
+        packet->program.uniforms = packet->draw.state->uniforms;
         packet->draw.state = &packet->program;
         packet->raster = raster;
         if (raster.resources)
             packet->textures = GlesPreparedTextures { *raster.resources,
-                draw.textures, surfaces, &draw };
+                packet->draw.textures, surfaces, &packet->draw };
         packet->raster.resources = &packet->textures.resources();
         return packet;
     }
@@ -872,7 +871,7 @@ bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
         return false;
     const auto width = a->size * sizeof(float);
     const auto stride = a->stride ? a->stride : width;
-    const auto bytes = a->buffer.empty() ? std::span<const std::byte> { a->client } : a->buffer;
+    const auto bytes = bytes_for(*a);
     const bool indexed = !indices.empty() || !indices_u32.empty();
     const auto points = indexed ? 4U : vertex_count;
     if (stride < width || bytes.size() < width ||
@@ -1009,7 +1008,7 @@ bool GlesRendererOwner::retirement_pending()
 
 std::uint64_t gles_completion_generation()
 {
-    return completion_generation.load(std::memory_order_acquire);
+    return completion_generation.load();
 }
 void set_gles_completion_wake(std::function<void()> wake)
 {
@@ -1365,7 +1364,7 @@ bool GlesProgramWorker::contains(std::uint32_t program) const
 }
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
-    GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
+    GlesRenderTargetKey target, GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
     bool read_target, bool native_target, const SurfaceStore& surfaces)
 {
@@ -1381,17 +1380,22 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     prepared->epoch = state_->epochs[issuer];
     prepared->bytes = bytes;
     prepared->read_target = read_target;
-    prepared->packet = snapshot(
-        frame, target, draw, mode, raster, std::move(credit), surfaces,
-        read_target && !native_target && frame.host_surface);
 #if defined(__ANDROID__)
-    if (native_target && read_target && draw.overwrites_color(frame, mode, raster))
-        prepared->packet->load = GlesRenderer::ProgramTargetLoad::Overwrite;
+    std::shared_ptr<const CameraScanout> camera;
     if (native_target)
-        prepared->packet->camera =
-            camera_quad(frame, draw, mode, raster, surfaces);
+        camera = camera_quad(frame, draw, mode, raster, surfaces);
 #endif
-    prepared->inputs_ready = !read_target && draw.color_outputs.empty() &&
+    const bool overwrite = native_target && read_target && draw.overwrites_color(frame, mode, raster);
+    prepared->packet = snapshot(
+        frame, target, std::move(draw), mode, raster, std::move(credit), surfaces,
+        read_target && !native_target && frame.host_surface);
+    const auto& frozen = prepared->packet->draw;
+    if (overwrite)
+        prepared->packet->load = GlesRenderer::ProgramTargetLoad::Overwrite;
+#if defined(__ANDROID__)
+    prepared->packet->camera = std::move(camera);
+#endif
+    prepared->inputs_ready = !read_target && frozen.color_outputs.empty() &&
                              !prepared->packet->textures.needs_capture();
     return prepared;
 }
