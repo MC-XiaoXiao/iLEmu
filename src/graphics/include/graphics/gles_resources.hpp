@@ -103,6 +103,7 @@ public:
         std::shared_ptr<std::vector<std::uint32_t>> argb_;
     };
     struct Sampler {
+        bool operator==(const Sampler&) const = default;
         std::uint32_t min_filter { gles_abi::nearest_mipmap_linear };
         std::uint32_t mag_filter { gles_abi::linear };
         std::uint32_t wrap_s { gles_abi::repeat }, wrap_t { gles_abi::repeat },

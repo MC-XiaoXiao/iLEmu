@@ -130,18 +130,32 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     : display_ { display }
     , input_ { std::move(input) }
 {
-    auto& native = static_cast<AndroidProgramTarget&>(*input_);
-    image_ = std::static_pointer_cast<Image>(native.retained_import());
-    if (!image_ || !image_->matches(display_, display_owner))
-        image_ = std::make_shared<Image>(
-            display_, std::move(display_owner), native.buffer());
-    ProgramTargetFence fence { native.take_ready_fd() };
-    if (fence.get() >= 0 && !queue_wait(display_, fence))
-        throw std::runtime_error { "queue shader input GPU wait" };
-    procs().image_target_2d(GL_TEXTURE_2D, image_->get());
-    if (glGetError() != GL_NO_ERROR)
+    const auto image = import_image(display_, std::move(display_owner),
+        static_cast<AndroidProgramTarget&>(*input_), image_);
+    if (!bind_image(image))
         throw std::runtime_error { "bind shader input image" };
-    native.retain_import(image_);
+}
+
+EGLImageKHR EglAndroidProgramTarget::import_image(EGLDisplay display,
+    std::shared_ptr<void> display_owner, AndroidProgramTarget& native,
+    std::shared_ptr<void>& owner)
+{
+    auto image = std::static_pointer_cast<Image>(native.retained_import());
+    if (!image || !image->matches(display, display_owner)) {
+        image = std::make_shared<Image>(display, std::move(display_owner), native.buffer());
+        native.retain_import(image);
+    }
+    ProgramTargetFence fence { native.take_ready_fd() };
+    if (fence.get() >= 0 && !queue_wait(display, fence))
+        throw std::runtime_error { "queue shader input GPU wait" };
+    owner = image;
+    return image->get();
+}
+
+bool EglAndroidProgramTarget::bind_image(EGLImageKHR image)
+{
+    procs().image_target_2d(GL_TEXTURE_2D, image);
+    return glGetError() == GL_NO_ERROR;
 }
 
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;

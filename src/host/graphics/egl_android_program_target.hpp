@@ -20,6 +20,11 @@ public:
         std::shared_ptr<void> display_owner,
         std::shared_ptr<GlesProgramTarget> input);
     ~EglAndroidProgramTarget() override;
+    // Always consume the producer fence, including on GL texture cache hits.
+    [[nodiscard]] static EGLImageKHR import_image(EGLDisplay display,
+        std::shared_ptr<void> display_owner, AndroidProgramTarget& native,
+        std::shared_ptr<void>& owner);
+    static bool bind_image(EGLImageKHR image);
     EglAndroidProgramTarget(const EglAndroidProgramTarget&) = delete;
     EglAndroidProgramTarget& operator=(const EglAndroidProgramTarget&) = delete;
     [[nodiscard]] bool publish(DisplayFrame& frame) override { return publish(frame, {}); }
@@ -29,7 +34,7 @@ public:
 private:
     EGLDisplay display_;
     class Image;
-    std::shared_ptr<Image> image_;
+    std::shared_ptr<void> image_;
     std::shared_ptr<GlesProgramTarget> input_;
 };
 }

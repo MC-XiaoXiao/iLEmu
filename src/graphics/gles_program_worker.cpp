@@ -394,12 +394,14 @@ namespace {
             // native guest helpers. Bridge adjacent draws, then park so
             // the producer can finish preparing the next batch.
 #if defined(__ANDROID__)
-            constexpr auto window = std::chrono::microseconds { 40 };
+            constexpr auto window = std::chrono::microseconds { 15 };
 #else
             constexpr auto window = std::chrono::microseconds { 120 };
 #endif
             const auto deadline = std::chrono::steady_clock::now() + window;
-#if defined(__aarch64__)
+#if defined(__ANDROID__)
+            constexpr unsigned stride = 2048;
+#elif defined(__aarch64__)
             constexpr unsigned stride = 512;
 #else
             constexpr unsigned stride = 64;
@@ -827,16 +829,19 @@ namespace {
 bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
     std::uint32_t mode, const GlesRasterState& raster) const
 {
-    constexpr std::uint16_t quad[] { 0, 1, 2, 2, 3, 0 };
+    const bool triangles = mode == gles_abi::triangles;
+    const bool strip = mode == gles_abi::triangle_strip;
     if (!state || !state->interface_profile.unconditional_color_write ||
-        !frame.width || !frame.height || mode != gles_abi::triangles ||
-        instance_count != 1 || vertex_count != 6 || !indices_u32.empty() ||
-        !std::ranges::equal(indices, quad) || primary_slot || !color_outputs.empty() ||
-        depth_test || raster.depth.test || raster.stencil_test || raster.blend_enabled ||
-        raster.cull_enabled || raster.alpha_test.function != gles_abi::always ||
-        raster.viewport_x || raster.viewport_y || raster.viewport_width != frame.width ||
-        raster.viewport_height != frame.height || std::ranges::find(raster.color_mask, false) !=
-            raster.color_mask.end())
+        !frame.width || !frame.height ||
+        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
+        instance_count != 1 || vertex_count != (triangles ? 6U : 4U) ||
+        (!indices.empty() && !indices_u32.empty()) || primary_slot ||
+        !color_outputs.empty() || depth_test || raster.depth.test ||
+        raster.stencil_test || raster.blend_enabled || raster.cull_enabled ||
+        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
+        raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height ||
+        std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
         return false;
     const auto& box = raster.scissor_box;
     if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
@@ -861,27 +866,79 @@ bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
     }
     const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
         &Attribute::location);
-    if (a == attributes.end() || a->size != 4 || a->type != gles_abi::float_type ||
-        a->integer || a->divisor || a->stride != 4 * sizeof(float))
+    if (a == attributes.end() || a->size < 2 || a->size > 4 ||
+        a->type != gles_abi::float_type || a->integer || a->divisor)
         return false;
+    const auto width = a->size * sizeof(float);
+    const auto stride = a->stride ? a->stride : width;
     const auto bytes = a->buffer.empty() ? std::span<const std::byte> { a->client } : a->buffer;
-    std::array<float, 16> p;
-    if (bytes.size() < sizeof(p))
+    const bool indexed = !indices.empty() || !indices_u32.empty();
+    const auto points = indexed ? 4U : vertex_count;
+    if (stride < width || bytes.size() < width ||
+        (bytes.size() - width) / stride < points - 1)
         return false;
-    std::memcpy(p.data(), bytes.data(), sizeof(p));
-    if (!std::ranges::all_of(p, supported) ||
-        p[0] != p[12] || p[4] != p[8] || p[1] != p[5] || p[9] != p[13] ||
-        p[3] != 1 || p[7] != 1 || p[11] != 1 || p[15] != 1)
-        return false;
-    // Only accept overscan. Require a margin for the highp multiply/add,
-    // including cancellation against a large translation. Z is zero, W one.
-    const auto spans = [](double lo, double hi, double scale, double offset) {
-        const auto a0 = lo * scale, a1 = hi * scale;
-        const auto margin = (1 + std::max(std::abs(a0), std::abs(a1)) +
-            std::abs(offset)) / 4096;
-        return margin < 1 && a0 + offset < -1 - margin && a1 + offset > 1 + margin;
-    };
-    return spans(p[0], p[4], m[0], m[12]) && spans(p[1], p[9], m[5], m[13]);
+
+    using Order = std::array<unsigned, 6>;
+    Order order =
+        strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
+    if (indexed) {
+        const auto valid = [&](const auto& elements) {
+            if (!triangles)
+                return std::ranges::equal(
+                    elements, std::array { 0U, 1U, 2U, 3U });
+            if (elements.size() != order.size())
+                return false;
+            std::ranges::copy(elements, order.begin());
+            return order == Order { 0, 1, 2, 2, 3, 0 } ||
+                   order == Order { 0, 1, 2, 1, 3, 2 } ||
+                   order == Order { 0, 1, 2, 0, 2, 3 } ||
+                   order == Order { 0, 1, 2, 3, 2, 1 };
+        };
+        if (!(indices.empty() ? valid(indices_u32) : valid(indices)))
+            return false;
+    } else if (triangles) {
+        order = { 0, 1, 2, 3, 4, 5 };
+    }
+
+    std::array<std::array<float, 4>, 6> p { };
+    for (unsigned i = 0; i < points; ++i) {
+        p[i][3] = 1;
+        std::memcpy(p[i].data(), bytes.data() + i * stride, width);
+        if (p[i][3] != 1 || !std::ranges::all_of(p[i], supported))
+            return false;
+    }
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        const auto [lo, hi] = std::ranges::minmax(std::span { p }.first(points),
+            { }, [axis](const auto& v) { return v[axis]; });
+        const double scale = m[axis * 5], offset = m[12 + axis];
+        const auto [a0, a1] =
+            std::minmax({ lo[axis] * scale, hi[axis] * scale });
+        // Highp multiply/add error including cancellation. Multiplying by
+        // +/-1 with zero translation is exact, even at large viewports.
+        const double margin = std::abs(scale) == 1 && offset == 0
+                                  ? 0
+                                  : (1 + std::max(std::abs(a0), std::abs(a1)) +
+                                        std::abs(offset)) /
+                                        4096;
+        const double inset = 0.25 / (axis ? frame.height : frame.width);
+        if (margin >= 1 || a0 + offset + margin > -1 + inset ||
+            a1 + offset - margin < 1 - inset)
+            return false;
+        for (unsigned i = 0; i < points; ++i)
+            if (p[i][axis] != lo[axis] && p[i][axis] != hi[axis])
+                return false;
+    }
+    // Each triangle must contain three different corners, and their
+    // common edge must be a diagonal (opposite corners 00/11 or 01/10).
+    unsigned masks[2] { };
+    for (unsigned i = 0; i < order.size(); ++i) {
+        const auto& v = p[order[i]];
+        const unsigned corner =
+            (v[0] != p[0][0] ? 1U : 0U) | (v[1] != p[0][1] ? 2U : 0U);
+        masks[i / 3] |= 1U << corner;
+    }
+    const auto shared = masks[0] & masks[1];
+    return (masks[0] | masks[1]) == 15 && (shared == 9 || shared == 6);
 }
 
 GlesWorkResult::~GlesWorkResult()

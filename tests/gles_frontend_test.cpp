@@ -159,6 +159,58 @@ static void check_full_color_overwrite()
         corners[0] = corners[12] = -corners[4];
         assert(!covers());
     }
+    matrix.values[0] = 1;
+    draw.vertex_count = 4;
+    draw.indices.clear();
+    a.size = 2;
+    a.stride = 3 * sizeof(float);
+    std::array<float, 12> strip { -1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0 };
+    a.buffer = std::as_bytes(std::span { strip });
+    const auto covers_strip = [&] {
+        return draw.overwrites_color(frame, gles_abi::triangle_strip, raster);
+    };
+    assert(covers_strip());
+    draw.indices = { 0, 1, 2, 3 };
+    assert(covers_strip());
+    assert(!draw.overwrites_color(frame, gles_abi::triangle_fan, raster));
+    a.size = 3;
+    assert(covers_strip());
+    a.buffer = a.buffer.first(a.buffer.size() - 1);
+    assert(!covers_strip());
+    a.buffer = std::as_bytes(std::span { strip });
+    matrix.values[1] = 1;
+    matrix.values[4] = -1;
+    assert(!covers_strip());
+    matrix.values[1] = matrix.values[4] = 0;
+    strip[3] = strip[9] = 0.99F;
+    assert(!covers_strip());
+    strip[3] = strip[9] = 1;
+    raster.scissor_enabled = true;
+    assert(!covers_strip());
+    raster.scissor_enabled = false;
+    draw.vertex_count = 6;
+    draw.indices = { 0, 1, 2, 1, 3, 2 };
+    assert(covers());
+    draw.indices = { 0, 1, 2, 3, 2, 1 };
+    assert(covers());
+    std::swap(strip[6], strip[9]);
+    assert(!covers()); // Same bounds, but the triangles share a side.
+    draw.indices = { 0, 1, 2, 0, 2, 3 };
+    assert(covers());
+    draw.vertex_count = 4;
+    draw.indices.clear();
+    assert(draw.overwrites_color(frame, gles_abi::triangle_fan, raster));
+    draw.indices_u32 = { 0, 1, 2, 3 };
+    assert(draw.overwrites_color(frame, gles_abi::triangle_fan, raster));
+    draw.indices_u32.clear();
+    draw.vertex_count = 6;
+    a.size = 2;
+    a.stride = 2 * sizeof(float);
+    std::array<float, 12> list { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+    a.buffer = std::as_bytes(std::span { list });
+    assert(covers());
+    list[10] = 1;
+    assert(!covers());
     std::cout << "PASS full color overwrite, projection and raster exclusions\n";
 }
 
@@ -945,7 +997,10 @@ int main(int argc, char** argv)
     assert(invoke("_glGetError", {}) == gl::invalid_enum);
     assert(!array.enabled && second.depth_function == 0x0204);
     assert(memory->copy_in(base + 3072, std::as_bytes(std::span(position))));
+    const auto snapshot = linked.uniforms;
+    assert(snapshot.begin() == linked.uniforms.begin());
     invoke("_glUniform2fv", { 3, 2, base + 3072 });
+    assert((snapshot.find(3)->second.values == std::vector<float> { 2, 1, 0, 2 }));
     assert((linked.uniforms[3].values == std::vector<float> { 1, 0, 0, 1 }));
     for (const auto count : { 1U, 2U }) {
         auto* rule = registry.select_registration("/OpenGLES.framework/OpenGLES", "_glUniformMatrix4fv");

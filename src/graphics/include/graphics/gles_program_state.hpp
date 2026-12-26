@@ -8,10 +8,12 @@
 
 #include "graphics/gles_program_interface_profile.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -68,6 +70,51 @@ public:
         std::map<std::string, Value, std::less<>> values;
     };
 
+    // Locations are assigned in increasing order at link time. Pack them
+    // contiguously and share the immutable snapshot with queued draws.
+    struct Program;
+    class Uniforms {
+        friend struct Program;
+        using Entry = std::pair<std::int32_t, UniformValue>;
+        using Entries = std::vector<Entry>;
+        std::shared_ptr<Entries> entries_;
+        const Entries& read() const
+        {
+            static const Entries empty;
+            return entries_ ? *entries_ : empty;
+        }
+        Entries& write()
+        {
+            if (!entries_)
+                entries_ = std::make_shared<Entries>();
+            else if (entries_.use_count() != 1)
+                entries_ = std::make_shared<Entries>(*entries_);
+            return *entries_;
+        }
+    public:
+        auto begin() const { return read().begin(); }
+        auto end() const { return read().end(); }
+        auto size() const { return read().size(); }
+        void clear() { entries_.reset(); }
+        auto upper_bound(std::int32_t location) const
+        {
+            return std::ranges::upper_bound(read(), location, {}, &Entry::first);
+        }
+        auto find(std::int32_t location) const
+        {
+            const auto it = std::ranges::lower_bound(read(), location, {}, &Entry::first);
+            return it != end() && it->first == location ? it : end();
+        }
+        UniformValue& operator[](std::int32_t location)
+        {
+            auto& entries = write();
+            auto it = std::ranges::lower_bound(entries, location, {}, &Entry::first);
+            if (it == entries.end() || it->first != location)
+                it = entries.emplace(it, location, UniformValue {});
+            return it->second;
+        }
+    };
+
     struct Program {
         struct DrawAttributes {
             std::optional<std::uint32_t> position;
@@ -104,7 +151,7 @@ public:
         // linked program while retaining the map for arbitrary API queries.
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
-        std::map<std::int32_t, UniformValue> uniforms;
+        Uniforms uniforms;
         std::string vertex_source, fragment_source;
         [[nodiscard]] bool has_executable() const
         {

@@ -388,7 +388,7 @@ void GlesProgramState::initialize_uniforms(Program& object)
                     value.name + "[" + std::to_string(index) + "]",
                     location + static_cast<std::int32_t>(index));
         }
-        object.uniforms.emplace(location, std::move(value));
+        object.uniforms[location] = std::move(value);
         location += static_cast<std::int32_t>(active.size);
     }
     const auto lookup = [&](std::string_view name) -> Program::DrawUniforms::Location {
@@ -445,8 +445,8 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
     if (it == object->uniforms.begin())
         return false;
     --it;
-    auto& value = it->second;
     const auto first = static_cast<std::uint32_t>(location - it->first);
+    auto& value = object->uniforms[it->first];
     // A legacy location has no reflected shape. Size its storage from
     // the upload, then use the same typed writes as a linked declaration.
     if (!value.type) {
