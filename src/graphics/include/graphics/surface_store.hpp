@@ -199,15 +199,16 @@ public:
     // passes their IDs between tasks.
     void share_registry(const SurfaceStore& peer);
     [[nodiscard]] bool process_private(std::uint32_t id) const;
-    void expose(std::uint32_t id);
+    void mark_externally_shared(std::uint32_t id);
     // Device-assigned transport names are published explicitly and must not
     // be issued to ordinary automatically numbered surfaces.
     void reserve_identifier(std::uint32_t id);
     [[nodiscard]] std::uint32_t allocate_identifier();
     [[nodiscard]] std::uint64_t publication_watermark() const;
     [[nodiscard]] bool publish(AddressSpace& memory, Backing backing);
+    enum class Lookup { NumericId, ResolvedMachPort };
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
-        std::uint32_t id) const;
+        std::uint32_t id, Lookup lookup = Lookup::NumericId) const;
     // A kernel transport port retains its shared backing independently of
     // every process-local client until the port object itself is reclaimed.
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease>
@@ -218,7 +219,7 @@ public:
         AddressSpace& memory, std::uint32_t id, std::uint32_t mapping_address);
     [[nodiscard]] std::optional<Backing> import(AddressSpace& memory,
         const SharedMapping& expected, std::uint32_t mapping_address,
-        std::uint64_t* mapping_lease_token);
+        std::uint64_t* mapping_lease_token, Lookup lookup = Lookup::NumericId);
     // CoreSurface wrappers and graphics API surfaces own the shared backing
     // independently. Retain/release local ownership without duplicating the
     // process mapping or the registry's per-store reference.
@@ -320,9 +321,8 @@ private:
         // Do not keep the hold alive from the registry itself.
         std::weak_ptr<SurfaceTransportLease> transport;
         std::size_t store_references { };
-        // Identity only. Never dereferenced. Fork and export permanently
-        // revoke exclusivity, including after the last peer drops its hold.
-        const SurfaceStore* private_owner {};
+        // Fork and export permanently revoke GPU flush elision.
+        bool flush_shared { };
     };
     struct SharedRegistry {
         mutable std::mutex mutex;

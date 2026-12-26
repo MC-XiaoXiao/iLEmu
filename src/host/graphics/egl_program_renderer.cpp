@@ -339,14 +339,14 @@ namespace {
                         static_cast<GLintptr>(offset), size,
                         GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT)) {
                     std::memcpy(mapped, data.data(), data.size());
-                    es3.UnmapBuffer(target);
-                } else {
-                    glBufferData(target, size, data.data(), GL_STREAM_DRAW);
-                    *this = { };
-                    return 0;
+                    if (es3.UnmapBuffer(target) == GL_TRUE) {
+                        cursor = (offset + data.size() + 15U) & ~std::size_t { 15U };
+                        return offset;
+                    }
                 }
-                cursor = (offset + data.size() + 15U) & ~std::size_t { 15U };
-                return offset;
+                glBufferData(target, size, data.data(), GL_STREAM_DRAW);
+                *this = { };
+                return 0;
             }
         } attribute_ring_, index_ring_;
 
@@ -815,15 +815,16 @@ namespace {
             DrawBindings bindings { es3_, draw, attribute_count_ };
             target.inverted_vertical = state.render_target_inverted_vertical;
             target.last_used = ++use_sequence_;
-            const bool replaced = target.width != frame.width ||
-                                  target.height != frame.height ||
-                                  target.stencil != draw.stencil_attachment;
+            const bool size_changed = target.width != frame.width ||
+                                      target.height != frame.height;
+            const bool stencil_changed = !size_changed &&
+                                         target.stencil != draw.stencil_attachment;
             const bool captured = static_cast<bool>(input);
 #if defined(__ANDROID__)
             const auto initial_color = input
                 ? static_cast<AndroidProgramTarget&>(*input).initial_color() : std::nullopt;
 #endif
-            if (replaced) {
+            if (size_changed) {
                 destroy(target);
                 target = { };
                 target.last_used = use_sequence_;
@@ -844,6 +845,20 @@ namespace {
                         static_cast<GLsizei>(frame.width),
                         static_cast<GLsizei>(frame.height), 0, texture_format_,
                         GL_UNSIGNED_BYTE, nullptr);
+                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D, target.color, 0);
+            }
+            if (size_changed || stencil_changed) {
+                if (stencil_changed) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                    glDeleteRenderbuffers(1, &target.depth);
+                    target.stencil_identity.reset();
+                    target.depth_identity.reset();
+                    target.stencil_generation = 0;
+                    target.depth_generation = std::numeric_limits<std::uint64_t>::max();
+                    target.complete = false;
+                }
                 glGenRenderbuffers(1, &target.depth);
                 glBindRenderbuffer(GL_RENDERBUFFER, target.depth);
                 target.stencil = draw.stencil_attachment;
@@ -852,14 +867,10 @@ namespace {
                                    : GL_DEPTH_COMPONENT16,
                     static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height));
-                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D, target.color, 0);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                     GL_RENDERBUFFER, target.depth);
-                if (target.stencil)
-                    glFramebufferRenderbuffer(GL_FRAMEBUFFER,
-                        GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, target.depth);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                    GL_RENDERBUFFER, target.stencil ? target.depth : 0);
             }
             const auto replace_color = [&] {
                 target.sample_parameters.reset();
@@ -908,7 +919,7 @@ namespace {
                     GL_UNSIGNED_BYTE, nullptr);
             }
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-            if (replaced || captured || restore_storage || !target.complete ||
+            if (size_changed || captured || restore_storage || !target.complete ||
                 draw.primary_slot || !draw.color_outputs.empty()) {
                 target.complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
                                   GL_FRAMEBUFFER_COMPLETE;
@@ -927,7 +938,7 @@ namespace {
                 raster_ = { };
             }
 #endif
-            if (!target.shared_target && (replaced || captured || restore_storage)) {
+            if (!target.shared_target && (size_changed || captured || restore_storage)) {
                 GLint read_format { }, read_type { };
                 glGetIntegerv(
                     GL_IMPLEMENTATION_COLOR_READ_FORMAT, &read_format);

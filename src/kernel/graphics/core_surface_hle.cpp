@@ -555,8 +555,10 @@ std::uint32_t CoreSurfaceHle::wrap_client_memory(UserlandHleCall& call,
 }
 
 std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
-    std::uint32_t requested_id, surface_transport::Kind transport)
+    std::uint32_t requested_id, surface_transport::Kind transport, bool resolved_port)
 {
+    const auto lookup = resolved_port ? SurfaceStore::Lookup::ResolvedMachPort
+                                      : SurfaceStore::Lookup::NumericId;
     if (requested_id == 0)
         return 0;
     const auto client_key = std::pair { requested_id, transport };
@@ -578,13 +580,13 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
             else
                 deferred_mapping_releases_.erase(requested_id);
         } else if (const auto shared =
-                       surfaces_->shared_mapping(requested_id)) {
+                       surfaces_->shared_mapping(requested_id, lookup)) {
             const auto mapping_address =
                 acquire_imported_mapping(call, shared->mapping_size);
             if (mapping_address != 0) {
                 std::uint64_t mapping_lease_token = 0;
                 if (const auto imported = surfaces_->import(call.memory(),
-                        *shared, mapping_address, &mapping_lease_token)) {
+                        *shared, mapping_address, &mapping_lease_token, lookup)) {
                     created = create_buffer(call, imported->base,
                         imported->allocation_size, imported->width,
                         imported->height, imported->bytes_per_row,
@@ -628,10 +630,11 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
 std::uint32_t CoreSurfaceHle::create_mach_port(
     UserlandHleCall& call, const Buffer& buffer)
 {
-    surfaces_->expose(buffer.id);
-    return create_surface_port_
-               ? create_surface_port_(call.process_id(), buffer.id)
-               : 0U;
+    const auto port = create_surface_port_
+        ? create_surface_port_(call.process_id(), buffer.id) : 0U;
+    if (port)
+        surfaces_->mark_externally_shared(buffer.id);
+    return port;
 }
 
 std::uint32_t CoreSurfaceHle::lookup_from_mach_port(UserlandHleCall& call,
@@ -640,7 +643,7 @@ std::uint32_t CoreSurfaceHle::lookup_from_mach_port(UserlandHleCall& call,
     if (!lookup_surface_port_ || port_name == 0)
         return 0;
     const auto surface_id = lookup_surface_port_(call.process_id(), port_name);
-    return surface_id ? lookup_buffer(call, *surface_id, transport) : 0U;
+    return surface_id ? lookup_buffer(call, *surface_id, transport, true) : 0U;
 }
 
 std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,

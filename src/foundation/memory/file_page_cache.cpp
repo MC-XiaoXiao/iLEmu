@@ -35,6 +35,10 @@
 #if defined(__linux__)
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
 #endif
 
 namespace ilemu {
@@ -253,6 +257,13 @@ namespace {
             return false;
 
         // Android app domains may deny hard links even within the same cache.
+#ifdef SYS_renameat2
+        if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD,
+                backing_path.c_str(), RENAME_NOREPLACE) == 0 || errno == EEXIST)
+            return true;
+        if (errno != ENOSYS && errno != EINVAL && errno != EPERM && errno != EACCES)
+            return false;
+#endif
         struct stat existing {};
         if (::lstat(backing_path.c_str(), &existing) == 0)
             return true;

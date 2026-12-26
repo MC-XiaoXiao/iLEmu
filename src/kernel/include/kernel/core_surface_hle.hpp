@@ -128,7 +128,8 @@ private:
         std::uint32_t base, std::uint32_t size,
         surface_transport::Kind transport);
     [[nodiscard]] std::uint32_t lookup_buffer(UserlandHleCall& call,
-        std::uint32_t requested_id, surface_transport::Kind transport);
+        std::uint32_t requested_id, surface_transport::Kind transport,
+        bool resolved_port = false);
     [[nodiscard]] std::uint32_t create_mach_port(
         UserlandHleCall& call, const Buffer& buffer);
     [[nodiscard]] std::uint32_t lookup_from_mach_port(UserlandHleCall& call,

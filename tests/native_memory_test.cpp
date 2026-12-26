@@ -21,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace ilemu;
@@ -129,9 +130,16 @@ static void check_publication(const std::filesystem::path& root)
 {
     const auto missing = root / "missing";
     assert(setenv("TMPDIR", missing.c_str(), 1) == 0);
-    // Restrict just this thread and its children. Exercise the real link()
-    // denial and fail any synchronous flush of a disposable backing.
-    std::jthread restricted([&] {
+    // Isolate the syscall filter from later tests and fork publishers before
+    // starting any threads, so each process has its own cache stripe locks.
+    const auto wait_success = [](pid_t child) {
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    };
+    const auto restricted = fork();
+    assert(restricted >= 0);
+    if (!restricted) {
         sock_filter filter[] {
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
 #ifdef __NR_link
@@ -140,6 +148,15 @@ static void check_publication(const std::filesystem::path& root)
 #endif
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_linkat, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+#ifdef SYS_renameat2
+            // A plain replacing rename must never be needed on this host.
+#ifdef __NR_rename
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rename, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+#endif
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_renameat, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+#endif
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fsync, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -148,6 +165,36 @@ static void check_publication(const std::filesystem::path& root)
         assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
         assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program));
         assert(::link("absent", "denied") == -1 && errno == EACCES);
+
+        // Race distinct processes on fresh cache misses. All must observe
+        // the same inode even when multiple temporary files are ready.
+        int results[2];
+        assert(pipe(results) == 0);
+        std::array<pid_t, 4> publishers {};
+        for (auto& child : publishers) {
+            child = fork();
+            assert(child >= 0);
+            if (!child) {
+                close(results[0]);
+                std::vector<std::byte> content(256 * page, std::byte { 0x5a });
+                const auto view = ImmutableFileView::publish(content);
+                assert(view);
+                const auto inode = view->generation().inode;
+                assert(write(results[1], &inode, sizeof(inode)) == sizeof(inode));
+                _exit(0);
+            }
+        }
+        close(results[1]);
+        for (auto child : publishers)
+            wait_success(child);
+        std::uint64_t winner = 0;
+        for (unsigned i = 0; i < publishers.size(); ++i) {
+            std::uint64_t inode = 0;
+            assert(read(results[0], &inode, sizeof(inode)) == sizeof(inode));
+            assert(inode && (!winner || winner == inode));
+            winner = inode;
+        }
+        close(results[0]);
 
         std::array<std::byte, page> bytes {};
         bytes.back() = std::byte { 0x7a };
@@ -183,8 +230,9 @@ static void check_publication(const std::filesystem::path& root)
         assert(file && file->acquire_read_only_descriptor() && std::ranges::equal(file->bytes(), bytes));
         for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
             assert(entry.path().filename().string().find(".tmp-") == std::string::npos);
-    });
-    restricted.join();
+        _exit(0);
+    }
+    wait_success(restricted);
     assert(!std::filesystem::exists(missing));
     assert(setenv("TMPDIR", root.c_str(), 1) == 0);
 }

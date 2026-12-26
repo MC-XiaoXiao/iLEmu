@@ -543,7 +543,7 @@ static void check_gli(Output& output)
     auto& regs = cpu.registers();
     unsigned owner = handle, sp = stack;
     const auto run = [&](std::string_view name, std::initializer_list<unsigned> args,
-                         unsigned bytes) {
+                         unsigned bytes, std::optional<unsigned> transfer = {}) {
         const auto i = static_cast<unsigned>(std::ranges::find(symbols, name) - symbols.begin());
         assert(i < table.size());
         const auto fallback = base + *memory.read32(base + 8*i + 4);
@@ -565,7 +565,22 @@ static void check_gli(Output& output)
         cpu.set_cpsr(0x10);
         const auto before = *memory.read32(data + 16);
         const auto saved = regs;
+        unsigned previous = 0;
+        if (transfer) {
+            // Stop at LDREX r9, [r8], after validation but before locking.
+            for (unsigned steps = 0; memory.read32(regs[15]) != 0xe1989f9fU; ++steps) {
+                assert(steps < 200);
+                assert(!cpu.step().svc);
+            }
+            assert(regs[8] == data + 12);
+            previous = *memory.read32(data + *transfer);
+            assert(memory.write32(data + *transfer, previous + 1));
+        }
         const auto result = cpu.run(50000);
+        if (transfer) {
+            assert(memory.read32(data + 12) == 0);
+            assert(memory.write32(data + *transfer, previous));
+        }
         assert(result.svc && regs[13] == sp && regs[14] == sentinel);
         assert(memory.read32(data + 16) == before + bytes);
         if (!bytes) {
@@ -683,6 +698,15 @@ static void check_gli(Output& output)
     run("_glBindBuffer", {0x8893,2}, 12);
     for (unsigned type : {0x1401U,0x1403U,0x1405U})
         run("_glDrawElements", {4,300,type,8}, 20);
+    // Keep generation unchanged across a transfer of each owner field.
+    run("_glDrawArrays", {4,1,100}, 0, 4);
+    run("_glDrawElements", {4,300,0x1403,8}, 0, 0);
+    cpu.set_cthread_self(0);
+    assert(memory.write32(data, 0) && memory.write32(data+44, stack >> 12));
+    run("_glDrawArrays", {4,1,100}, 0, 44);
+    run("_glLineWidth", {1}, 0, 44);
+    cpu.set_cthread_self(tls);
+    assert(memory.write32(data, tls) && memory.write32(data+44, 0));
     run("_glDrawArrays", {4,1,100}, 16);
     run("_glBindBuffer", {0x8893,0}, 12);
     for (unsigned i = 0; i < 256; ++i)
@@ -1325,8 +1349,51 @@ static void check_residency(OpenGlesHle& hle, UserlandHleRegistry& registry,
     assert(boundary("_IOSurfaceClientLock") == a);
     assert(boundary("_IOSurfaceClientCreateMachPort") == a);
     assert(!boundary("_IOMobileFramebufferSwapEnd"));
-    hle.surface_store_->expose(777);
-    assert(peer.shared_mapping(777) && boundary("_glFlush") == a);
+    constexpr auto policy = UserlandHleRegistry::RoutinePolicy::PreferFirmware;
+    UserlandHleRegistry surface_registry(memory, output, policy);
+    CoreSurfaceHle exporter(surface_registry, {}, hle.surface_store_);
+    CoreSurfaceHle::Buffer buffer {};
+    buffer.id = 777;
+    UserlandHleCall port_call(surface_registry, cpu, memory, output, 1,
+        "_IOSurfaceClientCreateMachPort");
+    unsigned port = 0;
+    exporter.set_surface_port_handlers([&](unsigned, unsigned id) {
+        assert(id == buffer.id);
+        return port;
+    }, {});
+    assert(!exporter.create_mach_port(port_call, buffer));
+    assert(!boundary("_glFlush"));
+    port = 42;
+    assert(exporter.create_mach_port(port_call, buffer) == port);
+    assert(!peer.shared_mapping(777) && !peer.host_surface(777));
+    assert(boundary("_glFlush") == a);
+
+    auto recipient = std::make_shared<SurfaceStore>();
+    recipient->share_registry(*hle.surface_store_);
+    UserlandHleRegistry recipient_registry(memory, output, policy);
+    CoreSurfaceHle importer(recipient_registry, {}, recipient);
+    UserlandHleCall lookup_call(recipient_registry, cpu, memory, output, 2,
+        "_IOSurfaceClientLookupFromMachPort");
+    importer.set_surface_port_handlers({}, [&](unsigned, unsigned received) {
+        assert(received == port);
+        return std::optional<unsigned> { buffer.id };
+    });
+    constexpr auto transport = surface_transport::Kind::IOSurfaceClient;
+    assert(!importer.lookup_buffer(lookup_call, buffer.id, transport));
+    assert(importer.lookup_from_mach_port(lookup_call, port, transport));
+    assert(recipient->host_surface(777) == hle.surface_store_->host_surface(777));
+    assert(!peer.shared_mapping(777) && !peer.host_surface(777));
+
+    assert(hle.surface_store_->publish(memory, { 778, params+544, 16, 2, 2, 8,
+        0x42475241, { 1, 0, false, true }, {} }));
+    targets.at(a).binding.backing_identifier = 778;
+    assert(!boundary("_glFlush"));
+    SurfaceStore child;
+    child.inherit_state(*hle.surface_store_);
+    assert(child.host_surface(778) && !child.process_private(778));
+    assert(!peer.shared_mapping(778) && !peer.host_surface(778));
+    assert(boundary("_glFlush") == a);
+    hle.surface_store_->release(778);
     targets.at(a).binding.backing_identifier.reset();
     hle.surface_store_->release(777);
     assert(boundary("_glReadPixels") == a);
@@ -1424,6 +1491,8 @@ static void check_egl_ping_pong()
     const GlesRenderTargetKey a { 7, 1 }, b { 7, 2 };
     DisplayFrame initial { 2, 2, 0, { 0, 0, 0, 0 } };
     assert(renderer->draw(initial, a, draw, gl::triangles, raster));
+    const GlesRenderTargetKey partial { 7, 23 };
+    assert(renderer->draw(initial, partial, draw, gl::triangles, raster));
     // Stale CPU pixels must never be uploaded by either subsequent pass.
     texture.levels[0] = { 2, 2, gl::rgba, { 0, 0, 0, 0 }, {}, 2 };
     draw.resident_sample_targets[0] = a;
@@ -1433,6 +1502,18 @@ static void check_egl_ping_pong()
     DisplayFrame out;
     assert(renderer->readback(out, a) && out.pixels == colors);
     draw.resident_sample_targets[0] = {};
+    // Change only depth/stencil storage between unpublished color passes.
+    raster.scissor_enabled = true;
+    raster.scissor_box = { 0, 0, 1, 1 };
+    draw.stencil_attachment = true;
+    assert(renderer->draw({ 2, 2, 0, {} }, partial, draw, gl::triangles, raster));
+    draw.stencil_attachment = false;
+    raster.scissor_box = { 1, 0, 1, 1 };
+    assert(renderer->draw({ 2, 2, 0, {} }, partial, draw, gl::triangles, raster));
+    raster.scissor_enabled = false;
+    assert(renderer->readback(out, partial));
+    assert((out.pixels == std::vector<unsigned> { 0, 0, colors[2], colors[3] }));
+    renderer->discard_target(partial);
     for (unsigned i = 3; i < 22; ++i) {
         assert(renderer->draw(initial, { 7, i }, draw, gl::triangles, raster));
         renderer->discard_target({ 7, i });

@@ -455,7 +455,7 @@ void SurfaceStore::inherit_state(const SurfaceStore& parent)
             static_cast<void>(backing);
             const auto object = inherited_registry->objects.find(id);
             if (object != inherited_registry->objects.end()) {
-                object->second.private_owner = nullptr;
+                object->second.flush_shared = true;
                 ++object->second.store_references;
             }
         }
@@ -563,8 +563,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         }
         object.sync_state = std::make_shared<SyncState>();
         object.store_references = 1;
-        if (backing.provenance.non_global && !backing.provenance.client_memory)
-            object.private_owner = this;
+        object.flush_shared = !backing.provenance.non_global ||
+                              backing.provenance.client_memory;
         registry->objects.emplace(backing.id, std::move(object));
         if (registry->next_identifier <= backing.id)
             registry->next_identifier = backing.id + 1U;
@@ -578,29 +578,40 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
     return true;
 }
 
-bool SurfaceStore::process_private(std::uint32_t id) const
+// A local mapping is proof of creation, inheritance or authorized import.
+// GPU flush policy is independent of this numeric-ID access check.
+static bool can_lookup_surface(const SurfaceStore::Backing& metadata,
+    const std::map<std::uint32_t, SurfaceStore::Backing>& local,
+    SurfaceStore::Lookup lookup = SurfaceStore::Lookup::NumericId)
 {
-    std::lock_guard lock { registry_->mutex };
-    const auto it = registry_->objects.find(id);
-    return it != registry_->objects.end() && it->second.private_owner == this;
+    return !metadata.provenance.non_global || local.contains(metadata.id) ||
+           lookup == SurfaceStore::Lookup::ResolvedMachPort;
 }
 
-void SurfaceStore::expose(std::uint32_t id)
+bool SurfaceStore::process_private(std::uint32_t id) const
 {
-    std::lock_guard lock { registry_->mutex };
+    std::scoped_lock lock { mutex_, registry_->mutex };
     const auto it = registry_->objects.find(id);
-    if (it != registry_->objects.end() && it->second.private_owner == this)
-        it->second.private_owner = nullptr;
+    return it != registry_->objects.end() && !it->second.flush_shared &&
+           backings_.contains(id);
+}
+
+void SurfaceStore::mark_externally_shared(std::uint32_t id)
+{
+    std::scoped_lock lock { mutex_, registry_->mutex };
+    const auto it = registry_->objects.find(id);
+    if (it != registry_->objects.end() && backings_.contains(id))
+        it->second.flush_shared = true;
 }
 
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
-    std::uint32_t id) const
+    std::uint32_t id, Lookup lookup) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this))
+        !can_lookup_surface(found->second.metadata, backings_, lookup))
         return std::nullopt;
     return SharedMapping { found->second.metadata, found->second.mapping_size };
 }
@@ -609,10 +620,10 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
     std::uint32_t id, const HostSurface* expected) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this))
+        !can_lookup_surface(found->second.metadata, backings_))
         return { };
     auto& object = found->second;
     if (expected && object.host_surface.get() != expected)
@@ -649,7 +660,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(
 
 std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     const SharedMapping& expected, std::uint32_t mapping_address,
-    std::uint64_t* mapping_lease_token)
+    std::uint64_t* mapping_lease_token, Lookup lookup)
 {
     if (mapping_lease_token)
         *mapping_lease_token = 0;
@@ -663,7 +674,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     }
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this))
+        !can_lookup_surface(found->second.metadata, backings_, lookup))
         return std::nullopt;
     const auto& object = found->second;
     if (object.metadata.provenance.publication_sequence !=
@@ -734,20 +745,21 @@ std::optional<SurfaceStore::Backing> SurfaceStore::find(std::uint32_t id) const
 std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this) ? nullptr
-                                            : found->second.host_surface;
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_))
+        return nullptr;
+    return found->second.host_surface;
 }
 
 SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this))
+        !can_lookup_surface(found->second.metadata, backings_))
         return { };
     const auto& object = found->second;
     if (!object.metadata.provenance.client_memory)
@@ -774,11 +786,12 @@ std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ||
-        (found->second.private_owner && found->second.private_owner != this) ? nullptr
-                                            : found->second.sync_state;
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_))
+        return nullptr;
+    return found->second.sync_state;
 }
 
 void SurfaceStore::set_camera_preview(

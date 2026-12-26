@@ -258,13 +258,24 @@ gles_enqueue_\kind:
     bne .Lunlock_fallback
     /* Ownership can change while a peer drains the old queue. */
     cmp ip, #65
-    bhs .Lcursor
+    ldrhs r8, [r11]             /* saved GLIContext for draws */
+    movlo r8, r0
     ldr r9, [r4, #owner_context]
-    cmp r9, r0
+    cmp r9, r8
     bne .Lunlock_fallback
     ldr r8, [r4, #owner_tls]
     mrc p15, 0, r9, c13, c0, 3
     cmp r8, r9
+    bne .Lunlock_fallback
+    cmp r8, #0
+    bne .Lcursor
+    ldr r8, [r4, #owner_stack_page]
+    cmp r8, #0
+    beq .Lunlock_fallback
+    cmp ip, #65
+    addhs r9, r11, #56
+    addlo r9, sp, #24
+    cmp r8, r9, lsr #12
     bne .Lunlock_fallback
 .Lcursor:
     ldr r8, [r4, #write_offset]
