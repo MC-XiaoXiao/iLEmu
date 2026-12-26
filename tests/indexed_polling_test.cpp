@@ -10,6 +10,7 @@
 #include "../src/kernel/workqueue_qos_probe.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "runtime/live_touch_scheduler.hpp"
+#include "runtime/live_button_scheduler.hpp"
 #include "mach/xnu_scheduler.hpp"
 
 #include <cassert>
@@ -255,7 +256,7 @@ static void check_workqueue_sources(CompatibilityKernel& kernel)
         auto& port = registrations.emplace_back();
         port.ident = *name;
         port.filter = filter_mach_port;
-        assert(!kernel.ready_mach_kevent_name(port));
+        assert(!port.empty_mach_queue_generation);
         registrations.push_back({ .ident = i + 1U, .filter = filter_process });
     }
     registrations.front().enabled = false;
@@ -263,6 +264,7 @@ static void check_workqueue_sources(CompatibilityKernel& kernel)
     assert(!required());
     const auto& cache = kernel.workqueue_mach_poll_cache_;
     assert(cache && kernel.workqueue_mach_indices_.size() == 24);
+    assert(registrations.front().empty_mach_queue_generation);
     const auto observation = kernel.workqueue_observation_generation_;
     const auto stamp = cache->generation;
     std::vector<std::uint32_t> buckets;
@@ -327,7 +329,9 @@ static void check_workqueue_sources(CompatibilityKernel& kernel)
     queues.note_topology_change();
     assert(!kernel.subscribe_workqueue_sources_locked());
     kernel.pending_event_poll_mach_generation_ = queues.snapshot();
-    registrations.push_back({ .ident = 0, .filter = filter_mach_port });
+    registrations.push_back({ .ident = 0, .filter = filter_mach_port, .enabled = false });
+    assert(kernel.subscribe_workqueue_sources_locked());
+    registrations.back().enabled = true;
     assert(!kernel.subscribe_workqueue_sources_locked());
     // A readable nested kqueue has no I/O edge for a Mach-only enqueue.
     constexpr std::uint32_t child = 73;
@@ -416,9 +420,23 @@ static void check_shared_pulse(CompatibilityKernel& kernel)
     assert(Native::shared_pulse_deadline(panel, client, now) == client.queued + milliseconds { 6 });
     assert(!Native::shared_pulse_deadline(panel, client, now + milliseconds { 2 }));
     assert(!Native::shared_pulse_deadline(panel, { 124, client.queued }, now));
+    auto& callback = state.iokit_display_vsync.at(1);
+    assert(state.display_callback_current_locked(callback));
+    assert(callback.callback_verified_thread_gen == state.task_thread_port_objects.thread_objects_generation);
+    state.task_thread_port_objects.set(pid, 70, port + 1);
+    assert(!state.display_callback_current_locked(callback));
+    state.task_thread_port_objects.set(pid, 70, port);
+    assert(state.display_callback_current_locked(callback));
+    ++state.process_kevent_states[pid].exec_generation;
+    state.note_process_event_transition();
+    assert(!state.display_callback_current_locked(callback));
     state.task_thread_port_objects.erase_slot(pid, 70);
     state.iokit_display_vsync.clear();
     state.iokit_display_vsync_deadlines.clear();
+    state.publish_display_schedule_locked();
+    assert(!kernel.next_display_vsync_process() && !kernel.next_display_vsync_deadline());
+    assert(LiveTouchScheduler {}.poll().empty());
+    assert(LiveButtonScheduler {}.poll().empty());
     LiveTouchScheduler touches;
     const LiveTouchEvent gesture[] { { {}, { TouchPhase::Down } },
         { seconds { 1 }, { TouchPhase::Move } } };
@@ -473,11 +491,269 @@ static void check_namespace_cache(CompatibilityKernel& kernel)
         assert(queues->snapshot(id) == queues->snapshot());
     }
     assert(queues->latest(mask) == queues->snapshot());
-    assert(std::count_if(mask.words.begin(), mask.words.end(), [](auto bits) { return bits != 0; }) > 16);
+    assert(std::popcount(mask.summary) > 16);
+    Queues::DependencyMask dense;
+    for (std::size_t bit = 0; bit < Queues::bucket_count; ++bit)
+        dense.set(bit);
+    assert(dense.summary == UINT64_MAX);
+    auto copy = dense;
+    assert(copy == dense);
+    copy.reset();
+    assert(copy.none() && !copy.word(63));
+    Queues::add_dependency(copy, 19);
+    assert(copy != dense && std::popcount(copy.summary) == 1);
+    Queues::Subscription subscription;
+    queues->update_subscription(subscription, dense);
+    queues->update_subscription(subscription, copy);
+    const auto before = queues->snapshot();
+    queues->note_enqueue(20);
+    assert(!queues->dirty_since(subscription, before));
+    queues->note_enqueue(19);
+    assert(queues->dirty_since(subscription, before) && queues->latest(copy) == queues->snapshot());
+    mask = copy;
+    assert(mask == copy);
+    mask.merge(dense);
+    assert(mask == dense);
+    queues->update_subscription(subscription, {});
+    assert(subscription.mask.none());
+}
+
+static void check_handoff(CompatibilityKernel& kernel)
+{
+    using namespace xnu::ipc;
+    auto& state = *kernel.shared_state_;
+    const auto pid = kernel.process().pid;
+    const auto port = state.allocate_mach_object();
+    const auto set = state.allocate_mach_object();
+    assert(state.mach_port_objects.create(port, pid));
+    assert(state.mach_namespaces.allocate(pid, port, type_mask(Right::Receive)));
+    assert(state.create_mach_port_set_locked(set));
+    assert(state.insert_mach_port_set_member_locked(set, port));
+    auto& waiters = state.mach_receive_waiters;
+    PendingMachReceive receive {};
+    receive.receive_object = port;
+    for (unsigned i : { 2U, 1U, 3U }) {
+        receive.wait_queue_sequence = i;
+        receive.processor = i;
+        waiters.wait(pid, receive);
+    }
+    assert(waiters.first(port) == waiters.find(1));
+    waiters.cancel(pid, 1, [](auto&) { assert(false); });
+    assert(waiters.first(port) == waiters.find(2));
+    const auto sender = state.mach_send_waiters.wait({}, pid, 4, port, {});
+    const auto before = state.mach_queue_generation.snapshot(set);
+    const auto receiver = state.enqueue_mach_message_locked(port, {});
+    assert(receiver && receiver->thread == 2 && waiters.first(port) == waiters.find(3));
+    assert(!state.mach_queues.contains(port) && !state.mach_port_set_preposts.contains(set));
+    assert(before == state.mach_queue_generation.snapshot(set));
+    assert(state.mach_send_waiters.reserved(port) == 1);
+    state.mach_send_waiters.retire(sender);
+    waiters.retire(2);
+    waiters.retire(3);
+    assert(waiters.empty());
+    MachNamespaceTable table;
+    for (unsigned task = 1; task <= 128; ++task)
+        table.create_task(task);
+    assert(table.install(2, 11, port, type_mask(Right::Send)));
+    assert(table.install(3, 12, port, type_mask(Right::SendOnce)));
+    assert(table.install(2, 13, port, type_mask(Right::SendOnce)));
+    assert(table.install(4, 14, port, type_mask(Right::Send)));
+    table.destroy_task(4);
+    assert(table.mark_object_dead(port).size() == 3);
+    assert(table.type(2, 11) == type_mask(Right::DeadName));
+    assert(table.type(3, 12) == type_mask(Right::DeadName));
+    assert(table.type(2, 13) == type_mask(Right::DeadName));
+    assert(!table.has_send_rights(port) && table.mark_object_dead(port).empty());
+}
+
+static void check_poll_guards(CompatibilityKernel& kernel, Cpu& cpu)
+{
+    using namespace darwin::kqueue;
+    auto& state = *kernel.shared_state_;
+    const auto pid = kernel.process().pid;
+    constexpr unsigned fd = 79;
+    auto& notes = kernel.kqueues_[fd];
+    KeventValue change { pid, filter_process, event_add, process_note_exec };
+    assert(!kernel.apply_kevent_change(fd, change));
+    assert(!kernel.kevent_source_state(notes.front())->ready);
+    const auto stamp = notes.front().inactive_process_generation;
+    assert(stamp && !kernel.apply_kevent_change(fd, change));
+    assert(notes.front().inactive_process_generation == stamp);
+    {
+        std::lock_guard lock { state.mach_mutex };
+        assert(!kernel.kevent_source_state(notes.front())->ready);
+    }
+    change.filter_flags |= process_note_exit;
+    assert(!kernel.apply_kevent_change(fd, change) && !notes.front().inactive_process_generation);
+    assert(!kernel.kevent_source_state(notes.front())->ready);
+    kernel.set_process_image("/test");
+    assert(kernel.kevent_source_state(notes.front())->filter_flags == process_note_exec);
+    auto& process = state.process_kevent_states[pid];
+    notes.front().process_exec_generation = process.exec_generation;
+    assert(!kernel.kevent_source_state(notes.front())->ready);
+    ++process.exit_generation;
+    state.note_process_event_transition();
+    assert(kernel.kevent_source_state(notes.front())->filter_flags == process_note_exit);
+    notes.clear();
+    for (unsigned id : { 1U, 2U })
+        assert(!kernel.apply_kevent_change(fd, { id, filter_timer, event_add, 0, 5000 }));
+    unsigned samples = 0;
+    const auto now = state.clock.now();
+    state.clock.set_counter_source([&] { ++samples; return now; });
+    assert(kernel.collect_ready_kevents(0, fd, 0, 0, WireFormat::Legacy32) == 0);
+    assert(samples == 1);
+    state.microstackshots.enable(false);
+    assert(kernel.can_continue_thread(cpu) && samples == 1);
+    const auto shared = kernel.shared_timer_deadline_snapshot();
+    cpu.registers()[12] = 20;
+    kernel.dispatch(cpu, 0x80);
+    assert(kernel.shared_timer_deadline_snapshot().generation == shared.generation);
+    state.clock.set_counter_source({});
+    kernel.kqueues_.erase(fd);
+    VirtualClock clock;
+    const auto verified = clock.sample_host_ns();
+    clock.advance_to(verified + 1000000000);
+    assert(clock.last_verified_host_ns() == verified && clock.last_sampled_now() > verified);
+    std::vector<std::uint32_t> buckets;
+    WorkqueueQosProbe probe(buckets);
+    probe.add_bucket(0x100);
+    probe.add_bucket(0x200);
+    assert(probe.record_ready(0) && probe.needs_redrive());
+    WorkqueueQosProbe single(buckets);
+    single.add_bucket(0x100);
+    assert(single.record_ready(0) && !single.needs_redrive());
+    auto& pthreads = kernel.pthread_runtime_;
+    assert(pthreads.register_process({}) && pthreads.open_workqueue(1, 4));
+    assert(pthreads.add_worker({ .processor = 9 }));
+    kernel.set_thread_scheduling_state_query([](auto, auto) { return XnuThreadState::Waiting; });
+    const auto generation = kernel.workqueue_observation_generation_;
+    kernel.notify_thread_blocked(9);
+    assert(generation == kernel.workqueue_observation_generation_);
+    kernel.set_thread_scheduling_state_query({});
+    pthreads.prepare_exec();
+}
+
+static void check_socket_stamps(CompatibilityKernel& kernel, Cpu& cpu)
+{
+    using namespace darwin::kqueue;
+    const auto socket = HostSocket::create(HostNetworkPolicy::Loopback, 2, 1, 0).socket;
+    const auto fd = kernel.install_host_socket(socket).value();
+    constexpr unsigned queue = 80, slot = 5;
+    kernel.kqueues_[queue].push_back({ .ident = fd, .filter = filter_read });
+    kernel.pending_kevents_[slot].queue_fd = queue;
+    kernel.refresh_host_socket_watches(slot);
+    const auto stamp = kernel.socket_watch_stamps_.at(slot);
+    const auto subscription = kernel.host_socket_watches_.at(slot).front().subscription;
+    kernel.refresh_host_socket_watches(slot);
+    assert(kernel.host_socket_watches_.at(slot).front().subscription == subscription);
+    cpu.registers()[0] = fd;
+    cpu.registers()[1] = 42;
+    kernel.dispatch_bsd_descriptor_memory(cpu, darwin::syscall::duplicate_to);
+    assert(kernel.host_sockets_.at(42) == socket);
+    kernel.refresh_host_socket_watches(slot);
+    assert(kernel.socket_watch_stamps_.at(slot).sockets > stamp.sockets);
+    assert(kernel.release_file_descriptor(42) && kernel.release_file_descriptor(fd));
+    kernel.refresh_host_socket_watches(slot);
+    assert(!kernel.host_socket_watches_.contains(slot));
+    kernel.pending_kevents_.erase(slot);
+    kernel.kqueues_.erase(queue);
+}
+
+static void check_admission(Output& output)
+{
+    using namespace runtime_detail;
+    RuntimeIndex index;
+    Runtime leader, peer;
+    const auto initialize = [&](Runtime& runtime, std::uint32_t pid) {
+        runtime.memory = std::make_unique<AddressSpace>();
+        runtime.kernel = std::make_unique<CompatibilityKernel>(*runtime.memory, output,
+            std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
+            LockdownCapabilities {}, std::nullopt, nullptr,
+            UserlandHleRegistry::RoutinePolicy::PreferFirmware);
+        runtime.kernel->process_.pid = pid;
+        index.insert(runtime);
+    };
+    initialize(leader, 11);
+    initialize(peer, 12);
+    GuestExecutionCoordinator coordinator(1);
+    const auto count = [&](bool interactive) {
+        NativeProcessRuntime native(output, 2, false, 2);
+        XnuScheduler scheduler(1000, 100, 2);
+        for (auto pid : { 11U, 12U })
+            for (auto slot : { 0U, 1U })
+                assert(scheduler.register_thread({ pid, slot }));
+        GuestDispatchPolicy policy;
+        std::optional<XnuThreadId> handoff { XnuThreadId { 11, 0 } };
+        std::vector<XnuScheduledSlice> batch;
+        native.admit(scheduler, coordinator, handoff, policy, {}, index, batch, interactive);
+        if (batch.size() == 2)
+            assert(batch.back().thread.process == 12);
+        return batch.size();
+    };
+    assert(count(false) == 2);
+    assert(count(true) == 1);
+    leader.reported_native_runner = peer.reported_native_runner = true;
+    assert(count(false) == 1);
+    // The leader has a runnable sibling without compute credit. Fall back
+    // to another VM even though it also has multiple runnable threads,
+    // while keeping interactive UI windows barrier-free.
+    leader.native_compute_credits[0] = peer.native_compute_credits[0] = 1;
+    assert(count(false) == 2);
+    assert(count(true) == 1);
+    peer.memory->native_has_writable_aliases_.store(true);
+    assert(count(false) == 1);
+    peer.memory->native_has_writable_aliases_.store(false);
+    leader.memory->native_has_writable_aliases_.store(true);
+    assert(count(false) == 1);
+}
+
+static void check_panel_preference()
+{
+    using namespace std::chrono;
+    CompatibilityKernel::DisplayVSyncSchedulingSnapshot panel;
+    const auto now = steady_clock::now();
+    panel.queued_at = now - milliseconds { 11 };
+    panel.callback_pending = true;
+    panel.callback = 3;
+    panel.dependency = 4;
+    panel.preceding_receiver = 2;
+    const auto choose = [&](std::optional<std::size_t> selected = {}) {
+        runtime_detail::NativeProcessRuntime::prefer_panel(panel, 1, now,
+            [&](std::uint32_t, std::optional<std::size_t> slot) {
+                if (!selected)
+                    selected = slot;
+            });
+        return selected;
+    };
+    assert(choose(8) == 8); // Client already selected on the shared edge.
+    assert(choose() == 2);
+    panel.preceding_receiver.reset();
+    assert(choose() == 3);
+    panel.callback_pending = false;
+    assert(choose() == 4);
+    panel.queued_at = now - milliseconds { 12 };
+    assert(!choose());
+    auto& frame = panel.inflight.emplace_back();
+    frame.started = now;
+    frame.processor = 5;
+    assert(choose() == 5);
+}
+
+static void check_compute_credits()
+{
+    using Native = runtime_detail::NativeProcessRuntime;
+    assert(Native::compute_credit(0, true, 0, 0) == 2);
+    assert(Native::compute_credit(0, false, 1'500'000, 0, false) == 1);
+    assert(Native::compute_credit(0, false, 1'500'000, 0, true) == 0);
+    assert(Native::compute_credit(2, false, 500'000, 1, false) == 0);
+    assert(Native::compute_credit(2, false, 0, 0, true) == 1);
+    assert(Native::compute_credit(0, false, 0, 1, false) == 0);
 }
 
 int main()
 {
+    check_compute_credits();
+    check_panel_preference();
     check_native_owner();
     check_runnable_indices();
     check_native_ui_fairness();
@@ -485,12 +761,16 @@ int main()
     using Policy = UserlandHleRegistry::RoutinePolicy;
     std::ostringstream log;
     Output output(log);
+    check_admission(output);
     auto memory = std::make_unique<AddressSpace>();
     Dynarmic::ExclusiveMonitor monitor { 1 };
     Cpu cpu(0, *memory, monitor);
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
+    check_poll_guards(*kernel, cpu);
+    check_socket_stamps(*kernel, cpu);
+    check_handoff(*kernel);
     check_namespace_cache(*kernel);
     check_descriptor_interest(*kernel);
     check_reservation(output, *kernel);

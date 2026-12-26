@@ -26,6 +26,7 @@ static unsigned calls;
 static bool fail;
 #define CALL(n, a, b, c) (++calls, fail ? -1 : syscall(n, a, b, c))
 #include "../src/execution/native_a32/runner/transfer.h"
+#include "../src/execution/native_a32/runner/thread_traps.h"
 #define LOAD_WORD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
 #define MATCH(value, yes, no) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (value), (yes), (no))
 #define ACCEPT BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -142,8 +143,47 @@ static void serve_exchange(void)
     }
 }
 
+static uint32_t *mask_output;
+static bool writable_mask(uint32_t address)
+{
+    return address == (uintptr_t)mask_output;
+}
+
+static void check_thread_traps(void)
+{
+    IlemuKernelView view = {0};
+    uint32_t result = 99;
+    assert(!ilemu_thread_trap(&view, 180, false, 0, 0, writable_mask, &result));
+    assert(!ilemu_thread_trap(&view, 372, false, 0, 0, writable_mask, &result));
+    assert(!ilemu_thread_trap(&view, 48, false, 0, 0, writable_mask, &result));
+    view.kdebug_disabled = view.has_signal_mask = 1;
+    view.thread_self_id = 123;
+    view.signal_mask = 0x12345678;
+    assert(ilemu_thread_trap(&view, 180, true, 0, 0, writable_mask, &result) && result == 22);
+    assert(ilemu_thread_trap(&view, 372, false, 0, 0, writable_mask, &result) && result == 123);
+    assert(!ilemu_thread_trap(&view, 372, true, 0, 0, writable_mask, &result));
+    for (unsigned n = 27; n <= 29; ++n)
+        assert(!ilemu_thread_trap(&view, 0U - n, false, 0, 0, writable_mask, &result));
+    mask_output = mmap((void *)0x31000000, 4096, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(mask_output != MAP_FAILED && (uintptr_t)mask_output <= UINT32_MAX);
+    const uint32_t address = (uint32_t)(uintptr_t)mask_output;
+    for (unsigned n = 48; n <= 329; n += 281) {
+        *mask_output = 0;
+        assert(!ilemu_thread_trap(&view, n, false, 1, address, writable_mask, &result));
+        assert(!ilemu_thread_trap(&view, n, true, 0, address, writable_mask, &result));
+        assert(!ilemu_thread_trap(&view, n, false, 0, address + 1, writable_mask, &result));
+        assert(ilemu_thread_trap(&view, n, false, 0, 0, writable_mask, &result));
+        assert(!*mask_output && !result);
+        assert(ilemu_thread_trap(&view, n, false, 0, address, writable_mask, &result));
+        assert(*mask_output == view.signal_mask && !result);
+    }
+    assert(!munmap(mask_output, 4096));
+}
+
 int main(void)
 {
+    check_thread_traps();
     if (getenv(ILEMU_A32_EXCHANGE_ENV))
         serve_exchange();
     IlemuA32FrameSlot slot = { 0 };

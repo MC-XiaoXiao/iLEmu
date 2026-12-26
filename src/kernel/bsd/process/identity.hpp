@@ -11,7 +11,7 @@ namespace ilemu::kernel_bsd {
 inline IlemuKernelView identity_view(const ProcessContext& task)
 {
     return { task.pid, task.uid, task.effective_uid, task.gid, task.effective_gid,
-        0, UINT64_MAX, 0 };
+        0, UINT64_MAX, 0, 0, 0, 0, 1 };
 }
 
 } // namespace ilemu::kernel_bsd

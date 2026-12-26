@@ -28,6 +28,10 @@ public:
     {
         return handle_ ? handle_->io_object_id : 0;
     }
+    std::uint64_t revision() const noexcept
+    {
+        return handle_ ? handle_->revision.load(std::memory_order_acquire) : 0;
+    }
     void acknowledge(std::uint32_t flags) const;
 
 private:

@@ -3,7 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 #include <cstdint>
-#include <map>
+#include <unordered_map>
+#include <algorithm>
+#include <boost/container/small_vector.hpp>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -29,9 +31,12 @@ public:
     {
         auto [it, inserted] = tickets_.try_emplace(
             receive.wait_queue_sequence, Ticket { task, receive });
-        if (inserted)
-            waiting_[*receive.receive_object].emplace(
-                receive.wait_queue_sequence, &it->second);
+        if (inserted) {
+            auto& fifo = waiting_[*receive.receive_object];
+            const auto pos = std::lower_bound(fifo.begin(), fifo.end(), receive.wait_queue_sequence,
+                [](const Ticket* item, auto sequence) { return item->receive.wait_queue_sequence < sequence; });
+            fifo.insert(pos, &it->second);
+        }
     }
     Ticket* find(std::uint64_t sequence)
     {
@@ -41,7 +46,7 @@ public:
     Ticket* first(std::uint32_t object)
     {
         const auto it = waiting_.find(object);
-        return it == waiting_.end() ? nullptr : it->second.begin()->second;
+        return it == waiting_.end() ? nullptr : it->second.front();
     }
     bool empty() const { return waiting_.empty(); }
     void complete(Ticket& ticket, State state)
@@ -85,11 +90,13 @@ private:
         const auto it = waiting_.find(*ticket.receive.receive_object);
         if (it == waiting_.end())
             return;
-        it->second.erase(ticket.receive.wait_queue_sequence);
+        auto& fifo = it->second;
+        if (const auto pos = std::find(fifo.begin(), fifo.end(), &ticket); pos != fifo.end())
+            fifo.erase(pos);
         if (it->second.empty())
             waiting_.erase(it);
     }
-    std::map<std::uint64_t, Ticket> tickets_;
-    std::map<std::uint32_t, std::map<std::uint64_t, Ticket*>> waiting_;
+    std::unordered_map<std::uint64_t, Ticket> tickets_;
+    std::unordered_map<std::uint32_t, boost::container::small_vector<Ticket*, 2>> waiting_;
 };
 } // namespace ilemu

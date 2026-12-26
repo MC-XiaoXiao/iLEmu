@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <dirent.h>
 #include <memory>
+#include <mutex>
 #include <sched.h>
+#include <stdlib.h>
 
 namespace ilemu::execution::native_a32 {
 
@@ -31,6 +34,11 @@ public:
         scope->mode_ = mode;
         if (mode != ControlMode::Headless)
             scope->select_cpus(allowed);
+        if (CPU_COUNT(&scope->preferred_)) {
+            std::lock_guard lock(helper_mutex_);
+            helper_mask_ = scope->preferred_;
+            has_helper_mask_ = true;
+        }
         active_ = scope.get();
         return scope;
     }
@@ -38,13 +46,56 @@ public:
     ~ExchangeScope() override
     {
         if (active_ == this) {
-            if (CPU_COUNT(&preferred_))
+            if (CPU_COUNT(&preferred_)) {
+                {
+                    std::lock_guard lock(helper_mutex_);
+                    has_helper_mask_ = false;
+                }
                 sched_setaffinity(0, sizeof(original_), &original_);
+            }
             active_ = nullptr;
         }
     }
 
     static ExchangeScope* current() noexcept { return active_; }
+
+    template<class Spawn>
+    static int spawn_helper_runner(Spawn spawn)
+    {
+        if (const auto* scope = current())
+            return scope->spawn_runner(spawn);
+        cpu_set_t mask {};
+        {
+            std::lock_guard lock(helper_mutex_);
+            if (!has_helper_mask_)
+                return spawn();
+            mask = helper_mask_;
+        }
+        cpu_set_t saved {};
+        const bool had_saved = sched_getaffinity(0, sizeof(saved), &saved) == 0;
+        if (sched_setaffinity(0, sizeof(mask), &mask) != 0)
+            return spawn();
+        const int result = spawn();
+        if (had_saved)
+            sched_setaffinity(0, sizeof(saved), &saved);
+        return result;
+    }
+
+    static void place_helper_runner(pid_t pid) noexcept
+    {
+        if (const auto* scope = current()) {
+            scope->place_runner(pid);
+            return;
+        }
+        cpu_set_t mask {};
+        {
+            std::lock_guard lock(helper_mutex_);
+            if (!has_helper_mask_)
+                return;
+            mask = helper_mask_;
+        }
+        apply_mask_to_process(pid, mask);
+    }
 
     // A cold runner and its worker manager inherit the spawning thread's
     // affinity. Give them the helper mask before either can start.
@@ -60,12 +111,9 @@ public:
 
     void place_runner(pid_t pid) const noexcept
     {
-        cpu_set_t allowed {};
-        if (!CPU_COUNT(&preferred_) || sched_getaffinity(pid, sizeof(allowed), &allowed))
+        if (!CPU_COUNT(&preferred_))
             return;
-        CPU_AND(&allowed, &allowed, &preferred_);
-        if (CPU_COUNT(&allowed) >= 2)
-            sched_setaffinity(pid, sizeof(allowed), &allowed);
+        apply_mask_to_process(pid, preferred_);
     }
 
     // Displaced runners park independently. Keep their shared offers open.
@@ -140,12 +188,38 @@ private:
         preferred_ = fast;
     }
 
+    static void apply_mask_to_process(pid_t pid, const cpu_set_t& preferred) noexcept
+    {
+        cpu_set_t allowed {};
+        if (sched_getaffinity(pid, sizeof(allowed), &allowed))
+            return;
+        CPU_AND(&allowed, &allowed, &preferred);
+        if (CPU_COUNT(&allowed) < 2)
+            return;
+        sched_setaffinity(pid, sizeof(allowed), &allowed);
+        // Move runner worker threads that started before ExchangeScope::enter() too.
+        char path[48];
+        std::snprintf(path, sizeof(path), "/proc/%d/task", static_cast<int>(pid));
+        if (auto* dir = opendir(path)) {
+            while (const auto* entry = readdir(dir)) {
+                char* end = nullptr;
+                const long tid = strtol(entry->d_name, &end, 10);
+                if (end && *end == '\0' && tid > 0 && static_cast<pid_t>(tid) != pid)
+                    sched_setaffinity(static_cast<pid_t>(tid), sizeof(allowed), &allowed);
+            }
+            closedir(dir);
+        }
+    }
+
     bool split_ {}, shared_fast_ {};
     unsigned exchanges_ {};
     cpu_set_t original_ {}, preferred_ {}, owner_ {};
 
     ControlMode mode_ = ControlMode::Interactive;
     static inline thread_local ExchangeScope* active_ = nullptr;
+    static inline std::mutex helper_mutex_;
+    static inline cpu_set_t helper_mask_ {};
+    static inline bool has_helper_mask_ = false;
 };
 
 } // namespace ilemu::execution::native_a32

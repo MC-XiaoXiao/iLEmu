@@ -394,6 +394,8 @@ public:
                 --object->second.store_references;
                 return;
             }
+            if (object->first == SurfaceStore::default_scanout_id)
+                registry_->default_scanout_producer_pid_ = 0;
             registry_->objects.erase(object);
         }
     }
@@ -428,6 +430,8 @@ void SurfaceStore::reset()
             if (object->second.store_references > 1) {
                 --object->second.store_references;
             } else {
+                if (object->first == SurfaceStore::default_scanout_id)
+                    registry->default_scanout_producer_pid_ = 0;
                 registry->objects.erase(object);
             }
         }
@@ -566,6 +570,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         object.flush_shared = !backing.provenance.non_global ||
                               backing.provenance.client_memory;
         registry->objects.emplace(backing.id, std::move(object));
+        if (backing.id == default_scanout_id && !backing.provenance.non_global)
+            registry->default_scanout_producer_pid_ = backing.provenance.producer_process_id;
         if (registry->next_identifier <= backing.id)
             registry->next_identifier = backing.id + 1U;
         backings_.insert_or_assign(backing.id, std::move(backing));
@@ -729,6 +735,8 @@ void SurfaceStore::release(std::uint32_t id)
         if (object->second.store_references > 1) {
             --object->second.store_references;
         } else {
+            if (object->first == SurfaceStore::default_scanout_id)
+                registry->default_scanout_producer_pid_ = 0;
             registry->objects.erase(object);
         }
     }

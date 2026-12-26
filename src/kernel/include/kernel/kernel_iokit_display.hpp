@@ -25,7 +25,7 @@ namespace kernel_iokit::display {
     struct MethodResult {
         std::uint32_t return_code { };
         std::vector<std::uint64_t> scalar_output;
-        std::vector<std::byte> inband_output;
+        std::vector<std::byte> inband_output { };
     };
 
     [[nodiscard]] std::optional<MethodResult> dispatch_frame_info_method(

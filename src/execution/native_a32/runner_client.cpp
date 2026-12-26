@@ -520,8 +520,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     pid_t child = -1;
     const auto launch = [&] { return spawn.launch(child, executable.c_str(), args, environment); };
 #if defined(__ANDROID__)
-    const auto* scope = ExchangeScope::current();
-    error = scope ? scope->spawn_runner(launch) : launch();
+    error = ExchangeScope::spawn_helper_runner(launch);
 #else
     error = launch();
 #endif
@@ -555,6 +554,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
+        thread_view_supported_ = (greeting.extensions & ILEMU_A32_EXT_THREAD_VIEW) != 0;
         kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
         timeofday_copyout_supported_ =
             (greeting.extensions & ILEMU_A32_EXT_TIMEOFDAY_COPYOUT) != 0;
@@ -1066,8 +1066,13 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
             snapshot.register_timeofday = ILEMU_TIMEOFDAY_HOST;
         if (!svc_clock_supported_)
             snapshot.boot_host_ns = UINT64_MAX;
+        if (slot != 0)
+            seen_multiple_slots_ = true;
+        if (seen_multiple_slots_)
+            snapshot.thread_self_id = 0;
         if (!kernel_view_ || std::memcmp(&*kernel_view_, &snapshot, sizeof(snapshot))) {
-            command(ILEMU_A32_SET_KERNEL_VIEW, bytes_of(snapshot), {}, {});
+            const auto length = thread_view_supported_ ? sizeof(snapshot) : offsetof(IlemuKernelView, thread_self_id);
+            command(ILEMU_A32_SET_KERNEL_VIEW, bytes_of(snapshot).first(length), {}, {});
             kernel_view_ = snapshot;
         }
         run_slot_flags_ |= ILEMU_A32_KERNEL_ENTRY;
@@ -1093,10 +1098,15 @@ void RunnerClient::prepare_run_exchange()
 #if defined(__ANDROID__)
     if (auto* scope = ExchangeScope::current())
         scope->place_runner(pid_);
-    else
-#endif
+    else {
+        if (!reply_futex_)
+            return;
+        ExchangeScope::place_helper_runner(pid_);
+    }
+#else
     if (!reply_futex_)
         return;
+#endif
     command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
     exchange_active_ = true;
 }

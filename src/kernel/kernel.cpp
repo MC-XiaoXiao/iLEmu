@@ -1169,8 +1169,7 @@ void CompatibilityKernel::publish_ringer_switch_change(bool active)
 
 bool CompatibilityKernel::display_powered_on() const
 {
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return shared_state_->requested_display_power_state.value_or(1U) != 0;
+    return shared_state_->display_powered_on_atomic.load(std::memory_order_acquire);
 }
 
 std::uint8_t CompatibilityKernel::display_backlight_level() const
@@ -1276,6 +1275,9 @@ bool CompatibilityKernel::owns_display_scanout() const
 
 std::optional<std::uint32_t> CompatibilityKernel::display_scanout_producer() const
 {
+    static_assert(SurfaceStore::default_scanout_id == iokit_abi::mobile_framebuffer_default_surface_id);
+    if (const auto pid = surface_store_->default_scanout_producer())
+        return pid;
     const auto backing = surface_store_->shared_mapping(
         iokit_abi::mobile_framebuffer_default_surface_id);
     if (!backing)
@@ -1403,6 +1405,8 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_host_writes_.clear();
     pending_host_readiness_.clear();
     host_socket_watches_.clear();
+    socket_watch_stamps_.clear();
+    workqueue_socket_watch_stamp_ = {};
     closed_host_socket_waits_.clear();
     pending_file_renames_.clear();
     pending_filesystem_dispatches_.clear();
@@ -1716,6 +1720,7 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         record.incarnation = shared_state_->next_process_incarnation++;
         if (record.incarnation == 0U)
             record.incarnation = shared_state_->next_process_incarnation++;
+        userland_hle_.set_process_incarnation(record.incarnation);
         record.pid_suspended = false;
         record.signal_stopped = false;
         record.child_wait_status = { };
@@ -1809,10 +1814,9 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         ++events.exec_generation;
         if (events.exec_generation == 0U)
             events.exec_generation = 1U;
-    }
-    if (poll_gate_.attached())
         shared_state_->note_process_event_transition();
-    else
+    }
+    if (!poll_gate_.attached())
         shared_state_->note_io_event_transition();
 }
 
@@ -1980,6 +1984,7 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
         }
         if (transfer.host_socket) {
             host_sockets_[*fd] = transfer.host_socket;
+            ++host_sockets_generation_;
         }
         if (transfer.kernel_control_endpoint) {
             kernel_control_endpoints_[*fd] = transfer.kernel_control_endpoint;
@@ -3212,34 +3217,35 @@ bool CompatibilityKernel::has_pending_event_locked(
 {
     return userland_hle_.pending_call(processor) ||
            exception_delivery_.waiting(processor) ||
-           pending_mach_sends_.contains(processor) ||
            pending_mach_receives_.contains(processor) ||
-           pending_record_locks_.contains(processor) ||
-           pending_flocks_.contains(processor) ||
-           pending_host_readiness_.contains(processor) ||
-           pending_host_connects_.contains(processor) ||
-           pending_host_accepts_.contains(processor) ||
-           pending_host_writes_.contains(processor) ||
-           pending_file_ios_.contains(processor) ||
-           pending_aio_suspends_.contains(processor) ||
-           pending_file_renames_.contains(processor) ||
-           pending_filesystem_dispatches_.contains(processor) ||
-           pending_file_mappings_.contains(processor) ||
-           pending_file_page_faults_.contains(processor) ||
-           pending_process_images_.contains(processor) ||
-           pending_baseband_writes_.contains(processor) ||
-           pending_unix_accepts_.contains(processor) ||
-           pending_semaphore_waits_.contains(processor) ||
-           pending_psynch_waits_.contains(processor) ||
-           pending_ulock_waits_.contains(processor) ||
-           pending_signal_suspends_.contains(processor) ||
-           pending_signal_waits_.contains(processor) ||
-           pending_timers_.contains(processor) ||
-           pending_selects_.contains(processor) ||
-           pending_polls_.contains(processor) ||
-           pending_socket_reads_.contains(processor) ||
-           pending_recvmsgs_.contains(processor) ||
-           pending_kevents_.contains(processor);
+           (non_empty_wait_maps_ && (
+               pending_mach_sends_.contains(processor) ||
+               pending_record_locks_.contains(processor) ||
+               pending_flocks_.contains(processor) ||
+               pending_host_readiness_.contains(processor) ||
+               pending_host_connects_.contains(processor) ||
+               pending_host_accepts_.contains(processor) ||
+               pending_host_writes_.contains(processor) ||
+               pending_file_ios_.contains(processor) ||
+               pending_aio_suspends_.contains(processor) ||
+               pending_file_renames_.contains(processor) ||
+               pending_filesystem_dispatches_.contains(processor) ||
+               pending_file_mappings_.contains(processor) ||
+               pending_file_page_faults_.contains(processor) ||
+               pending_process_images_.contains(processor) ||
+               pending_baseband_writes_.contains(processor) ||
+               pending_unix_accepts_.contains(processor) ||
+               pending_semaphore_waits_.contains(processor) ||
+               pending_psynch_waits_.contains(processor) ||
+               pending_ulock_waits_.contains(processor) ||
+               pending_signal_suspends_.contains(processor) ||
+               pending_signal_waits_.contains(processor) ||
+               pending_timers_.contains(processor) ||
+               pending_selects_.contains(processor) ||
+               pending_polls_.contains(processor) ||
+               pending_socket_reads_.contains(processor) ||
+               pending_recvmsgs_.contains(processor) ||
+               pending_kevents_.contains(processor)));
 }
 
 void CompatibilityKernel::refresh_pending_event_processor_locked(
@@ -3266,6 +3272,8 @@ void CompatibilityKernel::refresh_pending_event_processor_locked(
     else
         pending_event_processors_.erase(processor);
     ++pending_event_topology_generation_;
+    local_timer_deadline_cache_valid_ = false;
+    ++local_timer_deadline_generation_;
     if (pending || !retiring_candidate)
         invalidate_event_poll();
 }
@@ -3480,6 +3488,7 @@ void CompatibilityKernel::note_local_io_event_transition_locked(bool descriptors
 {
     ++local_io_event_generation_;
     if (descriptors_changed) {
+        note_timer_deadline_transition(false);
         ++workqueue_observation_generation_;
         ++host_poll_descriptor_generation_;
     }
@@ -4800,7 +4809,6 @@ void CompatibilityKernel::note_timer_deadline_transition(bool poll) noexcept
     if (poll)
         invalidate_event_poll();
     local_timer_deadline_cache_valid_ = false;
-    shared_state_->note_kernel_event_transition();
 }
 
 void CompatibilityKernel::note_local_device_timer_transition() noexcept
@@ -4962,8 +4970,8 @@ CompatibilityKernel::shared_timer_deadline_snapshot() const
 std::optional<std::uint64_t>
 CompatibilityKernel::next_display_vsync_deadline() const
 {
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return kernel_iokit::display::next_vsync_deadline_locked(*shared_state_);
+    const auto deadline = shared_state_->next_display_vsync_deadline_ns.load(std::memory_order_acquire);
+    return deadline == UINT64_MAX ? std::nullopt : std::optional { deadline };
 }
 
 void CompatibilityKernel::set_panel_cadence(
@@ -5361,6 +5369,7 @@ void CompatibilityKernel::inherit_process_state(
     bluetooth_reset_open_descriptions_ = parent.bluetooth_reset_open_descriptions_;
     bpf_descriptors_ = parent.bpf_descriptors_;
     host_sockets_ = parent.host_sockets_;
+    ++host_sockets_generation_;
     virtual_udp_sockets_ = parent.virtual_udp_sockets_;
     isolated_stream_sockets_ = parent.isolated_stream_sockets_;
     kernel_control_endpoints_ = parent.kernel_control_endpoints_;
@@ -5450,6 +5459,7 @@ void CompatibilityKernel::inherit_process_state(
         child_record.incarnation = shared_state_->next_process_incarnation++;
     if (child_record.command.empty())
         child_record.command = "unknown";
+    userland_hle_.set_process_incarnation(child_record.incarnation);
     shared_state_->processes[child_pid] = std::move(child_record);
     if (parent.poll_gate_.attached())
         shared_state_->note_process_event_transition();
@@ -5471,8 +5481,9 @@ bool CompatibilityKernel::can_continue_thread(const Cpu& cpu) const
     return !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
         pending_thread_aborts_.empty() && !shared_state_->file_io.owns(process_.pid) &&
         !userland_hle_.has_deferred_guest_calls() &&
-        !shared_state_->microstackshots.sample_due_within(
-            shared_state_->clock.now(), watchdog.count());
+        (!shared_state_->microstackshots.sample_due_within(
+             shared_state_->clock.last_sampled_now(), 2 * watchdog.count()) ||
+            !shared_state_->microstackshots.sample_due_within(shared_state_->clock.now(), watchdog.count()));
 }
 
 // Called on the owner before releasing the execution lanes, or under
@@ -5486,14 +5497,28 @@ void CompatibilityKernel::prepare_thread_entry(const Cpu& cpu,
         !can_continue_thread(cpu))
         return;
     auto& view = entry.view.emplace(kernel_bsd::identity_view(process_));
+    const auto& routes = shared_state_->bsd_dispatch_table;
+    view.kdebug_disabled = routes.has_direct_handler(180);
+    if (routes.has_direct_handler(372)) {
+        // Only the owner or the serialized task entry can update this cache.
+        // A concurrent slot mutation publishes its generation after rebinding.
+        const auto slot = cpu.processor_id();
+        auto& identity = thread_identities_[slot % thread_identities_.size()];
+        const auto generation = shared_state_->task_thread_port_objects.thread_objects_generation.load(
+            std::memory_order_acquire);
+        if (identity.generation != generation || identity.task != process_.pid || identity.slot != slot)
+            identity = { generation, slot, process_.pid, thread_object_for_processor(slot).value_or(0) };
+        view.thread_self_id = identity.object;
+    }
+    view.has_signal_mask = routes.has_direct_handler(48) && routes.has_direct_handler(329);
+    view.signal_mask = signal_state_.mask(cpu.processor_id());
     // A clock advanced beyond host time must keep its monotonic floor.
     // Only cache the translation once the host has caught up with it.
     const auto origin = shared_state_->clock.counter_origin();
     if (!origin || origin->host_ns < origin->value_ns)
         return;
-    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (now < 0 || origin->host_ns > static_cast<std::uint64_t>(now))
+    if (origin->host_ns > shared_state_->clock.last_verified_host_ns() &&
+        origin->host_ns > shared_state_->clock.sample_host_ns())
         return;
     view.boot_host_ns = origin->host_ns - origin->value_ns;
     const auto wall = shared_state_->clock.wall_time_origin();
@@ -5535,8 +5560,9 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
         // A pending callback can replace the syscall, and a previously
         // claimed message need no longer appear in its destination queue.
         if (pending_mach_receives_.contains(cpu.processor_id()) ||
-            hid_event_system_hle_.pending_event_ready(
-                process_.pid, cpu.processor_id(), shared_state_->clock.now()))
+            (hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()) &&
+                hid_event_system_hle_.pending_event_ready(
+                    process_.pid, cpu.processor_id(), shared_state_->clock.now())))
             return false;
         {
             const std::lock_guard lock { shared_state_->mach_mutex };
@@ -5593,21 +5619,15 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         svc_immediate };
     execution::RegisterCallBatch* calls = nullptr;
     std::optional<BsdSyscallContext> bsd_entry;
-    // Guest kernel entries conservatively invalidate timer topology. I/O
-    // readiness has a narrower producer generation so drawing and unrelated
-    // syscalls cannot force every blocked descriptor tree to be rescanned.
-    note_timer_deadline_transition(!poll_gate_.attached());
     TaskEntryLock dispatch_lock { mutex_ };
     auto* entry = execution::KernelEntryScope::current();
     if (entry)
         charge_thread_entry(*entry);
-    const auto sample_time = shared_state_->clock.now();
-    if (shared_state_->microstackshots.claim_sample(sample_time))
-        sample_microstackshot(cpu, sample_time);
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        userland_hle_.set_process_incarnation(
-            shared_state_->processes.at(process_.pid).incarnation);
+    if (shared_state_->microstackshots.sample_due_within(
+            shared_state_->clock.last_sampled_now(), 1'000'000)) {
+        const auto sample_time = shared_state_->clock.now();
+        if (shared_state_->microstackshots.claim_sample(sample_time))
+            sample_microstackshot(cpu, sample_time);
     }
     static_cast<void>(hid_event_system_hle_.prepare_pending_event(
         memory_, cpu, process_.pid, svc_immediate));

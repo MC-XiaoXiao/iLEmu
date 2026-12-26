@@ -272,6 +272,8 @@ private:
     std::uint64_t layout_generation_ = 0;
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
+    bool thread_view_supported_ = false;
+    bool seen_multiple_slots_ = false;
     bool kernel_entry_supported_ = false;
     bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;

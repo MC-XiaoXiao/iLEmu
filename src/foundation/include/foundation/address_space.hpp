@@ -994,6 +994,9 @@ private:
     std::optional<NativeReleaseStore> native_release_store_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
+    bool writable_page_locked(std::uint32_t address) const;
+    void split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all);
+    void update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable);
     std::size_t native_shared_file_mapping_count_ {};
     std::size_t native_shared_page_count_ {};
     void publish_native_aliases_locked() noexcept

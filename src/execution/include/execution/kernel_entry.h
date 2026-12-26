@@ -17,6 +17,8 @@ typedef struct {
     uint32_t register_timeofday; /* IlemuTimeofdayMode */
     uint64_t boot_host_ns;
     uint64_t wall_offset_ns;
+    uint32_t thread_self_id, signal_mask;
+    uint32_t has_signal_mask, kdebug_disabled;
 } IlemuKernelView;
 
 static inline int ilemu_kernel_identity(const IlemuKernelView *view, uint32_t number,

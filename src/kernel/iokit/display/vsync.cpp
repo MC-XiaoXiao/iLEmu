@@ -380,6 +380,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             // registration semantics.
             vsync.callback_sequence = vsync.sequence;
             vsync.swap_sequence = vsync.sequence;
+            state.publish_display_schedule_locked();
         }
         state.mark_foreground_transition_locked(
             vsync.enabled
@@ -416,6 +417,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         state.iokit_display_connections[connection_object]
             .requested_power_state = requested_power_state;
         state.requested_display_power_state = requested_power_state;
+        state.display_powered_on_atomic.store(requested_power_state != 0, std::memory_order_release);
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -525,6 +527,7 @@ std::optional<std::uint32_t> handle_notification_port_request(
         registration.registration_generation =
             ++state.iokit_display_vsync_registration_generation;
         state.iokit_display_vsync[connection_object] = registration;
+        state.publish_display_schedule_locked();
     }
 
     output.write(
@@ -553,6 +556,8 @@ void remove_vsync_deadline_index_locked(
     }
     state.iokit_display_vsync_deadlines.erase(
         { *registration->second.next_deadline, connection_object });
+    state.publish_display_schedule_locked();
+    state.note_kernel_event_transition();
 }
 
 void index_vsync_deadline_locked(
@@ -565,6 +570,8 @@ void index_vsync_deadline_locked(
     }
     state.iokit_display_vsync_deadlines.emplace(
         *registration->second.next_deadline, connection_object);
+    state.publish_display_schedule_locked();
+    state.note_kernel_event_transition();
 }
 
 void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
@@ -665,6 +672,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
         }
         index_vsync_deadline_locked(state, connection_object);
     }
+    state.publish_display_schedule_locked();
     state.note_kernel_event_transition();
 }
 
@@ -684,7 +692,8 @@ void close_connection_locked(
     KernelSharedState& state, std::uint32_t connection_object)
 {
     const auto console_deadline = state.display_console.next_deadline();
-    state.display_console.close(connection_object, state.clock.now());
+    if (state.display_console.contains(connection_object))
+        state.display_console.close(connection_object, state.clock.now());
     if (console_deadline != state.display_console.next_deadline())
         state.note_kernel_event_transition();
     const auto registration = state.iokit_display_vsync.find(connection_object);
@@ -694,7 +703,8 @@ void close_connection_locked(
             registration->second.notification_port, connection_object,
             registration->second.registration_generation);
     }
-    state.iokit_display_vsync.erase(connection_object);
+    if (state.iokit_display_vsync.erase(connection_object))
+        state.publish_display_schedule_locked();
     state.iokit_display_connections.erase(connection_object);
 }
 

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "../protocol.h"
 #include "exclusive_guard.h"
+#include "thread_traps.h"
 #include "read_shadow.h"
 #include "arm/condition.h"
 
@@ -1128,12 +1129,22 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
     if (!(carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY) ||
         // The armed timer bounds this read-only view. The smaller sample
         // mailbox limit applies only to calls that rendezvous with the owner.
-        result->unix_calls + result->fast_traps >= UINT8_MAX ||
+        result->unix_calls == UINT8_MAX || result->fast_traps == UINT8_MAX ||
         !darwin_svc(context))
         return false;
     const uint32_t number = context->arm_ip;
     uint32_t value;
-    if (ilemu_kernel_identity(&kernel_view, number, &value)) {
+    if (ilemu_thread_trap(&kernel_view, number, parallel_run, context->arm_r1,
+            context->arm_r2, writable_clock_pair, &value)) {
+        context->arm_r0 = value;
+        if (number == 180U) {
+            context->arm_cpsr |= 1U << 29;
+            ++result->unix_calls;
+            return true;
+        }
+        if (number == 372U)
+            context->arm_r1 = 0;
+    } else if (ilemu_kernel_identity(&kernel_view, number, &value)) {
         context->arm_r0 = value;
         context->arm_r1 = 0;
     } else if (number == 0U - 3U || (number == 116U && kernel_view.register_timeofday)) {
@@ -2923,7 +2934,7 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
-            (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
+            (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_THREAD_VIEW | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
@@ -2970,8 +2981,10 @@ static _Noreturn void command_loop(struct Carrier *owner)
             handle_run(owner, &header, NULL, NULL, 0);
             break;
         case ILEMU_A32_SET_KERNEL_VIEW:
-            if (header.payload_size != sizeof(kernel_view) ||
-                !read_all(&kernel_view, sizeof(kernel_view)))
+            kernel_view = (IlemuKernelView){0};
+            if ((header.payload_size != sizeof(kernel_view) &&
+                 header.payload_size != offsetof(IlemuKernelView, thread_self_id)) ||
+                !read_all(&kernel_view, header.payload_size))
                 finish(1);
             reply(header.opcode, 0, NULL, 0);
             break;

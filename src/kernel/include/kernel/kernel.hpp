@@ -490,10 +490,8 @@ public:
     }
     [[nodiscard]] std::optional<std::uint32_t> active_client_process_id() const
     {
-        const auto active_scene = scene_coordinator_->active_client_scene();
-        return active_scene ? std::optional<std::uint32_t> { active_scene
-                                  ->client_process_id }
-                            : std::nullopt;
+        const auto pid = scene_coordinator_->active_client_pid();
+        return pid ? std::optional { pid } : std::nullopt;
     }
     [[nodiscard]] std::optional<std::uint32_t> foreground_application_process_id() const
     {
@@ -534,6 +532,15 @@ public:
         std::optional<execution::ClockOrigin> origin = std::nullopt)
     {
         shared_state_->clock.set_counter_source(std::move(source), origin);
+    }
+    [[nodiscard]] std::chrono::steady_clock::time_point sample_host_time() const
+    {
+        return std::chrono::steady_clock::time_point {
+            std::chrono::nanoseconds { shared_state_->clock.sample_host_ns() } };
+    }
+    [[nodiscard]] std::uint64_t last_absolute_time() const
+    {
+        return shared_state_->clock.last_sampled_now();
     }
     [[nodiscard]] std::uint64_t current_absolute_time() const
     {
@@ -1234,6 +1241,14 @@ private:
     using HostSocketRequests = boost::container::flat_map<std::uint32_t,
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
     using VisitedDescriptors = boost::container::flat_set<std::uint32_t>;
+    std::uint64_t host_sockets_generation_ { 1 };
+    std::pair<std::uint64_t, std::uint64_t> workqueue_socket_watch_stamp_ { };
+    struct SocketWatchStamp {
+        std::uint64_t descriptors, sockets;
+        std::uint32_t queue;
+        bool operator==(const SocketWatchStamp&) const = default;
+    };
+    std::unordered_map<std::size_t, SocketWatchStamp> socket_watch_stamps_;
     HostSocketRequests workqueue_socket_requests_;
     VisitedDescriptors workqueue_visited_;
     std::vector<std::uint32_t> workqueue_qos_buckets_;
@@ -1581,6 +1596,12 @@ private:
     std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
     std::map<std::uint32_t, std::vector<KeventRegistration>> kqueues_;
     std::map<std::size_t, std::uint32_t> thread_ports_;
+    struct ThreadIdentity {
+        std::uint64_t generation { };
+        std::size_t slot { };
+        std::uint32_t task { }, object { };
+    };
+    mutable std::array<ThreadIdentity, 8> thread_identities_ { };
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
     std::array<std::array<std::uint32_t, 4>, 32> signal_actions_ { };
@@ -1624,7 +1645,67 @@ private:
         ProcessImageCommit commit;
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
-    std::map<std::size_t, PendingProcessImage> pending_process_images_;
+    std::uint32_t non_empty_wait_maps_ { };
+    // Keep the summary and timer snapshot in sync at the mutation boundary.
+    template<class T>
+    class WaitMap : private std::map<std::size_t, T> {
+        using Map = std::map<std::size_t, T>;
+        CompatibilityKernel& kernel_;
+        std::uint32_t bit_;
+        void changed()
+        {
+            if (empty())
+                kernel_.non_empty_wait_maps_ &= ~bit_;
+            else
+                kernel_.non_empty_wait_maps_ |= bit_;
+            kernel_.local_timer_deadline_cache_valid_ = false;
+            ++kernel_.local_timer_deadline_generation_;
+        }
+    public:
+        WaitMap(CompatibilityKernel& kernel, std::uint32_t bit) : kernel_(kernel), bit_(bit) { }
+        using Map::begin;
+        using Map::end;
+        using Map::empty;
+        using Map::size;
+        using Map::find;
+        bool contains(std::size_t slot) const
+        {
+            return (kernel_.non_empty_wait_maps_ & bit_) && Map::contains(slot);
+        }
+        using Map::at;
+        T& operator[](std::size_t slot)
+        {
+            auto& value = Map::operator[](slot);
+            changed();
+            return value;
+        }
+        template<class... Args> auto emplace(Args&&... args)
+        {
+            auto result = Map::emplace(std::forward<Args>(args)...);
+            changed();
+            return result;
+        }
+        template<class... Args> auto insert_or_assign(Args&&... args)
+        {
+            auto result = Map::insert_or_assign(std::forward<Args>(args)...);
+            changed();
+            return result;
+        }
+        template<class Key> auto erase(Key key)
+        {
+            auto count = size();
+            auto result = Map::erase(key);
+            if (size() != count)
+                changed();
+            return result;
+        }
+        void clear()
+        {
+            Map::clear();
+            changed();
+        }
+    };
+    WaitMap<PendingProcessImage> pending_process_images_ { *this, 1U << 13 };
     ExecHandler exec_handler_;
     SpawnExecHandler spawn_exec_handler_;
     MappedExecutableHandler mapped_executable_handler_;
@@ -1646,15 +1727,17 @@ private:
     std::set<std::size_t> pending_thread_aborts_;
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
-    std::map<std::size_t, PendingMachSend> pending_mach_sends_;
+    WaitMap<PendingMachSend> pending_mach_sends_ { *this, 1U << 0 };
     // The original receive object is immutable through rename and membership
     // changes. Index it even before registration and after ticket completion.
     class PendingMachReceives {
         using Receives = std::map<std::size_t, PendingMachReceive>;
+        CompatibilityKernel& kernel_;
         Receives receives_;
         boost::container::flat_set<std::pair<std::uint32_t, std::size_t>> by_object_;
 
     public:
+        explicit PendingMachReceives(CompatibilityKernel& kernel) : kernel_(kernel) { }
         bool empty() const { return receives_.empty(); }
         std::size_t size() const { return receives_.size(); }
         bool contains(std::size_t slot) const { return receives_.contains(slot); }
@@ -1672,6 +1755,7 @@ private:
         {
             by_object_.clear();
             receives_.clear();
+            kernel_.note_timer_deadline_transition(false);
         }
 
         template <class Visit>
@@ -1681,43 +1765,43 @@ private:
                 it != by_object_.end() && it->first == object; ++it)
                 visit_receive(receives_.at(it->second));
         }
-    } pending_mach_receives_;
+    } pending_mach_receives_ { *this };
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
-    std::map<std::size_t, PendingKevent> pending_kevents_;
-    std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
-    std::map<std::size_t, PendingSocketRead> pending_socket_reads_;
-    std::map<std::size_t, PendingHostConnect> pending_host_connects_;
-    std::map<std::size_t, PendingHostAccept> pending_host_accepts_;
-    std::map<std::size_t, PendingHostWrite> pending_host_writes_;
+    WaitMap<PendingKevent> pending_kevents_ { *this, 1U << 26 };
+    WaitMap<PendingRecvmsg> pending_recvmsgs_ { *this, 1U << 25 };
+    WaitMap<PendingSocketRead> pending_socket_reads_ { *this, 1U << 24 };
+    WaitMap<PendingHostConnect> pending_host_connects_ { *this, 1U << 4 };
+    WaitMap<PendingHostAccept> pending_host_accepts_ { *this, 1U << 5 };
+    WaitMap<PendingHostWrite> pending_host_writes_ { *this, 1U << 6 };
     struct PendingHostReadiness {
         std::uint32_t number;
         std::array<std::uint32_t, 16> registers;
         std::uint64_t guest_time;
     };
-    std::map<std::size_t, PendingHostReadiness> pending_host_readiness_;
+    WaitMap<PendingHostReadiness> pending_host_readiness_ { *this, 1U << 3 };
     std::map<std::size_t, std::vector<HostSocketWatch>> host_socket_watches_;
     std::set<std::size_t> closed_host_socket_waits_;
-    std::map<std::size_t, std::shared_ptr<FileIoOperation>> pending_file_ios_;
+    WaitMap<std::shared_ptr<FileIoOperation>> pending_file_ios_ { *this, 1U << 7 };
     struct PendingAioSuspend {
         std::vector<std::shared_ptr<FileIoOperation>> operations;
         std::optional<std::uint64_t> deadline;
     };
-    std::map<std::size_t, PendingAioSuspend> pending_aio_suspends_;
-    std::map<std::size_t, std::shared_ptr<PendingFileRename>> pending_file_renames_;
+    WaitMap<PendingAioSuspend> pending_aio_suspends_ { *this, 1U << 8 };
+    WaitMap<std::shared_ptr<PendingFileRename>> pending_file_renames_ { *this, 1U << 9 };
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
-    std::map<std::size_t, PendingFilesystemDispatch> pending_filesystem_dispatches_;
-    std::map<std::size_t, PendingFileMapping> pending_file_mappings_;
-    std::map<std::size_t, FilePageFault> pending_file_page_faults_;
-    std::map<std::size_t, PendingBasebandWrite> pending_baseband_writes_;
-    std::map<std::size_t, PendingUnixAccept> pending_unix_accepts_;
-    std::map<std::size_t, PendingFlock> pending_flocks_;
-    std::map<std::size_t, PendingRecordLock> pending_record_locks_;
-    std::map<std::size_t, PendingPoll> pending_polls_;
-    std::map<std::size_t, PendingSelect> pending_selects_;
-    std::map<std::size_t, PendingTimer> pending_timers_;
-    std::map<std::size_t, PendingSemaphoreWait> pending_semaphore_waits_;
-    std::map<std::size_t, PendingPsynchWait> pending_psynch_waits_;
-    std::map<std::size_t, PendingUlockWait> pending_ulock_waits_;
+    WaitMap<PendingFilesystemDispatch> pending_filesystem_dispatches_ { *this, 1U << 10 };
+    WaitMap<PendingFileMapping> pending_file_mappings_ { *this, 1U << 11 };
+    WaitMap<FilePageFault> pending_file_page_faults_ { *this, 1U << 12 };
+    WaitMap<PendingBasebandWrite> pending_baseband_writes_ { *this, 1U << 14 };
+    WaitMap<PendingUnixAccept> pending_unix_accepts_ { *this, 1U << 15 };
+    WaitMap<PendingFlock> pending_flocks_ { *this, 1U << 2 };
+    WaitMap<PendingRecordLock> pending_record_locks_ { *this, 1U << 1 };
+    WaitMap<PendingPoll> pending_polls_ { *this, 1U << 23 };
+    WaitMap<PendingSelect> pending_selects_ { *this, 1U << 22 };
+    WaitMap<PendingTimer> pending_timers_ { *this, 1U << 21 };
+    WaitMap<PendingSemaphoreWait> pending_semaphore_waits_ { *this, 1U << 16 };
+    WaitMap<PendingPsynchWait> pending_psynch_waits_ { *this, 1U << 17 };
+    WaitMap<PendingUlockWait> pending_ulock_waits_ { *this, 1U << 18 };
     struct UlockState {
         std::uint32_t opcode;
         // FIFO order breaks ties after effective and scheduled priority.
@@ -1731,8 +1815,8 @@ private:
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
-    std::map<std::size_t, PendingSignalSuspend> pending_signal_suspends_;
-    std::map<std::size_t, PendingSignalWait> pending_signal_waits_;
+    WaitMap<PendingSignalSuspend> pending_signal_suspends_ { *this, 1U << 19 };
+    WaitMap<PendingSignalWait> pending_signal_waits_ { *this, 1U << 20 };
     struct PendingIoPollCache {
         std::uint64_t io_generation { };
         std::uint64_t mach_generation { };

@@ -44,7 +44,7 @@ public:
     ReceiveImportance(KernelSharedState& state, const ProcessContext& receiver,
         KernelSharedState::MachMessage& message, std::uint32_t options,
         std::span<std::byte> bytes)
-        : task_ { receiver.execution_policy->importance() }
+        : task_ { message.importance || message.voucher_object ? receiver.execution_policy->importance() : nullptr }
         , message_ { message.importance }
     {
         constexpr std::uint32_t raised_importance = 0x20000000U;

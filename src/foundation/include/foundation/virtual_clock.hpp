@@ -38,6 +38,12 @@ public:
     [[nodiscard]] std::optional<execution::ClockOrigin> counter_origin() const;
     [[nodiscard]] std::optional<execution::ClockOrigin> wall_time_origin() const;
     [[nodiscard]] std::uint64_t now() const;
+    [[nodiscard]] std::uint64_t last_sampled_now() const noexcept { return now_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t last_verified_host_ns() const noexcept
+    {
+        return last_verified_host_ns_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t sample_host_ns() const noexcept;
     [[nodiscard]] std::uint64_t wall_time() const;
     // Calendar time at monotonic zero; follows RTC adjustments atomically.
     [[nodiscard]] std::uint64_t boot_time() const;
@@ -51,6 +57,7 @@ private:
     CounterSource counter_source_;
     std::optional<execution::ClockOrigin> origin_;
     mutable std::atomic_uint64_t now_;
+    mutable std::atomic_uint64_t last_verified_host_ns_ { };
     std::atomic_int64_t wall_time_offset_;
 };
 

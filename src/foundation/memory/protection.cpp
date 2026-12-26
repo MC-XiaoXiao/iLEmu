@@ -39,6 +39,8 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     for (std::uint64_t cursor = first; cursor < end;) {
         const auto region = vm_map_.region_at_or_after(static_cast<std::uint32_t>(cursor));
         const auto region_end = std::min(region->end, end);
+        update_shared_permissions_locked(static_cast<std::uint32_t>(cursor), region_end,
+            has_permission(region->permissions, MemoryPermission::Write));
         set_page_permissions_locked(static_cast<std::uint32_t>(cursor),
             region_end, region->permissions);
         if (has_permission(region->permissions, MemoryPermission::Write)) {
@@ -66,7 +68,32 @@ bool AddressSpace::protect(
     return protect_with_result(address, size, permissions).succeeded;
 }
 
-void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+bool AddressSpace::writable_page_locked(std::uint32_t address) const
+{
+    return (page_permission_locked(address / page_size) & static_cast<unsigned>(MemoryPermission::Write)) != 0;
+}
+
+void AddressSpace::update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable)
+{
+    split_shared_files_locked(address, end, false);
+    const auto adjust = [&](std::size_t& count, std::uint32_t base) {
+        if (writable != writable_page_locked(base)) {
+            if (writable)
+                ++count;
+            else
+                --count;
+        }
+    };
+    for (auto it = file_mappings_.lower_bound(address); it != file_mappings_.end() && it->first < end; ++it)
+        if (it->second.mode != PageMappingMode::CopyOnWrite && !it->second.needs_copy)
+            adjust(native_shared_file_mapping_count_, it->first);
+    for (auto it = pages_->lower_bound(address); it != pages_->end() && it->first < end; ++it)
+        if (it->second.shared_writable)
+            adjust(native_shared_page_count_, it->first);
+    publish_native_aliases_locked();
+}
+
+void AddressSpace::split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all)
 {
     // Keep demand paging lazy. Split file intervals without duplicating their
     // retained file descriptors or changing neighbouring shared mappings.
@@ -79,8 +106,10 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
         auto entry = std::prev(after);
         if (point <= entry->first || point >= entry->second.end)
             return;
+        if (!all && (entry->second.mode == PageMappingMode::CopyOnWrite || entry->second.needs_copy))
+            return;
         auto right = entry->second;
-        if (right.mode != PageMappingMode::CopyOnWrite)
+        if (right.mode != PageMappingMode::CopyOnWrite && !right.needs_copy && writable_page_locked(entry->first))
             ++native_shared_file_mapping_count_;
         right.file_offset += point - entry->first;
         entry->second.end = point;
@@ -88,6 +117,12 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     };
     split(address);
     split(end);
+}
+
+void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+{
+    split_shared_files_locked(address, end, true);
+    update_shared_permissions_locked(address, end, false);
     auto file = file_mappings_.lower_bound(address);
     if (file != file_mappings_.end() && file->first < end &&
         native_file_copy_revision_ != std::numeric_limits<std::uint64_t>::max())

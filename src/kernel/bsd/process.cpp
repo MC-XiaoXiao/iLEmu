@@ -138,18 +138,24 @@ void CompatibilityKernel::release_process_descriptors()
     file_status_flags_.clear();
     descriptor_flags_.clear();
     virtual_descriptors_.clear();
-    std::erase_if(pending_socket_reads_, [](const auto& pending) {
-        return static_cast<bool>(pending.second.fsevent_read);
-    });
+    for (auto it = pending_socket_reads_.begin(); it != pending_socket_reads_.end();) {
+        if (it->second.fsevent_read)
+            it = pending_socket_reads_.erase(it);
+        else
+            ++it;
+    }
     fsevent_descriptors_.clear();
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
     bluetooth_reset_open_descriptions_.clear();
     bpf_descriptors_.clear();
     host_socket_watches_.clear();
+    socket_watch_stamps_.clear();
+    workqueue_socket_watch_stamp_ = {};
     pending_host_readiness_.clear();
     closed_host_socket_waits_.clear();
     host_sockets_.clear();
+    ++host_sockets_generation_;
     pending_host_writes_.clear();
     pending_file_renames_.clear();
     pending_filesystem_dispatches_.clear();
@@ -240,10 +246,9 @@ void CompatibilityKernel::exit_process(
         shared_state_->mark_foreground_transition_cancelled_for_process_locked(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);
-    }
-    if (poll_gate_.attached())
         shared_state_->note_process_event_transition();
-    else
+    }
+    if (!poll_gate_.attached())
         shared_state_->note_io_event_transition();
     kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
     note_local_device_timer_transition();
@@ -583,7 +588,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             return;
         }
         prepare_process_image(cpu, std::move(*path), *arguments, 2,
-            [this, environment = *environment](Cpu& cpu,
+            [this, environment = *environment](Cpu& entry_cpu,
                 PreparedProcessImage image) mutable {
                 std::ostringstream message;
                 message << "[process] exec pid=" << process_.pid << " "
@@ -596,12 +601,12 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 message << '\n';
                 output_.write(message.str());
                 if (!exec_handler_ ||
-                    !exec_handler_(cpu, std::move(image), std::move(environment))) {
-                    bsd_error(cpu, 2);
+                    !exec_handler_(entry_cpu, std::move(image), std::move(environment))) {
+                    bsd_error(entry_cpu, 2);
                     return;
                 }
                 performance_counters().record_exec();
-                cpu.halt(Dynarmic::HaltReason::UserDefined6);
+                entry_cpu.halt(Dynarmic::HaltReason::UserDefined6);
             });
         return;
     }

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ilemu::xnu::ipc {
@@ -91,6 +92,7 @@ public:
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
         TaskId task, MachName name) const;
+    [[nodiscard]] std::optional<MachName> receive_name_for(TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
         TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
@@ -131,6 +133,7 @@ private:
     };
 
     struct Space {
+        TaskId task { };
         std::uint64_t generation { 1 };
         MachName next_name { first_dynamic_name };
         std::unordered_map<MachName, NameEntry> entries;
@@ -148,7 +151,7 @@ private:
     [[nodiscard]] static const std::vector<MachName>* indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
-    void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
+    void add_indexed_rights(TaskId task, ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
     // Serialized by mach_mutex. Rehash preserves element addresses. Never
     // cache an entry or strip generation bits from a task-local name.
@@ -159,6 +162,8 @@ private:
     mutable std::array<SpaceHint, 256> hints_ {};
     const Space* find_space(TaskId task) const;
     std::unordered_map<TaskId, Space> spaces_;
+    void remove_sender(TaskId task, MachObject object);
+    std::unordered_map<MachObject, std::unordered_set<TaskId>> send_or_send_once_spaces_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;
 };

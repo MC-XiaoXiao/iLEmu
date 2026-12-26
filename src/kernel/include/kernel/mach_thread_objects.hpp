@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -16,6 +17,7 @@ namespace ilemu {
 // hold KernelSharedState::mach_mutex for both reads and mutations.
 class MachThreadObjectRegistry {
 public:
+    std::atomic_uint64_t thread_objects_generation { 1 };
     using Owner = std::pair<std::uint32_t, std::uint32_t>;
     using Slots = std::map<std::uint32_t, std::uint32_t>;
     using Tasks = std::map<std::uint32_t, Slots>;
@@ -63,6 +65,7 @@ public:
         }
         if (previous)
             erase_association(*previous, owner);
+        thread_objects_generation.fetch_add(1, std::memory_order_release);
     }
 
     void erase_slot(std::uint32_t pid, std::uint32_t slot)
@@ -77,6 +80,7 @@ public:
         task->second.erase(thread);
         if (task->second.empty())
             tasks_.erase(task);
+        thread_objects_generation.fetch_add(1, std::memory_order_release);
     }
 
     void erase_task(std::uint32_t pid)
@@ -87,6 +91,7 @@ public:
         for (const auto& [slot, object] : task->second)
             erase_association(object, { pid, slot });
         tasks_.erase(task);
+        thread_objects_generation.fetch_add(1, std::memory_order_release);
     }
 
     void erase_object(std::uint32_t object)
@@ -100,6 +105,7 @@ public:
             if (task->second.empty())
                 tasks_.erase(task);
         }
+        thread_objects_generation.fetch_add(1, std::memory_order_release);
     }
 
 private:

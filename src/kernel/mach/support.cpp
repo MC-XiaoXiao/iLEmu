@@ -662,16 +662,18 @@ namespace mach_support {
             for (const auto held_port : held_ports)
                 release_kernel_send_right_locked(state, held_port);
         }
-        for (auto& [task_object, actions] : state.exception_port_actions) {
-            static_cast<void>(task_object);
-            for (auto& action : actions) {
+        if (state.exception_port_references.erase(object)) {
+            for (auto& [task_object, actions] : state.exception_port_actions) {
+                static_cast<void>(task_object);
+                for (auto& action : actions) {
+                    if (action.port_object == object)
+                        action.port_object = xnu::ipc::null_name;
+                }
+            }
+            for (auto& action : state.host_exception_actions) {
                 if (action.port_object == object)
                     action.port_object = xnu::ipc::null_name;
             }
-        }
-        for (auto& action : state.host_exception_actions) {
-            if (action.port_object == object)
-                action.port_object = xnu::ipc::null_name;
         }
         // Kernel-held special-port references cannot outlive their backing
         // port. In-flight message holds are tracked separately and are
@@ -680,7 +682,8 @@ namespace mach_support {
         state.mach_kernel_send_rights.erase(object);
         state.mach_semaphores.erase(object);
         state.mach_timer_deadlines.erase(object);
-        state.mach_timers.erase(object);
+        if (state.mach_timers.erase(object))
+            state.note_kernel_event_transition();
         cancel_clock_alarms_locked(state, object);
         state.mach_memory_entries.erase(object);
         state.mach_vouchers.erase(object);
@@ -977,6 +980,7 @@ namespace mach_support {
             enqueue_port_deleted_notification_locked(
                 state, request->second.notify_object, name);
         }
+        state.unindex_notification(request->second.target_object, request->first);
         state.mach_dead_name_notifications.erase(request);
     }
 
@@ -1060,12 +1064,13 @@ namespace mach_support {
 
         static_cast<void>(state.mach_namespaces.mark_object_dead(object));
         remove_port_object_locked(state, object);
-        for (auto request = state.mach_dead_name_notifications.begin();
-            request != state.mach_dead_name_notifications.end();) {
-            if (request->second.target_object != object) {
-                ++request;
+        const auto requests = state.notifications_by_target.extract(object);
+        if (!requests)
+            return;
+        for (const auto& key : requests.mapped()) {
+            const auto request = state.mach_dead_name_notifications.find(key);
+            if (request == state.mach_dead_name_notifications.end())
                 continue;
-            }
             const auto task = request->first.first;
             const auto name = request->first.second;
             // A delivered send-possible request keeps a slot but no notify
@@ -1076,7 +1081,7 @@ namespace mach_support {
                 enqueue_dead_name_notification_locked(
                     state, request->second.notify_object, name);
             }
-            request = state.mach_dead_name_notifications.erase(request);
+            state.mach_dead_name_notifications.erase(request);
         }
     }
 

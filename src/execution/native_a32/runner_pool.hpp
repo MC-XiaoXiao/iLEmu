@@ -16,12 +16,17 @@
 
 namespace ilemu::execution::native_a32 {
 
-// HELLO only. An address space takes ownership before any mapping or RUN.
+// HELLO and private layout only. An address space takes ownership before any mapping or RUN.
 class RunnerPool {
 public:
     explicit RunnerPool(const std::filesystem::path& path)
         : path_(path), worker_(&RunnerPool::warm, this)
     {
+        try {
+            burst_worker_ = std::thread(&RunnerPool::warm, this);
+        } catch (...) {
+            // One warmer is sufficient when the host is thread-limited.
+        }
     }
 
     ~RunnerPool()
@@ -30,8 +35,10 @@ public:
             std::lock_guard lock(mutex_);
             stopping_.store(true, std::memory_order_relaxed);
         }
-        work_.notify_one();
+        work_.notify_all();
         worker_.join();
+        if (burst_worker_.joinable())
+            burst_worker_.join();
     }
 
     std::unique_ptr<RunnerSession> take()
@@ -46,7 +53,7 @@ public:
                 spare = std::move(ready_[--count_]);
             retry_ = true;
         }
-        work_.notify_one();
+        work_.notify_all();
         if (spare && !spare->runner.waiting_for_first_command())
             return {};
         return spare;
@@ -69,19 +76,23 @@ private:
                 lock.unlock();
                 excess.reset();
                 lock.lock();
-            } else if (count_ < target_ && retry_) {
-                retry_ = false;
+            } else if (count_ + warming_ < target_ && retry_) {
+                ++warming_;
                 lock.unlock();
                 std::unique_ptr<RunnerSession> spare;
                 try {
                     spare = std::make_unique<RunnerSession>(path_, &stopping_, nullptr, reaper);
+                    spare->load_private_layout();
                 } catch (...) {
+                    spare.reset();
                     // Retry on demand. A cold claim reports actual launch errors.
                 }
                 lock.lock();
+                --warming_;
+                retry_ = !!spare;
                 if (spare) {
                     ready_[count_++] = std::move(spare);
-                    retry_ = true;
+                    work_.notify_all();
                 }
             } else if (target_ > 1) {
                 const auto deadline = idle_at_;
@@ -95,12 +106,12 @@ private:
     const std::filesystem::path path_;
     std::mutex mutex_;
     std::condition_variable work_;
-    std::array<std::unique_ptr<RunnerSession>, 3> ready_;
-    std::size_t count_ = 0, target_ = ready_.size();
+    std::array<std::unique_ptr<RunnerSession>, 8> ready_;
+    std::size_t warming_ = 0, count_ = 0, target_ = ready_.size();
     Clock::time_point idle_at_ = Clock::now() + burst_window;
     std::atomic_bool stopping_ = false;
     bool retry_ = true;
-    std::thread worker_;
+    std::thread worker_, burst_worker_;
 };
 
 } // namespace ilemu::execution::native_a32

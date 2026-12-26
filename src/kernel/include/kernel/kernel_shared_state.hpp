@@ -216,6 +216,7 @@ struct KeventRegistration {
     bool deferred_delete { };
     std::uint32_t clear_available { };
     std::uint64_t clear_source_generation { };
+    mutable std::uint64_t inactive_process_generation { };
     std::uint64_t process_exec_generation { };
     std::uint64_t process_exit_generation { };
     // EVFILT_MACHPORT readiness is immutable while its receive-object queue
@@ -1096,6 +1097,7 @@ struct KernelSharedState {
         std::optional<std::uint32_t> last_callback_processor;
         std::uint32_t callback_thread_object { };
         std::uint64_t callback_image_epoch { };
+        mutable std::uint64_t callback_verified_thread_gen { }, callback_verified_proc_gen { };
         std::chrono::steady_clock::time_point callback_started { };
         // The receive can complete synchronously inside mach_msg while its
         // Guest thread is already running, bypassing the host polling wake
@@ -1431,7 +1433,7 @@ struct KernelSharedState {
     xnu::ipc::PortObjectTable mach_port_objects;
     // XNU exposes an opaque context value on receive rights. The value
     // follows the ipc_port object when its receive right moves between tasks.
-    std::map<std::uint32_t, std::uint64_t> mach_port_contexts;
+    std::unordered_map<std::uint32_t, std::uint64_t> mach_port_contexts;
     // Audit sessions expose stable kernel-owned receive objects. Processes
     // hold ordinary Send names and can use those capabilities to join.
     std::map<std::uint32_t, std::uint32_t> audit_session_port_objects;
@@ -1441,11 +1443,11 @@ struct KernelSharedState {
     std::map<std::uint32_t, std::array<std::uint32_t, 3>> mach_registered_ports;
     // Send rights captured by queued messages count as extant for no-senders
     // even though they no longer need a sender-local ipc_entry.
-    std::map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
     // Kernel-owned task metadata (for example task special ports) retains a
     // Send-like reference independently of every guest ipc_space. Keep that
     // reference visible to no-senders and transient-object reclaimers.
-    std::map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
     // Port teardown can discard a queued right that points back to the same
     // object. Keep removal idempotent while that recursive ipc_right path is
     // unwinding; otherwise the queue sidecar is visited after its owner has
@@ -1455,19 +1457,19 @@ struct KernelSharedState {
         std::uint32_t set_object { };
         std::uint64_t wait_queue_sequence { };
     };
-    std::map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
     // XNU links a port's wait queue to every containing port-set wait
     // queue. The links share FIFO order with direct receive waiters, so the
     // reverse topology and its insertion sequence are semantic state rather
     // than a derived lookup cache.
-    std::map<std::uint32_t, std::vector<MachPortSetLink>>
+    std::unordered_map<std::uint32_t, std::vector<MachPortSetLink>>
         mach_port_set_links_by_member;
     // XNU keeps a prepost queue for each port set. A member is linked
     // while its message queue is non-empty and is moved to the tail after a
     // receive, so a busy timer port cannot starve an input port in the same
     // set. Keep this ready-member order separate from the membership order
     // returned by mach_port_get_set_status.
-    std::map<std::uint32_t, std::vector<std::uint32_t>>
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
         mach_port_set_preposts;
     std::uint64_t next_mach_wait_queue_sequence { 1 };
 
@@ -1701,7 +1703,7 @@ struct KernelSharedState {
         std::optional<std::uint32_t> processor = std::nullopt);
     // Most ports are empty after delivery. A deque retains a multi-KiB
     // block per previously used port even when there are no queued messages.
-    std::map<std::uint32_t, std::list<MachMessage>> mach_queues;
+    std::unordered_map<std::uint32_t, std::list<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
@@ -1747,23 +1749,23 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage message)
     {
         const auto receiver = handoff_mach_message_locked(destination, message);
+        if (receiver)
+            return receiver;
         auto& queue = mach_queues[destination];
         const auto was_empty = queue.empty();
-        if (!receiver) {
-            if (message.graphics_input_sequence != 0U &&
-                message.graphics_input_kind != MachMessage::GraphicsInputKind::None) {
-                // Publish a conservative candidate before the message, so a
-                // failed queue allocation cannot leave an unindexed input.
-                mach_graphics_input_queue_candidates.insert(destination);
-            }
-            for (auto older = queue.rbegin();
-                older != queue.rend() &&
-                older->qos.override_tier < message.qos.override_tier;
-                ++older)
-                older->qos.override_tier = message.qos.override_tier;
-            queue.push_back(std::move(message));
+        if (message.graphics_input_sequence != 0U &&
+            message.graphics_input_kind != MachMessage::GraphicsInputKind::None) {
+            // Publish a conservative candidate before the message, so a
+            // failed queue allocation cannot leave an unindexed input.
+            mach_graphics_input_queue_candidates.insert(destination);
         }
-        if (!receiver && was_empty) {
+        for (auto older = queue.rbegin();
+            older != queue.rend() &&
+            older->qos.override_tier < message.qos.override_tier;
+            ++older)
+            older->qos.override_tier = message.qos.override_tier;
+        queue.push_back(std::move(message));
+        if (was_empty) {
             if (const auto links =
                     mach_port_set_links_by_member.find(destination);
                 links != mach_port_set_links_by_member.end()) {
@@ -1799,8 +1801,10 @@ struct KernelSharedState {
     // Remove empty members from every prepost queue after delivery/discard.
     void note_mach_message_dequeued_locked(std::uint32_t destination)
     {
+        if (const auto queue = mach_queues.find(destination); queue != mach_queues.end() && queue->second.empty())
+            mach_queues.erase(queue);
         if (!mach_send_waiters.empty()) {
-            const auto port = mach_port_objects.lookup(destination);
+            const auto port = mach_port_objects.find(destination);
             if (port && mach_message_count_locked(destination) < port->queue_limit)
                 grant_mach_send_slots_locked(destination, 1);
         }
@@ -2114,6 +2118,15 @@ struct KernelSharedState {
     std::map<std::pair<std::uint32_t, std::uint32_t>,
         MachDeadNameNotificationRequest>
         mach_dead_name_notifications;
+    using NotificationKey = std::pair<std::uint32_t, std::uint32_t>;
+    std::unordered_map<std::uint32_t, std::set<NotificationKey>> notifications_by_target;
+    void unindex_notification(std::uint32_t object, NotificationKey key)
+    {
+        const auto it = notifications_by_target.find(object);
+        if (it != notifications_by_target.end() && it->second.erase(key) && it->second.empty())
+            notifications_by_target.erase(it);
+    }
+    std::set<std::uint32_t> exception_port_references;
     // A conservative index: cancellation can leave an entry until its next
     // dequeue. This avoids scanning all name notifications on ordinary IPC.
     std::set<std::uint32_t> mach_send_possible_armed_destinations;
@@ -2134,6 +2147,10 @@ struct KernelSharedState {
     // Keyed by the global IOUserClient connection object. The notification
     // port is also a global ipc_port object, never a task-local Mach name.
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
+    std::atomic_uint64_t display_vsync_generation { 1 }, next_display_vsync_deadline_ns { UINT64_MAX };
+    std::atomic_uint32_t next_display_vsync_owner_pid { };
+    std::atomic_bool display_powered_on_atomic { true };
+    void publish_display_schedule_locked();
     std::uint64_t iokit_display_vsync_registration_generation { };
     std::uint64_t display_period_ns { iokit_abi::display_vsync::period_absolute_time };
     std::uint64_t display_anchor_ns {};
@@ -2284,10 +2301,22 @@ struct KernelSharedState {
 
     [[nodiscard]] bool display_callback_current_locked(const IOKitDisplayVSync& registration) const
     {
-        return registration.last_callback_processor && registration.callback_thread_object &&
+        if (!registration.last_callback_processor || !registration.callback_thread_object)
+            return false;
+        const auto threads = task_thread_port_objects.thread_objects_generation.load(std::memory_order_relaxed);
+        const auto processes_generation = io_generations->process.load(std::memory_order_acquire);
+        if (registration.callback_verified_thread_gen == threads &&
+            registration.callback_verified_proc_gen == processes_generation)
+            return true;
+        const bool current =
             registration.callback_image_epoch == display_image_epoch_locked(registration.owner_pid) &&
             registration.callback_thread_object == display_thread_object_locked(
                 registration.owner_pid, *registration.last_callback_processor);
+        if (current) {
+            registration.callback_verified_thread_gen = threads;
+            registration.callback_verified_proc_gen = processes_generation;
+        }
+        return current;
     }
 
     void clear_display_observations_locked(std::uint32_t pid,
@@ -2317,10 +2346,12 @@ struct KernelSharedState {
         registration.callback_pulse = sequence == registration.receiver_sequence
             ? registration.receiver_pulse : registration.notification_pulse;
         registration.callback_sequence = sequence;
+        registration.callback_verified_thread_gen = 0;
         registration.last_callback_processor = processor;
         registration.callback_thread_object = display_thread_object_locked(registration.owner_pid, processor);
         registration.callback_image_epoch = display_image_epoch_locked(registration.owner_pid);
         registration.callback_started = std::chrono::steady_clock::now();
+        publish_display_schedule_locked();
     }
 
     // The caller holds mach_mutex. Observe only the boundary executed by the

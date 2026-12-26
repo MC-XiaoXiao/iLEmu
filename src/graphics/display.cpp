@@ -422,26 +422,22 @@ DisplayFrame DisplayState::snapshot() const
 
 std::uint64_t DisplayState::presented_frames() const
 {
-    std::lock_guard lock { mutex_ };
-    return sequence_;
+    return sequence_.load(std::memory_order_acquire);
 }
 
 std::uint64_t DisplayState::content_revision() const
 {
-    std::lock_guard lock { mutex_ };
-    return content_revision_;
+    return content_revision_.load(std::memory_order_acquire);
 }
 
 std::uint32_t DisplayState::content_owner_process_id() const
 {
-    std::lock_guard lock { mutex_ };
-    return content_owner_process_id_;
+    return content_owner_process_id_.load(std::memory_order_acquire);
 }
 
 bool DisplayState::powered_on() const
 {
-    std::lock_guard lock { mutex_ };
-    return powered_on_;
+    return powered_on_.load(std::memory_order_acquire);
 }
 
 } // namespace ilemu

@@ -311,6 +311,8 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
                         retain_kernel_send_right_locked(
                             *shared_state_, port_object);
                         const auto previous_port = action.port_object;
+                        if (port_object)
+                            shared_state_->exception_port_references.insert(port_object);
                         action.port_object = port_object;
                         release_kernel_send_right_locked(
                             *shared_state_, previous_port);

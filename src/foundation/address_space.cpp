@@ -832,6 +832,8 @@ void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     invalidate_mapping_leases_locked(first, end);
     immutable_change_locked(first, end);
     vm_map_.map_or(first, end, permissions, attributes);
+    if (has_permission(permissions, MemoryPermission::Write))
+        update_shared_permissions_locked(first, end, true);
     add_page_permissions_locked(first, end, permissions);
     if (has_permission(permissions, MemoryPermission::Execute)) {
         stamp_instruction_pages_locked(first, end);
@@ -953,7 +955,6 @@ void AddressSpace::unmap_range_locked(
     unmap_file_mappings_locked(address, end);
     atlas_pages_.erase(atlas_pages_.lower_bound(address),
         end > UINT32_MAX ? atlas_pages_.end() : atlas_pages_.lower_bound(static_cast<std::uint32_t>(end)));
-    clear_page_permissions_locked(address, end);
     // Pending mirrors can outlive the mapping and its write-tracking entry.
     note_native_range_change_locked(address, end);
     native_write_tracked_pages_.erase_range(address, end);
@@ -967,11 +968,12 @@ void AddressSpace::unmap_range_locked(
         const auto base = page->first;
         uncache_page_locked(base);
         resident_pages_.current -= page->second.backing ? 1U : 0U;
-        if (page->second.shared_writable || page->second.copy_may_observe_shared)
+        if (page->second.shared_writable && writable_page_locked(base))
             --native_shared_page_count_;
         page = pages_->erase(page);
         refresh_jit_page_locked(base);
     }
+    clear_page_permissions_locked(address, end);
     publish_native_aliases_locked();
     // Execute permission can have a translation even without a data page.
     if (jit_instruction_page_table_) {
@@ -1717,7 +1719,7 @@ bool AddressSpace::map_file_backing(std::uint32_t address, std::uint32_t size,
         return false;
     if (immutable_cache_)
         observe_immutable_mapping_locked(address, mapping->second, permissions, generation);
-    if (mode != PageMappingMode::CopyOnWrite) {
+    if (mode != PageMappingMode::CopyOnWrite && has_permission(permissions, MemoryPermission::Write)) {
         ++native_shared_file_mapping_count_;
         publish_native_aliases_locked();
     }
@@ -1796,7 +1798,7 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
         }
         page.file_cached = false;
         atlas_pages_.erase(static_cast<std::uint32_t>(base));
-        if (!page.shared_writable && !page.copy_may_observe_shared) {
+        if (!page.shared_writable && writable_page_locked(static_cast<std::uint32_t>(base))) {
             ++native_shared_page_count_;
             publish_native_aliases_locked();
         }
@@ -1925,7 +1927,7 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
                 !shared_writable && !backings[index]->has_immutable_bytes() });
         if (inserted) {
             record_resident_page_locked();
-            if (shared_writable || page->second.copy_may_observe_shared) {
+            if (shared_writable && has_permission(permissions, MemoryPermission::Write)) {
                 ++native_shared_page_count_;
                 publish_native_aliases_locked();
             }
@@ -2279,7 +2281,7 @@ bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
     page.backing = std::move(backing);
     page.file_cached = !shared || mapping.needs_copy;
     page.copy_on_write_possible = !shared || mapping.needs_copy;
-    if (shared && !page.shared_writable && !page.copy_may_observe_shared) {
+    if (shared && !mapping.needs_copy && !page.shared_writable && writable_page_locked(address)) {
         ++native_shared_page_count_;
         publish_native_aliases_locked();
     }
@@ -2398,7 +2400,7 @@ void AddressSpace::unmap_file_mappings_locked(
             ++mapping;
             continue;
         }
-        if (source.mode != PageMappingMode::CopyOnWrite)
+        if (source.mode != PageMappingMode::CopyOnWrite && !source.needs_copy && writable_page_locked(start))
             --native_shared_file_mapping_count_;
         mapping = file_mappings_.erase(mapping);
 
@@ -2427,7 +2429,8 @@ void AddressSpace::unmap_file_mappings_locked(
         }
     }
     for (auto& replacement : replacements) {
-        if (replacement.second.mode != PageMappingMode::CopyOnWrite)
+        if (replacement.second.mode != PageMappingMode::CopyOnWrite && !replacement.second.needs_copy &&
+            writable_page_locked(replacement.first))
             ++native_shared_file_mapping_count_;
         file_mappings_.emplace(
             replacement.first, std::move(replacement.second));
@@ -2672,10 +2675,6 @@ GuestPageBacking& AddressSpace::writable_backing_locked(
     }
     page.file_cached = false;
     page.copy_on_write_possible = false;
-    if (page.copy_may_observe_shared && !page.shared_writable) {
-        --native_shared_page_count_;
-        publish_native_aliases_locked();
-    }
     page.copy_may_observe_shared = false;
     if (eligibility_changed && !atlas_pages_.empty())
         atlas_pages_.erase(page_base(address));
@@ -3976,9 +3975,10 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
         result->unmap_range_locked(region.address, region.end, false);
     }
     result->native_shared_file_mapping_count_ = static_cast<std::size_t>(std::ranges::count_if(result->file_mappings_,
-        [](const auto& entry) { return entry.second.mode != PageMappingMode::CopyOnWrite; }));
+        [&](const auto& entry) { return entry.second.mode != PageMappingMode::CopyOnWrite &&
+            !entry.second.needs_copy && result->writable_page_locked(entry.first); }));
     result->native_shared_page_count_ = static_cast<std::size_t>(std::ranges::count_if(*result->pages_,
-        [](const auto& entry) { return entry.second.shared_writable || entry.second.copy_may_observe_shared; }));
+        [&](const auto& entry) { return entry.second.shared_writable && result->writable_page_locked(entry.first); }));
     result->publish_native_aliases_locked();
     // Fork starts a new pmap lifetime, excluding VM_INHERIT_NONE pages and
     // the parent's historical high-water mark.

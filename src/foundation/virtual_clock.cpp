@@ -8,6 +8,7 @@
 #include "foundation/virtual_clock.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <utility>
 
@@ -77,6 +78,19 @@ std::optional<execution::ClockOrigin> VirtualClock::wall_time_origin() const
     origin->value_ns += std::min(static_cast<std::uint64_t>(offset),
         std::numeric_limits<std::uint64_t>::max() - origin->value_ns);
     return origin;
+}
+
+std::uint64_t VirtualClock::sample_host_ns() const noexcept
+{
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (ns <= 0)
+        return 0;
+    const auto sample = static_cast<std::uint64_t>(ns);
+    auto previous = last_verified_host_ns();
+    while (previous < sample && !last_verified_host_ns_.compare_exchange_weak(
+        previous, sample, std::memory_order_relaxed)) { }
+    return sample;
 }
 
 std::uint64_t VirtualClock::now() const

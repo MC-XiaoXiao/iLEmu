@@ -856,6 +856,7 @@ bool CompatibilityKernel::complete_host_accept(Cpu& cpu,
         static_cast<std::uint32_t>(file_status_flags_[listener_fd]);
     if (!output.copy_optional(memory_, accepted.address)) {
         host_sockets_.erase(*fd);
+        ++host_sockets_generation_;
         virtual_descriptors_.erase(*fd);
         file_status_flags_.erase(*fd);
         descriptor_flags_.erase(*fd);
@@ -966,6 +967,7 @@ std::optional<std::uint32_t> CompatibilityKernel::install_host_socket(
     virtual_descriptors_[*fd] = ipv6 ? (stream ? "inet6-stream" : "inet6-dgram")
                                      : (stream ? "inet-stream" : "inet-dgram");
     host_sockets_[*fd] = std::move(socket);
+    ++host_sockets_generation_;
     socket_options_[*fd] = std::make_shared<SocketOptions>();
     file_status_flags_[*fd] = darwin::open_flag::read_write;
     descriptor_flags_[*fd] = 0;
@@ -1958,8 +1960,20 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         return std::nullopt;
     std::uint32_t written = 0;
     std::size_t port_index = 0;
+    std::optional<std::uint64_t> sampled_guest_time;
+    std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    const auto probe = [&](const KeventRegistration& knote, MachMessageQos* qos) -> std::optional<std::uint32_t> {
+        if (mach_kevent_observation_current(knote))
+            return std::nullopt;
+        if (!mach_lock.owns_lock())
+            mach_lock.lock();
+        return probe_mach_kevent_locked(knote, qos);
+    };
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
+        if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
+                registration->deferred_delete))
+            mach_lock.unlock();
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
         const auto qos_readiness =
@@ -1977,7 +1991,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready_mach_name = port.name;
                 message_qos = port.qos;
             } else {
-                ready_mach_name = ready_mach_kevent_name(*registration, &message_qos);
+                ready_mach_name = probe(*registration, &message_qos);
             }
         }
         const auto bucket =
@@ -2025,6 +2039,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             if (poll_gate_.attached())
                 note_local_io_event_transition_locked(true);
             mark_workqueue_mutated();
+            ++host_poll_descriptor_generation_;
             registration = queue->second.erase(registration);
             continue;
         }
@@ -2040,10 +2055,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
+        if (registration->timer && !sampled_guest_time)
+            sampled_guest_time = shared_state_->clock.now();
         auto source_state = registration->filter == darwin::kqueue::filter_mach_port ||
                 registration->filter == darwin::kqueue::filter_write
             ? KeventSourceState {}
-            : kevent_source_state(*registration).value_or(KeventSourceState {});
+            : kevent_source_state(*registration, sampled_guest_time).value_or(KeventSourceState {});
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
         auto result_flags = source_state.result_flags;
@@ -2067,7 +2084,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         if (registration->filter == darwin::kqueue::filter_mach_port) {
             if (!qos_readiness)
-                ready_mach_name = ready_mach_kevent_name(*registration);
+                ready_mach_name = probe(*registration, nullptr);
             // Mach readiness is level-triggered even with EV_CLEAR. A
             // zero-capacity probe has no copyout or socket state to inspect.
             if (!event_count && ready_mach_name) {
@@ -2076,6 +2093,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ++registration;
                 continue;
             }
+            if (ready_mach_name && mach_lock.owns_lock())
+                mach_lock.unlock();
             if (ready_mach_name)
                 available = *ready_mach_name;
         }
@@ -2187,7 +2206,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         auto data = registration->filter == darwin::kqueue::filter_user
             ? registration->data : static_cast<std::int64_t>(available);
         if (registration->timer) {
-            data = registration->timer->expirations(shared_state_->clock.now());
+            data = registration->timer->expirations(*sampled_guest_time);
             extension[0] = 0;
         }
         if (format != darwin::kqueue::WireFormat::Legacy32 && registration->filter == darwin::kqueue::filter_mach_port &&
@@ -2249,7 +2268,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         ++written;
         if (registration->timer) {
-            registration->timer->consume(shared_state_->clock.now());
+            registration->timer->consume(*sampled_guest_time);
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
             else {
@@ -2284,8 +2303,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (poll_gate_.attached() && (one_shot_delivery ||
                 (registration->flags & darwin::kqueue::event_dispatch) != 0U))
             note_local_io_event_transition_locked(true);
-        if (one_shot_delivery || (registration->flags & darwin::kqueue::event_dispatch))
+        if (one_shot_delivery || (registration->flags & darwin::kqueue::event_dispatch)) {
+            ++host_poll_descriptor_generation_;
             mark_workqueue_mutated();
+        }
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
         } else {

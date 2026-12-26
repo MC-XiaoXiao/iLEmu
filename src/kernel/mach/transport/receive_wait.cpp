@@ -68,9 +68,7 @@ std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
         }
         selected->destination = destination;
         selected->sequence_number =
-            mach_port_objects.sequence_number(destination).value_or(0);
-        static_cast<void>(
-            mach_port_objects.increment_sequence_number(destination));
+            mach_port_objects.fetch_increment_sequence_number(destination);
         selected->message.emplace(std::move(message));
         mach_receive_waiters.complete(*selected, State::MessageReady);
         mach_queue_generation.note_enqueue(object);
@@ -78,7 +76,12 @@ std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
             static_cast<std::uint32_t>(receive.processor) };
         // Direct delivery releases the slot now, even when the receiver is
         // suspended. Existing sender reservations and notifications share it.
-        note_mach_message_dequeued_locked(destination);
+        if (!mach_send_waiters.empty()) {
+            const auto* port = mach_port_objects.find(destination);
+            if (port && mach_send_waiters.reserved(destination) < port->queue_limit)
+                grant_mach_send_slots_locked(destination, 1);
+        }
+        notify_send_possible_locked(destination);
         return receiver;
     }
 }

@@ -34,16 +34,18 @@ void KernelSharedState::notify_send_possible_locked(std::uint32_t destination)
 {
     if (mach_send_possible_armed_destinations.erase(destination) == 0U)
         return;
-    const auto port = mach_port_objects.lookup(destination);
+    const auto port = mach_port_objects.find(destination);
     if (!port || mach_ports_being_removed.contains(destination))
         return;
     const bool has_capacity = port->kernel_owned || mach_message_count_locked(destination) < port->queue_limit;
-    for (auto it = mach_dead_name_notifications.begin();
-         it != mach_dead_name_notifications.end();) {
+    const auto targets = notifications_by_target.find(destination);
+    if (targets == notifications_by_target.end())
+        return;
+    for (const auto& key : targets->second) {
+        const auto it = mach_dead_name_notifications.find(key);
         auto& request = it->second;
         if (request.target_object != destination || !request.send_possible ||
             !request.armed) {
-            ++it;
             continue;
         }
         const auto entry = mach_namespaces.lookup(it->first.first, it->first.second);
@@ -51,7 +53,6 @@ void KernelSharedState::notify_send_possible_locked(std::uint32_t destination)
             xnu::ipc::type_mask(xnu::ipc::Right::SendOnce)) != 0U;
         if (!has_capacity && !send_once) {
             mach_send_possible_armed_destinations.insert(destination);
-            ++it;
             continue;
         }
         const auto notify = request.notify_object;
@@ -61,7 +62,6 @@ void KernelSharedState::notify_send_possible_locked(std::uint32_t destination)
         request.notify_object = 0U;
         request.send_possible = false;
         request.armed = false;
-        ++it;
         mach_support::enqueue_send_possible_notification_locked(*this, notify, name);
     }
 }

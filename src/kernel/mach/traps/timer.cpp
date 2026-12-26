@@ -24,6 +24,7 @@ void CompatibilityKernel::dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap)
         const auto object = shared_state_->allocate_mach_object();
         shared_state_->mach_timers.emplace(object,
             KernelSharedState::MachTimer { process_.pid, std::nullopt });
+        shared_state_->note_kernel_event_transition();
         static_cast<void>(
             shared_state_->mach_port_objects.create(object, process_.pid));
         shared_state_->mach_queues.try_emplace(object);
@@ -53,6 +54,7 @@ void CompatibilityKernel::dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap)
             return;
         }
         shared_state_->mach_timer_deadlines.erase(*object);
+        shared_state_->note_kernel_event_transition();
         shared_state_->mach_timers.erase(timer);
         // Tear down the task-local receive name through the common ipc_right
         // path. It marks foreign Send names dead and drains queued rights
@@ -78,6 +80,7 @@ void CompatibilityKernel::dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap)
         }
         timer->second.deadline = deadline;
         shared_state_->mach_timer_deadlines.upsert(*object, deadline);
+        shared_state_->note_kernel_event_transition();
         registers[0] = darwin::mach::success;
         output_.write("[timer] arm pid=" + std::to_string(process_.pid) +
                       " name=" + std::to_string(name) +
@@ -102,6 +105,7 @@ void CompatibilityKernel::dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap)
             armed_time = timer->second.deadline.value_or(0);
             timer->second.deadline.reset();
             shared_state_->mach_timer_deadlines.erase(*object);
+            shared_state_->note_kernel_event_transition();
         }
         if (result_address != 0 &&
             (!memory_.write32(

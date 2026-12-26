@@ -238,6 +238,8 @@ bool CompatibilityKernel::subscribe_workqueue_sources_locked()
     auto& queues = shared_state_->mach_queue_generation;
     xnu::ipc::ReceiveQueueGeneration::DependencyMask mask;
     for (const auto& registration : queue->second) {
+        if (!registration.enabled && !registration.workqueue_servicer)
+            continue;
         if (registration.deferred_delete)
             return false;
         const auto name = static_cast<std::uint32_t>(registration.ident);
@@ -298,7 +300,18 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     MachPollDependencies nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
-    const auto query_source = [&](const KeventRegistration& registration) {
+    const auto source_generation = [&](const KeventRegistration& registration) {
+        using namespace darwin::kqueue;
+        if (registration.filter == filter_process || registration.filter == filter_timer)
+            return std::uint64_t { 0 }; // Own generation guard or deadline.
+        if (registration.vnode_watch)
+            return registration.vnode_watch->revision();
+        if ((registration.filter == filter_read || registration.filter == filter_vnode) &&
+            fsevent_descriptors_.contains(static_cast<std::uint32_t>(registration.ident)))
+            return shared_state_->fsevents.generation();
+        return io_generation;
+    };
+    const auto query_source = [&](const KeventRegistration& registration, std::uint64_t stamp) {
         // Quiet Mach observations and untimed sources do not need to sample
         // the host-mapped Guest clock. Timers share the outer poll's lazy
         // sample when their readiness actually needs to be queried.
@@ -308,7 +321,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (const auto source = kevent_source_state(registration, sampled_guest_time)) {
             if (!source->ready &&
                 registration.filter != darwin::kqueue::filter_timer)
-                registration.inactive_source_io_generation = io_generation;
+                registration.inactive_source_io_generation = stamp;
             return !source->ready ||
                 workqueue_kevent_bucket_active(
                     workqueue_kevent_qos(registration, { }).bucket);
@@ -337,10 +350,6 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     const auto mach_empty = [&](const KeventRegistration& registration) {
         if (mach_kevent_observation_current(registration))
             return true;
-        if (registration.empty_mach_queue_pid != process_.pid ||
-            !registration.empty_mach_queue_object ||
-            !registration.empty_mach_queue_generation)
-            return false;
         if (!mach_lock.owns_lock())
             mach_lock.lock();
         return !probe_mach_kevent_locked(registration, nullptr) &&
@@ -355,11 +364,12 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return mach_empty(registration);
         if (mach_lock.owns_lock())
             mach_lock.unlock();
-        if (registration.inactive_source_io_generation == io_generation &&
+        const auto stamp = source_generation(registration);
+        if (stamp && registration.inactive_source_io_generation == stamp &&
             !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
                 registration.filter == darwin::kqueue::filter_write)))
             return true;
-        return query_source(registration);
+        return query_source(registration, stamp);
     };
     const auto probe = [&](const KeventRegistration& registration) {
         return diagnostics.check(registration, [&] {
@@ -492,18 +502,22 @@ void CompatibilityKernel::note_workqueue_kevent_transition()
 bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
 {
     workqueue_kevent_redrive_ = false;
-    auto& requests = workqueue_socket_requests_;
-    requests.clear();
-    // Nested queues and duplicates cannot resolve a host socket when the
-    // process owns none. Still refresh watches below to remove stale ones.
-    if (!host_sockets_.empty()) {
-        auto& visited = workqueue_visited_;
-        visited.clear();
-        collect_host_socket_requests(darwin::kqueue::workqueue_descriptor,
-            SocketReadable, requests, visited);
+    const auto stamp = std::pair { host_poll_descriptor_generation_, host_sockets_generation_ };
+    if (stamp != workqueue_socket_watch_stamp_) {
+        auto& requests = workqueue_socket_requests_;
+        requests.clear();
+        // Nested queues and duplicates cannot resolve a host socket when the
+        // process owns none. Still refresh watches below to remove stale ones.
+        if (!host_sockets_.empty()) {
+            auto& visited = workqueue_visited_;
+            visited.clear();
+            collect_host_socket_requests(darwin::kqueue::workqueue_descriptor,
+                SocketReadable, requests, visited);
+        }
+        update_host_socket_watches(std::numeric_limits<std::size_t>::max(), requests);
+        requests.clear(); // Retain capacity without keeping sockets alive.
+        workqueue_socket_watch_stamp_ = stamp;
     }
-    update_host_socket_watches(std::numeric_limits<std::size_t>::max(), requests);
-    requests.clear(); // Retain capacity without keeping sockets alive.
     if (!pthread_runtime_.workqueue_open() ||
         !kqueues_.contains(darwin::kqueue::workqueue_descriptor)) {
         return true;
@@ -531,6 +545,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     // Preserve first-seen order and support noncanonical guest QoS masks.
     boost::container::small_vector<Bucket, 8> buckets;
     WorkqueueQosProbe qos_probe { workqueue_qos_buckets_ };
+    std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
     for (const auto& registration : registrations) {
         MachMessageQos message_qos;
         bool mach_ready = false;
@@ -548,7 +563,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                 darwin::mach_message::option_receive) != 0U &&
             (registration.empty_mach_queue_generation == 0U ||
                 !mach_kevent_observation_current(registration))) {
-            const auto name = ready_mach_kevent_name(registration, &message_qos);
+            if (!mach_lock.owns_lock())
+                mach_lock.lock();
+            const auto name = probe_mach_kevent_locked(registration, &message_qos);
             mach_ready = name.has_value();
             if (name && registration.enabled)
                 qos_probe.ports.push_back({ static_cast<std::size_t>(
@@ -556,6 +573,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         }
         const auto qos = workqueue_kevent_qos(
             registration, mach_ready ? message_qos : MachMessageQos { });
+        if (registration.workqueue_servicer && mach_lock.owns_lock())
+            mach_lock.unlock();
         if (registration.workqueue_servicer &&
             !boost_workqueue_qos(
                 *registration.workqueue_servicer, qos.override_priority))
@@ -565,6 +584,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         if (it == buckets.end()) {
             buckets.push_back({ qos.bucket, std::nullopt });
             it = buckets.end() - 1;
+            if (mach_lock.owns_lock())
+                mach_lock.unlock();
             if (!workqueue_kevent_bucket_active(qos.bucket))
                 qos_probe.add_bucket(qos.bucket);
         }
@@ -573,6 +594,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             it->priority = std::max(it->priority, qos.override_priority);
         }
     }
+    if (mach_lock.owns_lock())
+        mach_lock.unlock();
     // The bucket's current servicer also protects ready knotes it has not
     // taken yet. An override need not belong to the knote being processed.
     for (const auto& [bucket, priority, ready] : buckets) {
@@ -636,6 +659,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         return false;
     workqueue_kevent_queued_ = true;
     note_workqueue_kevent_transition();
+    workqueue_kevent_redrive_ = qos_probe.needs_redrive();
     return service_bsd_workqueue(requesting_cpu);
 }
 

@@ -801,6 +801,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
                 host_sockets_[allocated] = host->second;
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
@@ -1050,6 +1051,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
                 host_sockets_[destination] = host->second;
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {

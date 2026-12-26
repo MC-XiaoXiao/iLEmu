@@ -325,6 +325,7 @@ private:
         bool flush_shared { };
     };
     struct SharedRegistry {
+        std::atomic_uint32_t default_scanout_producer_pid_ { };
         mutable std::mutex mutex;
         std::map<std::uint32_t, SharedObject> objects;
         std::set<std::uint32_t> reserved_identifiers;
@@ -347,6 +348,13 @@ private:
     bool update_guest_snapshot(const Backing& backing, HostRectangle rectangle,
         std::span<const std::uint32_t> pixels, bool encode_pixels = false) const;
 
+public:
+    static constexpr std::uint32_t default_scanout_id = 0x100U;
+    std::uint32_t default_scanout_producer() const noexcept
+    {
+        return registry_->default_scanout_producer_pid_.load(std::memory_order_acquire);
+    }
+private:
     mutable std::mutex mutex_;
     std::map<std::uint32_t, Backing> backings_;
     std::map<std::uint32_t, std::size_t> backing_references_;

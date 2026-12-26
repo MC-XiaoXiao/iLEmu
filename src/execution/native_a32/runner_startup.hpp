@@ -41,7 +41,8 @@ inline InitialRunner open_initial_runner(const std::filesystem::path& path,
         candidate->runner.set_startup_control(&startup);
         try {
             if (memory) {
-                candidate->load_private_layout();
+                if (candidate->host_image_loads().empty())
+                    candidate->load_private_layout();
                 if (const auto conflict = memory->host_image_overlap(candidate->host_image_loads())) {
                     std::ostringstream message;
                     message << "native-a32 initial worker private image overlaps live guest VM at 0x"

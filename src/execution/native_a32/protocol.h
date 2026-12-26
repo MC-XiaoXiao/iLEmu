@@ -235,6 +235,7 @@ enum {
     ILEMU_A32_EXT_IMMUTABLE = 4,
     ILEMU_A32_EXT_KERNEL_ENTRY = 8,
     ILEMU_A32_EXT_TIMEOFDAY_COPYOUT = 16,
+    ILEMU_A32_EXT_THREAD_VIEW = 32,
     ILEMU_A32_EXT_CALL_INLINE = 512,
     ILEMU_A32_EXT_COMPACT_CALLS = 1024,
     ILEMU_A32_EXT_REPLY_FUTEX = 2048U,
@@ -470,7 +471,7 @@ typedef struct {
 #else
 #define ILEMU_A32_STATIC_ASSERT _Static_assert
 #endif
-ILEMU_A32_STATIC_ASSERT(sizeof(IlemuKernelView) == 40, "kernel view size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuKernelView) == 56, "kernel view size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Header) == 20, "wire header size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Hello) == 8, "wire hello size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32CanonicalPage) == 16, "wire canonical page size");
