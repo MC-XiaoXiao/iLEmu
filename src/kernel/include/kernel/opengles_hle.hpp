@@ -628,7 +628,7 @@ private:
         static const Command gli_commands[67];
         static std::span<const std::uint8_t> gli_image();
         static const Command commands[63];
-        static const Command extensions[6];
+        static const Command extensions[13];
         static constexpr auto command_count = std::size(commands) + std::size(extensions);
         static const Command& command(std::size_t opcode)
         {
@@ -637,17 +637,17 @@ private:
         }
         static std::span<const std::uint8_t> image();
         static constexpr std::uint32_t header_size = 32;
-        static constexpr std::uint32_t draw_header_size = 368;
+        static constexpr std::uint32_t draw_header_size = 648;
         std::array<std::uint16_t, std::size(gli_commands)> registrations {};
         bool extended {}, gli {};
         std::uint32_t owner_context {}, owner_host_context {}, owner_tls {}, owner_stack_page {};
         std::array<std::uint32_t, 3> index_pages {}, vertex_pages {};
-        static constexpr std::uint32_t gli_header_size = 344;
+        static constexpr std::uint32_t gli_header_size = 468;
         std::uint32_t record_start() const { return gli ? gli_header_size : extended ? draw_header_size : header_size; }
         std::uint32_t capacity() const { return extended ? ring_size : AddressSpace::page_size; }
         static constexpr std::uint32_t ring_size = 16 * AddressSpace::page_size;
-        static constexpr std::uint32_t max_payload = 512;
-        std::uint32_t index_page {}, generation {};
+        static constexpr std::uint32_t max_payload = 1024;
+        std::uint32_t generation {};
         std::vector<std::uint32_t> records;
         std::size_t pending_offset {};
         UserlandHleCall::HostWait pending {};
@@ -688,7 +688,7 @@ private:
             std::uint32_t pointer, stride, width;
             std::span<const std::byte> bytes;
         };
-        std::array<Input, 19> inputs;
+        std::array<Input, 27> inputs;
         std::size_t count {};
         std::uint32_t first {};
         std::span<const std::byte> indices;
@@ -729,6 +729,7 @@ private:
     void set_front_face(const StateCall& call);
     void set_cull_face(const StateCall& call);
     void set_bind_texture(const StateCall& call);
+    void set_bind_renderbuffer(const StateCall& call);
     void set_bind_framebuffer(const StateCall& call);
     void set_blend_func(const StateCall& call);
     void set_pixel_storei(const StateCall& call);

@@ -1827,11 +1827,11 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             if (guest_ && guest_->owner_processor == call.cpu().processor_id() &&
                 (!dispatch_hle_->uses_context_first_dispatch() ||
                     call.prefix_argument(0) == guest_->owner_context)) {
-                guest_->index_page = index_pointer >> 12;
+                const auto index_page = index_pointer >> 12;
                 auto& pages = guest_->index_pages;
-                if (std::ranges::find(pages, guest_->index_page) == pages.end()) {
+                if (std::ranges::find(pages, index_page) == pages.end()) {
                     std::rotate(pages.rbegin(), pages.rbegin() + 1, pages.rend());
-                    pages.front() = guest_->index_page;
+                    pages.front() = index_page;
                 }
             }
         }

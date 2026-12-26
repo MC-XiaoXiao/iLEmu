@@ -11,14 +11,13 @@
 
 namespace ilemu {
 namespace {
-    // Keep each attribute within GuestFrontend::max_payload (32 float4s).
-    // QuartzCore packs 44 enabled bytes per vertex plus ushort indices.
-    constexpr unsigned max_vertices = 32;
+    // Keep each attribute within GuestFrontend::max_payload (64 float4s).
+    constexpr unsigned max_vertices = 64;
     constexpr unsigned max_indices = 256;
-    constexpr unsigned max_snapshot = 44 * max_vertices + 2 * max_indices;
+    constexpr unsigned max_snapshot = 3584;
 
-    // GLI uses all 16 slots for attributes. Legacy slots 0..7 are ES2, 8..10 vertex/normal/color and
-    // 11..18 the per-client-texture-unit coordinates. ARM walks high to low.
+    // GLI uses all 16 slots for attributes. Legacy slots 0..15 are ES2, 16..18 vertex/normal/color and
+    // 19..26 the per-client-texture-unit coordinates. ARM walks high to low.
     struct Array {
         std::uint32_t pointer, width, stride, readable_page;
     };
@@ -30,16 +29,24 @@ namespace {
     };
     struct Header {
         Prefix prefix;
-        std::array<Array, 19> slots;
+        std::array<Array, 27> slots;
+        std::uint32_t second_index_page, third_index_page;
+        std::array<std::uint32_t, 3> vertex_pages;
+        std::uint32_t scratch_stack_page;
+        std::array<std::uint32_t, 32> linked_programs;
     };
     struct GliHeader {
         Prefix prefix;
         std::array<Array, 16> slots;
         std::uint32_t third_index_page;
         std::array<std::uint32_t, 3> vertex_pages;
-        std::array<std::uint32_t, 2> linked_programs;
+        std::array<std::uint32_t, 32> linked_programs;
+        std::uint32_t scratch_stack_page;
     };
-    static_assert(offsetof(GliHeader, linked_programs) == 336);
+    static_assert(offsetof(GliHeader, linked_programs) == 336 &&
+                  offsetof(GliHeader, scratch_stack_page) == 464 &&
+                  offsetof(Header, second_index_page) == 496 &&
+                  offsetof(Header, linked_programs) == 520);
     static_assert(offsetof(Prefix, write_offset) == 16 &&
                   offsetof(Prefix, draws) == 24 &&
                   offsetof(Prefix, array_buffer) == 36 &&
@@ -49,14 +56,14 @@ namespace {
                   gles_abi::programmable_texture_unit_count == 8);
 
     // Neither producer captures integer or per-instance attributes.
-    bool supported_arrays(const auto& context, bool gli)
+    bool supported_arrays(const auto& context)
     {
         const auto& arrays = context.vertex_arrays();
         if (arrays.point_size_array.enabled || arrays.matrix_index_array.enabled ||
             arrays.weight_array.enabled)
             return false;
         for (const auto& [index, array] : arrays.generic_arrays)
-            if ((index >= (gli ? 16U : 8U) && array.enabled) || array.divisor || array.integer)
+            if ((index >= 16U && array.enabled) || array.divisor || array.integer)
                 return false;
         return true;
     }
@@ -66,13 +73,13 @@ namespace {
         const auto& arrays = context.vertex_arrays();
         if (!gli) {
             for (auto i = arrays.texture_arrays.size(); i-- > 0;)
-                visit(static_cast<unsigned>(11 + i), arrays.texture_arrays[i]);
-            visit(10, arrays.color_array);
-            visit(9, arrays.normal_array);
-            visit(8, arrays.vertex_array);
+                visit(static_cast<unsigned>(19 + i), arrays.texture_arrays[i]);
+            visit(18, arrays.color_array);
+            visit(17, arrays.normal_array);
+            visit(16, arrays.vertex_array);
         }
         for (const auto& [index, array] : std::views::reverse(arrays.generic_arrays))
-            if (index < (gli ? 16U : 8U))
+            if (index < 16U)
                 visit(index, array);
     }
 
@@ -257,6 +264,13 @@ constexpr OpenGlesHle::GuestFrontend::Command
         { "_glUniform2f", 3, &OpenGlesHle::set_uniform_scalar },
         { "_glUniform3f", 4, &OpenGlesHle::set_uniform_scalar },
         { "_glBindFramebuffer", 2, &OpenGlesHle::set_bind_framebuffer },
+        { "_glBindFramebufferOES", 2, &OpenGlesHle::set_bind_framebuffer },
+        { "_glBindRenderbuffer", 2, &OpenGlesHle::set_bind_renderbuffer },
+        { "_glBindRenderbufferOES", 2, &OpenGlesHle::set_bind_renderbuffer },
+        { "_glUniform1iv", 3, &OpenGlesHle::set_uniform_data },
+        { "_glUniform2iv", 4, &OpenGlesHle::set_uniform_data },
+        { "_glUniform3iv", 5, &OpenGlesHle::set_uniform_data },
+        { "_glUniform4iv", 6, &OpenGlesHle::set_uniform_data },
         { "_glDrawArrays", 3, nullptr },
         { "_glDrawElements", 4, nullptr },
     };
@@ -277,17 +291,19 @@ std::string_view OpenGlesHle::GuestFrontend::install(
     if (code.empty())
         return "platform";
     static_assert(sizeof(Header) == draw_header_size && offsetof(Prefix, buffered) == header_size);
-    Prefix initial { };
+    Header storage {};
+    auto& initial = storage.prefix;
     initial.owner_tls = call.cpu().cthread_self().value_or(0);
     initial.owner_stack_page =
         call.cpu().registers()[13] / AddressSpace::page_size;
+    owner_stack_page = initial.owner_stack_page;
     initial.write_offset = host_read_offset = record_start();
     owner_processor = call.cpu().processor_id();
     std::array<std::string_view, command_count> symbols;
     for (std::size_t i = 0; i < symbols.size(); ++i)
         symbols[i] = command(i).symbol;
     const auto directory = std::span { symbols }.first(extended ? command_count : std::size(commands));
-    const auto bytes = std::as_bytes(std::span { &initial, 1 }).first(record_start());
+    const auto bytes = std::as_bytes(std::span { &storage, 1 }).first(record_start());
     std::string_view failed_symbol;
     const auto address = call.install_arm_frontend(
         directory, code, bytes, &failed_symbol, true, nullptr, &patches,
@@ -375,40 +391,45 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
     Header legacy {};
     GliHeader gli {};
     auto& state = guest_->gli ? gli.prefix : legacy.prefix;
-    // Each checked tag covers up to two pages.
-    std::array<std::uint32_t, 2 * (16 + 3 + 3)> pages;
+    // Bound lease storage even with disjoint streams. Reuse a certificate
+    // for interleaved arrays and stop extending tags when the budget runs out.
+    std::array<std::uint32_t, 1 + 6 * 16> pages;
     std::size_t count = 0;
-    // Interleaved attributes usually share a page. The exclusive scope keeps
-    // its permission certificate valid through this header publication.
-    std::uint32_t last_tag = 0;
-    const auto readable_page = [&](std::uint32_t address) -> std::uint32_t {
-        constexpr auto page = AddressSpace::page_size;
-        const auto base = address & ~(page - 1U);
-        if (!state.draws || address < 0x10000)
-            return 0;
-        if ((last_tag & 0x7fffffffU) == address / page)
-            return last_tag;
-        if (!memory.accessible(base, page, MemoryPermission::Read))
-            return 0;
-        pages[count++] = base;
-        // A fixed stack allocation can straddle the same boundary every frame.
-        // Bit 31 authorizes the following page only if it was also checked.
-        const bool next = base <= UINT32_MAX - page &&
-            memory.accessible(base + page, page, MemoryPermission::Read);
-        if (next)
-            pages[count++] = base + page;
-        last_tag = (address / page) | (next ? 0x80000000U : 0U);
-        return last_tag;
-    };
     state.enabled = context ? (guest_->extended ? 2U : 1U) : 0U;
     state.has_program = has_linked_program(context);
-    if (context && guest_->gli) {
-        for (unsigned id = 1; id < 64; ++id) {
-            const auto* program = programs_.program(id);
-            if (program && program->linked && !program->delete_pending)
-                gli.linked_programs[id / 32] |= 1U << (id % 32);
+    const auto readable_page = [&](std::uint32_t address) -> std::uint32_t {
+        constexpr auto page = AddressSpace::page_size;
+        if (!state.draws || address < 0x10000)
+            return 0;
+        const auto base = address & ~(page - 1U);
+        const auto used = std::span { pages }.first(count);
+        const auto found = std::ranges::find(used, base);
+        unsigned span = 0;
+        if (found != used.end()) {
+            while (span < 16 && found + span != used.end() &&
+                   found[span] == base + span * page)
+                ++span;
+        } else {
+            // A multi-page accessible() uses one VM interval query. Only
+            // search for a shorter prefix at a mapping or permission boundary.
+            unsigned limit = std::min({16U, static_cast<unsigned>(pages.size() - count),
+                1U + (UINT32_MAX - base) / page});
+            if (limit && memory.accessible(base, limit * page, MemoryPermission::Read))
+                span = limit;
+            else {
+                while (span < limit) {
+                    const auto mid = (span + limit + 1) / 2;
+                    if (memory.accessible(base, mid * page, MemoryPermission::Read))
+                        span = mid;
+                    else
+                        limit = mid - 1;
+                }
+            }
+            for (unsigned i = 0; i < span; ++i)
+                pages[count++] = base + i * page;
         }
-    }
+        return span ? (base / page) | ((span - 1U) << 28) : 0;
+    };
     state.generation = ++guest_->generation;
     if (context && guest_->extended) {
         const auto surface = surfaces_.find(threads_.at(guest_->owner_processor).draw_surface);
@@ -417,19 +438,27 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
         // dependency/target gate for each draw, including across FBO binds.
         state.draws = jit_draws_ && renderer_lifetime_->active() &&
             !(sync_lease_ && !sync_lease_->consumed) && !program_flush_failed_ &&
-            !pixmap && supported_arrays(*context, guest_->gli);
+            !pixmap && supported_arrays(*context);
         state.array_buffer = context->bound_array_buffer;
         state.element_buffer = context->vertex_arrays().bound_element_array_buffer;
-        state.texture_slot = 11 + static_cast<unsigned>(context->client_active_texture_unit);
+        state.texture_slot = 19 + static_cast<unsigned>(context->client_active_texture_unit);
         state.texture_limit = open_gles_guest_capabilities(context->guest_capabilities).texture_units;
-        if (guest_->gli) {
-            // GLI repurposes the two ES1 client texture fields at +44/+48.
-            state.texture_slot = guest_->owner_stack_page;
-            state.index_page = readable_page(guest_->index_pages[0] << 12);
-            state.texture_limit = readable_page(guest_->index_pages[1] << 12);
-            gli.third_index_page = readable_page(guest_->index_pages[2] << 12);
-        } else
-            state.index_page = readable_page(guest_->index_page << 12);
+        (guest_->gli ? gli.linked_programs : legacy.linked_programs) = programs_.linked_mask();
+        // Any protection change (including RW -> R) or unmap invalidates
+        // guard_readable_pages. The producer also compares the actual SP page.
+        const auto stack = guest_->owner_stack_page;
+        if (state.draws && stack > 16 && memory.accessible((stack - 1) << 12,
+                AddressSpace::page_size, MemoryPermission::Read | MemoryPermission::Write)) {
+            pages[count++] = (stack - 1) << 12;
+            (guest_->gli ? gli.scratch_stack_page : legacy.scratch_stack_page) = stack;
+        }
+        if (guest_->gli)
+            state.texture_slot = stack;
+        state.index_page = readable_page(guest_->index_pages[0] << 12);
+        (guest_->gli ? state.texture_limit : legacy.second_index_page) =
+            readable_page(guest_->index_pages[1] << 12);
+        (guest_->gli ? gli.third_index_page : legacy.third_index_page) =
+            readable_page(guest_->index_pages[2] << 12);
         state.vertex_array = context->bound_vertex_array;
         visit_arrays(*context, guest_->gli, [&](unsigned slot, const auto& array) {
             if (array.enabled)
@@ -440,7 +469,7 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
                 const auto width = snapshot_width(array);
                 auto& cache = guest_->vertex_pages;
                 const auto page = array.pointer >> 12;
-                if (guest_->gli && std::ranges::find(cache, page) == cache.end()) {
+                if (std::ranges::find(cache, page) == cache.end()) {
                     std::rotate(cache.rbegin(), cache.rbegin() + 1, cache.rend());
                     cache.front() = page;
                 }
@@ -448,10 +477,11 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
                     readable_page(array.pointer) };
             }
         });
+        auto& tags = guest_->gli ? gli.vertex_pages : legacy.vertex_pages;
+        for (std::size_t i = 0; i < tags.size(); ++i)
+            tags[i] = readable_page(guest_->vertex_pages[i] << 12);
     }
     if (guest_->gli) {
-        for (std::size_t i = 0; i < gli.vertex_pages.size(); ++i)
-            gli.vertex_pages[i] = readable_page(guest_->vertex_pages[i] << 12);
         if (!memory.write32(guest_->data, guest_->owner_tls) ||
             !memory.write32(guest_->data + 4, guest_->owner_context))
             return;
@@ -478,7 +508,7 @@ bool OpenGlesHle::GuestDraw::decode(const ContextState& context, bool indexed,
     std::span<const std::uint32_t> words, bool gli)
 {
     auto payload = std::as_bytes(words.subspan(indexed ? 4 : 3));
-    if (payload.size() > max_snapshot || !supported_arrays(context, gli))
+    if (payload.size() > max_snapshot || !supported_arrays(context))
         return false;
     first = indexed ? 0 : words[1];
     auto vertices = indexed ? 0U : words[2];
@@ -493,22 +523,17 @@ bool OpenGlesHle::GuestDraw::decode(const ContextState& context, bool indexed,
             return false;
         indices = payload.first(bytes);
         payload = payload.subspan(padded);
-        unsigned mask = 0;
+        first = UINT32_MAX;
+        unsigned last = 0;
         for (unsigned i = 0; i < bytes; i += size) {
             auto index = std::to_integer<unsigned>(indices[i]);
             if (size == 2)
                 index |= std::to_integer<unsigned>(indices[i + 1]) << 8;
-            // VBO-only draws need no client vertex range. Their indices may
-            // address any part of the captured buffers, even sparse offsets.
-            if (index >= max_vertices) {
-                mask = 0;
-                break;
-            }
-            mask |= 1U << index;
+            first = std::min(first, index);
+            last = std::max(last, index);
         }
-        vertices = static_cast<unsigned>(std::bit_width(mask));
-        if (mask & (mask + 1U))
-            vertices = 0;
+        // Only client arrays below require a bounded contiguous span.
+        vertices = last - first + 1;
     }
     bool valid = true, has_buffered = false;
     visit_arrays(context, gli, [&](unsigned, const auto& array) {
@@ -611,11 +636,11 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
     if (!memory.copy_out(guest.data, std::as_writable_bytes(std::span { &header, 1 })
             .first(offsetof(Header, slots))))
         return false;
-    if (!guest.gli && call && !header.publication_busy && !header.owner_tls &&
-        !guest.owner_retired && call->cpu().processor_id() == guest.owner_processor &&
-        !call->cpu().cthread_self().value_or(0)) {
+    if (!guest.gli && call && !header.publication_busy &&
+        !guest.owner_retired && call->cpu().processor_id() == guest.owner_processor) {
         const auto page = call->cpu().registers()[13] / AddressSpace::page_size;
-        if (header.owner_stack_page != page)
+        guest.owner_stack_page = page;
+        if (!header.owner_tls && header.owner_stack_page != page)
             memory.write32(guest.data + offsetof(Prefix, owner_stack_page), page);
     }
     const auto begin = guest.host_read_offset;
@@ -634,16 +659,21 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
         }
         guest.host_read_offset = end;
     }
-    // A preempted publisher may still hold the old cursor. Otherwise reclaim
-    // at frame boundaries as well as on overflow, leaving room for a full frame.
+    // A peer can publish after the prefix copy. Recheck both the lock and
+    // cursor under exclusive access before recycling any consumed bytes.
     if (!header.publication_busy && end != guest.record_start() &&
-        (end >= guest.capacity() - max_snapshot - 20 ||
+        ((call && call->cpu().processor_id() == guest.owner_processor) ||
+            end >= guest.capacity() / 2 ||
             (call && (call->symbol() == "_IOMobileFramebufferSwapEnd" ||
                 call->symbol() == "_glFlush" || call->symbol() == "_glFinish" ||
                 call->symbol() == "-[EAGLContext presentRenderbuffer:]" ||
-                call->symbol() == "-[EAGLContext presentRenderbuffer:atTime:]"))) &&
-        memory.write32(guest.data + offsetof(Prefix, write_offset), guest.record_start()))
-        guest.host_read_offset = guest.record_start();
+                call->symbol() == "-[EAGLContext presentRenderbuffer:atTime:]")))) {
+        const AddressSpace::ExclusiveAccess access { memory };
+        const auto cursor = guest.data + static_cast<std::uint32_t>(offsetof(Prefix, write_offset));
+        if (guest.mapping.valid() && memory.read32(guest.data + offsetof(Prefix, publication_busy)) == 0 &&
+            memory.read32(cursor) == end && memory.write32(cursor, guest.record_start()))
+            guest.host_read_offset = guest.record_start();
+    }
     return end == begin || replay_guest_records(memory, call, retry);
 }
 
@@ -691,11 +721,11 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         if (command.apply == &OpenGlesHle::set_tex_envfv &&
             records.size() >= 3 && records[2] == gles_abi::texture_environment_color)
             words = 6;
-        if (guest.gli && command.apply == &OpenGlesHle::set_uniform_data) {
+        if (command.apply == &OpenGlesHle::set_uniform_data) {
             const bool matrix = command.symbol.starts_with("_glUniformMatrix");
             const unsigned prefix = matrix ? 3 : 2;
             const auto components = words - prefix;
-            if (records.size() <= prefix || !records[2] || records[2] > 64 / components ||
+            if (records.size() <= prefix || !records[2] || records[2] > 128 / components ||
                 (matrix && records[3]))
                 return malformed();
             words = prefix + records[2] * components;

@@ -264,6 +264,7 @@ void OpenGlesHle::finish_program_link(UserlandHleCall& call,
     const auto name = call.argument(0);
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
+    programs_.refresh_linked_mask(name);
     // The host compiler links complete programs. Single separable stages
     // retain the guest linker's interface and typed uniforms.
     if (!prepared->linked ||
@@ -281,6 +282,7 @@ void OpenGlesHle::finish_program_link(UserlandHleCall& call,
             profile.position_attribute == "vertex_position"
         ? std::make_shared<GlesProgramState::Program>(*prepared) : nullptr;
     prepared->linked = false;
+    programs_.refresh_linked_mask(name);
     sync_guest_frontend(call.memory());
     auto finish = [this, name, saved, fallback](UserlandHleCall& completed, bool linked) {
         auto* program = programs_.program(name);
@@ -292,6 +294,7 @@ void OpenGlesHle::finish_program_link(UserlandHleCall& call,
             if (!program->linked)
                 completed.output().marker("[gles] GLSL link failed: " + program->info_log);
         }
+        programs_.refresh_linked_mask(name);
         sync_guest_frontend(completed.memory());
     };
     with_program_renderer(call, [this, name, finish](UserlandHleCall& ready, bool available) {

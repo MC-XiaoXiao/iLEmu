@@ -75,7 +75,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
                 COMMAND "${GLES_TEST_OBJCOPY}" -O binary --only-section=.text "${guest}.o" "${guest}.bin"
                 COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin" "-DOUTPUT=${guest}.inc" -P "${embed}"
                 COMMAND "${CMAKE_COMMAND}" -E rm -f "${guest}.o" "${guest}.bin"
-                DEPENDS "${source}" "${embed}" VERBATIM)
+                DEPENDS "${source}" "${embed}"
+                    "${PROJECT_SOURCE_DIR}/src/kernel/graphics/gles_guest_entry.inc"
+                    "${PROJECT_SOURCE_DIR}/src/kernel/graphics/gles_guest_draw.inc" VERBATIM)
             target_sources(gles_frontend_test PRIVATE "${guest}.inc")
         endforeach()
         target_include_directories(gles_frontend_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

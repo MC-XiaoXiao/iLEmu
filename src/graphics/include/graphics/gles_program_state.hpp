@@ -52,6 +52,7 @@ public:
         // Legacy locations (type == 0) have no reflected shape.
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+        std::uint64_t revision { 1 };
         [[nodiscard]] std::uint32_t components() const
         {
             return columns * rows;
@@ -75,8 +76,12 @@ public:
     struct Program;
     class Uniforms {
         friend struct Program;
+        friend class GlesProgramState;
         using Entry = std::pair<std::int32_t, UniformValue>;
-        using Entries = std::vector<Entry>;
+        struct Entries {
+            std::vector<Entry> values;
+            std::uint64_t revision { 1 };
+        };
         std::shared_ptr<Entries> entries_;
         const Entries& read() const
         {
@@ -92,22 +97,23 @@ public:
             return *entries_;
         }
     public:
-        auto begin() const { return read().begin(); }
-        auto end() const { return read().end(); }
-        auto size() const { return read().size(); }
+        auto begin() const { return read().values.begin(); }
+        auto end() const { return read().values.end(); }
+        auto size() const { return read().values.size(); }
+        std::uint64_t revision() const { return read().revision; }
         void clear() { entries_.reset(); }
         auto upper_bound(std::int32_t location) const
         {
-            return std::ranges::upper_bound(read(), location, {}, &Entry::first);
+            return std::ranges::upper_bound(read().values, location, {}, &Entry::first);
         }
         auto find(std::int32_t location) const
         {
-            const auto it = std::ranges::lower_bound(read(), location, {}, &Entry::first);
+            const auto it = std::ranges::lower_bound(read().values, location, {}, &Entry::first);
             return it != end() && it->first == location ? it : end();
         }
         UniformValue& operator[](std::int32_t location)
         {
-            auto& entries = write();
+            auto& entries = write().values;
             auto it = std::ranges::lower_bound(entries, location, {}, &Entry::first);
             if (it == entries.end() || it->first != location)
                 it = entries.emplace(it, location, UniformValue {});
@@ -186,6 +192,8 @@ public:
     };
 
     void reset();
+    const auto& linked_mask() const { return linked_mask_; }
+    void refresh_linked_mask(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
     [[nodiscard]] Shader* shader(std::uint32_t name);
@@ -237,6 +245,8 @@ private:
     [[nodiscard]] std::uint32_t allocate_object_name();
     void collect_deleted_shaders();
 
+    std::array<std::uint32_t, 32> linked_mask_ {};
+    std::uint64_t uniform_revision_ { 1 };
     std::map<std::uint32_t, Shader> shaders_;
     std::map<std::uint32_t, Program> programs_;
     std::uint32_t next_object_name_ { 1U };

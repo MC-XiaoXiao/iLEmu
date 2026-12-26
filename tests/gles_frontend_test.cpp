@@ -5,6 +5,7 @@
 #include "../src/execution/native_a32/protocol.h"
 #ifdef GLES_TEST_EGL
 #include "../src/host/graphics/egl_program_renderer.hpp"
+#include <GLES2/gl2.h>
 #endif
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/display.hpp"
@@ -543,7 +544,7 @@ static void check_gli(Output& output)
     auto& regs = cpu.registers();
     unsigned owner = handle, sp = stack;
     const auto run = [&](std::string_view name, std::initializer_list<unsigned> args,
-                         unsigned bytes, std::optional<unsigned> transfer = {}) {
+                         unsigned bytes, std::optional<unsigned> transfer = {}, bool noop = false) {
         const auto i = static_cast<unsigned>(std::ranges::find(symbols, name) - symbols.begin());
         assert(i < table.size());
         const auto fallback = base + *memory.read32(base + 8*i + 4);
@@ -583,7 +584,9 @@ static void check_gli(Output& output)
         }
         assert(result.svc && regs[13] == sp && regs[14] == sentinel);
         assert(memory.read32(data + 16) == before + bytes);
-        if (!bytes) {
+        if (noop) {
+            assert(!bytes && *result.svc == 0x70);
+        } else if (!bytes) {
             assert(*result.svc == (userland_hle_svc_namespace | installed.id));
             assert(std::equal(saved.begin(), saved.begin()+4, regs.begin()));
         } else {
@@ -632,44 +635,56 @@ static void check_gli(Output& output)
     for (auto name : {"_glUniform4f","_glVertexAttrib4f"})
         run(name, {1,2,3,4,5}, 24);
     assert(memory.write32(data+20, 1));
-    for (unsigned i = 0; i < 64; ++i)
+    for (unsigned i = 0; i < 128; ++i)
         assert(memory.write32(values+4*i, 100+i));
     for (auto name : {"_glUniform4fv", "_glUniform4iv"}) {
         run(name, {7,1,values}, 28);
         const auto record = run(name, {7,4,values}, 76);
         assert(memory.read32(record+72) == 115);
         assert(memory.read32(run(name, {7,16,values}, 268)+264) == 163);
-        run(name, {7,17,values}, 0);
-        run(name, {7,0,values}, 0);
+        assert(memory.read32(run(name, {7,32,values}, 524)+520) == 227);
+        run(name, {7,33,values}, 0);
+        run(name, {7,0,0}, 0, {}, true);
+        run(name, {UINT32_MAX,1,0}, 0, {}, true);
+        ++owner;
+        run(name, {UINT32_MAX,1,0}, 0);
+        --owner;
         run(name, {7,0x40000001,values}, 0);
     }
+    run("_glUniform1f", {UINT32_MAX,0}, 0, {}, true);
     const auto matrix = run("_glUniformMatrix4fv", {5,1,0,values}, 80);
     assert(memory.read32(matrix+16) == 100 && memory.read32(matrix+76) == 115);
     run("_glUniformMatrix4fv", {5,1,1,values}, 0);
-    run("_glUniformMatrix4fv", {5,5,0,values}, 0);
-    run("_glUniformMatrix4fv", {5,0,0,values}, 0);
+    run("_glUniformMatrix4fv", {5,8,0,values}, 528);
+    run("_glUniformMatrix4fv", {5,9,0,values}, 0);
+    run("_glUniformMatrix4fv", {5,0,0,values}, 0, {}, true);
     run("_glUniformMatrix4fv", {5,4,0,0xffffff80U}, 0);
     run("_glUniform4fv", {7,16,indices-128}, 268);
     run("_glUniformMatrix3fv", {5,7,0,values}, 268);
-    run("_glUniformMatrix3fv", {5,8,0,values}, 0);
+    run("_glUniformMatrix3fv", {5,15,0,values}, 0);
     run("_glUniformMatrix2fv", {5,16,0,values}, 272);
     run("_glUseProgram", {0}, 8);
     assert(memory.read32(data+20) == 0);
+    run("_glUniform1f", {UINT32_MAX,0}, 0);
     run("_glUniform1fv", {1,1,values}, 0);
+    run("_glUniform1fv", {UINT32_MAX,1,0}, 0);
+    run("_glUniform1fv", {1,0,0}, 0);
     UserlandHleCall swap(registry, peer, memory, output, 1, "_IOMobileFramebufferSwapEnd");
     assert(hle.drain_guest_records(memory, &swap));
     assert(memory.read32(data+16) == guest.record_start());
-    // Exercise both halves of the link mask and replay typed arrays from
+    // Exercise both ends of the link mask and replay typed arrays from
     // their inline snapshots after the guest has overwritten the source.
     const auto low = hle.programs_.create_program();
     hle.programs_.program(low)->linked = true;
     auto high = low;
-    while (high < 63)
+    hle.programs_.refresh_linked_mask(low);
+    while (high < 1023)
         high = hle.programs_.create_program();
     auto& linked = *hle.programs_.program(high);
     linked.linked = true;
     linked.active_uniforms = { { "weights[0]", 0x8b52, 16 }, { "matrices[0]", 0x8b5c, 4 } };
     hle.programs_.initialize_uniforms(linked);
+    hle.programs_.refresh_linked_mask(high);
     hle.threads_[0].gl_error = 0;
     hle.sync_guest_frontend(memory);
     run("_glUseProgram", {low}, 8);
@@ -685,7 +700,7 @@ static void check_gli(Output& output)
         const auto& floats = linked.uniforms[location].values;
         assert(floats.size() == 64 && std::bit_cast<unsigned>(floats.back()) == 163);
     }
-    for (unsigned unknown : {2U, 64U}) {
+    for (unsigned unknown : {2U, 1024U}) {
         run("_glUseProgram", {unknown}, 8);
         run("_glUniform4fv", {0,1,values}, 0);
     }
@@ -732,7 +747,7 @@ static void check_gli(Output& output)
     OpenGlesHle::GuestDraw unsupported;
     assert(!unsupported.decode(hle.contexts_[1], true, payload, true));
     array.integer = false;
-    assert(memory.write16(indices, 31));
+    assert(memory.write16(indices, 65));
     run("_glDrawElements", {4,3,0x1403,indices}, 0);
     // Isolate one valid captured draw, then force a host-side mode error.
     // The peer has a different current context and must see no GL error.
@@ -742,6 +757,45 @@ static void check_gli(Output& output)
     assert(hle.drain_guest_records(memory, &swap));
     assert(hle.threads_[0].gl_error == gles_abi::invalid_enum && !hle.threads_[1].gl_error);
     assert(memory.read32(data+16) == guest.record_start());
+    // Certify a 64 KiB stream and the page below a shallow stack. The
+    // highest vertex lies on page 15 and the sparse span starts above zero.
+    constexpr unsigned stream = 0x40000000, lower = (stack & ~4095U) - 4096;
+    constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+    assert(memory.map_anonymous(stream, 65536, rw, AddressSpace::AnonymousMappingMode::Exclusive));
+    assert(memory.map_anonymous(lower, 4096, rw, AddressSpace::AnonymousMappingMode::Exclusive));
+    hle.enable_fast_draws();
+    assert(hle.renderer_lifetime_->activate());
+    array.pointer = stream;
+    array.stride = 256;
+    guest.index_pages[0] = indices >> 12;
+    guest.owner_stack_page = stack >> 12;
+    hle.sync_guest_frontend(memory);
+    assert(memory.read32(data+64+15*16+12) == ((stream >> 12) | 0xf0000000U));
+    assert(memory.read32(data+464) == stack >> 12);
+    assert(memory.write16(indices, 192) && memory.write16(indices+2, 255) &&
+           memory.write16(indices+4, 210) && memory.write32(stream+192*256, 0x12345678));
+    sp = (stack & ~4095U) + 128;
+    assert(memory.write32(sp, indices));
+    const auto sparse = run("_glDrawElements", {4,3,0x1403,indices}, 1052);
+    std::array<unsigned, 262> sparse_words {};
+    assert(memory.copy_out(sparse+4, std::as_writable_bytes(std::span {sparse_words})));
+    OpenGlesHle::GuestDraw sparse_draw;
+    assert(sparse_draw.decode(hle.contexts_[1], true, sparse_words, true));
+    assert(sparse_draw.first == 192 && sparse_draw.vertex(array, 192, 16, 64).size() == 1024);
+    assert(sparse_words[6] == 0x12345678);
+    assert(memory.protect(lower, 4096, MemoryPermission::Read));
+    assert(memory.read32(data+24) == 0);
+    run("_glDrawElements", {4,3,0x1403,indices}, 0);
+    guest.host_read_offset = *memory.read32(data+16);
+    hle.sync_guest_frontend(memory);
+    assert(memory.read32(data+464) == 0);
+    run("_glDrawArrays", {4,192,64}, 0);
+    assert(memory.protect(lower, 4096, rw));
+    hle.sync_guest_frontend(memory);
+    assert(memory.read32(data+24) == 1 && memory.read32(data+464) == stack >> 12);
+    memory.unmap(lower, 4096);
+    assert(memory.read32(data+24) == 0);
+    sp = stack;
     for (const auto* name : { "_glBindVertexArray", "_glBindVertexArrayOES",
              "_glVertexAttribIPointer", "_glVertexAttribDivisor" })
         assert(std::ranges::find(symbols, name) == symbols.end());
@@ -769,6 +823,119 @@ static void check_gli(Output& output)
     run("_glViewport", {1,2,3,4}, 0);
     assert(!*memory.read32(data) && !*memory.read32(data+4) && !*memory.read32(data+8));
     std::cout << "PASS GLI ARM producer " << sizeof(gli_producer) << " bytes\n";
+}
+
+static void check_legacy_arm(Output& output)
+{
+    using Frontend = OpenGlesHle::GuestFrontend;
+    auto space = std::make_unique<AddressSpace>();
+    auto& memory = *space;
+    auto model = make_arm_cpu_model(ArmCpuModelKind::CortexA8, 600000000);
+    CpuCluster cluster(1, 1, memory, true, *model);
+    auto& cpu = cluster.cpu(0);
+    cpu.set_svc_dispatch_mode(SvcDispatchMode::Deferred);
+    UserlandHleRegistry registry(memory, output, UserlandHleRegistry::RoutinePolicy::PreferFirmware);
+    OpenGlesHle hle(registry, {});
+    constexpr unsigned base = 0x20000000, data = base + 4096, stack = 0x30000f00;
+    constexpr unsigned values = 0x30001000, indices = 0x30002000, sentinel = 0x30003000;
+    constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+    assert(memory.map_anonymous(base, 4096 + Frontend::ring_size, rw,
+        AddressSpace::AnonymousMappingMode::Exclusive));
+    assert(memory.map_anonymous(stack & ~4095U, 16384, rw, AddressSpace::AnonymousMappingMode::Exclusive));
+    assert(memory.copy_in(base, std::as_bytes(std::span { producer })));
+    constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+    assert(memory.write32(sentinel, 0xef000070) && memory.protect(sentinel, 4096, rx));
+    assert(memory.protect(base, 4096, rx));
+    auto& guest = *hle.guest_;
+    guest.extended = true;
+    guest.data = data;
+    guest.mapping = memory.observe_mapping(data, guest.capacity());
+    guest.host_read_offset = guest.record_start();
+    guest.index_pages[2] = indices >> 12;
+    guest.vertex_pages[2] = values >> 12;
+    assert(memory.write32(data + 4, stack >> 12));
+    hle.threads_[0].context = 1;
+    auto& context = hle.contexts_[1];
+    context.client_api = 3;
+    hle.enable_fast_draws();
+    assert(hle.renderer_lifetime_->activate());
+    auto name = hle.programs_.create_program();
+    while (name < 777)
+        name = hle.programs_.create_program();
+    auto& program = *hle.programs_.program(name);
+    program.linked = true;
+    program.active_uniforms = { { "v[0]", 0x8b52, 32 }, { "i[0]", 0x8b55, 32 } };
+    hle.programs_.initialize_uniforms(program);
+    hle.programs_.refresh_linked_mask(name);
+    hle.sync_guest_frontend(memory);
+    const auto run = [&](std::string_view symbol, std::initializer_list<unsigned> args,
+                         unsigned bytes, bool noop = false) {
+        unsigned opcode = 0;
+        while (opcode < Frontend::command_count && Frontend::command(opcode).symbol != symbol)
+            ++opcode;
+        assert(opcode < Frontend::command_count);
+        auto& regs = cpu.registers();
+        unsigned i = 0;
+        for (auto word : args) {
+            if (i < 4)
+                regs[i] = word;
+            else
+                assert(memory.write32(stack + (i-4)*4, word));
+            ++i;
+        }
+        regs[13] = stack;
+        regs[14] = sentinel;
+        regs[15] = base + *memory.read32(base + opcode*8);
+        cpu.set_cpsr(0x10);
+        const auto before = *memory.read32(data+16);
+        const auto result = cpu.run(50000);
+        assert(result.svc && *result.svc == (bytes || noop ? 0x70U : 0U));
+        assert(regs[13] == stack && regs[14] == sentinel);
+        assert(memory.read32(data+16) == before + bytes);
+        if (bytes)
+            assert(memory.read32(data+before) == ((opcode << 16) | bytes));
+        return data + before;
+    };
+    for (unsigned i = 0; i < 128; ++i)
+        assert(memory.write32(values+4*i, 100+i));
+    run("_glUniform4fv", {UINT32_MAX,1,0}, 0);
+    run("_glUseProgram", {name}, 8);
+    run("_glUniform1i", {UINT32_MAX,7}, 0, true);
+    run("_glUniform4fv", {UINT32_MAX,1,0}, 0, true);
+    run("_glUniform4fv", {0,0,0}, 0, true);
+    run("_glUniform4fv", {0,32,values}, 524);
+    run("_glUniform4iv", {32,32,values}, 524);
+    run("_glBindFramebufferOES", {0x8d40,9}, 12);
+    run("_glBindRenderbuffer", {0x8d41,0}, 12);
+    run("_glBindRenderbufferOES", {0x8d41,0}, 12);
+    UserlandHleCall drain(registry, cpu, memory, output, 1, "_glGetError");
+    assert(hle.drain_guest_records(memory, &drain));
+    assert(!hle.threads_[0].gl_error && context.bound_framebuffer == 9);
+    assert(std::bit_cast<unsigned>(program.uniforms[0].values.back()) == 227);
+    assert(program.uniforms[32].integers.back() == 227);
+    assert(memory.read32(data+16) == guest.record_start());
+    for (const auto* symbol : {"_glUniform1iv", "_glUniform2iv", "_glUniform3iv"})
+        run(symbol, {0,2,values}, 12 + 8 * static_cast<unsigned>(symbol[10]-'0'));
+    run("_glBindBuffer", {0x8892,1}, 12);
+    for (unsigned i = 0; i < 16; ++i) {
+        run("_glVertexAttribPointer", {i,4,0x1406,0,16,0}, 28);
+        run("_glEnableVertexAttribArray", {i}, 8);
+    }
+    assert(memory.read32(data+28) == 0xffff && memory.read32(data+32) == 0xffff);
+    run("_glBindBuffer", {0x8893,2}, 12);
+    run("_glDrawElements", {4,300,0x1405,0}, 20);
+    run("_glBindBuffer", {0x8893,0}, 12);
+    run("_glBindBuffer", {0x8892,0}, 12);
+    run("_glVertexAttribPointer", {15,4,0x1406,0,16,values}, 28);
+    assert(memory.write16(indices, 5) && memory.write16(indices+2, 68));
+    const auto record = run("_glDrawElements", {4,2,0x1403,indices}, 1048);
+    assert(memory.read32(record+24) == 120);
+    run("_glUseProgram", {1024}, 8);
+    run("_glUniform4fv", {0,0,0}, 0);
+    assert(memory.write32(data+8, 1) && memory.write32(data+16, 32));
+    run("_glBindFramebufferOES", {0x8d40,9}, 0);
+    run("_glUseProgram", {0}, 8);
+    std::cout << "PASS legacy ARM producer " << sizeof(producer) << " bytes\n";
 }
 
 static auto frontend_symbols()
@@ -994,7 +1161,7 @@ static void check_install(Output& output, ArmCpuModelKind kind)
             assert(memory.read32(*queue + before + 4 * (prefix + 1 + i)) ==
                    100 + i);
     };
-    for (unsigned i = 0; i < 16; ++i)
+    for (unsigned i = 0; i < 32; ++i)
         assert(memory.write32(stack + i * 4, 100 + i));
     constexpr auto bad = 0x50000000U;
     assert(!memory.accessible(bad, 4, MemoryPermission::Read));
@@ -1007,7 +1174,6 @@ static void check_install(Output& output, ArmCpuModelKind kind)
     assert(memory.read32(*queue + 20) == 0);
     execute(60, 1, bad, 0, 0);
     assert(memory.write32(*queue + 20, 1));
-    execute(60, 1, bad, 0, 0, ~0U);
     execute(44, 0, 0, 0, 1, 0);
     assert(memory.read32(*queue + 20) == 0);
     execute(62, 1, 0, bad, 0, 0);
@@ -1016,11 +1182,11 @@ static void check_install(Output& output, ArmCpuModelKind kind)
     execute(56, 1, 2, 3, 5);
     for (unsigned i = 57; i <= 60; ++i) {
         execute(i, 1, stack, 0, i - 54);
-        execute(i, 2, stack, 0, 0);
+        execute(i, 2, stack, 0, 2 + 2 * (i - 56));
     }
     for (unsigned i : { 61U, 62U }) {
         execute(i, 1, 0, stack, i == 61 ? 12 : 19);
-        execute(i, 2, 0, stack, 0);
+        execute(i, 2, 0, stack, i == 61 ? 21 : 35);
         execute(i, 1, 1, stack, 0);
     }
 #endif
@@ -1450,6 +1616,149 @@ static void check_residency(OpenGlesHle& hle, UserlandHleRegistry& registry,
 }
 
 #ifdef GLES_TEST_EGL
+static void check_egl_streaming(GlesProgramRenderer& renderer)
+{
+    namespace gl = gles_abi;
+    constexpr auto vertex = "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}";
+    constexpr auto fragment = "precision mediump float; uniform vec4 color;"
+        "void main(){gl_FragColor=color;}";
+    GlesProgramState programs;
+    const auto a = programs.create_program(), b = programs.create_program();
+    for (const auto name : {a, b}) {
+        auto result = renderer.link(name, vertex, fragment, {{"pos", 0}});
+        assert(result.linked);
+        auto& object = *programs.program(name);
+        object.linked = true;
+        object.active_uniforms = std::move(result.active_uniforms);
+        programs.initialize_uniforms(object);
+    }
+    constexpr auto one = std::bit_cast<unsigned>(1.0F);
+    constexpr std::array red {one, 0U, 0U, one}, green {0U, one, 0U, one};
+    const auto color = [&](unsigned name, const auto& words) {
+        assert(programs.set_uniform(name, 0, GlesProgramState::Scalar::Float, 1, 4, words, false));
+    };
+    color(a, red);
+    color(b, green);
+    auto& uniforms = programs.program(a)->uniforms;
+    const auto frozen = uniforms;
+    color(a, red);
+    assert(frozen.begin() == uniforms.begin() && frozen.revision() == uniforms.revision());
+    auto signed_red = red;
+    signed_red[1] = std::bit_cast<unsigned>(-0.0F);
+    color(a, signed_red);
+    assert(frozen.begin() != uniforms.begin() && frozen.revision() < uniforms.revision());
+    assert(std::bit_cast<unsigned>(uniforms.begin()->second.values[1]) == signed_red[1]);
+    assert(std::bit_cast<unsigned>(frozen.begin()->second.values[1]) == 0);
+    assert(uniforms.begin()->second.revision == uniforms.revision());
+
+    const auto matrices = programs.create_program();
+    auto& matrix_program = *programs.program(matrices);
+    matrix_program.linked = true;
+    matrix_program.active_uniforms = { { "m[0]", 0x8b5a, 2 } };
+    programs.initialize_uniforms(matrix_program);
+    constexpr std::array row_major {one, 0U, one, one};
+    constexpr std::array column_major {one, one, 0U, one};
+    assert(programs.set_uniform(matrices, 1, GlesProgramState::Scalar::Float, 2, 2, row_major, true));
+    const auto snapshot = matrix_program.uniforms;
+    assert(programs.set_uniform(matrices, 1, GlesProgramState::Scalar::Float, 2, 2, column_major, false));
+    assert(programs.set_uniform(matrices, 1, GlesProgramState::Scalar::Float, 2, 2, row_major, true));
+    assert(snapshot.begin() == matrix_program.uniforms.begin());
+
+    GlesProgramDraw draw;
+    draw.vertex_count = 3;
+    const auto version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    const auto extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (std::string_view {version}.starts_with("OpenGL ES 3.") ||
+        std::string_view {extensions}.find("GL_OES_element_index_uint") != std::string_view::npos)
+        draw.indices_u32 = {0, 1, 2};
+    else
+        draw.indices = {0, 1, 2};
+    auto& attr = draw.attributes.emplace_back();
+    attr.location = 0;
+    attr.size = 2;
+    attr.type = gl::float_type;
+    attr.stride = 8;
+    const std::array<float, 6> vertices { -1, -1, 3, -1, -1, 3 };
+    const auto bytes = std::as_bytes(std::span { vertices });
+    attr.client.assign(bytes.begin(), bytes.end());
+    GlesRasterState state;
+    state.viewport_width = state.viewport_height = 2;
+    state.render_target_inverted_vertical = true;
+    const GlesRenderTargetKey key { 9, 1 };
+    DisplayFrame frame { 2, 2, 0, {0, 0, 0, 0} }, out;
+    const auto submit = [&](unsigned name) {
+        draw.program = name;
+        draw.state = programs.program(name);
+        assert(renderer.draw(frame, key, draw, gl::triangles, state));
+        frame.pixels.clear();
+    };
+    const auto expect = [&](unsigned pixel) {
+        assert(renderer.readback(out, key) && out.pixels == std::vector<unsigned>(4, pixel));
+    };
+    submit(a);
+    expect(0xffff0000);
+    submit(b);
+    expect(0xff00ff00);
+    // Two backends can share the worker thread. Creating and releasing
+    // another context must invalidate the worker's current-context cache.
+    {
+        auto other = create_egl_program_renderer(nullptr);
+        assert(other);
+        other->use_dedicated_thread();
+        assert(other->link(a, vertex, fragment, {{"pos", 0}}).linked);
+        submit(a);
+        expect(0xffff0000);
+    }
+    // Cross every slice boundary and reuse the first slice before readback.
+    attr.client.resize(300 * 1024);
+    for (unsigned i = 0; i < 6; ++i)
+        submit(i % 2 ? a : b);
+    expect(0xffff0000);
+    attr.client.resize(bytes.size());
+    draw.instance_count = 2;
+    submit(b);
+    expect(0xff00ff00);
+    draw.instance_count = 1;
+    draw.indices_u32.clear();
+    draw.indices = {0, 1, 2};
+    submit(a);
+    expect(0xffff0000);
+    const auto fetch = programs.create_program();
+    assert(renderer.link(fetch, vertex,
+        "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+        "precision mediump float; void main(){gl_FragColor=gl_LastFragData[0].bgra;}",
+        {{"pos", 0}}).linked);
+    submit(fetch);
+    expect(0xff0000ff);
+    submit(a);
+    expect(0xffff0000);
+    // Clears change write masks and scissor independently of the next draw.
+    draw.stencil_attachment = true;
+    draw.stencil_identity = std::make_shared<int>();
+    draw.stencil_generation = 1;
+    draw.stencil_clear = 1;
+    draw.depth_generation = 1;
+    draw.depth_test = true;
+    draw.depth_write = false;
+    state.stencil_test = true;
+    state.stencil_func_front = state.stencil_func_back = 0x0202; // EQUAL
+    state.stencil_ref_front = state.stencil_ref_back = 1;
+    state.stencil_writemask_front = state.stencil_writemask_back = 0;
+    state.scissor_enabled = true;
+    state.scissor_box = {0, 0, 1, 1};
+    submit(b);
+    ++draw.stencil_generation;
+    ++draw.depth_generation;
+    draw.stencil_clear_scissor = std::array {1, 1, 1, 1};
+    submit(b);
+    assert(renderer.readback(out, key));
+    assert((out.pixels == std::vector<unsigned>{0xff00ff00, 0xffff0000, 0xffff0000, 0xffff0000}));
+    assert(renderer.erase(a) && renderer.erase(b) && renderer.erase(fetch));
+    renderer.discard_target(key);
+    std::cout << "PASS EGL client, streamed, instanced, fetch and uniform snapshots on "
+              << renderer.name() << '\n';
+}
+
 static void check_egl_ping_pong()
 {
     namespace gl = gles_abi;
@@ -1459,6 +1768,8 @@ static void check_egl_ping_pong()
         std::cout << "SKIP EGL " << error << '\n';
         return;
     }
+    renderer->use_dedicated_thread();
+    check_egl_streaming(*renderer);
     const auto vertex = "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}";
     const auto fragment = "precision mediump float; uniform sampler2D tex;"
         "void main(){gl_FragColor=texture2D(tex,gl_FragCoord.xy*0.5);}";
@@ -1491,6 +1802,12 @@ static void check_egl_ping_pong()
     const GlesRenderTargetKey a { 7, 1 }, b { 7, 2 };
     DisplayFrame initial { 2, 2, 0, { 0, 0, 0, 0 } };
     assert(renderer->draw(initial, a, draw, gl::triangles, raster));
+    const auto version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    if (std::string_view {version}.starts_with("OpenGL ES 3."))
+        draw.samplers[0] = static_cast<const GlesResourceStore::Sampler&>(texture);
+    for (unsigned i = 0; i < 70; ++i)
+        assert(renderer->draw({ 2, 2, 0, {} }, a, draw, gl::triangles, raster));
+    draw.samplers[0].reset();
     const GlesRenderTargetKey partial { 7, 23 };
     assert(renderer->draw(initial, partial, draw, gl::triangles, raster));
     // Stale CPU pixels must never be uploaded by either subsequent pass.
@@ -1565,6 +1882,7 @@ int main(int argc, char** argv)
     Output output(log);
 #ifdef GLES_TEST_ARM_IMAGE
     check_gli(output);
+    check_legacy_arm(output);
 #endif
     check_install(output, ArmCpuModelKind::Arm1176JzfS);
     check_install(output, ArmCpuModelKind::CortexA8);
@@ -1733,7 +2051,9 @@ int main(int argc, char** argv)
         registry.invoke(call, *entry);
         assert(!call.has_pending_completion());
         assert(call.allow_register_calls_ == expect_batching);
-        assert(guest.host_read_offset == cursor);
+        if (!guest.owner_retired && cpu.processor_id() == guest.owner_processor)
+            cursor = guest.record_start();
+        assert(guest.host_read_offset == cursor && memory->read32(base + 16) == cursor);
         assert(hle.threads_[0].gl_error == gl::no_error);
         return cpu.registers()[0];
     };

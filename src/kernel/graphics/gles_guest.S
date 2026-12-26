@@ -22,12 +22,20 @@
 .equ generation, 56
 .equ vertex_array, 60
 .equ slots, 64
-.equ header_size, 368
+.equ index_page2, 496
+.equ index_page3, 500
+.equ vertex_pages, 504
+.equ scratch_stack_page, 516
+.equ linked_programs, 520
+.equ header_size, 648
+.equ slot_count, 27
+.equ draw_arrays, 74
+.equ draw_elements, draw_arrays + 1
 .equ ring_size, 65536
 .equ page_size, 4096
-.equ max_vertices, 16
-.equ max_indices, 64
-.equ max_snapshot, (44 * max_vertices + 2 * max_indices)
+.equ max_vertices, 64
+.equ max_indices, 256
+.equ max_snapshot, 3584
 
 /* Opcode order must match the host command table. */
 .macro commands emit
@@ -98,51 +106,21 @@
     \emit Uniform2f, 64, 3
     \emit Uniform3f, 65, 4
     \emit BindFramebuffer, 66, 2
-    \emit DrawArrays, 67, draw
-    \emit DrawElements, 68, draw
+    \emit BindFramebufferOES, 67, 2
+    \emit BindRenderbuffer, 68, 2
+    \emit BindRenderbufferOES, 69, 2
+    \emit Uniform1iv, 70, v1
+    \emit Uniform2iv, 71, v2
+    \emit Uniform3iv, 72, v3
+    \emit Uniform4iv, 73, v4
+    \emit DrawArrays, 74, draw
+    \emit DrawElements, 75, draw
 .endm
 
-.macro entry name, opcode, kind
-    .word .L\name - .Lblob, .L\name\()_fallback - .Lblob
-.endm
-.Lblob:
-    commands entry
+#include "gles_guest_entry.inc"
 
-.macro check_stack name
-    /* A bad stack cannot be used to save registers. */
-    adr ip, .L\name\()_fallback
-    cmp sp, #0x10000
-    bxlo ip
-    tst sp, #3
-    bxne ip
-.endm
-
-.macro trampoline name, opcode, kind
-.L\name:
-    .ifc \kind,5
-    check_stack \name
-    .endif
-    .ifc \kind,6
-    check_stack \name
-    .endif
-    .ifc \kind,draw
-    check_stack \name
-    mov ip, sp, lsl #20
-    cmp ip, #(56 << 20)
-    blo .L\name\()_fallback
-    .endif
-    mov ip, #\opcode
-    b gles_enqueue_\kind
-.L\name\()_fallback:
-    svc #0
-.endm
-    commands trampoline
-
-/* Keep ip as the opcode until no fallback is possible. r5 is the
-   record size, r6 the optional source, r7 the number of copied bytes. */
 .macro registers count
 gles_enqueue_\count:
-    push {r4-r9}
     mov r5, #(4 + 4 * \count)
     mov r7, #0
     b .Lbegin
@@ -154,19 +132,16 @@ gles_enqueue_\count:
     registers 4
 
 gles_enqueue_draw:
-    push {r4-r9}
     mov r7, #0
     b .Lbegin
 
 gles_enqueue_5:
-    push {r4-r9}
     add r6, sp, #24
     mov r5, #24
     mov r7, #4
     b .Lbegin
 
 gles_enqueue_6:
-    push {r4-r9}
     add r6, sp, #24
     mov r5, #28
     mov r7, #8
@@ -174,42 +149,26 @@ gles_enqueue_6:
 
 /* Replace the final pointer with inline floats. Keep count and transpose
    in the record so direct and queued setters see the same argument layout. */
-.macro uniform kind, bytes, matrix
+.macro uniform kind, bytes
 gles_enqueue_\kind:
-    push {r4-r9}
-    cmp r0, #0
-    blt .Lfallback
-    cmp r1, #1
-    bne .Lfallback
-    .if \matrix
-    cmp r2, #0
-    bne .Lfallback
-    mov r6, r3
-    mov r5, #(16 + \bytes)
-    .else
-    mov r6, r2
-    mov r5, #(12 + \bytes)
-    .endif
     mov r7, #\bytes
     b .Lbegin
 .endm
-    uniform v1, 4, 0
-    uniform v2, 8, 0
-    uniform v3, 12, 0
-    uniform v4, 16, 0
-    uniform m2, 16, 1
-    uniform m3, 36, 1
-    uniform m4, 64, 1
+    uniform v1, 4
+    uniform v2, 8
+    uniform v3, 12
+    uniform v4, 16
+    uniform m2, 16
+    uniform m3, 36
+    uniform m4, 64
 
 gles_enqueue_matrix:
-    push {r4-r9}
     mov r6, r0
     mov r5, #68
     mov r7, #64
     b .Lbegin
 
 gles_enqueue_env:
-    push {r4-r9}
     mov r6, r2
     sub r5, r1, #0x2200
     cmp r5, #1
@@ -225,6 +184,9 @@ gles_enqueue_env:
     sub r8, r8, #1
     cmp r8, #1
     bhi .Lfallback
+    cmp ip, #63
+    cmphs r8, #0
+    beq .Lfallback              /* extensions require mode 2 */
     ldr r8, [r4, #owner_tls]
     mrc p15, 0, r9, c13, c0, 3
     cmp r8, r9
@@ -239,15 +201,50 @@ gles_enqueue_env:
     bne .Lfallback
 
 .Lcheck_source:
-    cmp ip, #67
+    cmp ip, #draw_arrays
     bhs .Ldraw
-    /* Only opcodes 57..63 dereference uniform pointers. */
+    cmp ip, #70
+    bhs .Luniform
     sub r8, ip, #57
     cmp r8, #6
+    bls .Luniform
+    cmn r0, #1
+    bne .Lprobe
+    sub r8, ip, #52
+    cmp r8, #2
+    bls .Lscalar_noop
+    sub r8, ip, #64
+    cmp r8, #1
     bhi .Lprobe
+.Lscalar_noop:
+    ldr r8, [r4, #has_program]
+    cmp r8, #1
+    beq .Lnoop
+    b .Lfallback
+.Luniform:
     ldr r8, [r4, #has_program]
     cmp r8, #1
     bne .Lfallback
+    cmn r0, #1
+    beq .Lnoop
+    cmp r0, #0
+    blt .Lfallback
+    cmp r1, #0
+    beq .Lnoop
+    cmp r1, #128
+    bhi .Lfallback
+    mul r7, r1, r7
+    cmp r7, #512
+    bhi .Lfallback
+    sub r8, ip, #61
+    cmp r8, #2
+    movhi r6, r2
+    addhi r5, r7, #12
+    bhi .Lprobe
+    cmp r2, #0
+    bne .Lfallback
+    mov r6, r3
+    add r5, r7, #16
 .Lprobe:
     cmp r7, #0
     beq .Llock
@@ -257,7 +254,7 @@ gles_enqueue_env:
     bne .Lfallback
     adds r8, r6, r7
     bcs .Lfallback
-    /* At most 64 bytes can touch two pages. Fault before taking the lock. */
+    /* At most 512 bytes can touch two pages. Fault before taking the lock. */
     ldr r8, [r6]
     sub r9, r7, #4
     ldr r8, [r6, r9]
@@ -297,7 +294,7 @@ gles_enqueue_env:
     cmp r8, r9
     bhi .Lunlock_fallback
 
-    cmp ip, #67
+    cmp ip, #draw_arrays
     blo .Lsetter
     ldr r9, [r4, #draws]
     cmp r9, #1
@@ -306,10 +303,27 @@ gles_enqueue_env:
     bne .Lunlock_fallback
     b .Lrecord
 .Lsetter:
-    /* UseProgram(0) unbinds immediately. Only the host can confirm a bind. */
+    /* Bit zero is always clear. Unknown names require host validation. */
     cmp ip, #44
-    cmpeq r0, #0
+    bne .Lrecord
+    ldr r6, [r4, #enabled]
+    cmp r6, #1
+    bne .Llookup
+    cmp r0, #0
     streq r0, [r4, #has_program]
+    b .Lrecord
+.Llookup:
+    mov r6, #0
+    cmp r0, #1024
+    bhs .Lprogram
+    add r9, r4, #linked_programs
+    mov r6, r0, lsr #5
+    ldr r6, [r9, r6, lsl #2]
+    and r9, r0, #31
+    mov r6, r6, lsr r9
+    and r6, r6, #1
+.Lprogram:
+    str r6, [r4, #has_program]
 .Lrecord:
     add r9, r8, r5
     add r8, r4, r8
@@ -336,15 +350,16 @@ gles_enqueue_env:
     ldr r5, [r4, #draws]
     cmp r5, #1
     bne .Lpublish
-    cmp ip, #67
+    cmp ip, #draw_arrays
     blo .Lshadow
 .Lpublish:
     str r9, [r4, #write_offset]
     mov r5, #0
     str r5, [r4, #publication_busy]
-    cmp ip, #67
+    cmp ip, #draw_arrays
     movhs sp, r11
     pophs {r0-r3,r10,r11,ip,lr}
+.Lnoop:
     pop {r4-r9}
     bx lr
 
@@ -352,7 +367,7 @@ gles_enqueue_env:
     mov r9, #0
     str r9, [r4, #publication_busy]
 .Llock_fallback:
-    cmp ip, #67
+    cmp ip, #draw_arrays
     bhs .Ldraw_bad
 .Lfallback:
     bic r4, pc, #0xff
@@ -385,27 +400,27 @@ gles_enqueue_env:
     cmp r5, #2
     bhi .Lpublish
     cmp r5, #0
-    moveq r5, #8
+    moveq r5, #16
     cmp r5, #1
-    moveq r5, #10
+    moveq r5, #18
     cmp r5, #2
     ldreq r5, [r4, #texture_slot]
     cmp r0, #2
     blo .Luncertain
-    cmp r5, #10
+    cmp r5, #18
     bne .Lpointer
     cmp r0, #4
     bne .Luncertain
     b .Lpointer
 .Lnormal:
-    mov r5, #9
+    mov r5, #17
     mov r3, r2
     mov r2, r1
     mov r1, r0
     mov r0, #3
     b .Lpointer
 .Lattrib:
-    cmp r0, #8
+    cmp r0, #16
     bhs .Luncertain
     mov r5, r0
     mov r0, r1
@@ -413,7 +428,7 @@ gles_enqueue_env:
     sub r6, r8, #8              /* use the recorded stack arguments */
     ldm r6, {r2,r3}
 .Lpointer:
-    cmp r5, #19
+    cmp r5, #27
     bhs .Luncertain
     sub r6, r0, #1
     cmp r6, #3
@@ -429,7 +444,7 @@ gles_enqueue_env:
     beq .Lshort
     cmp r6, #3
     bne .Lbyte
-    cmp r5, #8
+    cmp r5, #16
     bhs .Luncertain
 .Lshort:
     tst r0, #1                  /* two or four components */
@@ -440,9 +455,9 @@ gles_enqueue_env:
     cmp r6, #1                  /* four UNSIGNED_BYTE components */
     cmpeq r0, #4
     bne .Luncertain
-    cmp r5, #8
+    cmp r5, #16
     blo .Lwidth
-    cmp r5, #10
+    cmp r5, #18
     bne .Luncertain
 .Lwidth:
     mov r6, #1
@@ -477,11 +492,11 @@ gles_enqueue_env:
     sub r5, r5, #0xc0
     ldr r6, [r4, #texture_limit]
     cmp r5, r6
-    addlo r5, r5, #11
+    addlo r5, r5, #19
     strlo r5, [r4, #texture_slot]
     b .Lpublish
 .Lattrib_enable:
-    cmp r0, #8
+    cmp r0, #16
     bhs .Luncertain
     mov r5, r0
     b .Lenable_array
@@ -489,7 +504,7 @@ gles_enqueue_env:
     sub r5, r0, #0x8000
     sub r5, r5, #0x74
     cmp r5, #2
-    addls r5, r5, #8
+    addls r5, r5, #16
     bls .Lenable_array
     cmp r5, #4
     bne .Luncertain
@@ -509,199 +524,4 @@ gles_enqueue_env:
     str r5, [r4, #draws]
     b .Lpublish
 
-/* start..last is a non-wrapping inclusive range. The host page tag
-   covers one page, or two with bit 31 set. An untagged pointer must be
-   entirely within the original stack page. */
-.macro check_pages start, last, tag, tmp
-    bic \tmp, \tag, #0x80000000
-    cmp \tmp, \start, lsr #12
-    bhi 1f
-    add \tmp, \tmp, \tag, lsr #31
-    cmp \tmp, \last, lsr #12
-    bhs 2f
-1:
-    add \tmp, r11, #56
-    mov \tmp, \tmp, lsr #12
-    cmp \tmp, \start, lsr #12
-    cmpeq \tmp, \last, lsr #12
-    bne .Ldraw_bad
-2:
-.endm
-
-/* VBO/EBO draws publish only their original registers. Client sources
-   are packed in private stack scratch BEFORE locking. r11 marks the saved
-   ABI so any failed check can still use exactly the original SVC. */
-.Ldraw:
-    ldr r8, [r4, #draws]
-    cmp r8, #1
-    bne .Lfallback
-    cmp r0, #6
-    bhi .Lfallback
-    cmp r1, #0
-    blt .Lfallback
-    push {r0-r3,r10,r11,ip,lr}
-    mov r11, sp
-    ldr r10, [r4, #generation]
-    ldr r5, [r4, #arrays]
-    cmp r5, #0
-    beq .Ldraw_bad
-    ldr r6, [r4, #buffered]      /* latched at pointer definition */
-    bic r5, r5, r6
-    cmp ip, #68
-    beq .Lelements
-    cmp r2, #0
-    ble .Ldraw_bad
-    cmp r5, #0
-    moveq r5, #16
-    beq .Llock
-    cmp r1, #0x10000
-    bhs .Ldraw_bad
-    cmp r2, #max_vertices
-    bhi .Ldraw_bad
-    b .Lclient
-
-.Lelements:
-    cmp r1, #0
-    beq .Ldraw_bad
-    sub r6, r2, #0x1400
-    cmp r6, #1
-    cmpne r6, #3
-    bne .Ldraw_bad
-    ldr r8, [r4, #element_buffer]
-    cmp r8, #0
-    beq .Lclient
-    cmp r5, #0                   /* EBO indices are opaque in the guest */
-    bne .Ldraw_bad
-    mov r5, #20
-    b .Llock
-
-.Lclient:
-    /* Use only the space available in this stack page. Keep eight bytes
-       above the payload for generation and alignment. */
-    mov r8, sp, lsl #20
-    mov r8, r8, lsr #20
-    cmp r8, #(16 + max_snapshot + 8)
-    movhi r8, #(16 + max_snapshot + 8)
-    cmp r8, #(16 + 8)
-    blo .Ldraw_bad
-    sub sp, sp, r8
-    stm sp, {r0-r3}
-    str r10, [r11, #-4]
-    cmp ip, #68
-    beq .Lclient_indices
-    add r0, sp, #12
-    mov r3, r1
-    sub r1, r11, #12             /* one fewer ABI word than DrawElements */
-    b .Larrays
-.Lclient_indices:
-    add r0, sp, #16
-    cmp r1, #max_indices
-    bhi .Ldraw_bad
-    cmp r3, #0x10000
-    blo .Ldraw_bad
-    cmp r6, #3
-    moveq r6, #2
-    sub r7, r6, #1
-    tst r3, r7
-    bne .Ldraw_bad
-    mul r7, r6, r1
-    sub r8, r11, r0
-    sub r8, r8, #8
-    cmp r7, r8
-    bhi .Ldraw_bad
-    sub r7, r7, #1
-    adds r7, r3, r7
-    bcs .Ldraw_bad
-    ldr r8, [r4, #index_page]
-    check_pages r3, r7, r8, r9
-    mov r8, #0
-    str r8, [sp, #12]            /* no guest address in the draw ABI */
-    mov r9, #1
-.Lindices:
-    cmp r6, #2
-    ldrheq r7, [r3], #2
-    strheq r7, [r0], #2
-    ldrbne r7, [r3], #1
-    strbne r7, [r0], #1
-    cmp r5, #0
-    beq .Lnext_index
-    cmp r7, #max_vertices
-    bhs .Ldraw_bad
-    orr r8, r8, r9, lsl r7
-.Lnext_index:
-    subs r1, r1, #1
-    bne .Lindices
-.Lpad:
-    tst r0, #3
-    strbne r1, [r0], #1
-    bne .Lpad
-    add r9, r8, #1
-    tst r9, r8                   /* dense indices 0..max only */
-    bne .Ldraw_bad
-    clz r2, r8
-    rsb r2, r2, #32
-    mov r3, #0
-    sub r1, r11, #8
-    cmp r5, #0
-    beq .Lstaged
-.Larrays:
-    clz r6, r5
-    rsb r6, r6, #31
-    cmp r6, #19
-    bhs .Ldraw_bad
-    mov r7, #1
-    bic r5, r5, r7, lsl r6
-    add r6, r4, r6, lsl #4
-    add r6, r6, #slots
-    ldm r6, {r7-r10}             /* pointer, width, stride, readable page */
-    cmp r7, #0x10000
-    blo .Ldraw_bad
-    sub r6, r8, #1
-    cmp r6, #15
-    bhi .Ldraw_bad
-    cmp r9, r8
-    blo .Ldraw_bad
-    cmp r9, #256
-    bhi .Ldraw_bad
-    orr r6, r7, r8
-    orr r6, r6, r9
-    tst r6, #3
-    bne .Ldraw_bad
-    sub r6, r1, r0
-    mul lr, r8, r2
-    cmp lr, r6
-    bhi .Ldraw_bad
-    add r6, r3, r2
-    sub r6, r6, #1
-    mla r6, r9, r6, r8
-    sub r6, r6, #1
-    adds r6, r7, r6
-    bcs .Ldraw_bad
-    mla r7, r9, r3, r7
-    check_pages r7, r6, r10, lr
-    mov r10, r2
-.Lvertex:
-    mov lr, #0
-.Lcomponent:
-    ldr r6, [r7, lr]
-    str r6, [r0], #4
-    add lr, lr, #4
-    cmp lr, r8
-    blo .Lcomponent
-    add r7, r7, r9
-    subs r10, r10, #1
-    bne .Lvertex
-    cmp r5, #0
-    bne .Larrays
-.Lstaged:
-    ldr r10, [r11, #-4]
-    mov r6, sp
-    sub r7, r0, sp
-    add r5, r7, #4
-    b .Llock
-.Ldraw_bad:
-    mov sp, r11
-    pop {r0-r3,r10,r11,ip,lr}
-    b .Lfallback
-
-.section .note.GNU-stack,"",%progbits
+#include "gles_guest_draw.inc"

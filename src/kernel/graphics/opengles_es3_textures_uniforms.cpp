@@ -213,6 +213,7 @@ void OpenGlesHle::program_binary(UserlandHleCall& call)
     if (!program->load_binary(*data, *saved)) {
         program->linked = program->validated = program->native_execution =
             false;
+        programs_.refresh_linked_mask(name);
         program->info_log = "Invalid ILE3 program binary";
         sync_guest_frontend(call.memory());
         return;

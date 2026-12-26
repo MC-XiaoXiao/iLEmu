@@ -135,6 +135,9 @@ if(ANDROID)
         get_filename_component(name "${source}" NAME_WE)
         set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
         set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+        if(name MATCHES "^gles_guest")
+            set(guest_includes graphics/gles_guest_entry.inc graphics/gles_guest_draw.inc)
+        endif()
         add_custom_command(OUTPUT "${guest}.inc"
             BYPRODUCTS "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
@@ -143,7 +146,7 @@ if(ANDROID)
                 "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
                 "-DOUTPUT=${guest}.inc" -P "${embed}"
-            DEPENDS "${source}" "${embed}" VERBATIM)
+            DEPENDS "${source}" "${embed}" ${guest_includes} VERBATIM)
         target_sources(${target} PRIVATE "${guest}.inc")
     endfunction()
     ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)

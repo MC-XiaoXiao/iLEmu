@@ -192,7 +192,7 @@ void GlesProgramState::Program::restore_values(const BinaryState& saved)
         if (it != saved.bindings.end())
             block.binding = it->second;
     }
-    for (auto& [location, value] : uniforms.write()) {
+    for (auto& [location, value] : uniforms.write().values) {
         static_cast<void>(location);
         const auto it = saved.values.find(value.name);
         if (it == saved.values.end() || it->second.type != value.type ||

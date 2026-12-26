@@ -589,6 +589,27 @@ void OpenGlesHle::resolve_multisample(UserlandHleCall& call)
     write_native_async(call, *target, rectangle, 0, &*source);
 }
 
+void OpenGlesHle::set_bind_renderbuffer(const StateCall& call)
+{
+    auto* context = call.context;
+    if (context == nullptr) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
+        return;
+    }
+    if (call.argument(0) != gles_abi::renderbuffer) {
+        set_gl_error(call.processor, gles_abi::invalid_enum);
+        return;
+    }
+    const auto name = call.argument(1);
+    if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
+        return;
+    }
+    if (name)
+        context->sharegroup->renderbuffers.at(name).created = true;
+    context->bound_renderbuffer = name;
+}
+
 void OpenGlesHle::set_bind_framebuffer(const StateCall& call)
 {
     auto* context = call.context;
@@ -936,25 +957,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     };
     add("_glIsRenderbuffer", is_renderbuffer);
     add("_glIsRenderbufferOES", is_renderbuffer);
-    const auto bind_renderbuffer = [this](UserlandHleCall& call) {
-        auto* context = current_context(call);
-        if (context == nullptr) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (call.argument(0) != gles_abi::renderbuffer) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        const auto name = call.argument(1);
-        if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (name)
-            context->sharegroup->renderbuffers.at(name).created = true;
-        context->bound_renderbuffer = name;
-    };
+    const auto bind_renderbuffer = setter(&OpenGlesHle::set_bind_renderbuffer);
     registry.register_state_function(std::string { opengles_image },
         "_glBindRenderbuffer", bind_renderbuffer, UserlandHleRegistry::StateAbi::ContextFirst);
     registry.register_state_function(std::string { opengles_image },
