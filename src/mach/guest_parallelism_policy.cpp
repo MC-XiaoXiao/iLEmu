@@ -21,11 +21,16 @@ GuestParallelismPolicy::GuestParallelismPolicy(
 
 bool GuestParallelismPolicy::should_serialize(XnuThreadId thread) const
 {
+    if (cached_thread_ && *cached_thread_ == thread)
+        return cached_serialize_;
     const auto history = histories_.find(thread);
-    return history != histories_.end() &&
+    const bool serialize = history != histories_.end() &&
            (history->second.syscall_density_score >= serialize_score ||
                history->second.mode == Mode::ProbeSerial ||
                history->second.mode == Mode::Serial);
+    cached_thread_ = thread;
+    cached_serialize_ = serialize;
+    return serialize;
 }
 
 std::optional<std::uint64_t> GuestParallelismPolicy::measurement_tick_limit(
@@ -48,6 +53,8 @@ void GuestParallelismPolicy::observe(XnuThreadId thread,
     std::size_t parallel_lanes)
 {
     auto& history = histories_[thread];
+    if (cached_thread_ && *cached_thread_ == thread)
+        cached_thread_.reset();
     // Serial admission avoids a worker barrier at each cheap syscall. Guest
     // ticks alone omit demand translation and can label a cold CPU-bound slice
     // syscall-dense. Require frequent boundaries in host execution time too.
@@ -124,11 +131,15 @@ void GuestParallelismPolicy::observe(XnuThreadId thread,
 
 void GuestParallelismPolicy::forget(XnuThreadId thread)
 {
+    if (cached_thread_ && *cached_thread_ == thread)
+        cached_thread_.reset();
     histories_.erase(thread);
 }
 
 void GuestParallelismPolicy::forget_process(std::uint32_t process_id)
 {
+    if (cached_thread_ && cached_thread_->process == process_id)
+        cached_thread_.reset();
     std::erase_if(histories_, [process_id](const auto& entry) {
         return entry.first.process == process_id;
     });

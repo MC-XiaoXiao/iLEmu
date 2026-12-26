@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ilemu::xnu::ipc {
@@ -86,6 +87,19 @@ public:
 
     [[nodiscard]] const NameEntry* lookup_ptr(
         TaskId task, MachName name) const noexcept;
+    struct TaskLookup {
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return space_ != nullptr;
+        }
+        [[nodiscard]] const NameEntry* lookup_ptr(MachName name) const noexcept;
+        [[nodiscard]] std::optional<MachName> name_for(MachObject object) const;
+
+    private:
+        friend class MachNamespaceTable;
+        const void* space_ { nullptr };
+    };
+    [[nodiscard]] TaskLookup task_lookup(TaskId task) const noexcept;
     [[nodiscard]] std::optional<NameEntry> lookup(
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
@@ -124,9 +138,143 @@ private:
         MachTypeMask rights { };
     };
 
+    // Compact open-addressed table keyed by valid MachName (neither null_name
+    // nor dead_name). Multiplicative hashing avoids collisions from Darwin's
+    // 0x100 name stride and eliminates per-entry heap node chasing.
+    class EntryTable {
+    public:
+        struct Slot {
+            MachName name { null_name };
+            NameEntry entry;
+        };
+
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
+        [[nodiscard]] bool contains(MachName name) const noexcept
+        {
+            return find(name) != nullptr;
+        }
+        [[nodiscard]] const NameEntry* find(MachName name) const noexcept
+        {
+            if (slots_.empty() || name == null_name || name == dead_name)
+                return nullptr;
+            const std::size_t mask = slots_.size() - 1U;
+            std::size_t idx =
+                static_cast<std::size_t>((name * 0x9e3779b1U) >> shift_);
+            for (;;) {
+                const auto key = slots_[idx].name;
+                if (key == name)
+                    return &slots_[idx].entry;
+                if (key == null_name)
+                    return nullptr;
+                idx = (idx + 1U) & mask;
+            }
+        }
+        [[nodiscard]] NameEntry* find(MachName name) noexcept
+        {
+            return const_cast<NameEntry*>(std::as_const(*this).find(name));
+        }
+        [[nodiscard]] NameEntry& at(MachName name)
+        {
+            auto* ptr = find(name);
+            return *ptr;
+        }
+        [[nodiscard]] const NameEntry& at(MachName name) const
+        {
+            const auto* ptr = find(name);
+            return *ptr;
+        }
+        void emplace(MachName name, NameEntry entry)
+        {
+            if (slots_.empty() || (used_ + 1U) * 10U >= slots_.size() * 7U) {
+                const std::size_t next_cap =
+                    slots_.empty() ? 32U
+                                   : (size_ * 2U < slots_.size() ? slots_.size()
+                                                                 : slots_.size() * 2U);
+                rehash(next_cap);
+            }
+            const std::size_t mask = slots_.size() - 1U;
+            std::size_t idx =
+                static_cast<std::size_t>((name * 0x9e3779b1U) >> shift_);
+            std::size_t tombstone = slots_.size();
+            for (;;) {
+                const auto key = slots_[idx].name;
+                if (key == name) {
+                    slots_[idx].entry = std::move(entry);
+                    return;
+                }
+                if (key == dead_name && tombstone == slots_.size()) {
+                    tombstone = idx;
+                } else if (key == null_name) {
+                    const std::size_t target =
+                        tombstone != slots_.size() ? tombstone : idx;
+                    if (target == idx)
+                        ++used_;
+                    slots_[target].name = name;
+                    slots_[target].entry = std::move(entry);
+                    ++size_;
+                    return;
+                }
+                idx = (idx + 1U) & mask;
+            }
+        }
+        bool erase(MachName name) noexcept
+        {
+            if (slots_.empty() || name == null_name || name == dead_name)
+                return false;
+            const std::size_t mask = slots_.size() - 1U;
+            std::size_t idx =
+                static_cast<std::size_t>((name * 0x9e3779b1U) >> shift_);
+            for (;;) {
+                const auto key = slots_[idx].name;
+                if (key == name) {
+                    slots_[idx].name = dead_name;
+                    --size_;
+                    return true;
+                }
+                if (key == null_name)
+                    return false;
+                idx = (idx + 1U) & mask;
+            }
+        }
+        [[nodiscard]] const std::vector<Slot>& slots() const noexcept
+        {
+            return slots_;
+        }
+
+    private:
+        void rehash(std::size_t new_capacity)
+        {
+            std::vector<Slot> old = std::move(slots_);
+            slots_.assign(new_capacity, Slot { });
+            unsigned bits = 0;
+            for (std::size_t n = new_capacity; n > 1U; n >>= 1U)
+                ++bits;
+            shift_ = 32U - bits;
+            const std::size_t mask = new_capacity - 1U;
+            used_ = 0;
+            size_ = 0;
+            for (auto& slot : old) {
+                if (slot.name == null_name || slot.name == dead_name)
+                    continue;
+                std::size_t idx = static_cast<std::size_t>(
+                    (slot.name * 0x9e3779b1U) >> shift_);
+                while (slots_[idx].name != null_name)
+                    idx = (idx + 1U) & mask;
+                slots_[idx] = std::move(slot);
+                ++used_;
+                ++size_;
+            }
+        }
+
+        std::vector<Slot> slots_;
+        std::size_t size_ { };
+        std::size_t used_ { };
+        unsigned shift_ { 27U };
+    };
+
     struct Space {
         MachName next_name { first_dynamic_name };
-        std::unordered_map<MachName, NameEntry> entries;
+        EntryTable entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
         // the names sorted so name_for/copyout preserve the same lowest-name
         // result as namespace enumeration without scanning the name table.

@@ -511,6 +511,8 @@ private:
         // Keep scheduling state together; identity and reusable storage also
         // serve the run queue and compact periodic-accounting index.
         XnuThreadId id;
+        ThreadRecord* age_prev { nullptr };
+        ThreadRecord* age_next { nullptr };
         std::size_t usage_index { no_usage_index };
         std::size_t queued_process_index { no_usage_index };
         RealtimeQueue::node_type realtime_node;
@@ -530,7 +532,11 @@ private:
         for (const auto& key : queue.realtime_order)
             if (eligible(key.thread))
                 return candidate(threads_.at(key.thread));
-        for (auto word = queue.bitmap.size(); word-- > 0;) {
+        if (queue.high_queue < 0)
+            return std::nullopt;
+        const auto top_word =
+            static_cast<std::size_t>(queue.high_queue) / 32U + 1U;
+        for (auto word = std::min(top_word, queue.bitmap.size()); word-- > 0;) {
             for (auto bits = queue.bitmap[word]; bits;) {
                 const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
                 bits &= ~(std::uint32_t { 1 } << bit);
@@ -619,6 +625,10 @@ private:
     // Only records with nonzero decaying usage need periodic housekeeping.
     // unordered_map rehashing preserves the addresses of its elements.
     std::vector<ThreadRecord*> usage_records_;
+    // Intrusive doubly-linked list of all currently queued threads ordered by
+    // runnable_enqueue_sequence (oldest at age_head_, newest at age_tail_).
+    ThreadRecord* age_head_ { nullptr };
+    ThreadRecord* age_tail_ { nullptr };
     std::size_t runnable_count_ { };
     std::size_t waiting_count_ { };
     std::size_t host_await_count_ { };

@@ -69,6 +69,33 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
             &record);
     }
     record.queued = true;
+    // Maintain global runnable age order (sorted by runnable_enqueue_sequence).
+    // Fresh enqueues strictly exceed age_tail_ and append in O(1); priority or
+    // reservation restores walk backward from age_tail_.
+    if (!age_tail_ ||
+        record.runnable_enqueue_sequence >= age_tail_->runnable_enqueue_sequence) {
+        record.age_prev = age_tail_;
+        record.age_next = nullptr;
+        if (age_tail_)
+            age_tail_->age_next = &record;
+        else
+            age_head_ = &record;
+        age_tail_ = &record;
+    } else {
+        auto* after = age_tail_;
+        while (after->age_prev &&
+               after->age_prev->runnable_enqueue_sequence >
+                   record.runnable_enqueue_sequence) {
+            after = after->age_prev;
+        }
+        record.age_prev = after->age_prev;
+        record.age_next = after;
+        if (after->age_prev)
+            after->age_prev->age_next = &record;
+        else
+            age_head_ = &record;
+        after->age_prev = &record;
+    }
     auto& process_queued = process_queued_threads_[thread.process];
     record.queued_process_index = process_queued.size();
     process_queued.push_back(&record);
@@ -222,6 +249,16 @@ void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
         record.realtime_queue_key.reset();
     }
     record.queued = false;
+    if (record.age_prev)
+        record.age_prev->age_next = record.age_next;
+    else
+        age_head_ = record.age_next;
+    if (record.age_next)
+        record.age_next->age_prev = record.age_prev;
+    else
+        age_tail_ = record.age_prev;
+    record.age_prev = nullptr;
+    record.age_next = nullptr;
     if (record.queued_process_index != no_usage_index) {
         if (const auto pq = process_queued_threads_.find(record.id.process);
             pq != process_queued_threads_.end()) {
