@@ -194,9 +194,13 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
 }
 
 UserlandHleCall UserlandHleCall::frontend_command(std::string_view symbol,
-    std::span<const std::uint32_t> arguments) const
+    std::span<const std::uint32_t> arguments, std::uint32_t context) const
 {
     UserlandHleCall command { registry_, cpu_, memory_, output_, process_id_, symbol };
+    if (context) {
+        command.prefix_argument_count_ = 1;
+        command.prefix_arguments_[0] = context;
+    }
     auto& saved = command.saved_arguments_.emplace();
     if (arguments.size() > saved.size())
         throw std::invalid_argument { "too many frontend arguments" };

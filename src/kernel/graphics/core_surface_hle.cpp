@@ -157,6 +157,8 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
         };
     register_property_symbols(surface_transport::core_surface_client_buffer);
     register_property_symbols(surface_transport::io_surface_client);
+    registry.register_guest_data_symbol(std::string { io_surface_image }, "_kIOSurfaceIsGlobal");
+    registry.register_guest_data_symbol("/CoreFoundation.framework/CoreFoundation", "_kCFBooleanFalse");
     SurfacePlaneReader::register_symbols(registry);
     VideoTransform::install(registry, surfaces_);
     registry.register_guest_function(
@@ -308,6 +310,23 @@ void CoreSurfaceHle::read_next_create_property(
             surface_transport::Kind::CoreSurfaceClientBuffer) {
             finish_create_from_dictionary(call, request);
         } else {
+            // A missing symbol is unknown, while an absent dictionary key
+            // means the IOSurface default (non-global). CFBoolean is not a
+            // CFNumber. Compare its canonical singleton without conversion.
+            if (request->property_index == profile.create_property_symbols.size()) {
+                ++request->property_index;
+                if (const auto global = property_key(call, "_kIOSurfaceIsGlobal")) {
+                    call.cpu().registers()[0] = request->dictionary;
+                    call.cpu().registers()[1] = global;
+                    if (call.call_guest_function("_CFDictionaryGetValue",
+                            [this, request](UserlandHleCall& result) {
+                                const auto value = result.cpu().registers()[0];
+                                request->non_global = !value || value == property_key(result, "_kCFBooleanFalse");
+                                read_next_create_property(result, request);
+                            }))
+                        return;
+                }
+            }
             SurfacePlaneReader::read(call, request->dictionary,
                 request->number_output,
                 [this, request](UserlandHleCall& completed,
@@ -486,7 +505,7 @@ void CoreSurfaceHle::finish_create_from_dictionary(
     }
     const auto client = create_buffer(call, storage, usable_size,
         surface_width, surface_height, bytes_per_row, format, true, 0, true,
-        request->transport, request->planes);
+        request->transport, request->planes, request->non_global);
     if (const auto* buffer = find(client)) {
         surface_mappings_.emplace(
             storage, SurfaceMapping { mapped_size, token, { buffer->id } });
@@ -609,6 +628,7 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
 std::uint32_t CoreSurfaceHle::create_mach_port(
     UserlandHleCall& call, const Buffer& buffer)
 {
+    surfaces_->expose(buffer.id);
     return create_surface_port_
                ? create_surface_port_(call.process_id(), buffer.id)
                : 0U;
@@ -628,7 +648,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
     std::uint32_t height, std::uint32_t bytes_per_row,
     std::uint32_t pixel_format, bool owns_memory, std::uint32_t requested_id,
     bool publish, surface_transport::Kind transport,
-    std::vector<SurfacePlane> planes)
+    std::vector<SurfacePlane> planes, bool non_global)
 {
     const auto& profile = surface_transport::for_kind(transport);
     const auto client = acquire_client_buffer(call, profile);
@@ -659,6 +679,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
         bytes_per_row, pixel_format, { }, planes };
     backing.provenance.producer_process_id = call.process_id();
     backing.provenance.client_memory = !owns_memory;
+    backing.provenance.non_global = non_global;
     // Only the legacy continuously scanned display surface needs per-store
     // generations. Ordinary CoreSurface/IOSurface buffers publish completed
     // CPU writes at their explicit synchronization boundary instead.
@@ -1148,7 +1169,8 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
                operation == "GetBitsPerBlockOfPlane") {
         call.set_return(32);
     } else if (operation == "IsGlobal") {
-        call.set_return(1);
+        const auto backing = surfaces_->find(buffer->id);
+        call.set_return(!backing || !backing->provenance.non_global);
     } else if (operation == "Lock" || operation == "LockPlane") {
         synchronize_buffer(call, *buffer, false);
     } else if (operation == "FlushProcessorCaches") {

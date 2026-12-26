@@ -61,9 +61,30 @@ namespace {
 
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
+    PublishSource boundary_source(UserlandHleCall& call)
+    {
+        const auto symbol = call.symbol();
+        if (symbol == "_glFlush")
+            return PublishSource::Flush;
+        if (symbol.starts_with("_IOSurfaceClient") || symbol.starts_with("_CoreSurfaceClientBuffer"))
+            return PublishSource::Cpu;
+        if (symbol == "_gliSetInteger")
+            return call.argument(1) == 0x38eU ? PublishSource::Set38e : PublishSource::Set399;
+        if (symbol.starts_with("_glClear"))
+            return PublishSource::Clear;
+        if (symbol.starts_with("_glDelete") || symbol == "_gliDeleteObject")
+            return PublishSource::Delete;
+        if (presentation(symbol) || symbol == "_IOMobileFramebufferSwapEnd")
+            return PublishSource::Present;
+        if (symbol.find("Tex") != symbol.npos || symbol.find("Storage") != symbol.npos)
+            return PublishSource::Texture;
+        return PublishSource::Global;
+    }
+
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_IOMobileFramebufferSwapEnd" ||
+        return symbol.starts_with("_IOSurfaceClient") || symbol.starts_with("_CoreSurfaceClientBuffer") ||
+               symbol == "_IOMobileFramebufferSwapEnd" ||
                symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
                symbol.starts_with("_glTexStorage") || symbol == "_glTexImageCoreSurfaceAPPLE" ||
                symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]" ||
@@ -226,6 +247,31 @@ void OpenGlesHle::enter_graphics_call(
             set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    // Claim only after draining the previous owner's complete prefix. A
+    // factory or a peer query must never redirect an in-flight draw.
+    if (guest_ && guest_->gli && guest_->mapping.valid() && call.prefix_argument(0) &&
+        (!guest_->owner_context || guest_->owner_processor == call.cpu().processor_id() ||
+            symbol == "_glDrawElements" || symbol == "_glDrawArrays")) {
+        const auto handle = *call.prefix_argument(0);
+        const auto host = dispatch_hle_->context_for_handle(handle);
+        const AddressSpace::ExclusiveAccess access { call.memory() };
+        auto& guest = *guest_;
+        const bool transfer = guest.owner_context != handle ||
+            guest.owner_processor != call.cpu().processor_id() ||
+            guest.owner_tls != call.cpu().cthread_self().value_or(0);
+        // Disable the old producer before a live handler can suspend. Never
+        // reinterpret a suffix published after the drain as the new owner's.
+        if (host && guest.mapping.valid() && !call.memory().read32(guest.data + 12).value_or(1) &&
+            call.memory().read32(guest.data + 16) == guest.host_read_offset &&
+            (!transfer || call.memory().write32(guest.data + 8, 0))) {
+            guest_->owner_context = handle;
+            guest_->owner_host_context = *host;
+            guest_->owner_processor = call.cpu().processor_id();
+            guest_->owner_tls = call.cpu().cthread_self().value_or(0);
+            guest_->owner_stack_page = call.cpu().registers()[13] >> 12;
+            threads_.try_emplace(guest_->owner_processor);
+        }
+    }
     if (call.symbol() == "_glReadPixels") {
         std::shared_ptr<ReadPixelsOutput> output;
         try {
@@ -237,7 +283,8 @@ void OpenGlesHle::enter_graphics_call(
         await_graphics_call(call, [this, output](UserlandHleCall& ready) {
             read_pixels(ready, output);
         });
-    } else if (symbol == "_glDeleteTextures" || symbol.starts_with("_glDeleteRenderbuffer") ||
+    } else if ((symbol == "_gliSetInteger" && call.argument(1) == 0x38eU) ||
+        symbol == "_glDeleteTextures" || symbol.starts_with("_glDeleteRenderbuffer") ||
         symbol.starts_with("_glRenderbufferStorage") || symbol.starts_with("_glTexStorage") ||
         symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D") {
         await_graphics_call(call, [this, handler](UserlandHleCall& ready) {
@@ -483,7 +530,7 @@ bool OpenGlesHle::graphics_call_ready(
                 call.argument(1) == 0x9114U) ||
             es3_framebuffer_access(symbol))) {
         if (const auto key = boundary_target(call)) {
-            await_program_flush(call, handler.retain(), key);
+            await_program_flush(call, handler.retain(), key, boundary_source(call));
             return false;
         }
     }
@@ -526,8 +573,21 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
     if (symbol == "_glFlush" || symbol == "_IOMobileFramebufferSwapEnd") {
         // Only externally visible images cross this boundary. Private FBOs
         // remain ordered by the shared program worker until observed.
+        for (const auto& [key, entry] : pending_program_targets_) {
+            const auto& binding = entry.binding;
+            if (!binding.framebuffer_texture)
+                return key;
+            if (const auto id = binding.backing_identifier) {
+                if (symbol == "_glFlush" ? !surface_store_->process_private(*id)
+                                         : !scanout_query_ || scanout_query_(*id))
+                    return key;
+            }
+        }
+        return {};
+    }
+    if (symbol.starts_with("_IOSurfaceClient") || symbol.starts_with("_CoreSurfaceClientBuffer")) {
         for (const auto& [key, entry] : pending_program_targets_)
-            if (entry.binding.backing_identifier || !entry.binding.framebuffer_texture)
+            if (entry.binding.backing_identifier)
                 return key;
         return {};
     }
@@ -627,9 +687,23 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         if (symbol == "_gliSetInteger") {
             const bool importing = call.argument(1) == 0x38eU;
             const auto values = call.argument(2);
-            target = call.memory().read32(values + (importing ? 4U : 0U)).value_or(0);
-            if (importing)
-                surface = call.memory().read32(values);
+            std::array<std::uint32_t, 2> words {};
+            if (!call.memory().copy_out(values, std::as_writable_bytes(std::span { words })))
+                return {};
+            target = words[importing ? 1 : 0];
+            const auto name = target == gles_abi::renderbuffer
+                ? buffer(context->bound_renderbuffer) : active_texture(*context, target);
+            if (importing) {
+                for (const auto& [key, entry] : pending_program_targets_)
+                    if (entry.binding.backing_identifier == words[0])
+                        return key;
+                return texture(name, true);
+            }
+            const auto* resource = resources_.texture(name);
+            if (resource && resource->levels.contains(0) &&
+                (words[1] == 0) == resource->levels.at(0).render_target_inverted_vertical)
+                return {};
+            return texture(name);
         } else {
             if (attach)
                 target = call.argument(2);
@@ -657,7 +731,7 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
 }
 
 void OpenGlesHle::await_program_flush(UserlandHleCall& call,
-    UserlandHleRegistry::Handler handler, std::optional<TargetKey> target)
+    UserlandHleRegistry::Handler handler, std::optional<TargetKey> target, PublishSource reason)
 {
     // Reserve the existing store gate before queue admission as well as GPU
     // execution. A snapshot must not race a new target/name while capacity is
@@ -696,13 +770,13 @@ void OpenGlesHle::await_program_flush(UserlandHleCall& call,
         return fail(gles_abi::invalid_operation);
     if (!result) {
         call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, key, handler = std::move(handler)](UserlandHleCall& resumed) {
-                await_program_flush(resumed, handler, key);
+            [this, key, reason, handler = std::move(handler)](UserlandHleCall& resumed) {
+                await_program_flush(resumed, handler, key, reason);
             });
         return;
     }
     lease->result = result;
-    lease->complete_core = [this, result, native_lifetime,
+    lease->complete_core = [this, result, native_lifetime, reason,
                                binding = pending.binding,
                                owner = renderer_owner_] {
         static_cast<void>(native_lifetime);
@@ -711,6 +785,8 @@ void OpenGlesHle::await_program_flush(UserlandHleCall& call,
         // The worker consumed this key even if its observer was cancelled
         // or publication failed. Never leave an unreachable dirty entry.
         pending_program_targets_.erase(binding.key);
+        if (result->succeeded() && result->frame.host_surface)
+            frame_work.published(reason);
         if (result->succeeded() && result->frame.host_surface &&
             result->frame.host_surface == binding.host_surface &&
             binding_live(binding) && native_target_live(binding) &&
@@ -763,6 +839,14 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
     const UserlandHleRegistry::Handler& handler, std::uint32_t error)
 {
     set_gl_error(call, error);
+    if (call.symbol().starts_with("_IOSurfaceClient") ||
+        call.symbol().starts_with("_CoreSurfaceClientBuffer") ||
+        call.symbol() == "_IOMobileFramebufferSwapEnd") {
+        // Never export, lock or present stale backing bytes after a failed publish.
+        call.set_return(call.symbol().ends_with("CreateMachPort") ||
+            call.symbol().find("GetBaseAddress") != std::string_view::npos ? 0U : 0xe00002bcU);
+        return;
+    }
     if (call.symbol() == "_glDeleteProgram" ||
         call.symbol() == "_gliDeleteObject" || call.symbol() == "_glFinish" ||
         call.symbol() == "_glFlush" || reads_framebuffer(call.symbol()) ||

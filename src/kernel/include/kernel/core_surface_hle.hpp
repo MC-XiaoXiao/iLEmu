@@ -95,6 +95,7 @@ private:
         std::uint32_t dictionary { };
         std::array<std::uint32_t, 7> properties { };
         std::size_t property_index { };
+        bool non_global {};
         std::vector<SurfacePlane> planes;
         std::uint32_t number_output { };
         surface_transport::Kind transport {
@@ -139,7 +140,7 @@ private:
         std::uint32_t requested_id = 0, bool publish = true,
         surface_transport::Kind transport =
             surface_transport::Kind::CoreSurfaceClientBuffer,
-        std::vector<SurfacePlane> planes = { });
+        std::vector<SurfacePlane> planes = { }, bool non_global = false);
     [[nodiscard]] std::uint32_t acquire_client_buffer(
         UserlandHleCall& call, const surface_transport::ClientAbi& profile);
     void recycle_client_buffer(

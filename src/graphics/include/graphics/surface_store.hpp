@@ -168,6 +168,8 @@ public:
         // Client-owned images can be rewritten through the original mapping
         // without a writable CoreSurface lock.
         bool client_memory { };
+        // Only set for an owned IOSurface with a resolved non-global property.
+        bool non_global {};
     };
 
     struct Backing {
@@ -196,6 +198,8 @@ public:
     // registry; callers import individual mappings through Lookup as firmware
     // passes their IDs between tasks.
     void share_registry(const SurfaceStore& peer);
+    [[nodiscard]] bool process_private(std::uint32_t id) const;
+    void expose(std::uint32_t id);
     // Device-assigned transport names are published explicitly and must not
     // be issued to ordinary automatically numbered surfaces.
     void reserve_identifier(std::uint32_t id);
@@ -316,6 +320,9 @@ private:
         // Do not keep the hold alive from the registry itself.
         std::weak_ptr<SurfaceTransportLease> transport;
         std::size_t store_references { };
+        // Identity only. Never dereferenced. Fork and export permanently
+        // revoke exclusivity, including after the last peer drops its hold.
+        const SurfaceStore* private_owner {};
     };
     struct SharedRegistry {
         mutable std::mutex mutex;

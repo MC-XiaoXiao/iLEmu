@@ -101,6 +101,7 @@ public:
 struct ProgramSample {
     std::shared_ptr<class GlesProgramTarget> image;
     std::uint64_t cpu {}, gpu {};
+    bool inverted_vertical { true };
     bool current(const class HostSurface* surface, std::uint64_t cpu_now,
         std::uint64_t gpu_now) const;
 };
@@ -118,11 +119,13 @@ class ProgramSampleCache {
 public:
     std::shared_ptr<class GlesProgramTarget> find(
         const class HostSurface* surface, std::uint64_t cpu_now,
-        std::uint64_t gpu_now)
+        std::uint64_t gpu_now, bool* inverted = nullptr)
     {
         for (auto& slot : slots_) {
             if (slot.sample.current(surface, cpu_now, gpu_now)) {
                 slot.stamp = ++clock_;
+                if (inverted)
+                    *inverted = slot.sample.inverted_vertical;
                 return slot.sample.image;
             }
         }
@@ -130,7 +133,7 @@ public:
     }
 
     void put(std::shared_ptr<class GlesProgramTarget> image,
-        std::uint64_t cpu_now, std::uint64_t gpu_now);
+        std::uint64_t cpu_now, std::uint64_t gpu_now, bool inverted = true);
 
     void erase(const class HostSurface* surface);
 

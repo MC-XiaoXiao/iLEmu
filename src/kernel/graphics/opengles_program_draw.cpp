@@ -177,23 +177,31 @@ bool OpenGlesHle::samples_target(const RenderTargetBinding& binding, std::uint32
 }
 
 bool OpenGlesHle::direct_sample(const ResidentProgramTarget& entry,
-    std::uint32_t name, const GlesResourceStore::Sampler* sampler) const
+    std::uint32_t name, const GlesResourceStore::Sampler* sampler, PublishSource* reason) const
 {
-    // GL row zero is the first guest texture row only for inverted
-    // targets. This holds for both host uploads and imported images.
+    const auto reject = [&](PublishSource why) {
+        if (reason)
+            *reason = why;
+        return false;
+    };
     const auto& src = entry.binding;
     const auto* texture = resources_.texture(name);
-    if (!src.inverted_vertical || src.framebuffer_level ||
-        (src.host_surface && src.host_surface->cpu_generation() > entry.surface_cpu_gen) ||
-        !texture || texture->target != gles_abi::texture_2d ||
-        texture->levels.size() != 1 || !texture->levels.contains(0) ||
-        texture->base_level || texture->swizzle != GlesResourceStore::TextureParameters{}.swizzle)
-        return false;
+    if (src.host_surface && src.host_surface->cpu_generation() > entry.surface_cpu_gen)
+        return reject(PublishSource::Stale);
+    if (!texture || texture->target != gles_abi::texture_2d)
+        return reject(PublishSource::Target);
+    if (src.framebuffer_level || texture->levels.size() != 1 ||
+        !texture->levels.contains(0) || texture->base_level)
+        return reject(PublishSource::Level);
+    if (texture->swizzle != GlesResourceStore::TextureParameters{}.swizzle)
+        return reject(PublishSource::Swizzle);
     const auto& image = texture->levels.at(0);
+    if (image.texels || image.width != entry.size.width || image.height != entry.size.height ||
+        (image.internal_format != gles_abi::rgba && image.internal_format != gles_abi::bgra_apple &&
+            image.internal_format != 0x8058U))
+        return reject(PublishSource::Format);
     const auto filter = sampler ? sampler->min_filter : texture->min_filter;
-    return !image.texels && image.width == entry.size.width && image.height == entry.size.height &&
-           (image.internal_format == gles_abi::rgba || image.internal_format == gles_abi::bgra_apple) &&
-           (filter == gles_abi::nearest || filter == gles_abi::linear);
+    return filter == gles_abi::nearest || filter == gles_abi::linear || reject(PublishSource::Filter);
 }
 
 bool OpenGlesHle::prefer_program_draw(UserlandHleCall& call,
@@ -204,51 +212,66 @@ bool OpenGlesHle::prefer_program_draw(UserlandHleCall& call,
     // Inspect attachments without resolving a writable target (which can
     // allocate storage or break a fork-shared image's copy-on-write).
     if (!context.bound_framebuffer) {
-        if (pending_program_targets_.contains(render_target_key(thread(call).draw_surface)))
+        if (pending_program_targets_.contains(render_target_key(threads_.at(draw_issuer(call)).draw_surface)))
             return true;
     } else if (auto fb = context.framebuffers.find(context.bound_framebuffer);
-               fb != context.framebuffers.end() && fb->second.draw_buffers[0]) {
-        const auto& color = fb->second.color_attachments[0];
-        for (const auto& [key, entry] : pending_program_targets_)
-            if (entry.binding.framebuffer_level == color.image_level() &&
-                samples_target(entry.binding, color.texture))
-                return true;
+               fb != context.framebuffers.end()) {
+        for (auto i = 0U; i < fb->second.draw_buffers.size(); ++i) {
+            const auto& color = fb->second.color_attachments[i];
+            if (!fb->second.draw_buffers[i] || !color.texture)
+                continue;
+            for (const auto& [key, entry] : pending_program_targets_)
+                if (entry.binding.framebuffer_level == color.image_level() &&
+                    samples_target(entry.binding, color.texture))
+                    return true;
+            break;
+        }
     }
     const auto sampled = program.sampled_units();
     for (std::size_t unit = 0; unit < sampled.size(); ++unit) {
         if (!sampled[unit])
             continue;
-        const auto name = context.texture_2d(context.texture_units[unit]);
-        for (const auto& [key, entry] : pending_program_targets_)
-            if (samples_target(entry.binding, name) &&
-                direct_sample(entry, name, resources_.sampler(context.bound_samplers[unit])))
-                return true;
+        const auto& bindings = context.texture_units[unit];
+        for (const auto name : { context.texture_2d(bindings), bindings.bound_texture_rectangle })
+            for (const auto& [key, entry] : pending_program_targets_)
+                if (samples_target(entry.binding, name))
+                    return true;
     }
     return false;
 }
 
 std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
-    const RenderTargetBinding& binding, GlesProgramDraw& draw) const
+    const RenderTargetBinding& binding, GlesProgramDraw& draw, PublishSource* reason) const
 {
     if (pending_program_targets_.empty())
         return {};
     if (!pending_program_targets_.contains(binding.key) &&
-        pending_program_targets_.size() >= max_resident_program_targets)
+        pending_program_targets_.size() >= max_resident_program_targets) {
+        if (reason)
+            *reason = PublishSource::Evict;
         return std::ranges::min_element(pending_program_targets_, {},
             [](const auto& item) { return item.second.last_used; })->first;
+    }
 
     for (const auto& [key, entry] : pending_program_targets_) {
         const auto& src = entry.binding;
         const bool changed = src.host_surface &&
             src.host_surface->cpu_generation() > entry.surface_cpu_gen;
-        if (key == binding.key && (changed || src.inverted_vertical != binding.inverted_vertical))
+        if (key == binding.key && (changed || src.inverted_vertical != binding.inverted_vertical)) {
+            if (reason)
+                *reason = changed ? PublishSource::Cpu : PublishSource::InversionMismatch;
             return key;
+        }
         for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
             const auto name = draw.textures[unit];
             if (!samples_target(src, name))
                 continue;
-            if (key == binding.key || unit >= draw.resident_sample_targets.size() ||
-                !direct_sample(entry, name, draw.samplers[unit] ? &*draw.samplers[unit] : nullptr))
+            if (key == binding.key || unit >= draw.resident_sample_targets.size()) {
+                if (reason)
+                    *reason = key == binding.key ? PublishSource::Self : PublishSource::Target;
+                return key;
+            }
+            if (!direct_sample(entry, name, draw.samplers[unit] ? &*draw.samplers[unit] : nullptr, reason))
                 return key;
             draw.resident_sample_targets[unit] = key;
         }

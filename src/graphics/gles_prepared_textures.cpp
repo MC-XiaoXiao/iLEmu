@@ -119,7 +119,7 @@ bool ProgramSample::current(const HostSurface* surface, std::uint64_t cpu_now,
 }
 
 void ProgramSampleCache::put(std::shared_ptr<GlesProgramTarget> image,
-    std::uint64_t cpu_now, std::uint64_t gpu_now)
+    std::uint64_t cpu_now, std::uint64_t gpu_now, bool inverted)
 {
     if (!image || !image->surface() || gpu_now <= cpu_now)
         return;
@@ -127,7 +127,7 @@ void ProgramSampleCache::put(std::shared_ptr<GlesProgramTarget> image,
     Slot* victim = nullptr;
     for (auto& slot : slots_) {
         if (slot.sample.image && slot.sample.image->surface().get() == surface) {
-            slot.sample = { std::move(image), cpu_now, gpu_now };
+            slot.sample = { std::move(image), cpu_now, gpu_now, inverted };
             slot.stamp = ++clock_;
             return;
         }
@@ -139,7 +139,7 @@ void ProgramSampleCache::put(std::shared_ptr<GlesProgramTarget> image,
         }
     }
     if (victim)
-        *victim = { { std::move(image), cpu_now, gpu_now }, ++clock_ };
+        *victim = { { std::move(image), cpu_now, gpu_now, inverted }, ++clock_ };
 }
 
 void ProgramSampleCache::erase(const HostSurface* surface)
@@ -196,7 +196,7 @@ bool GlesPreparedTextures::capture(
         if (shared_draw && texture.target == gles_abi::texture_2d &&
             input.level == 0 && texture.levels.size() == 1 && !level.texels &&
             (level.internal_format == gles_abi::rgba ||
-                level.internal_format == gles_abi::bgra_apple) &&
+                level.internal_format == gles_abi::bgra_apple || level.internal_format == 0x8058U) &&
             level.width && level.height &&
             surface->generations().gpu_newer()) {
             const auto descriptor = surface->descriptor();
@@ -209,8 +209,9 @@ bool GlesPreparedTextures::capture(
             constexpr bool preserve_rows = true;
             const auto generations = surface->generations();
             std::shared_ptr<GlesProgramTarget> image;
+            bool inverted = true;
             if (cache)
-                image = cache->find(surface.get(), generations.cpu, generations.gpu);
+                image = cache->find(surface.get(), generations.cpu, generations.gpu, &inverted);
             if (image) {
                 ++frame_work.sampled_hits;
             } else {
@@ -223,6 +224,7 @@ bool GlesPreparedTextures::capture(
                 for (std::size_t unit = 0; unit < images.size(); ++unit) {
                     if (shared_draw->textures[unit] == input.name) {
                         images[unit] = image;
+                        shared_draw->flip_sample_rows[unit] = !inverted;
                         input.sampled = true;
                     }
                 }

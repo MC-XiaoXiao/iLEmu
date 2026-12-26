@@ -274,10 +274,11 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
     std::array<std::uint32_t, 16> local;
     std::vector<std::uint32_t> data;
     if (!call.live) {
-        // The ARM producer inlines exactly one vector or matrix in place
+        // The ARM producer inlines vectors or matrices in place
         // of the guest pointer. Never follow a pointer during a drain.
         const auto offset = vector ? input : first;
-        if (count != 1 || transpose || call.words.size() != offset + components)
+        if (count > 64U / components || transpose ||
+            call.words.size() != offset + count * components)
             return set_gl_error(call.processor, gl::invalid_value);
         words = call.words.subspan(offset);
     } else if (vector && !call.live->uniform_payload().empty()) {

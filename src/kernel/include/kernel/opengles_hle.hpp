@@ -34,6 +34,7 @@
 #include "graphics/gles_renderer_owner.hpp"
 #include "graphics/gles_resources.hpp"
 #include "graphics/opengles_guest_capabilities.hpp"
+#include "graphics/frame_work_counters.hpp"
 #include "kernel/graphics_call_lease.hpp"
 
 namespace ilemu {
@@ -54,6 +55,10 @@ public:
         std::shared_ptr<DisplayState> display,
         std::shared_ptr<SurfaceStore> surfaces = { });
     ~OpenGlesHle();
+    void set_scanout_query(std::function<bool(std::uint32_t)> query)
+    {
+        scanout_query_ = std::move(query);
+    }
     void enable_fast_draws() noexcept { jit_draws_ = true; }
 
     void reset();
@@ -498,6 +503,8 @@ private:
         const GlesProgramState::Program& program) const;
     [[nodiscard]] bool can_composite_texture(const ContextState& context,
         const GlesProgramState::Program& program) const;
+    [[nodiscard]] bool can_rasterize_simple_program(const ContextState& context,
+        const GlesProgramState::Program& program) const;
     [[nodiscard]] bool can_copy_opaque_texture(const ContextState& context,
         const GlesProgramState::Program& program) const;
     struct ProgrammableDrawState {
@@ -569,13 +576,13 @@ private:
     [[nodiscard]] bool prefer_program_draw(UserlandHleCall&, const ContextState&,
         const GlesProgramState::Program&);
     [[nodiscard]] bool direct_sample(const ResidentProgramTarget&, std::uint32_t,
-        const GlesResourceStore::Sampler*) const;
+        const GlesResourceStore::Sampler*, PublishSource* reason = nullptr) const;
     [[nodiscard]] bool resident_clear(UserlandHleCall&, const ContextState&, TargetKey);
     void submit_program_clear(UserlandHleCall&, TargetKey, std::array<float, 4>,
         std::array<bool, 4>, bool, std::array<std::int32_t, 4>);
     [[nodiscard]] bool samples_target(const RenderTargetBinding&, std::uint32_t name) const;
     [[nodiscard]] std::optional<TargetKey> program_draw_flush(
-        const RenderTargetBinding&, GlesProgramDraw& draw) const;
+        const RenderTargetBinding&, GlesProgramDraw& draw, PublishSource* reason = nullptr) const;
     [[nodiscard]] std::optional<TargetKey> boundary_target(UserlandHleCall& call);
     void present_eagl_window_async(UserlandHleCall& call,
         const ContextState& context,
@@ -618,6 +625,8 @@ private:
         };
         // The original single-page setter queue is a prefix of the
         // extended producer directory. Draw capture needs its own shadow.
+        static const Command gli_commands[67];
+        static std::span<const std::uint8_t> gli_image();
         static const Command commands[63];
         static const Command extensions[6];
         static constexpr auto command_count = std::size(commands) + std::size(extensions);
@@ -629,11 +638,15 @@ private:
         static std::span<const std::uint8_t> image();
         static constexpr std::uint32_t header_size = 32;
         static constexpr std::uint32_t draw_header_size = 368;
-        bool extended {};
-        std::uint32_t record_start() const { return extended ? draw_header_size : header_size; }
+        std::array<std::uint16_t, std::size(gli_commands)> registrations {};
+        bool extended {}, gli {};
+        std::uint32_t owner_context {}, owner_host_context {}, owner_tls {}, owner_stack_page {};
+        std::array<std::uint32_t, 3> index_pages {}, vertex_pages {};
+        static constexpr std::uint32_t gli_header_size = 344;
+        std::uint32_t record_start() const { return gli ? gli_header_size : extended ? draw_header_size : header_size; }
         std::uint32_t capacity() const { return extended ? ring_size : AddressSpace::page_size; }
-        static constexpr std::uint32_t ring_size = 8 * AddressSpace::page_size;
-        static constexpr std::uint32_t max_payload = 256;
+        static constexpr std::uint32_t ring_size = 16 * AddressSpace::page_size;
+        static constexpr std::uint32_t max_payload = 512;
         std::uint32_t index_page {}, generation {};
         std::vector<std::uint32_t> records;
         std::size_t pending_offset {};
@@ -680,7 +693,7 @@ private:
         std::uint32_t first {};
         std::span<const std::byte> indices;
         bool decode(const ContextState& context, bool indexed,
-            std::span<const std::uint32_t> words);
+            std::span<const std::uint32_t> words, bool gli = false);
         std::span<const std::byte> vertex(const ContextState::ArrayPointer& array,
             std::uint32_t index, std::uint32_t width, std::uint32_t vertices = 1) const;
     };
@@ -951,10 +964,11 @@ private:
     [[nodiscard]] bool graphics_call_ready(UserlandHleCall& call,
         const GraphicsHandler& handler);
     void await_program_flush(UserlandHleCall& call, UserlandHleRegistry::Handler handler,
-        std::optional<TargetKey> target = {});
+        std::optional<TargetKey> target = {}, PublishSource reason = PublishSource::Other);
     void discard_replaced_targets(UserlandHleCall& call);
     void fail_program_flush(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler, std::uint32_t error);
+    std::function<bool(std::uint32_t)> scanout_query_;
     bool program_flush_failed_ { };
     void finish_async(UserlandHleCall& call, bool finish);
     using HostCompletion = std::function<void(UserlandHleCall&,
@@ -1084,7 +1098,7 @@ private:
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;
     std::optional<GlesProgramRenderer::Limits> program_limits_;
-    static constexpr std::size_t max_resident_program_targets = 12;
+    static constexpr std::size_t max_resident_program_targets = 16;
     std::map<TargetKey, ResidentProgramTarget> pending_program_targets_;
     std::uint64_t program_target_clock_ { };
     std::uint32_t next_context_ { 0x00010001U };

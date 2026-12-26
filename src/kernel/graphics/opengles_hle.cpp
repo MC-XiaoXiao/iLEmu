@@ -405,32 +405,39 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     registry.register_call_gate(std::string { opengles_image }, gate);
     registry.register_call_gate("/GLEngine.bundle/GLEngine", gate);
     registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib", gate);
-    if (guest_) {
-        // The surface transaction must finish normally. Only offer the
-        // previously learned GL setters, never the wrapper or its pointers.
-        registry.register_call_gate("/IOSurface.framework/IOSurface",
-            [this](UserlandHleCall& call, const Handler& handler) {
+    const auto surface_gate = [this](UserlandHleCall& call, const Handler& handler) {
+        const auto name = call.symbol();
+        if (((guest_ && guest_->mapping.valid()) || !pending_program_targets_.empty()) &&
+            (name.ends_with("CreateMachPort") || name.ends_with("Lock") ||
+                name.ends_with("LockPlane") || name.ends_with("GetBaseAddress") ||
+                name.ends_with("GetBaseAddressOfPlane") || name.ends_with("FlushProcessorCaches"))) {
+            enter_graphics_call(call, handler);
+            return;
+        }
+        handler(call);
+        // Only offer previously learned GL setters after the transaction.
+        if (!guest_ || name != "_IOSurfaceClientWrapClientImage" ||
+            call.has_pending_completion() || guest_->mapping.valid() ||
+            !dispatch_hle_->uses_context_first_dispatch())
+            return;
+        call.resume_register_calls(opengles_image, [this](std::uint32_t handle) {
+            const auto id = dispatch_hle_->context_for_handle(handle);
+            if (!id)
+                return false;
+            const auto context = contexts_.find(*id);
+            return context != contexts_.end() && can_batch_state(context->second);
+        });
+    };
+    registry.register_call_gate("/IOSurface.framework/IOSurface", surface_gate);
+    registry.register_call_gate("/CoreSurface.framework/CoreSurface", surface_gate);
+    registry.register_call_gate("/IOMobileFramebuffer.framework/IOMobileFramebuffer",
+        [this](UserlandHleCall& call, const Handler& handler) {
+            if (call.symbol() == "_IOMobileFramebufferSwapEnd" &&
+                ((guest_ && guest_->mapping.valid()) || !pending_program_targets_.empty()))
+                enter_graphics_call(call, handler);
+            else
                 handler(call);
-                if (call.symbol() != "_IOSurfaceClientWrapClientImage" ||
-                    call.has_pending_completion() || (guest_ && guest_->mapping.valid()) ||
-                    !dispatch_hle_->uses_context_first_dispatch())
-                    return;
-                call.resume_register_calls(opengles_image, [this](std::uint32_t handle) {
-                    const auto id = dispatch_hle_->context_for_handle(handle);
-                    if (!id)
-                        return false;
-                    const auto context = contexts_.find(*id);
-                    return context != contexts_.end() && can_batch_state(context->second);
-                });
-            });
-        registry.register_call_gate("/IOMobileFramebuffer.framework/IOMobileFramebuffer",
-            [this](UserlandHleCall& call, const Handler& handler) {
-                if (call.symbol() == "_IOMobileFramebufferSwapEnd" && guest_->mapping.valid())
-                    enter_graphics_call(call, handler);
-                else
-                    handler(call);
-            });
-    }
+        });
     register_eagl(registry);
     register_egl(registry);
     register_gles(registry);
@@ -644,6 +651,8 @@ OpenGlesHle::ThreadState& OpenGlesHle::thread(UserlandHleCall& call)
 
 OpenGlesHle::ContextState* OpenGlesHle::current_context(UserlandHleCall& call)
 {
+    if (guest_draw_)
+        return guest_context();
     const auto prefixed = call.prefix_argument(0U);
     const auto handle = prefixed ? dispatch_hle_->context_for_handle(*prefixed)
                                  : std::optional { thread(call).context };
@@ -1674,12 +1683,17 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         instances == 1 && can_copy_opaque_texture(*context, *program);
     bool composite = program && program->linked && program->native_execution &&
         instances == 1 && can_composite_texture(*context, *program);
-    if ((opaque_copy || composite) && prefer_program_draw(call, *context, *program)) {
+    bool simple_raster = program && program->linked && program->native_execution &&
+        instances == 1 && !opaque_copy && !composite &&
+        can_rasterize_simple_program(*context, *program);
+    if ((opaque_copy || composite || simple_raster) &&
+        prefer_program_draw(call, *context, *program)) {
+        simple_raster = false;
         opaque_copy = false;
         composite = false;
     }
     const bool execute_glsl = program && program->linked && program->native_execution &&
-        !opaque_copy && !composite;
+        !opaque_copy && !composite && !simple_raster;
     if (execute_glsl &&
         (!program_renderer_ ||
             !program_renderer_->contains(context->current_program))) {
@@ -1810,8 +1824,16 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             if (!client_indices.load(call.memory(), index_pointer, size))
                 return set_gl_error(call, gles_abi::invalid_operation);
             indices = client_indices.bytes;
-            if (guest_ && guest_->owner_processor == call.cpu().processor_id())
+            if (guest_ && guest_->owner_processor == call.cpu().processor_id() &&
+                (!dispatch_hle_->uses_context_first_dispatch() ||
+                    call.prefix_argument(0) == guest_->owner_context)) {
                 guest_->index_page = index_pointer >> 12;
+                auto& pages = guest_->index_pages;
+                if (std::ranges::find(pages, guest_->index_page) == pages.end()) {
+                    std::rotate(pages.rbegin(), pages.rbegin() + 1, pages.rend());
+                    pages.front() = guest_->index_page;
+                }
+            }
         }
         if (es1.points)
             es1.sizes.reserve(vertex_count);
@@ -1928,12 +1950,13 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
     const auto retry_draw = [this, indexed](UserlandHleCall& resumed) { draw(resumed, indexed); };
     if (!program_draw && pending_program_targets_.contains(binding->key))
-        return await_program_flush(call, retry_draw, binding->key);
-    if (const auto flush = program_draw ? program_draw_flush(*binding, *program_draw) : std::nullopt) {
+        return await_program_flush(call, retry_draw, binding->key, PublishSource::NonProgramDestination);
+    auto reason = PublishSource::Other;
+    if (const auto flush = program_draw ? program_draw_flush(*binding, *program_draw, &reason) : std::nullopt) {
         // No draw has been submitted and no destination has been modified.
         // Re-enter preparation after the previous target's core commit;
         // temporary attributes, spans and context pointers stay on this stack.
-        return await_program_flush(call, retry_draw, flush);
+        return await_program_flush(call, retry_draw, flush, reason);
     }
     // Display inputs carry owned pixels or a native content lease. Both
     // rendering paths read native input on the worker before drawing.
@@ -2093,7 +2116,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         if (!program_draw)
             for (const auto& [key, resident] : pending_program_targets_)
                 if (samples_target(resident.binding, raster_unit.texture))
-                    return await_program_flush(call, retry_draw, key);
+                    return await_program_flush(call, retry_draw, key, PublishSource::NonProgramSource);
         // Matching program bindings always require refresh below. Do it
         // once after the writer check, without first scanning every shared
         // page for a pixmap cache hit that the program cannot use.
@@ -2183,7 +2206,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             if (!output || !output->host_surface || output->key == binding->key)
                 return set_gl_error(call, gles_abi::invalid_operation);
             if (pending_program_targets_.contains(output->key))
-                return await_program_flush(call, retry_draw, output->key);
+                return await_program_flush(call, retry_draw, output->key, PublishSource::Mrt);
             auto lifetime = retain_native_target(*output);
             if (!lifetime)
                 return set_gl_error(call, gles_abi::invalid_operation);
@@ -2241,10 +2264,8 @@ void OpenGlesHle::bind_guest_frontend(
         // Eligibility can change across contexts. Only install consumes the attempt.
         std::string_view reason;
         const auto api = contexts_.at(context).client_api;
-        if (api != 1U && api != 2U)
+        if (api != 1U && api != 2U && api != 3U)
             reason = "client_api";
-        else if (dispatch_hle_->uses_context_first_dispatch())
-            reason = "context_first";
         else if (detect_eagl_context_abi(call) != EaglContextAbi::HostManagedPublicAbi)
             reason = "eagl_abi";
         else if ((call.symbol_address("_gliCreateContext") ||

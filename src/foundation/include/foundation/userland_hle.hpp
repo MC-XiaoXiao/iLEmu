@@ -169,7 +169,7 @@ public:
     // replacing the trapping call's ABI. A suspended command must be resumed
     // with its own arguments before the outer call can continue.
     [[nodiscard]] UserlandHleCall frontend_command(std::string_view symbol,
-        std::span<const std::uint32_t> arguments) const;
+        std::span<const std::uint32_t> arguments, std::uint32_t context = 0) const;
     struct HostWait {
         std::function<bool()> ready;
         Continuation resume;
@@ -205,6 +205,7 @@ public:
     [[nodiscard]] std::uint32_t entry_address() const { return entry_address_; }
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleRegistry;
     struct ArmFrame {
         std::uint32_t entry;
@@ -442,6 +443,7 @@ public:
     void inherit_mappings(const UserlandHleRegistry& parent);
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleCall;
 
     struct Registration {

@@ -9,6 +9,7 @@
 #include "egl_fd_program_target.hpp"
 #endif
 #include "graphics/display.hpp"
+#include "graphics/host_graphics.hpp"
 #include "graphics/gles_resources.hpp"
 #include "graphics/gles_texture_formats.hpp"
 #if defined(__ANDROID__)
@@ -111,6 +112,8 @@ namespace {
         PFNGLBINDSAMPLERPROC BindSampler { };
         PFNGLSAMPLERPARAMETERIPROC SamplerParameteri { };
         PFNGLSAMPLERPARAMETERFPROC SamplerParameterf { };
+        PFNGLMAPBUFFERRANGEPROC MapBufferRange { };
+        PFNGLUNMAPBUFFERPROC UnmapBuffer { };
 
         void load()
         {
@@ -156,6 +159,8 @@ namespace {
             resolve(BindSampler, "glBindSampler");
             resolve(SamplerParameteri, "glSamplerParameteri");
             resolve(SamplerParameterf, "glSamplerParameterf");
+            resolve(MapBufferRange, "glMapBufferRange");
+            resolve(UnmapBuffer, "glUnmapBuffer");
         }
     };
 
@@ -181,7 +186,13 @@ namespace {
             std::array<std::uint32_t, 4> swizzle;
             bool operator==(const Parameters&) const = default;
         };
+        struct FlippedRows {
+            GLuint texture {}, framebuffer {};
+            std::uint64_t generation {};
+        };
         struct Target {
+            FlippedRows flipped;
+            std::uint64_t write_generation {};
             bool dirty { };
             std::optional<Parameters> sample_parameters;
             GLuint framebuffer { }, color { }, depth { };
@@ -305,12 +316,14 @@ namespace {
             bool allocated { };
 
             std::size_t upload(GLenum target, std::span<const std::byte> data,
-                std::size_t capacity)
+                std::size_t capacity, const Es3Functions& es3, int es_major)
             {
                 if (data.empty())
                     return 0;
                 const auto size = static_cast<GLsizeiptr>(data.size());
-                if (data.size() > capacity) {
+                const bool map_range =
+                    es_major >= 3 && es3.MapBufferRange && es3.UnmapBuffer;
+                if (!map_range || data.size() > capacity) {
                     glBufferData(target, size, data.data(), GL_STREAM_DRAW);
                     *this = { };
                     return 0;
@@ -322,8 +335,16 @@ namespace {
                     cursor = 0;
                 }
                 const auto offset = cursor;
-                glBufferSubData(
-                    target, static_cast<GLintptr>(offset), size, data.data());
+                if (void* mapped = es3.MapBufferRange(target,
+                        static_cast<GLintptr>(offset), size,
+                        GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT)) {
+                    std::memcpy(mapped, data.data(), data.size());
+                    es3.UnmapBuffer(target);
+                } else {
+                    glBufferData(target, size, data.data(), GL_STREAM_DRAW);
+                    *this = { };
+                    return 0;
+                }
                 cursor = (offset + data.size() + 15U) & ~std::size_t { 15U };
                 return offset;
             }
@@ -504,15 +525,18 @@ namespace {
 #if defined(__ANDROID__)
                 if (!pending_samples_.empty())
                     glFinish();
-                for (const auto& entry : imports_)
-                    if (entry.object)
-                        glDeleteTextures(1, &entry.object);
+                for (auto& entry : imports_) {
+                    release_flip(entry.flipped);
+                    delete_texture(entry.object);
+                }
 #endif
                 if (es3_.DeleteSamplers)
                     es3_.DeleteSamplers(static_cast<GLsizei>(samplers_.size()),
                         samplers_.data());
                 glDeleteBuffers(static_cast<GLsizei>(uniform_buffers_.size()),
                     uniform_buffers_.data());
+                if (flip_read_framebuffer_)
+                    glDeleteFramebuffers(1, &flip_read_framebuffer_);
                 glDeleteBuffers(1, &attribute_buffer_);
                 glDeleteBuffers(1, &index_buffer_);
                 eglMakeCurrent(
@@ -772,6 +796,7 @@ namespace {
             if (!submit_draw(frame, target, program->second, draw, mode, state,
                     std::move(input)))
                 return false;
+            target.write_generation = use_sequence_;
             target.dirty = true;
             if (use_sequence_ % 64 == 0 || targets_.size() > maximum_targets ||
                 texture_bytes_ > texture_budget)
@@ -1105,7 +1130,8 @@ namespace {
             }
             glBindBuffer(GL_ARRAY_BUFFER, attribute_buffer_);
             const auto attr_offset = attribute_ring_.upload(
-                GL_ARRAY_BUFFER, attributes_, 256U * 1024U);
+                GL_ARRAY_BUFFER, attributes_, 256U * 1024U, es3_,
+                host_es_major_version_);
             // This private context owns the default VAO. Keep its enable
             // bits across draws, including partial draws that return early.
             std::uint32_t arrays = 0;
@@ -1139,7 +1165,8 @@ namespace {
             if (!indices.empty()) {
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer_);
                 index_offset = index_ring_.upload(
-                    GL_ELEMENT_ARRAY_BUFFER, indices, fetch ? 0U : 64U * 1024U);
+                    GL_ELEMENT_ARRAY_BUFFER, indices, fetch ? 0U : 64U * 1024U,
+                    es3_, host_es_major_version_);
             }
             const auto* index_pointer =
                 reinterpret_cast<const void*>(index_offset);
@@ -1300,7 +1327,7 @@ namespace {
                 invalidate_state();
                 return false;
             }
-            target.last_used = ++use_sequence_;
+            target.write_generation = target.last_used = ++use_sequence_;
             gl_error_clean_ = true;
             return true;
         }
@@ -1347,6 +1374,7 @@ namespace {
             std::lock_guard lock { mutex_ };
             if (auto it = targets_.find(key); it != targets_.end()) {
                 auto& target = it->second;
+                target.flipped.generation = 0;
                 target.dirty = false;
                 target.published = true;
                 target.shared_target.reset();
@@ -1628,20 +1656,101 @@ namespace {
             }
         }
 
+        void release_flip(FlippedRows& rows)
+        {
+            delete_texture(rows.texture);
+            if (rows.framebuffer)
+                glDeleteFramebuffers(1, &rows.framebuffer);
+            rows = {};
+        }
+
+        // Match encode_program_transfer's reversed destination Y range.
+        // Use a separate read FBO so the source's MRT/read-buffer selections
+        // and the destination's draw buffers are never modified.
+        bool bind_flipped(std::size_t slot, FlippedRows& rows, GLuint color,
+            std::uint64_t generation, GLsizei width, GLsizei height, GLuint destination)
+        {
+            const bool blit = es3_.BlitFramebuffer && host_es_major_version_ >= 3;
+            if (rows.texture && rows.generation == generation) {
+                bind_texture(slot, rows.texture, false);
+                return true;
+            }
+            if (!rows.texture) {
+                glGenTextures(1, &rows.texture);
+                bind_texture(slot, rows.texture);
+                glTexImage2D(GL_TEXTURE_2D, 0, blit ? GL_RGBA8 : GL_RGBA, width, height, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                if (blit) {
+                    glGenFramebuffers(1, &rows.framebuffer);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rows.framebuffer);
+                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D, rows.texture, 0);
+                }
+            } else {
+                bind_texture(slot, rows.texture, !blit);
+                if (blit)
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rows.framebuffer);
+            }
+            if (!flip_read_framebuffer_)
+                glGenFramebuffers(1, &flip_read_framebuffer_);
+            const GLenum source = blit ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
+            glBindFramebuffer(source, flip_read_framebuffer_);
+            glFramebufferTexture2D(source, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+            if (blit) {
+                const bool scissor = raster_.scissor_enabled.value_or(false);
+                if (scissor)
+                    glDisable(GL_SCISSOR_TEST);
+                es3_.BlitFramebuffer(0, height, width, 0, 0, 0, width, height,
+                    GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                if (scissor)
+                    glEnable(GL_SCISSOR_TEST);
+            } else {
+                // ES2-only hosts lack separate read/draw framebuffer bindings.
+                for (GLint y = 0; y < height; ++y)
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, 0, height - y - 1, width, 1);
+            }
+            glFramebufferTexture2D(source, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, destination);
+            if (glGetError() != GL_NO_ERROR) {
+                release_flip(rows);
+                return false;
+            }
+            rows.generation = generation;
+            return true;
+        }
+
 #if defined(__ANDROID__)
         struct ImportedTexture {
+            FlippedRows flipped;
+            std::weak_ptr<AndroidProgramTarget> flipped_sample;
+            bool flip {};
             EGLImageKHR image { EGL_NO_IMAGE_KHR };
             std::weak_ptr<void> owner;
             GLuint object { };
             std::optional<Parameters> parameters;
             std::uint64_t last_used { };
         };
-        std::array<ImportedTexture, 24> imports_ { };
+        std::array<ImportedTexture, 64> imports_ { };
 
         bool bind_import(std::size_t slot,
             const std::shared_ptr<AndroidProgramTarget>& sample,
-            const Parameters& params)
+            const Parameters& params, bool flip, GLuint destination)
         {
+            const auto bind = [&](ImportedTexture& entry) {
+                if (flip) {
+                    const auto size = sample->surface()->descriptor();
+                    if (entry.flipped_sample.lock() != sample)
+                        entry.flipped.generation = 0;
+                    if (!bind_flipped(slot, entry.flipped, entry.object, 1,
+                            static_cast<GLsizei>(size.width), static_cast<GLsizei>(size.height), destination))
+                        return false;
+                    entry.flipped_sample = sample;
+                } else
+                    bind_texture(slot, entry.object, false);
+                texture_parameters(slot, params, entry.parameters);
+                return true;
+            };
             // Strong ownership prevents pool reuse even on an import error.
             pending_samples_.retain(sample);
 
@@ -1652,13 +1761,11 @@ namespace {
             for (auto& entry : imports_) {
                 // One image can require distinct texture parameters on two
                 // units. Never evict or reconfigure a name used by this draw.
-                if (entry.image == image && entry.owner.lock() == owner &&
+                if (entry.flip == flip && entry.image == image && entry.owner.lock() == owner &&
                     (entry.last_used != use_sequence_ ||
                         entry.parameters == params)) {
                     entry.last_used = use_sequence_;
-                    bind_texture(slot, entry.object, false);
-                    texture_parameters(slot, params, entry.parameters);
-                    return true;
+                    return bind(entry);
                 }
                 if (entry.last_used != use_sequence_ &&
                     (!victim || entry.last_used < victim->last_used))
@@ -1666,6 +1773,7 @@ namespace {
             }
             if (!victim)
                 return false;
+            release_flip(victim->flipped);
             delete_texture(victim->object);
             *victim = { };
             glGenTextures(1, &victim->object);
@@ -1678,8 +1786,8 @@ namespace {
             victim->image = image;
             victim->owner = owner;
             victim->last_used = use_sequence_;
-            texture_parameters(slot, params, victim->parameters);
-            return true;
+            victim->flip = flip;
+            return bind(*victim);
         }
 #endif
 
@@ -1719,7 +1827,12 @@ namespace {
                         !it->second.color || it->second.published || !it->second.dirty)
                         return false;
                     auto& source = it->second;
-                    bind_texture(unit, source.color, false);
+                    if (source.inverted_vertical)
+                        bind_texture(unit, source.color, false);
+                    else if (!bind_flipped(unit, source.flipped, source.color,
+                            source.write_generation, static_cast<GLsizei>(source.width),
+                            static_cast<GLsizei>(source.height), destination.framebuffer))
+                        return false;
                     const auto params = parameters_for(*texture);
                     if (!es3_.BindSampler) {
                         texture_parameters(unit, params, source.sample_parameters);
@@ -1740,7 +1853,7 @@ namespace {
                         !bind_import(unit,
                             std::static_pointer_cast<AndroidProgramTarget>(
                                 image),
-                            parameters_for(*texture)))
+                            parameters_for(*texture), draw.flip_sample_rows[unit], destination.framebuffer))
                         return false;
                     continue;
                 }
@@ -1986,7 +2099,7 @@ namespace {
             }
             return true;
         }
-        static constexpr std::size_t maximum_targets = 16U;
+        static constexpr std::size_t maximum_targets = 24U;
         static constexpr std::size_t texture_budget = 64U * 1024U * 1024U;
         std::size_t texture_bytes_ { };
         void trim_caches()
@@ -2024,6 +2137,7 @@ namespace {
         {
             target.complete = false;
             target.sample_parameters.reset();
+            release_flip(target.flipped);
             target.fetch.release();
             if (target.framebuffer)
                 glDeleteFramebuffers(1, &target.framebuffer);
@@ -2184,6 +2298,7 @@ namespace {
         EGLSurface surface_ { EGL_NO_SURFACE };
         GLuint attribute_buffer_ { };
         GLuint index_buffer_ { };
+        GLuint flip_read_framebuffer_ { };
         std::array<GLuint, gles_abi::programmable_texture_unit_count> samplers_ { };
         std::array<GLuint, gles_abi::uniform_bindings> uniform_buffers_ { };
         GLenum texture_format_ { GL_RGBA };

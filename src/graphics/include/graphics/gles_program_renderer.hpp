@@ -73,6 +73,7 @@ struct GlesProgramDraw : GlesFragmentState {
     // occur on several units, all of which share the same captured image.
     std::array<std::shared_ptr<GlesProgramTarget>,
         gles_abi::programmable_texture_unit_count> sampled_images { };
+    std::array<bool, gles_abi::programmable_texture_unit_count> flip_sample_rows {};
 #endif
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;

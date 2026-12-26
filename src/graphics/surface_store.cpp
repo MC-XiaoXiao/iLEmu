@@ -454,8 +454,10 @@ void SurfaceStore::inherit_state(const SurfaceStore& parent)
         for (const auto& [id, backing] : inherited) {
             static_cast<void>(backing);
             const auto object = inherited_registry->objects.find(id);
-            if (object != inherited_registry->objects.end())
+            if (object != inherited_registry->objects.end()) {
+                object->second.private_owner = nullptr;
                 ++object->second.store_references;
+            }
         }
     }
     {
@@ -561,6 +563,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         }
         object.sync_state = std::make_shared<SyncState>();
         object.store_references = 1;
+        if (backing.provenance.non_global && !backing.provenance.client_memory)
+            object.private_owner = this;
         registry->objects.emplace(backing.id, std::move(object));
         if (registry->next_identifier <= backing.id)
             registry->next_identifier = backing.id + 1U;
@@ -574,13 +578,29 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
     return true;
 }
 
+bool SurfaceStore::process_private(std::uint32_t id) const
+{
+    std::lock_guard lock { registry_->mutex };
+    const auto it = registry_->objects.find(id);
+    return it != registry_->objects.end() && it->second.private_owner == this;
+}
+
+void SurfaceStore::expose(std::uint32_t id)
+{
+    std::lock_guard lock { registry_->mutex };
+    const auto it = registry_->objects.find(id);
+    if (it != registry_->objects.end() && it->second.private_owner == this)
+        it->second.private_owner = nullptr;
+}
+
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
     std::uint32_t id) const
 {
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this))
         return std::nullopt;
     return SharedMapping { found->second.metadata, found->second.mapping_size };
 }
@@ -591,7 +611,8 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this))
         return { };
     auto& object = found->second;
     if (expected && object.host_surface.get() != expected)
@@ -641,7 +662,8 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
         return local->second;
     }
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this))
         return std::nullopt;
     const auto& object = found->second;
     if (object.metadata.provenance.publication_sequence !=
@@ -714,7 +736,8 @@ std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ? nullptr
+    return found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this) ? nullptr
                                             : found->second.host_surface;
 }
 
@@ -723,7 +746,8 @@ SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this))
         return { };
     const auto& object = found->second;
     if (!object.metadata.provenance.client_memory)
@@ -752,7 +776,8 @@ std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     const auto registry = registry_;
     std::lock_guard lock { registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ? nullptr
+    return found == registry->objects.end() ||
+        (found->second.private_owner && found->second.private_owner != this) ? nullptr
                                             : found->second.sync_state;
 }
 

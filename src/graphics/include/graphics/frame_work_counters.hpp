@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -34,7 +35,15 @@ struct FrameWorkTimer {
     }
 };
 
+enum class PublishSource {
+    Flush, Set38e, Set399, Clear, Texture, Delete, Present, Global, Evict,
+    Inverted, Format, Filter, Level, Target, Swizzle, Stale, Self,
+    InversionMismatch, Cpu, NonProgramDestination, NonProgramSource, Mrt, Other, Count
+};
+
 struct FrameWorkCounters {
+    std::array<FrameWorkCount, static_cast<unsigned>(PublishSource::Count)> publish_sources {};
+    void published(PublishSource source) { ++publish_sources[static_cast<unsigned>(source)]; }
     FrameWorkCount touch_samples {}, touch_delay_us {}, sample_pool_hits {};
     FrameWorkCount worker_ns {}, draw_ns {}, capture_ns {}, publish_ns {};
     FrameWorkCount clear_imports {}, deferred {};
@@ -59,6 +68,24 @@ struct FrameWorkCounters {
         field(" worker-commands=", commands);
         field(" captures=", captures);
         field(" publishes=", publishes);
+        constexpr std::array names { "flush", "set38e", "set399", "clr", "tex", "del",
+            "pres", "glob", "evict", "ds-inv", "ds-fmt", "ds-filt", "ds-lvl", "ds-tgt",
+            "ds-swiz", "ds-cpu", "self", "inv-mm", "cpu", "np-dst", "np-src", "mrt", "other" };
+        static_assert(names.size() == std::tuple_size_v<decltype(publish_sources)>);
+        result += " pub-src=";
+        bool first = true;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto n = publish_sources[i].value.exchange(0, std::memory_order_relaxed);
+            if (n) {
+                if (!first)
+                    result += ',';
+                result += names[i];
+                result += ':' + std::to_string(n);
+                first = false;
+            }
+        }
+        if (first)
+            result += "none";
         field(" target-reuse=", reused);
         field(" sample-reuse=", sampled_hits);
         field(" vertex-reuse=", vertex_reuses);

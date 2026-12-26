@@ -23,7 +23,7 @@
 .equ vertex_array, 60
 .equ slots, 64
 .equ header_size, 368
-.equ ring_size, 32768
+.equ ring_size, 65536
 .equ page_size, 4096
 .equ max_vertices, 16
 .equ max_indices, 64

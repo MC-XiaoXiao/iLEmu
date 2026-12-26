@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
@@ -352,9 +353,89 @@ std::optional<std::uint32_t> OpenGlesDispatchHle::context_for_object(
     return handle ? context_for_handle(*handle) : std::nullopt;
 }
 
+bool OpenGlesDispatchHle::replay_setter(UserlandHleCall& call, std::uint16_t id) const
+{
+    // Only synchronous, scalar state handlers from the installed directory.
+    const auto* rule = call.registry_.find_registration(id);
+    if (!rule || rule->symbol != call.symbol())
+        return false;
+    rule->handler(call);
+    return true;
+}
+
+void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
+    std::span<const std::uint8_t> image, std::span<const std::string> symbols,
+    std::span<std::uint32_t> table)
+{
+    using Frontend = OpenGlesHle::GuestFrontend;
+    constexpr auto page = AddressSpace::page_size;
+    constexpr auto directory = std::size(Frontend::gli_commands) * 8;
+    constexpr auto svc = 0xef000000U;
+    auto& memory = call.memory();
+    if (!owner_.guest_ || symbols.size() != table.size() || image.size() < directory || image.size() > page ||
+        image.size() % 4 || !memory.supports_native_anywhere_search())
+        return;
+    const AddressSpace::ExclusiveAccess access { memory };
+    auto& registry = call.registry_;
+    Frontend guest {};
+    guest.gli = guest.extended = guest.attempted = true;
+    guest.host_read_offset = guest.record_start();
+    std::vector<std::uint32_t> code(image.size() / 4);
+    std::memcpy(code.data(), image.data(), image.size());
+    std::map<std::size_t, std::size_t> slots;
+    for (std::size_t i = 0; i < std::size(Frontend::gli_commands); ++i) {
+        const auto name = Frontend::gli_commands[i].symbol;
+        const auto slot = std::ranges::find(symbols, name);
+        if (slot == symbols.end())
+            continue;
+        const auto index = static_cast<std::size_t>(slot - symbols.begin());
+        const auto alias = registry.installed_call(table[index]);
+        const auto* rule = alias ? registry.find_registration(alias->id) : nullptr;
+        if (!rule || rule->symbol != name || alias->prefix_arguments != 1)
+            continue;
+        for (auto offset : { code[2*i], code[2*i+1] })
+            if (offset < directory || offset >= image.size() || offset % 4)
+                return;
+        auto& fallback = code[code[2*i+1] / 4];
+        if (fallback != svc)
+            return;
+        fallback |= userland_hle_svc_namespace | rule->id;
+        guest.registrations[i] = rule->id;
+        slots.emplace(index, i);
+    }
+    if (slots.empty() || (!owner_.guest_->patches.empty() && !owner_.retire_guest_frontend(call)))
+        return;
+    const auto base = memory.map_native_anonymous_anywhere(0x10000000U,
+        page + Frontend::ring_size, MemoryPermission::Read | MemoryPermission::Write);
+    if (!base)
+        return;
+    guest.data = *base + page;
+    // Anonymous zero-fill keeps the factory thread from claiming ownership.
+    if (!memory.copy_in(*base, std::as_bytes(std::span { code })) ||
+        !memory.write32(guest.data + 16, guest.host_read_offset) ||
+        !memory.protect(*base, page, MemoryPermission::Read | MemoryPermission::Execute)) {
+        memory.unmap(*base, page + Frontend::ring_size);
+        return;
+    }
+    call.cpu().invalidate_cache_range(*base, page);
+    guest.mapping = memory.observe_mapping(guest.data, guest.capacity());
+    if (!guest.mapping.valid()) {
+        memory.unmap(*base, page + Frontend::ring_size);
+        return;
+    }
+    for (const auto& [slot, i] : slots) {
+        registry.installed_calls_.insert_or_assign(*base + code[2*i+1],
+            UserlandHleRegistry::InstalledCall { guest.registrations[i], symbols[slot], false, {}, 1 });
+        table[slot] = *base + code[2*i];
+    }
+    call.output().write("[native-a32] GLI guest installed=" +
+        std::to_string(slots.size()) + " bytes=" + std::to_string(image.size()) + "\n");
+    owner_.guest_ = std::move(guest);
+}
+
 bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
 {
-    if (!profile_ || !owner_.retire_guest_frontend(call))
+    if (!profile_)
         return false;
     if (!dispatch_.empty())
         return true;
@@ -401,6 +482,7 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
         return false;
     call.output().write("[gles] context-first dispatch functions=" +
                         std::to_string(resolved) + "\n");
+    install_frontend(call, OpenGlesHle::GuestFrontend::gli_image(), slot_symbols, table);
     dispatch_ = std::move(table);
     owner_.eagl_context_abi_ = EaglContextAbi::FirmwareMacroDispatch;
     return true;
@@ -541,10 +623,6 @@ void OpenGlesDispatchHle::create_context(
         call.memory().read32(format + 4U) != host_renderer_id) {
         // The firmware factory can install its own table before returning.
         // Its mere presence in the cache does not imply this call occurs.
-        if (!owner_.retire_guest_frontend(call)) {
-            call.set_return(bad_renderer);
-            return;
-        }
         call.resume_original_persistently();
         return;
     }

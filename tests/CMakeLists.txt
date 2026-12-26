@@ -62,16 +62,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     find_program(GLES_TEST_CLANG clang)
     find_program(GLES_TEST_OBJCOPY llvm-objcopy)
     if(GLES_TEST_CLANG AND GLES_TEST_OBJCOPY)
-        set(guest "${CMAKE_CURRENT_BINARY_DIR}/gles_guest_test")
-        set(source "${PROJECT_SOURCE_DIR}/src/kernel/graphics/gles_guest.S")
-        set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
-        add_custom_command(OUTPUT "${guest}.inc"
-            COMMAND "${GLES_TEST_CLANG}" --target=armv6-none-eabi -c "${source}" -o "${guest}.o"
-            COMMAND "${GLES_TEST_OBJCOPY}" -O binary --only-section=.text "${guest}.o" "${guest}.bin"
-            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin" "-DOUTPUT=${guest}.inc" -P "${embed}"
-            COMMAND "${CMAKE_COMMAND}" -E rm -f "${guest}.o" "${guest}.bin"
-            DEPENDS "${source}" "${embed}" VERBATIM)
-        target_sources(gles_frontend_test PRIVATE "${guest}.inc")
+        foreach(image gles_guest gles_guest_gli)
+            set(guest "${CMAKE_CURRENT_BINARY_DIR}/${image}_test")
+            set(source "${PROJECT_SOURCE_DIR}/src/kernel/graphics/${image}.S")
+            set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+            add_custom_command(OUTPUT "${guest}.inc"
+                COMMAND "${GLES_TEST_CLANG}" --target=armv6-none-eabi -c "${source}" -o "${guest}.o"
+                COMMAND "${GLES_TEST_OBJCOPY}" -O binary --only-section=.text "${guest}.o" "${guest}.bin"
+                COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin" "-DOUTPUT=${guest}.inc" -P "${embed}"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${guest}.o" "${guest}.bin"
+                DEPENDS "${source}" "${embed}" VERBATIM)
+            target_sources(gles_frontend_test PRIVATE "${guest}.inc")
+        endforeach()
         target_include_directories(gles_frontend_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(gles_frontend_test PRIVATE GLES_TEST_ARM_IMAGE)
     endif()

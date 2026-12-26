@@ -511,6 +511,9 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     core_audio_hle_.set_output_gain(shared_state_->audio_output_gain);
     shared_state_->shared_mapping_page_cache->set_generation_registry(
         shared_state_->guest_file_generation_registry);
+    opengles_hle_.set_scanout_query([this](std::uint32_t id) {
+        return mobile_framebuffer_hle_.scans_surface(id);
+    });
     opengles_hle_.set_guest_capabilities(
         open_gles_capabilities_for_device(device_model_.screen.accelerator));
     if (!parent) {

@@ -118,7 +118,8 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     if (const auto* program = programs_.program(context->current_program);
         program && program->native_execution &&
         ((!can_copy_opaque_texture(*context, *program) &&
-             !can_composite_texture(*context, *program)) ||
+             !can_composite_texture(*context, *program) &&
+             !can_rasterize_simple_program(*context, *program)) ||
             prefer_program_draw(call, *context, *program)))
         return std::nullopt;
     const auto& binding = prior->binding;

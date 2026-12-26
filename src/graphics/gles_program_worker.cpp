@@ -1741,11 +1741,12 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             if (frame.host_surface) {
                 if (frame.host_surface != surface)
                     return false;
-                if (published && entry.mapped().inverted_vertical &&
+                if (published &&
                     published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
                     published->surface() == surface) {
                     const auto gens = surface->generations();
-                    backend->samples.put(std::move(published), gens.cpu, gens.gpu);
+                    backend->samples.put(std::move(published), gens.cpu, gens.gpu,
+                        entry.mapped().inverted_vertical);
                 }
                 if (camera && backend->camera_target == target)
                     surface->set_camera_scanout(std::move(camera));

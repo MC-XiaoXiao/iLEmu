@@ -61,6 +61,13 @@ public:
     void set_semantic_presentation_handler(
         std::function<void(std::uint32_t)> handler);
     [[nodiscard]] bool has_active_layers() const;
+    [[nodiscard]] bool scans_surface(std::uint32_t id) const
+    {
+        for (const auto& layer : layers_)
+            if (layer.second.surface_id == id)
+                return true;
+        return false;
+    }
 
 private:
     enum class SubmissionResult : std::uint8_t {

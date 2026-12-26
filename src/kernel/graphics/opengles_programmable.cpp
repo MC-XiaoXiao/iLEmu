@@ -99,6 +99,26 @@ namespace {
 
 } // namespace
 
+bool OpenGlesHle::can_rasterize_simple_program(const ContextState& context,
+    const GlesProgramState::Program& program) const
+{
+    const auto& profile = program.interface_profile;
+    if (context.client_api != 2 || context.bound_samplers[0] ||
+        context.bound_samplers[1] || !program.uniform_blocks.empty() ||
+        !program.feedback_varyings.empty() || profile.requires_glsl_execution ||
+        profile.position_attribute != "vertex_position" || !program.linked ||
+        !program.draw_attributes.position)
+        return false;
+
+    // programmable_draw_state needs an enabled position and, for fetch,
+    // a spare texture unit after resolving projected inputs. Avoid building
+    // all the texture environments twice on ordinary draws.
+    const auto& arrays = context.vertex_arrays().generic_arrays;
+    const auto position = arrays.find(*program.draw_attributes.position);
+    return position != arrays.end() && position->second.enabled &&
+           (!profile.framebuffer_fetch || programmable_draw_state(context).has_value());
+}
+
 bool OpenGlesHle::can_copy_opaque_texture(const ContextState& context,
     const GlesProgramState::Program& program) const
 {
@@ -208,8 +228,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         result.vertex_matrix = GlesMatrix { values };
     }
 
-    if (program->native_execution && program->interface_profile.fragment_operation ==
-            GlesFragmentOperation::ColorDodgeThenInverseLuminance) {
+    if (program->native_execution && can_composite_texture(context, *program)) {
         // The two tints belong to different stages of a single framebuffer
         // fetch. Preserve both in the corresponding texture environment
         // constants, without quantizing the intermediate color to RGBA8.
@@ -228,7 +247,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         result.framebuffer_fetch = true;
         return result;
     }
-    if (program->native_execution && program->interface_profile.opaque_texture_copy) {
+    if (program->native_execution && can_copy_opaque_texture(context, *program)) {
         // RGB REPLACE preserves the incoming alpha. The fragment explicitly
         // writes one, independent of both texture alpha and vertex color.
         result.color_array.enabled = false;
@@ -599,7 +618,7 @@ void OpenGlesHle::set_uniform_scalar(const StateCall& call)
 {
     using Scalar = GlesProgramState::Scalar;
     const auto scalar =
-        call.symbol == "_glUniform1i" ? Scalar::Int : Scalar::Float;
+        call.symbol.ends_with("i") ? Scalar::Int : Scalar::Float;
     set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
         scalar, 1, static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 2] - '0'),
         false);
@@ -611,7 +630,8 @@ void OpenGlesHle::set_uniform_data(const StateCall& call)
     const auto width =
         static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 3] - '0');
     set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
-        GlesProgramState::Scalar::Float, matrix ? width : 1U, width, true);
+        call.symbol.ends_with("iv") ? GlesProgramState::Scalar::Int : GlesProgramState::Scalar::Float,
+        matrix ? width : 1U, width, true);
 }
 
 void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
