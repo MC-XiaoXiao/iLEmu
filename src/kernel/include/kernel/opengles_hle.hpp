@@ -102,8 +102,8 @@ private:
         std::optional<std::array<std::int32_t, 4>> scissor;
     };
     struct DepthBufferState {
-        DepthBufferState(std::uint32_t width, std::uint32_t height)
-            : width { width }, height { height }
+        DepthBufferState(std::uint32_t w, std::uint32_t h)
+            : width { w }, height { h }
         {
         }
 
@@ -560,13 +560,23 @@ private:
         std::uint32_t framebuffer_level { };
     };
 
-    struct PendingProgramTarget {
+    struct ResidentProgramTarget {
         RenderTargetBinding binding;
-        DisplayFrame frame;
+        DisplayGeometry size;
+        std::uint64_t last_used, surface_cpu_gen;
     };
-    [[nodiscard]] bool program_draw_needs_flush(
-        const RenderTargetBinding& binding,
-        std::span<const std::uint32_t> textures) const;
+    using TargetKey = GlesRenderTargetKey;
+    [[nodiscard]] bool prefer_program_draw(UserlandHleCall&, const ContextState&,
+        const GlesProgramState::Program&);
+    [[nodiscard]] bool direct_sample(const ResidentProgramTarget&, std::uint32_t,
+        const GlesResourceStore::Sampler*) const;
+    [[nodiscard]] bool resident_clear(UserlandHleCall&, const ContextState&, TargetKey);
+    void submit_program_clear(UserlandHleCall&, TargetKey, std::array<float, 4>,
+        std::array<bool, 4>, bool, std::array<std::int32_t, 4>);
+    [[nodiscard]] bool samples_target(const RenderTargetBinding&, std::uint32_t name) const;
+    [[nodiscard]] std::optional<TargetKey> program_draw_flush(
+        const RenderTargetBinding&, GlesProgramDraw& draw) const;
+    [[nodiscard]] std::optional<TargetKey> boundary_target(UserlandHleCall& call);
     void present_eagl_window_async(UserlandHleCall& call,
         const ContextState& context,
         const std::optional<RenderTargetBinding>& binding);
@@ -940,8 +950,9 @@ private:
     }
     [[nodiscard]] bool graphics_call_ready(UserlandHleCall& call,
         const GraphicsHandler& handler);
-    void await_program_flush(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
+    void await_program_flush(UserlandHleCall& call, UserlandHleRegistry::Handler handler,
+        std::optional<TargetKey> target = {});
+    void discard_replaced_targets(UserlandHleCall& call);
     void fail_program_flush(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler, std::uint32_t error);
     bool program_flush_failed_ { };
@@ -1073,7 +1084,9 @@ private:
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;
     std::optional<GlesProgramRenderer::Limits> program_limits_;
-    std::optional<PendingProgramTarget> pending_program_target_;
+    static constexpr std::size_t max_resident_program_targets = 12;
+    std::map<TargetKey, ResidentProgramTarget> pending_program_targets_;
+    std::uint64_t program_target_clock_ { };
     std::uint32_t next_context_ { 0x00010001U };
     std::uint32_t next_surface_ { 0x00020001U };
     std::uint32_t egl_error_ { 0x3000U };

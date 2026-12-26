@@ -245,7 +245,7 @@ bool CompatibilityKernel::subscribe_workqueue_sources_locked()
             if (kqueues_.contains(name) || duplicated_descriptors_.contains(name))
                 return false;
         } else if (registration.filter == filter_mach_port) {
-            const auto entry = shared_state_->mach_namespaces.lookup(process_.pid, name);
+            const auto entry = resolve_mach_kevent_locked(registration);
             if (!entry || !entry->object)
                 return false;
             xnu::ipc::ReceiveQueueGeneration::add_dependency(mask, entry->object);
@@ -596,8 +596,8 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     if (!ready)
         return false;
     if (*ready == 0U) {
-        // The zero-capacity probe discarded the old observation. Rearm timed
-        // devices before idle, retaining any transition racing the probe.
+        // Reuse a clean negative observation. Rearm timed devices when
+        // probing consumed an edge or a producer raced the scan.
         if (poll_gate_.attached()) {
             std::optional<std::uint64_t> now;
             if (workqueue_kevent_poll_required(registrations, now,

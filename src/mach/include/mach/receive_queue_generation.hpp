@@ -22,7 +22,7 @@ namespace ilemu::xnu::ipc {
 // invalidate every bucket so a cached empty receive cannot hide invalid rights.
 class ReceiveQueueGeneration {
 public:
-    static constexpr std::size_t bucket_count = 1024;
+    static constexpr std::size_t bucket_count = 4096;
     struct DependencyMask {
         std::array<std::uint64_t, bucket_count / 64> words { };
 
@@ -228,14 +228,13 @@ public:
     }
 
 private:
-    static constexpr unsigned bucket_bits = 10;
+    static constexpr unsigned bucket_bits = 12;
+    static_assert(bucket_count == (1U << bucket_bits));
     static constexpr std::size_t journal_size = 256;
 
     [[nodiscard]] static constexpr std::size_t bucket(std::uint32_t object)
     {
-        // Object identifiers normally advance by 0x100. Fold the upper bits
-        // as well as the low byte to avoid concentrating aligned identifiers.
-        return (object ^ (object >> 8U) ^ (object >> 18U)) & (bucket_count - 1U);
+        return (object * 0x9e3779b1U) >> (32U - bucket_bits);
     }
 
     std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>

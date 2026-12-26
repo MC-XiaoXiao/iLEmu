@@ -160,21 +160,35 @@ bool EglAndroidProgramTarget::bind_image(EGLImageKHR image)
 
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 
-bool EglAndroidProgramTarget::publish(DisplayFrame& frame,
-    std::span<const std::shared_ptr<AndroidProgramTarget>> samples)
+void EglAndroidProgramTarget::retire_samples(EGLDisplay display, Samples& samples)
+{
+    if (samples.empty())
+        return;
+    ProgramTargetFence fence { export_fence(display) };
+    if (fence.get() >= 0) {
+        auto completion = std::make_shared<ProgramTargetFence>(fence.get());
+        static_cast<void>(fence.take());
+        samples.retire(completion);
+    } else {
+        // Only a broken fence export needs a blocking retirement.
+        glFinish();
+        samples = {};
+    }
+}
+
+bool EglAndroidProgramTarget::publish(DisplayFrame& frame, Samples& samples)
 {
     ProgramTargetFence fence { export_fence(display_) };
     if (fence.get() < 0)
         return false;
     // This fence follows every earlier sample in the same EGL context.
-    // Leave those allocations ineligible if duplication fails.
+    // Retain all strong references for the next fence if duplication fails.
     if (!samples.empty()) {
         ProgramTargetFence copy { dup(fence.get()) };
         if (copy.get() >= 0) {
             auto completion = std::make_shared<ProgramTargetFence>(copy.get());
             static_cast<void>(copy.take());
-            for (const auto& sample : samples)
-                sample->sampled_until(completion);
+            samples.retire(completion);
         }
     }
     auto& target = static_cast<AndroidProgramTarget&>(*input_);

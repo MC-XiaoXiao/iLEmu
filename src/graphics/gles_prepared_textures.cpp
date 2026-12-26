@@ -13,8 +13,19 @@
 #include <stdexcept>
 
 namespace ilemu {
+namespace {
+    bool resident(const GlesProgramDraw* draw, std::uint32_t name)
+    {
+        if (draw && name)
+            for (std::size_t i = 0; i < draw->resident_sample_targets.size(); ++i)
+                if (draw->textures[i] == name && draw->resident_sample_targets[i] != GlesRenderTargetKey{})
+                    return true;
+        return false;
+    }
+}
+
 std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
-    std::span<const std::uint32_t> names, std::size_t limit)
+    std::span<const std::uint32_t> names, std::size_t limit, const GlesProgramDraw* draw)
 {
     auto bytes = source.texture_snapshot_bytes(names, limit);
     const auto add = [&](std::size_t size, std::size_t count = 1) {
@@ -30,7 +41,7 @@ std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
             preceding.end())
             continue;
         const auto* texture = source.texture(names[i]);
-        if (!texture)
+        if (!texture || resident(draw, names[i]))
             continue;
         for (const auto& [level, image] : texture->levels) {
             static_cast<void>(level);
@@ -55,7 +66,8 @@ std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
 }
 
 GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
-    std::span<const std::uint32_t> names, const SurfaceStore& surfaces)
+    std::span<const std::uint32_t> names, const SurfaceStore& surfaces,
+    const GlesProgramDraw* draw)
     : textures_ { source.snapshot_textures(names) }
 {
     std::size_t count = 0;
@@ -63,7 +75,7 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
     for (const auto& [name, texture] : textures_.textures_)
         for (const auto& [level, copied] : texture.levels) {
             static_cast<void>(copied);
-            if (source.texture(name)->levels.at(level).host_surface)
+            if (!resident(draw, name) && source.texture(name)->levels.at(level).host_surface)
                 ++count;
         }
     sources_.reserve(count);
@@ -71,7 +83,7 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
         for (const auto& [level, copied] : texture.levels) {
             static_cast<void>(copied);
             const auto& image = source.texture(name)->levels.at(level);
-            if (!image.host_surface)
+            if (!image.host_surface || resident(draw, name))
                 continue;
             const auto generation =
                 std::max(image.host_surface->cpu_generation(),

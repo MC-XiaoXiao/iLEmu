@@ -175,7 +175,15 @@ namespace {
             std::map<std::string, Uniform, std::less<>> uniforms;
             GLint fetch_sampler { -1 }, fetch_inverse_size { -1 };
         };
+        struct Parameters {
+            GlesResourceStore::Sampler sampler;
+            std::uint32_t base, maximum;
+            std::array<std::uint32_t, 4> swizzle;
+            bool operator==(const Parameters&) const = default;
+        };
         struct Target {
+            bool dirty { };
+            std::optional<Parameters> sample_parameters;
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
             bool stencil { };
@@ -203,7 +211,7 @@ namespace {
             {
                 if (api.BindSampler)
                     for (GLuint i = 0; i < draw.samplers.size(); ++i)
-                        if (draw.samplers[i])
+                        if (draw.samplers[i] || draw.resident_sample_targets[i] != GlesRenderTargetKey{})
                             api.BindSampler(i, 0);
                 if (api.BindBufferBase)
                     for (const auto& block : draw.uniform_buffers)
@@ -244,12 +252,6 @@ namespace {
                 api.DrawBuffers(1, &first);
                 api.ReadBuffer(first);
             }
-        };
-        struct Parameters {
-            GlesResourceStore::Sampler sampler;
-            std::uint32_t base, maximum;
-            std::array<std::uint32_t, 4> swizzle;
-            bool operator==(const Parameters&) const = default;
         };
         struct Texture {
             std::optional<Parameters> parameters;
@@ -500,6 +502,8 @@ namespace {
                     destroy(target);
                 }
 #if defined(__ANDROID__)
+                if (!pending_samples_.empty())
+                    glFinish();
                 for (const auto& entry : imports_)
                     if (entry.object)
                         glDeleteTextures(1, &entry.object);
@@ -768,6 +772,7 @@ namespace {
             if (!submit_draw(frame, target, program->second, draw, mode, state,
                     std::move(input)))
                 return false;
+            target.dirty = true;
             if (use_sequence_ % 64 == 0 || targets_.size() > maximum_targets ||
                 texture_bytes_ > texture_budget)
                 trim_caches();
@@ -832,6 +837,7 @@ namespace {
                         GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, target.depth);
             }
             const auto replace_color = [&] {
+                target.sample_parameters.reset();
                 target.complete = false;
                 delete_texture(target.color);
                 glGenTextures(1, &target.color);
@@ -995,11 +1001,7 @@ namespace {
                 glViewport(state.viewport_x, state.viewport_y,
                     static_cast<GLsizei>(state.viewport_width),
                     static_cast<GLsizei>(state.viewport_height));
-            if (update(raster_.scissor_enabled, state.scissor_enabled))
-                set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
-            if (update(raster_.scissor_box, state.scissor_box))
-                glScissor(state.scissor_box[0], state.scissor_box[1],
-                    state.scissor_box[2], state.scissor_box[3]);
+            apply_color_region(state.color_mask, state.scissor_enabled, state.scissor_box);
             if (update(raster_.line_width, state.line_width))
                 glLineWidth(state.line_width);
             const auto& color = state.blend_color;
@@ -1059,9 +1061,6 @@ namespace {
                 glCullFace(state.cull_mode);
             if (update(raster_.front_face, state.front_face))
                 glFrontFace(state.front_face);
-            if (update(raster_.color_mask, state.color_mask))
-                glColorMask(state.color_mask[0], state.color_mask[1],
-                    state.color_mask[2], state.color_mask[3]);
             if (update(raster_.depth_range,
                     { state.depth.range_near, state.depth.range_far }))
                 glDepthRangef(state.depth.range_near, state.depth.range_far);
@@ -1091,7 +1090,7 @@ namespace {
                 upload_uniform(active->second, uniform);
             }
             if (!bind_uniform_buffers(program.object, draw) ||
-                !bind_textures(draw, state))
+                !bind_textures(draw, state, target))
                 return false;
             attributes_.clear();
             for (const auto& attribute : draw.attributes) {
@@ -1251,6 +1250,11 @@ namespace {
                         *output.frame, output.inverted_vertical, false))
                     return false;
             }
+            submit_if_due();
+            return true;
+        }
+        void submit_if_due()
+        {
             // Drivers without release control previously submitted every
             // call. Keep their GPU fed without detaching the worker context.
             if (dedicated_thread_ && flush_on_release_ &&
@@ -1258,6 +1262,46 @@ namespace {
                 glFlush();
                 draws_since_flush_ = 0;
             }
+        }
+        void apply_color_region(const std::array<bool, 4>& mask,
+            bool enabled, const std::array<std::int32_t, 4>& box)
+        {
+            if (update(raster_.scissor_enabled, enabled))
+                set_enabled(GL_SCISSOR_TEST, enabled);
+            if (update(raster_.scissor_box, box))
+                glScissor(box[0], box[1], box[2], box[3]);
+            if (update(raster_.color_mask, mask))
+                glColorMask(mask[0], mask[1], mask[2], mask[3]);
+        }
+        bool clear(GlesRenderTargetKey key, std::array<float, 4> color,
+            std::array<bool, 4> mask, bool scissor_enabled,
+            std::array<std::int32_t, 4> box) override
+        {
+            std::lock_guard lock { mutex_ };
+            Binding binding { *this, true };
+            if (!binding)
+                return false;
+            const auto it = targets_.find(key);
+            if (it == targets_.end())
+                return false;
+            auto& target = it->second;
+            if (!target.dirty || target.published || !target.framebuffer || !target.complete)
+                return false;
+            if (!std::exchange(gl_error_clean_, false)) {
+                while (glGetError() != GL_NO_ERROR) { }
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+            apply_color_region(mask, scissor_enabled, box);
+            glClearColor(color[0], color[1], color[2], color[3]);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            submit_if_due();
+            if (glGetError() != GL_NO_ERROR) {
+                invalidate_state();
+                return false;
+            }
+            target.last_used = ++use_sequence_;
+            gl_error_clean_ = true;
             return true;
         }
         bool readback(DisplayFrame& frame, GlesRenderTargetKey key) override
@@ -1273,13 +1317,13 @@ namespace {
             auto& target = found->second;
             if (target.published)
                 return false;
+            target.dirty = false;
             frame.width = target.width;
             frame.height = target.height;
             if (target.shared_target) {
 #if defined(__ANDROID__)
                 auto& native = static_cast<EglAndroidProgramTarget&>(*target.shared_target);
                 const auto success = native.publish(frame, pending_samples_);
-                pending_samples_.clear();
                 // Release our reference to the published AHB once published so
                 // pool reuse and in-place re-acquisition depend only on live
                 // consumers and the worker's bounded sample cache.
@@ -1297,6 +1341,24 @@ namespace {
                 frame, target.inverted_vertical, target.native_argb_readback);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             return success;
+        }
+        void discard_target(GlesRenderTargetKey key) override
+        {
+            std::lock_guard lock { mutex_ };
+            if (auto it = targets_.find(key); it != targets_.end()) {
+                auto& target = it->second;
+                target.dirty = false;
+                target.published = true;
+                target.shared_target.reset();
+#if defined(__ANDROID__)
+                if (!pending_samples_.empty() && std::ranges::none_of(targets_,
+                        [](const auto& entry) { return entry.second.dirty; })) {
+                    Binding binding { *this };
+                    if (binding)
+                        EglAndroidProgramTarget::retire_samples(display_, pending_samples_);
+                }
+#endif
+            }
         }
         std::string_view name() const override { return name_; }
         void use_dedicated_thread() override { dedicated_thread_ = true; }
@@ -1476,6 +1538,8 @@ namespace {
 
         void discard_failed_uploads()
         {
+            for (auto& [key, target] : targets_)
+                target.sample_parameters.reset();
             // A failed upload can leave partial mip storage behind. Rebuild
             // only objects touched by this submission on their next use.
             for (auto& [name, texture] : textures_) {
@@ -1578,11 +1642,8 @@ namespace {
             const std::shared_ptr<AndroidProgramTarget>& sample,
             const Parameters& params)
         {
-            sample->sampled_until({ });
-            if (pending_samples_.size() < 8 &&
-                std::ranges::find(pending_samples_, sample) ==
-                    pending_samples_.end())
-                pending_samples_.push_back(sample);
+            // Strong ownership prevents pool reuse even on an import error.
+            pending_samples_.retain(sample);
 
             std::shared_ptr<void> owner;
             const auto image = EglAndroidProgramTarget::import_image(
@@ -1622,8 +1683,8 @@ namespace {
         }
 #endif
 
-        bool bind_textures(
-            const GlesProgramDraw& draw, const GlesRasterState& state)
+        bool bind_textures(const GlesProgramDraw& draw, const GlesRasterState& state,
+            const Target& destination)
         {
             for (GLuint i = 0; i < draw.samplers.size(); ++i) {
                 if (!draw.samplers[i])
@@ -1652,6 +1713,26 @@ namespace {
                 if (!texture)
                     continue;
                 new_mask |= std::uint64_t { 1 } << unit;
+                if (unit < units && draw.resident_sample_targets[unit] != GlesRenderTargetKey{}) {
+                    const auto it = targets_.find(draw.resident_sample_targets[unit]);
+                    if (it == targets_.end() || &it->second == &destination ||
+                        !it->second.color || it->second.published || !it->second.dirty)
+                        return false;
+                    auto& source = it->second;
+                    bind_texture(unit, source.color, false);
+                    const auto params = parameters_for(*texture);
+                    if (!es3_.BindSampler) {
+                        texture_parameters(unit, params, source.sample_parameters);
+                    } else if (!draw.samplers[unit]) {
+                        if (!es3_.GenSamplers || !es3_.SamplerParameteri || !es3_.SamplerParameterf)
+                            return false;
+                        if (!samplers_[unit])
+                            es3_.GenSamplers(1, &samplers_[unit]);
+                        sampling(0, samplers_[unit], params.sampler);
+                        es3_.BindSampler(static_cast<GLuint>(unit), samplers_[unit]);
+                    }
+                    continue;
+                }
 #if defined(__ANDROID__)
                 if (unit < units && draw.sampled_images[unit]) {
                     const auto& image = draw.sampled_images[unit];
@@ -1905,7 +1986,7 @@ namespace {
             }
             return true;
         }
-        static constexpr std::size_t maximum_targets = 8U;
+        static constexpr std::size_t maximum_targets = 16U;
         static constexpr std::size_t texture_budget = 64U * 1024U * 1024U;
         std::size_t texture_bytes_ { };
         void trim_caches()
@@ -1913,8 +1994,12 @@ namespace {
             while (targets_.size() > maximum_targets) {
                 const auto oldest = std::min_element(targets_.begin(),
                     targets_.end(), [](const auto& a, const auto& b) {
+                        if (a.second.dirty != b.second.dirty)
+                            return !a.second.dirty;
                         return a.second.last_used < b.second.last_used;
                     });
+                if (oldest->second.dirty)
+                    break;
                 destroy(oldest->second);
                 targets_.erase(oldest);
             }
@@ -1938,6 +2023,7 @@ namespace {
         void destroy(Target& target)
         {
             target.complete = false;
+            target.sample_parameters.reset();
             target.fetch.release();
             if (target.framebuffer)
                 glDeleteFramebuffers(1, &target.framebuffer);
@@ -2090,7 +2176,7 @@ namespace {
             }
         }
 #if defined(__ANDROID__)
-        std::vector<std::shared_ptr<AndroidProgramTarget>> pending_samples_;
+        EglAndroidProgramTarget::Samples pending_samples_;
 #endif
         std::shared_ptr<EglDisplayOwner> display_owner_;
         EGLDisplay display_ { EGL_NO_DISPLAY };

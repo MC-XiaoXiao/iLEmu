@@ -1773,14 +1773,31 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
     return probe_mach_kevent_locked(registration, message_qos);
 }
 
+std::optional<xnu::ipc::NameEntry> CompatibilityKernel::resolve_mach_kevent_locked(
+    const KeventRegistration& registration) const
+{
+    const auto& spaces = shared_state_->mach_namespaces;
+    const auto generation = spaces.generation(process_.pid);
+    if (registration.resolved_mach_pid != process_.pid ||
+        registration.resolved_mach_space_generation != generation) {
+        const auto entry = spaces.lookup(process_.pid, static_cast<std::uint32_t>(registration.ident));
+        registration.resolved_mach_pid = process_.pid;
+        registration.resolved_mach_space_generation = generation;
+        registration.resolved_mach_object = entry ? entry->object : 0;
+        registration.resolved_mach_type = entry ? entry->type : 0;
+    }
+    if (!registration.resolved_mach_object)
+        return std::nullopt;
+    return xnu::ipc::NameEntry { registration.resolved_mach_object, registration.resolved_mach_type };
+}
+
 std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
     const KeventRegistration& registration, MachMessageQos* message_qos) const
 {
     using xnu::ipc::Right;
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
-    const auto entry =
-        shared_state_->mach_namespaces.lookup(process_.pid, name);
+    const auto entry = resolve_mach_kevent_locked(registration);
     if (!entry)
         return std::nullopt;
 
@@ -1927,11 +1944,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     KeventDataBuffer* data_buffer,
     std::optional<std::uint32_t> required_qos_bucket)
 {
-    // Delivery can erase or disable registrations and install a servicer.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
-        ++workqueue_observation_generation_;
-        workqueue_mach_poll_cache_.reset();
-    }
+    bool mutated = false;
+    const auto mark_workqueue_mutated = [&] {
+        if (!mutated && queue_fd == darwin::kqueue::workqueue_descriptor) {
+            mutated = true;
+            ++workqueue_observation_generation_;
+            workqueue_mach_poll_cache_.reset();
+        }
+    };
     const KeventWireFormat wire { format };
     const auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
@@ -2004,13 +2024,17 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++written;
             if (poll_gate_.attached())
                 note_local_io_event_transition_locked(true);
+            mark_workqueue_mutated();
             registration = queue->second.erase(registration);
             continue;
         }
         // Match the disabled-knote readiness rule before querying ports,
         // processes or vnode watches. Preserve the not-ready edge reset.
         if (!registration->enabled) {
-            registration->clear_delivered = false;
+            if (registration->clear_delivered) {
+                mark_workqueue_mutated();
+                registration->clear_delivered = false;
+            }
             ++registration;
             continue;
         }
@@ -2073,7 +2097,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 note_timer_deadline_transition();
                 note_local_io_event_transition_locked(true);
             }
-            registration->clear_delivered = false;
+            if (registration->clear_delivered) {
+                mark_workqueue_mutated();
+                registration->clear_delivered = false;
+            }
             ++registration;
             continue;
         }
@@ -2215,9 +2242,11 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             *required_qos_bucket != darwin::kqueue::event_manager_qos_flag &&
             registration->filter == darwin::kqueue::filter_mach_port &&
             (registration->filter_flags &
-                darwin::mach_message::option_receive) != 0U)
-            registration->workqueue_servicer =
-                static_cast<std::uint32_t>(processor);
+                darwin::mach_message::option_receive) != 0U &&
+            registration->workqueue_servicer != processor) {
+            mark_workqueue_mutated();
+            registration->workqueue_servicer = static_cast<std::uint32_t>(processor);
+        }
         ++written;
         if (registration->timer) {
             registration->timer->consume(shared_state_->clock.now());
@@ -2234,6 +2263,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
         }
         if (clears_after_delivery) {
+            mark_workqueue_mutated();
             registration->clear_delivered = true;
             registration->clear_available = available;
             registration->clear_source_generation = source_state.generation;
@@ -2254,6 +2284,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (poll_gate_.attached() && (one_shot_delivery ||
                 (registration->flags & darwin::kqueue::event_dispatch) != 0U))
             note_local_io_event_transition_locked(true);
+        if (one_shot_delivery || (registration->flags & darwin::kqueue::event_dispatch))
+            mark_workqueue_mutated();
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
         } else {
@@ -2269,10 +2301,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 // copying every current generation here can consume an edge
                 // that was never returned to the guest.
                 if ((filter_flags & darwin::kqueue::process_note_exec) != 0U) {
+                    mark_workqueue_mutated();
                     registration->process_exec_generation =
                         source_state.process_exec_generation;
                 }
                 if ((filter_flags & darwin::kqueue::process_note_exit) != 0U) {
+                    mark_workqueue_mutated();
                     registration->process_exit_generation =
                         source_state.process_exit_generation;
                 }

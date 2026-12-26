@@ -984,7 +984,7 @@ static bool record_register_call(mcontext_t *context)
         unsigned payload = words;
         if (words >= 4) {
             const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
-            const bool matrix = words == 8;
+            const bool matrix = words == 8 || words == 13 || words == 14;
             const uint32_t count = prefix ? context->arm_r2 : context->arm_r1;
             payload = ilemu_a32_payload_words(words, count);
             if (!payload || (words <= 8 && count != 1) ||

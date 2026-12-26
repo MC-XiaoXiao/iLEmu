@@ -109,7 +109,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     const auto& prior = pending_frame_draws_.back();
     if (prior->cancelled || prior->issuer != draw_issuer(call) ||
         prior->result->ready() || !prior->binding.host_surface ||
-        pending_program_target_)
+        pending_program_targets_.contains(prior->binding.key))
         return std::nullopt;
     const auto* context = current_context(call);
     if (!context || context->identity != prior->context ||
@@ -117,8 +117,9 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         return std::nullopt;
     if (const auto* program = programs_.program(context->current_program);
         program && program->native_execution &&
-        !can_copy_opaque_texture(*context, *program) &&
-        !can_composite_texture(*context, *program))
+        ((!can_copy_opaque_texture(*context, *program) &&
+             !can_composite_texture(*context, *program)) ||
+            prefer_program_draw(call, *context, *program)))
         return std::nullopt;
     const auto& binding = prior->binding;
     const auto& target = binding.host_surface;

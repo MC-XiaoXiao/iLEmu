@@ -792,10 +792,18 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     registry.register_state_function(std::string { opengles_image },
         "_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
         UserlandHleRegistry::StateAbi::ContextFirst);
-    add("_glVertexAttrib1f", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib2f", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib3f", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib4f", setter(&OpenGlesHle::set_current_attribute));
+    registry.register_state_function(std::string { opengles_image },
+        "_glVertexAttrib1f", setter(&OpenGlesHle::set_current_attribute),
+        UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glVertexAttrib2f", setter(&OpenGlesHle::set_current_attribute),
+        UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glVertexAttrib3f", setter(&OpenGlesHle::set_current_attribute),
+        UserlandHleRegistry::StateAbi::Words4);
+    registry.register_state_function(std::string { opengles_image },
+        "_glVertexAttrib4f", setter(&OpenGlesHle::set_current_attribute),
+        UserlandHleRegistry::StateAbi::Words5);
     add("_glVertexAttrib1fv", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib2fv", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib3fv", setter(&OpenGlesHle::set_current_attribute));

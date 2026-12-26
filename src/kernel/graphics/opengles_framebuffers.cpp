@@ -441,12 +441,7 @@ try {
             }
             ready.set_return(presented ? 1U : 0U);
         };
-        enter_graphics_call(completed, [this, finish](UserlandHleCall& ready) {
-            if (pending_program_target_)
-                await_program_flush(ready, finish);
-            else
-                finish(ready);
-        });
+        enter_graphics_call(completed, finish);
     };
     if (!renderbuffer.drawable_surface_id) {
         // A skipped frame leaves the last guest composition visible. Acquire
@@ -504,10 +499,6 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
             ready.set_return(0U);
             return;
         }
-        if (pending_program_target_) {
-            await_program_flush(ready, retry);
-            return;
-        }
         const auto found =
             std::ranges::find_if(contexts_, [&](const auto& entry) {
                 return entry.second.identity == context_id;
@@ -518,6 +509,11 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
         }
         auto& context = found->second;
         const auto buffer = context.sharegroup->renderbuffers.find(name);
+        if (buffer != context.sharegroup->renderbuffers.end())
+            for (const auto& [key, entry] : pending_program_targets_)
+                if (samples_target(entry.binding, buffer->second.color_texture) ||
+                    (surface && entry.binding.backing_identifier == surface))
+                    return await_program_flush(ready, retry, key);
         if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.identity != renderbuffer_id ||
             (window == 0U && buffer->second.native_window != 0U)) {

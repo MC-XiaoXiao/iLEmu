@@ -41,6 +41,29 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
     }
 }
 
+// Recheck after validation and allocation. An invalid redefinition must
+// leave the original GPU contents intact. No external alias may be dropped.
+void OpenGlesHle::discard_replaced_targets(UserlandHleCall& call)
+{
+    for (auto it = pending_program_targets_.begin(); it != pending_program_targets_.end();) {
+        const auto& binding = it->second.binding;
+        if (binding.backing_identifier || !binding.framebuffer_texture || native_target_live(binding)) {
+            ++it;
+            continue;
+        }
+        if (!program_renderer_->enqueue_discard(it->first)) {
+            const auto lease = program_wait(call);
+            call.suspend_for_host([] { return gles_host_work_capacity(0); },
+                [this, lease](UserlandHleCall& resumed) {
+                    lease->consume();
+                    discard_replaced_targets(resumed);
+                });
+            return;
+        }
+        it = pending_program_targets_.erase(it);
+    }
+}
+
 void OpenGlesHle::delete_names(UserlandHleCall& call)
 {
     if (program_flush_failed_)

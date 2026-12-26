@@ -478,7 +478,7 @@ void OpenGlesHle::reset()
     next_texture_name_ = 1;
     resources_.reset();
     programs_.reset();
-    pending_program_target_.reset();
+    pending_program_targets_.clear();
     program_renderer_error_.clear();
     program_flush_failed_ = false;
     program_limits_.reset();
@@ -573,7 +573,7 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     next_texture_name_ = parent.next_texture_name_;
     resources_.inherit_state(parent.resources_, memory);
     programs_ = parent.programs_;
-    pending_program_target_.reset();
+    pending_program_targets_.clear();
     program_renderer_error_.clear();
     program_flush_failed_ = false;
     program_limits_.reset();
@@ -1670,10 +1670,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
     std::optional<GlesProgramDraw> program_draw;
-    const bool opaque_copy = program && program->linked && program->native_execution &&
+    bool opaque_copy = program && program->linked && program->native_execution &&
         instances == 1 && can_copy_opaque_texture(*context, *program);
-    const bool composite = program && program->linked && program->native_execution &&
+    bool composite = program && program->linked && program->native_execution &&
         instances == 1 && can_composite_texture(*context, *program);
+    if ((opaque_copy || composite) && prefer_program_draw(call, *context, *program)) {
+        opaque_copy = false;
+        composite = false;
+    }
     const bool execute_glsl = program && program->linked && program->native_execution &&
         !opaque_copy && !composite;
     if (execute_glsl &&
@@ -1731,12 +1735,6 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         program_draw->depth_function = context->depth_function;
         program_draw->depth_clear = context->depth_clear;
         program_draw->depth_generation = context->depth_generation;
-    }
-    if (!program_draw && pending_program_target_) {
-        await_program_flush(call, [this, indexed](UserlandHleCall& resumed) {
-            draw(resumed, indexed);
-        });
-        return;
     }
     const auto programmable =
         program_draw || draw_tex ? std::nullopt : programmable_draw_state(*context);
@@ -1928,15 +1926,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    if (program_draw &&
-        program_draw_needs_flush(*binding, program_draw->textures)) {
+    const auto retry_draw = [this, indexed](UserlandHleCall& resumed) { draw(resumed, indexed); };
+    if (!program_draw && pending_program_targets_.contains(binding->key))
+        return await_program_flush(call, retry_draw, binding->key);
+    if (const auto flush = program_draw ? program_draw_flush(*binding, *program_draw) : std::nullopt) {
         // No draw has been submitted and no destination has been modified.
         // Re-enter preparation after the previous target's core commit;
         // temporary attributes, spans and context pointers stay on this stack.
-        await_program_flush(call, [this, indexed](UserlandHleCall& resumed) {
-            draw(resumed, indexed);
-        });
-        return;
+        return await_program_flush(call, retry_draw, flush);
     }
     // Display inputs carry owned pixels or a native content lease. Both
     // rendering paths read native input on the worker before drawing.
@@ -2091,6 +2088,12 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         if (!raster_unit.enabled)
             continue;
+        if (program_draw && program_draw->resident_sample_targets[unit_index] != TargetKey{})
+            continue;
+        if (!program_draw)
+            for (const auto& [key, resident] : pending_program_targets_)
+                if (samples_target(resident.binding, raster_unit.texture))
+                    return await_program_flush(call, retry_draw, key);
         // Matching program bindings always require refresh below. Do it
         // once after the writer check, without first scanning every shared
         // page for a pixmap cache hit that the program cannot use.
@@ -2161,6 +2164,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         // the raster path selected a different texture target.
         for (std::size_t unit = 0; unit < program_draw->textures.size(); ++unit) {
             const auto texture = program_draw->textures[unit];
+            if (unit < program_draw->resident_sample_targets.size() &&
+                program_draw->resident_sample_targets[unit] != TargetKey{})
+                continue;
             if (!texture || (unit < refreshed.size() && refreshed[unit] == texture))
                 continue;
             const auto error = resources_.refresh_surface_texture(
@@ -2176,6 +2182,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 call, *context, true, context->bound_framebuffer, i);
             if (!output || !output->host_surface || output->key == binding->key)
                 return set_gl_error(call, gles_abi::invalid_operation);
+            if (pending_program_targets_.contains(output->key))
+                return await_program_flush(call, retry_draw, output->key);
             auto lifetime = retain_native_target(*output);
             if (!lifetime)
                 return set_gl_error(call, gles_abi::invalid_operation);
@@ -2853,11 +2861,12 @@ void OpenGlesHle::make_current(UserlandHleCall& call)
     auto& current = thread(call);
     if (current.draw_surface != 0 && current.draw_surface != draw) {
         const auto previous = surfaces_.find(current.draw_surface);
-        if (!program_flush_failed_ && pending_program_target_ &&
+        if (!program_flush_failed_ && pending_program_targets_.contains(render_target_key(current.draw_surface)) &&
             previous != surfaces_.end() &&
             !previous->second.backing_identifier) {
             await_program_flush(call,
-                [this](UserlandHleCall& resumed) { make_current(resumed); });
+                [this](UserlandHleCall& resumed) { make_current(resumed); },
+                render_target_key(current.draw_surface));
             return;
         }
         const auto draw_key = render_target_key(draw);
@@ -4457,7 +4466,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     context_state("_glClientActiveTexture", setter(&OpenGlesHle::set_client_active_texture));
     add("_glColor4f", setter(&OpenGlesHle::set_color4f));
     state("_glColor4ub", setter(&OpenGlesHle::set_color4ub));
-    add("_glLineWidth", setter(&OpenGlesHle::set_line_width));
+    context_state("_glLineWidth", setter(&OpenGlesHle::set_line_width));
     add("_glAlphaFunc", setter(&OpenGlesHle::set_alpha_func));
     add("_glAlphaFuncx", setter(&OpenGlesHle::set_alpha_funcx));
     add("_glColor4x", setter(&OpenGlesHle::set_color4f));
@@ -4477,7 +4486,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         context->depth_range_near = endpoint(call.argument(0));
         context->depth_range_far = endpoint(call.argument(1));
     };
-    add("_glDepthRangef", set_depth_range);
+    context_state("_glDepthRangef", set_depth_range);
     add("_glDepthRangex", set_depth_range);
     const auto client_array = [](const ContextState& context, std::uint32_t name)
         -> const ContextState::ArrayPointer* {
@@ -4583,6 +4592,15 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto scissor_enabled =
             context->enabled_capabilities.contains(gles_abi::scissor_test);
         const auto scissor = context->raster_box(context->scissor_box);
+        if (pending_program_targets_.contains(binding->key)) {
+            // Use the same rounded, optionally premultiplied bytes as Vulkan.
+            const auto channel = [clear_argb](unsigned shift) {
+                return static_cast<float>((clear_argb >> shift) & 255U) / 255.0f;
+            };
+            return submit_program_clear(call, binding->key,
+                { channel(16), channel(8), channel(0), channel(24) },
+                context->color_mask, scissor_enabled, scissor);
+        }
         if (!binding->host_surface) {
             clear_frame_async(call, *binding, clear_argb, context->color_mask,
                 scissor_enabled ? std::optional { scissor }
@@ -5068,13 +5086,13 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     state("_glTexCoordPointer", setter(&OpenGlesHle::set_tex_coord_pointer));
     state("_glEnableClientState", setter(&OpenGlesHle::set_client_array));
     state("_glDisableClientState", setter(&OpenGlesHle::set_client_array));
-    state("_glClearStencil", [this](UserlandHleCall& call) {
+    context_state("_glClearStencil", [this](UserlandHleCall& call) {
         if (auto* context = current_context(call))
             context->stencil_clear = call.argument(0);
         else
             set_gl_error(call, gles_abi::invalid_operation);
     });
-    state("_glPolygonOffset", [this](UserlandHleCall& call) {
+    context_state("_glPolygonOffset", [this](UserlandHleCall& call) {
         if (auto* context = current_context(call)) {
             context->polygon_factor = std::bit_cast<float>(call.argument(0));
             context->polygon_units = std::bit_cast<float>(call.argument(1));

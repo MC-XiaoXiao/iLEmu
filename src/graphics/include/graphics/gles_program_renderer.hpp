@@ -63,6 +63,8 @@ struct GlesProgramDraw : GlesFragmentState {
     std::array<std::optional<GlesResourceStore::Sampler>,
         gles_abi::programmable_texture_unit_count>
         samplers;
+    std::array<GlesRenderTargetKey, gles_abi::programmable_texture_unit_count>
+        resident_sample_targets { };
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
@@ -134,6 +136,9 @@ public:
     [[nodiscard]] virtual bool draw(const DisplayFrame& frame,
         GlesRenderTargetKey target, const GlesProgramDraw& program,
         std::uint32_t mode, const GlesRasterState& state) = 0;
+    virtual bool clear(GlesRenderTargetKey, std::array<float, 4>,
+        std::array<bool, 4>, bool, std::array<std::int32_t, 4>) { return false; }
+    virtual void discard_target(GlesRenderTargetKey) { }
     // Publish queued GPU contents at a guest-visible synchronization boundary.
     // Shared targets return their HostSurface; other targets return CPU pixels.
     [[nodiscard]] virtual bool readback(
@@ -342,6 +347,11 @@ public:
     [[nodiscard]] std::uint64_t issuer_boundary(std::size_t issuer) const;
     [[nodiscard]] bool issuer_ready(
         std::size_t issuer, std::uint64_t through = ~std::uint64_t { 0 }) const;
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_clear(
+        GlesRenderTargetKey key, std::array<float, 4> color,
+        std::array<bool, 4> mask, bool scissor_enabled,
+        std::array<std::int32_t, 4> box, std::size_t issuer);
+    [[nodiscard]] bool enqueue_discard(GlesRenderTargetKey key);
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_readback(
         GlesRenderTargetKey target, std::size_t result_bytes,
         std::shared_ptr<GlesRenderer> invalidate_renderer = { },

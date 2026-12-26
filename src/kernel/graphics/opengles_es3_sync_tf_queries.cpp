@@ -116,7 +116,7 @@ bool OpenGlesHle::GpuTimeline::signaled(std::uint64_t sequence)
 
 void OpenGlesHle::insert_gpu_fence()
 {
-    if (gpu_.signaled(gpu_.submitted) || pending_program_target_ ||
+    if (gpu_.signaled(gpu_.submitted) || !pending_program_targets_.empty() ||
         gpu_.covering(gpu_.submitted))
         return;
     // Bound retained submissions even if the driver stops making progress.
@@ -142,7 +142,7 @@ bool OpenGlesHle::poll_gpu(std::uint64_t sequence, bool wait)
 {
     if (gpu_.signaled(sequence))
         return true;
-    if ((gpu_.completion && sequence <= gpu_.polling) || pending_program_target_)
+    if ((gpu_.completion && sequence <= gpu_.polling) || !pending_program_targets_.empty())
         return false;
     const auto fence = gpu_.covering(sequence);
     if (fence && !wait)

@@ -5490,10 +5490,6 @@ void EmulatorSession::run()
             prepared.execution.cpu->set_parallel_memory_allowed(
                 !native_a32 && (shared_vm || tiered_execution) &&
                 prepared.runtime->precompile_tasks.empty());
-            // Native execution may trigger asynchronous local state outside
-            // JIT dispatch. JIT publishes wait changes at their source.
-            if (native_a32)
-                prepared.runtime->kernel->invalidate_event_poll();
             prepared.execution.cpu->set_svc_dispatch_mode(
                 prepared.deferred_svc ? SvcDispatchMode::Deferred
                                      : SvcDispatchMode::Immediate);

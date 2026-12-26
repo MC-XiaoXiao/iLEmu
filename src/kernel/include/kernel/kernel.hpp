@@ -1353,6 +1353,8 @@ private:
         const KeventRegistration& registration,
         MachMessageQos* message_qos = nullptr) const;
     // The caller owns mach_mutex and has already rejected a cached negative.
+    [[nodiscard]] std::optional<xnu::ipc::NameEntry> resolve_mach_kevent_locked(
+        const KeventRegistration& registration) const;
     [[nodiscard]] std::optional<std::uint32_t> probe_mach_kevent_locked(
         const KeventRegistration& registration, MachMessageQos* message_qos) const;
     struct KeventSourceState {
@@ -1814,7 +1816,7 @@ private:
     [[nodiscard]] bool file_poll_pending_locked() const;
     EventPublication publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
-        PollMode mode, const IoSample& before);
+        PollMode mode, IoSample& before);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };

@@ -2134,13 +2134,13 @@ EventDelivery CompatibilityKernel::deliver_pending_event_locked(Cpu& cpu)
                 pending_event_mach_snapshot_valid_ = false;
         }
     } else if (pending_io_poll_required_locked(processor)) {
+        HostSocketEvents::instance().commit();
         const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
         const auto io_generation = poll_gate_.attached()
             ? before.scoped(EventPollGate::SharedIo) + before.objects
             : io_event_generation_snapshot_locked();
         const auto mach_generation =
             shared_state_->mach_queue_generation_snapshot();
-        HostSocketEvents::instance().commit();
         delivered = deliver_pending_io_locked(cpu);
         if (delivered) {
             pending_io_poll_cache_.erase(processor);
@@ -2287,9 +2287,6 @@ EventPublication CompatibilityKernel::pending_event_poll_candidates(
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventPoll,
         diagnostics_enabled };
     std::lock_guard lock { mutex_ };
-    if (poll_gate_.due(0, 0))
-        published_io_valid_ = false;
-    poll_gate_.begin();
     const bool file_wait = mode == PollMode::Indexed && file_poll_pending_locked();
     // A mapping, rename or FIFO drain can unblock a cached negative wait
     // without a local commit. The session sampled this epoch before polling.
@@ -2297,7 +2294,7 @@ EventPublication CompatibilityKernel::pending_event_poll_candidates(
         ++local_io_event_generation_;
     // The final interest can change during service. Capture each source
     // before probing and project that sample onto the final mask below.
-    const auto before = mode == PollMode::Indexed ? sample_io_locked() : IoSample { };
+    IoSample before { };
     poll_candidates_locked(processors, mode, before);
     if (mode == PollMode::Indexed) {
         previous_poll_io_ = before;
@@ -2494,6 +2491,10 @@ EventPublication CompatibilityKernel::finish_event_poll_delivery()
         snapshot_io_generation_ = previous_poll_io_.scoped(snapshot_io_interest_);
         subscribe_pending_mach_locked(true);
     }
+    // With no surviving waiter a local delivery cannot obsolete a
+    // sibling's negative observation. Retain every shared epoch.
+    if (pending_event_processors_.empty())
+        previous_poll_io_.local = local_io_event_generation_;
     pending_event_mach_candidates_.clear();
     pending_event_poll_topology_generation_ = pending_event_topology_generation_;
     if ((!pending_event_processors_.empty() && !snapshot_io_current_locked()) ||
@@ -2631,7 +2632,7 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
 }
 
 void CompatibilityKernel::poll_candidates_locked(
-    std::vector<std::size_t>& processors, PollMode mode, const IoSample& before)
+    std::vector<std::size_t>& processors, PollMode mode, IoSample& before)
 {
     EventPollDiagnostics poll_diagnostics {
         performance_counters().cpu_source_diagnostics_enabled() ? &output_ : nullptr };
@@ -2646,12 +2647,7 @@ void CompatibilityKernel::poll_candidates_locked(
     // or a shared event stream. Scheduling already arms the guest timer.
     if (!scheduled_wifi_driver_events_.empty())
         service_due_wifi_driver_events_locked();
-    // Cache only committed socket readiness. A producer publishing during
-    // the pass wakes the next pass without invalidating waits prematurely.
-    // Still capture the I/O generation before servicing completions below.
     const bool indexed = mode == PollMode::Indexed;
-    const auto io_generation = indexed ? before.scoped(EventPollGate::SharedIo) + before.objects
-                                   : io_event_generation_snapshot_locked();
     if (mode == PollMode::Shared || !file_rename_effects_.empty())
         service_completed_file_renames();
     if (!shared_state_->file_io.empty() && (!indexed || shared_state_->file_io.owns(process_.pid)))
@@ -2670,6 +2666,16 @@ void CompatibilityKernel::poll_candidates_locked(
         else
             core_surface_hle_.discard_default_scanout();
     }
+    // Start the observation after service. File completion may itself
+    // invalidate the gate. All readiness probes and producer samples follow
+    // begin(), so a later producer still defeats the publication CAS.
+    if (poll_gate_.due(0, 0))
+        published_io_valid_ = false;
+    poll_gate_.begin();
+    if (indexed)
+        before = sample_io_locked();
+    auto io_generation = indexed ? before.scoped(EventPollGate::SharedIo) + before.objects
+                                 : io_event_generation_snapshot_locked();
     // Retire graphics/file completions even for exited producers. A clean
     // task needs no global Mach sample and never consumes a racing enqueue.
     std::optional<std::uint64_t> sampled_guest_time;
@@ -2746,6 +2752,12 @@ void CompatibilityKernel::poll_candidates_locked(
                 workqueue_mach_poll_cache_.reset();
             static_cast<void>(request_workqueue_kevents(nullptr));
         }
+    }
+    // Redrive can update task-local descriptor state under mutex_. No
+    // pending waiter has been probed yet. Never resample shared producers.
+    if (indexed && before.local != local_io_event_generation_) {
+        before.local = local_io_event_generation_;
+        io_generation = before.scoped(EventPollGate::SharedIo) + before.objects;
     }
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Cache);
     if (pending_event_processors_.empty()) {
@@ -5532,7 +5544,8 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
             ++entry->empty_polls;
         }
         task_syscalls_->record_mach();
-        process_.waiting_for_events = false;
+        if (pending_event_processors_.empty())
+            process_.waiting_for_events = false;
         r[0] = receive_timed_out;
         cpu.clear_halt();
         return true;

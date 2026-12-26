@@ -6,7 +6,7 @@
 #include "android_program_target.hpp"
 #include "egl_program_target.hpp"
 #include <EGL/egl.h>
-#include <span>
+#include "egl_pending_samples.hpp"
 #include <EGL/eglext.h>
 
 namespace ilemu {
@@ -27,9 +27,14 @@ public:
     static bool bind_image(EGLImageKHR image);
     EglAndroidProgramTarget(const EglAndroidProgramTarget&) = delete;
     EglAndroidProgramTarget& operator=(const EglAndroidProgramTarget&) = delete;
-    [[nodiscard]] bool publish(DisplayFrame& frame) override { return publish(frame, {}); }
-    [[nodiscard]] bool publish(DisplayFrame& frame,
-        std::span<const std::shared_ptr<AndroidProgramTarget>> samples);
+    using Samples = EglPendingSamples<AndroidProgramTarget>;
+    [[nodiscard]] bool publish(DisplayFrame& frame) override
+    {
+        Samples samples;
+        return publish(frame, samples);
+    }
+    [[nodiscard]] bool publish(DisplayFrame& frame, Samples& samples);
+    static void retire_samples(EGLDisplay display, Samples& samples);
 
 private:
     EGLDisplay display_;

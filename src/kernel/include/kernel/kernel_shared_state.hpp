@@ -234,6 +234,8 @@ struct KeventRegistration {
     // A disabled dispatch knote remains bound while its worker runs the
     // handler. New message overrides still apply until that worker returns.
     std::optional<std::uint32_t> workqueue_servicer;
+    mutable std::uint64_t resolved_mach_space_generation { };
+    mutable std::uint32_t resolved_mach_object { }, resolved_mach_type { }, resolved_mach_pid { };
 };
 
 struct PendingWait {

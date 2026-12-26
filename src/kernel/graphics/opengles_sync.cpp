@@ -22,6 +22,20 @@ namespace {
     bool state_setter(std::string_view symbol)
     {
         return symbol.starts_with("_glUniform") ||
+               symbol == "_glBindSampler" || symbol == "_glBindBufferBase" ||
+               symbol == "_glPolygonOffset" || symbol == "_glClearStencil" ||
+               symbol == "_glBlendColor" || symbol == "_glDepthRangef" ||
+               symbol == "_glLineWidth" || symbol == "_glVertexAttrib1f" ||
+               symbol == "_glVertexAttrib2f" || symbol == "_glVertexAttrib3f" ||
+               symbol == "_glVertexAttrib4f" || symbol == "_glBindBuffer" ||
+               symbol == "_glPixelStorei" || symbol == "_glClearColor" ||
+               symbol == "_glDepthMask" || symbol == "_glStencilMask" ||
+               symbol == "_glFrontFace" || symbol == "_glCullFace" ||
+               symbol == "_glTexParameteri" || symbol == "_glTexParameterf" ||
+               symbol == "_glTexParameterx" || symbol == "_glClientActiveTexture" ||
+               symbol == "_glBlendEquation" || symbol == "_glBlendEquationOES" ||
+               symbol == "_glBlendEquationSeparate" || symbol == "_glBlendEquationSeparateOES" ||
+               symbol == "_glBlendFuncSeparateOES" ||
                symbol == "_glBindTexture" || symbol == "_glActiveTexture" ||
                symbol == "_glVertexAttribPointer" || symbol == "_glScissor" ||
                symbol == "_glViewport" || symbol == "_glColorMask" ||
@@ -50,6 +64,9 @@ namespace {
     bool flush_boundary(std::string_view symbol)
     {
         return symbol == "_IOMobileFramebufferSwapEnd" ||
+               symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
+               symbol.starts_with("_glTexStorage") || symbol == "_glTexImageCoreSurfaceAPPLE" ||
+               symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]" ||
                symbol == "_glClientWaitSync" ||
                symbol == "_glClientWaitSyncAPPLE" ||
                symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
@@ -60,7 +77,7 @@ namespace {
                symbol == "_glGetQueryObjectivEXT" ||
                symbol == "_gliSetInteger" || symbol == "_glFinish" ||
                symbol == "_glFlush" || reads_framebuffer(symbol) ||
-               symbol == "_glGetTexImage" ||
+               symbol == "_glGetTexImage" || symbol == "_glFinishTextureAPPLE" ||
                symbol == "_glCopyTextureLevelsAPPLE" ||
                symbol == "_glTexSubImage3D" ||
                symbol == "_glCompressedTexSubImage3D" ||
@@ -220,6 +237,14 @@ void OpenGlesHle::enter_graphics_call(
         await_graphics_call(call, [this, output](UserlandHleCall& ready) {
             read_pixels(ready, output);
         });
+    } else if (symbol == "_glDeleteTextures" || symbol.starts_with("_glDeleteRenderbuffer") ||
+        symbol.starts_with("_glRenderbufferStorage") || symbol.starts_with("_glTexStorage") ||
+        symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D") {
+        await_graphics_call(call, [this, handler](UserlandHleCall& ready) {
+            handler(ready);
+            if (!ready.has_pending_completion())
+                discard_replaced_targets(ready);
+        });
     } else {
         await_graphics_call(call, handler);
     }
@@ -330,7 +355,11 @@ bool OpenGlesHle::graphics_call_ready(
         }
     }
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
-        !pending_program_target_ && retired_guest_programs_.empty() &&
+        (pending_program_targets_.empty() ||
+            (!flush_boundary(call.symbol()) && !es3_framebuffer_access(call.symbol()) &&
+                !call.symbol().starts_with("_glDelete") && !call.symbol().starts_with("_glTest") &&
+                !call.symbol().starts_with("_glGetSync") && call.symbol() != "_gliDeleteObject")) &&
+        retired_guest_programs_.empty() &&
         call.symbol() != "_glGetError" &&
         !should_wait_for_target_allocation(call)) {
         return !prepare_pixmap_surface(call, handler) &&
@@ -447,21 +476,188 @@ bool OpenGlesHle::graphics_call_ready(
             HostCompletionTicket { boundary, {} });
         return false;
     }
-    if (pending_program_target_ &&
+    if (!pending_program_targets_.empty() &&
         (deleting_program || flush_boundary(symbol) ||
             symbol == "_glTestFenceAPPLE" || symbol == "_glTestObjectAPPLE" ||
             ((symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE") &&
                 call.argument(1) == 0x9114U) ||
             es3_framebuffer_access(symbol))) {
-        await_program_flush(call, handler.retain());
-        return false;
+        if (const auto key = boundary_target(call)) {
+            await_program_flush(call, handler.retain(), key);
+            return false;
+        }
     }
     return !prepare_pixmap_surface(call, handler) &&
            !prepare_texture_target(call, handler);
 }
 
-void OpenGlesHle::await_program_flush(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler)
+bool OpenGlesHle::resident_clear(UserlandHleCall& call, const ContextState& context,
+    TargetKey key)
+{
+    if (!program_renderer_ || !program_renderer_->initialized())
+        return false;
+    const auto& fb = context.framebuffer_state(context.bound_framebuffer);
+    if (!fb.draw_buffers[0] || std::any_of(fb.draw_buffers.begin() + 1,
+            fb.draw_buffers.end(), [](auto slot) { return slot != 0; }))
+        return false;
+    const auto& entry = pending_program_targets_.at(key);
+    const auto& binding = entry.binding;
+    if (binding.host_surface && binding.host_surface->cpu_generation() > entry.surface_cpu_gen)
+        return false;
+    if (!context.bound_framebuffer)
+        return key == render_target_key(thread(call).draw_surface) && !binding.inverted_vertical;
+
+    // A name can also refer to a different mip or an IOSurface alias.
+    // Require the same storage and GL row order before skipping publication.
+    const auto& color = fb.color_attachments[0];
+    const auto* level = current_framebuffer_level(context);
+    if (!level || color.image_level() != binding.framebuffer_level)
+        return false;
+    if (level->surface_id)
+        return level->surface_id == binding.backing_identifier &&
+               level->render_target_inverted_vertical == binding.inverted_vertical;
+    return level->host_surface && level->host_surface == binding.host_surface &&
+           !resources_.needs_texture_render_target(color.texture, color.image_level(), true);
+}
+
+std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall& call)
+{
+    const auto symbol = call.symbol();
+    if (symbol == "_glFlush" || symbol == "_IOMobileFramebufferSwapEnd") {
+        // Only externally visible images cross this boundary. Private FBOs
+        // remain ordered by the shared program worker until observed.
+        for (const auto& [key, entry] : pending_program_targets_)
+            if (entry.binding.backing_identifier || !entry.binding.framebuffer_texture)
+                return key;
+        return {};
+    }
+    const auto texture = [&](std::uint32_t name, bool replacing = false) -> std::optional<TargetKey> {
+        for (const auto& [key, target] : pending_program_targets_)
+            if ((!replacing || target.binding.backing_identifier) && samples_target(target.binding, name))
+                return key;
+        return {};
+    };
+    const auto named = [&](std::uint32_t name) {
+        const auto found = texture_names_.find(name);
+        return found == texture_names_.end() ? 0U : found->second;
+    };
+    const bool attach = symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]";
+    const bool drawable = symbol == "-[EAGLContext renderbufferStorage:fromDrawable:]";
+    auto* context = presentation(symbol) || drawable || attach ? eagl_context(call) : current_context(call);
+    if (symbol == "_gliSetInteger") {
+        const auto id = dispatch_hle_->context_for_handle(call.argument(0));
+        if (!id || !contexts_.contains(*id) || (call.argument(1) != 0x38eU && call.argument(1) != 0x399U))
+            return {};
+        context = &contexts_.at(*id);
+    }
+    const auto buffer = [&](std::uint32_t name) {
+        if (!context)
+            return 0U;
+        const auto& buffers = context->sharegroup->renderbuffers;
+        const auto it = buffers.find(name);
+        return it == buffers.end() ? 0U : it->second.color_texture;
+    };
+    if (symbol == "_glDeleteBuffers" || symbol.starts_with("_glDeleteFramebuffer"))
+        return {};
+    if (symbol == "_glDeleteTextures" || symbol.starts_with("_glDeleteRenderbuffer")) {
+        const auto count = static_cast<std::int32_t>(call.argument(0));
+        for (std::int32_t i = 0; i < count; ++i) {
+            const auto address = call.argument(1) + 4ULL * static_cast<unsigned>(i);
+            if (address > UINT32_MAX)
+                break;
+            const auto name = call.memory().read32(static_cast<std::uint32_t>(address));
+            if (!name)
+                break;
+            if (auto key = texture(symbol == "_glDeleteTextures" ? named(*name) : buffer(*name), true))
+                return key;
+        }
+        return {};
+    }
+    if (context && (presentation(symbol) || drawable || symbol.starts_with("_glRenderbufferStorage"))) {
+        if (presentation(symbol)) {
+            // Match the EAGL present handler's detached-drawable fallback.
+            const auto attached = std::ranges::find_if(context->framebuffers, [&](const auto& pair) {
+                return pair.second.color_attachments[0].renderbuffer == context->bound_renderbuffer;
+            });
+            if (attached == context->framebuffers.end() && context->bound_framebuffer)
+                return texture(context->framebuffer_state(context->bound_framebuffer).color_attachments[0].texture);
+        }
+        return texture(buffer(context->bound_renderbuffer), !presentation(symbol) && !drawable);
+    }
+    if (symbol == "_glCopyTextureLevelsAPPLE") {
+        if (auto key = texture(named(call.argument(1))))
+            return key;
+        return texture(named(call.argument(0)));
+    }
+    const auto framebuffer = [&](bool read) -> std::optional<TargetKey> {
+        const auto name = read ? context->read_framebuffer : context->bound_framebuffer;
+        if (!name) {
+            const auto key = render_target_key(thread(call).draw_surface);
+            return pending_program_targets_.contains(key) ? std::optional { key } : std::nullopt;
+        }
+        const auto& fb = context->framebuffer_state(name);
+        for (auto i = 0U; i < fb.color_attachments.size(); ++i) {
+            if (read ? (i != fb.read_buffer - gles_abi::color_attachment0)
+                     : (!fb.draw_buffers[i] || (symbol.starts_with("_glClearBuffer") && i != call.argument(1))))
+                continue;
+            if (auto key = texture(fb.color_attachments[i].texture))
+                return key;
+        }
+        return {};
+    };
+    const bool blit = symbol == "_glBlitFramebuffer" || symbol == "_glResolveMultisampleFramebufferAPPLE";
+    if (context && (reads_framebuffer(symbol) || blit)) {
+        if (auto key = framebuffer(true))
+            return key;
+        if (symbol == "_glReadPixels")
+            return {};
+    }
+    if (context && (blit || symbol == "_glClear" || symbol.starts_with("_glClearBuffer"))) {
+        if ((symbol == "_glClear" && !(call.argument(0) & gles_abi::color_buffer_bit)) ||
+            (symbol.starts_with("_glClearBuffer") && call.argument(0) != 0x1800U))
+            return {};
+        const auto key = framebuffer(false);
+        if (symbol == "_glClear" && key && resident_clear(call, *context, *key))
+            return {};
+        return key;
+    }
+    if (context && (attach || symbol == "_gliSetInteger" || symbol == "_glTexImageCoreSurfaceAPPLE")) {
+        auto target = call.argument(0);
+        std::optional<std::uint32_t> surface;
+        if (symbol == "_gliSetInteger") {
+            const bool importing = call.argument(1) == 0x38eU;
+            const auto values = call.argument(2);
+            target = call.memory().read32(values + (importing ? 4U : 0U)).value_or(0);
+            if (importing)
+                surface = call.memory().read32(values);
+        } else {
+            if (attach)
+                target = call.argument(2);
+            surface = core_surface_identifier(call, call.argument(attach ? 3 : 1));
+        }
+        if (surface)
+            for (const auto& [key, entry] : pending_program_targets_)
+                if (entry.binding.backing_identifier == surface)
+                    return key;
+        if (target == gles_abi::renderbuffer)
+            return attach ? framebuffer(false) : texture(buffer(context->bound_renderbuffer));
+        return texture(active_texture(*context, target));
+    }
+    if (context && (symbol.starts_with("_glTex") || symbol.starts_with("_glCompressedTex") ||
+            symbol.starts_with("_glCopyTex") || symbol.starts_with("_glGenerateMipmap") ||
+            symbol == "_glGetTexImage" || symbol == "_glFinishTextureAPPLE")) {
+        const auto target = call.argument(0);
+        const bool replace = symbol.starts_with("_glTexStorage") ||
+            ((symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D") && !call.argument(1));
+        return texture(active_texture(*context, target >= gles_abi::cube_positive_x &&
+            target <= gles_abi::cube_negative_z ? gles_abi::texture_cube_map : target), replace);
+    }
+    // Global barriers re-enter this selector after each ordered commit.
+    return pending_program_targets_.begin()->first;
+}
+
+void OpenGlesHle::await_program_flush(UserlandHleCall& call,
+    UserlandHleRegistry::Handler handler, std::optional<TargetKey> target)
 {
     // Reserve the existing store gate before queue admission as well as GPU
     // execution. A snapshot must not race a new target/name while capacity is
@@ -473,12 +669,12 @@ void OpenGlesHle::await_program_flush(
     };
     if (!program_renderer_)
         return fail(gles_abi::invalid_operation);
-    const auto& pending = *pending_program_target_;
+    const auto& pending = target ? pending_program_targets_.at(*target) : pending_program_targets_.begin()->second;
     const auto key = pending.binding.key;
     const bool shared = pending.binding.host_surface &&
                         program_renderer_->shares_target_with(*renderer_);
-    const auto pixels = static_cast<std::uint64_t>(pending.frame.width) *
-                        pending.frame.height;
+    const auto pixels = static_cast<std::uint64_t>(pending.size.width) *
+                        pending.size.height;
     if (!shared && pixels > result_limit / sizeof(std::uint32_t))
         return fail(gles_abi::out_of_memory);
     const auto bytes = shared ? 0U
@@ -500,8 +696,8 @@ void OpenGlesHle::await_program_flush(
         return fail(gles_abi::invalid_operation);
     if (!result) {
         call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                await_program_flush(resumed, handler);
+            [this, key, handler = std::move(handler)](UserlandHleCall& resumed) {
+                await_program_flush(resumed, handler, key);
             });
         return;
     }
@@ -510,8 +706,12 @@ void OpenGlesHle::await_program_flush(
                                binding = pending.binding,
                                owner = renderer_owner_] {
         static_cast<void>(native_lifetime);
-        if (owner == renderer_owner_ && result->succeeded() &&
-            result->frame.host_surface &&
+        if (owner != renderer_owner_)
+            return;
+        // The worker consumed this key even if its observer was cancelled
+        // or publication failed. Never leave an unreachable dirty entry.
+        pending_program_targets_.erase(binding.key);
+        if (result->succeeded() && result->frame.host_surface &&
             result->frame.host_surface == binding.host_surface &&
             binding_live(binding) && native_target_live(binding) &&
             binding.framebuffer_texture)
@@ -521,9 +721,8 @@ void OpenGlesHle::await_program_flush(
     call.suspend_for_host([result] { return result->ready(); },
         [this, result, lease, key, handler = std::move(handler)](
             UserlandHleCall& resumed) {
-            if (!result->succeeded() || !pending_program_target_ ||
-                pending_program_target_->binding.key != key ||
-                !binding_live(pending_program_target_->binding)) {
+            if (!result->succeeded() || !pending_program_targets_.contains(key) ||
+                !binding_live(pending_program_targets_.at(key).binding)) {
                 lease->consume();
                 fail_program_flush(
                     resumed, handler, gles_abi::invalid_operation);
@@ -531,7 +730,7 @@ void OpenGlesHle::await_program_flush(
             }
             bool committed = false;
             try {
-                const auto& binding = pending_program_target_->binding;
+                const auto& binding = pending_program_targets_.at(key).binding;
                 committed =
                     result->frame.host_surface
                         ? result->frame.host_surface == binding.host_surface &&
@@ -548,8 +747,6 @@ void OpenGlesHle::await_program_flush(
                 fail_program_flush(resumed, handler, gles_abi::invalid_operation);
                 return;
             }
-            if (committed)
-                pending_program_target_.reset();
             lease->consume();
             if (committed)
                 // Other tasks may have consumed target capacity during the

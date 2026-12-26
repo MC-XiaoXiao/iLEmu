@@ -3114,8 +3114,9 @@ execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
                     abi == StateAbi::Words5 ? 5U : abi == StateAbi::Words4 ? 4U : 0U;
                 stack.front() = static_cast<unsigned char>(arity ? arity - 4U + required_r0.has_value() : 0U);
                 if (abi >= StateAbi::Vector1)
-                    stack.front() = abi == StateAbi::Matrix4 ? 8U :
-                        9U + static_cast<unsigned>(abi) - static_cast<unsigned>(StateAbi::Vector1);
+                    stack.front() = static_cast<unsigned char>(abi == StateAbi::Matrix4 ? 8U :
+                        abi == StateAbi::Matrix2 ? 13U : abi == StateAbi::Matrix3 ? 14U :
+                        9U + static_cast<unsigned>(abi) - static_cast<unsigned>(StateAbi::Vector1));
                 entries.front() = { entry,
                     arm_svc_opcode | userland_hle_svc_namespace | registration.id };
             }
@@ -3151,9 +3152,11 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
         const auto capture = register_calls_.stack_words[logged.index];
         if (capture >= 4) {
             const auto vectors = logged.arguments[prefix ? 2 : 1];
-            if (capture >= 9 && (capture > 12 || vectors - 1U >= 4U))
+            const bool matrix = capture == 8 || capture == 13 || capture == 14;
+            if (capture > 14 || (matrix && (vectors != 1 || logged.arguments[prefix ? 3 : 2])) ||
+                (!matrix && capture >= 9 && vectors - 1U >= 16U / (capture - 8U)))
                 throw std::logic_error { "invalid register-only vector count" };
-            const auto words = capture >= 9 ? (capture - 8U) * vectors
+            const auto words = capture == 13 ? 4U : capture == 14 ? 9U : capture >= 9 ? (capture - 8U) * vectors
                 : capture == 8 ? 16U : capture - 3U;
             call.uniform_payload_ = { logged.arguments + 4, words };
         }

@@ -278,7 +278,7 @@ public:
     // without guest memory access, callbacks or scheduling. ContextFirst
     // allows up to three arguments plus an optional r0 context. Larger
     // signatures declare their exact arity excluding the context.
-    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4 };
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4, Matrix2, Matrix3 };
     void register_state_function(std::string image_suffix, std::string symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.

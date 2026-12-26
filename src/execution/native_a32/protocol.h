@@ -42,8 +42,10 @@
  * retiring the SVC. Old hosts continue to offer single vectors (4..7). */
 static inline unsigned ilemu_a32_payload_words(unsigned code, uint32_t count)
 {
+    if (code == 13 || code == 14)
+        return count == 1 ? (code == 13 ? 4U : 9U) : 0U;
     if (code >= 9)
-        return code <= 12 && count - 1U < 4U ? (code - 8U) * count : 0U;
+        return code <= 12 && count - 1U < 16U / (code - 8U) ? (code - 8U) * count : 0U;
     return code == 8 ? 16 : code >= 4 ? code - 3 : code;
 }
 #define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)

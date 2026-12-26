@@ -7,6 +7,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/kevent_wire.hpp"
+#include "../src/kernel/workqueue_qos_probe.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "runtime/live_touch_scheduler.hpp"
 #include "mach/xnu_scheduler.hpp"
@@ -262,6 +263,17 @@ static void check_workqueue_sources(CompatibilityKernel& kernel)
     assert(!required());
     const auto& cache = kernel.workqueue_mach_poll_cache_;
     assert(cache && kernel.workqueue_mach_indices_.size() == 24);
+    const auto observation = kernel.workqueue_observation_generation_;
+    const auto stamp = cache->generation;
+    std::vector<std::uint32_t> buckets;
+    WorkqueueQosProbe probe { buckets };
+    probe.add_bucket(workqueue_qos_bucket(kernel.workqueue_kevent_qos(registrations[2], {}).bucket));
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        assert(kernel.collect_ready_kevents(0, workqueue_descriptor, 0, 0,
+            WireFormat::QualityOfService, false, &probe) == 0);
+        assert(kernel.workqueue_observation_generation_ == observation);
+        assert(cache && cache->generation == stamp);
+    }
     const auto* first_indices = kernel.workqueue_mach_indices_.data();
     const auto* other_indices = kernel.workqueue_other_indices_.data();
     const auto first = registrations.front().empty_mach_queue_object;
@@ -417,6 +429,53 @@ static void check_shared_pulse(CompatibilityKernel& kernel)
     assert(touches.next_deadline() == *first + seconds { 1 });
 }
 
+static void check_namespace_cache(CompatibilityKernel& kernel)
+{
+    using namespace xnu::ipc;
+    auto& state = *kernel.shared_state_;
+    auto& spaces = state.mach_namespaces;
+    const auto pid = kernel.process().pid;
+    const auto object = state.allocate_mach_object();
+    const auto send = type_mask(Right::Send);
+    const auto name = spaces.allocate(pid, object, send).value();
+    KeventRegistration registration { .ident = name, .filter = darwin::kqueue::filter_mach_port };
+    auto lookup = [&] { return kernel.resolve_mach_kevent_locked(registration); };
+    assert(lookup()->object == object);
+    const auto stamp = registration.resolved_mach_space_generation;
+    state.mach_queue_generation.note_enqueue(object);
+    assert(spaces.generation(pid) == stamp && lookup()->object == object);
+    assert(spaces.modify_references(pid, name, Right::Send, 1));
+    assert(spaces.generation(pid) == stamp);
+    assert(spaces.rename(pid, name, name + 1));
+    assert(!lookup());
+    assert(spaces.rename(pid, name + 1, name));
+    assert(lookup()->type == send);
+    assert(!spaces.mark_object_dead(object).empty());
+    assert(lookup()->type == type_mask(Right::DeadName));
+    assert(spaces.remove_type(pid, name, type_mask(Right::DeadName)));
+    assert(!lookup());
+    assert(spaces.install(pid, name, object, send));
+    assert(lookup()->object == object);
+    // Simulate a registration inherited from a task at the same generation.
+    registration.resolved_mach_pid = pid + 1;
+    registration.resolved_mach_object = object + 1;
+    assert(lookup()->object == object && registration.resolved_mach_pid == pid);
+    assert(spaces.destroy_name(pid, name) && !lookup());
+
+    using Queues = ReceiveQueueGeneration;
+    static_assert(Queues::bucket_count == 4096);
+    auto queues = std::make_unique<Queues>();
+    Queues::DependencyMask mask;
+    for (unsigned i = 1; i <= 8192; ++i) {
+        const auto id = i * 256;
+        Queues::add_dependency(mask, id);
+        queues->note_enqueue(id);
+        assert(queues->snapshot(id) == queues->snapshot());
+    }
+    assert(queues->latest(mask) == queues->snapshot());
+    assert(std::count_if(mask.words.begin(), mask.words.end(), [](auto bits) { return bits != 0; }) > 16);
+}
+
 int main()
 {
     check_native_owner();
@@ -432,6 +491,7 @@ int main()
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
+    check_namespace_cache(*kernel);
     check_descriptor_interest(*kernel);
     check_reservation(output, *kernel);
     check_shared_pulse(*kernel);
@@ -509,6 +569,14 @@ int main()
     assert(drain() == slot);
     poll();
     assert(candidates.empty() && drain() == empty);
+    // A native slice with no guest trap or producer must preserve the
+    // certified gate until a subscribed source changes.
+    assert(!gate.due(0, 0));
+    check_reservation(output, *kernel);
+    assert(!gate.due(0, 0) && drain() == empty);
+    const auto publication = kernel->pending_event_poll_candidates(candidates,
+        CompatibilityKernel::PollMode::Indexed, false);
+    assert(publication.outcome != EventDelivery::ProducerRace && candidates.empty());
     state.mach_queue_generation.note_enqueue(port);
     assert(drain() == slot);
     poll();
@@ -561,8 +629,13 @@ int main()
     queue.pop();
     head->owner = kernel->process().pid;
     queue.push(head);
-    kernel->service_file_io();
+    const auto local_before = kernel->local_io_event_generation_;
+    const auto serviced = kernel->pending_event_poll_candidates(candidates,
+        CompatibilityKernel::PollMode::Indexed, false);
     assert(head->committed && kernel->poll_epoch().file == epoch.file + 1);
+    assert(kernel->local_io_event_generation_ > local_before);
+    assert(serviced.outcome != EventDelivery::ProducerRace && !serviced.retry);
+    assert(kernel->published_io_current_locked());
     assert(drain() == slot);
 
     // A separate negative process knote must wake even without descriptor interest.

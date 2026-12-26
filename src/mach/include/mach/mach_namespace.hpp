@@ -100,6 +100,11 @@ public:
     [[nodiscard]] bool owns_right(
         TaskId task, MachObject object, Right right) const;
     [[nodiscard]] std::vector<NamedEntry> entries(TaskId task) const;
+    [[nodiscard]] std::uint64_t generation(TaskId task) const
+    {
+        const auto* space = find_space(task);
+        return space ? space->generation : 0;
+    }
     [[nodiscard]] bool contains_task(TaskId task) const;
     [[nodiscard]] bool contains(TaskId task, MachName name) const;
     [[nodiscard]] bool has_send_rights(MachObject object) const
@@ -126,6 +131,7 @@ private:
     };
 
     struct Space {
+        std::uint64_t generation { 1 };
         MachName next_name { first_dynamic_name };
         std::unordered_map<MachName, NameEntry> entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -150,7 +156,7 @@ private:
         TaskId task {};
         const Space* space {};
     };
-    mutable std::array<SpaceHint, 64> hints_ {};
+    mutable std::array<SpaceHint, 256> hints_ {};
     const Space* find_space(TaskId task) const;
     std::unordered_map<TaskId, Space> spaces_;
     // Count spaces with at least one send alias, independent of urefs.
