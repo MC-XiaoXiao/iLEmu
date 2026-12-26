@@ -316,6 +316,18 @@ public:
         std::shared_ptr<HostSurface> surface);
     [[nodiscard]] bool inputs_ready(
         const std::shared_ptr<PreparedDraw>& draw) const;
+    // True when every pending input can be shared GPU-to-GPU on the worker
+    // without a serial CPU readback round-trip on the guest thread.
+    [[nodiscard]] bool can_fuse_inputs(
+        const std::shared_ptr<PreparedDraw>& draw,
+        const GlesRenderer& renderer,
+        const std::shared_ptr<HostSurface>& surface) const;
+    // Submit GPU-to-GPU input capture and draw as one FIFO job so the guest
+    // thread never parks on HostAwait between capture and draw admission.
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_fused_draw(
+        const std::shared_ptr<PreparedDraw>& draw,
+        std::shared_ptr<GlesRenderer> renderer,
+        std::shared_ptr<HostSurface> surface);
     // Core-only, idempotent result consumption. Revisions come from the live
     // resource namespace; no guest references survive preparation.
     void complete_inputs(const std::shared_ptr<PreparedDraw>& draw,

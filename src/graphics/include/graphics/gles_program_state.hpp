@@ -105,6 +105,11 @@ public:
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
         std::map<std::int32_t, UniformValue> uniforms;
+        // Monotonic globally unique stamp bumped whenever uniforms are
+        // initialized, restored or mutated via set_uniform. Zero means
+        // untracked/uninitialized (always snapshot and upload).
+        std::uint64_t uniform_generation { };
+        static std::uint64_t next_uniform_generation() noexcept;
         std::string vertex_source, fragment_source;
         [[nodiscard]] bool has_executable() const
         {

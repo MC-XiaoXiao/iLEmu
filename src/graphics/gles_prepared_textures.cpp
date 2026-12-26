@@ -8,6 +8,7 @@
 #include "graphics/gles_work_completion.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 
 namespace ilemu {
@@ -95,6 +96,80 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
             input.readback.surface = image.host_surface;
             sources_.push_back(std::move(input));
         }
+}
+
+bool GlesPreparedTextures::can_share_all(
+    [[maybe_unused]] const GlesProgramDraw& draw) const
+{
+    if (sources_.empty())
+        return true;
+#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
+    constexpr std::size_t minimum_pixels = 32U * 32U;
+#else
+    constexpr std::size_t minimum_pixels = 128U * 128U;
+#endif
+    for (const auto& input : sources_) {
+        const auto* texture = textures_.texture(input.name);
+        if (!texture || texture->target != gles_abi::texture_2d ||
+            input.level != 0 || texture->levels.size() != 1)
+            return false;
+        const auto level_it = texture->levels.find(input.level);
+        if (level_it == texture->levels.end())
+            return false;
+        const auto& level = level_it->second;
+        const auto& surface = input.readback.surface;
+        if (!surface || level.texels ||
+            (level.internal_format != gles_abi::rgba &&
+                level.internal_format != gles_abi::bgra_apple) ||
+            std::uint64_t { level.width } * level.height < minimum_pixels ||
+            !surface->generations().gpu_newer())
+            return false;
+        const auto descriptor = surface->descriptor();
+        if (descriptor.width != level.width ||
+            descriptor.height != level.height)
+            return false;
+        bool bound_2d = false;
+        for (std::size_t unit = 0; unit < draw.sampled_images.size(); ++unit) {
+            if (draw.textures[unit] == input.name) {
+                bound_2d = true;
+                break;
+            }
+        }
+        if (!bound_2d)
+            return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void GlesPreparedTextures::complete_worker_fallback()
+{
+    if (completed_)
+        return;
+    static std::atomic_uint64_t worker_revision {
+        (std::uint64_t { 1 } << 63U) + 1U
+    };
+    for (auto& input : sources_) {
+        if (input.sampled)
+            continue;
+        auto& image = textures_.texture(input.name)->levels.at(input.level);
+        auto& captured = input.readback;
+        const auto generation = std::max(
+            captured.snapshot.cpu_generation, captured.snapshot.gpu_generation);
+        if (captured.surface->commit_cpu_readback(captured.snapshot)) {
+            captured.renderer->acknowledge_readback(
+                captured.surface->key(), captured.stamp);
+        }
+        image.set_pixels(std::move(captured.snapshot.frame.pixels));
+        image.host_generation = generation;
+        image.argb_generation = image.host_generation;
+        image.revision = worker_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+    completed_ = true;
+    sources_.clear();
 }
 
 bool GlesPreparedTextures::capture(

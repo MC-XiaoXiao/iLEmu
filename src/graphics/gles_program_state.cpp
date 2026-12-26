@@ -9,6 +9,7 @@
 #include "graphics/gles_abi.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <limits>
@@ -320,11 +321,18 @@ GlesProgramState::Program::sampled_units() const
     return sampled;
 }
 
+std::uint64_t GlesProgramState::Program::next_uniform_generation() noexcept
+{
+    static std::atomic_uint64_t counter { 1 };
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
 void GlesProgramState::initialize_uniforms(Program& object)
 {
     object.draw_uniforms = { };
     object.uniform_locations.clear();
     object.uniforms.clear();
+    object.uniform_generation = Program::next_uniform_generation();
     std::int32_t location = 0;
     std::size_t remaining = 2U * maximum_uniform_components;
     for (const auto& active : object.active_uniforms) {
@@ -481,22 +489,39 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
         return false;
     const auto count = std::min(words.size() / value.components(),
         static_cast<std::size_t>(value.count - first));
+    bool changed = !value.type;
     for (std::size_t element = 0; element < count; ++element) {
         const auto base = element * value.components();
         for (std::size_t i = 0; i < value.components(); ++i) {
             const auto word =
                 words[base + (transpose ? (i % rows) * columns + i / rows : i)];
             const auto index = first * value.components() + base + i;
-            if (value.boolean)
-                value.integers[index] = scalar == Scalar::Float
-                                            ? std::bit_cast<float>(word) != 0
-                                            : word != 0;
-            else if (scalar == Scalar::Float)
-                value.values[index] = std::bit_cast<float>(word);
-            else if (scalar == Scalar::Int)
-                value.integers[index] = std::bit_cast<std::int32_t>(word);
-            else
-                value.unsigned_values[index] = word;
+            if (value.boolean) {
+                const std::int32_t next =
+                    scalar == Scalar::Float ? (std::bit_cast<float>(word) != 0)
+                                            : (word != 0);
+                if (value.integers[index] != next) {
+                    value.integers[index] = next;
+                    changed = true;
+                }
+            } else if (scalar == Scalar::Float) {
+                const auto next = std::bit_cast<float>(word);
+                if (std::bit_cast<std::uint32_t>(value.values[index]) != word) {
+                    value.values[index] = next;
+                    changed = true;
+                }
+            } else if (scalar == Scalar::Int) {
+                const auto next = std::bit_cast<std::int32_t>(word);
+                if (value.integers[index] != next) {
+                    value.integers[index] = next;
+                    changed = true;
+                }
+            } else {
+                if (value.unsigned_values[index] != word) {
+                    value.unsigned_values[index] = word;
+                    changed = true;
+                }
+            }
         }
     }
     if (!value.type) {
@@ -505,6 +530,8 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
                             ? std::nullopt
                             : std::optional { value.integers.front() };
     }
+    if (changed)
+        object->uniform_generation = Program::next_uniform_generation();
     return true;
 }
 

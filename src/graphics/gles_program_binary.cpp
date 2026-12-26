@@ -208,5 +208,6 @@ void GlesProgramState::Program::restore_values(const BinaryState& saved)
         else
             value.unsigned_values = words;
     }
+    uniform_generation = next_uniform_generation();
 }
 } // namespace ilemu

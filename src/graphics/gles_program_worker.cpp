@@ -691,7 +691,7 @@ namespace {
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
         std::shared_ptr<const CameraScanout> camera;
-        GlesProgramState::Program program;
+        std::shared_ptr<const GlesProgramState::Program> program_snapshot;
         GlesRasterState raster;
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
@@ -762,7 +762,10 @@ namespace {
         GlesRenderTargetKey target, const GlesProgramDraw& draw,
         std::uint32_t mode, const GlesRasterState& raster,
         std::shared_ptr<PayloadCredit> credit, const SurfaceStore& surfaces,
-        bool native_display_input)
+        bool native_display_input,
+        std::uint32_t& cached_program,
+        std::uint64_t& cached_generation,
+        std::shared_ptr<const GlesProgramState::Program>& cached_snapshot)
     {
         auto packet = std::make_shared<DrawPacket>();
         packet->credit = std::move(credit);
@@ -790,9 +793,23 @@ namespace {
             }
         }
         // Preparation has consumed attributes/link metadata. Execution uses
-        // only uniform values; never copy declarations or guest object stores.
-        packet->program.uniforms = draw.state->uniforms;
-        packet->draw.state = &packet->program;
+        // only uniform values; reuse the immutable snapshot when unchanged.
+        const auto generation = draw.state->uniform_generation;
+        if (generation != 0U && cached_snapshot &&
+            cached_program == draw.program && cached_generation == generation) {
+            packet->program_snapshot = cached_snapshot;
+        } else {
+            auto copied = std::make_shared<GlesProgramState::Program>();
+            copied->uniforms = draw.state->uniforms;
+            copied->uniform_generation = generation;
+            if (generation != 0U) {
+                cached_program = draw.program;
+                cached_generation = generation;
+                cached_snapshot = copied;
+            }
+            packet->program_snapshot = std::move(copied);
+        }
+        packet->draw.state = packet->program_snapshot.get();
         packet->raster = raster;
         if (raster.resources)
             packet->textures = GlesPreparedTextures { *raster.resources,
@@ -1060,6 +1077,9 @@ struct GlesProgramWorker::State {
     std::deque<Pending> pending;
     std::set<std::size_t> errors;
     std::map<std::size_t, std::uint64_t> epochs;
+    std::uint32_t cached_uniform_program { };
+    std::uint64_t cached_uniform_generation { };
+    std::shared_ptr<const GlesProgramState::Program> cached_uniform_snapshot;
 
     void reap()
     {
@@ -1241,7 +1261,9 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     prepared->read_target = read_target;
     prepared->packet = snapshot(
         frame, target, draw, mode, raster, std::move(credit), surfaces,
-        read_target && !native_target && frame.host_surface);
+        read_target && !native_target && frame.host_surface,
+        state_->cached_uniform_program, state_->cached_uniform_generation,
+        state_->cached_uniform_snapshot);
 #if defined(__ANDROID__)
     if (native_target)
         prepared->packet->camera =
@@ -1338,6 +1360,95 @@ bool GlesProgramWorker::inputs_ready(
     const std::shared_ptr<PreparedDraw>& draw) const
 {
     return draw->inputs_ready;
+}
+
+bool GlesProgramWorker::can_fuse_inputs(
+    const std::shared_ptr<PreparedDraw>& draw, const GlesRenderer& renderer,
+    const std::shared_ptr<HostSurface>& surface) const
+{
+    if (!draw || draw->inputs_ready || !draw->packet->draw.color_outputs.empty() ||
+        draw->packet->frame_input)
+        return false;
+    const auto api = renderer.program_target_api();
+    if ((api != GlesProgramTarget::Api::AndroidHardwareBuffer &&
+            api != GlesProgramTarget::Api::ExternalMemoryFd) ||
+        !shares_target_with(renderer))
+        return false;
+    if (draw->read_target && (!surface || surface->key() != draw->packet->target))
+        return false;
+    return draw->packet->textures.can_share_all(draw->packet->draw);
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_fused_draw(
+    const std::shared_ptr<PreparedDraw>& draw,
+    std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<HostSurface> surface)
+{
+    if (draw->accepted)
+        return draw->accepted;
+    const auto epoch = state_->epochs.find(draw->issuer);
+    if (!renderer ||
+        (draw->read_target && (!surface || surface->key() != draw->packet->target)) ||
+        draw->backend.lock() != state_->backend ||
+        epoch == state_->epochs.end() || epoch->second != draw->epoch)
+        throw std::invalid_argument { "stale GLES fused draw" };
+    state_->reap();
+    state_->pending.emplace_back();
+    try {
+        auto result = state_->executor->submit_host(
+            0,
+            [backend = state_->backend, packet = draw->packet,
+                read_target = draw->read_target, renderer = std::move(renderer),
+                surface = std::move(surface)](DisplayFrame&) {
+                const auto target_api = renderer->program_target_api();
+                const bool share_images =
+                    (target_api == GlesProgramTarget::Api::AndroidHardwareBuffer ||
+                        target_api == GlesProgramTarget::Api::ExternalMemoryFd) &&
+                    renderer->program_target_identity() ==
+                        backend->renderer->program_target_identity();
+                if (packet->textures.needs_capture()) {
+                    if (!packet->textures.capture(
+                            renderer, share_images ? &packet->draw : nullptr))
+                        return false;
+                    packet->textures.complete_worker_fallback();
+                }
+                if (read_target) {
+                    std::vector<std::uint32_t>().swap(packet->frame.pixels);
+                    if (!share_images || !surface)
+                        return false;
+                    packet->shared_target = renderer->capture_program_target(
+                        surface, packet->raster.render_target_inverted_vertical);
+                    if (!packet->shared_target)
+                        return false;
+                }
+                backend->camera.reset();
+                if (packet->shared_target) {
+                    const auto ok = backend->renderer->draw_shared_target(
+                        packet->frame, packet->target, packet->draw,
+                        packet->mode, packet->raster, packet->shared_target);
+                    if (ok && packet->camera) {
+                        backend->camera = packet->camera;
+                        backend->camera_target = packet->target;
+                    }
+                    return ok;
+                }
+                return backend->renderer->draw(packet->frame, packet->target,
+                    packet->draw, packet->mode, packet->raster);
+            },
+            draw->bytes);
+        if (!result) {
+            state_->pending.pop_back();
+            return { };
+        }
+        state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
+            result };
+        draw->inputs_ready = true;
+        draw->accepted = result;
+        return result;
+    } catch (...) {
+        state_->pending.pop_back();
+        throw;
+    }
 }
 
 void GlesProgramWorker::complete_inputs(
