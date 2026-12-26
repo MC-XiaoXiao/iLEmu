@@ -426,6 +426,7 @@ public:
 private:
     friend class UserlandHleCall;
 
+    using CallGate = std::function<void(UserlandHleCall&, const Handler&)>;
     struct Registration {
         std::uint16_t id { };
         std::string image_suffix;
@@ -441,7 +442,12 @@ private:
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
         StateAbi state_abi { StateAbi::None };
+        // Non-owning pointer into call_gates_ (std::map node addresses are
+        // stable across insertions) to avoid string-map lookup on every call.
+        const CallGate* call_gate { nullptr };
+        mutable bool traced { false };
     };
+    void bind_registration_call_gate(Registration& registration) const noexcept;
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
         return patch != EntryPatch::Memory;
@@ -632,8 +638,7 @@ private:
         const Registration& registration, std::uint32_t entry,
         std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
-    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
-        call_gates_;
+    std::map<std::string, CallGate> call_gates_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;

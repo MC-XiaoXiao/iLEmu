@@ -98,9 +98,12 @@ struct SharedImmutableCodeCache {
     }
     // Both sides use sequentially consistent mark-then-test operations.
     // At least one side must see a concurrent conflicting reservation.
+    // Read-before-RMW avoids cross-core lock-or cache-line bounces once a
+    // page bit has already been published (the >99% steady-state case).
     bool publish(std::uint32_t bit) noexcept
     {
-        set(published_pages, bit);
+        if (!test(published_pages, bit))
+            set(published_pages, bit);
         return !is_globally_excluded(bit);
     }
 };

@@ -979,6 +979,16 @@ public:
         native_template_lookup_ = {};
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
             return miss();
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        // Direct immutable slab emission handles canonical shared-cache blocks
+        // without publishing them into the in-memory artifact store. When no
+        // persistent native pack is loaded and the slab is not sealed, skip
+        // guaranteed-miss key construction and store locking.
+        if (bound_immutable_cache && !bound_immutable_cache->slab->immutable_sealed() &&
+            !artifact_store_->has_persistent_native_cache() &&
+            DescriptorEligible(location_descriptor))
+            return miss();
+#endif
         try {
             const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
             if (!key)
@@ -3913,6 +3923,7 @@ private:
             callbacks_->demand_artifact_catalog_nonempty();
         recorded_dispatch_counters_ = { };
         recorded_shared_cache_state_ = false;
+        recorded_slab_stats_version_ = 0;
         recorded_shared_range_count_ = 0;
         recorded_shared_descriptor_count_ = 0;
         recorded_invalidated_descriptors_ = 0;
@@ -3992,8 +4003,6 @@ private:
         if (!jit_ || !performance_counters().enabled()) {
             return;
         }
-        const auto current = jit_->CodeCacheUsed();
-        const auto committed = logical_committed_code_bytes(current);
         if constexpr (!JitBackendCapabilities::shared_native_cache) {
             performance_counters().record_jit_executor_memory_usage(
                 execution_context_->context_id(), process_id_,
@@ -4001,6 +4010,17 @@ private:
                 executor_local_memory_bytes());
             return;
         }
+        const auto slab_stats_version =
+            execution_context_->native_code_slab()->stats_version();
+        const auto executor_local = executor_local_memory_bytes();
+        if (slab_stats_version != 0U && recorded_shared_memory_ &&
+            recorded_shared_cache_state_ &&
+            recorded_slab_stats_version_ == slab_stats_version &&
+            recorded_executor_local_bytes_ == executor_local) {
+            return;
+        }
+        const auto current = jit_->CodeCacheUsed();
+        const auto committed = logical_committed_code_bytes(current);
         if (!recorded_shared_memory_ ||
             recorded_shared_used_bytes_ != current ||
             recorded_shared_committed_bytes_ != committed) {
@@ -4057,7 +4077,7 @@ private:
             recorded_avoided_executor_halts_ =
                 cache_stats.avoided_executor_halts;
         }
-        const auto executor_local = executor_local_memory_bytes();
+        recorded_slab_stats_version_ = slab_stats_version;
         if (executor_local != recorded_executor_local_bytes_) {
             performance_counters().record_jit_executor_memory_usage(
                 execution_context_->context_id(), process_id_,
@@ -4184,6 +4204,7 @@ private:
     std::uint64_t recorded_shared_used_bytes_ { };
     std::uint64_t recorded_shared_committed_bytes_ { };
     bool recorded_shared_cache_state_ { };
+    std::uint64_t recorded_slab_stats_version_ { };
     std::uint64_t recorded_shared_range_count_ { };
     std::uint64_t recorded_shared_descriptor_count_ { };
     std::uint64_t recorded_invalidated_descriptors_ { };

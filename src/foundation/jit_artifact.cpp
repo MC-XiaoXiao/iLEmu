@@ -3157,9 +3157,9 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
 {
     const auto resident = artifacts_.find(resident_key);
     if (retention != JitArtifactRetention::BootWorkingSet ||
-        (resident != artifacts_.end() &&
-            (resident->second.boot_working_set || resident->second.artifact->data.native_only()) &&
-            disk_artifacts_.empty() && pending_writebacks_.empty()))
+        (disk_artifacts_.empty() && pending_writebacks_.empty() &&
+            (resident == artifacts_.end() || resident->second.boot_working_set ||
+                resident->second.artifact->data.native_only())))
         return resident;
     bool changed = false;
     std::uint64_t membership_generation = 0U;

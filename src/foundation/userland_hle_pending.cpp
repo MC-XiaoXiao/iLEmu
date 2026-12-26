@@ -180,7 +180,13 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
 void UserlandHleRegistry::register_call_gate(
     std::string suffix, std::function<void(UserlandHleCall&, const Handler&)> gate)
 {
-    call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
+    const auto [entry, inserted] =
+        call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
+    static_cast<void>(inserted);
+    for (auto& registration : registrations_) {
+        if (registration.image_suffix == entry->first)
+            registration.call_gate = &entry->second;
+    }
 }
 
 void UserlandHleRegistry::cancel_pending_call(std::size_t processor)

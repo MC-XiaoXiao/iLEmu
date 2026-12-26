@@ -1072,6 +1072,7 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             std::move(image_suffix), std::move(symbol), false, std::nullopt,
             std::nullopt, false, std::move(handler), lookup, patch, kind });
+    bind_registration_call_gate(registrations_.back());
     ++registration_generation_;
 }
 
@@ -1192,6 +1193,7 @@ void UserlandHleRegistry::register_prefix(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             std::move(image_suffix), std::move(symbol_prefix), true,
             std::nullopt, std::nullopt, false, std::move(handler), lookup, patch, kind });
+    bind_registration_call_gate(registrations_.back());
     ++registration_generation_;
 }
 
@@ -1255,6 +1257,7 @@ void UserlandHleRegistry::register_objc_instance_method(
         std::move(image_suffix), std::move(diagnostic_name), false,
         std::nullopt, std::pair { std::move(class_name), std::move(selector) },
         false, std::move(handler) });
+    bind_registration_call_gate(registrations_.back());
     ++registration_generation_;
 }
 
@@ -1285,6 +1288,7 @@ void UserlandHleRegistry::register_objc_class_method(std::string image_suffix,
         std::move(image_suffix), std::move(diagnostic_name), false,
         std::nullopt, std::pair { std::move(class_name), std::move(selector) },
         true, std::move(handler) });
+    bind_registration_call_gate(registrations_.back());
     ++registration_generation_;
 }
 
@@ -1313,6 +1317,7 @@ void UserlandHleRegistry::register_address(std::string image_suffix,
             virtual_address, std::nullopt, false, std::move(handler),
             SymbolLookup::Image, EntryPatch::Memory, RoutineKind::Bridge, { },
             std::move(matches_image) });
+    bind_registration_call_gate(registrations_.back());
     ++registration_generation_;
 }
 
@@ -2960,24 +2965,37 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
     return finish_call(call);
 }
 
+void UserlandHleRegistry::bind_registration_call_gate(
+    Registration& registration) const noexcept
+{
+    const auto gate = call_gates_.find(registration.image_suffix);
+    registration.call_gate =
+        gate != call_gates_.end() ? &gate->second : nullptr;
+}
+
 void UserlandHleRegistry::invoke(UserlandHleCall& call,
     const Registration& registration)
 {
     const auto symbol = call.symbol();
     if (traced_symbols_.size() < maximum_traced_hle_symbols &&
-        !traced_symbols_.contains(symbol)) {
-        traced_symbols_.emplace(symbol);
-        output_.write("[hle] call pid=" + std::to_string(call.process_id_) +
-                      " cpu=" + std::to_string(call.cpu_.processor_id()) +
-                      " symbol=" + std::string { symbol } + "\n");
+        (registration.prefix || !registration.traced)) {
+        if (!traced_symbols_.contains(symbol)) {
+            traced_symbols_.emplace(symbol);
+            if (output_.verbose()) {
+                output_.write("[hle] call pid=" + std::to_string(call.process_id_) +
+                              " cpu=" + std::to_string(call.cpu_.processor_id()) +
+                              " symbol=" + std::string { symbol } + "\n");
+            }
+        }
+        if (!registration.prefix)
+            registration.traced = true;
     }
     const auto measure_hle = performance_counters().enabled();
     const auto hle_start = measure_hle
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point { };
-    if (const auto gate = call_gates_.find(registration.image_suffix);
-        gate != call_gates_.end())
-        gate->second(call, registration.handler);
+    if (registration.call_gate)
+        (*registration.call_gate)(call, registration.handler);
     else
         registration.handler(call);
     if (measure_hle) {
@@ -3623,6 +3641,8 @@ void UserlandHleRegistry::reset_mappings()
     thread_callback_return_address_ = 0;
     pending_thread_callbacks_.clear();
     traced_symbols_.clear();
+    for (auto& registration : registrations_)
+        registration.traced = false;
 }
 
 void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)

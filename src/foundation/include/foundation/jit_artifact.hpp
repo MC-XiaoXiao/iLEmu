@@ -452,6 +452,10 @@ public:
     [[nodiscard]] std::shared_ptr<const BlockArtifact> find(
         const JitArtifactKey& key,
         JitArtifactRetention retention = JitArtifactRetention::Normal) const;
+    [[nodiscard]] bool has_persistent_native_cache() const noexcept
+    {
+        return native_persistent_cache_ != nullptr;
+    }
     void record_validation_success() const noexcept;
     void record_staged(const JitArtifactLookup& lookup) const noexcept;
     void record_native_imported(const JitArtifactLookup& lookup) const noexcept;
