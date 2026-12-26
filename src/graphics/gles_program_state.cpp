@@ -543,6 +543,8 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
     }
     if (value.sampler)
         object->refresh_sampled_units();
+    // Binary restoration can advance the program independently of this store.
+    uniform_revision_ = std::max(uniform_revision_, entries.revision);
     value.revision = entries.revision = ++uniform_revision_;
     if (!value.type) {
         value.value_count = value.values.size();

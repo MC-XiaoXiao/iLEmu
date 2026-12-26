@@ -541,7 +541,7 @@ namespace {
 
         bool execute_command(Command& command, bool assisted)
         {
-            bool retiring, blocked;
+            bool retiring, command_blocked, result_blocked;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
             ++frame_work.commands;
@@ -563,7 +563,8 @@ namespace {
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                                                         : commands_.front().sequence - 1U;
                 retiring = owners_retiring_ != 0;
-                blocked = std::exchange(credits_->command_capacity_blocked, false);
+                command_blocked = std::exchange(credits_->command_capacity_blocked, false);
+                result_blocked = credits_->result_capacity_blocked;
                 --credits_->count;
                 credits_->bytes -= command.bytes;
                 if (assisted) {
@@ -574,7 +575,7 @@ namespace {
             for (const auto& weak : command.wakes)
                 if (const auto wake = weak.lock())
                     wake->notify();
-            notify_completion(blocked || !command.wakes.empty());
+            notify_completion(command_blocked || result_blocked || !command.wakes.empty());
             return retiring;
         }
 

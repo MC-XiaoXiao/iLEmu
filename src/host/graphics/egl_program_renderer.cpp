@@ -327,7 +327,7 @@ namespace {
             bool allocated { };
 
             std::size_t upload(GLenum target, std::span<const std::byte> data,
-                std::size_t capacity, const Es3Functions& es3, bool& needs_error_check)
+                std::size_t capacity, const Es3Functions& es3)
             {
                 if (data.empty())
                     return 0;
@@ -335,13 +335,11 @@ namespace {
                 const bool map_range =
                     es3.MapBufferRange && es3.UnmapBuffer;
                 if (!map_range || data.size() > capacity) {
-                    needs_error_check = true;
                     glBufferData(target, size, data.data(), GL_STREAM_DRAW);
                     *this = { };
                     return 0;
                 }
                 if (!allocated || data.size() > capacity - cursor) {
-                    needs_error_check = true;
                     glBufferData(target, static_cast<GLsizeiptr>(capacity),
                         nullptr, GL_STREAM_DRAW);
                     allocated = true;
@@ -357,7 +355,6 @@ namespace {
                         return offset;
                     }
                 }
-                needs_error_check = true;
                 glBufferData(target, size, data.data(), GL_STREAM_DRAW);
                 *this = { };
                 return 0;
@@ -381,7 +378,6 @@ namespace {
             if (!ring.enabled || !bytes || bytes > ring.slice_size)
                 return std::nullopt;
             if (!ring.mapping) {
-                needs_error_check_ = true;
                 constexpr auto flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT |
                     GL_MAP_COHERENT_BIT_EXT;
                 const auto capacity = static_cast<GLsizeiptr>(ring.slice_size * ring.fences.size());
@@ -400,7 +396,6 @@ namespace {
                 fence = es3_.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                 if (!fence) {
                     ring.enabled = false;
-                    needs_error_check_ = true;
                     return std::nullopt;
                 }
                 ring.slice = (ring.slice + 1) % ring.fences.size();
@@ -410,7 +405,6 @@ namespace {
                         GL_SYNC_FLUSH_COMMANDS_BIT, GL_TIMEOUT_IGNORED);
                     if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
                         ring.enabled = false;
-                        needs_error_check_ = true;
                         return std::nullopt;
                     }
                     es3_.DeleteSync(previous);
@@ -897,13 +891,13 @@ namespace {
             if (!submit_draw(frame, target, program->second, draw, mode, state,
                     std::move(input)))
                 return false;
+            if (glGetError() != GL_NO_ERROR)
+                return false;
             target.write_generation = use_sequence_;
             target.dirty = true;
             if (use_sequence_ % 64 == 0 || targets_.size() > maximum_targets ||
                 texture_bytes_ > texture_budget)
                 trim_caches();
-            if (needs_error_check_ && glGetError() != GL_NO_ERROR)
-                return false;
             guard.success = true;
             gl_error_clean_ = draw.color_outputs.empty();
             return true;
@@ -993,9 +987,6 @@ namespace {
             if (target.published && !input && frame.pixels.empty())
                 return false;
             const bool restore_storage = target.published && !input;
-            needs_error_check_ = size_changed || stencil_changed || captured || restore_storage ||
-                !frame.pixels.empty() || !draw.color_outputs.empty() || draw.primary_slot ||
-                program.fetch_sampler >= 0 || use_sequence_ % 64 == 0;
             target.published = false;
             if (input) {
                 bind_texture(0, target.color);
@@ -1274,14 +1265,14 @@ namespace {
             } else {
                 bind_buffer(GL_ARRAY_BUFFER, attribute_buffer_);
                 attr_offset = attribute_ring_.upload(GL_ARRAY_BUFFER, packed,
-                    1024U * 1024U, es3_, needs_error_check_);
+                    1024U * 1024U, es3_);
                 if (fetch) {
                     // Fetch generates its own index data for each primitive.
                     index_ring_ = {};
                 } else if (!indices.empty()) {
                     bind_buffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer_);
                     index_offset = index_ring_.upload(GL_ELEMENT_ARRAY_BUFFER, indices,
-                        256U * 1024U, es3_, needs_error_check_);
+                        256U * 1024U, es3_);
                 }
             }
             const void* index_pointer = client ? indices.data()
@@ -1613,7 +1604,6 @@ namespace {
                 if (!buffer)
                     glGenBuffers(1, &buffer);
                 glBindBuffer(GL_UNIFORM_BUFFER, buffer);
-                needs_error_check_ = true;
                 glBufferData(GL_UNIFORM_BUFFER,
                     static_cast<GLsizeiptr>(block.data.size()),
                     block.data.data(), GL_STREAM_DRAW);
@@ -1664,7 +1654,6 @@ namespace {
         bool gl_error_clean_ { };
         // Several backends can take turns on the same render FIFO.
         inline static thread_local EGLContext context_bound_ { EGL_NO_CONTEXT };
-        bool needs_error_check_ {};
         GLuint bound_framebuffer_ {};
         std::optional<GLuint> bound_array_buffer_, bound_element_buffer_;
         std::array<std::optional<GlesResourceStore::Sampler>, units> sampler_params_ {};
@@ -1708,7 +1697,6 @@ namespace {
                 return false;
             auto& object = samplers_[unit];
             if (!object) {
-                needs_error_check_ = true;
                 es3_.GenSamplers(1, &object);
                 if (!object)
                     return false;
@@ -1847,7 +1835,6 @@ namespace {
             const bool created = !rows.texture;
             bound_framebuffer_ = 0; // Separate read and draw bindings below.
             if (created) {
-                needs_error_check_ = true;
                 glGenTextures(1, &rows.texture);
                 bind_texture(slot, rows.texture);
                 glTexImage2D(GL_TEXTURE_2D, 0, blit ? GL_RGBA8 : GL_RGBA, width, height, 0,
@@ -1948,7 +1935,6 @@ namespace {
             release_flip(victim->flipped);
             delete_texture(victim->object);
             *victim = { };
-            needs_error_check_ = true;
             glGenTextures(1, &victim->object);
             bind_texture(slot, victim->object);
             if (!EglAndroidProgramTarget::bind_image(image)) {
@@ -2047,7 +2033,6 @@ namespace {
                     host.sizes.clear();
                 }
                 if (!host.object) {
-                    needs_error_check_ = true;
                     glGenTextures(1, &host.object);
                 }
                 bind_texture(unit, host.object, false);
@@ -2075,7 +2060,6 @@ namespace {
                     }
                     if (!dirty)
                         continue;
-                    needs_error_check_ = true;
                     activate_texture(unit);
                     const auto face = target == GL_TEXTURE_CUBE_MAP
                                           ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
@@ -2168,9 +2152,7 @@ namespace {
                     bind_sampler(i, 0);
             for (auto stale = bound_texture_mask_ & ~new_mask; stale; stale &= stale - 1) {
                 const auto slot = static_cast<std::size_t>(std::countr_zero(stale));
-                const auto object = bound_textures_[slot];
-                if (object == destination.color || object == destination.flipped.texture)
-                    bind_texture(slot, 0);
+                bind_texture(slot, 0);
             }
             return true;
         }

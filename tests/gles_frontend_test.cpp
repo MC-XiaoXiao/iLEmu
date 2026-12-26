@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
 #include "graphics/program_target_cache.hpp"
+#include "graphics/gles_prepared_textures.hpp"
+#include "graphics/gles_frame_draw.hpp"
 #include "../src/host/graphics/egl_pending_samples.hpp"
 #include "../src/execution/native_a32/protocol.h"
 #ifdef GLES_TEST_EGL
@@ -27,6 +29,7 @@
 #include <bit>
 #include <cassert>
 #include <iostream>
+#include <semaphore>
 #include <sstream>
 
 using namespace ilemu;
@@ -482,6 +485,86 @@ static void check_bridge_replay(AddressSpace& memory, Output& output, Cpu& cpu)
     assert(!registry.register_calls(registry.registrations_.back(), 0, context));
 }
 
+static void check_sampler_binary()
+{
+    GlesProgramState programs;
+    const auto name = programs.create_program();
+    auto& program = *programs.program(name);
+    program.linked = true;
+    program.vertex_source = "void main(){gl_Position=vec4(0.);}";
+    program.fragment_source = "uniform sampler2D tex, layers[2]; void main(){}";
+    const auto reflect = [&] {
+        program.active_uniforms = { { "tex", 0x8b5e, 1 }, { "layers[0]", 0x8b5e, 2 } };
+        programs.initialize_uniforms(program);
+    };
+    reflect();
+    const auto upload = [&] {
+        using Scalar = GlesProgramState::Scalar;
+        assert(programs.set_uniform(name, 0, Scalar::Int, 1, 1, std::array { 3U }, false));
+        assert(programs.set_uniform(name, 1, Scalar::Int, 1, 1, std::array { 2U, 5U }, false));
+    };
+    upload();
+    const auto binary = program.binary();
+    GlesProgramState::BinaryState saved;
+    assert(program.load_binary(binary, saved));
+    reflect();
+    const auto defaults = program.uniforms;
+    assert(program.sampled_units()[0]);
+    program.restore_values(saved);
+    const auto restored = program.uniforms;
+    assert(restored.revision() > defaults.revision());
+    for (const auto& entry : restored)
+        assert(entry.second.revision == restored.revision());
+    upload();
+    assert(restored.begin() == program.uniforms.begin());
+    GlesProgramState::Program::SampledUnits expected {};
+    expected[2] = expected[3] = expected[5] = true;
+    assert(program.sampled_units() == expected);
+}
+
+static void check_native_snapshot_budget()
+{
+    constexpr std::size_t limit = 64U * 1024 * 1024;
+    constexpr std::array names { 7U, 7U };
+    GlesResourceStore resources;
+    resources.ensure_texture(7);
+    const auto renderer = shared_gles_renderer();
+    auto owner = std::make_shared<GlesRendererOwner>(renderer, 7);
+    assert(owner->activate());
+    auto& level = resources.texture(7)->levels[0];
+    level = { 4096, 4096, gles_abi::rgba, std::vector<unsigned>(4096 * 4096), {}, 1 };
+    const auto surface = resources.ensure_texture_render_target(
+        7, 0, renderer, owner, 7, 1ULL << 32, false);
+    assert(surface);
+    constexpr auto native = GlesResourceStore::TextureSnapshot::NativeImages;
+    assert(resources.texture_snapshot_bytes(names, 2 * limit, native) > limit);
+    static_cast<void>(surface->mark_gpu_write());
+    const auto bytes = resources.texture_snapshot_bytes(names, limit, native);
+    assert(bytes < 4096 && resources.texture_snapshot_bytes(names, 2 * limit) == bytes + limit);
+    const auto snapshot = resources.snapshot_textures(names, native);
+    const auto& frozen = snapshot.texture(7)->levels.at(0);
+    assert(frozen.host_surface == surface && frozen.pixels().empty());
+    assert(level.pixels().size_bytes() == limit);
+
+    GlesProgramDraw draw;
+    draw.textures[0] = 7;
+    draw.resident_sample_targets[0] = { 7, 1 };
+    SurfaceStore surfaces;
+    GlesRasterState raster;
+    raster.resources = &resources;
+    raster.texture_units[0].enabled = true;
+    raster.texture_units[0].texture = 7;
+    std::size_t charged {};
+    const auto frame = GlesFrameDraw::prepare({ 1, 1, 0, { 0U } }, { 7, 2 },
+        std::vector<GlesRasterVertex>(3), gles_abi::triangles, raster, surfaces, charged, false);
+    assert(frame && charged < limit);
+
+    const GlesPreparedTextures prepared(resources, names, surfaces, &draw);
+    assert(!prepared.needs_capture() && prepared.resources().texture(7)->levels.empty());
+    assert(GlesPreparedTextures::payload_bytes(resources, names, limit, &draw) ==
+        prepared.resources().texture_snapshot_bytes(names, limit));
+}
+
 static void check_draw_snapshots()
 {
     GlesResourceStore resources;
@@ -523,8 +606,8 @@ static void check_draw_snapshots()
     assert(mode(0xff000000, true) == HostCompositeMode::PremultipliedSourceOver);
     surface->replace_cpu_region({ 1, 0, 1, 1 }, std::array { 0x80000000U });
     assert(mode(0xff000000) == HostCompositeMode::PremultipliedSourceOver);
-    surface->replace_cpu(std::array { 0xff000000U, 0xffffffffU });
-    assert(surface->opaque_alpha());
+    surface->replace_cpu_region({ 1, 0, 1, 1 }, std::array { 0xffffffffU });
+    assert(surface->opaque_alpha() && surface->opaque_alpha());
     static_cast<void>(surface->mark_gpu_write());
     assert(!surface->opaque_alpha());
 }
@@ -548,8 +631,30 @@ static void check_worker_credits()
     const auto generation = gles_completion_generation();
     payload.reset();
     assert(gles_completion_generation() != generation && wakes == 1);
-    set_gles_completion_wake({});
     assert(gles_host_preparation_capacity(limit));
+
+    // Keep one completed result unreaped and hold the last command until
+    // the producer has failed admission solely on result credit.
+    auto retained = enqueue_gles_host_work(limit / 2, [](DisplayFrame&) { return true; });
+    std::binary_semaphore started(0), finish(0);
+    auto pending = enqueue_gles_host_work(limit / 2, [&](DisplayFrame&) {
+        started.release();
+        finish.acquire();
+        return true;
+    });
+    assert(retained && pending && started.try_acquire_for(std::chrono::seconds(5)));
+    assert(retained->succeeded() && gles_host_work_capacity(0, limit));
+    assert(!gles_host_work_capacity(1));
+    const auto prior = wakes.load();
+    finish.release();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (wakes == prior)
+        assert(std::chrono::steady_clock::now() < until);
+    assert(pending->succeeded());
+    retained.reset();
+    assert(wakes == prior + 2); // Only retirement clears the blocked flag.
+    pending.reset();
+    set_gles_completion_wake({});
 
     auto result = enqueue_gles_host_work(limit, [](DisplayFrame&) { return true; });
     assert(result && !gles_host_work_capacity(1));
@@ -1994,6 +2099,21 @@ static void check_egl_ping_pong()
     draw.samplers[0].reset();
     const GlesRenderTargetKey partial { 7, 23 };
     assert(renderer->draw(initial, partial, draw, gl::triangles, raster));
+    // Both destinations already have storage, so allocation cannot mask a
+    // stale unit-zero binding by binding a different texture.
+    assert(renderer->draw({ 2, 2, 0, {} }, a, draw, gl::triangles, raster));
+    draw.textures[0] = 0;
+    assert(renderer->draw({ 2, 2, 0, {} }, partial, draw, gl::triangles, raster));
+    DisplayFrame unbound;
+    assert(renderer->readback(unbound, partial));
+    assert(unbound.pixels == std::vector<unsigned>(4, 0xff000000U));
+    draw.textures[0] = name;
+    assert(renderer->draw(initial, partial, draw, gl::triangles, raster));
+    const auto front_face = raster.front_face;
+    raster.front_face = 0xffffffffU;
+    assert(!renderer->draw({ 2, 2, 0, {} }, partial, draw, gl::triangles, raster));
+    raster.front_face = front_face;
+    assert(renderer->draw(initial, partial, draw, gl::triangles, raster));
     // Stale CPU pixels must never be uploaded by either subsequent pass.
     texture.levels[0] = { 2, 2, gl::rgba, { 0, 0, 0, 0 }, {}, 2 };
     draw.resident_sample_targets[0] = a;
@@ -2058,10 +2178,12 @@ int main(int argc, char** argv)
     check_egl_ping_pong();
     configure_gles_program_renderer_factory(create_egl_program_renderer);
 #endif
+    check_sampler_binary();
     check_draw_snapshots();
     check_worker_credits();
     enable_jit_gles_worker();
     check_worker_credits();
+    check_native_snapshot_budget();
     namespace gl = gles_abi;
     std::ostringstream log;
     Output output(log);

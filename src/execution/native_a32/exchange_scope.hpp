@@ -65,20 +65,21 @@ public:
         if (const auto* scope = current())
             return scope->spawn_runner(spawn);
         cpu_set_t mask {};
+        bool has_mask;
         {
             std::lock_guard lock(helper_mutex_);
-            if (!has_helper_mask_)
-                return spawn();
+            has_mask = has_helper_mask_;
             mask = helper_mask_;
         }
         cpu_set_t saved {};
-        const bool had_saved = sched_getaffinity(0, sizeof(saved), &saved) == 0;
-        if (sched_setaffinity(0, sizeof(mask), &mask) != 0)
+        if (!has_mask || sched_getaffinity(0, sizeof(saved), &saved) != 0 ||
+            sched_setaffinity(0, sizeof(mask), &mask) != 0)
             return spawn();
-        const int result = spawn();
-        if (had_saved)
-            sched_setaffinity(0, sizeof(saved), &saved);
-        return result;
+        struct RestoreAffinity {
+            const cpu_set_t& saved;
+            ~RestoreAffinity() { sched_setaffinity(0, sizeof(saved), &saved); }
+        } restore { saved };
+        return spawn();
     }
 
     static void place_helper_runner(pid_t pid) noexcept

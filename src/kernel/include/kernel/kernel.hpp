@@ -1508,6 +1508,7 @@ private:
     void reset_pthread_runtime();
     DarwinPthreadRuntime pthread_runtime_;
     bool workqueue_kevent_queued_ { };
+    bool workqueue_kevent_deferred_redrive_ { false };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
     std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;

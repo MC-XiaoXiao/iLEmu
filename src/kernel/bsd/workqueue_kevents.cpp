@@ -608,16 +608,21 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                     return false;
         }
     }
-    if (workqueue_kevent_queued_)
+    if (workqueue_kevent_queued_) {
+        workqueue_kevent_deferred_redrive_ = true;
         return true;
-    if (qos_probe.empty())
+    }
+    if (qos_probe.empty()) {
+        workqueue_kevent_deferred_redrive_ = false;
         return true;
+    }
     const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
     const auto ready = collect_ready_kevents(0U,
         darwin::kqueue::workqueue_descriptor, 0U, 0U,
         darwin::kqueue::WireFormat::QualityOfService, false, &qos_probe);
     if (!ready)
         return false;
+    workqueue_kevent_deferred_redrive_ = false;
     if (*ready == 0U) {
         // Reuse a clean negative observation. Rearm timed devices when
         // probing consumed an edge or a producer raced the scan.

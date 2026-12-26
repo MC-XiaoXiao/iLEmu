@@ -28,7 +28,7 @@ namespace {
 std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
     std::span<const std::uint32_t> names, std::size_t limit, const GlesProgramDraw* draw)
 {
-    auto bytes = source.texture_snapshot_bytes(names, limit);
+    std::size_t bytes = 0;
     const auto add = [&](std::size_t size, std::size_t count = 1) {
         if (count > (limit - bytes) / size)
             throw std::length_error {
@@ -42,8 +42,13 @@ std::size_t GlesPreparedTextures::payload_bytes(const GlesResourceStore& source,
             preceding.end())
             continue;
         const auto* texture = source.texture(names[i]);
-        if (!texture || resident(draw, names[i]))
+        if (!texture)
             continue;
+        if (resident(draw, names[i])) {
+            add(sizeof(*texture) + 4 * sizeof(void*));
+            continue;
+        }
+        bytes += source.texture_snapshot_bytes(names.subspan(i, 1), limit - bytes);
         for (const auto& [level, image] : texture->levels) {
             static_cast<void>(level);
             if (!image.host_surface)

@@ -53,17 +53,20 @@ std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
             return std::nullopt;
     // GLES2 does not expose internal-format queries. EXT_memory_object
     // texture storage uses optimal tiling, matching the Vulkan allocation.
-    GLint count;
+    GLint count {};
     glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
     // This renderer owns one Vulkan physical device, not a device group.
-    if (count != 1)
+    if (glGetError() != GL_NO_ERROR || count != 1)
         return std::nullopt;
     GlesProgramTarget::DeviceIdentity device;
     proc<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>("glGetUnsignedBytei_vEXT")(
         GL_DEVICE_UUID_EXT, 0, device.uuid.data());
     proc<PFNGLGETUNSIGNEDBYTEVEXTPROC>("glGetUnsignedBytevEXT")(
         GL_DRIVER_UUID_EXT, device.driver.data());
-    check("query program device UUID");
+    // Some ES2 drivers advertise FD import but reject the UUID queries.
+    // Without a verified device match only ordinary EGL draws are safe.
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
     return device;
 }
 EglFdProgramTarget::EglFdProgramTarget(

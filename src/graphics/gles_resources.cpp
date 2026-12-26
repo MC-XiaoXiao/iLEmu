@@ -986,9 +986,17 @@ bool GlesResourceStore::has_buffer(std::uint32_t name) const
     return buffers_.contains(name);
 }
 
+static bool omit_pixel_cache(const GlesResourceStore::TextureLevel& image,
+    GlesResourceStore::TextureSnapshot content)
+{
+    return content == GlesResourceStore::TextureSnapshot::NativeImages &&
+        !image.pixels().empty() && image.host_surface &&
+        image.host_surface->generations().gpu_newer();
+}
+
 std::size_t GlesResourceStore::texture_snapshot_bytes(
     std::span<const std::uint32_t> names, std::size_t limit,
-    TextureSnapshot /*content*/) const
+    TextureSnapshot content) const
 {
     std::size_t bytes = 0;
     const auto add = [&](std::size_t size, std::size_t count = 1) {
@@ -1009,15 +1017,15 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
             add(sizeof(image) + 4 * sizeof(void*));
             if (image.texels)
                 add(1, image.texels->size());
-            // A shared image also retains its CPU cache until retirement.
-            add(sizeof(std::uint32_t), image.pixels().size());
+            if (!omit_pixel_cache(image, content))
+                add(sizeof(std::uint32_t), image.pixels().size());
         }
     }
     return bytes;
 }
 
 GlesResourceStore GlesResourceStore::snapshot_textures(
-    std::span<const std::uint32_t> names, TextureSnapshot /*content*/) const
+    std::span<const std::uint32_t> names, TextureSnapshot content) const
 {
     GlesResourceStore snapshot;
     for (const auto name : names) {
@@ -1028,7 +1036,17 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
             continue;
         if (snapshot.frozen_count_ == snapshot.frozen_.size())
             throw std::length_error { "too many sampled GLES textures" };
-        snapshot.frozen_[snapshot.frozen_count_++] = found->second;
+        std::shared_ptr<Texture> native;
+        if (content == TextureSnapshot::NativeImages) {
+            for (const auto& [level, image] : found->second->levels) {
+                if (!omit_pixel_cache(image, content))
+                    continue;
+                if (!native)
+                    native = std::make_shared<Texture>(*found->second);
+                native->levels.at(level).drop_pixel_cache();
+            }
+        }
+        snapshot.frozen_[snapshot.frozen_count_++] = native ? std::move(native) : found->second;
         snapshot.next_texture_ = std::max(snapshot.next_texture_, name + 1U);
     }
     return snapshot;

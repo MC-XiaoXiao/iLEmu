@@ -633,6 +633,52 @@ static void check_poll_guards(CompatibilityKernel& kernel, Cpu& cpu)
     pthreads.prepare_exec();
 }
 
+static void check_queued_kevent_redrive(CompatibilityKernel& kernel, AddressSpace& memory)
+{
+    using namespace darwin::kqueue;
+    auto& runtime = kernel.pthread_runtime_;
+    assert(runtime.register_process({}) && runtime.open_workqueue(2, 4));
+    constexpr unsigned base = 0x30000000, stack = 0x10000;
+    assert(memory.map(base, 2 * stack, MemoryPermission::Read | MemoryPermission::Write));
+    // Occupy both default-class slots so A must wait in the workqueue.
+    for (unsigned i = 0; i < 2; ++i)
+        assert(runtime.add_worker({ .processor = i + 1,
+            .pthread_address = base + (i + 1) * stack, .stack_bottom = base + i * stack,
+            .priority = 1, .thread_class = 0x15 }));
+    std::vector<std::uint64_t> delivered;
+    kernel.set_thread_state_update_handler([&](auto, auto, auto, auto state) {
+        assert(state[5] == 1);
+        const auto event = KeventWireFormat(WireFormat::QualityOfService).read(memory, state[3]);
+        assert(event);
+        delivered.push_back(event->ident);
+        return true;
+    });
+    kernel.set_thread_wake_handler([](auto, auto) { return XnuThreadWakeResult { true }; });
+    kernel.set_thread_policy_handler([](auto, auto, auto, auto) { return true; });
+    auto& queue = kernel.kqueues_[workqueue_descriptor];
+    queue.push_back({ .ident = 1, .filter = filter_user, .flags = event_clear,
+        .qos = 0, .user_triggered = true });
+    queue.push_back({ .ident = 2, .filter = filter_user, .flags = event_clear, .qos = 0x200 });
+    assert(kernel.request_workqueue_kevents(nullptr) && kernel.workqueue_kevent_queued_);
+    queue.back().user_triggered = true;
+    assert(kernel.request_workqueue_kevents(nullptr) && kernel.workqueue_kevent_deferred_redrive_);
+    assert(!kernel.workqueue_kevent_redrive_ && delivered.empty());
+    runtime.park_worker(1);
+    assert(kernel.service_bsd_workqueue(nullptr));
+    assert(delivered == std::vector<std::uint64_t> { 1 });
+    assert(kernel.workqueue_kevent_redrive_ && !kernel.workqueue_kevent_deferred_redrive_);
+    runtime.park_worker(2);
+    assert(kernel.request_workqueue_kevents(nullptr));
+    assert((delivered == std::vector<std::uint64_t> { 1, 2 }));
+    kernel.set_thread_state_update_handler({});
+    kernel.set_thread_wake_handler({});
+    kernel.set_thread_policy_handler({});
+    kernel.kqueues_.erase(workqueue_descriptor);
+    kernel.reset_pthread_runtime();
+    assert(kernel.request_workqueue_kevents(nullptr));
+    assert(memory.unmap(base, 2 * stack));
+}
+
 static void check_socket_stamps(CompatibilityKernel& kernel, Cpu& cpu)
 {
     using namespace darwin::kqueue;
@@ -769,6 +815,7 @@ int main()
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr, Policy::PreferFirmware);
     check_poll_guards(*kernel, cpu);
+    check_queued_kevent_redrive(*kernel, *memory);
     check_socket_stamps(*kernel, cpu);
     check_handoff(*kernel);
     check_namespace_cache(*kernel);

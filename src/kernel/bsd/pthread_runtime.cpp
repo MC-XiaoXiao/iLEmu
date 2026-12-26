@@ -24,6 +24,7 @@
 #include <array>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -171,6 +172,8 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         return true;
     if (next_item->delivery == DarwinWorkqueueDelivery::Kevent) {
         workqueue_kevent_queued_ = false;
+        if (std::exchange(workqueue_kevent_deferred_redrive_, false))
+            note_workqueue_kevent_transition();
         workqueue_timer_snapshot_.reset();
     } else {
         note_workqueue_kevent_transition();
@@ -364,6 +367,7 @@ void CompatibilityKernel::reset_pthread_runtime()
     }
     pthread_runtime_.prepare_exec();
     workqueue_kevent_queued_ = false;
+    workqueue_kevent_deferred_redrive_ = false;
     workqueue_kevent_processors_.clear();
     note_workqueue_kevent_transition();
 }
@@ -894,8 +898,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, darwin::error::no_such_process);
                     return true;
                 }
-                if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
+                if (next_item->delivery == DarwinWorkqueueDelivery::Kevent) {
                     workqueue_kevent_queued_ = false;
+                    if (std::exchange(workqueue_kevent_deferred_redrive_, false))
+                        note_workqueue_kevent_transition();
+                }
                 const auto& registration = *pthread_runtime_.registration();
                 cpu.registers() = workqueue_thread_state(
                     registration, *worker, *next_item, true);

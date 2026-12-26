@@ -52,6 +52,11 @@ public:
                          : std::span<const std::uint32_t> { };
         }
         [[nodiscard]] std::uint32_t base_format() const;
+        void drop_pixel_cache()
+        {
+            argb_.reset();
+            argb_generation = 0;
+        }
         void set_pixels(std::vector<std::uint32_t> pixels)
         {
             texels.reset();
