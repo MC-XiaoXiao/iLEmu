@@ -76,8 +76,10 @@ namespace {
 void EglFdImportCache::destroy_entry(const Entry& entry)
 {
     const auto& gl = ext();
-    if (entry.texture)
+    if (entry.texture) {
         glDeleteTextures(1, &entry.texture);
+        ++texture_delete_generation_;
+    }
     if (entry.memory)
         gl.DeleteMemoryObjectsEXT(1, &entry.memory);
     if (entry.vk_to_gl_sem)
@@ -132,6 +134,8 @@ const EglFdImportCache::Entry& EglFdImportCache::acquire(
         const auto descriptor = input.surface()->descriptor();
         glTexParameteri(
             GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.TexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8_OES,
             static_cast<GLsizei>(descriptor.width),
             static_cast<GLsizei>(descriptor.height), entry.memory, 0);

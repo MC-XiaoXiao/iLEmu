@@ -28,10 +28,15 @@ public:
     [[nodiscard]] const Entry& acquire(const FdProgramTarget& input);
     void prune_dead();
     void clear();
+    [[nodiscard]] std::uint64_t texture_delete_generation() const noexcept
+    {
+        return texture_delete_generation_;
+    }
 
 private:
-    static void destroy_entry(const Entry& entry);
+    void destroy_entry(const Entry& entry);
     std::unordered_map<std::uint64_t, Entry> entries_;
+    std::uint64_t texture_delete_generation_ { };
 };
 
 class EglFdProgramTarget final : public EglProgramTarget {
