@@ -14,11 +14,15 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace ilemu {
 namespace {
@@ -87,6 +91,60 @@ namespace {
         std::span<const std::int16_t> coefficients)
     {
         bool saturated = false;
+        const auto* src_base = reinterpret_cast<const std::uint8_t*>(source.data());
+        auto* dst_ptr = output.data();
+#if defined(__SSE2__)
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i bias = _mm_set1_epi32(8192);
+        const __m128i max_byte = _mm_set1_epi32(255);
+        for (const auto& filter : filters) {
+            __m128i sums = bias;
+            const auto* px = src_base +
+                static_cast<std::size_t>(filter.first_pixel - first_pixel) *
+                    channels;
+            const auto* weights = coefficients.data() + filter.coefficient_index;
+            std::size_t tap = 0;
+            const std::size_t taps = filter.taps;
+            for (; tap + 2U <= taps; tap += 2U) {
+                std::uint32_t p0_word, p1_word;
+                std::memcpy(&p0_word, px, sizeof(p0_word));
+                std::memcpy(&p1_word, px + 4, sizeof(p1_word));
+                const __m128i p0 = _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                const __m128i p1 = _mm_cvtsi32_si128(static_cast<int>(p1_word));
+                // Interleave [r0,r1,g0,g1,b0,b1,a0,a1] as unsigned 8-bit then
+                // zero-extend to 8 signed 16-bit lanes for pmaddwd.
+                const __m128i px16 =
+                    _mm_unpacklo_epi8(_mm_unpacklo_epi8(p0, p1), zero);
+                std::int32_t w01;
+                std::memcpy(&w01, weights + tap, sizeof(w01));
+                const __m128i w16 = _mm_set1_epi32(w01);
+                sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+                px += 8;
+            }
+            if (tap < taps) {
+                std::uint32_t p0_word;
+                std::memcpy(&p0_word, px, sizeof(p0_word));
+                const __m128i p0 = _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                const __m128i px16 =
+                    _mm_unpacklo_epi16(_mm_unpacklo_epi8(p0, zero), zero);
+                const __m128i w16 = _mm_set1_epi32(
+                    static_cast<int>(static_cast<std::uint16_t>(weights[tap])));
+                sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+            }
+            const __m128i shifted = _mm_srai_epi32(sums, 14);
+            // Clamp signed 32-bit lanes to [0, 255] using SSE2 comparisons.
+            const __m128i non_neg =
+                _mm_and_si128(shifted, _mm_cmpgt_epi32(shifted, zero));
+            const __m128i above = _mm_cmpgt_epi32(non_neg, max_byte);
+            const __m128i clamped =
+                _mm_or_si128(_mm_and_si128(above, max_byte),
+                    _mm_andnot_si128(above, non_neg));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(shifted, clamped)) != 0xffff)
+                saturated = true;
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr), clamped);
+            dst_ptr += output_pixel_size;
+        }
+#else
         for (const auto& filter : filters) {
             // At most 256 signed 16-bit weights times unsigned 8-bit
             // samples, plus the guest's rounding bias, fit in int32_t.
@@ -98,22 +156,24 @@ namespace {
                 coefficients.subspan(filter.coefficient_index, filter.taps)) {
                 for (std::size_t channel = 0; channel < channels; ++channel) {
                     sums[channel] +=
-                        weight * std::to_integer<std::int32_t>(
-                                     source[source_offset + channel]);
+                        weight * static_cast<std::int32_t>(
+                                     src_base[source_offset + channel]);
                 }
                 source_offset += channels;
             }
             for (std::size_t channel = 0; channel < channels; ++channel) {
                 const auto shifted = sums[channel] >> 14U;
-                const auto clamped = std::clamp(shifted, 0, 255);
-                saturated |= shifted != clamped;
+                const auto clamped = static_cast<std::uint32_t>(
+                    std::clamp(shifted, 0, 255));
+                saturated |= shifted != static_cast<std::int32_t>(clamped);
                 // This horizontal pass stores each byte in a 32-bit
                 // intermediate lane for the subsequent vertical filter.
-                output[channel * sizeof(std::uint32_t)] =
-                    static_cast<std::byte>(clamped);
+                std::memcpy(dst_ptr + channel * sizeof(std::uint32_t),
+                    &clamped, sizeof(clamped));
             }
-            output = output.subspan(output_pixel_size);
+            dst_ptr += output_pixel_size;
         }
+#endif
         return saturated;
     }
 
@@ -238,7 +298,10 @@ namespace {
         if (source_size <= 0 ||
             source_size > static_cast<std::int64_t>(maximum_buffer_size / rows))
             return false;
-        std::vector<std::byte> output(rows * row_bytes);
+        thread_local std::vector<std::byte> output;
+        const auto total_output_bytes = rows * row_bytes;
+        if (output.size() < total_output_bytes)
+            output.resize(total_output_bytes);
         std::vector<AddressSpace::CopyInOperation> writes;
         writes.reserve(rows + 1U);
 

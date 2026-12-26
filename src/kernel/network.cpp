@@ -1376,17 +1376,23 @@ void CompatibilityKernel::synchronize_interface_routes(
 bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
     std::uint64_t* read_generation) const
 {
-    if (const auto stream = fsevent_descriptors_.find(fd);
-        stream != fsevent_descriptors_.end())
-        return stream->second->state().pending != 0;
-    if (const auto policy = network_policy_descriptors_.find(fd);
-        policy != network_policy_descriptors_.end())
-        return policy->second->readable();
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        return control->second->statistics &&
-            control->second->statistics->pending_bytes() != 0;
+    if (!fsevent_descriptors_.empty()) {
+        if (const auto stream = fsevent_descriptors_.find(fd);
+            stream != fsevent_descriptors_.end())
+            return stream->second->state().pending != 0;
+    }
+    if (!network_policy_descriptors_.empty()) {
+        if (const auto policy = network_policy_descriptors_.find(fd);
+            policy != network_policy_descriptors_.end())
+            return policy->second->readable();
+    }
+    if (!kernel_control_endpoints_.empty()) {
+        if (const auto control = kernel_control_endpoints_.find(fd);
+            control != kernel_control_endpoints_.end()) {
+            std::lock_guard lock { control->second->mutex };
+            return control->second->statistics &&
+                control->second->statistics->pending_bytes() != 0;
+        }
     }
     const auto descriptor = virtual_descriptors_.find(fd);
     if (descriptor != virtual_descriptors_.end() &&
@@ -1394,9 +1400,9 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
         return shared_state_->sensors && shared_state_->compass.pending_bytes(
             *shared_state_->sensors, shared_state_->clock.now()) != 0;
     }
-    if (file_descriptors_.contains(fd))
+    if (!file_descriptors_.empty() && file_descriptors_.contains(fd))
         return true;
-    if (bpf_descriptor_readable(fd, read_generation))
+    if (!bpf_descriptors_.empty() && bpf_descriptor_readable(fd, read_generation))
         return true;
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == "random") {
@@ -1404,15 +1410,17 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
         // RAND_poll probes them with select(2) before issuing read(2).
         return true;
     }
-    if (const auto event_stream = wifi_driver_event_streams_.find(fd);
-        event_stream != wifi_driver_event_streams_.end() &&
-        event_stream->second) {
-        std::lock_guard lock { shared_state_->socket_mutex };
-        if (!event_stream->second->readable())
-            return false;
-        if (read_generation)
-            *read_generation = event_stream->second->read_generation();
-        return true;
+    if (!wifi_driver_event_streams_.empty()) {
+        if (const auto event_stream = wifi_driver_event_streams_.find(fd);
+            event_stream != wifi_driver_event_streams_.end() &&
+            event_stream->second) {
+            std::lock_guard lock { shared_state_->socket_mutex };
+            if (!event_stream->second->readable())
+                return false;
+            if (read_generation)
+                *read_generation = event_stream->second->read_generation();
+            return true;
+        }
     }
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::baseband_device::descriptor_kind) {
@@ -1429,15 +1437,19 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
     }
     // These backends own the descriptor's complete receive state. A negative
     // result cannot become ready through a different descriptor kind below.
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
-        return host->second->readable() || socket_defunct(fd);
-    if (const auto udp = virtual_udp_sockets_.find(fd);
-        udp != virtual_udp_sockets_.end())
-        return udp->second->readable(read_generation) || socket_defunct(fd);
+    if (!host_sockets_.empty()) {
+        if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
+            return host->second->readable() || socket_defunct(fd);
+    }
+    if (!virtual_udp_sockets_.empty()) {
+        if (const auto udp = virtual_udp_sockets_.find(fd);
+            udp != virtual_udp_sockets_.end())
+            return udp->second->readable(read_generation) || socket_defunct(fd);
+    }
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (socket_defunct(fd))
         return true;
-    if (socket_listening(fd)) {
+    if (socket_listening(fd) && !unix_listener_states_.empty()) {
         if (const auto listener = unix_listener_states_.find(fd);
             listener != unix_listener_states_.end()) {
             std::lock_guard socket_lock { shared_state_->socket_mutex };
@@ -1446,17 +1458,19 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
             }
         }
     }
-    if (const auto endpoint = socket_pair_endpoints_.find(fd);
-        endpoint != socket_pair_endpoints_.end()) {
-        std::lock_guard socket_lock { shared_state_->socket_mutex };
-        return endpoint->second.description &&
-               (!endpoint->second.receive_queue().bytes.empty() ||
-                   !endpoint->second.local_read_open() ||
-                   !endpoint->second.peer_write_open());
+    if (!socket_pair_endpoints_.empty()) {
+        if (const auto endpoint = socket_pair_endpoints_.find(fd);
+            endpoint != socket_pair_endpoints_.end()) {
+            std::lock_guard socket_lock { shared_state_->socket_mutex };
+            return endpoint->second.description &&
+                   (!endpoint->second.receive_queue().bytes.empty() ||
+                       !endpoint->second.local_read_open() ||
+                       !endpoint->second.peer_write_open());
+        }
     }
-    if (system_event_available(fd))
+    if (!system_event_filters_.empty() && system_event_available(fd))
         return true;
-    if (route_message_available(fd))
+    if (!route_socket_states_.empty() && route_message_available(fd))
         return true;
     const auto queue = kqueues_.find(fd);
     if (queue == kqueues_.end())
@@ -1772,21 +1786,16 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     return required(required, queue_fd, false);
 }
 
-std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
-    const KeventRegistration& registration, MachMessageQos* message_qos) const
+std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name_locked(
+    const KeventRegistration& registration,
+    xnu::ipc::MachNamespaceTable::TaskLookup task_lookup,
+    std::uint64_t mach_topology, MachMessageQos* message_qos) const
 {
     using xnu::ipc::Right;
 
-    // Check the previously resolved object before taking the IPC lock. Rights
-    // and port-set topology changes invalidate the corresponding observation.
-    if (mach_kevent_observation_current(registration))
-        return std::nullopt;
-
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
-    const auto* entry =
-        shared_state_->mach_namespaces.lookup_ptr(process_.pid, name);
+    const auto* entry = task_lookup.lookup_ptr(name);
     if (!entry)
         return std::nullopt;
 
@@ -1797,7 +1806,8 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
         registration.empty_mach_queue_object = entry->object;
         registration.empty_mach_queue_pid = process_.pid;
         registration.empty_mach_queue_generation =
-            shared_state_->mach_receive_generation_snapshot(entry->object);
+            shared_state_->mach_queue_generation.snapshot_with_topology(
+                entry->object, mach_topology);
         return std::nullopt;
     };
     const auto queue_has_message = [&](std::uint32_t object) {
@@ -1820,11 +1830,8 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
         for (const auto member_object : preposts->second) {
             if (!queue_has_message(member_object))
                 continue;
-            if (const auto member_name =
-                    shared_state_->mach_namespaces.name_for(
-                        process_.pid, member_object)) {
+            if (const auto member_name = task_lookup.name_for(member_object))
                 return member_name;
-            }
         }
         return remember_empty();
     }
@@ -1833,6 +1840,23 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
         return name;
     }
     return remember_empty();
+}
+
+std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
+    const KeventRegistration& registration, MachMessageQos* message_qos) const
+{
+    // Check the previously resolved object before taking the IPC lock. Rights
+    // and port-set topology changes invalidate the corresponding observation.
+    if (mach_kevent_observation_current(registration))
+        return std::nullopt;
+
+    std::lock_guard mach_lock { shared_state_->mach_mutex };
+    const auto task_lookup =
+        shared_state_->mach_namespaces.task_lookup(process_.pid);
+    const auto mach_topology =
+        shared_state_->mach_queue_generation.topology_snapshot();
+    return ready_mach_kevent_name_locked(
+        registration, task_lookup, mach_topology, message_qos);
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
@@ -1940,8 +1964,37 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     if (queue == kqueues_.end())
         return std::nullopt;
     std::uint32_t written = 0;
+    std::unique_lock<std::mutex> mach_lock {
+        shared_state_->mach_mutex, std::defer_lock
+    };
+    xnu::ipc::MachNamespaceTable::TaskLookup mach_task_lookup { };
+    std::uint64_t mach_topology = 0;
+    const auto probe_mach = [&](const KeventRegistration& reg,
+                                MachMessageQos* qos = nullptr)
+        -> std::optional<std::uint32_t> {
+        if (!mach_lock.owns_lock()) {
+            if (mach_kevent_observation_current(reg))
+                return std::nullopt;
+            mach_lock.lock();
+            mach_task_lookup =
+                shared_state_->mach_namespaces.task_lookup(process_.pid);
+            mach_topology =
+                shared_state_->mach_queue_generation.topology_snapshot();
+        } else if (mach_kevent_observation_current_with_topology(
+                       reg, mach_topology)) {
+            return std::nullopt;
+        }
+        return ready_mach_kevent_name_locked(
+            reg, mach_task_lookup, mach_topology, qos);
+    };
+    const auto unlock_mach = [&]() {
+        if (mach_lock.owns_lock())
+            mach_lock.unlock();
+    };
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
+        if (registration->filter != darwin::kqueue::filter_mach_port)
+            unlock_mach();
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
         const auto qos_readiness =
@@ -1952,8 +2005,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             (registration->filter_flags &
                 darwin::mach_message::option_receive) != 0U;
         if (qos_readiness)
-            ready_mach_name =
-                ready_mach_kevent_name(*registration, &message_qos);
+            ready_mach_name = probe_mach(*registration, &message_qos);
         const auto bucket =
             (qos_probe || required_qos_bucket)
                 ? (ready_mach_name
@@ -1973,6 +2025,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
         }
         if (registration->deferred_delete && registration->enabled) {
+            unlock_mach();
             if (event_count == 0U) {
                 if (!qos_probe || qos_probe->record_ready(*qos_rank))
                     return 1U;
@@ -2008,12 +2061,24 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
             continue;
         }
+        if (registration->filter == darwin::kqueue::filter_mach_port) {
+            if (!qos_readiness)
+                ready_mach_name = probe_mach(*registration);
+            if (!ready_mach_name) {
+                registration->clear_delivered = false;
+                ++registration;
+                continue;
+            }
+            unlock_mach();
+        }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
         auto source_state =
-            kevent_source_state(*registration).value_or(KeventSourceState { });
+            registration->filter == darwin::kqueue::filter_mach_port
+                ? KeventSourceState { }
+                : kevent_source_state(*registration).value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
-        auto available = source_state.available;
+        auto available = ready_mach_name ? *ready_mach_name : source_state.available;
         auto result_flags = source_state.result_flags;
         std::optional<std::uint32_t> terminal_listener_pending;
         const auto descriptor = static_cast<std::uint32_t>(registration->ident);
@@ -2032,12 +2097,6 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 terminal_listener_pending = static_cast<std::uint32_t>(
                     listener->second->pending_endpoints.size());
             }
-        }
-        if (registration->filter == darwin::kqueue::filter_mach_port) {
-            if (!qos_readiness)
-                ready_mach_name = ready_mach_kevent_name(*registration);
-            if (ready_mach_name)
-                available = *ready_mach_name;
         }
         const auto ready =
             registration->filter == darwin::kqueue::filter_read
@@ -2269,6 +2328,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
 
 void CompatibilityKernel::detach_kevents_for_descriptor(std::uint32_t fd)
 {
+    workqueue_interest_cache_.reset();
     for (auto& [queue_fd, registrations] : kqueues_) {
         (void)queue_fd;
         std::erase_if(registrations, [fd](const auto& registration) {

@@ -928,7 +928,8 @@ private:
         std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared);
     void submit_program_draw(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayGeometry dimensions,
-        std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared);
+        std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared,
+        bool fused = false);
     void enter_graphics_call(
         UserlandHleCall& call, const UserlandHleRegistry::Handler& handler);
     template<class F>

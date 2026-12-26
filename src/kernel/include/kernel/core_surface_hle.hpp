@@ -151,6 +151,8 @@ private:
         std::uint32_t size, std::uint64_t mapping_lease_token);
     void update_mapping_references(AddressSpace& memory, std::uint32_t id,
         std::uint32_t base, std::uint32_t size, bool retain);
+    [[nodiscard]] std::uint32_t cached_property_key(UserlandHleCall& call,
+        surface_transport::Kind transport, std::size_t index);
     [[nodiscard]] Buffer* find(std::uint32_t client);
     void submit(Buffer& buffer, UserlandHleCall& call);
 
@@ -176,6 +178,7 @@ private:
     // Reuse only reserved ranges no longer mapped in this process.
     std::map<std::uint32_t, std::uint32_t> free_imported_mappings_;
     std::size_t unsupported_trace_count_ { };
+    std::array<std::array<std::uint32_t, 7>, 2> cached_property_keys_ { };
     std::optional<std::uint64_t> last_scanout_generation_;
     std::vector<std::uint32_t> last_scanout_pixels_;
     std::shared_ptr<DisplayState> display_;

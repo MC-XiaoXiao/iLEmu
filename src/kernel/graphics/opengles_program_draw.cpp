@@ -229,6 +229,12 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     }
     const DisplayGeometry dimensions { frame.width, frame.height };
     if (!program_renderer_->inputs_ready(prepared)) {
+        if (renderer_ && program_renderer_->can_fuse_inputs(
+                             prepared, *renderer_, binding.host_surface)) {
+            submit_program_draw(
+                call, binding, dimensions, std::move(prepared), true);
+            return;
+        }
         prepare_program_inputs(call, binding, dimensions, std::move(prepared));
         return;
     }
@@ -298,7 +304,7 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
 
 void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     const RenderTargetBinding& binding, DisplayGeometry dimensions,
-    std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared)
+    std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared, bool fused)
 {
     const auto release_admission = [&] {
         if (sync_lease_ && !sync_lease_->consumed &&
@@ -312,7 +318,9 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     }
     std::shared_ptr<GlesWorkResult> result;
     try {
-        result = program_renderer_->enqueue_draw(prepared);
+        result = fused ? program_renderer_->enqueue_fused_draw(
+                             prepared, renderer_, binding.host_surface)
+                       : program_renderer_->enqueue_draw(prepared);
     } catch (const std::bad_alloc&) {
         release_admission();
         set_gl_error(call, gles_abi::out_of_memory);
@@ -329,8 +337,10 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
                 return !program_renderer_ ||
                        program_renderer_->draw_capacity(prepared);
             },
-            [this, binding, dimensions, prepared](UserlandHleCall& resumed) {
-                submit_program_draw(resumed, binding, dimensions, prepared);
+            [this, binding, dimensions, prepared, fused](
+                UserlandHleCall& resumed) {
+                submit_program_draw(
+                    resumed, binding, dimensions, prepared, fused);
             });
         return;
     }

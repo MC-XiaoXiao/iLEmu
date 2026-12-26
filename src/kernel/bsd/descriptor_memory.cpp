@@ -791,19 +791,23 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
-                host_sockets_[allocated] = host->second;
+                auto copied = host->second;
+                host_sockets_[allocated] = std::move(copied);
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
-                virtual_udp_sockets_[allocated] = socket->second;
+                auto copied = socket->second;
+                virtual_udp_sockets_[allocated] = std::move(copied);
             }
             if (const auto socket = isolated_stream_sockets_.find(source);
                 socket != isolated_stream_sockets_.end()) {
-                isolated_stream_sockets_[allocated] = socket->second;
+                auto copied = socket->second;
+                isolated_stream_sockets_[allocated] = std::move(copied);
             }
             if (const auto control = kernel_control_endpoints_.find(source);
                 control != kernel_control_endpoints_.end()) {
-                kernel_control_endpoints_[allocated] = control->second;
+                auto copied = control->second;
+                kernel_control_endpoints_[allocated] = std::move(copied);
             }
             if (const auto flags = file_status_flags_.find(source);
                 flags != file_status_flags_.end()) {
@@ -811,7 +815,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto options = socket_options_.find(source);
                 options != socket_options_.end()) {
-                socket_options_[allocated] = options->second;
+                auto copied = options->second;
+                socket_options_[allocated] = std::move(copied);
             }
             if (const auto bound = bound_socket_names_.find(source);
                 bound != bound_socket_names_.end()) {
@@ -822,11 +827,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto endpoint = socket_pair_endpoints_.find(source);
                 endpoint != socket_pair_endpoints_.end()) {
-                socket_pair_endpoints_[allocated] = endpoint->second;
+                auto copied = endpoint->second;
+                socket_pair_endpoints_[allocated] = std::move(copied);
             }
             if (const auto listener = unix_listener_states_.find(source);
                 listener != unix_listener_states_.end()) {
-                unix_listener_states_[allocated] = listener->second;
+                auto copied = listener->second;
+                unix_listener_states_[allocated] = std::move(copied);
             }
             if (const auto filter = system_event_filters_.find(source);
                 filter != system_event_filters_.end()) {
@@ -846,11 +853,14 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto policy = network_policy_descriptors_.find(source);
                 policy != network_policy_descriptors_.end()) {
-                network_policy_descriptors_[allocated] = policy->second;
+                auto copied = policy->second;
+                network_policy_descriptors_[allocated] = std::move(copied);
             }
             if (const auto stream = fsevent_descriptors_.find(source);
-                stream != fsevent_descriptors_.end())
-                fsevent_descriptors_[allocated] = stream->second;
+                stream != fsevent_descriptors_.end()) {
+                auto copied = stream->second;
+                fsevent_descriptors_[allocated] = std::move(copied);
+            }
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[allocated] = nexus->second;
@@ -1040,19 +1050,23 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
-                host_sockets_[destination] = host->second;
+                auto copied = host->second;
+                host_sockets_[destination] = std::move(copied);
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
-                virtual_udp_sockets_[destination] = socket->second;
+                auto copied = socket->second;
+                virtual_udp_sockets_[destination] = std::move(copied);
             }
             if (const auto socket = isolated_stream_sockets_.find(source);
                 socket != isolated_stream_sockets_.end()) {
-                isolated_stream_sockets_[destination] = socket->second;
+                auto copied = socket->second;
+                isolated_stream_sockets_[destination] = std::move(copied);
             }
             if (const auto control = kernel_control_endpoints_.find(source);
                 control != kernel_control_endpoints_.end()) {
-                kernel_control_endpoints_[destination] = control->second;
+                auto copied = control->second;
+                kernel_control_endpoints_[destination] = std::move(copied);
             }
             if (const auto flags = file_status_flags_.find(source);
                 flags != file_status_flags_.end()) {
@@ -1060,7 +1074,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto options = socket_options_.find(source);
                 options != socket_options_.end()) {
-                socket_options_[destination] = options->second;
+                auto copied = options->second;
+                socket_options_[destination] = std::move(copied);
             }
             if (const auto bound = bound_socket_names_.find(source);
                 bound != bound_socket_names_.end()) {
@@ -1071,11 +1086,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto endpoint = socket_pair_endpoints_.find(source);
                 endpoint != socket_pair_endpoints_.end()) {
-                socket_pair_endpoints_[destination] = endpoint->second;
+                auto copied = endpoint->second;
+                socket_pair_endpoints_[destination] = std::move(copied);
             }
             if (const auto listener = unix_listener_states_.find(source);
                 listener != unix_listener_states_.end()) {
-                unix_listener_states_[destination] = listener->second;
+                auto copied = listener->second;
+                unix_listener_states_[destination] = std::move(copied);
             }
             if (const auto filter = system_event_filters_.find(source);
                 filter != system_event_filters_.end()) {
@@ -1095,24 +1112,28 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             if (const auto policy = network_policy_descriptors_.find(source);
                 policy != network_policy_descriptors_.end()) {
-                network_policy_descriptors_[destination] = policy->second;
+                auto copied = policy->second;
+                network_policy_descriptors_[destination] = std::move(copied);
             }
             if (const auto stream = fsevent_descriptors_.find(source);
-                stream != fsevent_descriptors_.end())
-                fsevent_descriptors_[destination] = stream->second;
+                stream != fsevent_descriptors_.end()) {
+                auto copied = stream->second;
+                fsevent_descriptors_[destination] = std::move(copied);
+            }
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[destination] = nexus->second;
             if (const auto event_stream =
                     wifi_driver_event_streams_.find(source);
                 event_stream != wifi_driver_event_streams_.end()) {
-                wifi_driver_event_streams_[destination] = event_stream->second;
+                auto copied = event_stream->second;
+                wifi_driver_event_streams_[destination] = std::move(copied);
             }
         } else {
-            duplicated_descriptors_[destination] =
-                duplicated_descriptors_.contains(source)
-                    ? duplicated_descriptors_.at(source)
-                    : source;
+            const auto original = duplicated_descriptors_.contains(source)
+                ? duplicated_descriptors_.at(source)
+                : source;
+            duplicated_descriptors_[destination] = original;
         }
         if (const auto reset = bluetooth_reset_open_descriptions_.find(source);
             reset != bluetooth_reset_open_descriptions_.end())

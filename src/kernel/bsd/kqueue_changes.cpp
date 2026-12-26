@@ -17,6 +17,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
     }
+    workqueue_interest_cache_.reset();
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;

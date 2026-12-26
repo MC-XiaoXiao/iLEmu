@@ -1287,6 +1287,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     // The process-private workqueue kqueue belongs to the old pthread
     // runtime and its knote udata points into the replaced address space.
     kqueues_.erase(darwin::kqueue::workqueue_descriptor);
+    workqueue_interest_cache_.reset();
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->clear_process(process_.pid));
     process_.waiting_for_events = false;
     const auto current_thread_port =
@@ -1417,6 +1418,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     local_device_timer_generation_ = 0;
     ++local_device_timer_state_generation_;
     ++host_poll_descriptor_generation_;
+    workqueue_interest_cache_.reset();
     shared_state_->note_local_device_timer_transition();
     shared_timer_deadline_snapshot_.reset();
     invalidate_event_poll();
@@ -2536,7 +2538,7 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
             // An active bucket or unresolved knote may have no reusable
             // negative probe. Preserve its sources and all sibling links.
             interest |= EventPollGate::Mach;
-            interest |= descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
+            interest |= workqueue_descriptor_interest_locked(objects);
             probe_after(std::chrono::milliseconds { 3 });
             if (const auto timer = workqueue_kevent_deadline())
                 next = std::min(next, *timer);
@@ -3262,11 +3264,41 @@ bool CompatibilityKernel::published_io_current_locked() const
 
 std::uint32_t CompatibilityKernel::socket_io_object_locked(std::uint32_t fd) const
 {
-    if (const auto pair = socket_pair_endpoints_.find(fd); pair != socket_pair_endpoints_.end())
-        return pair->second.io_object_id();
-    if (const auto options = socket_options_.find(fd); options != socket_options_.end())
-        return options->second->unix_io_object_id;
+    if (!socket_pair_endpoints_.empty()) {
+        if (const auto pair = socket_pair_endpoints_.find(fd);
+            pair != socket_pair_endpoints_.end())
+            return pair->second.io_object_id();
+    }
+    if (!socket_options_.empty()) {
+        if (const auto options = socket_options_.find(fd);
+            options != socket_options_.end())
+            return options->second->unix_io_object_id;
+    }
     return 0;
+}
+
+std::uint8_t CompatibilityKernel::workqueue_descriptor_interest_locked(
+    IoObjectGeneration::Mask& objects) const
+{
+    if (workqueue_interest_cache_ &&
+        workqueue_interest_cache_->descriptor_generation ==
+            host_poll_descriptor_generation_ &&
+        workqueue_interest_cache_->workqueue_generation ==
+            workqueue_observation_generation_) {
+        objects.merge(workqueue_interest_cache_->objects);
+        return workqueue_interest_cache_->interest;
+    }
+    IoObjectGeneration::Mask wq_objects;
+    const auto wq_interest =
+        descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, wq_objects);
+    workqueue_interest_cache_ = WorkqueueInterestCache {
+        host_poll_descriptor_generation_,
+        workqueue_observation_generation_,
+        wq_interest,
+        wq_objects,
+    };
+    objects.merge(wq_objects);
+    return wq_interest;
 }
 
 std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
@@ -3284,23 +3316,40 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
         pending.pop_back();
         const auto queue = kqueues_.find(current);
         if (queue == kqueues_.end()) {
-            if (const auto object = socket_io_object_locked(current)) {
-                IoObjectGeneration::add_dependency(objects, object);
-                // A pre-connect alias shares terminal state, but not the pair.
+            std::uint32_t pair_object = 0;
+            if (!socket_pair_endpoints_.empty()) {
+                if (const auto pair = socket_pair_endpoints_.find(current);
+                    pair != socket_pair_endpoints_.end())
+                    pair_object = pair->second.io_object_id();
+            }
+            std::uint32_t unix_object = 0;
+            if (!socket_options_.empty()) {
                 if (const auto options = socket_options_.find(current);
-                    options != socket_options_.end() && options->second->unix_io_object_id &&
-                    options->second->unix_io_object_id != object)
-                    IoObjectGeneration::add_dependency(objects, options->second->unix_io_object_id);
-            } else if (fsevent_descriptors_.contains(current))
+                    options != socket_options_.end())
+                    unix_object = options->second->unix_io_object_id;
+            }
+            if (pair_object || unix_object) {
+                if (pair_object)
+                    IoObjectGeneration::add_dependency(objects, pair_object);
+                // A pre-connect alias shares terminal state, but not the pair.
+                if (unix_object && unix_object != pair_object)
+                    IoObjectGeneration::add_dependency(objects, unix_object);
+            } else if (!fsevent_descriptors_.empty() &&
+                       fsevent_descriptors_.contains(current)) {
                 interest |= EventPollGate::Fsevents;
-            else if (const auto dup = duplicated_descriptors_.find(current);
-                     dup != duplicated_descriptors_.end()) {
-                if (!visited)
-                    visited.emplace();
-                if (visited->try_emplace(current, true).second)
-                    pending.push_back(dup->second);
-            } else
+            } else if (!duplicated_descriptors_.empty()) {
+                if (const auto dup = duplicated_descriptors_.find(current);
+                    dup != duplicated_descriptors_.end()) {
+                    if (!visited)
+                        visited.emplace();
+                    if (visited->try_emplace(current, true).second)
+                        pending.push_back(dup->second);
+                } else {
+                    interest |= EventPollGate::Io;
+                }
+            } else {
                 interest |= EventPollGate::Io;
+            }
             continue;
         }
         if (visited || current != fd) {
@@ -3321,7 +3370,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
                 pending.push_back(ident);
                 break;
             case filter_vnode:
-                if (fsevent_descriptors_.contains(ident))
+                if (!fsevent_descriptors_.empty() &&
+                    fsevent_descriptors_.contains(ident))
                     interest |= EventPollGate::Fsevents;
                 else if (event.vnode_watch && event.vnode_watch->io_object_id())
                     IoObjectGeneration::add_dependency(objects, event.vnode_watch->io_object_id());
@@ -5318,6 +5368,7 @@ void CompatibilityKernel::inherit_process_state(
     // KEVENT_FLAG_WORKQ selects process-private state, not an inheritable
     // descriptor. The child builds its own queue on first registration.
     kqueues_.erase(darwin::kqueue::workqueue_descriptor);
+    workqueue_interest_cache_.reset();
     // Descriptors with FD_CLOFORK close in the child. Other guarded
     // descriptors inherit their guard along with the descriptor.
     descriptor_guards_ = parent.descriptor_guards_;
@@ -5968,7 +6019,9 @@ void CompatibilityKernel::copy_kqueue_descriptor_state(
     for (unsigned depth = 0; depth < 256U; ++depth) {
         if (const auto queue = kqueues_.find(source);
             queue != kqueues_.end()) {
-            kqueues_[destination] = queue->second;
+            auto copied = queue->second;
+            kqueues_[destination] = std::move(copied);
+            workqueue_interest_cache_.reset();
             if (poll_gate_.attached())
                 note_local_io_event_transition_locked(true);
             return;

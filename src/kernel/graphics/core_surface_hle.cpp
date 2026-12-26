@@ -175,6 +175,7 @@ void CoreSurfaceHle::reset()
     surface_mappings_.clear();
     deferred_mapping_releases_.clear();
     free_imported_mappings_.clear();
+    cached_property_keys_ = { };
     unsupported_trace_count_ = 0;
     discard_default_scanout();
     last_scanout_publication_ = 0;
@@ -196,6 +197,7 @@ void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
     surface_mappings_ = parent.surface_mappings_;
     deferred_mapping_releases_ = parent.deferred_mapping_releases_;
     free_imported_mappings_ = parent.free_imported_mappings_;
+    cached_property_keys_ = { };
     discard_default_scanout();
     last_scanout_publication_ = parent.last_scanout_publication_;
     last_scanout_gpu_generation_ = parent.last_scanout_gpu_generation_;
@@ -239,6 +241,23 @@ void CoreSurfaceHle::set_surface_port_handlers(
     lookup_surface_port_ = std::move(lookup);
 }
 
+std::uint32_t CoreSurfaceHle::cached_property_key(UserlandHleCall& call,
+    surface_transport::Kind transport, std::size_t index)
+{
+    const auto transport_index =
+        transport == surface_transport::Kind::CoreSurfaceClientBuffer ? 0U : 1U;
+    if (index < cached_property_keys_[transport_index].size()) {
+        if (const auto cached = cached_property_keys_[transport_index][index];
+            cached != 0U)
+            return cached;
+    }
+    const auto& profile = surface_transport::for_kind(transport);
+    const auto key = property_key(call, profile.create_property_symbols[index]);
+    if (key != 0U && index < cached_property_keys_[transport_index].size())
+        cached_property_keys_[transport_index][index] = key;
+    return key;
+}
+
 CoreSurfaceHle::Buffer* CoreSurfaceHle::find(std::uint32_t client)
 {
     const auto found = buffers_.find(client);
@@ -271,7 +290,7 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
             decltype(request->properties) keys {};
             const auto& profile = surface_transport::for_kind(transport);
             for (std::size_t i = 0; i < keys.size(); ++i)
-                keys[i] = property_key(call, profile.create_property_symbols[i]);
+                keys[i] = cached_property_key(call, transport, i);
             static constexpr std::uint8_t code[] {
 #include "surface_properties.inc"
             };
@@ -318,8 +337,8 @@ void CoreSurfaceHle::read_next_create_property(
         }
         return;
     }
-    const auto key = property_key(call,
-        profile.create_property_symbols[request->property_index]);
+    const auto key = cached_property_key(
+        call, request->transport, request->property_index);
     if (key == 0) {
         ++request->property_index;
         read_next_create_property(call, request);
