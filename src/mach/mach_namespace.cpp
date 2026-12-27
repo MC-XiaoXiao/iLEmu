@@ -177,12 +177,14 @@ bool MachNamespaceTable::install(TaskId task, MachName name, MachObject object,
         if (existing->second.object != object)
             return false;
         if (type & ~existing->second.type)
-            ++space.generation;
+            space.note_topology_change();
+        else
+            ++space.value_generation;
         add_types(existing->second, type, user_references, true);
         add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
         return true;
     }
-    ++space.generation;
+    space.note_topology_change();
     space.entries.emplace(name, make_entry(object, type, user_references));
     index_name(space, object, name);
     return true;
@@ -203,7 +205,7 @@ std::optional<MachName> MachNamespaceTable::allocate(
         }
         candidate += name_index_stride;
     }
-    ++space.generation;
+    space.note_topology_change();
     space.entries.emplace(candidate, make_entry(object, type, 1));
     index_name(space, object, candidate);
     if (candidate <= std::numeric_limits<MachName>::max() - name_index_stride) {
@@ -234,7 +236,9 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
                 if ((entry.type & type_mask(Right::SendOnce)) != 0U)
                     continue;
                 if (type & ~entry.type)
-                    ++space.generation;
+                    space.note_topology_change();
+                else
+                    ++space.value_generation;
                 add_types(entry, type, 1, true);
                 add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
                 return name;
@@ -245,7 +249,7 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
         space.entries.contains(preferred_name)) {
         return allocate(task, object, type);
     }
-    ++space.generation;
+    space.note_topology_change();
     space.entries.emplace(preferred_name, make_entry(object, type, 1));
     index_name(space, object, preferred_name);
     return preferred_name;
@@ -269,10 +273,14 @@ std::optional<NameEntry> MachNamespaceTable::lookup(
     const auto* space = find_space(task);
     if (!space)
         return std::nullopt;
+    auto& slot = space->lookup_cache[((name >> 8U) ^ name) & 63U];
+    if (slot.generation == space->value_generation && slot.name == name)
+        return slot.entry;
     const auto entry = space->entries.find(name);
     if (entry == space->entries.end())
         return std::nullopt;
-    return entry->second;
+    slot = { space->value_generation, name, entry->second };
+    return slot.entry;
 }
 
 std::optional<MachObject> MachNamespaceTable::resolve(
@@ -412,7 +420,7 @@ bool MachNamespaceTable::rename(
         return false;
     auto entry = old_entry->second;
     const auto object = entry.object;
-    ++space->second.generation;
+    space->second.note_topology_change();
     space->second.entries.erase(old_entry);
     space->second.entries.emplace(new_name, std::move(entry));
     unindex_name(space->second, object, old_name);
@@ -443,6 +451,7 @@ bool MachNamespaceTable::modify_references(
         if (references > maximum || amount > maximum - references) {
             return false;
         }
+        ++space->second.value_generation;
         references += amount;
         return true;
     }
@@ -451,8 +460,10 @@ bool MachNamespaceTable::modify_references(
     if (magnitude > references)
         return false;
     references -= static_cast<std::uint32_t>(magnitude);
+    if (references != 0 && magnitude)
+        ++space->second.value_generation;
     if (references == 0) {
-        ++space->second.generation;
+        space->second.note_topology_change();
         entry->second.type &= ~mask;
         if (entry->second.type == 0) {
             unindex_name(space->second, entry->second.object, name);
@@ -473,7 +484,7 @@ std::optional<NameEntry> MachNamespaceTable::destroy_name(
     const auto entry = space->second.entries.find(name);
     if (entry == space->second.entries.end())
         return std::nullopt;
-    ++space->second.generation;
+    space->second.note_topology_change();
     auto removed = entry->second;
     unindex_name(space->second, removed.object, name);
     space->second.entries.erase(entry);
@@ -507,7 +518,7 @@ std::vector<NamedEntry> MachNamespaceTable::mark_object_dead(MachObject object)
             const auto references =
                 static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
                     combined, 1, std::numeric_limits<std::uint32_t>::max()));
-            ++space.generation;
+            space.note_topology_change();
             entry.type &=
                 ~(type_mask(Right::Send) | type_mask(Right::SendOnce));
             entry.type |= type_mask(Right::DeadName);
@@ -541,7 +552,7 @@ bool MachNamespaceTable::remove_type(
         (entry->second.type & type) == 0) {
         return false;
     }
-    ++space->second.generation;
+    space->second.note_topology_change();
     entry->second.type &= ~type;
     for (std::size_t index = 0; index < right_count; ++index) {
         const auto right = static_cast<Right>(index);
@@ -578,11 +589,12 @@ bool MachNamespaceTable::deallocate(TaskId task, MachName name)
                                                         : Right::DeadName;
     auto& references = entry->second.user_references[right_index(released)];
     if (references > 1) {
+        ++space->second.value_generation;
         --references;
         return true;
     }
     references = 0;
-    ++space->second.generation;
+    space->second.note_topology_change();
     entry->second.type &= ~type_mask(released);
     if (entry->second.type == 0) {
         unindex_name(space->second, entry->second.object, name);

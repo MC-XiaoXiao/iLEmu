@@ -487,6 +487,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical, ProgramTargetLoad load) override;
+        void capture_program_samples(std::span<ProgramCapture> batch) override;
+        void capture_android_targets(std::span<ProgramCapture> batch,
+            bool inverted_vertical, ProgramTargetLoad load);
         bool publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation,
             int ready_fd, bool inverted_vertical);
@@ -687,6 +690,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
 
         struct Target {
+            std::uint64_t last_use_serial {};
             Image image;
             Image render_target_snapshot;
             Image stencil;
@@ -750,6 +754,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             if (!command_recording_ || recording_present_)
                 return;
+            target.last_use_serial = batch_sequence_;
             if (std::ranges::find(guest_snapshots_, &target,
                     &TargetSnapshot::target) == guest_snapshots_.end())
                 guest_snapshots_.push_back(TargetSnapshot::capture(target));
@@ -787,7 +792,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::uint64_t revision { };
             std::uint64_t last_used { };
             std::uint64_t last_upload_batch { };
-            std::uint64_t last_draw_batch { };
+            std::uint64_t last_use_serial { };
         };
 
         struct RetiredResources {
@@ -826,6 +831,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
         using Bindings = std::array<Binding, gles_abi::texture_unit_count + 1>;
         struct CommandSlot {
+            std::uint64_t serial {};
             VkCommandBuffer command { };
             std::shared_ptr<VulkanSubmissionFence> fence;
             VkSemaphore image_available { };
@@ -945,7 +951,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] PresentResult present_target(
             HostSurface& surface, std::chrono::nanoseconds nominal_period,
             DisplayOrientation orientation, std::uint8_t backlight,
-            std::unique_lock<std::mutex>& lock,
+            std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline,
             std::chrono::steady_clock::time_point* submitted_at);
         void create_panel_pass();
         void record_panel_draw(Target& target, std::uint32_t image_index,
@@ -984,7 +990,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkInstance instance_ { };
         bool native_program_target_ { };
 #if defined(__ANDROID__)
-        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_, sample_pool_;
+        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_;
+        // Allow the eight-entry immutable sample cache and a capture batch
+        // to coexist without evicting every full-resolution retired image.
+        ProgramTargetPool<VulkanProgramTargetAllocation, 12ULL * 1024U * 1024U> sample_pool_;
         PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ {};
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd_ {};
 #endif
@@ -1058,7 +1067,25 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             default_texture_cache_budget
         };
         std::uint64_t texture_use_sequence_ { };
-        std::uint64_t batch_sequence_ { 1 };
+        // All slots submit to one ordered queue. Discarded batches leave
+        // harmless gaps in the sequence.
+        std::uint64_t batch_sequence_ { 1 }, completed_serial_ {};
+        std::vector<std::pair<std::uint64_t, Image>> retired_images_;
+
+        void retire_texture(CachedTexture& texture)
+        {
+            if (texture.last_use_serial > completed_serial_)
+                retired_images_.emplace_back(texture.last_use_serial, std::move(texture.image));
+        }
+
+        void complete_slot(CommandSlot& slot)
+        {
+            slot.in_flight = false;
+            completed_serial_ = std::max(completed_serial_, slot.serial);
+            std::erase_if(retired_images_, [this](const auto& item) {
+                return item.first <= completed_serial_;
+            });
+        }
         Image white_image_;
         mutable std::uint64_t image_sequence_ {};
         VkDeviceSize atom_size_ { 1 };
@@ -2356,6 +2383,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             target_pool_bytes_ = 0;
             depth_targets_.clear();
             white_image_.reset();
+            retired_images_.clear();
             texture_cache_.clear();
             texture_cache_bytes_ = 0;
             if (color_image_pool_ != nullptr) {
@@ -2713,22 +2741,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             found->second.image.image != VK_NULL_HANDLE) {
             if (command_recording_)
                 submit_commands(false, PerfSubmitReason::ResourceLifetime);
-            if (recording_present_) {
-                // A resized staging surface can reuse its key. The guest
-                // batch was flushed before entering the reserved slot, so
-                // retire the old binding behind that submission without
-                // waiting on the entire guest ring after image acquisition.
+            if (found->second.last_use_serial <= completed_serial_) {
+                auto node = targets_.extract(found);
+                pool_target(std::move(node.mapped()));
+            } else {
+                // Retain the exact submission fence even if its slot rotates.
                 auto retired = std::make_shared<RetiredResources>();
                 retired->completion = last_submission_;
+                for (const auto& slot : command_slots_)
+                    if (slot.in_flight && slot.serial == found->second.last_use_serial)
+                        retired->completion = slot.fence;
                 retired->bytes = target_allocation_size(found->second);
                 retired_resources_.push_back(retired);
                 retired->targets.insert(targets_.extract(found));
                 retired->detached = true;
-            } else {
-                wait_for_all_slots();
-                auto retired = std::move(found->second);
-                targets_.erase(found);
-                pool_target(std::move(retired));
             }
         } else if (found != targets_.end()) {
             targets_.erase(found);
@@ -2743,6 +2769,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         collect_retired_resources();
         if (auto pooled = take_pooled_target(width, height)) {
             pooled->incarnation = incarnation;
+            pooled->last_use_serial = 0;
             pooled->revision = 1;
             pooled->solid_color.reset();
             pooled->cpu_generation = 0;
@@ -3205,7 +3232,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(slot.fence->wait(fence_timeout_nanoseconds), "vkWaitForFences");
         else
             require_success(status, "vkGetFenceStatus");
-        slot.in_flight = false;
+        complete_slot(slot);
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
 #endif
@@ -3220,7 +3247,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (wait_result == VK_NOT_READY)
             return false;
         require_success(wait_result, "vkGetFenceStatus");
-        slot.in_flight = false;
+        complete_slot(slot);
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
 #endif
@@ -3302,6 +3329,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         guest_snapshots_.clear();
         command_recording_ = false;
+        submitted.serial = batch_sequence_;
         submitted.in_flight = true;
         last_submission_ = submitted.fence;
         submitted.vertex.dirty_end = submitted.uniform.dirty_end = submitted.staging.dirty_end = 0;
@@ -3842,6 +3870,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
         const auto found = targets_.find(target);
+        if (snapshot && snapshot->needs_full_readback &&
+            (found == targets_.end() || !found->second.valid))
+            return false;
         const auto stale_cpu_cache = snapshot &&
             (snapshot->cpu_generation < snapshot->gpu_generation ||
                 (found != targets_.end() &&
@@ -3873,7 +3904,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // still lag and dirty is empty, materialize the complete image.
             const auto full_damage = HostRectangle {
                 0, 0, surface.image.width, surface.image.height };
-            const auto damage = snapshot && surface.direct_read_since_cache
+            const auto damage = snapshot && (surface.direct_read_since_cache || snapshot->needs_full_readback)
                                     ? full_damage
                                     : surface.dirty.value_or(full_damage);
             if (readback_damage != nullptr)
@@ -4371,7 +4402,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     HostGraphicsDevice::PresentResult VulkanGlesRenderer::present_target(
         HostSurface& surface, std::chrono::nanoseconds nominal_period,
         DisplayOrientation orientation, std::uint8_t backlight,
-        std::unique_lock<std::mutex>& lock,
+        std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline,
         std::chrono::steady_clock::time_point* submitted_at)
     {
         // A failed guest flush has already discarded its recording. No
@@ -4396,11 +4427,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // present_mutex_ pins both this slot and the swapchain through
         // acquisition and capture. Guest submissions rotate only guest slots.
         // Finish all bounded slot waits before acquiring an image.
+        using namespace std::chrono;
+        const auto remaining = [&] {
+            return duration_cast<nanoseconds>(deadline - steady_clock::now()).count();
+        };
         auto& reserved = command_slots_[present_slot_index_];
         if (!try_wait_for_slot(reserved)) {
             auto fence = reserved.fence;
             lock.unlock();
-            const auto status = fence->wait(16'000'000ULL);
+            const auto budget = remaining();
+            const auto status = budget > 0 ? fence->wait(static_cast<std::uint64_t>(budget)) : VK_TIMEOUT;
             lock.lock();
             if (status == VK_TIMEOUT)
                 return PresentResult::Skipped;
@@ -4412,9 +4448,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkResult acquired;
         {
             const PerformanceLatencyScope latency { PerfLatencyKind::Acquire };
+            const auto budget = std::max<std::int64_t>(remaining(), 0);
             lock.unlock();
             acquired = vkAcquireNextImageKHR(device_, presentation_swapchain_,
-                16'000'000ULL, acquire_semaphore_, VK_NULL_HANDLE,
+                static_cast<std::uint64_t>(budget), acquire_semaphore_, VK_NULL_HANDLE,
                 &image_index);
             lock.lock();
         }
@@ -4503,6 +4540,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     }
                 } pending { presentation_submissions_pending_ };
                 end_render_pass();
+                target.last_use_serial = batch_sequence_;
                 if (panel_pass_)
                     record_panel_draw(target, image_index, orientation, backlight);
                 else
@@ -4777,102 +4815,148 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<HostSurface> surface, bool inverted_vertical,
         ProgramTargetLoad load)
     {
-        const bool allow_clear = load != ProgramTargetLoad::Sample;
-        const auto descriptor = surface->descriptor();
+        ProgramCapture item { std::move(surface), {} };
+        capture_android_targets(std::span { &item, 1 }, inverted_vertical, load);
+        return std::move(item.image);
+    }
+
+    void VulkanGlesRenderer::capture_program_samples(std::span<ProgramCapture> batch)
+    {
+        capture_android_targets(batch, true, ProgramTargetLoad::Sample);
+    }
+
+    void VulkanGlesRenderer::capture_android_targets(std::span<ProgramCapture> batch,
+        bool inverted_vertical, ProgramTargetLoad load)
+    {
+        if (batch.empty())
+            return;
+        constexpr auto limit = gles_abi::programmable_texture_unit_count;
+        if (batch.size() > limit || (batch.size() > 1 && load != ProgramTargetLoad::Sample))
+            throw std::invalid_argument("invalid shader capture batch");
         FrameWorkTimer timer { frame_work.capture_ns };
-        ++frame_work.captures;
-        auto preparation = capture_surface_preparation(*surface);
+        const bool allow_clear = load != ProgramTargetLoad::Sample;
+        std::array<SurfacePreparation, limit> preparations;
+        std::array<std::shared_ptr<VulkanProgramTargetAllocation>, limit> allocations;
+        for (std::size_t i = 0; i < batch.size(); ++i)
+            preparations[i] = capture_surface_preparation(*batch[i].surface);
+
         std::lock_guard lock { mutex_ };
-        auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
-            preparation.cpu_generation, preparation.gpu_generation,
-            std::move(preparation.cpu_damage));
-        if (!target.valid)
-            throw std::runtime_error {
-                "shader input has no current native image"
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            ++frame_work.captures;
+            auto& surface = batch[i].surface;
+            const auto descriptor = surface->descriptor();
+            auto& preparation = preparations[i];
+            auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
+                preparation.cpu_generation, preparation.gpu_generation,
+                std::move(preparation.cpu_damage));
+            if (!target.valid)
+                throw std::runtime_error("shader input has no current native image");
+            // Both pools may feed EGL samplers. A null fence means never
+            // bound. Each bind installs an unsignaled sentinel until retired.
+            const auto ready = [](const auto& item) {
+                return !item.sampled_fence || item.sample_retired();
             };
-        const auto wrap = [&](std::shared_ptr<VulkanProgramTargetAllocation> allocation,
-                              int ready_fd) {
-            ProgramTargetFence owned { ready_fd };
-            std::function<bool(int)> publish =
-                [this, surface, allocation, inverted_vertical](int fd) {
-                    return publish_program_target(*surface, allocation, fd, inverted_vertical);
-                };
-            return make_android_program_target(shared_from_this(), std::move(surface),
-                std::move(allocation), owned.take(), std::move(publish));
-        };
-        // Program outputs may also have been sampled by EGL. A sampled
-        // input without a known retirement fence is never safe to recycle.
-        const auto ready_for_program = [](const auto& item) {
-            return !item.sampled_fence || item.sample_retired();
-        };
-        const auto ready_for_sample = [](const auto& item) {
-            return item.sample_retired();
-        };
-        const auto take_program = [&] {
-            return program_pool_.take(descriptor.width, descriptor.height, ready_for_program);
-        };
-        const auto take_sample = [&] {
-            return sample_pool_.take(descriptor.width, descriptor.height, ready_for_sample);
-        };
-        auto allocation = allow_clear ? take_program() : take_sample();
-        if (!allocation)
-            allocation = allow_clear ? take_sample() : take_program();
-        if (allocation) {
-            allocation->sampled_fence.reset();
-            if (allow_clear)
-                ++frame_work.reused;
-            else
-                ++frame_work.sample_pool_hits;
-        } else {
-            allocation = std::make_shared<VulkanProgramTargetAllocation>(
-                physical_device_, device_, descriptor.width, descriptor.height);
+            const auto take_program = [&] {
+                return program_pool_.take(descriptor.width, descriptor.height, ready);
+            };
+            const auto take_sample = [&] {
+                return sample_pool_.take(descriptor.width, descriptor.height, ready);
+            };
+            const auto reuse = [&] {
+                auto item = allow_clear ? take_program() : take_sample();
+                return item ? item : allow_clear ? take_sample() : take_program();
+            };
+            auto allocation = reuse();
+            if (!allocation) {
+                // A completed transfer may still hold the last non-pool reference
+                // until its slot rotates. Release completed slots without waiting.
+                bool released = false;
+                for (auto& slot : command_slots_)
+                    if (slot.in_flight && !slot.program_targets.empty() && try_wait_for_slot(slot))
+                        released = true;
+                if (released)
+                    allocation = reuse();
+            }
+            if (allocation) {
+                allocation->sampled_fence.reset();
+                if (allow_clear)
+                    ++frame_work.reused;
+                else
+                    ++frame_work.sample_pool_hits;
+            } else {
+                allocation = std::make_shared<VulkanProgramTargetAllocation>(
+                    physical_device_, device_, descriptor.width, descriptor.height);
+            }
+            // A proven full overwrite needs no old color. Use the same EGL
+            // initialization as a solid fill, retaining normal pool retirement
+            // and the immediate publish fence for every destination.
+            allocation->initial_color = load == ProgramTargetLoad::Overwrite
+                ? std::optional<std::uint32_t> { 0U }
+                : allow_clear ? target.solid_color : std::nullopt;
+            if (allocation->initial_color) {
+                ++frame_work.clear_imports;
+                allocations[i] = std::move(allocation);
+                continue;
+            }
+            begin_commands();
+            snapshot_guest_target(target);
+            auto& slot = command_slot();
+            if (slot.program_target_ready == VK_NULL_HANDLE) {
+                auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
+                    VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
+                exported.handleTypes =
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
+                    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+                semaphore.pNext = &exported;
+                require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
+                                    &slot.program_target_ready),
+                    "create shader input fence");
+            }
+            slot.program_targets.push_back(allocation);
+            end_render_pass();
+            transition_image(slot.command, target.image.image, target.layout,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            allocation->encode(
+                slot.command, target.image.image, queue_family_, inverted_vertical);
+            allocations[i] = std::move(allocation);
         }
-        // A proven full overwrite needs no old color. Use the same EGL
-        // initialization as a solid fill, retaining normal pool retirement
-        // and the immediate publish fence for every destination.
-        allocation->initial_color = load == ProgramTargetLoad::Overwrite
-            ? std::optional<std::uint32_t> { 0U }
-            : allow_clear ? target.solid_color : std::nullopt;
-        if (allocation->initial_color) {
-            ++frame_work.clear_imports;
-            return wrap(std::move(allocation), -1);
-        }
-        begin_commands();
-        snapshot_guest_target(target);
-        auto& slot = command_slot();
-        if (slot.program_target_ready == VK_NULL_HANDLE) {
-            auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
-                VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
-            exported.handleTypes =
-                VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
-                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-            semaphore.pNext = &exported;
-            require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
-                                &slot.program_target_ready),
-                "create shader input fence");
-        }
-        slot.program_targets.push_back(allocation);
-        end_render_pass();
-        transition_image(slot.command, target.image.image, target.layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        allocation->encode(
-            slot.command, target.image.image, queue_family_, inverted_vertical);
-        const auto ready = slot.program_target_ready;
-        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
-        auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
-            VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
-        info.semaphore = ready;
-        info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+
         int fd { -1 };
-        require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
-        if (!allow_clear)
-            sample_pool_.retain(allocation, descriptor.width, descriptor.height);
-        return wrap(std::move(allocation), fd);
+        if (!allocations.front()->initial_color) {
+            const auto ready = command_slot().program_target_ready;
+            submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
+            auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
+                VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
+            info.semaphore = ready;
+            info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
+        }
+        // Export once. Each EGL import consumes its descriptor independently,
+        // even if a cached image is first sampled in a later draw.
+        ProgramTargetFence fence { fd };
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            auto& surface = batch[i].surface;
+            auto& allocation = allocations[i];
+            if (!allow_clear) {
+                const auto descriptor = surface->descriptor();
+                sample_pool_.retain(allocation, descriptor.width, descriptor.height);
+            }
+            const bool duplicate = i + 1 < batch.size() && fence.get() >= 0;
+            ProgramTargetFence owned { duplicate ? dup(fence.get()) : fence.take() };
+            if (duplicate && owned.get() < 0)
+                throw std::runtime_error("duplicate shader input fence");
+            std::function<bool(int)> publish =
+                [this, surface, allocation, inverted_vertical](int ready_fd) {
+                    return publish_program_target(*surface, allocation, ready_fd, inverted_vertical);
+                };
+            batch[i].image = make_android_program_target(shared_from_this(), surface,
+                std::move(allocation), owned.take(), std::move(publish));
+        }
     }
 
     bool VulkanGlesRenderer::publish_program_target(HostSurface& surface,
@@ -5520,6 +5604,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto descriptor = descriptor_for(commands, bindings);
         constexpr std::uint32_t dynamic_offset = 0;
         begin_commands();
+        source.last_use_serial = batch_sequence_;
         if (!panel)
             snapshot_guest_target(destination);
         if (ordered_quad)
@@ -5793,6 +5878,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         return false;
                 } else {
                     begin_commands();
+                    source_target.last_use_serial = batch_sequence_;
                     snapshot_guest_target(destination_target);
                     end_render_pass();
                     if (source_target.layout !=
@@ -6083,11 +6169,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return writer->ready() ? PresentResult::Failed : PresentResult::Skipped;
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() +
+            (nominal_period.count() > 0 ? nominal_period : std::chrono::milliseconds { 16 });
         std::lock_guard lifetime { present_mutex_ };
         std::unique_lock lock { mutex_ };
         try {
             return present_target(*surface, nominal_period, orientation,
-                backlight, lock, submitted_at);
+                backlight, lock, deadline, submitted_at);
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
@@ -6445,27 +6533,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 return texture_cache_bytes_ > texture_cache_budget_bytes_ ||
                        texture_cache_.size() > maximum_texture_cache_entries;
             };
-            if (texture_cache_over_budget() && command_recording_) {
-                submit_commands(false, PerfSubmitReason::TextureHazard);
-            }
-            // Descriptor sets in any ring slot may still reference these
-            // views. Neither eviction nor replacement tracks last-use fences.
-            if (texture_cache_over_budget()) {
-                wait_for_all_slots();
-            }
-            while (texture_cache_over_budget()) {
-                const auto oldest = std::min_element(texture_cache_.begin(),
-                    texture_cache_.end(),
-                    [](const auto& left, const auto& right) {
-                        return left.second.last_used < right.second.last_used;
-                    });
-                if (oldest == texture_cache_.end())
-                    break;
-                texture_cache_bytes_ -= std::min(
-                    texture_cache_bytes_, oldest->second.image.allocation_size);
-                texture_cache_.erase(oldest);
-            }
-
             constexpr std::array<std::uint32_t, 1> white_pixel { 0xffffffffU };
             std::array<bool, gles_abi::texture_unit_count> texture_changed { };
             std::array<bool, gles_abi::texture_unit_count>
@@ -6476,8 +6543,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 selected_surface_targets { };
             std::array<VkDeviceSize, gles_abi::texture_unit_count>
                 selected_upload_offsets { };
-            std::array<const std::uint32_t*, gles_abi::texture_unit_count>
-                selected_pixels { };
             std::array<std::optional<GlesTextureMipChain>,
                 gles_abi::texture_unit_count> selected_mips;
             std::array<VkDeviceSize, gles_abi::texture_unit_count>
@@ -6498,8 +6563,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         if (found != texture->levels.end() &&
                             found->second.width != 0 &&
                             found->second.height != 0 &&
-                            (found->second.host_surface != nullptr ||
-                                found->second.pixels().size() ==
+                            (found->second.host_surface != nullptr || found->second.surface_id ||
+                                found->second.pixel_count() ==
                                     static_cast<std::size_t>(
                                         found->second.width) *
                                         found->second.height)) {
@@ -6526,14 +6591,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         continue;
                     }
                 }
-                if (level && (gpu_newer_host_surfaces[index] || level->pixels().size() !=
-                                 static_cast<std::size_t>(width) * height)) {
+                if (level && gpu_newer_host_surfaces[index]) {
                     last_failure_reason_.store(PerfFallbackReason::TargetBusy,
                         std::memory_order_relaxed);
                     return false;
                 }
-                const auto* pixels =
-                    level ? level->pixels().data() : white_pixel.data();
                 auto byte_count = static_cast<VkDeviceSize>(width) *
                                   height * sizeof(std::uint32_t);
                 auto revision = level ? level->revision : 1U;
@@ -6543,7 +6605,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     const auto levels = selected_mips[index]->levels();
                     for (std::size_t mip = 1; mip < levels.size(); ++mip) {
                         byte_count +=
-                            levels[mip]->pixels().size() * sizeof(std::uint32_t);
+                            levels[mip]->pixel_count() * sizeof(std::uint32_t);
                         revision = std::max(revision, levels[mip]->revision);
                     }
                 }
@@ -6568,24 +6630,25 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     cached.image.width != width ||
                     cached.image.height != height ||
                     cached.image.mip_levels != mip_count) {
-                    if (cached.image.image != VK_NULL_HANDLE) {
-                        submit_commands(
-                            false, PerfSubmitReason::ResourceLifetime);
-                        wait_for_all_slots();
-                    }
                     auto replacement = create_image(width, height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                             VK_IMAGE_USAGE_SAMPLED_BIT,
                         true, unit.rectangle, color_format,
                         VK_IMAGE_ASPECT_COLOR_BIT, mip_count);
-                    texture_cache_bytes_ -= std::min(
-                        texture_cache_bytes_, cached.image.allocation_size);
+                    const auto old_bytes = cached.image.allocation_size;
+                    retire_texture(cached);
+                    cached.last_use_serial = 0;
+                    texture_cache_bytes_ -= std::min(texture_cache_bytes_, old_bytes);
                     texture_cache_bytes_ += replacement.allocation_size;
                     cached.image = std::move(replacement);
                     cached.revision = 0;
                 }
                 selected_textures[index] = &cached;
-                selected_pixels[index] = pixels;
+                if (cached.revision != revision && level &&
+                    level->pixel_count() != static_cast<std::size_t>(width) * height) {
+                    last_failure_reason_.store(PerfFallbackReason::TargetBusy, std::memory_order_relaxed);
+                    return false;
+                }
                 selected_byte_counts[index] = byte_count;
                 texture_revisions[index] = revision;
                 texture_changed[index] =
@@ -6616,12 +6679,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     VK_IMAGE_LAYOUT_UNDEFINED;
             }
 
-            // Descriptor sets in any ring slot may still reference these
-            // views. Neither eviction nor replacement tracks last-use fences.
+            // Exclude this draw, then prefer completed images before LRU.
             if (texture_cache_over_budget()) {
-                if (command_recording_)
-                    submit_commands(false, PerfSubmitReason::TextureHazard);
-                wait_for_all_slots();
+                for (auto& slot : command_slots_)
+                    if (slot.in_flight && slot.serial > completed_serial_)
+                        (void)try_wait_for_slot(slot);
+                const auto rank = [&](const CachedTexture& texture) {
+                    return std::pair { texture.last_use_serial > completed_serial_, texture.last_used };
+                };
                 while (texture_cache_over_budget()) {
                     auto oldest = texture_cache_.end();
                     for (auto candidate = texture_cache_.begin();
@@ -6632,8 +6697,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         if (selected != selected_textures.end())
                             continue;
                         if (oldest == texture_cache_.end() ||
-                            candidate->second.last_used <
-                                oldest->second.last_used) {
+                            rank(candidate->second) < rank(oldest->second)) {
                             oldest = candidate;
                         }
                     }
@@ -6644,6 +6708,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         break;
                     texture_cache_bytes_ -= std::min(texture_cache_bytes_,
                         oldest->second.image.allocation_size);
+                    retire_texture(oldest->second);
                     texture_cache_.erase(oldest);
                 }
             }
@@ -6762,14 +6827,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto byte_count = selected_byte_counts[index];
                 const auto offset = align_staging(commands.staging_bytes_used);
                 if (!selected_mips[index]) {
-                    upload(commands.staging, selected_pixels[index],
+                    upload(commands.staging, white_pixel.data(),
                         static_cast<std::size_t>(byte_count), offset);
                 } else {
                     auto mip_offset = offset;
                     for (const auto* mip : selected_mips[index]->levels()) {
-                        const auto size =
-                            mip->pixels().size() * sizeof(std::uint32_t);
-                        upload(commands.staging, mip->pixels().data(), size,
+                        std::vector<std::uint32_t> scratch;
+                        const auto pixels = mip->upload_pixels(scratch);
+                        const auto size = pixels.size_bytes();
+                        if (pixels.size() != mip->pixel_count())
+                            return false;
+                        upload(commands.staging, pixels.data(), size,
                             mip_offset);
                         mip_offset += size;
                     }
@@ -6858,6 +6926,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 prepare_color_attachment(commands.command, gpu_target);
             }
             for (auto* source : selected_surface_targets) {
+                if (source)
+                    source->last_use_serial = batch_sequence_;
                 if (source == nullptr ||
                     source->layout ==
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -7189,7 +7259,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             gpu_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             for (auto* texture : selected_textures) {
                 if (texture != nullptr)
-                    texture->last_draw_batch = batch_sequence_;
+                    texture->last_use_serial = batch_sequence_;
             }
             ++commands.draw_count;
             commands.vertex_bytes_used += vertex_bytes;

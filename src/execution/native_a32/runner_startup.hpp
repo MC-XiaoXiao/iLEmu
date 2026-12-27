@@ -60,6 +60,8 @@ inline InitialRunner open_initial_runner(const std::filesystem::path& path,
         }
         startup.checkpoint();
         candidate->runner.set_startup_control(nullptr);
+        if (pool)
+            candidate->pool = pool->weak_from_this();
         return { std::move(candidate), workers };
     }
 }

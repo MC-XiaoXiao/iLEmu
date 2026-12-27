@@ -5,6 +5,10 @@
 
 #include "process.hpp"
 
+#if defined(__ANDROID__) || defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace ilemu::runtime_detail {
 
 // Runtime owners already occupy memory in the session. Moving them here adds
@@ -34,6 +38,18 @@ public:
             ++statistics_.runtimes;
             statistics_.peak_runtimes =
                 std::max(statistics_.peak_runtimes, runtimes_.size());
+        }
+        work_available_.notify_one();
+    }
+
+    void request_purge(std::size_t released)
+    {
+        {
+            std::lock_guard lock { mutex_ };
+            released_since_purge_ += released;
+            if (released_since_purge_ < 4 * 1024 * 1024)
+                return;
+            purge_pending_ = true;
         }
         work_available_.notify_one();
     }
@@ -101,12 +117,26 @@ public:
 private:
     void worker_loop()
     {
+        using Clock = std::chrono::steady_clock;
+        constexpr auto cooldown = std::chrono::seconds { 10 };
+        auto next_purge = Clock::now() + cooldown;
         std::unique_lock lock { mutex_ };
         for (;;) {
-            work_available_.wait(lock, [this] {
-                return stopping_ || retired_jit_code_ || !mappings_.empty() ||
-                       !runtimes_.empty();
-            });
+            // Coalesce exit storms and purge only after destruction, off
+            // the control thread. A final idle purge needs no further exit.
+            if (purge_pending_ && runtimes_.empty() && Clock::now() >= next_purge) {
+                purge_pending_ = false;
+                released_since_purge_ = 0;
+                retired_since_purge_ = 0;
+                lock.unlock();
+#if defined(__ANDROID__) && defined(M_PURGE)
+                mallopt(M_PURGE, 0);
+#elif defined(__GLIBC__)
+                malloc_trim(0);
+#endif
+                next_purge = Clock::now() + cooldown;
+                lock.lock();
+            }
             if (retired_jit_code_) {
                 auto cache = std::move(retired_jit_code_);
                 lock.unlock();
@@ -129,9 +159,15 @@ private:
                 lock.unlock();
                 runtime.reset();
                 lock.lock();
+                if (++retired_since_purge_ >= 8)
+                    purge_pending_ = true;
                 mapping_turn_ = true;
             } else if (stopping_) {
                 return;
+            } else if (purge_pending_) {
+                work_available_.wait_until(lock, next_purge);
+            } else {
+                work_available_.wait(lock);
             }
         }
     }
@@ -144,6 +180,9 @@ private:
     std::optional<std::uint64_t> retired_jit_code_bytes_;
     std::size_t mapping_count_ {};
     bool mapping_turn_ { true };
+    std::size_t retired_since_purge_ {};
+    bool purge_pending_ {};
+    std::size_t released_since_purge_ {};
     bool stopping_ {};
     Statistics statistics_;
     std::thread worker_;

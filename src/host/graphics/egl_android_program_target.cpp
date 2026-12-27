@@ -8,6 +8,7 @@
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 namespace ilemu {
 namespace {
@@ -128,12 +129,25 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     std::shared_ptr<void> display_owner,
     std::shared_ptr<GlesProgramTarget> input)
     : display_ { display }
-    , input_ { std::move(input) }
 {
+    reacquire(std::move(display_owner), std::move(input));
+}
+
+bool EglAndroidProgramTarget::reacquire(std::shared_ptr<void> display_owner,
+    std::shared_ptr<GlesProgramTarget> input)
+{
+    std::shared_ptr<void> owner;
     const auto image = import_image(display_, std::move(display_owner),
-        static_cast<AndroidProgramTarget&>(*input_), image_);
-    if (!bind_image(image))
-        throw std::runtime_error { "bind shader input image" };
+        static_cast<AndroidProgramTarget&>(*input), owner);
+    const bool changed = image_.lock() != owner;
+    if (changed) {
+        image_.reset();
+        if (!bind_image(image))
+            throw std::runtime_error { "bind shader input image" };
+        image_ = owner;
+    }
+    input_ = std::move(input);
+    return changed;
 }
 
 EGLImageKHR EglAndroidProgramTarget::import_image(EGLDisplay display,
@@ -196,6 +210,7 @@ bool EglAndroidProgramTarget::publish(DisplayFrame& frame, Samples& samples)
         return false;
     frame.pixels.clear();
     frame.host_surface = target.surface();
+    input_.reset();
     return true;
 }
 }

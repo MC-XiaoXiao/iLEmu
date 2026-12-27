@@ -9,12 +9,12 @@
 #include "native_file_visibility.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <shared_mutex>
 #include <utility>
-#include <variant>
 
 #if defined(__ANDROID__)
 #include <pthread.h>
@@ -26,7 +26,7 @@ namespace {
 #if defined(__ANDROID__)
 // libc++ broadcasts on every exclusive unlock. Bionic's rwlock skips
 // the wake syscall when there are no waiters. Keep writer preference so
-// alias-capable tasks cannot starve behind arriving private readers.
+// writers cannot starve behind arriving readers of the same backing.
 class AdmissionMutex {
 public:
     AdmissionMutex()
@@ -61,25 +61,45 @@ private:
 using AdmissionMutex = std::shared_mutex;
 #endif
 
-AdmissionMutex native_execution_admission;
+std::array<AdmissionMutex, 64> native_execution_admission;
 
 class NativeAdmission {
+    struct Locks {
+        std::uint64_t held {}, writers {};
+        ~Locks()
+        {
+            while (held) {
+                const auto index = std::bit_width(held) - 1;
+                const auto bit = std::uint64_t { 1 } << index;
+                auto& lock = native_execution_admission[static_cast<std::size_t>(index)];
+                if (writers & bit)
+                    lock.unlock();
+                else
+                    lock.unlock_shared();
+                held ^= bit;
+            }
+        }
+    };
 public:
     explicit NativeAdmission(AddressSpace& memory) : access_ { memory }
     {
-        // Recheck under this task's memory gate because admission may have
-        // changed between scheduling and acquisition. Alias-capable guests
-        // run alone until their writes have been published.
-        if (memory.native_has_writable_aliases())
-            admission_.emplace<std::unique_lock<AdmissionMutex>>(native_execution_admission);
-        else
-            admission_.emplace<std::shared_lock<AdmissionMutex>>(native_execution_admission);
+        // Recheck under the VM gate. Publish writes before releasing any stripe.
+        locks_.writers = memory.native_shared_write_mask();
+        for (auto pending = memory.native_shared_read_mask() | locks_.writers; pending; pending &= pending - 1) {
+            const auto index = std::countr_zero(pending);
+            const auto bit = std::uint64_t { 1 } << index;
+            auto& lock = native_execution_admission[static_cast<std::size_t>(index)];
+            if (locks_.writers & bit)
+                lock.lock();
+            else
+                lock.lock_shared();
+            locks_.held |= bit;
+        }
     }
 
 private:
     AddressSpace::ExclusiveAccess access_;
-    std::variant<std::monostate, std::shared_lock<AdmissionMutex>,
-        std::unique_lock<AdmissionMutex>> admission_;
+    Locks locks_;
 };
 
 class SoftwareAssistLease final : public execution::NativeSoftwareAssistLease {
@@ -192,6 +212,38 @@ public:
             return { .page = std::move(page) };
         return { .incompatibility =
             "the guest page has a separate instruction overlay" };
+    }
+
+    bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
+        std::uint8_t permissions, const std::byte* bytes) override
+    {
+        const auto end = std::uint64_t { base } + size;
+        auto it = memory_.file_mappings_.upper_bound(base);
+        if (it == memory_.file_mappings_.begin() || (permissions & unsigned(execution::NativeAccess::Write)))
+            return false;
+        const auto& [start, file] = *--it;
+        if (end > UINT32_MAX || end > file.end || file.mode != PageMappingMode::CopyOnWrite || file.needs_copy ||
+            file.transform || !file.backing || file.backing->immutable_snapshot)
+            return false;
+        const auto& view = file.backing->immutable_file_view;
+        const auto offset = file.file_offset + (base - start);
+        if (!view || offset + size > file.backing->end_offset || offset + size > view->size() ||
+            view->bytes().data() + offset != bytes)
+            return false;
+        for (auto va = base; va < end; va += page_size) {
+            if ((memory_.page_permission_locked(va / page_size) & 7U) != permissions ||
+                memory_.atlas_pages_.contains(va) || (memory_.native_release_store_ &&
+                    native_page_base(memory_.native_release_store_->entry) == va))
+                return false;
+            const auto* page = memory_.find_page_locked(va);
+            if (page && (page->instructions || !page->file_cached || !page->backing ||
+                    has_writable_aliases(*page) || page->write_generation ||
+                    page->backing->bytes().data() != bytes + (va - base)))
+                return false;
+        }
+        for (auto va = base; va < end; va += page_size)
+            memory_.native_write_tracked_pages_.insert(va);
+        return true;
     }
 
     std::optional<ImmutableExtent> immutable_extent(std::uint32_t base,
@@ -323,8 +375,9 @@ public:
         execution::NativePageState result;
         result.permissions = translated_permissions(base, page);
         auto& backing = *page->backing;
-        auto lock = backing.lock_instruction_read();
+        std::shared_lock<std::shared_mutex> lock;
         if (has_writable_aliases(*page)) {
+            lock = backing.lock_instruction_read();
             if (!can_track_external_writes(backing) || !backing.shared_write_tracking_enabled())
                 return {};
             result.shared_storage = backing.storage_identity();
@@ -352,9 +405,11 @@ public:
         const bool cache_hit = static_cast<bool>(cached);
         std::shared_lock<std::shared_mutex> lock;
         if (cached) {
-            lock = cached->try_lock_instruction_read();
-            if (!lock)
-                return {};
+            if (!cached->has_immutable_bytes()) {
+                lock = cached->try_lock_instruction_read();
+                if (!lock)
+                    return {};
+            }
             auto [entry, inserted] = memory_.pages_->try_emplace(base);
             if (!inserted)
                 return {};
@@ -386,10 +441,19 @@ public:
                 const auto changed = backing.enable_shared_write_tracking();
                 memory_.finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
             }
-            if (!lock)
+            // Private anonymous bytes are already exclusive under NativeAdmission.
+            // Writable aliases and live file sources still need the physical lock.
+            const bool private_bytes = !shares_writes && !page->file_cached &&
+                !page->copy_on_write_possible && !backing.file_backed() &&
+                !backing.shared_write_tracking_enabled();
+            if (backing.has_immutable_bytes()) {
+                if (speculative && !cache_hit)
+                    return {};
+            } else if (!lock && !private_bytes) {
                 lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
-            if (!lock || (speculative && !cache_hit && backing.has_immutable_bytes()))
-                return {};
+                if (!lock)
+                    return {};
+            }
             // FilePageCache reflects descriptor writes into mutable resident
             // pages before COW, even when there is no writable guest alias.
             if (shares_writes ? can_track_external_writes(backing) : mutable_file_source(backing)) {
@@ -603,7 +667,7 @@ public:
             region->inheritance != VmInheritance::Copy)
             return 0;
 
-        std::array<std::shared_ptr<NativeCanonicalSlot>, 16> slots;
+        std::array<std::shared_ptr<NativeCanonicalSlot>, execution::native_max_canonical_range> slots;
         std::size_t count = 1;
         while (count < std::min(result.size(), slots.size())) {
             const auto address = std::uint64_t { base } + count * page_size;
@@ -685,14 +749,7 @@ public:
 
     void reclaim_canonical_storage() override
     {
-        for (auto& arena : memory_.native_canonical_arenas_) {
-            if (!arena)
-                continue;
-            if (arena.use_count() == 1)
-                arena.reset();
-            else
-                arena->reclaim();
-        }
+        memory_.reclaim_canonical_storage(16);
     }
 
     bool commit_private_page(std::uint32_t base,
@@ -1015,6 +1072,63 @@ void AddressSpace::set_native_release_store(std::uint32_t entry,
     // An image can be identified after its header has already been mirrored.
     note_native_page_change_locked(base);
     native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
+}
+
+void AddressSpace::reclaim_canonical_storage(std::size_t min_run)
+{
+    for (auto& arena : native_canonical_arenas_) {
+        if (!arena)
+            continue;
+        if (arena.use_count() == 1)
+            arena.reset();
+        else
+            arena->reclaim(min_run);
+    }
+}
+
+std::size_t AddressSpace::trim_idle_native_memory()
+{
+    ExclusiveAccess access { *this };
+    reclaim_canonical_storage(4);
+    if (native_memory_session_) {
+        native_memory_session_->trim_idle();
+        if (auto pool = native_memory_session_->pool.lock())
+            pool->trim_idle();
+    }
+    file_page_cache_->trim_idle();
+    if (pages_.use_count() != 1)
+        return 0;
+    std::size_t released = 0;
+    for (auto it = pages_->begin(); it != pages_->end();) {
+        const auto& [base, page] = *it++;
+        if (!page.backing || !page.file_cached || page.write_generation || page.instructions ||
+            page.shared_writable || page.copy_may_observe_shared || page.file_writeback_capable ||
+            page.backing->native_slot() || page.backing->shared_write_tracking_enabled() ||
+            atlas_pages_.contains(base) || write_tracked_pages_.contains(base) ||
+            exclusive_write_tracked_pages_.contains(base) || writable_page_locked(base))
+            continue;
+        const auto* file = find_file_mapping_locked(base);
+        // A live descriptor can change between eviction and refault. Require
+        // an immutable generation and an unmodified, private file mapping.
+        if (!file || file->mode != PageMappingMode::CopyOnWrite || file->needs_copy ||
+            !file->backing || (!file->backing->immutable_snapshot &&
+                !file->backing->immutable_file_view) ||
+            std::ranges::any_of(mapping_leases_, [base](const auto& entry) {
+                return entry.second.begin < std::uint64_t { base } + page_size &&
+                    entry.second.end > base;
+            }) || !file->cache->release_idle_page(page.backing))
+            continue;
+        const auto address = base;
+        // A rejected runner UNMAP can leave a clean mirror behind. Keep
+        // tracking until VM unmap and revalidate before the next execution.
+        note_native_page_change_locked(address);
+        uncache_page_locked(address);
+        pages_->erase(std::prev(it));
+        --resident_pages_.current;
+        refresh_jit_page_locked(address);
+        released += page_size;
+    }
+    return released;
 }
 
 void AddressSpace::with_native_memory(std::optional<MemoryFault>& fault, void* context,

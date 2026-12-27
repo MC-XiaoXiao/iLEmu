@@ -29,7 +29,7 @@
 .equ scratch_stack_page, 464
 .equ header_size, 468
 .equ slot_count, 16
-.equ draw_arrays, 66
+.equ draw_arrays, 93
 .equ draw_elements, draw_arrays + 1
 .equ ring_size, 65536
 .equ page_size, 4096
@@ -105,8 +105,35 @@
     \emit UniformMatrix3fv, 63, m3
     \emit UniformMatrix4fv, 64, m4
     \emit Clear, 65, 1
-    \emit DrawArrays, 66, draw
-    \emit DrawElements, 67, draw
+    \emit LoadIdentity, 66, 0
+    \emit PushMatrix, 67, 0
+    \emit PopMatrix, 68, 0
+    \emit ClientActiveTexture, 69, 1
+    \emit MatrixMode, 70, 1
+    \emit EnableClientState, 71, 1
+    \emit DisableClientState, 72, 1
+    \emit ShadeModel, 73, 1
+    \emit AlphaFunc, 74, 2
+    \emit Fogf, 75, 2
+    \emit Hint, 76, 2
+    \emit TexEnvi, 77, 3
+    \emit TexEnvf, 78, 3
+    \emit Translatef, 79, 3
+    \emit Scalef, 80, 3
+    \emit NormalPointer, 81, 3
+    \emit Color4f, 82, 4
+    \emit Color4ub, 83, 4
+    \emit Rotatef, 84, 4
+    \emit VertexPointer, 85, 4
+    \emit ColorPointer, 86, 4
+    \emit TexCoordPointer, 87, 4
+    \emit Orthof, 88, 6
+    \emit Frustumf, 89, 6
+    \emit LoadMatrixf, 90, matrix
+    \emit MultMatrixf, 91, matrix
+    \emit Fogfv, 92, fog
+    \emit DrawArrays, 93, draw
+    \emit DrawElements, 94, draw
 .endm
 #include "gles_guest_entry.inc"
 
@@ -127,6 +154,7 @@ gles_enqueue_\count:
     .endif
     b .Lbegin
 .endm
+    registers 0
     registers 1
     registers 2
     registers 3
@@ -151,10 +179,20 @@ gles_enqueue_\kind:
     uniform m3, 36
     uniform m4, 64
 
+gles_enqueue_matrix:
+    mov r6, r1
+    mov r7, #64
+    mov r5, #68
+    b .Lbegin
+gles_enqueue_fog:
+    sub r8, r1, #0xb00
+    cmp r8, #0x66               /* GL_FOG_COLOR */
+    bne .Lfallback
+    mov r6, r2
+    mov r7, #16
+    mov r5, #24
 .Lbegin:
-    bic r4, pc, #0xff
-    bic r4, r4, #0xf00
-    add r4, r4, #page_size
+    blob_address r4, ((.Lend - .Lblob + page_size - 1) & -page_size)
     ldr r8, [r4, #enabled]
     cmp r8, #2
     bne .Lfallback
@@ -175,10 +213,10 @@ gles_enqueue_\kind:
     bne .Lfallback
 
 .Lcheck_source:
-    cmp ip, #65                 /* Clear is a scalar, not a uniform. */
-    beq .Llock
     cmp ip, #draw_arrays
     bhs .Ldraw
+    cmp ip, #65                 /* Clear and fixed-function setters */
+    bhs .Lprobe
     cmp ip, #54
     bhs .Luniform
     cmn r1, #1
@@ -368,8 +406,7 @@ gles_enqueue_\kind:
     cmp ip, #draw_arrays
     bhs .Ldraw_bad
 .Lfallback:
-    bic r4, pc, #0xff
-    bic r4, r4, #0xf00
+    blob_address r4, 0
     add r5, r4, ip, lsl #3
     ldr ip, [r5, #4]
     add ip, r4, ip
@@ -469,3 +506,5 @@ gles_enqueue_\kind:
     b .Lpublish
 
 #include "gles_guest_draw.inc"
+.text
+.Lend:

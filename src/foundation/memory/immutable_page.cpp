@@ -28,7 +28,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::intern_immutable_page(
     auto page = std::make_shared<GuestPageBacking>();
     std::copy(bytes.begin(), bytes.end(), page->writable_bytes().begin());
     insert_page_locked(key, page);
-    evict_locked();
+    evict_locked(limits_.maximum_pages);
     return page;
 }
 
@@ -56,6 +56,8 @@ bool AddressSpace::copy_in_immutable_page(std::uint32_t address,
         record_resident_page_locked();
     note_canonical_page_change_locked(address);
     atlas_pages_.erase(address);
+    if (page.copy_may_observe_shared)
+        adjust_shared_locked(shared_bucket(page), -1, 0);
     page.copy_may_observe_shared = false;
     page.backing = std::move(backing);
     page.file_cached = true;

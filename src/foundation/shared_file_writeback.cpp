@@ -121,12 +121,13 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
     const std::scoped_lock lock { page->mutex_ };
     const auto count = page->file_byte_count_;
     const auto& bytes = page->writable_bytes();
-    if (page->file_flushed_bytes_ &&
-        (page->file_writeback_request_ == request_ ||
-            (page->file_writeback_request_->ready() &&
-                page->file_writeback_request_->succeeded())) &&
+    auto& cold = page->cold();
+    if (cold.flushed &&
+        (cold.request == request_ ||
+            (cold.request->ready() &&
+                cold.request->succeeded())) &&
         std::equal(bytes.begin(), bytes.begin() + count,
-            page->file_flushed_bytes_->begin()))
+            cold.flushed->begin()))
         return;
     if (range_.file &&
         (range_.file->io_state != file->io_state ||
@@ -140,16 +141,16 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
     range_.bytes.insert(
         range_.bytes.end(), bytes.begin(), bytes.begin() + count);
     range_.pages.push_back(page);
-    page->file_flushed_bytes_ =
+    cold.flushed =
         std::make_shared<const GuestPageBytes>(bytes);
-    page->file_writeback_request_ = request_;
+    cold.request = request_;
     range_.snapshots.emplace_back(
-        page->file_offset_, page->file_flushed_bytes_);
+        page->file_offset_, cold.flushed);
     {
         const auto& owner = file->object_identity;
         const std::scoped_lock vnode_lock { owner->writeback_mutex };
         owner->pending_writeback_pages[page->file_offset_] =
-            page->file_flushed_bytes_;
+            cold.flushed;
     }
 }
 

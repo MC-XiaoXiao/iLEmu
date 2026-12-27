@@ -2099,11 +2099,12 @@ std::uint64_t GuestPageBacking::shared_write_generation() const
 std::shared_ptr<const std::atomic<std::uint64_t>> GuestPageBacking::pin_shared_write_generation()
 {
     const std::scoped_lock lock { mutex_ };
-    if (!shared_write_token_) {
-        shared_write_token_ = std::make_shared<std::atomic<std::uint64_t>>(0);
-        shared_write_token_ptr_.store(shared_write_token_.get(), std::memory_order_release);
+    auto& token = cold().token;
+    if (!token) {
+        token = std::make_shared<std::atomic<std::uint64_t>>(0);
+        shared_write_token_ptr_.store(token.get(), std::memory_order_release);
     }
-    return shared_write_token_;
+    return token;
 }
 
 void GuestPageBacking::mark_shared_write()
@@ -2224,11 +2225,38 @@ void FilePageCache::erase_path_locked(const std::string& path)
     }
 }
 
-void FilePageCache::evict_locked()
+bool FilePageCache::release_idle_page(const std::shared_ptr<GuestPageBacking>& page)
+{
+    if (page.use_count() == 1)
+        return true;
+    if (page.use_count() != 2 || !page->file_writeback_)
+        return false;
+    const auto key = file_page_key(*page->file_writeback_, page->file_offset_,
+        page->file_byte_count_, false);
+    std::lock_guard lock { mutex_ };
+    const auto it = pages_.find(key);
+    if (it == pages_.end() || it->second.page != page || page.use_count() != 2)
+        return false;
+    // The caller is retiring the last private mapping of this immutable
+    // page. Avoid retaining one expired weak record per idle eviction.
+    if (!key.immutable_snapshot)
+        return false;
+    lru_.erase(it->second.position);
+    pages_.erase(it);
+    return true;
+}
+
+void FilePageCache::trim_idle()
+{
+    std::lock_guard lock { mutex_ };
+    evict_locked(limits_.maximum_pages / 2);
+}
+
+void FilePageCache::evict_locked(std::size_t limit)
 {
     if (limits_.maximum_pages == 0U)
         return;
-    while (lru_.size() > limits_.maximum_pages) {
+    while (lru_.size() > limit) {
         // Inspect at most two older weak entries per eviction. This keeps
         // up with insertion without a full sweep on a page fault.
         const auto count = std::min<std::size_t>(2, evicted_.size());
@@ -2280,7 +2308,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
             return {};
         }
         lru_.splice(lru_.end(), evicted_, record.position);
-        evict_locked();
+        evict_locked(limits_.maximum_pages);
     }
     return record.page;
 }
@@ -2320,7 +2348,7 @@ void FilePageCache::maintain_pages_locked()
     // new entries, rather than repeatedly scanning an expanding live set.
     if (mutable_page_insertions_since_prune_ >= mutable_page_prune_interval_)
         prune_mutable_pages_locked();
-    evict_locked();
+    evict_locked(limits_.maximum_pages);
 }
 
 std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
@@ -2962,7 +2990,7 @@ void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
             auto& bytes = page->writable_bytes();
             std::fill(bytes.begin() + offset,
                 bytes.begin() + page->file_byte_count_, std::byte { });
-            page->file_flushed_bytes_.reset();
+            page->cold().flushed.reset();
         }
         page->invalidate_reservation_identity(offset, page->file_byte_count_ - offset);
         page->publish_shared_write();
@@ -3039,7 +3067,7 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
                 bytes.begin() + static_cast<std::ptrdiff_t>(source_offset),
                 count, page->writable_bytes().begin() +
                     static_cast<std::ptrdiff_t>(page_offset));
-            page->file_flushed_bytes_.reset();
+            page->cold().flushed.reset();
         }
         page->invalidate_reservation_identity(
             static_cast<std::uint32_t>(page_offset), count);

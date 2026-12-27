@@ -16,7 +16,8 @@ namespace ilemu::execution {
 constexpr std::size_t native_page_size = 4096;
 // Leave room for long-lived compositors as applications come and go.
 // This is a per-VM ceiling. Storage is allocated one arena at a time.
-constexpr std::size_t native_canonical_arena_count = 48;
+constexpr std::size_t native_canonical_arena_count = 64;
+constexpr std::size_t native_max_canonical_range = 32;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -60,9 +61,18 @@ namespace native_a32 { class RunnerSession; }
 
 class NativeMemorySession {
 public:
+    struct Pool {
+        virtual ~Pool() = default;
+        virtual void recycle(std::unique_ptr<NativeMemorySession>) = 0;
+        virtual void trim_idle() = 0;
+    };
+    std::weak_ptr<Pool> pool;
+    bool reused = false;
+
     static constexpr std::size_t change_capacity = 256;
     virtual native_a32::RunnerSession* a32_session() noexcept { return nullptr; }
     virtual ~NativeMemorySession() = default;
+    virtual void trim_idle() {}
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
     // Check only a proposed ordinary anywhere allocation. No guest bytes or
@@ -183,6 +193,8 @@ public:
         std::uint32_t base, size, permissions, offset_pages;
         std::shared_ptr<const int> descriptor_pin {};
     };
+    virtual bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
+        std::uint8_t permissions, const std::byte* bytes) = 0;
     virtual std::optional<ImmutableExtent> immutable_extent(
         std::uint32_t, NativeAccess, std::uint32_t) { return {}; }
 

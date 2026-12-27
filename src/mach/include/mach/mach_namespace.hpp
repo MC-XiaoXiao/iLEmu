@@ -135,6 +135,20 @@ private:
     struct Space {
         TaskId task { };
         std::uint64_t generation { 1 };
+        // The public generation tracks topology only. Cached values also
+        // depend on reference counts, including coalesced send rights.
+        std::uint64_t value_generation { 1 };
+        void note_topology_change()
+        {
+            ++generation;
+            ++value_generation;
+        }
+        struct LookupCacheSlot {
+            std::uint64_t generation {};
+            MachName name {};
+            NameEntry entry {};
+        };
+        mutable std::array<LookupCacheSlot, 64> lookup_cache {};
         MachName next_name { first_dynamic_name };
         std::unordered_map<MachName, NameEntry> entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -153,8 +167,8 @@ private:
     [[nodiscard]] static bool valid_name(MachName name);
     void add_indexed_rights(TaskId task, ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
-    // Serialized by mach_mutex. Rehash preserves element addresses. Never
-    // cache an entry or strip generation bits from a task-local name.
+    // Serialized by mach_mutex. Rehash preserves element addresses. Entry values
+    // are cached inside their owning space with the full task-local name.
     struct SpaceHint {
         TaskId task {};
         const Space* space {};

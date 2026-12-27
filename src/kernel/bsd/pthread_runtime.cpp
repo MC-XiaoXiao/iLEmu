@@ -408,7 +408,7 @@ void CompatibilityKernel::notify_thread_blocked(std::size_t processor)
     }
 }
 
-bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
+bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number, bool thread_only)
 {
     const auto& contract = shared_state_->pthread_contract;
     // The thread identity query is independent of the registration layout.
@@ -964,7 +964,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             return false;
         constexpr std::uint32_t set_qos = 0x10U;
         if (registers[0] == set_qos)
-            return set_bsd_pthread_qos(cpu);
+            return (!thread_only || registers[3] != 0U) && set_bsd_pthread_qos(cpu);
         constexpr std::uint32_t qos_override_start = 0x40U;
         constexpr std::uint32_t qos_override_end = 0x80U;
         constexpr std::uint32_t qos_override_reset = 0x200U;
@@ -1005,6 +1005,13 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             return true;
         }
         if (reset) {
+            if (thread_only) {
+                if (scheduler_preemption_query_ ||
+                    pthread_runtime_.resource_qos_overrides(processor).dispatch_active())
+                    return false;
+                bsd_success(cpu, 0);
+                return true;
+            }
             if (!reset_dispatch_override(processor, false)) {
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
@@ -1015,6 +1022,9 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, 0);
             return true;
         }
+        // Owner checks access guest memory. Live donations call the scheduler.
+        if (thread_only && dispatch && registers[3] != 0U)
+            return false;
         if (dispatch && registers[3] != 0U) {
             const auto owner = memory_.read32(registers[3]);
             if (!owner) {
@@ -1051,6 +1061,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::bad_address);
             return true;
         }
+        if (thread_only && thread_qos_override_handler_)
+            return false;
         // Publish only after accepting the live target. Dispatch reset leaves
         // independent explicit donations intact, including the legacy resource.
         const auto priority = std::max(anonymous.priority(), resources.priority());

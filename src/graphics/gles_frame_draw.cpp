@@ -102,7 +102,7 @@ struct GlesFrameDraw::State {
     DisplayFrame frame;
     HostSurfaceKey target;
     std::vector<GlesRasterVertex> vertices;
-    GlesResourceStore textures;
+    std::shared_ptr<const GlesResourceStore> textures;
     SampledTextures sampled;
     std::shared_ptr<SurfaceTransportLease> first_transport;
     std::vector<std::shared_ptr<SurfaceTransportLease>> extra_transports;
@@ -160,10 +160,16 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     // the destination is a native surface or an owned CPU result frame.
     constexpr auto content = GlesResourceStore::TextureSnapshot::NativeImages;
     std::size_t transports = 0;
-    if (has_textures)
-        add(1, raster.resources->texture_snapshot_bytes(
-                   names, payload_limit, content));
-    if (has_textures)
+    auto* cache = has_textures ? &raster.resources->texture_cache_ : nullptr;
+    const bool hit = cache && cache->snapshot && cache->generation == raster.resources->texture_generation_ &&
+        cache->count == names.size() && std::equal(names.begin(), names.end(), cache->names.begin());
+    std::size_t snapshot_bytes {};
+    if (has_textures) {
+        snapshot_bytes = hit ? cache->bytes :
+            raster.resources->texture_snapshot_bytes(names, payload_limit, content);
+        add(1, snapshot_bytes);
+    }
+    if (has_textures && !hit)
         for (const auto name : names) {
             const auto* texture = raster.resources->texture(name);
             if (!texture)
@@ -197,9 +203,12 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     state->target = target;
     state->vertices = std::move(vertices);
     if (has_textures) {
-        state->textures = raster.resources->snapshot_textures(names, content);
+        state->textures = hit ? cache->snapshot : std::make_shared<const GlesResourceStore>(
+            raster.resources->snapshot_textures(names, content));
+    }
+    if (has_textures && !hit) {
         for (const auto name : names) {
-            const auto* texture = std::as_const(state->textures).texture(name);
+            const auto* texture = state->textures->texture(name);
             if (!texture)
                 continue;
             for (const auto& [level, image] : texture->levels) {
@@ -222,9 +231,16 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
                 }
             }
         }
+        if (!transports) {
+            cache->generation = raster.resources->texture_generation_;
+            cache->count = names.size();
+            cache->bytes = snapshot_bytes;
+            std::ranges::copy(names, cache->names.begin());
+            cache->snapshot = state->textures;
+        }
     }
     state->raster = raster;
-    state->raster.resources = &state->textures;
+    state->raster.resources = state->textures.get();
     state->mode = mode;
     state->result_bytes = native_target ? 0U : pixels * sizeof(std::uint32_t);
     return GlesFrameDraw { std::move(state) };
@@ -285,19 +301,20 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
                   : enqueue_gles_host_work(
                         state_->result_bytes, std::move(execute));
     if (result_) {
+        const auto completion = result_->completion();
         if (state_->source)
-            state_->source->record_read(result_->completion());
+            state_->source->record_read(completion);
         // All guest publication is serial on the core. No later producer can
         // enter between acceptance and this registration. One FIFO executes
         // every accepted reader, so the newest ready reader covers earlier ones.
         for (const auto name : state_->sampled.view()) {
-            const auto* texture = std::as_const(state_->textures).texture(name);
+            const auto* texture = state_->textures->texture(name);
             if (!texture)
                 continue;
             for (const auto& [level, image] : texture->levels) {
                 static_cast<void>(level);
                 if (image.host_surface)
-                    image.host_surface->record_read(result_->completion());
+                    image.host_surface->record_read(completion);
             }
         }
     }

@@ -4269,10 +4269,10 @@ public:
         }
     }
 
-    void prepare_primary_execution_resource()
+    void prepare_primary_execution_resource(const std::function<bool()>& cancelled)
     {
         if (!independent_executors_.empty()) {
-            independent_executors_.front()->prepare();
+            independent_executors_.front()->prepare(cancelled);
             return;
         }
         if (!executors_.empty())
@@ -6739,10 +6739,10 @@ void CpuCluster::set_executor_factory(execution::ExecutorFactory factory)
     execution_pool_->set_executor_factory(std::move(factory));
 }
 
-void CpuCluster::prepare_primary_execution_resource()
+void CpuCluster::prepare_primary_execution_resource(const std::function<bool()>& cancelled)
 {
     if (execution_pool_)
-        execution_pool_->prepare_primary_execution_resource();
+        execution_pool_->prepare_primary_execution_resource(cancelled);
 }
 
 std::size_t CpuCluster::precompile_lane_count() const noexcept

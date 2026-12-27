@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -1959,11 +1960,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     if (queue == kqueues_.end())
         return std::nullopt;
     std::uint32_t written = 0;
-    std::size_t port_index = 0;
+    std::size_t port_index = 0, candidate_index = 0;
     std::optional<std::uint64_t> sampled_guest_time;
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
     const auto probe = [&](const KeventRegistration& knote, MachMessageQos* qos) -> std::optional<std::uint32_t> {
-        if (mach_kevent_observation_current(knote))
+        // The request sampled all Mach sources before selecting QoS buckets.
+        // Only reuse that observation for its zero-capacity readiness check.
+        if ((!event_count && qos_probe && qos_probe->mach_sources_empty) ||
+            mach_kevent_observation_current(knote))
             return std::nullopt;
         if (!mach_lock.owns_lock())
             mach_lock.lock();
@@ -1971,6 +1975,13 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     };
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
+        if (qos_probe && qos_probe->indexed) {
+            assert(!event_count);
+            if (candidate_index == qos_probe->candidates.size())
+                break;
+            registration = queue->second.begin() +
+                static_cast<std::ptrdiff_t>(qos_probe->candidates[candidate_index++]);
+        }
         if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
                 registration->deferred_delete))
             mach_lock.unlock();

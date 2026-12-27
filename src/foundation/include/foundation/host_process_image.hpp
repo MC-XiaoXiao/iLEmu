@@ -34,7 +34,7 @@ private:
 class HostProcessImagePreparer {
 public:
     HostProcessImagePreparer(std::filesystem::path rootfs,
-        ArmArchitectureVersion architecture);
+        ArmArchitectureVersion architecture, ExecutableCatalog* catalog = nullptr);
     ~HostProcessImagePreparer();
     [[nodiscard]] std::shared_ptr<ProcessImagePreparation> prepare(
         std::string path, std::filesystem::path working_directory,
@@ -44,6 +44,7 @@ private:
     struct Admission;
     std::filesystem::path rootfs_;
     ArmArchitectureVersion architecture_;
+    ExecutableCatalog* catalog_;
     std::shared_ptr<std::atomic<std::size_t>> admitted_ {
         std::make_shared<std::atomic<std::size_t>>() };
     HostResourceController worker_;

@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "foundation/android_thread_affinity.hpp"
 #include "graphics/frame_work_counters.hpp"
 #include "gles_camera_scanout.hpp"
 #include "graphics/program_target_cache.hpp"
@@ -97,6 +98,7 @@ namespace {
 
     struct Backend {
         std::atomic_bool retiring { false };
+        std::atomic_uint64_t last_failure {};
         std::unique_ptr<GlesProgramRenderer> renderer;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
@@ -177,13 +179,13 @@ namespace {
             std::shared_ptr<HostSurface> write_target = { },
             Scheduling scheduling = { },
             std::shared_ptr<const GlesWorkCompletion> predecessor = { },
-            bool* defer_wake = nullptr)
+            bool* defer_wake = nullptr, Backend* error_owner = nullptr)
         {
             if (bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
             auto result = std::make_shared<GlesWorkResult>();
             Command command { 0, command_bytes,
-                { result, bytes, write_target, predecessor, std::move(execute) },
+                { result, bytes, write_target, predecessor, std::move(execute), error_owner },
                 std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
             if (!capacity_locked(bytes, command_bytes))
@@ -400,7 +402,7 @@ namespace {
             // native guest helpers. Bridge adjacent draws, then park so
             // the producer can finish preparing the next batch.
 #if defined(__ANDROID__)
-            constexpr auto window = std::chrono::microseconds { 15 };
+            constexpr auto window = std::chrono::microseconds { 35 };
 #else
             constexpr auto window = std::chrono::microseconds { 120 };
 #endif
@@ -444,6 +446,7 @@ namespace {
             std::shared_ptr<HostSurface> write_target;
             std::shared_ptr<const GlesWorkCompletion> predecessor;
             std::function<bool(DisplayFrame&)> execute;
+            Backend* error_owner {}; // Retained by the draw/clear closure.
 
             void run()
             {
@@ -458,6 +461,11 @@ namespace {
                     std::vector<std::uint32_t>().swap(result->frame.pixels);
                     success = false;
                 }
+                // Publish the hint before Ready. A concurrent early query may
+                // find the head pending, but cannot consume the hint until
+                // reap() advances past this sequence.
+                if (!success && error_owner)
+                    error_owner->last_failure.store(result->sequence(), std::memory_order_release);
                 result->publish(success);
             }
         };
@@ -473,6 +481,7 @@ namespace {
         {
 #if defined(__ANDROID__)
             pthread_setname_np(pthread_self(), "ilemu-gles");
+            ilemu::prefer_android_fast_cores();
 #endif
             // Driver/display initialization can take several display periods.
             // Do it with the first host graphics work, before a Guest shader
@@ -815,7 +824,7 @@ namespace {
         draw.freeze_attributes();
         packet->draw = std::move(draw);
         // Preparation has consumed attributes/link metadata. Execution uses
-        // only uniform values; never copy declarations or guest object stores.
+        // only the shared copy-on-write Uniforms snapshot.
         packet->program.uniforms = packet->draw.state->uniforms;
         packet->draw.state = &packet->program;
         packet->raster = raster;
@@ -1443,7 +1452,6 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
-                    backend->samples.erase(surface.get());
                     packet->shared_target =
                         renderer->capture_program_target(surface,
                             packet->raster.render_target_inverted_vertical, packet->load);
@@ -1585,10 +1593,6 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                 if (renderer) {
                     if (!packet->textures.capture(renderer, &packet->draw, &backend->samples))
                         return false;
-                    // Drop any cached sample for this destination after capturing
-                    // read inputs so self-sampling stays safe while non-feedback
-                    // targets release their allocation for in-place reuse.
-                    backend->samples.erase(surface.get());
                     packet->frame.pixels.clear();
                     packet->shared_target = renderer->capture_program_target(
                         surface, packet->raster.render_target_inverted_vertical, packet->load);
@@ -1604,6 +1608,11 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                         packet->mode, packet->raster, packet->shared_target);
                     resident.failed = !ok;
                     if (ok) {
+                        // Capture alone never modifies the source. Keep aliases
+                        // alive through feedback draws and failed submissions.
+                        if (packet->draw.vertex_count && packet->draw.instance_count &&
+                            std::ranges::any_of(packet->raster.color_mask, [](bool enabled) { return enabled; }))
+                            backend->samples.erase(packet->shared_target->surface().get());
                         resident.shared_target = packet->shared_target;
                         resident.inverted_vertical = packet->raster.render_target_inverted_vertical;
                         if (packet->camera) {
@@ -1617,7 +1626,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
                     packet->draw, packet->mode, packet->raster);
                 return !resident.failed;
             },
-            draw->bytes);
+            draw->bytes, {}, {}, {}, nullptr, state_->backend.get());
         if (!result) {
             state_->pending.pop_back();
             return { };
@@ -1655,7 +1664,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_clear(
                 resident.failed = true;
                 resident.failed = !backend->renderer->clear(key, color, mask, scissor_enabled, box);
                 return !resident.failed;
-            });
+            }, 0, {}, {}, {}, nullptr, state_->backend.get());
         if (!result) {
             state_->pending.pop_back();
             return {};
@@ -1678,6 +1687,15 @@ bool GlesProgramWorker::has_pending_work() const noexcept
 {
     return state_ && (!state_->pending.empty() || !state_->errors.empty());
 }
+bool GlesProgramWorker::errors_ready() const noexcept
+{
+    // Successful draws need no collection on glGetError. Normal admission
+    // and core polling still reclaim their credits.
+    return state_ && (!state_->errors.empty() ||
+        (!state_->pending.empty() && state_->pending.front().sequence <=
+            state_->backend->last_failure.load(std::memory_order_acquire)));
+}
+
 std::vector<std::size_t> GlesProgramWorker::collect_errors()
 {
     state_->reap();

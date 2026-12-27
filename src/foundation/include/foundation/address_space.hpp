@@ -108,10 +108,14 @@ public:
     // The firmware, checked reads and the software CPU keep the original STR.
     void set_native_release_store(std::uint32_t entry,
         const FirmwareRoutine& routine, std::uint32_t offset);
-    // A task with a potentially writable alias takes a serial native lease.
-    [[nodiscard]] bool native_has_writable_aliases() const noexcept
+    std::size_t trim_idle_native_memory();
+    [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept { return native_shared_read_mask_.load(); }
+    [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept { return native_shared_write_mask_.load(); }
+    [[nodiscard]] bool native_has_writable_aliases() const noexcept { return native_shared_write_mask() != 0; }
+    [[nodiscard]] bool native_shared_conflicts_with(const AddressSpace& other) const noexcept
     {
-        return native_has_writable_aliases_.load(std::memory_order_acquire);
+        return (native_shared_write_mask() & (other.native_shared_read_mask() | other.native_shared_write_mask())) ||
+            (other.native_shared_write_mask() & native_shared_read_mask());
     }
 
     // Bind before execution. The task owns history across address-space
@@ -322,7 +326,7 @@ public:
     class RetiredMappings;
     // Flush shared data and revoke live pointers/leases before detaching VM
     // ownership. The returned object only releases already-retired storage.
-    enum class Retirement { Clear, Exec };
+    enum class Retirement { Clear, Exec, Exit };
     [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings(
         Retirement reason = Retirement::Clear);
     struct ProtectResult {
@@ -649,6 +653,8 @@ public:
 private:
     friend class ExecutionMemory;
     class NativeLease;
+    static void retire_native_session(std::unique_ptr<execution::NativeMemorySession> session);
+    void reclaim_canonical_storage(std::size_t min_run);
     void with_native_memory(std::optional<MemoryFault>&, void*, execution::NativeMemory::LeaseCallback);
     [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
     acquire_native_memory(std::optional<MemoryFault>& fault);
@@ -997,14 +1003,11 @@ private:
     bool writable_page_locked(std::uint32_t address) const;
     void split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all);
     void update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable);
-    std::size_t native_shared_file_mapping_count_ {};
-    std::size_t native_shared_page_count_ {};
-    void publish_native_aliases_locked() noexcept
-    {
-        native_has_writable_aliases_.store(native_shared_file_mapping_count_ ||
-            native_shared_page_count_, std::memory_order_release);
-    }
-    std::atomic<bool> native_has_writable_aliases_ { };
+    static unsigned shared_bucket(const GuestFileBacking* file) noexcept;
+    static unsigned shared_bucket(const Page& page) noexcept;
+    void adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept;
+    std::array<std::uint32_t, 64> native_shared_read_counts_ {}, native_shared_write_counts_ {};
+    std::atomic<std::uint64_t> native_shared_read_mask_ {}, native_shared_write_mask_ {};
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>,
         execution::native_canonical_arena_count> native_canonical_arenas_;

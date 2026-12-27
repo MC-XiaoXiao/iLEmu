@@ -20,6 +20,9 @@ public:
         std::shared_ptr<void> display_owner,
         std::shared_ptr<GlesProgramTarget> input);
     ~EglAndroidProgramTarget() override;
+    // A published wrapper only remembers the texture's import identity.
+    // Reacquisition still consumes the new producer fence.
+    bool reacquire(std::shared_ptr<void> display_owner, std::shared_ptr<GlesProgramTarget> input);
     // Always consume the producer fence, including on GL texture cache hits.
     [[nodiscard]] static EGLImageKHR import_image(EGLDisplay display,
         std::shared_ptr<void> display_owner, AndroidProgramTarget& native,
@@ -39,7 +42,7 @@ public:
 private:
     EGLDisplay display_;
     class Image;
-    std::shared_ptr<void> image_;
+    std::weak_ptr<void> image_;
     std::shared_ptr<GlesProgramTarget> input_;
 };
 }

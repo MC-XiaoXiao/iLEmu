@@ -114,13 +114,11 @@ struct GlesProgramDraw : GlesFragmentState {
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
-#if defined(__ANDROID__)
     // Ordered, immutable copies for the 2D bank only. A texture name may
     // occur on several units, all of which share the same captured image.
     std::array<std::shared_ptr<GlesProgramTarget>,
         gles_abi::programmable_texture_unit_count> sampled_images { };
     std::array<bool, gles_abi::programmable_texture_unit_count> flip_sample_rows {};
-#endif
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
     std::vector<std::uint32_t> indices_u32;
@@ -387,6 +385,7 @@ public:
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] bool has_pending_work() const noexcept;
+    [[nodiscard]] bool errors_ready() const noexcept;
     [[nodiscard]] std::vector<std::size_t> collect_errors();
     // Guest thread-slot reuse must not inherit a retired issuer's errors.
     // Accepted commands still execute; only their now-absent observer retires.

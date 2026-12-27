@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -17,6 +18,10 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <pthread.h>
+#endif
 
 namespace ilemu {
 
@@ -482,8 +487,11 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
 
 void GuestExecutionCoordinator::worker_loop(std::size_t index)
 {
-    // Each slot has a stable host worker and memory view; host affinity remains
-    // the OS scheduler's responsibility and is not part of Guest CPU identity.
+#if defined(__linux__) || defined(__ANDROID__)
+    char name[32];
+    std::snprintf(name, sizeof(name), "ilemu-lane-%zu", index);
+    pthread_setname_np(pthread_self(), name);
+#endif
     std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels[index];
     for (;;) {

@@ -1608,22 +1608,26 @@ struct KernelSharedState {
         std::uint32_t pid { };
         std::chrono::steady_clock::time_point deadline;
         std::chrono::steady_clock::time_point propagate_until;
+        std::uint32_t reply_object {};
     };
     std::vector<ForegroundIpcBoostEntry> foreground_ipc_boosts;
     std::atomic<bool> foreground_ipc_boosts_active { false };
 
     void note_foreground_ipc_boost_locked(std::uint32_t target_pid,
         bool direct, std::chrono::steady_clock::time_point deadline,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+        std::uint32_t reply_object = 0)
     {
         constexpr std::size_t limit = 16;
         const ForegroundIpcBoostEntry boost { target_pid, deadline,
-            direct ? deadline : std::chrono::steady_clock::time_point::min() };
+            direct ? deadline : std::chrono::steady_clock::time_point::min(), reply_object };
         auto& boosts = foreground_ipc_boosts;
         std::erase_if(boosts,
             [now](const auto& entry) { return entry.deadline <= now; });
         const auto found = std::find_if(boosts.begin(), boosts.end(),
-            [target_pid](const auto& entry) { return entry.pid == target_pid; });
+            [=](const auto& entry) {
+                return entry.pid == target_pid && entry.reply_object == reply_object;
+            });
         if (found != boosts.end()) {
             // Indirect traffic neither revokes nor renews a direct grant.
             found->deadline = std::max(found->deadline, deadline);
@@ -1650,8 +1654,8 @@ struct KernelSharedState {
     {
         if (foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
             for (const auto& entry : foreground_ipc_boosts)
-                if (entry.pid == pid && now < entry.deadline)
-                    return now < entry.propagate_until ? 1U : 0U;
+                if (entry.pid == pid && now < entry.propagate_until)
+                    return 1U;
         }
         return 0;
     }
@@ -1678,7 +1682,8 @@ struct KernelSharedState {
         if (foreground_ipc_boosts.empty())
             foreground_ipc_boosts_active.store(false, std::memory_order_release);
         for (const auto& entry : foreground_ipc_boosts)
-            out.push_back(entry.pid);
+            if (std::find(out.begin(), out.end(), entry.pid) == out.end())
+                out.push_back(entry.pid);
     }
 
     // launchd's actual temporary-owner binding; the importance model remains
@@ -1778,13 +1783,19 @@ struct KernelSharedState {
                 }
             }
         }
+        note_mach_queue_activity_locked(destination);
+        return receiver;
+    }
+
+    // A newly exposed head can change the QoS bucket of a busy Mach knote.
+    void note_mach_queue_activity_locked(std::uint32_t destination)
+    {
         mach_queue_generation.note_enqueue(destination);
         if (const auto links = mach_port_set_links_by_member.find(destination);
             links != mach_port_set_links_by_member.end()) {
             for (const auto& link : links->second)
                 mach_queue_generation.note_enqueue(link.set_object);
         }
-        return receiver;
     }
 
     // The caller holds mach_mutex. Deliver armed name notifications when a
@@ -1809,6 +1820,11 @@ struct KernelSharedState {
                 grant_mach_send_slots_locked(destination, 1);
         }
         notify_send_possible_locked(destination);
+        if (const auto queue = mach_queues.find(destination);
+            queue != mach_queues.end() && !queue->second.empty()) {
+            note_mach_queue_activity_locked(destination);
+            return;
+        }
         const auto links = mach_port_set_links_by_member.find(destination);
         if (links == mach_port_set_links_by_member.end())
             return;
@@ -1816,12 +1832,13 @@ struct KernelSharedState {
             const auto preposts = mach_port_set_preposts.find(link.set_object);
             if (preposts == mach_port_set_preposts.end())
                 continue;
-            const auto queue = mach_queues.find(destination);
-            if (queue != mach_queues.end() && !queue->second.empty())
-                continue;
-            std::erase(preposts->second, destination);
+            // A canceled notification can leave an empty member ahead of
+            // the first readable one. Do not infer visibility from front().
+            const auto removed = std::erase(preposts->second, destination);
             if (preposts->second.empty())
                 mach_port_set_preposts.erase(preposts);
+            else if (removed)
+                mach_queue_generation.note_enqueue(link.set_object);
         }
     }
 
@@ -2146,6 +2163,13 @@ struct KernelSharedState {
         iokit_interest_notifications;
     // Keyed by the global IOUserClient connection object. The notification
     // port is also a global ipc_port object, never a task-local Mach name.
+    // Published with the display schedule under mach_mutex. Collisions
+    // only cause an extra locked lookup, never a false negative.
+    std::atomic<std::uint64_t> display_vsync_enabled_mask {};
+    static constexpr std::uint64_t display_owner_bit(std::uint32_t pid)
+    {
+        return std::uint64_t { 1 } << (pid & 63U);
+    }
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
     std::atomic_uint64_t display_vsync_generation { 1 }, next_display_vsync_deadline_ns { UINT64_MAX };
     std::atomic_uint32_t next_display_vsync_owner_pid { };

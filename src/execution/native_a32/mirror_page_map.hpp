@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ilemu::execution::native_a32 {
 
@@ -137,8 +138,75 @@ class MirrorPageMap {
         }
     };
     struct Leaf {
-        Bitmap bitmap;
-        std::array<std::unique_ptr<Entry>, width> entries;
+        using Ptr = std::unique_ptr<Entry>;
+        struct Dense {
+            Bitmap bitmap;
+            std::array<Ptr, width> entries;
+            unsigned count {};
+        };
+        static constexpr unsigned threshold = 32;
+        std::vector<Ptr> sparse;
+        std::unique_ptr<Dense> dense;
+
+        static unsigned offset(const Ptr& entry) noexcept
+        {
+            return entry->first / page_bytes % width;
+        }
+        auto lower(unsigned i) noexcept
+        {
+            return std::ranges::lower_bound(sparse, i, {}, offset);
+        }
+        Entry* find(unsigned i) noexcept
+        {
+            if (dense)
+                return dense->entries[i].get();
+            auto it = lower(i);
+            return it != sparse.end() && offset(*it) == i ? it->get() : nullptr;
+        }
+        Entry* next(unsigned i) noexcept
+        {
+            if (!dense) {
+                auto it = lower(i);
+                return it == sparse.end() ? nullptr : it->get();
+            }
+            auto hit = dense->bitmap.next(i);
+            return hit == width ? nullptr : dense->entries[hit].get();
+        }
+        void insert(unsigned i, Ptr entry)
+        {
+            if (!dense && sparse.size() < threshold) {
+                sparse.insert(lower(i), std::move(entry));
+                return;
+            }
+            if (!dense) {
+                dense = std::make_unique<Dense>();
+                for (auto& item : sparse) {
+                    auto index = offset(item);
+                    dense->bitmap.set(index);
+                    dense->entries[index] = std::move(item);
+                }
+                dense->count = threshold;
+                sparse.clear(); // Retain capacity for allocation-free demotion.
+            }
+            dense->entries[i] = std::move(entry);
+            dense->bitmap.set(i);
+            ++dense->count;
+        }
+        bool erase(unsigned i) noexcept
+        {
+            if (!dense) {
+                sparse.erase(lower(i));
+                return sparse.empty();
+            }
+            dense->entries[i].reset();
+            dense->bitmap.reset(i);
+            if (--dense->count == threshold) {
+                for (auto j = dense->bitmap.next(0); j < width; j = dense->bitmap.next(j + 1))
+                    sparse.push_back(std::move(dense->entries[j]));
+                dense.reset();
+            }
+            return false;
+        }
     };
     Bitmap bitmap_;
     std::array<std::unique_ptr<Leaf>, width> leaves_ {};
@@ -176,7 +244,7 @@ public:
     {
         const auto number = base / page_bytes;
         const auto& leaf = leaves_[number / width];
-        return { this, leaf && !(base % page_bytes) ? leaf->entries[number % width].get() : nullptr };
+        return { this, leaf && !(base % page_bytes) ? leaf->find(number % width) : nullptr };
     }
     bool contains(std::uint32_t base) { return find(base) != end(); }
 
@@ -196,14 +264,14 @@ public:
         auto& leaf = leaves_[number / width];
         if (!leaf)
             leaf = std::make_unique<Leaf>();
-        auto& entry = leaf->entries[number % width];
-        if (entry)
-            return { iterator(this, entry.get()), false };
-        entry = std::make_unique<Entry>(base, std::move(snapshot));
-        leaf->bitmap.set(number % width);
+        if (auto* existing = leaf->find(number % width))
+            return { iterator(this, existing), false };
+        auto entry = std::make_unique<Entry>(base, std::move(snapshot));
+        auto* inserted = entry.get();
+        leaf->insert(number % width, std::move(entry));
         bitmap_.set(number / width);
         ++size_;
-        return { iterator(this, entry.get()), true };
+        return { iterator(this, inserted), true };
     }
     void erase(std::uint32_t base)
     {
@@ -214,9 +282,7 @@ public:
     {
         const auto number = page->first / page_bytes;
         auto& leaf = leaves_[number / width];
-        leaf->entries[number % width].reset();
-        leaf->bitmap.reset(number % width);
-        if (!leaf->bitmap.occupied) {
+        if (leaf->erase(number % width)) {
             bitmap_.reset(number / width);
             leaf.reset();
         }
@@ -235,14 +301,10 @@ private:
         auto index = bitmap_.next(number / width);
         if (index == width)
             return end();
-        auto offset = leaves_[index]->bitmap.next(index == number / width ? number % width : 0);
-        if (offset == width) {
-            index = bitmap_.next(index + 1);
-            if (index == width)
-                return end();
-            offset = leaves_[index]->bitmap.next(0);
-        }
-        return { this, leaves_[index]->entries[offset].get() };
+        if (auto* entry = leaves_[index]->next(index == number / width ? number % width : 0))
+            return { this, entry };
+        index = bitmap_.next(index + 1);
+        return index == width ? end() : iterator(this, leaves_[index]->next(0));
     }
 };
 

@@ -151,6 +151,7 @@ static volatile sig_atomic_t record_words;
 static uint32_t register_calls[ILEMU_A32_MAX_REGISTER_CALLS][ILEMU_A32_RECORD_WORDS];
 static volatile sig_atomic_t svc_batch_opcode;
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
+#include "page_occupancy.h"
 static uint8_t immutable_bits[sizeof(pages) / 8];
 
 static bool immutable_page(uint32_t index)
@@ -330,7 +331,7 @@ static void set_registers(mcontext_t *context, const IlemuA32State *state)
 
 static uint8_t page_flags(uint32_t address)
 {
-    return pages[address / ILEMU_A32_PAGE_SIZE];
+    return __atomic_load_n(&pages[address / ILEMU_A32_PAGE_SIZE], __ATOMIC_RELAXED);
 }
 
 static int native_protection(uint32_t protection)
@@ -860,7 +861,7 @@ static bool promote_guarded_page(const siginfo_t *info, const mcontext_t *contex
             return false;
     }
     const uint32_t index = operand / ILEMU_A32_PAGE_SIZE;
-    const uint8_t flags = pages[index];
+    const uint8_t flags = page_flags(operand);
     const bool tracked = flags == TRACKED_RO_PAGE;
     const bool granted = parallel_run && normal_write &&
         (flags == PRIVATE_RW_PAGE || flags == TRACKED_RW_PAGE);
@@ -896,10 +897,10 @@ static bool promote_guarded_page(const siginfo_t *info, const mcontext_t *contex
 
     // Signals are masked by the handler. The guest cannot continue until its
     // now-writable page is recorded in the reply, including before a timeout.
-    pages[index] = tracked ? TRACKED_RW_PAGE : PRIVATE_RW_PAGE;
     const sig_atomic_t slot = dirty_count;
     run_output.dirty_pages[slot] = base;
     dirty_count = slot + 1;
+    __atomic_store_n(&pages[index], tracked ? TRACKED_RW_PAGE : PRIVATE_RW_PAGE, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -987,7 +988,12 @@ static bool record_register_call(mcontext_t *context)
         const unsigned words = ilemu_a32_stack_words(run_request.inline_data.entries[2 * k + 1]);
         uint32_t *stack = &register_calls[n][5];
         unsigned payload = words;
-        if (words >= 4) {
+        if (words == 15) {
+            const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
+            payload = 16;
+            if (!snapshot_words(stack, prefix ? context->arm_r1 : context->arm_r0, payload))
+                return false;
+        } else if (words >= 4) {
             const bool prefix = run_request.inline_data.entries[2 * k] & ILEMU_A32_REGISTER_REQUIRE_R0;
             const bool matrix = words == 8 || words == 13 || words == 14;
             const uint32_t count = prefix ? context->arm_r2 : context->arm_r1;
@@ -1097,7 +1103,7 @@ static bool darwin_svc(const mcontext_t *context)
     return instruction == (thumb ? 0xdf80U : 0xef000080U);
 }
 
-// The serial run pins the map. Accept only sealed canonical storage or a
+// The run pins the map. Accept only sealed canonical storage or a
 // private page already granted and journaled for this run. Never promote a
 // page here. Validate all destinations before the first store so a fallback
 // preserves the kernel's partial-copyout and EFAULT behavior.
@@ -1112,15 +1118,6 @@ static bool writable_clock_pair(uint32_t address)
     return flags == CANONICAL_RW || flags == PRIVATE_RW_PAGE || flags == TRACKED_RW_PAGE;
 }
 
-static void write_clock_pair(uint32_t address, uint32_t low, uint32_t high)
-{
-    if (address) {
-        volatile uint32_t *out = (volatile uint32_t *)(uintptr_t)address;
-        out[0] = low;
-        out[1] = high;
-    }
-}
-
 // Entry is on the faulting pthread with guest TLS installed. No libc,
 // owner rendezvous or peer interrupt on success.
 static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
@@ -1133,11 +1130,13 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
         !darwin_svc(context))
         return false;
     const uint32_t number = context->arm_ip;
+    if (!ilemu_thread_entry_ordered(&kernel_view, number, (unsigned)register_count))
+        return false;
     uint32_t value;
-    if (ilemu_thread_trap(&kernel_view, number, parallel_run, context->arm_r1,
+    if (ilemu_thread_trap(&kernel_view, &carrier->request->thread, number, context->arm_r1,
             context->arm_r2, writable_clock_pair, &value)) {
         context->arm_r0 = value;
-        if (number == 180U) {
+        if (number == 180U || number == 286U) {
             context->arm_cpsr |= 1U << 29;
             ++result->unix_calls;
             return true;
@@ -1157,13 +1156,9 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
             const uint64_t offset = kernel_view.wall_offset_ns;
             const uint64_t wall = offset > UINT64_MAX - now ? UINT64_MAX : now + offset;
             if (kernel_view.register_timeofday == ILEMU_TIMEOFDAY_COPYOUT) {
-                if (parallel_run || !writable_clock_pair(context->arm_r0) ||
-                    !writable_clock_pair(context->arm_r1) || !writable_clock_pair(context->arm_r2))
+                if (!ilemu_timeofday_copyout(context->arm_r0, context->arm_r1,
+                        context->arm_r2, wall, now, writable_clock_pair))
                     return false;
-                write_clock_pair(context->arm_r0, (uint32_t)(wall / 1000000000U),
-                    (uint32_t)(wall % 1000000000U) / 1000U);
-                write_clock_pair(context->arm_r1, 0, 0);
-                write_clock_pair(context->arm_r2, (uint32_t)now, (uint32_t)(now >> 32));
                 context->arm_r0 = context->arm_r1 = 0;
             } else {
                 return_clock(context, wall);
@@ -1274,7 +1269,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             }
         }
         if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
-            ((!register_count && enter_thread_kernel(carrier, &context->uc_mcontext)) ||
+            (enter_thread_kernel(carrier, &context->uc_mcontext) ||
                 (svc_batch_opcode && serve_svc_batch(carrier, &context->uc_mcontext)) ||
                 (register_calls_enabled && record_register_call(&context->uc_mcontext))))
             return;
@@ -1579,6 +1574,7 @@ static int map_range(const IlemuA32Range *range)
     }
     uint8_t *flags = &pages[range->address / ILEMU_A32_PAGE_SIZE];
     fill_page_flags(flags, range->size / ILEMU_A32_PAGE_SIZE, GUEST_MAPPED | range->protection);
+    update_occupancy(range->address / ILEMU_A32_PAGE_SIZE, range->size / ILEMU_A32_PAGE_SIZE, true);
     return 0;
 }
 
@@ -1622,7 +1618,7 @@ static bool mapped_prefix(uint32_t base, uint32_t page_count)
     // One byte per 4 KiB page fits in transfer for the whole ARM32 range.
     transfer_dirty = true;
     const long status = CALL(__NR_mincore, base, page_count * ILEMU_A32_PAGE_SIZE, transfer);
-    if (page_count > 65536)
+    if (page_count > ILEMU_A32_PAGE_SIZE)
         discard_transfer();
     return status == 0;
 }
@@ -1771,6 +1767,7 @@ static void handle_data_alias(const IlemuA32Header *header)
                     finish(1);
                 error = EADDRNOTAVAIL;
             } else if (!error) {
+                update_occupancy(base / ILEMU_A32_PAGE_SIZE, 1, true);
                 pages[base / ILEMU_A32_PAGE_SIZE] = GUEST_MAPPED | GUEST_DATA_ALIAS | ILEMU_A32_READ;
             }
         }
@@ -1811,6 +1808,7 @@ static int map_immutable(const IlemuA32Immutable *request, int fd)
             finish(1);
         return EADDRNOTAVAIL;
     }
+    update_occupancy(first, count, true);
     for (uint32_t i = first; i < first + count; ++i) {
         pages[i] = GUEST_MAPPED | range->protection;
         immutable_bits[i / 8] |= 1U << (i % 8);
@@ -1879,6 +1877,7 @@ static int map_canonical_page(const IlemuA32CanonicalPage *request, int fd)
         return EADDRNOTAVAIL;
     }
     memset(&pages[base / ILEMU_A32_PAGE_SIZE], CANONICAL_RW, count);
+    update_occupancy(base / ILEMU_A32_PAGE_SIZE, count, true);
     return 0;
 }
 
@@ -1924,6 +1923,7 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
         return syscall_error(status);
     if (unmap) {
         fill_page_flags(flags, count, 0);
+        update_occupancy(range->address / ILEMU_A32_PAGE_SIZE, count, false);
         const uint32_t first = range->address / ILEMU_A32_PAGE_SIZE;
         for (uint32_t i = first; i < first + count; ++i)
             immutable_bits[i / 8] &= ~(1U << (i % 8));
@@ -2041,7 +2041,7 @@ static void handle_range(const IlemuA32Header *header)
         }
     }
     reply(opcode, error, transfer, opcode == ILEMU_A32_PULL ? range.size : 0);
-    if (range.size > 65536)
+    if (range.size > ILEMU_A32_PAGE_SIZE)
         discard_transfer();
 }
 
@@ -2339,7 +2339,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     memcpy(transfer, results, result_bytes);
     memcpy(transfer + result_bytes, run_output.dirty_pages, journal_bytes);
     reply(header->opcode, 0, transfer, result_bytes + journal_bytes);
-    if (result_bytes + journal_bytes > 65536)
+    if (result_bytes + journal_bytes > ILEMU_A32_PAGE_SIZE)
         discard_transfer();
 }
 
@@ -2433,7 +2433,7 @@ static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint
     capture_inline_pages(transfer + result_size, bases, count);
     const uint32_t bytes = result_size + (uint32_t)(count * sizeof(IlemuA32InlineDirtyPage));
     reply(opcode, 0, transfer, bytes);
-    if (bytes > 65536)
+    if (bytes > ILEMU_A32_PAGE_SIZE)
         discard_transfer();
 }
 
@@ -2523,7 +2523,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
         if (data_size && !read_all(transfer, data_size))
             finish(1);
         const int error = repair_run_page(repair, transfer, data_size);
-        if (data_size > 65536)
+        if (data_size > ILEMU_A32_PAGE_SIZE)
             discard_transfer();
         if (error) {
             reply(ILEMU_A32_RUN_AFTER_REPAIR, error, NULL, 0);
@@ -2713,7 +2713,28 @@ static void handle_read_shadow(const IlemuA32Header *header)
     reply(header->opcode, error, NULL, 0);
 }
 
-static int reset_image(void)
+static void restore_immutable(uint32_t count)
+{
+    if (count > sizeof(pages))
+        finish(1);
+    while (count--) {
+        IlemuA32Range range;
+        if (!read_all(&range, sizeof(range)) || !valid_range(&range) ||
+            (range.protection != ILEMU_A32_READ &&
+             range.protection != (ILEMU_A32_READ | ILEMU_A32_EXEC)))
+            finish(1);
+        const uint32_t first = range.address / ILEMU_A32_PAGE_SIZE;
+        const uint32_t end = first + range.size / ILEMU_A32_PAGE_SIZE;
+        for (uint32_t i = first; i < end; ++i)
+            if (!immutable_page(i) || pages[i] != GUEST_MAPPED)
+                finish(1);
+        if (CALL(__NR_mprotect, range.address, range.size, native_protection(range.protection)))
+            finish(1);
+        memset(pages + first, GUEST_MAPPED | range.protection, end - first);
+    }
+}
+
+static int reset_image(bool keep_immutable)
 {
     if (read_shadow_ready) {
         const int error = syscall_error(CALL(__NR_mprotect,
@@ -2722,20 +2743,29 @@ static int reset_image(void)
             return error;
         read_shadow_ready = 0;
     }
-    for (size_t index = 0; index < sizeof(pages);) {
-        if (!(pages[index] & GUEST_MAPPED)) {
-            ++index;
-            continue;
-        }
+    for (size_t index = next_mapped_page(0); index < sizeof(pages);
+         index = next_mapped_page(index)) {
+        const bool keep = keep_immutable && immutable_page(index);
         const size_t first = index++;
-        while (index < sizeof(pages) && (pages[index] & GUEST_MAPPED))
+        while (index < sizeof(pages) && (pages[index] & GUEST_MAPPED) &&
+               (!keep_immutable || immutable_page(index) == keep))
             ++index;
         const size_t count = index - first;
+        if (keep) {
+            // No old bytes or executable flags are visible during early dyld.
+            const int error = syscall_error(CALL(__NR_mprotect, first * ILEMU_A32_PAGE_SIZE,
+                count * ILEMU_A32_PAGE_SIZE, PROT_NONE));
+            if (error)
+                return error;
+            memset(pages + first, GUEST_MAPPED, count);
+            continue;
+        }
         const long status = CALL(__NR_munmap, first * ILEMU_A32_PAGE_SIZE,
                                  count * ILEMU_A32_PAGE_SIZE, 0);
         if (status < 0)
             return syscall_error(status);
         memset(pages + first, 0, count);
+        update_occupancy(first, count, false);
         for (size_t i = first; i < first + count; ++i)
             immutable_bits[i / 8] &= ~(1U << (i % 8));
     }
@@ -2933,7 +2963,7 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
+        ILEMU_A32_EXT_KEEP_IMMUTABLE | ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
             (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_THREAD_VIEW | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
     reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
@@ -2950,12 +2980,17 @@ static _Noreturn void command_loop(struct Carrier *owner)
         receive_next_frame();
         if (!read_all(&header, sizeof(header)))
             break;
-        if (shared_request && (header.payload_size > request_end - request_offset ||
-                (is_run_frame(header.opcode) && (request_offset != sizeof(header) ||
-                    header.payload_size != request_end - request_offset))))
-            finish(1);
         if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
-            header.status || header.payload_size > sizeof(IlemuA32Range) + ILEMU_A32_MAX_RANGE)
+            header.payload_size > sizeof(IlemuA32Range) + ILEMU_A32_MAX_RANGE)
+            finish(1);
+        if (shared_request && is_run_frame(header.opcode) && request_offset != sizeof(header))
+            finish(1);
+        if (header.status) {
+            restore_immutable(header.status);
+            header.status = 0;
+        }
+        if (shared_request && (header.payload_size > request_end - request_offset ||
+                (is_run_frame(header.opcode) && header.payload_size != request_end - request_offset)))
             finish(1);
 
         switch (header.opcode) {
@@ -3030,10 +3065,11 @@ static _Noreturn void command_loop(struct Carrier *owner)
             else
                 reply(header.opcode, ENOTSUP, NULL, 0);
             break;
+        case ILEMU_A32_RESET_KEEP_IMMUTABLE:
         case ILEMU_A32_RESET_IMAGE:
             if (header.payload_size)
                 finish(1);
-            reply(header.opcode, reset_image(), NULL, 0);
+            reply(header.opcode, reset_image(header.opcode == ILEMU_A32_RESET_KEEP_IMMUTABLE), NULL, 0);
             break;
         case ILEMU_A32_SHUTDOWN:
             if (header.payload_size)

@@ -32,6 +32,10 @@ public:
         MachMessageQos qos;
     };
     boost::container::small_vector<ReadyPort, 4> ports;
+    // Request-local indices only. Zero-capacity probes never erase knotes.
+    bool indexed = false;
+    bool mach_sources_empty = false;
+    boost::container::small_vector<std::size_t, 16> candidates;
     void add_bucket(std::uint32_t bucket) { buckets_.push_back(bucket); }
     [[nodiscard]] bool empty() const { return buckets_.empty(); }
 

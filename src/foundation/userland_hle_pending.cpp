@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "foundation/cpu.hpp"
+#include "hle_measurement.hpp"
 #include "foundation/userland_hle.hpp"
 
 #include <algorithm>
@@ -165,8 +166,12 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
     call.registration_id_ = pending.registration_id;
     call.return_boundary_ = pending.return_boundary;
     call.reparking_ = defer_siblings;
+    const HleMeasurement measurement;
     pending.completion(call);
     const bool completed = !call.pending_ready_;
+    if (completed && pending.registration_id && measurement.enabled)
+        if (const auto* registration = find_registration(pending.registration_id))
+            measurement.record(registration->image_suffix, pending.symbol);
     if (!finish_call(call))
         throw std::runtime_error { "cannot resume pending HLE return path" };
     // A completion may release another parked call without a new host edge.
@@ -180,7 +185,10 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
 void UserlandHleRegistry::register_call_gate(
     std::string suffix, std::function<void(UserlandHleCall&, const Handler&)> gate)
 {
-    call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
+    const auto entry = call_gates_.insert_or_assign(std::move(suffix), std::move(gate)).first;
+    for (auto& registration : registrations_)
+        if (registration.image_suffix == entry->first)
+            registration.gate = &entry->second;
 }
 
 void UserlandHleRegistry::cancel_pending_call(std::size_t processor)

@@ -104,6 +104,8 @@ class MachOImage {
 public:
     using VmStringResolver =
         std::function<std::optional<std::string>(std::uint32_t)>;
+    using VmWordResolver =
+        std::function<std::optional<std::uint32_t>(std::uint32_t)>;
     static MachOImage parse(const std::filesystem::path& path,
         ArmArchitectureVersion architecture = ArmArchitectureVersion::Armv6K,
         std::optional<ContentIdentity> known_identity = std::nullopt,
@@ -204,10 +206,12 @@ public:
     // version-specific virtual address.
     [[nodiscard]] std::optional<std::uint32_t> find_objc_instance_method(
         std::string_view class_name, std::string_view selector,
-        VmStringResolver external_string = { }) const;
+        VmStringResolver external_string = { },
+        VmWordResolver external_word = { }) const;
     [[nodiscard]] std::optional<std::uint32_t> find_objc_class_method(
         std::string_view class_name, std::string_view selector,
-        VmStringResolver external_string = { }) const;
+        VmStringResolver external_string = { },
+        VmWordResolver external_word = { }) const;
 
     void map_into(AddressSpace& memory,
         FileMappingBatchContext* batch_context = nullptr) const;
@@ -219,7 +223,8 @@ public:
 private:
     [[nodiscard]] std::optional<std::uint32_t> find_objc_method(
         std::string_view class_name, std::string_view selector,
-        bool class_method, const VmStringResolver& external_string) const;
+        bool class_method, const VmStringResolver& external_string,
+        const VmWordResolver& external_word) const;
     [[nodiscard]] std::span<const std::byte> byte_span() const noexcept;
 
     std::filesystem::path path_;

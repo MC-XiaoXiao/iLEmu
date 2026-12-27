@@ -68,6 +68,32 @@ bool AddressSpace::protect(
     return protect_with_result(address, size, permissions).succeeded;
 }
 
+unsigned AddressSpace::shared_bucket(const GuestFileBacking* file) noexcept
+{
+    if (!file || !file->object_identity)
+        return 63;
+    const auto identity = reinterpret_cast<std::uintptr_t>(file->object_identity.get());
+    return static_cast<unsigned>(((identity >> 4) * 0x9e3779b97f4a7c15ULL) % 63);
+}
+
+unsigned AddressSpace::shared_bucket(const Page& page) noexcept
+{
+    return shared_bucket(page.backing->file_writeback_.get());
+}
+
+void AddressSpace::adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept
+{
+    const auto bit = std::uint64_t { 1 } << bucket;
+    const auto adjust = [bit](auto& refs, auto& mask, int delta) {
+        if (delta > 0 && ++refs == 1)
+            mask.fetch_or(bit, std::memory_order_release);
+        if (delta < 0 && --refs == 0)
+            mask.fetch_and(~bit, std::memory_order_release);
+    };
+    adjust(native_shared_read_counts_[bucket], native_shared_read_mask_, readers);
+    adjust(native_shared_write_counts_[bucket], native_shared_write_mask_, writers);
+}
+
 bool AddressSpace::writable_page_locked(std::uint32_t address) const
 {
     return (page_permission_locked(address / page_size) & static_cast<unsigned>(MemoryPermission::Write)) != 0;
@@ -76,21 +102,16 @@ bool AddressSpace::writable_page_locked(std::uint32_t address) const
 void AddressSpace::update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable)
 {
     split_shared_files_locked(address, end, false);
-    const auto adjust = [&](std::size_t& count, std::uint32_t base) {
-        if (writable != writable_page_locked(base)) {
-            if (writable)
-                ++count;
-            else
-                --count;
-        }
+    const auto adjust = [&](unsigned bucket, std::uint32_t base) {
+        if (writable != writable_page_locked(base))
+            adjust_shared_locked(bucket, 0, writable ? 1 : -1);
     };
     for (auto it = file_mappings_.lower_bound(address); it != file_mappings_.end() && it->first < end; ++it)
         if (it->second.mode != PageMappingMode::CopyOnWrite && !it->second.needs_copy)
-            adjust(native_shared_file_mapping_count_, it->first);
+            adjust(shared_bucket(it->second.backing.get()), it->first);
     for (auto it = pages_->lower_bound(address); it != pages_->end() && it->first < end; ++it)
         if (it->second.shared_writable)
-            adjust(native_shared_page_count_, it->first);
-    publish_native_aliases_locked();
+            adjust(shared_bucket(it->second), it->first);
 }
 
 void AddressSpace::split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all)
@@ -109,8 +130,9 @@ void AddressSpace::split_shared_files_locked(std::uint32_t address, std::uint64_
         if (!all && (entry->second.mode == PageMappingMode::CopyOnWrite || entry->second.needs_copy))
             return;
         auto right = entry->second;
-        if (right.mode != PageMappingMode::CopyOnWrite && !right.needs_copy && writable_page_locked(entry->first))
-            ++native_shared_file_mapping_count_;
+        if (right.mode != PageMappingMode::CopyOnWrite)
+            adjust_shared_locked(shared_bucket(right.backing.get()), 1,
+                !right.needs_copy && writable_page_locked(entry->first));
         right.file_offset += point - entry->first;
         entry->second.end = point;
         file_mappings_.emplace(static_cast<std::uint32_t>(point), std::move(right));

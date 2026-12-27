@@ -281,6 +281,8 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
             call.words.size() != offset + count * components)
             return set_gl_error(call.processor, gl::invalid_value);
         words = call.words.subspan(offset);
+        if (vector)
+            ++frame_work.uniforms;
     } else if (vector && !call.live->uniform_payload().empty()) {
         ++frame_work.uniforms;
         words = call.live->uniform_payload();

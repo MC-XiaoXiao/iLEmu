@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/android_thread_affinity.hpp"
 #include "foundation/application_display.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
@@ -152,12 +153,12 @@ struct SdlDisplay::Impl {
         bool repainting { };
     };
 
-    Impl(DisplayGeometry initial_geometry, DisplayGeometry input_geometry)
+    Impl(DisplayGeometry initial_geometry, DisplayGeometry initial_input_geometry)
         : geometry { initial_geometry }
         , guest_geometry { initial_geometry }
-        , input_geometry { input_geometry }
-        , host_geometry { input_geometry }
-        , input { input_geometry }
+        , input_geometry { initial_input_geometry }
+        , host_geometry { initial_input_geometry }
+        , input { initial_input_geometry }
     {
         input.set_display_geometry(geometry);
         for (auto& slot : cpu_present_surfaces)
@@ -1150,6 +1151,7 @@ struct SdlDisplay::Impl {
         presentation_thread = std::thread([this, display_period] {
 #if defined(__linux__) || defined(__ANDROID__)
             pthread_setname_np(pthread_self(), "ilemu-present");
+            ilemu::prefer_android_fast_cores();
 #endif
 #if defined(__ANDROID__)
             using Clock = std::chrono::steady_clock;

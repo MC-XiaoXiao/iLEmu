@@ -1,14 +1,17 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/host_process_image.hpp"
+#include "foundation/executable_catalog.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
+
+#include <thread>
 
 namespace ilemu {
 namespace {
     constexpr std::size_t maximum_pending_images = 64;
 }
 struct HostProcessImagePreparer::Admission {
-    explicit Admission(std::shared_ptr<std::atomic<std::size_t>> count)
-        : count { std::move(count) }
+    explicit Admission(std::shared_ptr<std::atomic<std::size_t>> counter)
+        : count { std::move(counter) }
     {
         this->count->fetch_add(1, std::memory_order_relaxed);
     }
@@ -17,8 +20,9 @@ struct HostProcessImagePreparer::Admission {
 };
 
 HostProcessImagePreparer::HostProcessImagePreparer(std::filesystem::path rootfs,
-    ArmArchitectureVersion architecture)
-    : rootfs_ { std::move(rootfs) }, architecture_ { architecture }
+    ArmArchitectureVersion architecture, ExecutableCatalog* catalog)
+    : rootfs_ { std::move(rootfs) }, architecture_ { architecture }, catalog_ { catalog }
+    , worker_ { HostResourceBudget { .worker_count = std::thread::hardware_concurrency() >= 4 ? 2U : 1U } }
 {
 }
 HostProcessImagePreparer::~HostProcessImagePreparer() { worker_.wait_idle(); }
@@ -32,10 +36,12 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
     if (admitted_->load(std::memory_order_acquire) >= maximum_pending_images)
         return { };
     auto admission = std::make_shared<Admission>(admitted_);
-    auto request = std::make_shared<ProcessImagePreparation>();
-    request->admission_ = admission;
+    auto preparation = std::make_shared<ProcessImagePreparation>();
+    preparation->admission_ = admission;
     const auto task = worker_.submit(HostWorkKind::Maintenance, std::nullopt,
-        [pending = std::weak_ptr { request }, admission = std::move(admission),
+        [pending = std::weak_ptr { preparation }, admission = std::move(admission),
+            // Snapshot the copy-on-write index on the coordinator before refresh.
+            catalog = catalog_ ? std::optional { *catalog_ } : std::nullopt,
             rootfs = rootfs_, architecture = architecture_,
             path = std::move(path), cwd = std::move(working_directory),
             arguments = std::move(arguments)]() mutable {
@@ -51,7 +57,8 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
                     if (std::filesystem::path { path }.is_relative())
                         path = (std::filesystem::path { "/" } /
                             host.lexically_relative(rootfs)).generic_string();
-                    request->image_ = ProcessImageLoader { rootfs, architecture }
+                    request->image_ = ProcessImageLoader { rootfs, architecture,
+                        catalog ? &*catalog : nullptr }
                         .prepare(std::move(path), std::move(arguments));
                 }
             } catch (const std::exception&) {
@@ -59,6 +66,6 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
             }
             request->ready_.store(true, std::memory_order_release);
         });
-    return task ? request : nullptr;
+    return task ? preparation : nullptr;
 }
 } // namespace ilemu

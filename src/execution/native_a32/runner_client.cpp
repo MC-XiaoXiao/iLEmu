@@ -173,8 +173,13 @@ std::uint32_t slot_flags(std::uint32_t slot, bool background)
     return (slot << 1U) | (background ? 1U : 0U);
 }
 
+IlemuA32ThreadView thread_view(const IlemuKernelView& view)
+{
+    return { view.thread_self_id, view.signal_mask, view.has_signal_mask, 0 };
+}
+
 void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
-    std::uint32_t timeout_ms, std::uint32_t flags)
+    std::uint32_t timeout_ms, std::uint32_t flags, IlemuA32ThreadView view)
 {
     std::ranges::copy(thread.registers, request.state.regs);
     request.state.cpsr = thread.cpsr;
@@ -185,6 +190,7 @@ void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
     request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
     request.timeout_ms = timeout_ms;
     request.reserved = flags;
+    request.thread = view;
 }
 
 } // namespace
@@ -285,7 +291,7 @@ public:
         if (owner.reply_futex_ && !sample) {
             owner.last_reply_parked_ = park_for_reply(owner, reply, deadline, skip_spin);
         } else if (frame_state(&reply) == ILEMU_A32_LISTENING) {
-            wait_for_reply(reply, deadline, 140us, sample);
+            wait_for_reply(reply, deadline, sample ? 140us : 40us, sample);
         }
         const auto length = take_frame(&reply);
         if (!length || length == ILEMU_A32_WAITING)
@@ -322,25 +328,35 @@ private:
     {
         if (frame_state(&reply) != ILEMU_A32_LISTENING)
             return false;
-        if (!skip_spin) {
 #if defined(__aarch64__)
-            static const std::uint64_t spin_ticks = [] {
+        if (!skip_spin) {
+            static const std::uint64_t counter_frequency = [] {
                 std::uint64_t frequency = 0;
                 asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-                return frequency / 12500; // ~80 us bounded hardware-counter spin (0 VDSO calls)
+                return frequency;
             }();
+#if defined(__ANDROID__)
+            const bool control_owner = ExchangeScope::current() != nullptr;
+#else
+            constexpr bool control_owner = false;
+#endif
+            const auto divisor = control_owner ? 12500U : (owner.last_reply_parked_ ? 125000U : 40000U);
+            const auto iterations = control_owner ? 32U : 16U;
             std::uint64_t now;
             asm volatile("mrs %0, cntvct_el0" : "=r"(now));
-            const auto until = now + spin_ticks;
+            const auto until = now + counter_frequency / divisor;
             do {
-                for (unsigned i = 0; i < 64; ++i) {
+                for (unsigned i = 0; i < iterations; ++i) {
                     if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
                         return false;
                     asm volatile("yield");
                 }
                 asm volatile("mrs %0, cntvct_el0" : "=r"(now));
             } while (now < until);
-#elif defined(__x86_64__) || defined(__i386__)
+        }
+#else
+        if (!skip_spin) {
+#if defined(__x86_64__) || defined(__i386__)
             for (unsigned i = 0; i < 512; ++i) {
                 if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
                     return false;
@@ -348,10 +364,12 @@ private:
             }
 #endif
         }
+#endif
         std::uint32_t expected = ILEMU_A32_LISTENING;
         if (!__atomic_compare_exchange_n(&reply.state, &expected, ILEMU_A32_WAITING,
                 false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return false;
+        bool parked = false;
         while (frame_state(&reply) == ILEMU_A32_WAITING) {
             owner.check_startup();
             const auto remaining = deadline - Clock::now();
@@ -360,6 +378,7 @@ private:
             const auto slice = std::min<Clock::duration>(remaining, owner.startup_ ? 1ms : 20ms);
             const timespec timeout { 0, static_cast<long>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(slice).count()) };
+            parked = true;
             if (syscall(SYS_futex, &reply.state, FUTEX_WAIT, ILEMU_A32_WAITING,
                     &timeout, nullptr, 0) == 0 || errno == EINTR || errno == EAGAIN)
                 continue;
@@ -375,7 +394,7 @@ private:
             if (pipe.revents & POLLIN)
                 break;
         }
-        return true;
+        return parked;
     }
 
     void wait_for_reply(const IlemuA32FrameSlot& reply,
@@ -541,6 +560,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         receive_bytes(writable_bytes_of(greeting).first(size), deadline);
         const auto& hello = greeting.hello;
         reply_futex_ = (greeting.extensions & ILEMU_A32_EXT_REPLY_FUTEX) != 0;
+        keep_immutable_ = (greeting.extensions & ILEMU_A32_EXT_KEEP_IMMUTABLE) != 0;
         immutable_supported_ = (greeting.extensions & ILEMU_A32_EXT_IMMUTABLE) != 0;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
@@ -616,7 +636,11 @@ bool RunnerClient::reset_image()
     if (!reset_image_supported_)
         return false;
     ++layout_generation_;
-    command(ILEMU_A32_RESET_IMAGE, {}, {}, {});
+    command(keep_immutable_ ? ILEMU_A32_RESET_KEEP_IMMUTABLE : ILEMU_A32_RESET_IMAGE, {}, {}, {});
+    kernel_view_.reset();
+    thread_view_ = {};
+    run_slot_flags_ = 0;
+    thread_requests_.clear();
     return true;
 }
 
@@ -1066,10 +1090,9 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
             snapshot.register_timeofday = ILEMU_TIMEOFDAY_HOST;
         if (!svc_clock_supported_)
             snapshot.boot_host_ns = UINT64_MAX;
-        if (slot != 0)
-            seen_multiple_slots_ = true;
-        if (seen_multiple_slots_)
-            snapshot.thread_self_id = 0;
+        // Only task-wide state needs a separate SET_KERNEL_VIEW exchange.
+        thread_view_ = thread_view(snapshot);
+        snapshot.thread_self_id = snapshot.signal_mask = snapshot.has_signal_mask = 0;
         if (!kernel_view_ || std::memcmp(&*kernel_view_, &snapshot, sizeof(snapshot))) {
             const auto length = thread_view_supported_ ? sizeof(snapshot) : offsetof(IlemuKernelView, thread_self_id);
             command(ILEMU_A32_SET_KERNEL_VIEW, bytes_of(snapshot).first(length), {}, {});
@@ -1112,15 +1135,13 @@ void RunnerClient::prepare_run_exchange()
 }
 
 std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
-    std::span<const CpuThreadState* const> threads, std::span<const bool> background,
-    std::span<const std::uint32_t> slots, std::uint32_t timeout_ms,
+    std::span<const ThreadRun> threads, std::uint32_t timeout_ms,
     std::span<IlemuA32RunResult> results)
 {
     const auto limit = thread_slots_supported_ ? ILEMU_A32_MAX_THREAD_SLOTS : ILEMU_A32_MAX_THREADS;
     if (!supports_threads() || threads.size() > limit)
         return std::nullopt;
-    if (threads.size() < 2 || threads.size() != slots.size() ||
-        threads.size() != background.size() || threads.size() != results.size() ||
+    if (threads.size() < 2 || threads.size() != results.size() ||
         !timeout_ms || timeout_ms > ILEMU_A32_MAX_TIMEOUT_MS)
         throw std::invalid_argument("native-a32 invalid thread group");
 
@@ -1129,9 +1150,8 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     const auto requests = std::span(thread_requests_).first(threads.size());
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> occupied;
     for (std::size_t i = 0; i < threads.size(); ++i) {
-        if (!threads[i])
-            throw std::invalid_argument("native-a32 missing thread state");
-        const auto slot = thread_slots_supported_ ? slots[i] : 0U;
+        const auto& thread = threads[i];
+        const auto slot = thread_slots_supported_ ? thread.slot : 0U;
         if (thread_slots_supported_) {
             if (slot >= occupied.size() || occupied[slot])
                 return std::nullopt;
@@ -1140,9 +1160,11 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
             occupied.set(i);
         }
         if (thread_slots_supported_ ? slot == 0 : i == 0)
-            set_leader_background(background[i]);
-        export_run(requests[i], *threads[i], timeout_ms,
-            slot_flags(slot, background[i]) | (run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY));
+            set_leader_background(thread.background);
+        const auto entry = thread.view ? run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY : 0U;
+        export_run(requests[i], *thread.state, timeout_ms,
+            slot_flags(slot, thread.background) | entry,
+            entry ? thread_view(*thread.view) : IlemuA32ThreadView {});
     }
     prepare_run_exchange();
     // Worker creation can install private VMAs even on partial failure.
@@ -1193,7 +1215,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     // A singleton can silently fall back to the owner if creation fails.
     if (!active_slots_[ilemu_a32_run_slot(run_slot_flags_)])
         ++layout_generation_;
-    export_run(request, thread, timeout_ms, run_slot_flags_);
+    export_run(request, thread, timeout_ms, run_slot_flags_, thread_view_);
     if (batch)
         batch->completed = 0;
     if (svc_batch)
@@ -1240,7 +1262,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
         for (unsigned i = 0; i < batch->entries.size(); ++i) {
-            if (batch->stack_words[i] > 14)
+            if (batch->stack_words[i] > 15)
                 throw std::invalid_argument("invalid register bridge capture code");
             command_body.previous_pages[2 * i + 1] ^= std::uint32_t(batch->stack_words[i]) << 28;
         }
@@ -1655,6 +1677,19 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
     std::size_t expected_replies, StreamFallback fallback, const SvcBatch::Sample* sample)
 {
+    // Reactivate verified extents on the next ordinary frame, with no
+    // separate command or reply. Multi-command transfers never enter RUN.
+    std::vector<iovec> prefixed;
+    IlemuA32Header augmented;
+    if (!restores_.empty() && expected_replies == 1) {
+        std::memcpy(&augmented, pending.front().iov_base, sizeof(augmented));
+        augmented.status = static_cast<std::uint32_t>(restores_.size());
+        prefixed.reserve(pending.size() + 1);
+        prefixed.push_back({ &augmented, sizeof(augmented) });
+        prefixed.push_back({ restores_.data(), restores_.size() * sizeof(IlemuA32Range) });
+        prefixed.insert(prefixed.end(), pending.begin() + 1, pending.end());
+        pending = prefixed;
+    }
     bool run = false;
     bool offered_reply = false;
     bool skip_spin = fallback == StreamFallback::StreamReply;
@@ -1689,6 +1724,8 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
+            if (!prefixed.empty())
+                restores_.clear();
             exchange_->receive_batch(*this, skip_spin, run ? receive_buffer_ : control_buffer_, received_, deadline, expected_replies, sample);
             return true;
         }
@@ -1728,6 +1765,8 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             system_error("send command to runner", errno);
         }
     }
+    if (!prefixed.empty())
+        restores_.clear();
     if (offered_reply)
         exchange_->receive_batch(*this, skip_spin, run ? receive_buffer_ : control_buffer_, received_, deadline, expected_replies, sample);
     return true;

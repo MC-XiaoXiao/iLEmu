@@ -34,6 +34,7 @@
 #include "crypto/core_crypto_hle.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
+#include "kernel/kevent_wire.hpp"
 #include "network/darwin_network_abi.hpp"
 #include "kernel/darwin_resource_abi.hpp"
 #include "network/darwin_route_socket.hpp"
@@ -511,6 +512,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     core_audio_hle_.set_output_gain(shared_state_->audio_output_gain);
     shared_state_->shared_mapping_page_cache->set_generation_registry(
         shared_state_->guest_file_generation_registry);
+    opengles_hle_.set_surface_clients(core_surface_hle_);
     opengles_hle_.set_scanout_query([this](std::uint32_t id) {
         return mobile_framebuffer_hle_.scans_surface(id);
     });
@@ -2575,9 +2577,14 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
         };
         if (graphics_poll_pending_locked())
             interest |= EventPollGate::Graphics;
+        // A worker transition can invalidate the timer snapshot while its
+        // source subscription is already current. Rebuild it before testing
+        // cleanliness so this alone never requests a broad Mach wake.
+        if (const auto timer = workqueue_kevent_deadline())
+            next = std::min(next, *timer);
         if (!workqueue_poll_clean_locked()) {
-            // An active bucket or unresolved knote may have no reusable
-            // negative probe. Preserve its sources and all sibling links.
+            // Busy buckets normally have a scoped subscription. A racing
+            // publication or unresolved source still needs a bounded retry.
             if (!subscribe_workqueue_sources_locked())
                 interest |= EventPollGate::Mach;
             // A Mach enqueue invalidates readiness, but does not change
@@ -2594,14 +2601,10 @@ EventPublication CompatibilityKernel::publish_event_poll_locked(
                 interest |= descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
             }
             probe_after(std::chrono::milliseconds { 3 });
-            if (const auto timer = workqueue_kevent_deadline())
-                next = std::min(next, *timer);
         } else if (workqueue_mach_poll_cache_) {
             interest |= workqueue_mach_poll_cache_->interest;
             objects.merge(workqueue_mach_poll_cache_->io_objects);
             host = std::min(host, EventPollGate::host_ns(workqueue_mach_poll_cache_->host_probe));
-            if (const auto timer = workqueue_kevent_deadline())
-                next = std::min(next, *timer);
         }
         if (owns_file_io || file_wait)
             interest |= EventPollGate::File;
@@ -2746,8 +2749,13 @@ void CompatibilityKernel::poll_candidates_locked(
         const auto io_changed =
             pending_event_poll_io_generation_ != io_generation;
 
+        // Busy Mach levels have already had their overrides applied. On a
+        // new edge the request must re-evaluate QoS, so skip the pre-probe.
+        const bool busy_edge = indexed && workqueue && workqueue->busy_mach &&
+            shared_state_->mach_queue_generation.dirty_since(
+                workqueue_mach_subscription_, workqueue->generation);
         if (queue != kqueues_.end() &&
-            (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due ||
+            (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due || busy_edge ||
                 workqueue_kevent_poll_required(
                     queue->second, sampled_guest_time, io_generation, io_changed))) {
             poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Redrive);
@@ -5537,7 +5545,7 @@ void CompatibilityKernel::charge_thread_entry(execution::KernelEntry& entry)
     }
 }
 
-// Register-only handlers must never lease a VM, wait for a guest object,
+// Inline handlers must never lease a VM, fault in pages, wait for a guest object,
 // or invoke a scheduler or lifetime callback. The coordinator
 // pins the task and Cpu until the channel returns. Lock order is task, then
 // mach_mutex inside the ABI handler. No lock is held while running guest code.
@@ -5548,6 +5556,25 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
     const auto number = cpu.registers()[12];
     const auto trap = 0U - number;
     switch (trap) {
+    case 33: {
+        if (!shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        const TaskEntryLock task_lock { mutex_ };
+        auto& name = cpu.registers()[0];
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto object = mach_support::resolve_name_with_right(
+            *shared_state_, process_.pid, name, xnu::ipc::Right::Send);
+        if (!object)
+            return false;
+        const auto found = shared_state_->mach_semaphores.find(*object);
+        if (found == shared_state_->mach_semaphores.end() || !found->second.waiters.empty())
+            return false;
+        if (auto* entry = execution::KernelEntryScope::current())
+            charge_thread_entry(*entry);
+        task_syscalls_->record_mach();
+        name = signal_semaphore_state_locked(found->second, false, true);
+        return true;
+    }
     case 31: case 32: { // mach_msg / mach_msg_overwrite, empty poll only
         using namespace darwin::mach_message;
         constexpr auto poll = option_receive | option_receive_timeout;
@@ -5588,6 +5615,36 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate)
         break;
     default:
         switch (number) {
+        case 374: case 478: {
+            if (!shared_state_->bsd_dispatch_table.has_direct_handler(number))
+                return false;
+            const TaskEntryLock task_lock { mutex_ };
+            if (number == 478) {
+                if (!dispatch_bsd_pthread(cpu, number, true))
+                    return false;
+            } else {
+                // ARM kevent_qos passes KEVENT_FLAG_IMMEDIATE at SP+28.
+                // Only inspect resident flags, never fault in a guest page.
+                const auto& r = cpu.registers();
+                const auto queue = kqueues_.find(r[0]);
+                constexpr std::uint32_t immediate_flag = 1;
+                constexpr KeventWireFormat wire { darwin::kqueue::WireFormat::QualityOfService };
+                const auto bytes = r[4] * wire.size();
+                if (r[2] || r[6] || r[4] > 4096 || r[13] > UINT32_MAX - 31U ||
+                    queue == kqueues_.end() || !queue->second.empty() ||
+                    !memory_.matches_resident_bytes(r[13] + 28U,
+                        std::as_bytes(std::span { &immediate_flag, 1 })) ||
+                    (bytes && (!r[3] || r[3] > UINT32_MAX - (bytes - 1U) ||
+                        !memory_.accessible(r[3], bytes, MemoryPermission::Write))))
+                    return false;
+                bsd_success(cpu, 0);
+            }
+            if (auto* entry = execution::KernelEntryScope::current())
+                charge_thread_entry(*entry);
+            task_syscalls_->record_unix();
+            return true;
+        }
+        case darwin::syscall::get_thread_identity:
         case 39: // getppid
         case darwin::syscall::get_process_group:
         case darwin::syscall::get_process_group_id:

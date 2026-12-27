@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -825,6 +826,36 @@ std::array<std::uint32_t, 6> GlesResourceStore::component_bits(
     }
 }
 
+struct GlesResourceStore::TextureLevel::Etc2 {
+    std::vector<std::byte> bytes;
+    std::once_flag decoded;
+    std::vector<std::uint32_t> pixels;
+};
+
+void GlesResourceStore::TextureLevel::set_etc2(std::vector<std::byte> bytes)
+{
+    etc2_ = std::make_shared<Etc2>();
+    etc2_->bytes = std::move(bytes);
+    drop_pixel_cache();
+}
+
+std::span<const std::uint32_t> GlesResourceStore::TextureLevel::decoded_pixels() const
+{
+    std::call_once(etc2_->decoded, [this] {
+        etc2_->pixels = gles_decode_etc2(etc2_->bytes, internal_format, width, height);
+    });
+    return etc2_->pixels;
+}
+
+std::span<const std::uint32_t> GlesResourceStore::TextureLevel::upload_pixels(
+    std::vector<std::uint32_t>& scratch) const
+{
+    if (!etc2_)
+        return pixels();
+    scratch = gles_decode_etc2(etc2_->bytes, internal_format, width, height);
+    return scratch;
+}
+
 std::uint32_t GlesResourceStore::TextureLevel::compressed_size() const
 {
     if (std::ranges::find(gles_abi::compressed_formats, internal_format) ==
@@ -886,6 +917,7 @@ void GlesResourceStore::reset()
     }
     samplers_.clear();
     next_sampler_ = 1;
+    invalidate_textures();
     textures_.clear();
     frozen_ = {};
     frozen_count_ = 0;
@@ -947,6 +979,7 @@ void GlesResourceStore::ensure_texture(std::uint32_t name)
     if (!textures_.contains(name)) {
         auto object = std::make_shared<Texture>();
         object->name = name;
+        invalidate_textures();
         textures_.emplace(name, std::move(object));
     }
     next_texture_ = std::max(next_texture_, name + 1U);
@@ -963,6 +996,7 @@ void GlesResourceStore::ensure_buffer(std::uint32_t name)
 
 void GlesResourceStore::erase_texture(std::uint32_t name)
 {
+    invalidate_textures();
     textures_.erase(name);
 }
 
@@ -990,7 +1024,7 @@ static bool omit_pixel_cache(const GlesResourceStore::TextureLevel& image,
     GlesResourceStore::TextureSnapshot content)
 {
     return content == GlesResourceStore::TextureSnapshot::NativeImages &&
-        !image.pixels().empty() && image.host_surface &&
+        image.host_surface && image.pixel_count() &&
         image.host_surface->generations().gpu_newer();
 }
 
@@ -1018,7 +1052,7 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
             if (image.texels)
                 add(1, image.texels->size());
             if (!omit_pixel_cache(image, content))
-                add(sizeof(std::uint32_t), image.pixels().size());
+                add(sizeof(std::uint32_t), image.pixel_count());
         }
     }
     return bytes;
@@ -1128,13 +1162,12 @@ std::uint32_t GlesResourceStore::upload_compressed_texture_2d(
         if (image_size != image.compressed_size())
             return gles_abi::invalid_value;
         if (pixels || unpack_buffer) {
-            const auto bytes =
+            auto bytes =
                 pixel_bytes(memory, unpack_buffer, pixels, image_size);
             if (!bytes)
                 return unpack_buffer ? gles_abi::invalid_operation
                                      : gles_abi::invalid_value;
-            image.set_pixels(
-                gles_decode_etc2(*bytes, internal_format, width, height));
+            image.set_etc2(std::move(*bytes));
         } else
             image.set_pixels(std::vector<std::uint32_t>(
                 static_cast<std::size_t>(width) * height));
@@ -1981,6 +2014,8 @@ GlesResourceStore::Texture* GlesResourceStore::texture(std::uint32_t name)
 {
     const auto found = textures_.find(name);
     if (found != textures_.end()) {
+        // All in-place edits acquire a mutable texture through this COW gate.
+        invalidate_textures();
         auto& object = found->second;
         if (object.use_count() != 1)
             object = std::make_shared<Texture>(*object);
@@ -1989,6 +2024,7 @@ GlesResourceStore::Texture* GlesResourceStore::texture(std::uint32_t name)
     for (std::size_t j = 0; j < frozen_count_; ++j) {
         if (frozen_[j]->name != name)
             continue;
+        invalidate_textures();
         auto copy = std::make_shared<Texture>(*frozen_[j]);
         auto* detached = textures_.emplace(name, std::move(copy)).first->second.get();
         --frozen_count_;

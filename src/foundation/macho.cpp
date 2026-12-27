@@ -1105,21 +1105,24 @@ std::optional<std::uint16_t> MachOImage::read_vm_u16(
 
 std::optional<std::uint32_t> MachOImage::find_objc_instance_method(
     std::string_view class_name, std::string_view selector,
-    VmStringResolver external_string) const
+    VmStringResolver external_string, VmWordResolver external_word) const
 {
-    return find_objc_method(class_name, selector, false, external_string);
+    return find_objc_method(
+        class_name, selector, false, external_string, external_word);
 }
 
 std::optional<std::uint32_t> MachOImage::find_objc_class_method(
     std::string_view class_name, std::string_view selector,
-    VmStringResolver external_string) const
+    VmStringResolver external_string, VmWordResolver external_word) const
 {
-    return find_objc_method(class_name, selector, true, external_string);
+    return find_objc_method(
+        class_name, selector, true, external_string, external_word);
 }
 
 std::optional<std::uint32_t> MachOImage::find_objc_method(
     std::string_view class_name, std::string_view selector, bool class_method,
-    const VmStringResolver& external_string) const
+    const VmStringResolver& external_string,
+    const VmWordResolver& external_word) const
 {
     constexpr std::uint32_t objc1_class_name_offset = 8U;
     constexpr std::uint32_t objc1_class_method_lists_offset = 28U;
@@ -1141,6 +1144,10 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     // the returned IMP. Shared-cache strings keep their original addresses.
     const auto read_word = [&](std::uint32_t address)
         -> std::optional<std::uint32_t> {
+        if (external_word) {
+            if (const auto resolved = external_word(address))
+                return resolved;
+        }
         if (address > std::numeric_limits<std::uint32_t>::max() - load_slide_)
             return std::nullopt;
         return read_vm_u32(address + load_slide_);

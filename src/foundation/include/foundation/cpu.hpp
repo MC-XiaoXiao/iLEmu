@@ -396,7 +396,7 @@ public:
     // Spawned foreground processes use this from a Host worker while their
     // initial Guest thread remains suspended, keeping the non-preemptible
     // constructor off the interactive scheduler thread.
-    void prepare_primary_execution_resource();
+    void prepare_primary_execution_resource(const std::function<bool()>& cancelled = {});
     [[nodiscard]] std::size_t precompile_lane_count() const noexcept;
     // Publish demand-recorder changes into the simulator-wide O(1) work
     // signal without requiring the frontend to scan runtime executors.

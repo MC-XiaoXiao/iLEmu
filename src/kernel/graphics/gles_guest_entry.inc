@@ -2,6 +2,15 @@
 .macro entry name, opcode, kind
     .word .L\name - .Lblob, .L\name\()_fallback - .Lblob
 .endm
+/* PC-relative offsets remain valid across page boundaries. The GLI
+   image places its writable ring immediately after the rounded text. */
+.macro blob_address reg, offset
+    ldr \reg, 1f
+    add \reg, pc, \reg
+    b 2f
+1:  .word \offset - (1b - .Lblob)
+2:
+.endm
 .Lblob:
     commands entry
 

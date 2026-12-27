@@ -175,6 +175,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     const auto remote_port = read_little_word(bytes, 8U);
     const auto message_id = read_little_word(bytes, 20U);
     const auto reply_object = queued.reply_object;
+    const auto message_qos = queued.qos.override_tier;
     const auto& ool_payloads = queued.ool_payloads;
     const auto clock_service =
         kernel_clock::Server::identify(remote_object, message_id);
@@ -392,13 +393,21 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
         remote_owner = port->receive_owner;
+    // Retire only the donation for this reply port after a successful enqueue.
+    if (!kernel_service_handled && shared_state_->foreground_ipc_boosts_active.load(
+            std::memory_order_relaxed)) {
+        auto& boosts = shared_state_->foreground_ipc_boosts;
+        std::erase_if(boosts, [&](const auto& boost) {
+            return boost.pid == process_.pid && boost.reply_object == remote_object;
+        });
+        if (boosts.empty())
+            shared_state_->foreground_ipc_boosts_active.store(false, std::memory_order_release);
+    }
     if (!kernel_service_handled && remote_owner != 0U &&
-        remote_owner != process_.pid && reply_object.has_value() &&
-        userland_hle_.routine_policy() ==
-            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
-        const bool foreground = system_ui_process() ||
+        remote_owner != process_.pid && reply_object.has_value()) {
+        const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
+            process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
             shared_state_->foreground_application_attempt_process_id == process_.pid ||
-            process_.execution_policy->role() == DarwinProcessRole::FocalUi ||
             process_.execution_policy->visible().value_or(false) ||
             (shared_state_->active_application_scene &&
                 shared_state_->active_application_scene->process_id == process_.pid);
@@ -410,7 +419,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                 shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
             if (hops > 0U)
                 shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
-                    now + std::chrono::milliseconds { 250 }, now);
+                    now + std::chrono::milliseconds { 250 }, now, *reply_object);
         }
     }
     const bool trace_enqueue = !kernel_service_handled && output_.enabled("[mach]");

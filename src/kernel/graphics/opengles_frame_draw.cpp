@@ -26,7 +26,6 @@ struct OpenGlesHle::FrameDraw {
     std::size_t issuer { };
     std::uint32_t framebuffer { }, color_renderbuffer { };
     std::uint32_t draw_surface { };
-    std::uint32_t following_error { };
     bool cancelled { };
     bool indexed { };
 };
@@ -58,9 +57,8 @@ void OpenGlesHle::service_frame_draw(bool process_live)
         }
         if (!pending->cancelled) {
             auto& error = threads_.at(pending->issuer).gl_error;
-            if (error == gles_abi::no_error)
-                error = succeeded ? pending->following_error
-                                  : gles_abi::invalid_operation;
+            if (!succeeded && error == gles_abi::no_error)
+                error = gles_abi::invalid_operation;
         }
     }
 }
@@ -72,32 +70,9 @@ void OpenGlesHle::cancel_frame_draw(std::optional<std::size_t> processor)
             pending->cancelled = true;
 }
 
-std::shared_ptr<const GlesWorkCompletion> OpenGlesHle::frame_draw_dependency(
-    std::optional<std::size_t> processor) const
+std::shared_ptr<const GlesWorkCompletion> OpenGlesHle::frame_draw_dependency() const
 {
-    for (auto it = pending_frame_draws_.rbegin();
-        it != pending_frame_draws_.rend(); ++it) {
-        if (!processor || (*it)->issuer == *processor)
-            return (*it)->result->completion();
-    }
-    return { };
-}
-
-bool OpenGlesHle::defer_frame_draw_error(
-    std::size_t processor, std::uint32_t error)
-{
-    const auto found = std::find_if(pending_frame_draws_.rbegin(),
-        pending_frame_draws_.rend(), [processor](const auto& draw) {
-            return draw->issuer == processor && !draw->cancelled;
-        });
-    if (found == pending_frame_draws_.rend())
-        return false;
-    const auto& last = *found;
-    // Preserve the first error after this draw until the worker's own error
-    // can be observed. Neither error is visible ahead of an older ticket.
-    if (last->following_error == gles_abi::no_error)
-        last->following_error = error;
-    return true;
+    return pending_frame_draws_.empty() ? nullptr : pending_frame_draws_.back()->result->completion();
 }
 
 std::optional<OpenGlesHle::FrameDrawPredecessor>
@@ -310,6 +285,8 @@ try {
                 });
             return;
         }
+        // The FIFO now owns ordering. Avoid retaining completed predecessors.
+        pending->predecessor.reset();
         record_submitted_draw(call, pending->binding.key);
         performance_counters().record_draw();
     }

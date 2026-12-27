@@ -904,6 +904,29 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_argb(
     return mapping.frame().pixels;
 }
 
+void SurfaceStore::SyncState::compact_snapshot()
+{
+    if (guest_pixel_snapshot.size() < 4096)
+        return;
+    const auto pixel = guest_pixel_snapshot.front();
+    if (guest_pixel_snapshot.back() != pixel ||
+        guest_pixel_snapshot[guest_pixel_snapshot.size() / 2] != pixel ||
+        !std::ranges::all_of(guest_pixel_snapshot, [pixel](auto value) { return value == pixel; }))
+        return;
+    uniform_count = guest_pixel_snapshot.size();
+    uniform_pixel = pixel;
+    std::vector<std::uint32_t>().swap(guest_pixel_snapshot);
+}
+
+std::vector<std::uint32_t>& SurfaceStore::SyncState::snapshot()
+{
+    if (uniform_count) {
+        guest_pixel_snapshot.assign(uniform_count, uniform_pixel);
+        uniform_count = 0;
+    }
+    return guest_pixel_snapshot;
+}
+
 SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     AddressSpace& memory, std::uint32_t id) const
 {
@@ -939,7 +962,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         return { };
     std::uint64_t gpu_generation = 0;
     if (surface) {
-        auto& baseline = sync->guest_pixel_snapshot;
+        auto& baseline = sync->snapshot();
         const auto guest_changed =
             baseline.size() != pixels->size() || baseline != *pixels;
         // Reading an unchanged guest allocation must not issue a new CPU-write
@@ -986,7 +1009,8 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         // Committing a CPU write does not advance the GPU generation.
         gpu_generation = mapping->gpu_generation();
     } else {
-        sync->guest_pixel_snapshot = *pixels;
+        sync->snapshot() = *pixels;
+        sync->compact_snapshot();
     }
     if (generations)
         sync->shared_page_generations = std::move(generations->page_generations);
@@ -1372,7 +1396,7 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
     std::unique_lock sync_lock { sync_state->mutex };
     if (sync_state->guest_gpu_generation >= captured.gpu_generation)
         return true;
-    auto& baseline = sync_state->guest_pixel_snapshot;
+    auto& baseline = sync_state->snapshot();
     if (baseline.size() != pixel_count)
         return false;
     auto pixels = read_guest_argb(memory, *backing);
@@ -1428,6 +1452,7 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
         if (generation)
             sync_state->shared_page_generations = generation->page_generations;
     }
+    sync_state->compact_snapshot();
     sync_state->guest_gpu_generation = captured.gpu_generation;
     if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
@@ -1517,7 +1542,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         // A firmware publish can cover an unchanged surface. Compare its
         // actual packed pixels against the last guest image in place. The
         // GPU may have newer contents which must remain untouched.
-        const auto snapshot = std::as_bytes(std::span { sync_state->guest_pixel_snapshot });
+        const auto snapshot = std::as_bytes(std::span { sync_state->snapshot() });
         // Raw JIT publication marks every page, even on an unchanged unlock.
         // Keep the packed no-op shortcut for guest-owned frames so these
         // unlocks do not cause full uploads or advance the CPU generation.
@@ -1596,7 +1621,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     std::vector<ChangedRun> changed_runs;
     const auto expected_pixels =
         static_cast<std::size_t>(backing->width) * backing->height;
-    if (sync_state->guest_pixel_snapshot.size() != expected_pixels) {
+    if (sync_state->snapshot().size() != expected_pixels) {
         const auto pixels = read_guest_argb(memory, *backing);
         if (!pixels)
             return CpuImportResult::Failed;
@@ -1611,6 +1636,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
+        sync_state->compact_snapshot();
         sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
@@ -2521,11 +2547,12 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
     std::lock_guard sync_lock { sync_state->mutex };
     if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
-    auto& snapshot = sync_state->guest_pixel_snapshot;
+    auto& snapshot = sync_state->snapshot();
     const bool packed =
         encode_pixels && surface_is_packed_555(backing.pixel_format);
     if (!packed && pixels.size() == pixel_count) {
         snapshot.assign(pixels.begin(), pixels.end());
+        sync_state->compact_snapshot();
         return true;
     }
     if (snapshot.size() != pixel_count) {

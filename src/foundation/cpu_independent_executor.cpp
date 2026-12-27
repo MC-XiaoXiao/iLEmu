@@ -99,10 +99,11 @@ void IndependentCpuExecutor::ensure_executor()
         executor_ = std::move(executor);
     }
 }
-void IndependentCpuExecutor::prepare()
+void IndependentCpuExecutor::prepare(const std::function<bool()>& cancelled)
 {
     const std::lock_guard lock { mutex_ };
     ensure_executor();
+    executor_->prepare(source_, cancelled);
 }
 void IndependentCpuExecutor::clear_cache()
 {

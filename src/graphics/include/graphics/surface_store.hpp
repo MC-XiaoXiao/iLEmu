@@ -301,7 +301,13 @@ private:
     struct SyncState {
         std::mutex mutex;
         std::vector<std::uint64_t> shared_page_generations;
+        // Initial and cleared surfaces often have a uniform guest baseline.
+        // Preserve it losslessly even across GPU writes and shared aliases.
         std::vector<std::uint32_t> guest_pixel_snapshot;
+        std::size_t uniform_count {};
+        std::uint32_t uniform_pixel {};
+        void compact_snapshot();
+        std::vector<std::uint32_t>& snapshot();
         std::uint64_t guest_gpu_generation { };
         std::shared_ptr<GlesRendererOwner> video_owner;
         std::shared_ptr<HostSurface> video_surface;

@@ -375,7 +375,7 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
     constexpr auto directory = std::size(Frontend::gli_commands) * 8;
     constexpr auto svc = 0xef000000U;
     auto& memory = call.memory();
-    if (!owner_.guest_ || symbols.size() != table.size() || image.size() < directory || image.size() > page ||
+    if (!owner_.guest_ || symbols.size() != table.size() || image.size() < directory || image.size() > 2 * page ||
         image.size() % 4 || !memory.supports_native_anywhere_search())
         return;
     const AddressSpace::ExclusiveAccess access { memory };
@@ -408,22 +408,24 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
     }
     if (slots.empty() || (!owner_.guest_->patches.empty() && !owner_.retire_guest_frontend(call)))
         return;
+    const auto code_bytes = static_cast<std::uint32_t>((image.size() + page - 1) & ~(page - 1));
+    guest.code_size = code_bytes;
     const auto base = memory.map_native_anonymous_anywhere(0x10000000U,
-        page + Frontend::ring_size, MemoryPermission::Read | MemoryPermission::Write);
+        code_bytes + Frontend::ring_size, MemoryPermission::Read | MemoryPermission::Write);
     if (!base)
         return;
-    guest.data = *base + page;
+    guest.data = *base + code_bytes;
     // Anonymous zero-fill keeps the factory thread from claiming ownership.
     if (!memory.copy_in(*base, std::as_bytes(std::span { code })) ||
         !memory.write32(guest.data + 16, guest.host_read_offset) ||
-        !memory.protect(*base, page, MemoryPermission::Read | MemoryPermission::Execute)) {
-        memory.unmap(*base, page + Frontend::ring_size);
+        !memory.protect(*base, code_bytes, MemoryPermission::Read | MemoryPermission::Execute)) {
+        memory.unmap(*base, code_bytes + Frontend::ring_size);
         return;
     }
-    call.cpu().invalidate_cache_range(*base, page);
+    call.cpu().invalidate_cache_range(*base, code_bytes);
     guest.mapping = memory.observe_mapping(guest.data, guest.capacity());
     if (!guest.mapping.valid()) {
-        memory.unmap(*base, page + Frontend::ring_size);
+        memory.unmap(*base, code_bytes + Frontend::ring_size);
         return;
     }
     for (const auto& [slot, i] : slots) {

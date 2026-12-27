@@ -6,6 +6,7 @@
 #include "foundation/cpu.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/opengles_hle.hpp"
+#include "kernel/core_surface_hle.hpp"
 #include "opengles_dispatch_hle.hpp"
 
 #include <algorithm>
@@ -59,6 +60,20 @@ namespace {
                symbol == "-[EAGLContext presentRenderbuffer:atTime:]";
     }
 
+    bool program_poll(std::string_view symbol)
+    {
+        return symbol == "_glClientWaitSync" || symbol == "_glClientWaitSyncAPPLE" ||
+            symbol == "_glTestFenceAPPLE" || symbol == "_glTestObjectAPPLE" ||
+            symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE";
+    }
+
+    bool program_barrier(std::string_view symbol)
+    {
+        return symbol == "_glFinish" || symbol == "_glFinishFenceAPPLE" ||
+            symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
+            symbol == "_glFinishObjectAPPLE" || program_poll(symbol);
+    }
+
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
     PublishSource boundary_source(UserlandHleCall& call)
@@ -66,6 +81,10 @@ namespace {
         const auto symbol = call.symbol();
         if (symbol == "_glFlush")
             return PublishSource::Flush;
+        if (program_barrier(symbol) ||
+            symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]" ||
+            symbol == "-[EAGLContext renderbufferStorage:fromDrawable:]")
+            return PublishSource::Target;
         if (symbol.starts_with("_IOSurfaceClient") || symbol.starts_with("_CoreSurfaceClientBuffer"))
             return PublishSource::Cpu;
         if (symbol == "_gliSetInteger")
@@ -88,15 +107,11 @@ namespace {
                symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
                symbol.starts_with("_glTexStorage") || symbol == "_glTexImageCoreSurfaceAPPLE" ||
                symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]" ||
-               symbol == "_glClientWaitSync" ||
-               symbol == "_glClientWaitSyncAPPLE" ||
-               symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
-               symbol == "_glFinishFenceAPPLE" ||
-               symbol == "_glFinishObjectAPPLE" ||
+               program_barrier(symbol) ||
                symbol == "_glGetQueryObjectuiv" ||
                symbol == "_glGetQueryObjectuivEXT" ||
                symbol == "_glGetQueryObjectivEXT" ||
-               symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+               symbol == "_gliSetInteger" ||
                symbol == "_glFlush" || reads_framebuffer(symbol) ||
                symbol == "_glGetTexImage" || symbol == "_glFinishTextureAPPLE" ||
                symbol == "_glCopyTextureLevelsAPPLE" ||
@@ -231,14 +246,23 @@ void OpenGlesHle::enter_graphics_call(
     if (symbol.starts_with("_gl") && symbol.size() > 3U &&
         symbol[3] >= 'A' && symbol[3] <= 'Z' && !call.prefix_argument(0U) &&
         dispatch_hle_->uses_context_first_dispatch()) {
-        // A thread preempted in the retired ARM image can still reach its
-        // fallback SVC. Re-enter through the restored public trap so the
-        // persistent trampoline has the correct original entry and ISA.
-        if (guest_ && guest_->data && call.entry_address() < guest_->data &&
-            guest_->data - call.entry_address() <= AddressSpace::page_size &&
-            call.tail_call_registered(symbol))
-            return;
-        call.resume_original_persistently();
+        // A retired producer can still reach its ARM fallback after guest_
+        // has been replaced. Only the public entry owns the saved bytes.
+        if (!call.tail_call_registered(symbol))
+            call.resume_original();
+        return;
+    }
+    // An empty queue on the current producer needs neither ownership
+    // transfer nor a fresh set of array page guards for a read-only query.
+    // Never skip replay of pending setters: even setters can raise GL errors.
+    if (symbol == "_glGetError" && guest_ && guest_->mapping.valid() &&
+        guest_->last_header_valid_ && guest_->records.empty() && guest_->waiting.expired() &&
+        guest_->owner_processor == call.cpu().processor_id() && !guest_->owner_retired &&
+        guest_->owner_stack_page == call.cpu().registers()[13] / AddressSpace::page_size &&
+        (!guest_->gli || (call.prefix_argument(0) == guest_->owner_context &&
+            guest_->owner_tls == call.cpu().cthread_self().value_or(0))) &&
+        call.memory().read32(guest_->data + 16) == guest_->host_read_offset) {
+        await_graphics_call(call, handler);
         return;
     }
     if (guest_ && guest_->mapping.valid() &&
@@ -264,6 +288,8 @@ void OpenGlesHle::enter_graphics_call(
         if (host && guest.mapping.valid() && !call.memory().read32(guest.data + 12).value_or(1) &&
             call.memory().read32(guest.data + 16) == guest.host_read_offset &&
             (!transfer || call.memory().write32(guest.data + 8, 0))) {
+            if (transfer)
+                guest.last_header_valid_ = false;
             guest_->owner_context = handle;
             guest_->owner_host_context = *host;
             guest_->owner_processor = call.cpu().processor_id();
@@ -297,15 +323,9 @@ void OpenGlesHle::enter_graphics_call(
     }
     // Live pointer/buffer/VAO changes and asynchronous work can invalidate
     // the producer's draw eligibility even when its owner hasn't changed.
-    if (guest_ && guest_->mapping.valid()) {
-        finish_guest_call(call);
-        return;
-    }
-    // A runner batch and the ARM queue have independent cursors. Mixing
-    // them would reorder interleaved setters when the next call drains both.
-    // A temporary context switch keeps the mapping. Permanent disarm
-    // releases it after draining the owner and clearing the guest header.
-    if (call.has_pending_completion() ||
+    finish_guest_call(call);
+    // Only offer runner calls once the independent ARM cursor is drained.
+    if (!runner_batch_available() || call.has_pending_completion() ||
         (dispatch_hle_->uses_context_first_dispatch() && !call.prefix_argument(0)))
         return;
     if (const auto* context = current_context(call); context && can_batch_state(*context))
@@ -386,8 +406,14 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 bool OpenGlesHle::graphics_call_ready(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
-    // Defer collecting completed draws until the next observer or core
-    // poll. Errors from setters are ordered by defer_frame_draw_error().
+    // Error queries observe completed draws and CPU validation only.
+    if (call.symbol() == "_glGetError") {
+        service_frame_draw(true);
+        if (sync_lease_ && sync_lease_->consumed)
+            sync_lease_.reset();
+        return true;
+    }
+    // Defer collecting completed draws until the next observer or core poll.
     if (jit_draws_ && !sync_lease_ && retired_guest_programs_.empty() &&
         renderer_lifetime_->active()) {
         if (state_setter(call.symbol()))
@@ -404,10 +430,8 @@ bool OpenGlesHle::graphics_call_ready(
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
         (pending_program_targets_.empty() ||
             (!flush_boundary(call.symbol()) && !es3_framebuffer_access(call.symbol()) &&
-                !call.symbol().starts_with("_glDelete") && !call.symbol().starts_with("_glTest") &&
-                !call.symbol().starts_with("_glGetSync") && call.symbol() != "_gliDeleteObject")) &&
+                !call.symbol().starts_with("_glDelete") && call.symbol() != "_gliDeleteObject")) &&
         retired_guest_programs_.empty() &&
-        call.symbol() != "_glGetError" &&
         !should_wait_for_target_allocation(call)) {
         return !prepare_pixmap_surface(call, handler) &&
                !prepare_texture_target(call, handler);
@@ -445,8 +469,7 @@ bool OpenGlesHle::graphics_call_ready(
     }
     // Native draws own their inputs, so CPU state commands may continue.
     // Consume their core metadata before a target access, image mutation,
-    // lifecycle boundary, or the issuing thread's error observation. In
-    // particular this releases our temporary owner before COW allocation.
+    // or lifecycle boundary to release our temporary owner before COW allocation.
     // The context-first delete slot also serves shaders. Only a program
     // deletion needs to flush pending work that may still use the program.
     const auto symbol = call.symbol();
@@ -463,8 +486,7 @@ bool OpenGlesHle::graphics_call_ready(
         }
         // A poll observes the FIFO finish ticket. Waiting for a native
         // draw first would turn availability and timed waits into drains.
-        const bool poll = symbol == "_glClientWaitSync" ||
-                          symbol == "_glClientWaitSyncAPPLE" ||
+        const bool poll = program_poll(symbol) ||
                           (symbol.starts_with("_glGetQueryObject") &&
                               call.argument(1) == 0x8867U);
         const auto target_access =
@@ -475,12 +497,7 @@ bool OpenGlesHle::graphics_call_ready(
             symbol == "_glTexImageCoreSurfaceAPPLE" ||
             symbol == "_glTexImage3D" || symbol == "_glCompressedTexImage3D" ||
             symbol.starts_with("_glTexStorage") || !symbol.starts_with("_gl");
-        const auto dependency = target_access
-                                    ? frame_draw_dependency()
-                                    : symbol == "_glGetError"
-                                          ? frame_draw_dependency(
-                                                call.cpu().processor_id())
-                                          : nullptr;
+        const auto dependency = target_access ? frame_draw_dependency() : nullptr;
         if (dependency && dependency->ready()) {
             // The worker can publish between the initial completion poll and
             // this dependency lookup. Consume it in this core turn.
@@ -509,25 +526,8 @@ bool OpenGlesHle::graphics_call_ready(
             });
         return false;
     }
-    if (symbol == "_glGetError" && program_renderer_ &&
-        !program_renderer_->issuer_ready(call.cpu().processor_id())) {
-        const auto issuer = call.cpu().processor_id();
-        const auto boundary = program_renderer_->issuer_boundary(issuer);
-        call.suspend_for_host(
-            [this, issuer, boundary] {
-                return !program_renderer_ ||
-                       program_renderer_->issuer_ready(issuer, boundary);
-            },
-            [handler = handler.retain()](
-                UserlandHleCall& resumed) { handler(resumed); },
-            HostCompletionTicket { boundary, {} });
-        return false;
-    }
     if (!pending_program_targets_.empty() &&
         (deleting_program || flush_boundary(symbol) ||
-            symbol == "_glTestFenceAPPLE" || symbol == "_glTestObjectAPPLE" ||
-            ((symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE") &&
-                call.argument(1) == 0x9114U) ||
             es3_framebuffer_access(symbol))) {
         if (const auto key = boundary_target(call)) {
             await_program_flush(call, handler.retain(), key, boundary_source(call));
@@ -586,8 +586,11 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         return {};
     }
     if (symbol.starts_with("_IOSurfaceClient") || symbol.starts_with("_CoreSurfaceClientBuffer")) {
+        // Resolve the host's client identity, never a mutable guest ID field.
+        const auto id = surface_clients_ ? surface_clients_->client_surface_id(call.argument(0))
+                                         : std::nullopt;
         for (const auto& [key, entry] : pending_program_targets_)
-            if (entry.binding.backing_identifier)
+            if (entry.binding.backing_identifier && (!id || entry.binding.backing_identifier == id))
                 return key;
         return {};
     }
@@ -617,6 +620,37 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         const auto it = buffers.find(name);
         return it == buffers.end() ? 0U : it->second.color_texture;
     };
+    if (program_barrier(symbol)) {
+        if (!context || pending_program_targets_.empty())
+            return {};
+        // The GPU timeline spans sharegroups. Publish every covered target
+        // before polling it, including targets with unknown submission order.
+        if ((symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE") &&
+            call.argument(1) != 0x9114U) // SYNC_STATUS
+            return {};
+        const bool object = symbol == "_glFinishObjectAPPLE" || symbol == "_glTestObjectAPPLE";
+        if (symbol == "_glFinish" || (object && call.argument(0) != 0x8a0bU)) // FENCE_APPLE
+            return pending_program_targets_.begin()->first;
+        std::uint64_t through;
+        if (object || symbol == "_glFinishFenceAPPLE" || symbol == "_glTestFenceAPPLE") {
+            const auto fence = context->fences.find(call.argument(object ? 1U : 0U));
+            if (fence == context->fences.end() || !fence->second)
+                return {};
+            through = *fence->second;
+        } else {
+            const auto& syncs = context->sharegroup->syncs;
+            const auto sync = syncs.find(call.argument(0));
+            if (sync == syncs.end())
+                return {};
+            through = sync->second;
+        }
+        for (const auto& [key, entry] : pending_program_targets_)
+            if (entry.first_submission <= through)
+                return key;
+        return {};
+    }
+    if ((attach || drawable) && !context)
+        return {};
     if (symbol == "_glDeleteBuffers" || symbol.starts_with("_glDeleteFramebuffer"))
         return {};
     if (symbol == "_glDeleteTextures" || symbol.starts_with("_glDeleteRenderbuffer")) {
@@ -894,7 +928,12 @@ void OpenGlesHle::submit_renderer_async(UserlandHleCall& call,
 {
     submit_host_work_async(call, 0,
         [renderer = renderer_, key, finish, lifetime](DisplayFrame&) {
-            return finish ? renderer->finish(key) : renderer->flush(key);
+            if (!finish)
+                return renderer->flush(key);
+            // A global finish must cover earlier FBOs even when the current
+            // target has no backing allocation in the renderer.
+            GlesRenderer::FenceProbe probe;
+            return renderer->insert_fence(key, probe) && (!probe || probe(true));
         },
         [completed](UserlandHleCall& resumed,
             const std::shared_ptr<GlesWorkResult>& result) {

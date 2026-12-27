@@ -72,6 +72,18 @@ public:
         return { };
     }
 
+    struct ProgramCapture {
+        std::shared_ptr<HostSurface> surface;
+        std::shared_ptr<GlesProgramTarget> image;
+    };
+    // Independent, row-preserving snapshots. A backend can share one fence
+    // across the batch. Null images retain the CPU readback fallback.
+    virtual void capture_program_samples(std::span<ProgramCapture> batch)
+    {
+        for (auto& item : batch)
+            item.image = capture_program_target(item.surface, true);
+    }
+
     [[nodiscard]] std::shared_ptr<HostSurface> create_surface(
         HostSurfaceKey key, HostSurfaceDescriptor descriptor,
         std::span<const std::uint32_t> initial_pixels = { }) override;

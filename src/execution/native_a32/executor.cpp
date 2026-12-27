@@ -48,6 +48,43 @@ NativeA32Executor::NativeA32Executor(std::filesystem::path runner,
 
 NativeA32Executor::~NativeA32Executor() = default;
 
+void NativeA32Executor::prepare(InstructionSource& source, const std::function<bool()>& cancelled)
+{
+#if defined(__linux__)
+    auto* native = source.native_memory();
+    if (!native || !runner_pool_)
+        return;
+    auto lease = native->acquire_native_memory();
+    if (!lease || lease->session())
+        return;
+    const auto image = lease->image_probe_address();
+    const bool retry = lease->allows_initial_image_retry();
+    // Never hold the VM gate or shared-backing admission across a fork/probe.
+    lease.reset();
+    const native_a32::RunnerStartupControl startup {
+        std::chrono::steady_clock::now() + native_a32::initial_runner_timeout,
+        [&] {
+            if (cancelled && cancelled())
+                throw native_a32::InitialRunnerInterrupted { StopReason::HostDeadline };
+        }
+    };
+    auto candidate = native_a32::open_initial_runner(runner_, image, retry, startup, runner_pool_.get()).session;
+    if (candidate->host_image_loads().empty()) {
+        candidate->runner.set_startup_control(&startup);
+        candidate->load_private_layout();
+        candidate->runner.set_startup_control(nullptr);
+    }
+    lease = native->acquire_native_memory();
+    startup.checkpoint();
+    if (lease && !lease->session() && lease->image_probe_address() == image &&
+        !lease->host_image_overlap(candidate->host_image_loads()))
+        lease->session() = std::move(candidate);
+#else
+    (void)source;
+    (void)cancelled;
+#endif
+}
+
 void NativeA32Executor::clear_exclusive_state()
 {
     low_address_assist_->clear_exclusive_state();
@@ -186,13 +223,12 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         dispatch.peers.empty() || dispatch.peers.size() >= NativeDispatch::capacity)
         return {};
 
-    std::array<const CpuThreadState*, NativeDispatch::capacity> states;
-    std::array<bool, NativeDispatch::capacity> background;
-    std::array<std::uint32_t, NativeDispatch::capacity> slots;
+    std::array<native_a32::RunnerClient::ThreadRun, NativeDispatch::capacity> threads;
     std::array<NativePeer*, NativeDispatch::capacity> participants;
-    states[0] = &leader;
-    background[0] = dispatch.background;
-    slots[0] = dispatch.slot;
+    const auto view = [](const KernelEntry& entry) {
+        return entry.view ? &*entry.view : nullptr;
+    };
+    threads[0] = { &leader, view(dispatch.entry), dispatch.slot, dispatch.background };
     unsigned count = 1;
     for (auto& peer : dispatch.peers) {
         // Demand-paging and low-address assists belong to the faulting
@@ -200,17 +236,14 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         if (!session.permits(peer.state.registers[15], NativeAccess::Execute))
             continue;
         participants[count] = &peer;
-        slots[count] = peer.slot;
-        states[count] = &peer.state;
-        background[count++] = peer.background;
+        threads[count++] = { &peer.state, view(*peer.entry), peer.slot, peer.background };
     }
     if (count == 1)
         return {};
     auto& results = session.thread_results;
     if (results.size() < count)
         results.resize(count);
-    auto outcome = session.runner.run_threads(std::span(states).first(count),
-        std::span(background).first(count), std::span(slots).first(count),
+    auto outcome = session.runner.run_threads(std::span(threads).first(count),
         timeout_ms, std::span(results).first(count));
     if (!outcome)
         return {};

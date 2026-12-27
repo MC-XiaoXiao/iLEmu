@@ -15,7 +15,7 @@ public:
     CpuRunResult run(Cpu&, std::uint64_t ticks, bool single_step,
         bool cooperative, std::chrono::nanoseconds host_budget,
         std::uint32_t process_id);
-    void prepare();
+    void prepare(const std::function<bool()>& cancelled);
     void set_backend_write_observer(ExecutionMemory::WriteObserver observer)
     { backend_write_observer_ = std::move(observer); }
     void clear_cache();

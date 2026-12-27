@@ -27,10 +27,12 @@ ExecutionMemory::ExecutionMemory(AddressSpace& memory, const ArmCpuModel& model,
 {
 }
 ExecutionMemory::~ExecutionMemory() = default;
-std::optional<std::uint32_t> ExecutionMemory::native_runner_pid(const AddressSpace& memory)
+std::optional<std::uint32_t> ExecutionMemory::native_runner_pid(const AddressSpace& memory, bool* reused)
 {
     const auto lock = memory.read_lock();
     const auto& session = memory.native_memory_session_;
+    if (reused)
+        *reused = session && session->reused;
     return session ? session->host_process_id() : std::nullopt;
 }
 

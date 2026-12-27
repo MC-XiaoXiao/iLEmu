@@ -857,7 +857,8 @@ private:
     [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
-    [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number);
+    [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
+        bool thread_only = false);
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
@@ -1400,7 +1401,8 @@ private:
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
         std::uint64_t io_generation, bool io_changed,
-        const IoSample* probe_start = nullptr) const;
+        const IoSample* probe_start = nullptr,
+        std::optional<std::uint64_t> mach_start = {}) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
         const KeventRegistration& registration) const;
@@ -1519,6 +1521,7 @@ private:
         std::uint64_t generation { };
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
         bool nested_mach { };
+        bool busy_mach { };
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };

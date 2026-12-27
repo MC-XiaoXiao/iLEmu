@@ -171,6 +171,7 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
 
 void CoreSurfaceHle::reset()
 {
+    property_keys_.clear();
     buffers_.clear();
     clients_by_id_.clear();
     free_client_buffers_.clear();
@@ -188,6 +189,7 @@ void CoreSurfaceHle::reset()
 
 void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
 {
+    property_keys_.clear();
     buffers_ = parent.buffers_;
     for (auto& [client, buffer] : buffers_) {
         static_cast<void>(client);
@@ -273,12 +275,22 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
             const auto count = request->properties.size();
             std::array<std::uint32_t, std::tuple_size_v<decltype(request->properties)> + 2> keys {};
             const auto& profile = surface_transport::for_kind(transport);
-            for (std::size_t i = 0; i < count; ++i)
-                keys[i] = property_key(call, profile.create_property_symbols[i]);
-            if (transport != surface_transport::Kind::CoreSurfaceClientBuffer) {
-                keys[count] = property_key(call, "_kIOSurfaceIsGlobal");
-                keys[count + 1] = property_key(call, "_kIOSurfacePlaneInfo");
+            auto [slot, fresh] = property_keys_.try_emplace(transport);
+            auto& cached = slot->second;
+            if (fresh || cached.generation != call.symbol_generation()) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto symbol = profile.create_property_symbols[i];
+                    cached.addresses[i] = symbol.empty() ? 0 : call.symbol_address(symbol).value_or(0);
+                }
+                if (transport != surface_transport::Kind::CoreSurfaceClientBuffer) {
+                    cached.addresses[count] = call.symbol_address("_kIOSurfaceIsGlobal").value_or(0);
+                    cached.addresses[count + 1] = call.symbol_address("_kIOSurfacePlaneInfo").value_or(0);
+                }
+                cached.generation = call.symbol_generation();
             }
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                if (cached.addresses[i])
+                    keys[i] = call.memory().read32(cached.addresses[i]).value_or(0);
             static constexpr std::uint8_t code[] {
 #include "surface_properties.inc"
             };
@@ -753,11 +765,12 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
         bytes_per_row, pixel_format, 1, 1, transport, owns_memory, { },
         std::move(planes) };
     clients_by_id_[{ id, transport }] = client;
-    call.output().write(
-        "[coresurface-hle] create pid=" + std::to_string(call.process_id()) +
-        " id=" + std::to_string(id) + " client=" + std::to_string(client) +
-        " base=" + std::to_string(base) + " size=" + std::to_string(size) +
-        " planes=" + std::to_string(buffers_[client].planes.size()) + "\n");
+    if (call.output().enabled("[coresurface-hle] create "))
+        call.output().write(
+            "[coresurface-hle] create pid=" + std::to_string(call.process_id()) +
+            " id=" + std::to_string(id) + " client=" + std::to_string(client) +
+            " base=" + std::to_string(base) + " size=" + std::to_string(size) +
+            " planes=" + std::to_string(buffers_[client].planes.size()) + "\n");
     return client;
 }
 

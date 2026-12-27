@@ -17,7 +17,7 @@ class NativeCanonicalSlot;
 class NativeCanonicalArena final :
     public std::enable_shared_from_this<NativeCanonicalArena> {
 public:
-    static constexpr std::size_t slot_count = 128;
+    static constexpr std::size_t slot_count = 512;
     static std::shared_ptr<NativeCanonicalArena> create();
     ~NativeCanonicalArena();
     NativeCanonicalArena(const NativeCanonicalArena&) = delete;
@@ -25,7 +25,7 @@ public:
 
     std::size_t allocate_contiguous(std::span<std::shared_ptr<NativeCanonicalSlot>> slots,
         std::size_t min_count = 1);
-    void reclaim();
+    void reclaim(std::size_t min_run = 16);
 
 private:
     friend class NativeCanonicalSlot;

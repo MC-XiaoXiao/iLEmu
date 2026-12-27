@@ -769,7 +769,7 @@ HostSurface::CpuSnapshot HostSurface::snapshot_cpu(PerfCpuMapReason reason) cons
                  cpu_frame_.sequence, cpu_frame_.pixels.empty()
                      ? std::vector<std::uint32_t>(pixel_count())
                      : cpu_frame_.pixels },
-        cpu_generation_, gpu_generation_ };
+        cpu_generation_, gpu_generation_, cpu_shadow_released_ };
 }
 
 bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
@@ -783,6 +783,7 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
         snapshot.frame.pixels.size() != pixel_count())
         return false;
     cpu_frame_.pixels = snapshot.frame.pixels;
+    cpu_shadow_released_ = false;
     cpu_generation_ = std::max(cpu_generation_, gpu_generation_);
     next_generation_ = std::max(next_generation_, cpu_generation_);
     if (snapshot.gpu_generation >= snapshot.cpu_generation)
@@ -826,6 +827,7 @@ void HostSurface::replace_cpu_region(
                 static_cast<std::uint32_t>(rectangle.x));
     }
     camera_scanout_.reset();
+    cpu_shadow_released_ = false;
     cpu_generation_ = ++next_generation_;
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
@@ -899,6 +901,13 @@ std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
     camera_scanout_.reset();
+    // A full replacement makes every byte of the previous shadow obsolete.
+    // Preserve partial baselines for incremental CPU/GPU merges.
+    if (damage.size() == 1 && damage.front() ==
+            HostRectangle { 0, 0, descriptor_.width, descriptor_.height }) {
+        std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+        cpu_shadow_released_ = true;
+    }
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -916,10 +925,18 @@ void HostSurface::mark_cpu_synchronized(std::uint64_t gpu_generation)
 void HostSurface::mark_gpu_synchronized(std::uint64_t cpu_generation)
 {
     std::lock_guard lock { mutex_ };
+    const bool newly_uploaded = cpu_generation > gpu_generation_;
     gpu_generation_ = std::max(gpu_generation_, cpu_generation);
     next_generation_ = std::max(next_generation_, gpu_generation_);
-    if (cpu_generation >= cpu_generation_)
+    if (cpu_generation >= cpu_generation_) {
         cpu_damage_.clear();
+        // Empty storage already represents transparent black for direct CPU
+        // mappings. Equal generations must remain readable without a driver.
+        if (newly_uploaded && !cpu_frame_.pixels.empty() && cpu_frame_.pixels.front() == 0 &&
+            cpu_frame_.pixels.back() == 0 && cpu_frame_.pixels[cpu_frame_.pixels.size() / 2] == 0 &&
+            std::ranges::all_of(cpu_frame_.pixels, [](auto pixel) { return pixel == 0; }))
+            std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+    }
 }
 
 void HostSurface::retain_presentation_lease()
@@ -951,6 +968,7 @@ bool HostSurface::opaque_alpha() const
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
     camera_scanout_.reset();
+    cpu_shadow_released_ = false;
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });

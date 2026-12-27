@@ -86,6 +86,12 @@ public:
         std::vector<std::byte> receive, control;
     };
 
+    void trim_idle() noexcept
+    {
+        inline_pages_.reset();
+        inline_capacity_ = 0;
+    }
+
     void swap_idle_buffers(ReplyBuffers& spare) noexcept
     {
         inline_pages_.swap(spare.pages);
@@ -178,6 +184,8 @@ public:
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
+    bool keeps_immutable() const noexcept { return keep_immutable_; }
+    void restore_immutable(IlemuA32Range range) { restores_.push_back(range); }
     [[nodiscard]] bool has_host_load_layout() const noexcept { return host_load_layout_supported_; }
     IlemuA32HostLoadLayout query_host_load_layout();
     [[nodiscard]] bool supports_anywhere_probe() const noexcept { return anywhere_probe_supported_; }
@@ -198,8 +206,13 @@ public:
         std::chrono::steady_clock::time_point sampled_at = {});
     // A declined request has not entered any thread. One promotion journal
     // covers the whole address space, including writes by the leader.
-    std::optional<RunOutcome> run_threads(std::span<const CpuThreadState* const> threads,
-        std::span<const bool> background, std::span<const std::uint32_t> slots,
+    struct ThreadRun {
+        const CpuThreadState* state;
+        const IlemuKernelView* view;
+        std::uint32_t slot;
+        bool background;
+    };
+    std::optional<RunOutcome> run_threads(std::span<const ThreadRun> threads,
         std::uint32_t timeout_ms, std::span<IlemuA32RunResult> results);
 
 private:
@@ -273,7 +286,7 @@ private:
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
     bool thread_view_supported_ = false;
-    bool seen_multiple_slots_ = false;
+    IlemuA32ThreadView thread_view_ {};
     bool kernel_entry_supported_ = false;
     bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
@@ -288,6 +301,8 @@ private:
     bool mach_sample_supported_ = false;
     bool svc_clock_supported_ = false;
     bool read_shadow_supported_ = false;
+    std::vector<IlemuA32Range> restores_;
+    bool keep_immutable_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};
     bool anywhere_probe_supported_ = false;

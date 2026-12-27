@@ -38,10 +38,12 @@ bool GuestHostContinuation::eligible(bool resume_guest)
     // A scanout keeps its existing ordinary-preemption allowance unless
     // there is a specific ready peer to bound the turn.
     if (!peer_runnable || !peer_runnable())
-        return serial_scanout_ || preemption == XnuPreemption::None;
+        return disable_scheduler_preemption_ || serial_scanout_ || preemption == XnuPreemption::None;
+    if (serial_scanout_)
+        return false;
     // Ordinary competition may allow the host ticket to finish, but the
     // scheduler must arbitrate before another instruction executes.
-    if (resume_guest && preemption == XnuPreemption::Preempt)
+    if (!disable_scheduler_preemption_ && resume_guest && preemption == XnuPreemption::Preempt)
         return false;
     const auto now = std::chrono::steady_clock::now();
     if (!peer_deadline_)

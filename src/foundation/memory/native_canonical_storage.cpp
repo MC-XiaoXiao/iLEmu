@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/native_canonical_storage.hpp"
 
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -95,7 +96,7 @@ std::size_t NativeCanonicalArena::allocate_contiguous(
     return count;
 }
 
-void NativeCanonicalArena::reclaim()
+void NativeCanonicalArena::reclaim([[maybe_unused]] std::size_t min_run)
 {
 #if defined(__linux__)
     std::lock_guard lock(mutex_);
@@ -113,11 +114,12 @@ void NativeCanonicalArena::reclaim()
         const auto first = i;
         while (i < slot_count && released_[i])
             ++i;
-        if (i - first < 16)
+        if (i - first < min_run)
             continue;
         if (madvise(data_ + first * guest_memory_page_size,
                 (i - first) * guest_memory_page_size, MADV_REMOVE) != 0) {
-            discard_supported_ = false;
+            if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)
+                discard_supported_ = false;
             return;
         }
         for (auto j = first; j < i; ++j)

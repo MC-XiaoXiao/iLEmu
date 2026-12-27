@@ -522,7 +522,6 @@ void OpenGlesHle::set_use_program(const StateCall& call)
                 context->current_program, name, retired_guest_programs_);
         std::vector<std::uint32_t> retired;
         change_program_binding(context->current_program, name, retired);
-        sync_guest_frontend(call.live->memory());
         erase_host_programs(*call.live, std::move(retired));
     }
 }

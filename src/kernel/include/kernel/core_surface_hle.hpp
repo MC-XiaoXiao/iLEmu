@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -45,6 +46,11 @@ public:
         std::shared_ptr<SurfaceStore> surfaces = { },
         std::shared_ptr<PresentationTracker> presentations = { });
 
+    [[nodiscard]] std::optional<std::uint32_t> client_surface_id(std::uint32_t client) const
+    {
+        const auto it = buffers_.find(client);
+        return it == buffers_.end() ? std::nullopt : std::optional { it->second.id };
+    }
     void reset();
     void inherit_state(const CoreSurfaceHle& parent);
     void set_display(std::shared_ptr<DisplayState> display);
@@ -91,6 +97,11 @@ private:
         std::shared_ptr<const BufferLifetime> identity {
             std::make_shared<BufferLifetime>() };
     };
+    struct PropertyKeys {
+        std::uint64_t generation {};
+        std::array<std::uint32_t, 9> addresses {};
+    };
+    std::map<surface_transport::Kind, PropertyKeys> property_keys_;
     struct CreateRequest {
         std::uint32_t dictionary { };
         std::array<std::uint32_t, 7> properties { };
@@ -156,7 +167,7 @@ private:
     [[nodiscard]] Buffer* find(std::uint32_t client);
     void submit(Buffer& buffer, UserlandHleCall& call);
 
-    std::map<std::uint32_t, Buffer> buffers_;
+    std::unordered_map<std::uint32_t, Buffer> buffers_;
     std::map<std::pair<std::uint32_t, surface_transport::Kind>, std::uint32_t>
         clients_by_id_;
     std::map<std::uint32_t, std::vector<std::uint32_t>> free_client_buffers_;

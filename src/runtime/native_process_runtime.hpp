@@ -9,7 +9,9 @@
 #include "foundation/output.hpp"
 #include "mach/guest_dispatch_policy.hpp"
 
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +32,9 @@ class NativeProcessRuntime {
 
 public:
     static constexpr auto checkpoint_interval = std::chrono::milliseconds { 4 };
+    static constexpr std::size_t max_host_lanes = 6;
+    static constexpr auto cross_vm_interval = std::chrono::milliseconds { 2 };
+    static constexpr auto compute_checkpoint_interval = execution::NativeDispatch::max_watchdog;
     static constexpr auto headless_stop_poll = std::chrono::milliseconds { 20 };
 
     NativeProcessRuntime(Output& output, std::size_t processor_count, bool time_turns = false,
@@ -138,23 +144,27 @@ public:
     }
 
     static std::uint8_t compute_credit(std::uint8_t credit, bool expired,
-        std::uint64_t elapsed, std::uint64_t exits, bool parallel_turn = false) noexcept
+        std::uint64_t elapsed, std::uint64_t exits, bool svc = false) noexcept
     {
-        if (expired)
-            return 2;
-        if (!parallel_turn && !exits && elapsed >= 1'500'000)
-            return static_cast<std::uint8_t>(std::min(2, credit + 1));
-        if (exits)
+        // Runner exits already include the final SVC. Software assists
+        // and peer stops may only have a result, with no local exit count.
+        if (svc && !exits)
+            exits = 1;
+        if (expired || (!exits && elapsed >= 500'000) || (exits <= 2 && elapsed >= 1'000'000))
+            return std::min<std::uint8_t>(2, credit + 1);
+        if (exits >= 4)
             return 0;
         return credit ? static_cast<std::uint8_t>(credit - 1) : 0;
     }
 
     // The compatibility scheduler owns guest thread state and affinity.
+    template<class Score = std::nullptr_t>
     void admit(XnuScheduler& scheduler, GuestExecutionCoordinator& coordinator,
         std::optional<XnuThreadId>& handoff,
         GuestDispatchPolicy& dispatch_policy, const GuestDispatchObservation& observation,
         const RuntimeIndex& runtimes_by_pid,
-        std::vector<XnuScheduledSlice>& batch, bool interactive_window = false)
+        std::vector<XnuScheduledSlice>& batch, bool interactive_window = false,
+        bool interactive_slack = false, bool near_deadline = false, Score score = nullptr)
     {
         dispatch_.clear();
         auto thread = std::exchange(handoff, std::nullopt);
@@ -166,7 +176,9 @@ public:
         // The commpage advertises UP atomics on a single guest processor.
         // Reserve only the selected thread, even across independent VMs, so
         // shared mappings never see two guest instruction streams at once.
-        if (!admit_one(scheduler, *thread, batch) || processor_threads_.size() == 1 ||
+        if (!admit_one(scheduler, *thread, batch) ||
+            near_deadline || (interactive_window && !interactive_slack) ||
+            processor_threads_.size() == 1 ||
             observation.debugger_thread ||
             scheduler.runnable_count() == 0)
             return;
@@ -175,55 +187,108 @@ public:
         if (!first || first->pending_exec || first->kernel->process().exited)
             return;
 
-        if (interactive_window)
+        const auto limit = std::min<std::size_t>(host_concurrency_,
+            interactive_window ? 2 : max_host_lanes);
+        if (batch.size() >= limit)
             return;
-        const auto eligible = [&](const Runtime& runtime, std::size_t slot) {
-            return runtime.native_compute_credits[slot] != 0;
+        const bool siblings = !interactive_window && first->native_compute_credits[thread->thread];
+        const bool independent = scheduler.runnable_count() + batch.size() >
+            scheduler.process_runnable_count(thread->process);
+        if (!siblings && !independent)
+            return;
+
+        struct Peer {
+            XnuScheduler::QueueCandidate candidate;
+            std::optional<std::size_t> bound;
+            const AddressSpace* memory {};
+            unsigned rank {};
+            std::size_t previous {};
         };
-        if (!eligible(*first, thread->thread))
-            return;
-        const auto leader = batch.front().processor;
-        const auto width = processor_threads_.size();
-        const auto admit_peers = [&](bool siblings) {
-            // Native reservations share virtual processors until serial commit.
-            // Cycle over the bound queues until a full pass finds no compute peer.
-            // Siblings borrow one lease, independent VMs need one channel each.
-            // Cap fan-out to 4 fast lanes so barriers never stall on little cores
-            // or exceed the shared-memory RUN_SLOTS reply buffer.
-            const auto max_lanes = std::min<std::size_t>(host_concurrency_, 4);
-            const auto limit = siblings ? max_lanes :
-                std::min(max_lanes, std::size_t { execution::NativeDispatch::capacity });
-            auto processor = leader;
-            std::size_t missed = 0;
-            while (batch.size() < limit && missed < width && scheduler.runnable_count()) {
-                processor = (processor + 1) % width;
-                ++missed;
-                const auto peer = scheduler.peek_matching_for_processor(processor,
-                    [&](XnuThreadId candidate) {
-                        if (siblings)
-                            return candidate.process == thread->process &&
-                                first->native_compute_credits[candidate.thread] != 0;
-                        const auto* other = runtimes_by_pid.find(candidate.process);
-                        return other && other != first && !other->pending_exec &&
-                            !other->kernel->process().exited &&
-                            eligible(*other, candidate.thread) &&
-                            !other->memory->native_has_writable_aliases() &&
-                            std::ranges::none_of(batch, [&](const auto& slice) {
-                                return runtimes_by_pid.find(slice.thread.process)->memory == other->memory;
-                            });
-                    });
-                if (!peer)
-                    continue;
-                if (!siblings && coordinator.ensure_channels(batch.size() + 1) <= batch.size())
-                    break;
-                if (admit_one(scheduler, *peer, batch, processor))
-                    missed = 0;
+        const auto better = [](const Peer& left, const Peer& right) {
+            if (left.rank != right.rank)
+                return left.rank > right.rank;
+            const auto& a = left.candidate;
+            const auto& b = right.candidate;
+            if (!a.realtime && !b.realtime && a.priority == b.priority && a.local != b.local)
+                return a.local;
+            return XnuScheduler::candidate_is_better(a, b);
+        };
+        // One best thread per independent VM. One-based chains retain both
+        // positive and negative PID results, including on hash collisions.
+        std::array<std::size_t, 64> heads {};
+        boost::container::small_vector<Peer, 32> peers;
+        boost::container::small_vector<Peer, 4> shared;
+        scheduler.for_each_runnable_candidate([&](const auto& candidate, auto bound) {
+            const auto pid = candidate.thread.process;
+            Peer current { candidate, bound };
+            if (pid == thread->process) {
+                if (siblings && first->native_compute_credits[candidate.thread.thread]) {
+                    shared.insert(std::lower_bound(shared.begin(), shared.end(), current, better), current);
+                    if (shared.size() > 3)
+                        shared.pop_back();
+                }
+                return;
             }
+            auto& head = heads[pid % heads.size()];
+            for (auto index = head; index; index = peers[index - 1].previous) {
+                auto& peer = peers[index - 1];
+                if (peer.candidate.thread.process != pid)
+                    continue;
+                current.rank = peer.rank;
+                if (peer.memory && better(current, peer)) {
+                    peer.candidate = candidate;
+                    peer.bound = bound;
+                }
+                return;
+            }
+            current.previous = head;
+            const auto* other = runtimes_by_pid.find(pid);
+            if (other && !other->pending_exec && !other->kernel->process().exited &&
+                first->memory != other->memory &&
+                !first->memory->native_shared_conflicts_with(*other->memory)) {
+                current.memory = other->memory.get();
+                if constexpr (!std::is_same_v<Score, std::nullptr_t>)
+                    current.rank = score(*other);
+            }
+            peers.push_back(current);
+            head = peers.size();
+        });
+
+        // Native reservations can share virtual processors until serial
+        // commit. Siblings borrow the leader's lease and use no extra channel.
+        auto processor = batch.front().processor;
+        const auto reserve = [&](const Peer& peer) {
+            processor = peer.bound.value_or((processor + 1) % processor_threads_.size());
+            return admit_one(scheduler, peer.candidate.thread, batch, processor);
         };
-        if (first->native_compute_credits[thread->thread] && scheduler.process_runnable_count(thread->process))
-            admit_peers(true);
-        if (batch.size() == 1 && !first->memory->native_has_writable_aliases())
-            admit_peers(false);
+        for (const auto& peer : shared) {
+            if (batch.size() == limit)
+                return;
+            reserve(peer);
+        }
+        // Each winner removes conflicting VMs before selecting the next.
+        // Keep alternatives beyond the lane count for conflict fallback.
+        std::size_t channels = 1;
+        const AddressSpace* last = nullptr;
+        while (batch.size() < limit) {
+            Peer* best = nullptr;
+            for (auto& peer : peers) {
+                if (!peer.memory)
+                    continue;
+                if (last && (last == peer.memory || last->native_shared_conflicts_with(*peer.memory))) {
+                    peer.memory = nullptr;
+                    continue;
+                }
+                if (!best || better(peer, *best))
+                    best = &peer;
+            }
+            if (!best || coordinator.ensure_channels(channels + 1) <= channels)
+                break;
+            last = reserve(*best) ? best->memory : nullptr;
+            best->memory = nullptr;
+            if (last)
+                ++channels;
+        }
     }
 
     execution::KernelEntry& entry(std::size_t index) { return dispatch_[index].entry; }
@@ -247,26 +312,43 @@ public:
     }
 
     void run(GuestExecutionCoordinator& coordinator,
-        std::span<GuestExecutionRequest*> requests, Runtime* shared_vm,
+        std::span<GuestExecutionRequest*> requests, Runtime* shared_vm, std::size_t group_size,
         const std::function<void()>& service_host, bool control_lane = false)
     {
+        // Admission keeps siblings contiguous. Publish exactly one request
+        // per address space, even when the first RUN has several slots.
+        std::array<GuestExecutionRequest*, max_host_lanes> lanes;
+        std::size_t count = 0;
         for (std::size_t i = 0; i < requests.size(); ++i) {
-            requests[i]->host_channel = shared_vm ? 0 : i;
+            const bool sibling = i && i < group_size;
+            requests[i]->host_channel = sibling ? 0 : count;
             requests[i]->native_dispatch = &dispatch_[i];
+            if (!sibling)
+                lanes[count++] = requests[i];
         }
-        if (!shared_vm) {
+        const auto execute = [&] {
+            if (count == 1) {
+                coordinator.run_on_control_owner(*requests.front(), service_host);
+                return;
+            }
             ++parallel_host_batches_;
-            peak_vms_ = std::max(peak_vms_, requests.size());
-            for (auto* request : requests)
-                request->host_slice_budget = std::min(request->host_slice_budget,
-                    std::chrono::nanoseconds { 2'000'000 });
+            peak_vms_ = std::max(peak_vms_, count);
+            window_peak_vms_ = std::max(window_peak_vms_, count);
+            auto window = std::span(lanes).first(count);
             if (control_lane)
-                coordinator.run_with_control_lane(requests, service_host);
+                coordinator.run_with_control_lane(window, service_host);
             else
-                coordinator.run(requests, service_host);
-            return;
+                coordinator.run(window, service_host);
+        };
+        if (count > 1) {
+            const auto end = std::chrono::steady_clock::now() + cross_vm_interval;
+            for (auto* request : requests) {
+                request->host_slice_budget = std::min(request->host_slice_budget,
+                    std::chrono::nanoseconds { cross_vm_interval });
+                request->host_deadline = std::min(request->host_deadline, end);
+            }
         }
-
+        requests = requests.first(group_size);
         // All threads in this VM borrow the leader's lease for one RUN.
         // Unmapped entries, legacy helpers and unretired fault instructions
         // resume on their own Cpu, with the ordinary per-thread pager scope.
@@ -275,8 +357,9 @@ public:
             // A singleton owns the whole VM. Keep the command loop on its
             // leader instead of waking another pthread on each Mach switch.
             // Concurrent requests still need distinct carrier slots.
-            dispatch_.front().slot = 0;
-            coordinator.run_on_control_owner(leader, service_host);
+            if (count == 1)
+                dispatch_.front().slot = 0;
+            execute();
             return;
         }
         auto& dispatch = dispatch_.front();
@@ -284,22 +367,17 @@ public:
         for (std::size_t i = 1; i < requests.size(); ++i)
             peers_.push_back({ requests[i]->cpu->capture_thread_state(),
                 dispatch_[i].background, dispatch_[i].slot, &dispatch_[i].entry });
-        // RUN_SLOTS installs one immutable task view for the whole group.
-        if (std::ranges::any_of(peers_, [](const auto& peer) { return !peer.entry->view; }))
-            dispatch.entry.view.reset();
-        if (dispatch.entry.view) {
-            dispatch.entry.view->thread_self_id = 0;
-            dispatch.entry.view->has_signal_mask = 0;
-        }
         dispatch.peers = peers_;
         using Clock = std::chrono::steady_clock;
         const auto deadline = std::min(leader.host_deadline,
             Clock::now() + leader.host_slice_budget);
-        coordinator.run_on_control_owner(leader, service_host);
+        execute();
         if (dispatch.peers_run) {
-            ++parallel_host_batches_;
+            if (count == 1)
+                ++parallel_host_batches_;
             ++shared_vm_batches_;
             peak_threads_ = std::max(peak_threads_, dispatch.peers_run + 1);
+            window_peak_threads_ = std::max(window_peak_threads_, dispatch.peers_run + 1);
         }
         // Restore the entire group before retrying anything. A slow pager,
         // stop request or error cannot discard another thread's retired SVC.
@@ -313,6 +391,12 @@ public:
                 request.cpu->restore_thread_state(std::move(peer.state));
             switch (peer.stop) {
             case Stop::Svc:
+                // RUN_SLOTS records all exits on its leader. Attribute each
+                // peer stop to its own thread before updating compute credit.
+                if (dispatch.svc_exits) {
+                    --dispatch.svc_exits;
+                    ++dispatch_[i].svc_exits;
+                }
                 request.result.svc = peer.svc;
                 request.result.svc_calls = 1;
                 request.result.reason = Dynarmic::HaltReason::UserDefined2;
@@ -393,14 +477,18 @@ public:
     void record_runner_started(Runtime& runtime)
     {
         if (!runtime.reported_native_runner) {
-            if (const auto pid = ExecutionMemory::native_runner_pid(*runtime.memory)) {
+            bool reused;
+            if (const auto pid = ExecutionMemory::native_runner_pid(*runtime.memory, &reused)) {
                 runtime.reported_native_runner = true;
-                const std::string event = runtime.last_native_runner_pid == *pid
-                    ? "[native-a32] runner-exec pid=" : "[native-a32] runner-started pid=";
+                const auto guest = std::to_string(runtime.kernel->process().pid);
+                const auto host = std::to_string(*pid);
+                if (runtime.last_native_runner_pid == *pid)
+                    output_.marker("[native-a32] runner-exec pid=" + guest + " host-pid=" + host);
+                else if (reused)
+                    output_.marker("[native-a32] runner-reused host-pid=" + host + " pid=" + guest);
+                else
+                    output_.marker("[native-a32] runner-started pid=" + guest + " host-pid=" + host);
                 runtime.last_native_runner_pid = *pid;
-                output_.marker(event +
-                    std::to_string(runtime.kernel->process().pid) +
-                    " host-pid=" + std::to_string(*pid));
             }
         }
     }
@@ -438,9 +526,24 @@ public:
     // as the display window. Logical HLE calls need not cause runner exits.
     void begin_display_window()
     {
+        window_peak_vms_ = window_peak_threads_ = 1;
+        window_parallel_ = parallel_host_batches_;
+        window_shared_ = shared_vm_batches_;
         window_entries_ = runner_entries_;
         window_exits_ = runner_exits_;
         window_calls_ = register_calls_;
+    }
+
+    void report_window() const
+    {
+        output_.marker("[perf-native] parallel-host-batches=" +
+            std::to_string(parallel_host_batches_ - window_parallel_) +
+            " shared-vm-batches=" + std::to_string(shared_vm_batches_ - window_shared_) +
+            " peak-vms=" + std::to_string(window_peak_vms_) +
+            " peak-threads=" + std::to_string(window_peak_threads_) +
+            " runner-entries=" + std::to_string(runner_entries_ - window_entries_) +
+            " runner-svc-exits=" + std::to_string(runner_exits_ - window_exits_) +
+            " register-calls=" + std::to_string(register_calls_ - window_calls_));
     }
 
     std::string display_window_summary() const
@@ -498,10 +601,11 @@ private:
     std::vector<execution::NativePeer> peers_;
     std::uint64_t unix_calls_ {}, fast_traps_ {}, runner_entries_ {}, runner_exits_ {};
     std::uint64_t register_calls_ {}, window_entries_ {}, window_exits_ {}, window_calls_ {};
+    std::uint64_t window_parallel_ {}, window_shared_ {};
     std::uint64_t service_calls_ {}, empty_polls_ {};
     unsigned panel_retries_ { };
-    unsigned peak_threads_ { 1 };
-    std::size_t peak_vms_ { 1 };
+    unsigned peak_threads_ { 1 }, window_peak_threads_ { 1 };
+    std::size_t peak_vms_ { 1 }, window_peak_vms_ { 1 };
     std::uint64_t shared_vm_batches_ { };
     std::size_t next_processor_ { };
     std::uint64_t parallel_host_batches_ { };

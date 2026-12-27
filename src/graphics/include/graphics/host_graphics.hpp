@@ -203,6 +203,7 @@ public:
     struct CpuSnapshot {
         DisplayFrame frame;
         std::uint64_t cpu_generation, gpu_generation;
+        bool needs_full_readback {};
     };
     // Copies host-owned pixels while locked; callers must release the lock
     // before driver/GPU work. A stale snapshot never overwrites newer pixels.
@@ -251,6 +252,7 @@ private:
     HostSurfaceDescriptor descriptor_;
     mutable std::mutex mutex_;
     DisplayFrame cpu_frame_;
+    bool cpu_shadow_released_ {};
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
     std::shared_ptr<const CameraScanout> camera_scanout_;

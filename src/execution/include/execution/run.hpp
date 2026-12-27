@@ -313,6 +313,7 @@ public:
 class Executor {
 public:
     virtual ~Executor() = default;
+    virtual void prepare(InstructionSource&, const std::function<bool()>&) { }
     virtual RunResult run(
         CpuThreadState&, InstructionSource&, const RunRequest&) = 0;
     virtual void request_stop(StopReason) noexcept = 0;

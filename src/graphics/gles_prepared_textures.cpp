@@ -196,57 +196,79 @@ void GlesPreparedTextures::record_reads(
 
 bool GlesPreparedTextures::capture(
     const std::shared_ptr<GlesRenderer>& renderer,
-    [[maybe_unused]] GlesProgramDraw* shared_draw,
-    [[maybe_unused]] ProgramSampleCache* cache)
+    GlesProgramDraw* shared_draw, ProgramSampleCache* cache)
 {
-    for (auto& input : sources_) {
-#if defined(__ANDROID__)
-        // Even a small GPU-newer texture can stall the entire queue on
-        // download. Import its independent snapshot using the same native
-        // fence as larger textures. CPU readers still use capture() below.
-        const auto& texture = *std::as_const(textures_).texture(input.name);
-        const auto& level = texture.levels.at(input.level);
-        const auto& surface = input.readback.surface;
-        if (shared_draw && texture.target == gles_abi::texture_2d &&
-            input.level == 0 && texture.levels.size() == 1 && !level.texels &&
-            (level.internal_format == gles_abi::rgba ||
-                level.internal_format == gles_abi::bgra_apple || level.internal_format == 0x8058U) &&
-            level.width && level.height &&
-            surface->generations().gpu_newer()) {
+    if (shared_draw && !sources_.empty() &&
+        renderer->program_target_api() == GlesProgramTarget::Api::AndroidHardwareBuffer) {
+        constexpr auto units = gles_abi::programmable_texture_unit_count;
+        std::array<GlesRenderer::ProgramCapture, units> batch {};
+        std::array<HostSurface::Generations, units> versions {};
+        std::array<std::size_t, units> misses {};
+        std::size_t count = 0;
+        for (auto& input : sources_) {
+            const auto& texture = *std::as_const(textures_).texture(input.name);
+            const auto& level = texture.levels.at(input.level);
+            const auto& surface = input.readback.surface;
+            const auto gens = surface->generations();
+            if ((texture.target != gles_abi::texture_2d &&
+                    texture.target != gles_abi::texture_rectangle_apple) ||
+                input.level || texture.levels.size() != 1 || level.texels ||
+                (level.internal_format != gles_abi::rgba &&
+                    level.internal_format != gles_abi::bgra_apple && level.internal_format != 0x8058U) ||
+                !level.width || !level.height || !gens.gpu_newer())
+                continue;
             const auto descriptor = surface->descriptor();
             if (!surface->work_succeeded(gles_executing_work_sequence()) ||
                 descriptor.width != level.width || descriptor.height != level.height)
                 return false;
 
-            // Match the row order of glTexImage2D. This is an independent
-            // copy, so the original surface's CPU shadow remains stale.
-            constexpr bool preserve_rows = true;
-            const auto generations = surface->generations();
-            std::shared_ptr<GlesProgramTarget> image;
             bool inverted = true;
-            if (cache)
-                image = cache->find(surface.get(), generations.cpu, generations.gpu, &inverted);
-            if (image) {
-                ++frame_work.sampled_hits;
-            } else {
-                image = renderer->capture_program_target(surface, preserve_rows);
-                if (cache && image)
-                    cache->put(image, generations.cpu, generations.gpu);
+            auto image = cache ? cache->find(surface.get(), gens.cpu, gens.gpu, &inverted) : nullptr;
+            std::size_t index = 0;
+            if (!image) {
+                // Aliases in the same draw share an immutable capture.
+                while (index < count && batch[index].surface != surface)
+                    ++index;
             }
-            if (image) {
-                auto& images = shared_draw->sampled_images;
-                for (std::size_t unit = 0; unit < images.size(); ++unit) {
-                    if (shared_draw->textures[unit] == input.name) {
-                        images[unit] = image;
-                        shared_draw->flip_sample_rows[unit] = !inverted;
-                        input.sampled = true;
-                    }
-                }
-                if (input.sampled)
+            for (std::size_t unit = 0; unit < units; ++unit) {
+                if (shared_draw->textures[unit] != input.name)
                     continue;
+                if (image) {
+                    shared_draw->sampled_images[unit] = image;
+                    shared_draw->flip_sample_rows[unit] = !inverted;
+                } else {
+                    if (index == count) {
+                        batch[count].surface = surface;
+                        versions[count++] = gens;
+                    }
+                    misses[unit] = index + 1;
+                }
+                input.sampled = true;
+            }
+            if (image && input.sampled)
+                ++frame_work.sampled_hits;
+        }
+        if (count) {
+            renderer->capture_program_samples(std::span { batch }.first(count));
+            for (std::size_t i = 0; i < count; ++i)
+                if (cache && batch[i].image)
+                    cache->put(batch[i].image, versions[i].cpu, versions[i].gpu);
+            for (std::size_t unit = 0; unit < units; ++unit) {
+                if (!misses[unit])
+                    continue;
+                const auto& image = batch[misses[unit] - 1].image;
+                shared_draw->sampled_images[unit] = image;
+                shared_draw->flip_sample_rows[unit] = false;
+                if (!image)
+                    for (auto& input : sources_)
+                        if (input.name == shared_draw->textures[unit])
+                            input.sampled = false;
             }
         }
-#endif
+    }
+    for (auto& input : sources_) {
+        if (input.sampled)
+            continue;
         input.readback.renderer = renderer;
         if (!input.readback.capture(PerfCpuMapReason::SoftwareFallback))
             return false;
@@ -266,8 +288,20 @@ void GlesPreparedTextures::complete(GlesResourceStore& revisions)
     if (completed_)
         return;
     for (auto& input : sources_) {
-        if (input.sampled)
+        if (input.sampled) {
+            // The immutable GPU capture owns this draw. Retire a superseded
+            // IOSurface shadow only on the serial owner, through the COW gate.
+            const auto* live = std::as_const(revisions).texture(input.name);
+            if (live) {
+                const auto level = live->levels.find(input.level);
+                if (level != live->levels.end() && level->second.surface_id.value_or(0) &&
+                    level->second.revision == input.revision && level->second.pixel_count() &&
+                    level->second.host_surface == input.readback.surface &&
+                    input.readback.surface->generations().gpu_newer())
+                    revisions.texture(input.name)->levels.at(input.level).drop_pixel_cache();
+            }
             continue;
+        }
         auto& image = textures_.texture(input.name)->levels.at(input.level);
         if (image.revision != input.revision)
             throw std::logic_error { "GLES frozen texture identity changed" };

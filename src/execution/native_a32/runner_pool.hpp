@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -16,8 +17,8 @@
 
 namespace ilemu::execution::native_a32 {
 
-// HELLO and private layout only. An address space takes ownership before any mapping or RUN.
-class RunnerPool {
+// One pool per executor factory and executable. Only checked-out sessions own guest state.
+class RunnerPool final : public NativeMemorySession::Pool, public std::enable_shared_from_this<RunnerPool> {
 public:
     explicit RunnerPool(const std::filesystem::path& path)
         : path_(path), worker_(&RunnerPool::warm, this)
@@ -29,7 +30,7 @@ public:
         }
     }
 
-    ~RunnerPool()
+    ~RunnerPool() override
     {
         {
             std::lock_guard lock(mutex_);
@@ -41,16 +42,44 @@ public:
             burst_worker_.join();
     }
 
+    void recycle(std::unique_ptr<NativeMemorySession> session) override
+    {
+        {
+            std::lock_guard lock(mutex_);
+            pending_.push_back(std::move(session));
+        }
+        work_.notify_one();
+    }
+
+    void trim_idle() override
+    {
+        decltype(ready_) excess;
+        decltype(pending_) retired;
+        std::lock_guard lock(mutex_);
+        retired.swap(pending_);
+        ++trim_generation_;
+        target_ = std::min(count_, std::size_t { 2 });
+        idle_at_ = Clock::now();
+        while (count_ > target_) {
+            const auto index = count_ - 1;
+            excess[index] = pop_oldest();
+        }
+    }
+
     std::unique_ptr<RunnerSession> take()
     {
         std::unique_ptr<RunnerSession> spare;
         {
             std::lock_guard lock(mutex_);
             const auto now = Clock::now();
-            target_ = now < idle_at_ ? ready_.size() : 1;
-            idle_at_ = now + burst_window;
             if (count_)
                 spare = std::move(ready_[--count_]);
+            // Reuse must not trigger a replacement fork for every process.
+            if (spare && spare->reused)
+                target_ = count_;
+            else
+                target_ = now < idle_at_ ? ready_.size() : 1;
+            idle_at_ = now + burst_window;
             retry_ = true;
         }
         work_.notify_all();
@@ -63,16 +92,46 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto burst_window = std::chrono::seconds { 1 };
+    static constexpr auto burst_window = std::chrono::seconds { 8 };
+
+    std::unique_ptr<RunnerSession> pop_oldest()
+    {
+        auto oldest = std::move(ready_[0]);
+        std::move(ready_.begin() + 1, ready_.begin() + count_, ready_.begin());
+        --count_;
+        return oldest;
+    }
 
     void warm()
     {
         std::unique_lock lock(mutex_);
         while (!stopping_.load(std::memory_order_relaxed)) {
-            if (target_ > 1 && Clock::now() >= idle_at_)
-                target_ = 1;
-            if (count_ > target_) {
-                auto excess = std::move(ready_[--count_]);
+            if (target_ > 2 && Clock::now() >= idle_at_)
+                target_ = 2;
+            if (!pending_.empty()) {
+                auto session = std::move(pending_.front());
+                pending_.pop_front();
+                const auto generation = trim_generation_;
+                lock.unlock();
+                const bool reset = session->host_process_id() && session->reset_for_exec();
+                if (reset)
+                    session->trim_idle();
+                lock.lock();
+                std::unique_ptr<RunnerSession> excess;
+                if (reset && !stopping_ && generation == trim_generation_) {
+                    if (count_ == ready_.size())
+                        excess = pop_oldest();
+                    session->reused = true;
+                    ready_[count_++].reset(static_cast<RunnerSession*>(session.release()));
+                    target_ = std::max(target_, count_);
+                    work_.notify_all();
+                }
+                lock.unlock();
+                session.reset();
+                excess.reset();
+                lock.lock();
+            } else if (count_ > target_) {
+                auto excess = pop_oldest();
                 lock.unlock();
                 excess.reset();
                 lock.lock();
@@ -90,11 +149,14 @@ private:
                 lock.lock();
                 --warming_;
                 retry_ = !!spare;
-                if (spare) {
-                    ready_[count_++] = std::move(spare);
+                if (spare && count_ < target_) {
+                    // Keep recycled images ahead of fresh helpers on take().
+                    std::move_backward(ready_.begin(), ready_.begin() + count_, ready_.begin() + count_ + 1);
+                    ready_[0] = std::move(spare);
+                    ++count_;
                     work_.notify_all();
                 }
-            } else if (target_ > 1) {
+            } else if (target_ > 2) {
                 const auto deadline = idle_at_;
                 work_.wait_until(lock, deadline);
             } else {
@@ -106,7 +168,9 @@ private:
     const std::filesystem::path path_;
     std::mutex mutex_;
     std::condition_variable work_;
-    std::array<std::unique_ptr<RunnerSession>, 8> ready_;
+    std::array<std::unique_ptr<RunnerSession>, 6> ready_;
+    std::deque<std::unique_ptr<NativeMemorySession>> pending_;
+    std::size_t trim_generation_ = 0;
     std::size_t warming_ = 0, count_ = 0, target_ = ready_.size();
     Clock::time_point idle_at_ = Clock::now() + burst_window;
     std::atomic_bool stopping_ = false;

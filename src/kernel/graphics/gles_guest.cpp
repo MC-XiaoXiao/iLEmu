@@ -104,7 +104,7 @@ namespace {
     constexpr std::uint8_t guest_gli_code[] {
 #include "gles_guest_gli.inc"
     };
-    static_assert(sizeof(guest_gli_code) <= AddressSpace::page_size);
+    static_assert(sizeof(guest_gli_code) <= 2 * AddressSpace::page_size);
     static_assert(sizeof(guest_code) <= AddressSpace::page_size);
 #endif
 } // namespace
@@ -177,6 +177,33 @@ constexpr OpenGlesHle::GuestFrontend::Command
         { "_glUniformMatrix3fv", 12, &OpenGlesHle::set_uniform_data },
         { "_glUniformMatrix4fv", 19, &OpenGlesHle::set_uniform_data },
         { "_glClear", 1, nullptr },
+        { "_glLoadIdentity", 0, &OpenGlesHle::set_load_identity },
+        { "_glPushMatrix", 0, &OpenGlesHle::set_push_matrix },
+        { "_glPopMatrix", 0, &OpenGlesHle::set_pop_matrix },
+        { "_glClientActiveTexture", 1, &OpenGlesHle::set_client_active_texture },
+        { "_glMatrixMode", 1, &OpenGlesHle::set_matrix_mode },
+        { "_glEnableClientState", 1, &OpenGlesHle::set_client_array },
+        { "_glDisableClientState", 1, &OpenGlesHle::set_client_array },
+        { "_glShadeModel", 1, nullptr },
+        { "_glAlphaFunc", 2, &OpenGlesHle::set_alpha_func },
+        { "_glFogf", 2, &OpenGlesHle::set_parameter },
+        { "_glHint", 2, nullptr },
+        { "_glTexEnvi", 3, &OpenGlesHle::set_tex_envi },
+        { "_glTexEnvf", 3, &OpenGlesHle::set_tex_envf },
+        { "_glTranslatef", 3, &OpenGlesHle::transform },
+        { "_glScalef", 3, &OpenGlesHle::transform },
+        { "_glNormalPointer", 3, &OpenGlesHle::set_normal_pointer },
+        { "_glColor4f", 4, &OpenGlesHle::set_color4f },
+        { "_glColor4ub", 4, &OpenGlesHle::set_color4ub },
+        { "_glRotatef", 4, &OpenGlesHle::transform },
+        { "_glVertexPointer", 4, &OpenGlesHle::set_vertex_pointer },
+        { "_glColorPointer", 4, &OpenGlesHle::set_color_pointer },
+        { "_glTexCoordPointer", 4, &OpenGlesHle::set_tex_coord_pointer },
+        { "_glOrthof", 6, &OpenGlesHle::projection },
+        { "_glFrustumf", 6, &OpenGlesHle::projection },
+        { "_glLoadMatrixf", 16, &OpenGlesHle::matrix_data },
+        { "_glMultMatrixf", 16, &OpenGlesHle::matrix_data },
+        { "_glFogfv", 5, &OpenGlesHle::set_parameter },
         { "_glDrawArrays", 3, nullptr },
         { "_glDrawElements", 4, nullptr },
     };
@@ -288,6 +315,7 @@ std::span<const std::uint8_t> OpenGlesHle::GuestFrontend::image()
 std::string_view OpenGlesHle::GuestFrontend::install(
     UserlandHleCall& call, std::span<const std::uint8_t> code)
 {
+    last_header_valid_ = false;
     attempted = true;
     if (code.empty())
         return "platform";
@@ -369,8 +397,13 @@ void OpenGlesHle::finish_guest_call(UserlandHleCall& call)
 
 void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
 {
-    // Recheck the observation under the memory lock before touching a live header.
-    if (!guest_ || !guest_->mapping.valid() || !guest_->records.empty())
+    if (!guest_)
+        return;
+    if (!guest_->mapping.valid()) {
+        guest_->last_header_valid_ = false;
+        return;
+    }
+    if (!guest_->records.empty())
         return;
     const AddressSpace::ExclusiveAccess access { memory };
     if (!guest_->mapping.valid() ||
@@ -431,8 +464,12 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
         }
         return span ? (base / page) | ((span - 1U) << 28) : 0;
     };
-    state.generation = ++guest_->generation;
-    if (context && guest_->extended) {
+    state.generation = guest_->generation;
+    // GLI fixed-function setters only need the owner stack and program mask.
+    if (guest_->gli && context && context->client_api == 1U) {
+        state.texture_slot = guest_->owner_stack_page;
+        gli.linked_programs = programs_.linked_mask();
+    } else if (context && guest_->extended) {
         const auto surface = surfaces_.find(threads_.at(guest_->owner_processor).draw_surface);
         const bool pixmap = surface != surfaces_.end() && surface->second.backing_identifier;
         // Submitted draws already own their inputs. Replay enters the usual
@@ -482,20 +519,41 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
         for (std::size_t i = 0; i < tags.size(); ++i)
             tags[i] = readable_page(guest_->vertex_pages[i] << 12);
     }
-    if (guest_->gli) {
-        if (!memory.write32(guest_->data, guest_->owner_tls) ||
-            !memory.write32(guest_->data + 4, guest_->owner_context))
-            return;
-    }
-    const std::span<const std::byte> bytes = guest_->gli
+    auto& guest = *guest_;
+    const std::span<const std::byte> bytes = guest.gli
         ? std::as_bytes(std::span { &gli, 1 }) : std::as_bytes(std::span { &legacy, 1 });
     constexpr auto start = offsetof(Prefix, has_program);
-    if (!memory.copy_to_user(guest_->data + start, bytes.first(guest_->record_start()).subspan(start)) ||
-        !memory.write32(guest_->data + offsetof(Prefix, enabled), state.enabled))
-        guest_->owner_retired = true;
-    else
-        memory.guard_readable_pages(guest_->mapping, guest_->data + offsetof(Prefix, draws),
-            std::span { pages }.first(count));
+    const auto shadow = bytes.first(guest.record_start()).subspan(start);
+    const auto guarded = std::span { pages }.first(count);
+    auto cached = std::span { guest.last_header_ }.first(shadow.size());
+    if (guest.last_header_valid_ && guest.last_header_size_ == shadow.size() &&
+        guest.last_owner_tls_ == guest.owner_tls && guest.last_owner_context_ == guest.owner_context &&
+        guest.last_enabled_ == state.enabled && std::ranges::equal(guarded, guest.last_guarded_pages_) &&
+        std::ranges::equal(shadow, cached)) {
+        // ARM setters update the active draw shadow and VM guards can clear draws.
+        // With capture disabled only UseProgram can change the shadow.
+        if (state.draws ? memory.copy_out(guest.data + start, cached) && std::ranges::equal(shadow, cached)
+                        : memory.read32(guest.data + start) == state.has_program)
+            return;
+    }
+    guest.last_header_valid_ = false;
+    if (guest.gli && (!memory.write32(guest.data, guest.owner_tls) ||
+            !memory.write32(guest.data + 4, guest.owner_context)))
+        return;
+    state.generation = ++guest.generation;
+    if (!memory.copy_to_user(guest.data + start, shadow) ||
+        !memory.write32(guest.data + offsetof(Prefix, enabled), state.enabled)) {
+        guest.owner_retired = true;
+        return;
+    }
+    memory.guard_readable_pages(guest.mapping, guest.data + offsetof(Prefix, draws), guarded);
+    std::ranges::copy(shadow, cached.begin());
+    guest.last_header_size_ = static_cast<std::uint32_t>(shadow.size());
+    guest.last_owner_tls_ = guest.owner_tls;
+    guest.last_owner_context_ = guest.owner_context;
+    guest.last_enabled_ = state.enabled;
+    guest.last_guarded_pages_.assign(guarded.begin(), guarded.end());
+    guest.last_header_valid_ = true;
 }
 
 std::size_t OpenGlesHle::draw_issuer(UserlandHleCall& call) const
@@ -662,9 +720,11 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
     }
     // A peer can publish after the prefix copy. Recheck both the lock and
     // cursor under exclusive access before recycling any consumed bytes.
+    // A second drain with no new records is an idle GLI producer. Recycle
+    // even short prefixes then, without dirtying its header on every draw.
+    const bool idle = guest.gli && end == begin;
     if (!header.publication_busy && end != guest.record_start() &&
-        ((call && call->cpu().processor_id() == guest.owner_processor) ||
-            end >= guest.capacity() / 2 ||
+        (idle || end >= guest.capacity() / 2 ||
             (call && (call->symbol() == "_IOMobileFramebufferSwapEnd" ||
                 call->symbol() == "_glFlush" || call->symbol() == "_glFinish" ||
                 call->symbol() == "-[EAGLContext presentRenderbuffer:]" ||
@@ -719,6 +779,8 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         if (guest.gli && !guest.registrations[opcode])
             return malformed();
         auto words = command.words;
+        if (command.symbol == "_glFogfv" && (records.size() < 2 || records[1] != 0xb66U))
+            return malformed();
         if (command.apply == &OpenGlesHle::set_tex_envfv &&
             records.size() >= 3 && records[2] == gles_abi::texture_environment_color)
             words = 6;
@@ -785,6 +847,7 @@ void OpenGlesHle::inherit_guest_frontend(const OpenGlesHle& parent,
     guest_ = parent.guest_;
     if (!guest_ || !guest_->mapping.valid())
         return;
+    guest_->last_header_valid_ = false;
     guest_->mapping =
         memory.observe_mapping(guest_->data, guest_->capacity());
     if (parent_processor == parent.guest_->owner_processor || (guest_->gli && !guest_->owner_context)) {
@@ -803,6 +866,7 @@ void OpenGlesHle::inherit_guest_frontend(const OpenGlesHle& parent,
 
 void OpenGlesHle::GuestFrontend::disarm(AddressSpace& memory)
 {
+    last_header_valid_ = false;
     owner_retired = true;
     owner_context = owner_host_context = owner_tls = 0;
     waiting.reset();

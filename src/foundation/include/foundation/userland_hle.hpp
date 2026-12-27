@@ -80,6 +80,7 @@ public:
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
         std::size_t size, std::size_t alignment = alignof(std::max_align_t));
+    [[nodiscard]] std::uint64_t symbol_generation() const;
     [[nodiscard]] std::optional<std::uint32_t> symbol_address(
         std::string_view symbol) const;
     [[nodiscard]] bool image_loaded(std::string_view image_suffix) const;
@@ -279,7 +280,7 @@ public:
     // without guest memory access, callbacks or scheduling. ContextFirst
     // allows up to three arguments plus an optional r0 context. Larger
     // signatures declare their exact arity excluding the context.
-    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4, Matrix2, Matrix3 };
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4, Matrix2, Matrix3, MatrixPointer };
     void register_state_function(std::string image_suffix, std::string symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
@@ -472,6 +473,7 @@ private:
         EntryPatch patch { EntryPatch::Memory };
         RoutineKind kind { RoutineKind::Bridge };
         StateAbi state_abi { StateAbi::None };
+        const std::function<void(UserlandHleCall&, const Handler&)>* gate {};
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
@@ -658,6 +660,7 @@ private:
             UserlandHleCall::ReturnBoundary::LinkRegister };
     };
     void park_call(UserlandHleCall& call);
+    void add_registration(Registration registration);
     void invoke(UserlandHleCall& call, const Registration& registration);
     execution::RegisterCallBatch* register_calls(
         const Registration& registration, std::uint32_t entry,
@@ -742,7 +745,7 @@ private:
         std::uint8_t prefix_arguments;
         bool thumb;
     };
-    std::array<DispatchEntry, 128> dispatch_cache_ { };
+    std::array<DispatchEntry, 512> dispatch_cache_ { };
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
         callable_aliases_;
@@ -758,7 +761,13 @@ private:
     };
     // Each index entry aliases a row in an immutable per-mapping table.
     // A fork shares the entire ordered index until the next publication.
-    using SymbolIndex = std::vector<std::shared_ptr<const InstalledSymbol>>;
+    struct SymbolIndex : std::vector<std::shared_ptr<const InstalledSymbol>> {
+        // Open addressing with one-based row numbers. Rows and slots are
+        // published together and shared by forks.
+        std::vector<std::uint32_t> slots;
+        void rebuild();
+    };
+    std::uint64_t symbol_generation_ {};
     std::shared_ptr<SymbolIndex> installed_symbols_;
     [[nodiscard]] const SymbolBinding* binding(std::string_view name) const;
     struct SymbolBatch {

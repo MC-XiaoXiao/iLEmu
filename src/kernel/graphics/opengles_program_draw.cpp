@@ -24,6 +24,9 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
     GlesProgramDraw& draw) const
 {
     auto vertex_count = draw.vertex_count;
+    // Small client meshes fit in one word. Retain the sparse mask for
+    // larger ranges so holes never cause extra reads from guest memory.
+    std::uint64_t mask = 0;
     std::vector<bool> referenced;
     const auto rebase = [&]<class Index>(std::vector<Index>& indices) {
         if (indices.empty())
@@ -34,17 +37,23 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
         if (range > gles_abi::maximum_resource_bytes)
             return false;
         vertex_count = static_cast<std::uint32_t>(range);
-        if (!guest_draw_)
+        if (guest_draw_ && !first)
+            return true;
+        if (!guest_draw_ && range > 64)
             referenced.resize(vertex_count);
         for (auto& index : indices) {
             index = static_cast<Index>(index - first);
-            if (!guest_draw_)
+            if (!referenced.empty())
                 referenced[index] = true;
+            else if (!guest_draw_)
+                mask |= std::uint64_t { 1 } << index;
         }
         return true;
     };
     if (!rebase(draw.indices) || !rebase(draw.indices_u32))
         return false;
+    if (static_cast<std::uint32_t>(std::popcount(mask)) == vertex_count)
+        mask = 0;
     // An empty mask means every element in the rebased range is used.
     if (!referenced.empty() &&
         referenced.size() <= draw.indices.size() + draw.indices_u32.size() &&
@@ -114,7 +123,7 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             attribute.stride = element_size;
             auto client = draw.append_attribute(attribute,
                 static_cast<std::size_t>(count) * element_size);
-            if (referenced.empty() && stride == element_size) {
+            if (((!mask && referenced.empty()) || array.divisor) && stride == element_size) {
                 if (!call.memory().copy_out(
                         static_cast<std::uint32_t>(start), client))
                     return false;
@@ -123,7 +132,8 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             // Read only referenced vertices. Sparse client arrays can cross
             // unmapped gaps, and padding need not be readable guest memory.
             for (std::uint32_t index = 0; index < count; ++index) {
-                if (!array.divisor && !referenced.empty() && !referenced[index])
+                if (!array.divisor && ((mask && !(mask & (std::uint64_t { 1 } << index))) ||
+                        (!referenced.empty() && !referenced[index])))
                     continue;
                 const auto out = client.subspan(
                     static_cast<std::size_t>(index) * element_size, element_size);
@@ -409,6 +419,9 @@ void OpenGlesHle::submit_program_clear(UserlandHleCall& call, TargetKey key,
                 });
             return;
         }
+        if (const auto* context = current_context(call);
+            !context || context->sharegroup->identity != it->second.writer_group)
+            it->second.writer_group.reset();
         it->second.last_used = ++program_target_clock_;
         // A clear advances the GPU timeline but produces no query primitives.
         gpu_.submit(key);
@@ -471,6 +484,14 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     if (!fresh.empty())
         it = pending_program_targets_.insert(fresh.extract(fresh.begin())).position;
     auto& resident = it->second;
+    if (!resident.first_submission) {
+        resident.first_submission = gpu_.submitted;
+        if (const auto* context = current_context(call))
+            resident.writer_group = context->sharegroup->identity;
+    } else if (const auto* context = current_context(call);
+               !context || context->sharegroup->identity != resident.writer_group) {
+        resident.writer_group.reset(); // Mixed writers require conservative publication.
+    }
     resident.binding = binding;
     resident.size = dimensions;
     resident.last_used = ++program_target_clock_;

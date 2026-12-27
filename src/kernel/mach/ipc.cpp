@@ -110,9 +110,13 @@ CompatibilityKernel::next_display_vsync_process() const
 
 void KernelSharedState::publish_display_schedule_locked()
 {
+    std::uint64_t enabled = 0;
     const IOKitDisplayVSync* pending = nullptr;
     for (const auto& [connection, registration] : iokit_display_vsync) {
-        if (registration.enabled && registration.callback_sequence < registration.sequence &&
+        if (!registration.enabled)
+            continue;
+        enabled |= display_owner_bit(registration.owner_pid);
+        if (registration.callback_sequence < registration.sequence &&
             (!pending || registration.notification_queued_at < pending->notification_queued_at))
             pending = &registration;
     }
@@ -126,6 +130,7 @@ void KernelSharedState::publish_display_schedule_locked()
                 pending = &it->second;
         }
     }
+    display_vsync_enabled_mask.store(enabled, std::memory_order_release);
     next_display_vsync_owner_pid.store(pending ? pending->owner_pid : 0, std::memory_order_release);
     next_display_vsync_deadline_ns.store(deadline, std::memory_order_release);
     display_vsync_generation.fetch_add(1, std::memory_order_release);
@@ -183,6 +188,9 @@ CompatibilityKernel::display_vsync_callback_processor()
 CompatibilityKernel::DisplayVSyncSchedulingSnapshot
 CompatibilityKernel::display_vsync_scheduling_snapshot()
 {
+    if (!(shared_state_->display_vsync_enabled_mask.load(std::memory_order_acquire) &
+            KernelSharedState::display_owner_bit(process_.pid)))
+        return {};
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     DisplayVSyncSchedulingSnapshot snapshot;
@@ -662,6 +670,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                 const auto selected_member = *member;
                 preposts->second.erase(member);
                 preposts->second.push_back(selected_member);
+                // MACH_RCV_LARGE can leave the selected message queued.
+                shared_state_->mach_queue_generation.note_enqueue(*selected_port_set);
             }
         }
     }

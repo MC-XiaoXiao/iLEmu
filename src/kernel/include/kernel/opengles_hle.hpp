@@ -55,6 +55,7 @@ public:
         std::shared_ptr<DisplayState> display,
         std::shared_ptr<SurfaceStore> surfaces = { });
     ~OpenGlesHle();
+    void set_surface_clients(const class CoreSurfaceHle& clients) { surface_clients_ = &clients; }
     void set_scanout_query(std::function<bool(std::uint32_t)> query)
     {
         scanout_query_ = std::move(query);
@@ -333,6 +334,7 @@ private:
             return name ? framebuffers.at(name) : default_framebuffer;
         }
         struct Sharegroup {
+            ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
             std::set<std::uint32_t> samplers;
             std::uint32_t object { };
             std::map<std::uint32_t, RenderbufferState> renderbuffers;
@@ -571,6 +573,8 @@ private:
         RenderTargetBinding binding;
         DisplayGeometry size;
         std::uint64_t last_used, surface_cpu_gen;
+        ResourceIdentity writer_group {};
+        std::uint64_t first_submission {};
     };
     using TargetKey = GlesRenderTargetKey;
     [[nodiscard]] bool prefer_program_draw(UserlandHleCall&, const ContextState&,
@@ -625,7 +629,7 @@ private:
         };
         // The original single-page setter queue is a prefix of the
         // extended producer directory. Draw capture needs its own shadow.
-        static const Command gli_commands[68];
+        static const Command gli_commands[95];
         static std::span<const std::uint8_t> gli_image();
         static const Command commands[63];
         static const Command extensions[13];
@@ -640,6 +644,7 @@ private:
         static constexpr std::uint32_t draw_header_size = 648;
         std::array<std::uint16_t, std::size(gli_commands)> registrations {};
         bool extended {}, gli {};
+        std::uint32_t code_size { AddressSpace::page_size };
         std::uint32_t owner_context {}, owner_host_context {}, owner_tls {}, owner_stack_page {};
         std::array<std::uint32_t, 3> index_pages {}, vertex_pages {};
         static constexpr std::uint32_t gli_header_size = 468;
@@ -648,6 +653,10 @@ private:
         static constexpr std::uint32_t ring_size = 16 * AddressSpace::page_size;
         static constexpr std::uint32_t max_payload = 1024;
         std::uint32_t generation {};
+        std::array<std::byte, draw_header_size> last_header_ {};
+        std::uint32_t last_header_size_ {}, last_owner_tls_ {}, last_owner_context_ {}, last_enabled_ {};
+        bool last_header_valid_ {};
+        std::vector<std::uint32_t> last_guarded_pages_;
         std::vector<std::uint32_t> records;
         std::size_t pending_offset {};
         UserlandHleCall::HostWait pending {};
@@ -664,6 +673,10 @@ private:
     std::optional<GuestFrontend> guest_;
     bool guest_skip_logged_ {};
     std::vector<std::uint32_t> retired_guest_programs_;
+    bool runner_batch_available() const
+    {
+        return !guest_ || !guest_->mapping.valid();
+    }
     ContextState* guest_context();
     bool has_linked_program(const ContextState* context) const;
     void bind_guest_frontend(UserlandHleCall& call, std::uint32_t context,
@@ -703,6 +716,7 @@ private:
         std::size_t parent_processor, AddressSpace& memory);
     void set_gl_error(std::size_t processor, std::uint32_t error);
     void alpha_function(const StateCall& call, float reference);
+    void set_parameter(const StateCall& call);
     void matrix_data(const StateCall& call);
     void transform(const StateCall& call);
     void projection(const StateCall& call);
@@ -909,8 +923,6 @@ private:
         const FrameDrawPredecessor* predecessor = nullptr);
     [[nodiscard]] std::optional<FrameDrawPredecessor> frame_draw_predecessor(
         UserlandHleCall& call);
-    [[nodiscard]] bool defer_frame_draw_error(
-        std::size_t processor, std::uint32_t error);
     void clear_frame_async(UserlandHleCall& call,
         const RenderTargetBinding& binding, std::uint32_t color,
         std::array<bool, 4> color_mask,
@@ -932,13 +944,14 @@ private:
     std::deque<std::shared_ptr<FrameDraw>> pending_frame_draws_;
     bool jit_draws_ { };
     // Retain only two small scratch buffers. Large meshes remain one-shot.
-    static constexpr std::size_t scratch_limit = 16;
+    static constexpr std::size_t scratch_limit = 512;
+    std::vector<std::uint32_t> decoded_scratch_;
     std::array<std::vector<GlesRasterVertex>, 2> vertex_scratch_;
     void recycle_vertices(FrameDraw& draw);
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion>
-    frame_draw_dependency(std::optional<std::size_t> processor = {}) const;
+    frame_draw_dependency() const;
     void await_frame_draw(
         UserlandHleCall& call, std::shared_ptr<FrameDraw> pending);
     [[nodiscard]] bool prepare_program_attributes(UserlandHleCall& call,
@@ -969,6 +982,7 @@ private:
     void discard_replaced_targets(UserlandHleCall& call);
     void fail_program_flush(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler, std::uint32_t error);
+    const class CoreSurfaceHle* surface_clients_ {};
     std::function<bool(std::uint32_t)> scanout_query_;
     bool program_flush_failed_ { };
     void finish_async(UserlandHleCall& call, bool finish);
@@ -1052,6 +1066,7 @@ private:
     std::string program_renderer_error_;
 
     [[nodiscard]] bool display_write_allowed(UserlandHleCall& call) const;
+    EaglContextAbi eagl_context_abi(UserlandHleCall& call);
     void register_eagl(UserlandHleRegistry& registry);
     void register_egl(UserlandHleRegistry& registry);
     void register_gles(UserlandHleRegistry& registry);
@@ -1149,6 +1164,7 @@ private:
         }
     } gpu_;
     std::uint32_t next_sync_ { 1 };
+    [[nodiscard]] bool has_pending_program_target_through(std::uint64_t sequence) const;
     void insert_gpu_fence();
     bool poll_gpu(std::uint64_t sequence, bool wait = false);
     void await_gpu(UserlandHleCall& call, std::uint64_t sequence,

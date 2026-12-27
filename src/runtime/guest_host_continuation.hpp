@@ -14,9 +14,9 @@ class CompatibilityKernel;
 class GuestHostContinuation final : public GuestExecutionContinuation {
 public:
     GuestHostContinuation(CompatibilityKernel& kernel, XnuScheduler& scheduler,
-        XnuThreadId thread, bool serial_scanout)
+        XnuThreadId thread, bool serial_scanout, bool disable_scheduler_preemption = false)
         : kernel_ { kernel }, scheduler_ { scheduler }, thread_ { thread },
-          serial_scanout_ { serial_scanout } { }
+          serial_scanout_ { serial_scanout }, disable_scheduler_preemption_ { disable_scheduler_preemption } { }
 
     // Bound to the serial dispatch turn only. Empty for parallel native sessions.
     std::function<bool()> peer_runnable;
@@ -33,5 +33,6 @@ private:
     XnuScheduler& scheduler_;
     XnuThreadId thread_;
     bool serial_scanout_;
+    bool disable_scheduler_preemption_;
 };
 } // namespace ilemu
