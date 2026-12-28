@@ -249,7 +249,10 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
                 return bsd_error(cpu, error::invalid_argument);
             if (*power > 3)
                 return bsd_error(cpu, error::invalid_argument);
-            if (radio.set_power(*power != 0))
+            // The boot preferences may be stale after a user forgets a
+            // network. Once the guest controls the radio it selects an AP
+            // through the normal scan and association requests.
+            if (radio.set_power(*power != 0, WifiState::PowerOn::Idle))
                 apply_wifi_transition(snapshot, radio.snapshot());
             break;
         }

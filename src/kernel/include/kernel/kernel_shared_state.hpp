@@ -245,6 +245,7 @@ struct KeventRegistration {
     mutable std::uint64_t inactive_process_generation { };
     std::uint64_t process_exec_generation { };
     std::uint64_t process_exit_generation { };
+    std::uint64_t necp_poll_generation { };
     // EVFILT_MACHPORT readiness is immutable while its receive-object queue
     // generation is unchanged. Cache only a negative observation; positive
     // readiness is always re-evaluated so consuming a message cannot leave a
@@ -720,11 +721,18 @@ struct KernelSharedState {
         // if_nsreq (xnu-3248): configd owns an opaque network identifier
         // for each address family, distinct from the interface's MAC.
         struct Signature {
-            std::array<std::byte, 20> data { };
+            darwin::network::InterfaceSignature data { };
             std::uint8_t length { };
         };
         Signature ipv4_signature { };
         Signature ipv6_signature { };
+        std::uint32_t generation { };
+
+        [[nodiscard]] bool is_expensive() const
+        {
+            return (extended_flags &
+                       darwin::network::interface_extended_flag_expensive) != 0;
+        }
     };
     struct KernelEvent {
         std::uint32_t identifier { };

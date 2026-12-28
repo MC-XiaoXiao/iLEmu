@@ -66,6 +66,8 @@ struct WifiSnapshot {
 // this state through en0 and XNU kernel events.
 class WifiState {
 public:
+    enum class PowerOn { Idle, JoinPreferred };
+
     WifiState();
     explicit WifiState(std::vector<VirtualAccessPoint> access_points);
 
@@ -75,7 +77,8 @@ public:
         std::size_t index) const;
     void clear_access_points();
     void set_preferred_networks(std::vector<std::string> ssids);
-    [[nodiscard]] bool set_power(bool powered);
+    [[nodiscard]] bool set_power(
+        bool powered, PowerOn mode = PowerOn::JoinPreferred);
     [[nodiscard]] bool set_airplane_mode(bool enabled);
     [[nodiscard]] bool associate(std::string_view ssid,
         std::optional<virtual_network::MacAddress> bssid = std::nullopt);

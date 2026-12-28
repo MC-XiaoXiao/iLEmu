@@ -186,7 +186,9 @@ Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
             (address.ipv4_address ? 4U : 0U) | (address.ipv6_address ? 8U : 0U);
         if (flags != 0U)
             tlv_word(result, 7U, flags);
-        std::array<std::byte, 8> identity { }; // stable virtual interface generation
+        std::array<std::byte, 8> identity { };
+        put_word(
+            std::span { identity }.first(4U), selected->interface->generation);
         put_word(std::span { identity }.subspan(4U, 4U), address.index);
         tlv(result, 8U, identity);
     }
@@ -195,20 +197,26 @@ Bytes evaluate(const ClientId& id, std::span<const std::byte> parameters,
 
 Bytes interface_details(std::uint32_t index, std::span<const Interface> interfaces)
 {
-    // necp_interface_details: IFXNAMSIZ + six words + two 20-byte signatures.
-    Bytes result(80);
+    Bytes result(interface_details_size);
     const auto interface = std::find_if(interfaces.begin(), interfaces.end(),
         [&](const Interface& value) { return value.address.index == index; });
     if (interface == interfaces.end())
         return result;
     const auto& address = interface->address;
-    std::transform(address.name.begin(),
-        address.name.begin() + static_cast<std::ptrdiff_t>(
-            std::min<std::size_t>(address.name.size(), 15U)), result.begin(),
-        [](char value) { return static_cast<std::byte>(value); });
-    put_word(std::span { result }.subspan(16U, 4U), address.index);
-    put_word(std::span { result }.subspan(24U, 4U), interface->functional_type);
-    put_word(std::span { result }.subspan(36U, 4U), address.mtu);
+    const auto name = std::as_bytes(std::span { address.name });
+    std::copy_n(name.begin(), std::min(name.size(), external_name_size - 1),
+        result.begin());
+    // Virtual interfaces have no delegate.
+    const auto fields = std::span { result }.subspan(external_name_size);
+    put_word(fields.subspan(0, 4), address.index);
+    put_word(fields.subspan(4, 4), interface->generation);
+    put_word(fields.subspan(8, 4), interface->functional_type);
+    put_word(fields.subspan(16, 4), interface->expensive ? 1U : 0U);
+    put_word(fields.subspan(20, 4), address.mtu);
+    const auto ipv6 =
+        std::ranges::copy(interface->ipv4_signature, fields.subspan(24).begin())
+            .out;
+    std::ranges::copy(interface->ipv6_signature, ipv6);
     return result;
 }
 

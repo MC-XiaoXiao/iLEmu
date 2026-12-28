@@ -20,10 +20,13 @@ std::vector<darwin::necp::Interface> policy_interfaces(KernelSharedState& state)
 {
     std::lock_guard lock { state.network_mutex };
     std::vector<darwin::necp::Interface> result;
+    result.reserve(state.network_interfaces.size());
     for (const auto& [name, interface] : state.network_interfaces) {
         result.push_back(
             { kernel_network::make_interface_snapshot(name, interface),
-                kernel_network::functional_type(interface) });
+                kernel_network::functional_type(interface),
+                interface.generation, interface.is_expensive(),
+                interface.ipv4_signature.data, interface.ipv6_signature.data });
     }
     return result;
 }
@@ -131,7 +134,8 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             return;
         }
         if (action == 9U) { // COPY_INTERFACE
-            if (identifier == 0U || identifier_size != 4U || buffer == 0U || capacity < 80U) {
+            if (identifier == 0U || identifier_size != 4U || buffer == 0U ||
+                capacity < darwin::necp::interface_details_size) {
                 bsd_error(cpu, darwin::error::invalid_argument);
                 return;
             }
@@ -185,8 +189,9 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             }
             auto result = darwin::necp::evaluate(id, *parameters,
                 policy_interfaces(*shared_state_), shared_state_->route_table);
+            // XNU primes the result for COPY_RESULT without notifying
+            // existing knotes. A later policy update supplies the wakeup.
             session->add(id, std::move(*parameters), std::move(result));
-            shared_state_->note_io_event_transition();
             bsd_success(cpu, 0U);
             return;
         }

@@ -46,13 +46,15 @@ std::optional<bool> Clients::Session::copy(
     auto found = clients_.find(id);
     const bool next_result = !parameters && id == ClientId { };
     if (next_result)
-        found = std::find_if(clients_.begin(), clients_.end(),
-            [](const auto& entry) { return entry.second.unread; });
+        found = std::find_if(
+            clients_.begin(), clients_.end(), [](const auto& entry) {
+                return entry.second.state != ResultState::Read;
+            });
     if (found != clients_.end()) {
         auto& client = found->second;
         const auto copied = copyout(parameters ? client.parameters : client.result);
         if (copied && !parameters)
-            client.unread = false;
+            client.state = ResultState::Read;
         return copied;
     }
     if (observer_ && !next_result) {
@@ -73,19 +75,17 @@ std::vector<ClientId> Clients::Session::list() const
     return result;
 }
 
-bool Clients::Session::readable() const
-{
-    std::lock_guard lock { registry_->mutex_ };
-    return std::any_of(clients_.begin(), clients_.end(),
-        [](const auto& entry) { return entry.second.unread; });
-}
-
-std::uint64_t Clients::Session::generation() const
+std::uint64_t Clients::Session::readable_generation(
+    std::uint64_t poll_generation) const
 {
     std::lock_guard lock { registry_->mutex_ };
     std::uint64_t result { };
-    for (const auto& [id, client] : clients_)
-        result = std::max(result, client.generation);
+    for (const auto& [id, client] : clients_) {
+        if (client.state == ResultState::Updated ||
+            (client.state == ResultState::Initial &&
+                client.generation <= poll_generation))
+            result = std::max(result, client.generation);
+    }
     return result;
 }
 
@@ -97,7 +97,7 @@ bool Clients::refresh(const Evaluator& evaluate)
         auto result = evaluate(id, client->parameters);
         if (result != client->result) {
             client->result = std::move(result);
-            client->unread = true;
+            client->state = ResultState::Updated;
             client->generation = ++generation_;
             changed = true;
         }

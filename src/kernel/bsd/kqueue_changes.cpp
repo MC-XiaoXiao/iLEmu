@@ -69,6 +69,18 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         found->flags &= ~darwin::kqueue::event_disable;
         return 0U;
     }
+    const auto poll_necp = [&](KeventRegistration& registration) {
+        if (signed_filter != darwin::kqueue::filter_read)
+            return;
+        const auto policy =
+            network_policy_descriptors_.find(static_cast<std::uint32_t>(ident));
+        if (policy != network_policy_descriptors_.end()) {
+            registration.necp_poll_generation =
+                policy->second->readable_generation();
+            registration.clear_delivered = false;
+            registration.inactive_source_io_generation.reset();
+        }
+    };
     if ((flags & darwin::kqueue::event_add) != 0) {
         if (signed_filter == darwin::kqueue::filter_read ||
             signed_filter == darwin::kqueue::filter_write ||
@@ -187,6 +199,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     current_exit_generation;
             }
         }
+        poll_necp(registration);
         if (found == queue->second.end()) {
             queue->second.push_back(registration);
         } else {
@@ -207,6 +220,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             *found = registration;
         }
     } else if (found != queue->second.end()) {
+        poll_necp(*found);
         if (signed_filter == darwin::kqueue::filter_user) {
             if ((flags & darwin::kqueue::event_trigger) != 0U ||
                 (filter_flags & darwin::kqueue::user_note_trigger) !=
