@@ -202,8 +202,8 @@ void SessionDiagnostics::stopped(std::uint32_t stopped_pid,
         shared_page_mappings += runtime->memory->shared_page_count();
         cached_file_mappings += runtime->memory->cached_file_mapping_count();
         mapping_regions += runtime->memory->mapping_region_count();
-        allocated_count += std::count(
-            runtime->allocated.begin(), runtime->allocated.end(), true);
+        allocated_count += static_cast<std::size_t>(std::count(
+            runtime->allocated.begin(), runtime->allocated.end(), true));
         std::size_t process_runnable = 0;
         std::size_t process_waiting = 0;
         for (std::size_t processor = 0; processor < runtime->allocated.size();

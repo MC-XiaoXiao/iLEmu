@@ -2299,7 +2299,8 @@ private:
 
     [[nodiscard]] std::optional<ExecutableBackingIdentity> executable_backing_identity(
         std::uint32_t address, std::size_t size,
-        ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped) const
+        ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped,
+        bool pin_on_lookup = false) const
     {
         if (immutable_code_page_) {
             if (const auto identity =
@@ -2309,7 +2310,7 @@ private:
         // Demand imports validate resident dependencies before installing code.
         // Pin only already resident immutable pages; cold pages retain the
         // original code-read fault/retry boundary and checked fallback.
-        if (residency == ExecutableBackingResidency::Resident && size != 0 &&
+        if ((pin_on_lookup || residency == ExecutableBackingResidency::Resident) && size != 0 &&
             size <= AddressSpace::page_size &&
             address % AddressSpace::page_size <= AddressSpace::page_size - size) {
             auto page = memory_.pin_immutable_executable_page(address);
@@ -2341,7 +2342,8 @@ private:
             const auto backing = executable_backing_identity(
                 full_primary_page ? pc & ~(AddressSpace::page_size - 1U)
                                   : pc & ~std::uint32_t { 3 },
-                full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t));
+                full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t),
+                ExecutableBackingResidency::Mapped, use == ArtifactKeyUse::NativeLookup);
             if (!backing)
                 return std::nullopt;
 
@@ -3841,7 +3843,7 @@ private:
         config.tiered_compilation = native_code_versions_;
         config.maximum_block_instructions =
             jit_compilation_block_limit(callbacks_->compilation_mode());
-        config.native_code_slab = execution_context_->native_code_slab();
+        config.native_code_slab = execution_context_->bind_native_code_slab();
 #if defined(__aarch64__) || defined(_M_ARM64)
         if (const auto& cache = execution_context_->immutable_code_cache;
             cache && callbacks_->ObserveState().enabled) {
@@ -4843,23 +4845,31 @@ public:
     {
         if (length == 0U)
             return;
+        const Cpu::CacheInvalidationRange range { address, length };
+        publish_cache_ranges({ &range, 1 });
+    }
+
+    void publish_cache_ranges(std::span<const Cpu::CacheInvalidationRange> ranges)
+    {
         if (!independent_executors_.empty()) {
             for (auto& executor : independent_executors_)
-                executor->invalidate_cache_range(address, length);
+                for (const auto& range : ranges)
+                    executor->invalidate_cache_range(range.address, range.length);
             return;
         }
-        static_cast<void>(
-            execution_context_->request_cache_range(address, length));
-        if constexpr (!JitBackendCapabilities::shared_native_cache) {
-            for (auto& executor : executors_)
-                executor->request_local_cache_range(address, length);
-            for (auto& executor : precompile_executors_)
-                executor->request_local_cache_range(address, length);
+        const auto submitted = execution_context_->request_cache_ranges(ranges);
+        for (const auto& [address, length] : ranges) {
+            if constexpr (!JitBackendCapabilities::shared_native_cache) {
+                for (auto& executor : executors_)
+                    executor->request_local_cache_range(address, length);
+                for (auto& executor : precompile_executors_)
+                    executor->request_local_cache_range(address, length);
+            }
+            if (native_preimport_tracker_)
+                native_preimport_tracker_->invalidate_range(address, length);
         }
-        if (native_preimport_tracker_) {
-            native_preimport_tracker_->invalidate_range(address, length);
-        }
-        performance_counters().record_jit_shared_invalidation(false);
+        for (std::size_t i = 0; i < submitted; ++i)
+            performance_counters().record_jit_shared_invalidation(false);
     }
 
     void invalidate_cache_ranges(
@@ -4867,14 +4877,30 @@ public:
     {
         if (ranges.empty())
             return;
+        // HLE already supplies ordered, coalesced ranges. Avoid allocating
+        // and sorting a second copy on that path.
+        std::uint64_t previous_end = 0;
+        bool ready = true;
+        for (const auto& range : ranges) {
+            const auto limit = (std::uint64_t { 1 } << 32U) - range.address;
+            if (!range.length || range.length > limit ||
+                (previous_end && range.address <= previous_end)) {
+                ready = false;
+                break;
+            }
+            previous_end = std::uint64_t { range.address } + range.length;
+        }
+        if (ready) {
+            publish_cache_ranges(ranges);
+            return;
+        }
         std::vector<Cpu::CacheInvalidationRange> merged;
         merged.reserve(ranges.size());
         for (const auto& range : ranges) {
             if (range.length == 0U)
                 continue;
             const auto begin = static_cast<std::uint64_t>(range.address);
-            const auto end = begin + range.length;
-            if (end > (std::uint64_t { 1 } << 32U))
+            if (range.length > (std::uint64_t { 1 } << 32U) - begin)
                 continue;
             merged.push_back(range);
         }
@@ -4904,8 +4930,7 @@ public:
                 coalesced.push_back(range);
             }
         }
-        for (const auto& range : coalesced)
-            invalidate_cache_range(range.address, range.length);
+        publish_cache_ranges(coalesced);
     }
 
     void disable_jit_page_table() { memory_.disable_jit_page_table(); }

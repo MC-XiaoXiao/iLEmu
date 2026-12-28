@@ -115,7 +115,7 @@ namespace {
 namespace ilemu {
 
 void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
-    std::optional<LaneSysctl> validated)
+    std::optional<LaneSysctl> lane_sysctl)
 {
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     auto& registers = cpu.registers();
@@ -1247,10 +1247,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
         std::optional<darwin::sysctl::ObjectIdentifier> named_identifier;
         std::array<std::byte, darwin::sysctl::maximum_name_components *
                                   sizeof(std::uint32_t)> numeric_name;
-        if (validated && registers[1] == 2U) {
-            named_identifier = darwin::sysctl::ObjectIdentifier {
-                { validated->node, validated->leaf }, 2 };
-        } else if (number == darwin::syscall::posix_semaphore_get_value) {
+        if (!lane_sysctl && number == darwin::syscall::posix_semaphore_get_value) {
             constexpr std::uint32_t maximum_name_length = 1024;
             if (registers[1] >= maximum_name_length) {
                 bsd_error(cpu, darwin::error::name_too_long);
@@ -1277,7 +1274,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, darwin::error::no_entry);
                 return;
             }
-        } else {
+        } else if (!lane_sysctl) {
             if (registers[1] < 2U ||
                 registers[1] > darwin::sysctl::maximum_name_components) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -1292,17 +1289,16 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                 return;
             }
         }
-        const auto mib_count = named_identifier
-                                   ? named_identifier->size
-                                   : static_cast<std::size_t>(registers[1]);
+        const std::size_t mib_count = lane_sysctl ? lane_sysctl->mib_count
+            : named_identifier ? named_identifier->size : registers[1];
         const auto read_mib = [&](std::size_t index)
             -> std::optional<std::uint32_t> {
             if (index >= mib_count)
                 return std::nullopt;
+            if (lane_sysctl)
+                return lane_sysctl->mib[index];
             if (named_identifier)
                 return named_identifier->components[index];
-            if (validated && index < 2U)
-                return index == 0U ? validated->node : validated->leaf;
             const auto offset = index * sizeof(std::uint32_t);
             return std::to_integer<std::uint32_t>(numeric_name[offset]) |
                    (std::to_integer<std::uint32_t>(numeric_name[offset + 1U]) << 8U) |
@@ -1325,9 +1321,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
             bsd_error(cpu, darwin::error::operation_not_permitted);
             return;
         }
-        const auto old_size = validated ? std::optional { validated->capacity } : registers[3] != 0
-                                  ? memory_.read32(registers[3])
-                                  : std::optional<std::uint32_t> { 0 };
+        const auto old_size = lane_sysctl ? std::optional { lane_sysctl->size }
+            : registers[3] != 0 ? memory_.read32(registers[3])
+                                : std::optional<std::uint32_t> { 0 };
         if (!mib0 || !mib1 || !old_size ||
             (mib_count >= 3 && !mib2) ||
             (mib_count >= 4 && !mib3)) {

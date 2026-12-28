@@ -323,13 +323,136 @@ std::filesystem::path CompatibilityKernel::resolve_read_path(const Cpu& cpu,
         "/var/mobile/Library/Preferences/.GlobalPreferences.plist", follow);
 }
 
+void CompatibilityKernel::dispatch_bsd_lseek(Cpu& cpu)
+{
+    const auto& registers = cpu.registers();
+    auto fd = registers[0];
+    if (const auto duplicate = duplicated_descriptors_.find(fd);
+        duplicate != duplicated_descriptors_.end()) {
+        fd = duplicate->second;
+    }
+    const auto file = file_descriptors_.find(fd);
+    if (file == file_descriptors_.end()) {
+        bsd_error(cpu, virtual_descriptors_.contains(fd)
+                           ? 29
+                           : bsd_support::bad_file_descriptor); // ESPIPE
+        return;
+    }
+    // Resolve a lazy host description before locking the cursor: opening
+    // may take filesystem_mutex, while writes acquire that mutex first.
+    static_cast<void>(ensure_regular_file_open_description(fd));
+    const auto offset_lock = file_offsets_[fd].lock();
+    const auto raw_offset =
+        static_cast<std::uint64_t>(registers[1]) |
+        (static_cast<std::uint64_t>(registers[2]) << 32U);
+    const auto offset = static_cast<std::int64_t>(raw_offset);
+    std::int64_t base = 0;
+    switch (registers[3]) {
+    case 0:
+        break; // SEEK_SET
+    case 1:
+        base = static_cast<std::int64_t>(file_offsets_[fd]);
+        break; // SEEK_CUR
+    case 2: { // SEEK_END
+        if (virtual_block_descriptors_.contains(fd)) {
+            base = static_cast<std::int64_t>(hfs::VolumeLayout::device_size(
+                hfs_volumes_.volume_for_path(
+                    file->second.lexically_relative(rootfs_).generic_string())));
+            break;
+        }
+        const auto description = ensure_regular_file_open_description(fd);
+        struct stat status { };
+        if (!description ||
+            ::fstat(description->host_descriptor(), &status) != 0) {
+            bsd_error(cpu,
+                description
+                    ? bsd_support::darwin_filesystem_error(std::error_code {
+                          errno, std::generic_category() })
+                    : bsd_support::bad_file_descriptor);
+            return;
+        }
+        base = static_cast<std::int64_t>(status.st_size);
+        break;
+    }
+    default:
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return;
+    }
+    if (offset == std::numeric_limits<std::int64_t>::min() ||
+        (offset < 0 && base < -offset) ||
+        (offset > 0 &&
+            base > std::numeric_limits<std::int64_t>::max() - offset)) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return;
+    }
+    const auto position = base + offset;
+    if (position < 0) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return;
+    }
+    file_offsets_[fd] = static_cast<std::uint64_t>(position);
+    const auto result = static_cast<std::uint64_t>(position);
+    bsd_success(cpu, static_cast<std::uint32_t>(result),
+        static_cast<std::uint32_t>(result >> 32U));
+}
+
 bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
 {
+    // Shared publication can finish before this task updates its descriptor paths.
+    if (!file_rename_effects_.empty())
+        return false;
     const auto& r = cpu.registers();
+    if (number == darwin::syscall::fcntl) {
+        // Reject locking, metadata and signature commands before contending
+        // for the filesystem lock. Those paths can wait or perform host I/O.
+        switch (r[1]) {
+        case darwin::fcntl_command::get_path:
+        case darwin::fcntl_command::set_no_sigpipe:
+        case darwin::fcntl_command::get_no_sigpipe:
+        case darwin::fcntl_command::set_no_cache:
+        case darwin::fcntl_command::set_read_ahead:
+            break;
+        default:
+            return false;
+        }
+    }
     const std::lock_guard lock { shared_state_->filesystem_mutex };
     if (shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
         shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
         return false;
+    if (number == 199 || number == darwin::syscall::fcntl) {
+        const auto fd = r[0];
+        const auto file = regular_file_open_descriptions_.find(fd);
+        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
+            !file->second->is_regular_file() || file->second->posix_shared_memory ||
+            file->second.use_count() != 1 || descriptor_guards_.contains(fd) ||
+            duplicated_descriptors_.contains(fd) || virtual_descriptors_.contains(fd) ||
+            virtual_block_descriptors_.contains(fd) || fsevent_descriptors_.contains(fd) ||
+            host_sockets_.contains(fd) || socket_options_.contains(fd) ||
+            socket_pair_endpoints_.contains(fd) || kqueues_.contains(fd))
+            return false;
+        if (number == 199) {
+            // The open description is already resolved. No lazy open can
+            // reacquire filesystem_mutex while the cursor is locked.
+            dispatch_bsd_lseek(cpu);
+            return true;
+        }
+
+        if (r[1] == darwin::fcntl_command::get_path) {
+            // The host path bounds the lexical guest suffix plus
+            // its leading slash. Include the terminating NUL in preflight.
+            const auto length = file_descriptors_.at(fd).native().size();
+            if (length > 4094U)
+                return false;
+            const auto capacity = static_cast<std::uint32_t>(length + 2U);
+            if (!memory_.private_anonymous_range(r[2], capacity) ||
+                !memory_.accessible(r[2], capacity, MemoryPermission::Write) ||
+                memory_.has_executable_pages(r[2], capacity))
+                return false;
+        }
+        dispatch_bsd_descriptor_memory(cpu, number, true);
+        return true;
+    }
     if (number == 6 || number == 399) {
         const auto fd = r[0];
         const auto file = regular_file_open_descriptions_.find(fd);
@@ -1897,76 +2020,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
         return;
     }
-    case 199: { // lseek
-        auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto file = file_descriptors_.find(fd);
-        if (file == file_descriptors_.end()) {
-            bsd_error(cpu, virtual_descriptors_.contains(fd)
-                               ? 29
-                               : bsd_support::bad_file_descriptor); // ESPIPE
-            return;
-        }
-        // Resolve a lazy host description before locking the cursor: opening
-        // may take filesystem_mutex, while writes acquire that mutex first.
-        static_cast<void>(ensure_regular_file_open_description(fd));
-        const auto offset_lock = file_offsets_[fd].lock();
-        const auto raw_offset =
-            static_cast<std::uint64_t>(registers[1]) |
-            (static_cast<std::uint64_t>(registers[2]) << 32U);
-        const auto offset = static_cast<std::int64_t>(raw_offset);
-        std::int64_t base = 0;
-        switch (registers[3]) {
-        case 0:
-            break; // SEEK_SET
-        case 1:
-            base = static_cast<std::int64_t>(file_offsets_[fd]);
-            break; // SEEK_CUR
-        case 2: { // SEEK_END
-            if (virtual_block_descriptors_.contains(fd)) {
-                base = static_cast<std::int64_t>(hfs::VolumeLayout::device_size(
-                    hfs_volumes_.volume_for_path(
-                        file->second.lexically_relative(rootfs_).generic_string())));
-                break;
-            }
-            const auto description = ensure_regular_file_open_description(fd);
-            struct stat status { };
-            if (!description ||
-                ::fstat(description->host_descriptor(), &status) != 0) {
-                bsd_error(cpu,
-                    description
-                        ? bsd_support::darwin_filesystem_error(std::error_code {
-                              errno, std::generic_category() })
-                        : bsd_support::bad_file_descriptor);
-                return;
-            }
-            base = static_cast<std::int64_t>(status.st_size);
-            break;
-        }
-        default:
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        if ((offset < 0 && base < -offset) ||
-            (offset > 0 &&
-                base > std::numeric_limits<std::int64_t>::max() - offset)) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto position = base + offset;
-        if (position < 0) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        file_offsets_[fd] = static_cast<std::uint64_t>(position);
-        const auto result = static_cast<std::uint64_t>(position);
-        bsd_success(cpu, static_cast<std::uint32_t>(result),
-            static_cast<std::uint32_t>(result >> 32U));
+    case 199:
+        dispatch_bsd_lseek(cpu);
         return;
-    }
     case 221: { // setattrlist
         const auto path = memory_.read_c_string(registers[0]);
         const auto bitmap_count = memory_.read16(registers[1]);

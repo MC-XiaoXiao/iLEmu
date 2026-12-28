@@ -173,7 +173,8 @@ namespace {
     }
 }
 
-bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap)
+bool CompatibilityKernel::try_synchronous_mach_rpc(
+    Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations)
 {
     using namespace darwin::mach_message;
     constexpr auto allowed = option_send | option_receive | option_send_timeout |
@@ -183,7 +184,9 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap)
     if (!(r[1] & option_send) || (r[1] & ~allowed) ||
         (!receiving && (r[1] & (option_receive_timeout | option_receive_large))) ||
         r[2] < darwin::mig_wire::message_header_size || r[2] > 256U || (r[2] % 4U) != 0U ||
-        (receiving && (r[3] < 52U || r[3] > 4096U)) ||
+        // A simple status reply plus trailer is 44 bytes. Each server
+        // validates its exact capacity before committing any rights.
+        (receiving && (r[3] < 44U || r[3] > 4096U)) ||
         !memory_.private_anonymous_range(r[0], r[2]) ||
         !memory_.accessible(r[0], r[2], MemoryPermission::Read) ||
         pending_mach_receives_.contains(cpu.processor_id()) ||
@@ -205,8 +208,11 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap)
     const auto bits = read_little_word(*bytes, 0);
     const bool inserting = identifier == xnu::mig::mach_port::id(
         xnu::mig::mach_port::Routine::mach_port_insert_right);
+    const bool mapping = identifier == mach_vm_support::mach_vm_map_identifier;
+    if (mapping && (!receiving || !allow_vm_mutations || receive_address != r[0]))
+        return false;
     if (bits != darwin::mig_wire::message_bits(darwin::mig_wire::disposition_copy_send,
-            darwin::mig_wire::disposition_make_send_once, inserting))
+            darwin::mig_wire::disposition_make_send_once, inserting || mapping))
         return false;
     const auto reply_name = read_little_word(*bytes, 12);
     const std::lock_guard lock { shared_state_->mach_mutex };
@@ -293,6 +299,12 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap)
         if (shared_state_->mach_port_set_links_by_member.contains(*reply_destination) ||
             queue == shared_state_->mach_queues.end() || !queue->second.empty())
             return false;
+        if (mapping) {
+            // This legacy provider replies in place. Admit only the captured
+            // null descriptor, with no rights to transfer or queue.
+            return self_task && target_port && target_port->kernel_owned &&
+                try_anonymous_vm_map_locked(cpu, *bytes);
+        }
         if (clock_query) {
             result = kernel_clock::Server::try_synchronous_locked(memory_,
                 *shared_state_, process_, *clock, r, bits,
@@ -320,8 +332,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap)
                 reply_name, receive_address);
         } else if (context_query) {
             if (identifier == port_mig::Context::set_identifier &&
-                shared_state_->mach_namespaces.resolve(process_.pid,
-                    read_little_word(*bytes, 32U)) == reply_destination)
+                (bytes->size() < 36U || shared_state_->mach_namespaces.resolve(process_.pid,
+                    read_little_word(*bytes, 32U)) == reply_destination))
                 return false;
             result = port_mig::Context::try_synchronous_locked(memory_,
                 *shared_state_, process_, r, bits, reply_name, receive_address, *bytes);

@@ -32,10 +32,6 @@ namespace {
 
     constexpr std::uint32_t vm_map_request_size = 84U;
     constexpr std::uint32_t vm_map_64_request_size = 88U;
-    // Darwin 8 also publishes the same ARM32 wire contract through the
-    // mach_vm subsystem.  Its mach_vm_map routine is numbered relative to the
-    // 4800 subsystem base instead of vm_map's 3800 base.
-    constexpr std::uint32_t mach_vm_map_identifier = 4811U;
     constexpr std::uint32_t reply_size = 40U;
     constexpr std::uint32_t kern_protection_failure = 2U;
     constexpr std::uint32_t kern_no_space = 3U;
@@ -68,7 +64,90 @@ namespace {
         return (size + mask) & ~mask;
     }
 
+    constexpr std::uint32_t map_field_offset(bool is_64, std::uint32_t width_delta,
+        std::size_t index)
+    {
+        const auto& arguments = is_64 ? xnu::mig::vm_map::vm_map_64_arguments
+                                      : xnu::mig::vm_map::vm_map_arguments;
+        // The object is a descriptor. Only inline address, size and mask widen.
+        const auto expanded = index == 5U || index <= 1U ? 0U
+            : index <= 3U ? static_cast<std::uint32_t>(index - 1U) : 3U;
+        return arguments[index].request_offset + expanded * width_delta;
+    }
+
+    bool select_map_address(AddressSpace& memory, std::uint32_t& address,
+        std::uint32_t size, std::uint32_t mask, std::uint32_t flags)
+    {
+        if (flags & darwin::mach::vm_flags_anywhere)
+            address = find_free_guest_region(memory, default_dynamic_base, size, mask).value_or(0);
+        const auto end = std::uint64_t { address } + size;
+        if (!address || address % AddressSpace::page_size || (address & mask) ||
+            end > (std::uint64_t { 1 } << 32U))
+            return false;
+        // One interval lookup also covers nonresident and PROT_NONE pages.
+        const auto region = memory.mapping_region_at_or_after(address);
+        return !region || region->address >= end;
+    }
+
+    bool write_map_reply(AddressSpace& memory, std::uint32_t buffer,
+        std::uint32_t port, std::uint32_t identifier, MachVmWireFormat wire,
+        std::uint32_t result, std::uint32_t address)
+    {
+        const auto size = reply_size + wire.address_size() - 4U;
+        const std::array words {
+            darwin::mig_wire::message_bits(darwin::mig_wire::disposition_move_send_once),
+            size, port, 0U, 0U, identifier + 100U, 0U, 1U, result, address, 0U
+        };
+        return write_words(memory, buffer, std::span { words }.first(size / 4U));
+    }
+
 } // namespace
+
+bool CompatibilityKernel::try_anonymous_vm_map_locked(
+    Cpu& cpu, std::span<const std::byte> bytes)
+{
+    // Wide ARM32 mach_vm_map has one port descriptor, NDR, then three
+    // four-byte-aligned 64-bit fields. Only the null COPY_SEND is inert.
+    const auto wire = MachVmWireFormat::for_interface(true, shared_state_->darwin_version);
+    constexpr auto request_size = vm_map_64_request_size + 3U * 4U;
+    constexpr auto capacity = reply_size + 4U + darwin::mig_wire::trailer_minimum_size;
+    auto& r = cpu.registers();
+    if (wire.address_size() != 8U || bytes.size() != request_size || r[3] < capacity ||
+        !message_range_fits(r[0], bytes.size()) || !message_range_fits(r[0], r[3]) ||
+        read_little_word(bytes, 24U) != 1U || read_little_word(bytes, 28U) ||
+        read_little_word(bytes, 36U) != (darwin::mig_wire::disposition_copy_send << 16U) ||
+        target_task_for_port(*shared_state_, process_.pid, read_little_word(bytes, 8U)) != process_.pid)
+        return false;
+
+    const auto word = [&](std::size_t index, std::uint32_t extra = 0U) {
+        return read_little_word(bytes, map_field_offset(true, 4U, index) + extra);
+    };
+    auto address = word(1);
+    const auto size = round_page_size(word(2));
+    const auto mask = word(3);
+    const auto flags = word(4);
+    const auto protection = word(8);
+    const auto maximum = word(9);
+    const auto inheritance = word(10);
+    if (word(1, 4U) || word(2, 4U) || word(3, 4U) || !size ||
+        (flags & ~(0xff00'0000U | darwin::mach::vm_flags_anywhere)) ||
+        word(6) || word(6, 4U) || word(7) ||
+        ((protection | maximum) & ~3U) ||
+        inheritance > static_cast<std::uint32_t>(VmInheritance::None) ||
+        !select_map_address(memory_, address, *size, mask, flags))
+        return false;
+
+    // Exclusive insertion rechecks overlap under the VM write lock. Keep
+    // AddressSpace's normal generation and native mirror publication.
+    const auto mapped = memory_.map_anonymous(address, *size, memory_permissions(protection),
+        AddressSpace::AnonymousMappingMode::Exclusive,
+        { memory_permissions(maximum), static_cast<VmInheritance>(inheritance) });
+    // From here even a copyout error is final. Never retry a committed map.
+    r[0] = write_map_reply(memory_, r[0], read_little_word(bytes, 12U),
+        mach_vm_map_identifier, wire, mapped ? kern_success : kern_no_space, address)
+        ? kern_success : mach_receive_invalid_data;
+    return true;
+}
 
 bool CompatibilityKernel::dispatch_mach_vm_map_message(
     Cpu& cpu, const MachMessageRequest& request)
@@ -87,20 +166,15 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
     const auto address_reply_size = reply_size + width_delta;
     const auto required_request_size =
         (is_64 ? vm_map_64_request_size : vm_map_request_size) + 3U * width_delta;
-    if (registers[2] < required_request_size || registers[3] < address_reply_size) {
+    if (registers[2] < required_request_size || registers[3] < address_reply_size ||
+        !message_range_fits(request.address, registers[2]) ||
+        !message_range_fits(request.address, registers[3])) {
         registers[0] = mach_receive_invalid_data;
         return true;
     }
 
-    const auto& arguments = is_64 ? xnu::mig::vm_map::vm_map_64_arguments
-                                  : xnu::mig::vm_map::vm_map_arguments;
-    // The object port remains a descriptor. Only the three address-sized
-    // inline fields before flags expand in the wide mach_vm interface.
     const auto request_offset = [&](std::size_t index) {
-        const auto expanded_fields = index == 5U ? 0U
-            : index <= 1U ? 0U : index <= 3U ? index - 1U : 3U;
-        return request.address + arguments[index].request_offset +
-            static_cast<std::uint32_t>(expanded_fields) * width_delta;
+        return request.address + map_field_offset(is_64, width_delta, index);
     };
     const auto wide_address = wire.read_address(memory_, request_offset(1));
     const auto wide_size = wire.read_address(memory_, request_offset(2));
@@ -176,17 +250,8 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
         result = kern_invalid_argument;
 
     if (result == kern_success &&
-        (*flags & darwin::mach::vm_flags_anywhere) != 0) {
-        *address = find_free_guest_region(
-            memory_, default_dynamic_base, *size, alignment_mask)
-                       .value_or(0);
-    }
-    if (result == kern_success &&
-        (*address == 0 || *address % AddressSpace::page_size != 0 ||
-            (*address & alignment_mask) != 0U ||
-            guest_region_overlaps(memory_, *address, *size))) {
+        !select_map_address(memory_, *address, *size, alignment_mask, *flags))
         result = kern_no_space;
-    }
 
     bool map_ok = false;
     if (result == kern_success && entry) {
@@ -237,20 +302,8 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
     if (result == kern_success && !map_ok)
         result = kern_no_space;
 
-    std::vector<std::uint32_t> reply {
-        darwin::mig_wire::message_bits(
-            darwin::mig_wire::disposition_move_send_once),
-        address_reply_size,
-        request.local_port,
-        0U,
-        0U,
-        request.identifier + 100U,
-        0U,
-        1U,
-        result,
-    };
-    wire.append_address(reply, *address);
-    if (!write_words(memory_, request.address, reply)) {
+    if (!write_map_reply(memory_, request.address, request.local_port,
+            request.identifier, wire, result, *address)) {
         registers[0] = mach_receive_invalid_data;
         return true;
     }

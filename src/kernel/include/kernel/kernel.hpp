@@ -871,6 +871,7 @@ private:
         bool thread_only = false, std::optional<XnuThreadQosPolicy> requested_qos = {});
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
+    bool try_ulock_wait_mismatch(Cpu& cpu);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
     bool register_bsd_pthread(Cpu& cpu);
     bool set_bsd_pthread_qos(Cpu& cpu);
@@ -942,6 +943,7 @@ private:
     [[nodiscard]] bool dispatch_bsd_process_spawn(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_lseek(Cpu& cpu);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
     std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
         bool follow, bool ordinary = false) const;
@@ -967,7 +969,8 @@ private:
     void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number,
         bool filesystem_locked = false);
     bool try_simple_mach_send(Cpu& cpu);
-    bool try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap);
+    bool try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations);
+    bool try_anonymous_vm_map_locked(Cpu& cpu, std::span<const std::byte> bytes);
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
@@ -997,10 +1000,12 @@ private:
     void refresh_network_policy_clients();
     bool reject_guarded_descriptor(Cpu& cpu, std::uint32_t fd, std::uint32_t flags);
     struct LaneSysctl {
-        std::uint32_t node, leaf, capacity;
+        std::array<std::uint32_t, 4> mib { };
+        std::uint32_t mib_count { };
+        std::uint32_t size { };
     };
     void dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
-        std::optional<LaneSysctl> validated = {});
+        std::optional<LaneSysctl> lane_sysctl = {});
     void dispatch_bsd_select(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool ioctl_bpf_device(Cpu& cpu, std::uint32_t fd);
     [[nodiscard]] bool create_kernel_control_socket(Cpu& cpu);

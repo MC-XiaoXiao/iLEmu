@@ -2686,17 +2686,26 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         const auto resident = artifacts_.find(resident_key);
         if (resident != artifacts_.end() && !resident->second.loaded_from_disk) {
             const auto& entry = resident->second;
-            // Below 75% occupancy skip recency writes. Subtraction avoids
-            // overflowing the byte count for large budgets.
-            const bool retention_ready = retention != JitArtifactRetention::BootWorkingSet ||
-                entry.retention_ready();
-            const bool skip_touch = resident_bytes_ < limits_.resident_bytes -
-                limits_.resident_bytes / 4U || lru_entry_already_hot(entry);
-            if (retention_ready && skip_touch) {
+            if (retention != JitArtifactRetention::BootWorkingSet || entry.retention_ready()) {
+                const std::atomic_ref recent { entry.recently_used };
+                if (!recent.load(std::memory_order_relaxed))
+                    recent.store(true, std::memory_order_relaxed);
                 lookups_.fetch_add(1, std::memory_order_release);
                 memory_hits_.fetch_add(1, std::memory_order_release);
                 return make_lookup(entry.artifact, Provenance::MemoryPublished);
             }
+        } else if (resident == artifacts_.end() && !allow_disk_payload &&
+            !native_persistent_cache_ &&
+#if defined(__ANDROID__)
+            !native_session_pool_ &&
+#endif
+            (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key)) &&
+            // A memory-only boot lookup can still promote an on-disk record.
+            (retention != JitArtifactRetention::BootWorkingSet || disk_artifacts_.empty() ||
+                !disk_artifacts_.contains(resident_key))) {
+            lookups_.fetch_add(1, std::memory_order_release);
+            misses_.fetch_add(1, std::memory_order_relaxed);
+            return {};
         }
     }
     DiskArtifactRecord record;
@@ -2765,14 +2774,14 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         // probe the disk index or wait on a disk flight on that path; a later
         // background pass can perform the full lookup outside the CPU slice.
         if (!allow_disk_payload) {
-            ++stats_.misses;
+            misses_.fetch_add(1, std::memory_order_relaxed);
             return { };
         }
         const auto disk_artifact = disk_artifacts_.find(resident_key);
         if (disk_artifact == disk_artifacts_.end() ||
             disk_artifact->second.serialized_bytes >
                 std::numeric_limits<std::size_t>::max()) {
-            ++stats_.misses;
+            misses_.fetch_add(1, std::memory_order_relaxed);
             return { };
         }
         if (const auto active = disk_read_flights_.find(key);
@@ -2783,7 +2792,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 lock, [&flight] { return flight->complete; });
             const auto result = flight->artifact;
             if (!result) {
-                ++stats_.misses;
+                misses_.fetch_add(1, std::memory_order_relaxed);
                 JitArtifactLookup missed;
                 missed.transient_failure = flight->transient_failure;
                 return missed;
@@ -2874,7 +2883,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     std::numeric_limits<std::size_t>::max()) {
                 if (attempt + 1U < maximum_record_attempts)
                     ++stats_.disk_read_retries;
-                ++stats_.misses;
+                misses_.fetch_add(1, std::memory_order_relaxed);
                 return finish_locked(lock, nullptr, false,
                     attempt + 1U == maximum_record_attempts);
             }
@@ -2888,11 +2897,11 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     source_path = current_path;
                     continue;
                 }
-                ++stats_.misses;
+                misses_.fetch_add(1, std::memory_order_relaxed);
                 return finish_locked(lock, nullptr, false, true);
             }
             if (!loaded || (*loaded)->key != key) {
-                ++stats_.misses;
+                misses_.fetch_add(1, std::memory_order_relaxed);
                 return finish_locked(lock, nullptr, false, true);
             }
             auto artifact = insert_absent_locked(*loaded, resident_key.hash(),
@@ -2902,7 +2911,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     ? JitArtifactRetention::BootWorkingSet
                     : retention);
             if (artifact == artifacts_.end()) {
-                ++stats_.misses;
+                misses_.fetch_add(1, std::memory_order_relaxed);
                 return finish_locked(lock, nullptr, false, true);
             }
             record_disk_hit();
@@ -2911,7 +2920,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         }
     } catch (...) {
         std::unique_lock lock { mutex_ };
-        ++stats_.misses;
+        misses_.fetch_add(1, std::memory_order_relaxed);
         return finish_locked(lock, nullptr, false, true);
     }
 }
@@ -3249,23 +3258,32 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
 {
     if (limits_.resident_bytes == 0U)
         return;
-    // Bound second chances per admission. Each extra probe consumes a
-    // reuse credit and the next probe must free a record.
-    bool rotated = false;
+    // A successful native import earns one extra turn after the lookup
+    // credit. Bound each admission even when imports keep renewing credits.
+    auto rotations = std::min<std::size_t>(lru_.size(), 16U);
     while (resident_bytes_ >
                limits_.resident_bytes -
                    std::min(limits_.resident_bytes, required_bytes) &&
            !lru_.empty()) {
         const auto victim = lru_.begin();
         const auto iterator = artifacts_.find(*victim);
-        // A successful native import proves reuse across a cache miss. Give
-        // that template one more turn before a stream of first translations
-        // evicts it; the existing queue and byte budget remain authoritative.
-        if (!rotated && iterator != artifacts_.end() &&
-            iterator->second.artifact->native_reused.exchange(false, std::memory_order_relaxed)) {
-            rotated = true;
-            lru_.splice(boot_lru_begin_, lru_, victim);
-            continue;
+        if (rotations && iterator != artifacts_.end()) {
+            if (std::atomic_ref { iterator.value().recently_used }.exchange(
+                    false, std::memory_order_relaxed) ||
+                iterator->second.artifact->native_reused.exchange(false, std::memory_order_relaxed)) {
+                --rotations;
+                // Rotate only within the victim's retention partition.
+                if (victim == boot_lru_begin_) {
+                    if (std::next(victim) != lru_.end()) {
+                        boot_lru_begin_ = std::next(victim);
+                        lru_.splice(lru_.end(), lru_, victim);
+                        continue;
+                    }
+                } else if (std::next(victim) != boot_lru_begin_) {
+                    lru_.splice(boot_lru_begin_, lru_, victim);
+                    continue;
+                }
+            }
         }
         if (victim == boot_lru_begin_) {
             boot_lru_begin_ = std::next(victim);
@@ -3537,6 +3555,7 @@ JitArtifactStoreStats JitArtifactStore::stats() const
         const std::lock_guard lock { mutex_ };
         result = stats_;
         result.lookups = lookups_.load(std::memory_order_acquire);
+        result.misses = misses_.load(std::memory_order_relaxed);
         result.memory_hits = memory_hits_.load(std::memory_order_acquire);
         result.memory_published_lookups = memory_published_lookups_.load(std::memory_order_acquire);
         result.native_pack_lookups = native_pack_lookups_.load(std::memory_order_acquire);
@@ -5873,12 +5892,20 @@ ExecutionContext::native_code_slab() const noexcept
     return native_code_slab_.get();
 }
 
+Dynarmic::A32::NativeCodeSlab* ExecutionContext::bind_native_code_slab()
+{
+    const std::lock_guard lock { invalidation_mutex_ };
+    slab_ever_bound_ = true;
+    return native_code_slab_.get();
+}
+
 std::shared_ptr<Dynarmic::A32::NativeCodeSlab>
 ExecutionContext::replace_native_code_slab(
     std::shared_ptr<Dynarmic::A32::NativeCodeSlab> replacement)
 {
     const std::lock_guard lock { invalidation_mutex_ };
     native_code_slab_.swap(replacement);
+    slab_ever_bound_ = false;
     observed_slab_generation_.store(0U, std::memory_order_release);
     advance_cache_clear_epoch();
     return replacement;
@@ -5908,21 +5935,26 @@ std::uint64_t ExecutionContext::advance_cache_clear_epoch() noexcept
     return epoch;
 }
 
-std::uint64_t ExecutionContext::request_cache_range(
-    std::uint32_t address, std::size_t length)
+std::size_t ExecutionContext::request_cache_ranges(
+    std::span<const Cpu::CacheInvalidationRange> ranges)
 {
-    if (length == 0U)
-        return cache_invalidation_epoch();
+    if (ranges.empty())
+        return 0;
     const std::lock_guard lock { invalidation_mutex_ };
-    if constexpr (JitBackendCapabilities::shared_native_cache)
-        native_code_slab_->request_cache_range(address, length);
-    auto epoch =
-        cache_invalidation_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
-    if (epoch == 0U) {
-        cache_invalidation_epoch_.store(1U, std::memory_order_release);
-        epoch = 1U;
+    auto requests = ranges.size();
+    if constexpr (JitBackendCapabilities::shared_native_cache) {
+        // Only a never-bound slab excludes an in-flight compilation. Keep
+        // publishing the epoch for executor-local probes even in that case.
+        if (!slab_ever_bound_) {
+            requests = 0;
+        } else {
+            for (const auto& range : ranges)
+                native_code_slab_->request_cache_range(range.address, range.length);
+        }
     }
-    return epoch;
+    if (cache_invalidation_epoch_.fetch_add(1U, std::memory_order_acq_rel) == UINT64_MAX)
+        cache_invalidation_epoch_.store(1U, std::memory_order_release);
+    return requests;
 }
 
 bool ExecutionContext::observe_slab_generation(

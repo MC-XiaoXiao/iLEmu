@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
+#include "foundation/cpu.hpp"
 
 namespace Dynarmic::A32 {
 class NativeCodeSlab;
@@ -566,6 +568,9 @@ private:
         std::uint64_t benefit_hits { };
         bool boot_working_set { };
         bool retention_checked { };
+        // robin_map relocates records only under the exclusive store lock.
+        // Readers use atomic_ref for the lifetime of their shared lock.
+        alignas(std::atomic_ref<bool>::required_alignment) mutable bool recently_used { };
 
         [[nodiscard]] bool retention_ready() const noexcept
         {
@@ -806,6 +811,7 @@ private:
     mutable JitArtifactStoreStats stats_;
     mutable std::atomic<std::uint64_t> lookups_ { };
     mutable std::atomic<std::uint64_t> memory_hits_ { };
+    mutable std::atomic<std::uint64_t> misses_ { };
     mutable std::atomic<std::uint64_t> memory_published_lookups_ { };
     mutable std::atomic<std::uint64_t> native_pack_lookups_ { };
     mutable std::atomic<std::uint64_t> validation_successes_ { };
@@ -852,6 +858,8 @@ public:
         std::size_t cell) const;
     [[nodiscard]] Dynarmic::A32::NativeCodeSlab*
     native_code_slab() const noexcept;
+    // All demand and background JIT constructors bind through this gate.
+    [[nodiscard]] Dynarmic::A32::NativeCodeSlab* bind_native_code_slab();
     // Swap storage at a stopped execution boundary after all compiler
     // workers have finished and the old executors have detached.
     [[nodiscard]] std::shared_ptr<Dynarmic::A32::NativeCodeSlab>
@@ -862,8 +870,9 @@ public:
     // slab owns the actual generation transition; this epoch lets each
     // executor retire its private artifact probes at its next safe boundary.
     [[nodiscard]] std::uint64_t request_cache_clear();
-    [[nodiscard]] std::uint64_t request_cache_range(
-        std::uint32_t address, std::size_t length);
+    // Ordered, coalesced ranges. Returns the number of cache requests issued.
+    [[nodiscard]] std::size_t request_cache_ranges(
+        std::span<const Cpu::CacheInvalidationRange> ranges);
     [[nodiscard]] std::uint64_t cache_invalidation_epoch() const noexcept
     {
         return cache_invalidation_epoch_.load(std::memory_order_acquire);
@@ -904,6 +913,7 @@ private:
     std::atomic<std::uint64_t> cache_clear_epoch_ { };
     std::atomic<std::uint64_t> observed_slab_generation_ { };
     mutable std::mutex invalidation_mutex_;
+    bool slab_ever_bound_ { };
     std::vector<std::unique_ptr<LinkCell>> link_cells_;
 };
 

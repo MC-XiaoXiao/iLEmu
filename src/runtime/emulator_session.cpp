@@ -478,6 +478,7 @@ namespace {
         struct Lane {
             Runtime* owner {};
             std::atomic_bool policy_changed {};
+            XnuThreadQosPolicy qos {};
             std::optional<PreparedGuestSlice> slice;
             execution::NativeDispatch dispatch;
             execution::NativeTurnTiming timing;
@@ -653,12 +654,15 @@ namespace {
                     dispatch.slot = 0;
                 else
                     dispatch.interrupt_callback = std::make_shared<execution::NativeInterrupt>();
-                const auto qos = scheduler_.info(slice.scheduled.thread)->requested_qos;
+                lane.qos = scheduler_.info(slice.scheduled.thread)->requested_qos;
                 lane.policy_changed.store(false, std::memory_order_relaxed);
-                dispatch.entry.service = [kernel = vm->kernel.get(), cpu = request.cpu, qos,
-                                             changed = &lane.policy_changed](std::uint32_t svc) {
-                    return kernel->try_thread_dispatch(*cpu, svc,
-                        changed->load(std::memory_order_acquire) ? std::nullopt : std::optional { qos });
+                // Lane storage is fixed. The owner moves the slice only after
+                // joining this channel, so the callable needs just one pointer.
+                dispatch.entry.service = [&lane](std::uint32_t svc) {
+                    const auto& current = *lane.slice;
+                    return current.runtime->kernel->try_thread_dispatch(*current.execution.cpu, svc,
+                        lane.policy_changed.load(std::memory_order_acquire)
+                            ? std::nullopt : std::optional { lane.qos });
                 };
                 if (vm->pending_exec) {
                     request.result.reason = request.cpu->consume_requested_halt_reason();
@@ -7541,7 +7545,7 @@ void EmulatorSession::run()
                 Runtime* victim = nullptr;
                 std::size_t victim_bytes { };
                 bool victim_segment_only { };
-                bool victim_suspended { };
+                std::tuple<bool, bool, bool, std::size_t> victim_rank { };
                 for (const auto& runtime : runtimes) {
                     const bool cold_suspended = check_suspended &&
                         runtime->jit_cache_class == JitCodeCacheClass::Background &&
@@ -7581,15 +7585,15 @@ void EmulatorSession::run()
                         continue;
                     const auto candidate_bytes =
                         segment_only ? segment_bytes : bytes;
-                    // Exhaust cold segments across all idle tasks first.
-                    if (std::tuple { segment_only, runtime->task_suspended,
-                            candidate_bytes } >
-                        std::tuple { victim_segment_only, victim_suspended,
-                            victim_bytes }) {
+                    // Exhaust cold segments before retiring whole slabs. Within
+                    // each group prefer tasks past their refault grace period.
+                    const auto rank = std::tuple { segment_only, full_retirement,
+                        runtime->task_suspended, candidate_bytes };
+                    if (rank > victim_rank) {
+                        victim_rank = rank;
                         victim = runtime.get();
                         victim_bytes = candidate_bytes;
                         victim_segment_only = segment_only;
-                        victim_suspended = runtime->task_suspended;
                     }
                 }
                 if (victim) {

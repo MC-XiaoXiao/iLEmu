@@ -5643,6 +5643,12 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         cpu.registers()[1] = static_cast<std::uint32_t>(now >> 32U);
         return true;
     }
+    case 15: // Wide mach_vm_map returns the table's MIG retry result.
+        // Older profiles can route this number to vm_protect instead.
+        if (shared_state_->darwin_version < DarwinGeneration::Ios7 ||
+            shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        break;
     case 89:
         if (!shared_state_->mach_dispatch_table.has_handler(trap))
             return false;
@@ -5743,7 +5749,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
-            if (try_synchronous_mach_rpc(cpu, trap)) {
+            if (try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations || exclusive_jit_vm)) {
                 if (auto* entry = execution::KernelEntryScope::current())
                     charge_thread_entry(*entry);
                 task_syscalls_->record_mach();
@@ -5882,9 +5888,10 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             if (!allow_vm_mutations && !exclusive_jit_vm)
                 return false;
             [[fallthrough]];
-        case 6: case 399: case 33: case 338: case 340: case 336: case 381:
+        case 6: case 399: case 33: case 338: case 340: case 199: case 336: case 381:
         case 202: case 339:
-        case 46: case 48: case 329: case 500: case 516:
+        case 46: case 48: case 329: case 500: case 515: case 516:
+        case darwin::syscall::code_signing_operations: case 458:
         case darwin::syscall::fcntl: case 406:
         case 302: case 304: case 308: case 309: {
             // close_nocancel is an alias. Check the actual firmware binding
@@ -5899,7 +5906,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
             const auto& r = cpu.registers();
             switch (number) {
-            case 6: case 399: case 33: case 338: case 340:
+            case 6: case 399: case 33: case 338: case 340: case 199:
                 if (!try_lane_filesystem(cpu, number))
                     return false;
                 break;
@@ -5909,12 +5916,27 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     (r[2] == flavor_pid_short_bsd_info || r[2] == flavor_pid_bsd_info ||
                         r[2] == flavor_pid_bsd_info_with_identity || r[2] == flavor_pid_unique_identifier_info ||
                         r[2] == flavor_pid_path_info);
-                if ((!pid_info && !(r[0] == call_dirty_control && r[2] == dirty_control_get)) ||
-                    (r[6] && (r[6] > 65536U || !writable(r[5], r[6]))) ||
+                // TRACK and GET only access the process record under mach_mutex.
+                // SET can signal a terminating task and stays with the owner.
+                const bool dirty = r[0] == call_dirty_control &&
+                    (r[2] == dirty_control_get || r[2] == dirty_control_track);
+                if ((!pid_info && !dirty) ||
+                    (pid_info && r[6] && (r[6] > 65536U || !writable(r[5], r[6]))) ||
                     !dispatch_bsd_process_information(cpu, number))
                     return false;
                 break;
             }
+            case darwin::syscall::code_signing_operations:
+                // CS_OPS_STATUS writes one word regardless of usersize.
+                if (r[1] || (r[2] && !writable(r[2], 4U)))
+                    return false;
+                dispatch_bsd_code_signing(cpu, false);
+                break;
+            case 458: // coalition_create allocates under the coalition mutex.
+                if (r[0] != 1U || !writable(r[1], 8U))
+                    return false;
+                dispatch_bsd_coalition(cpu);
+                break;
             case 381:
                 if (!dispatch_bsd_security(cpu, number, true))
                     return false;
@@ -5929,8 +5951,14 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 dispatch_bsd_descriptor_memory(cpu, number, true);
                 break;
             case 197: {
+                // Later libc also passes a VM memory tag in the high byte
+                // of the anonymous descriptor. MappingOptions validates it.
+                const bool tagged = r[4] != UINT32_MAX;
                 if (r[3] != (darwin::map_flag::anonymous | darwin::map_flag::private_copy) ||
-                    r[4] != UINT32_MAX || (!allow_vm_mutations && (r[2] & 4U)))
+                    (tagged && (r[4] & 0x00ff'ffffU)) ||
+                    ((tagged || !allow_vm_mutations) && (r[2] & 4U)))
+                    return false;
+                if (shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty())
                     return false;
                 PendingFileMapping mapping;
                 std::copy_n(r.begin(), mapping.arguments.size(), mapping.arguments.begin());
@@ -5944,42 +5972,56 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     !memory_.accessible(r[0], r[1] * 4U, MemoryPermission::Read) ||
                     !writable(r[3], 4))
                     return false;
-                const auto node = memory_.read32(r[0]);
-                const auto leaf = memory_.read32(r[0] + 4);
-                const auto size = memory_.read32(r[3]);
-                if (!node || !leaf || !size || *size > 65536U ||
-                    (r[2] && *size && !writable(r[2], *size)))
+                // Validate and dispatch the same copy even if a sibling rewrites the MIB.
+                LaneSysctl snapshot;
+                snapshot.mib_count = r[1];
+                auto mib = std::span { snapshot.mib }.first(snapshot.mib_count);
+                if (!memory_.copy_out(r[0], std::as_writable_bytes(mib)))
                     return false;
-                const bool name_to_oid = *node == control_unspecified &&
-                    *leaf == operation_name_to_oid && r[1] == 2U &&
+                if constexpr (std::endian::native != std::endian::little) {
+                    const auto bytes = std::as_bytes(mib);
+                    for (std::size_t i = 0; i < mib.size(); ++i)
+                        mib[i] = mach_support::read_little_word(bytes, i * sizeof(std::uint32_t));
+                }
+                const auto node = mib[0];
+                const auto leaf = mib[1];
+                const auto size = memory_.read32(r[3]);
+                if (!size || *size > 65536U || (r[2] && *size && !writable(r[2], *size)))
+                    return false;
+                snapshot.size = *size;
+                const bool name_to_oid = node == control_unspecified &&
+                    leaf == operation_name_to_oid && snapshot.mib_count == 2U &&
                     r[4] && r[5] && r[5] < 1024U &&
                     memory_.private_anonymous_range(r[4], r[5]) &&
                     memory_.accessible(r[4], r[5], MemoryPermission::Read);
-                const bool oid_metadata = *node == control_unspecified &&
-                    (*leaf == operation_oid_to_name || *leaf == operation_oid_format) &&
-                    r[1] == 4U && !r[4] && !r[5];
-                const bool vfs = *node == control_vfs && *leaf == vfs_generic &&
-                    r[1] == 3U && !r[4] && !r[5] &&
-                    memory_.read32(r[0] + 8U) == vfs_max_type_number;
+                const bool oid_metadata = node == control_unspecified &&
+                    (leaf == operation_oid_to_name || leaf == operation_oid_format) &&
+                    snapshot.mib_count == 4U && !r[4] && !r[5];
+                const bool vfs = node == control_vfs && leaf == vfs_generic &&
+                    snapshot.mib_count == 3U && !r[4] && !r[5] &&
+                    mib[2] == vfs_max_type_number;
                 if ((r[4] || r[5]) && !name_to_oid)
                     return false;
-                const bool hardware = *node == control_hardware &&
-                    r[1] == 2U &&
-                    ((*leaf >= 1 && *leaf <= 7) || *leaf == 11 || *leaf == 13 ||
-                        (*leaf >= hardware_cache_line && *leaf <= hardware_l3_cache_size) ||
-                        *leaf == hardware_memory_size || is_hardware_cpu_count_selector(*leaf) ||
-                        *leaf == hardware_target_type);
-                const bool kernel = *node == control_kernel &&
-                    r[1] == 2U &&
-                    ((*leaf >= kernel_operating_system_type && *leaf <= kernel_version) ||
-                        (*leaf >= 6 && *leaf <= 8) || *leaf == kernel_clock_rate ||
-                        *leaf == kernel_build_version || *leaf == kernel_maximum_files_per_process ||
-                        *leaf == kernel_boot_arguments || *leaf == kernel_boot_session_uuid ||
-                        *leaf == kernel_monotonic_clock_usecs || *leaf == kernel_boot_time);
-                if (!hardware && !kernel && !name_to_oid && !oid_metadata && !vfs)
+                const bool hardware = node == control_hardware &&
+                    snapshot.mib_count == 2U &&
+                    ((leaf >= 1 && leaf <= 7) || leaf == 11 || leaf == 13 ||
+                        (leaf >= hardware_cache_line && leaf <= hardware_l3_cache_size) ||
+                        leaf == hardware_memory_size || is_hardware_cpu_count_selector(leaf) ||
+                        leaf == hardware_target_type);
+                const bool kernel = node == control_kernel &&
+                    snapshot.mib_count == 2U &&
+                    ((leaf >= kernel_operating_system_type && leaf <= kernel_version) ||
+                        (leaf >= 6 && leaf <= 8) || leaf == 35U || leaf == kernel_clock_rate ||
+                        leaf == kernel_build_version || leaf == kernel_maximum_files_per_process ||
+                        leaf == kernel_boot_arguments || leaf == kernel_boot_session_uuid ||
+                        leaf == kernel_monotonic_clock_usecs || leaf == kernel_boot_time);
+                // KERN_PROC snapshots records under mach_mutex and bounds
+                // copyout by the validated capacity, including filtered queries.
+                const bool processes = node == control_kernel && leaf == kernel_process &&
+                    snapshot.mib_count == 4U;
+                if (!hardware && !kernel && !processes && !name_to_oid && !oid_metadata && !vfs)
                     return false;
-                // A sibling may rewrite oldlenp between validation and copyout.
-                dispatch_bsd_events(cpu, number, LaneSysctl { *node, *leaf, *size });
+                dispatch_bsd_events(cpu, number, snapshot);
                 break;
             }
             case 339: {
@@ -6034,18 +6076,26 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     return false;
                 dispatch_bsd_getentropy(cpu);
                 break;
+            case 515:
+                if (!try_ulock_wait_mismatch(cpu))
+                    return false;
+                break;
             case 516:
                 if (ulocks_.contains(r[1]))
                     return false;
                 dispatch_bsd_ulock(cpu, number);
                 break;
             case darwin::syscall::fcntl: case 406:
-                if ((r[1] != darwin::fcntl_command::get_descriptor_flags &&
-                        r[1] != darwin::fcntl_command::set_descriptor_flags &&
-                        r[1] != darwin::fcntl_command::get_status_flags &&
-                        r[1] != darwin::fcntl_command::set_status_flags) ||
-                    descriptor_guards_.contains(r[0]))
+                if (descriptor_guards_.contains(r[0]))
                     return false;
+                if (r[1] != darwin::fcntl_command::get_descriptor_flags &&
+                    r[1] != darwin::fcntl_command::set_descriptor_flags &&
+                    r[1] != darwin::fcntl_command::get_status_flags &&
+                    r[1] != darwin::fcntl_command::set_status_flags) {
+                    if (!try_lane_filesystem(cpu, canonical))
+                        return false;
+                    break;
+                }
                 if (r[1] == darwin::fcntl_command::set_status_flags &&
                     (!file_descriptors_.contains(r[0]) ||
                         !regular_file_open_descriptions_.contains(r[0]) ||

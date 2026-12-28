@@ -27,9 +27,17 @@ inline constexpr std::uint32_t mach_receive_invalid_data = 0x1000'4008U;
 inline constexpr std::uint32_t simple_reply_size =
     darwin::mig_wire::simple_reply_payload_base;
 
+[[nodiscard]] inline constexpr bool message_range_fits(
+    std::uint32_t address, std::uint64_t size)
+{
+    return size <= (std::uint64_t { 1 } << 32U) - address;
+}
+
 inline bool write_words(AddressSpace& memory, std::uint32_t address,
     std::span<const std::uint32_t> words)
 {
+    if (!message_range_fits(address, words.size_bytes()))
+        return false;
     for (std::size_t index = 0; index < words.size(); ++index) {
         if (!memory.write32(address + static_cast<std::uint32_t>(index) *
                                           darwin::mig_wire::word_size,
