@@ -1118,16 +1118,19 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
     std::optional<darwin::network::InterfaceSnapshot> address_snapshot)
 {
     darwin::network::InterfaceSnapshot snapshot;
-    if (address_snapshot) {
-        snapshot = std::move(*address_snapshot);
-    } else {
+    {
         std::lock_guard network_lock { shared_state_->network_mutex };
         const auto interface = shared_state_->network_interfaces.find(
             std::string { interface_name });
         if (interface == shared_state_->network_interfaces.end())
             return;
-        snapshot = kernel_network::make_interface_snapshot(
-            interface->first, interface->second);
+        // XNU's dlil_post_complete_msg advances if_generation for link,
+        // flag and address events. NECP uses it to invalidate cached details
+        // even when the route still selects the same interface index.
+        ++interface->second.generation;
+        snapshot = address_snapshot ? std::move(*address_snapshot)
+                                    : kernel_network::make_interface_snapshot(
+                                          interface->first, interface->second);
     }
     const auto event_data =
         event_subclass == darwin::network::kernel_event_inet_subclass
@@ -2039,10 +2042,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
-        auto source_state = registration->filter == darwin::kqueue::filter_mach_port ||
-                registration->filter == darwin::kqueue::filter_write
-            ? KeventSourceState {}
-            : kevent_source_state(*registration).value_or(KeventSourceState {});
+        const auto source =
+            registration->filter == darwin::kqueue::filter_mach_port ||
+                    registration->filter == darwin::kqueue::filter_write
+                ? std::nullopt
+                : kevent_source_state(*registration);
+        auto source_state = source.value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
         auto result_flags = source_state.result_flags;
@@ -2064,6 +2069,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                     listener->second->pending_endpoints.size());
             }
         }
+        bool ready = source_state.ready;
         if (registration->filter == darwin::kqueue::filter_mach_port) {
             if (!qos_readiness)
                 ready_mach_name = ready_mach_kevent_name(*registration);
@@ -2077,17 +2083,18 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
             if (ready_mach_name)
                 available = *ready_mach_name;
+            ready = ready_mach_name.has_value();
+        } else if (registration->filter == darwin::kqueue::filter_read) {
+            if (descriptor == queue_fd)
+                ready = false;
+            else if (terminal_listener_pending)
+                ready = *terminal_listener_pending != 0;
+            else if (!source)
+                ready =
+                    descriptor_readable(descriptor, &source_state.generation);
+        } else if (registration->filter == darwin::kqueue::filter_write) {
+            ready = descriptor_writable(descriptor);
         }
-        const auto ready =
-            registration->filter == darwin::kqueue::filter_read
-                ? descriptor != queue_fd &&
-                    (terminal_listener_pending ? *terminal_listener_pending != 0
-                        : descriptor_readable(descriptor, &source_state.generation))
-            : registration->filter == darwin::kqueue::filter_write
-                ? descriptor_writable(static_cast<std::uint32_t>(registration->ident))
-            : registration->filter == darwin::kqueue::filter_mach_port
-                ? ready_mach_name.has_value()
-                : source_state.ready;
         if (!ready) {
             if (registration->clear_delivered &&
                 registration->filter == darwin::kqueue::filter_read &&

@@ -8,9 +8,20 @@
 
 namespace ilemu::darwin::necp {
 
+// XNU 3789 necp_interface_details uses IFXNAMSIZ for the external name.
+// Six uint32_t fields precede the two IFNET_SIGNATURELEN signatures.
+inline constexpr std::size_t external_name_size =
+    network::interface_name_size + 8;
+inline constexpr std::size_t interface_details_size =
+    external_name_size + 6 * 4 + 2 * network::interface_signature_size;
+
 struct Interface {
     network::InterfaceSnapshot address;
     std::uint32_t functional_type;
+    std::uint32_t generation { };
+    bool expensive { };
+    network::InterfaceSignature ipv4_signature { };
+    network::InterfaceSignature ipv6_signature { };
 };
 
 // Syscall 460 returns a fixed necp_aggregate_result, unlike NECP clients.

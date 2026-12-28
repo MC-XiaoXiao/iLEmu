@@ -20,7 +20,6 @@ namespace {
     constexpr std::uint32_t maximum_mtu = 65'535;
     constexpr std::uint64_t flag_autoconfiguring = 0x1;
     constexpr std::uint64_t flag_arp_link_local = 0x800;
-    constexpr std::uint64_t flag_expensive = 0x4000;
 
     bool is_wifi(const Interface& interface)
     {
@@ -200,9 +199,9 @@ std::optional<std::uint32_t> interface_ioctl(AddressSpace& memory,
                    ? 0U
                    : error::bad_address;
     case 0xc02069a0U: // SIOCGIFEXPENSIVE
-        return write({ (interface.extended_flags & flag_expensive) ? 1U : 0U });
+        return write({ interface.is_expensive() ? 1U : 0U });
     case 0xc02069a1U: // SIOCSIFEXPENSIVE
-        return set_flag(flag_expensive);
+        return set_flag(net::interface_extended_flag_expensive);
     case 0xc0206944U: // SIOCGIFDEVMTU
         return write({ interface.mtu, minimum_mtu, maximum_mtu });
     }

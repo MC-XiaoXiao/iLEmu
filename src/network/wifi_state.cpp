@@ -94,7 +94,7 @@ void WifiState::set_preferred_networks(std::vector<std::string> ssids)
     }
 }
 
-bool WifiState::set_power(bool powered)
+bool WifiState::set_power(bool powered, PowerOn mode)
 {
     std::lock_guard lock { mutex_ };
     if (!powered) {
@@ -109,7 +109,8 @@ bool WifiState::set_power(bool powered)
     if (link_state_ != WifiLinkState::PoweredOff)
         return false;
     link_state_ = WifiLinkState::Idle;
-    static_cast<void>(auto_join_locked());
+    if (mode == PowerOn::JoinPreferred)
+        static_cast<void>(auto_join_locked());
     return true;
 }
 

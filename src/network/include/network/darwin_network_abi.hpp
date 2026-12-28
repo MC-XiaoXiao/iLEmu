@@ -94,6 +94,7 @@ inline constexpr std::uint16_t interface_flags_kernel_managed =
     interface_flag_running | interface_flag_output_active |
     interface_flag_simplex | interface_flag_all_multicast |
     interface_flag_multicast;
+inline constexpr std::uint64_t interface_extended_flag_expensive = 0x4000;
 
 inline constexpr std::uint8_t interface_type_ethernet = 6;
 inline constexpr std::uint8_t interface_type_loopback = 24;
@@ -280,6 +281,8 @@ inline constexpr std::uint32_t kernel_event_link_off = 12;
 inline constexpr std::uint32_t kernel_event_link_on = 13;
 inline constexpr std::size_t kernel_event_header_size = 24;
 inline constexpr std::size_t interface_name_size = 16;
+inline constexpr std::size_t interface_signature_size = 20;
+using InterfaceSignature = std::array<std::byte, interface_signature_size>;
 inline constexpr std::size_t maximum_retained_kernel_events = 256;
 
 struct InterfaceSnapshot {

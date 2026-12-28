@@ -2,6 +2,7 @@
 #include "network/apple80211_layout.hpp"
 
 #include "arm/a32_decode.hpp"
+#include "arm/integer_transform.hpp"
 #include "arm/t32_decode.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
@@ -369,6 +370,19 @@ namespace {
                 registers[i.rd] = result;
                 if (i.set_flags)
                     zero_ = is_zero(result);
+            } else if (i.kind == I::IntegerTransform) {
+                // A packed SSID can start with a halfword load of the length
+                // and first character. UXTB selects just the length byte on
+                // little-endian ARM. Other transforms lose field provenance.
+                const auto source = registers[i.rm];
+                const auto operation =
+                    static_cast<arm::IntegerTransformOperation>(i.opcode);
+                const bool low_byte =
+                    operation == arm::IntegerTransformOperation::ExtendByte &&
+                    !i.sign_extend && !i.accumulate && !i.shift_amount;
+                registers[i.rd] = low_byte && source.kind == Kind::Field
+                                      ? Value { Kind::Field, source.value, 1 }
+                                      : Value { };
             } else if (i.kind == I::WideImmediate) {
                 registers[i.rd] = i.opcode == 0
                                       ? Value { Kind::Constant, i.immediate }

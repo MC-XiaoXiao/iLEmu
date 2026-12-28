@@ -4,6 +4,8 @@
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 
+#include <algorithm>
+
 namespace ilemu {
 
 std::optional<CompatibilityKernel::KeventSourceState>
@@ -98,10 +100,17 @@ CompatibilityKernel::kevent_source_state(
         if (const auto policy = network_policy_descriptors_.find(
                 static_cast<std::uint32_t>(registration.ident));
             policy != network_policy_descriptors_.end()) {
+            auto generation = policy->second->readable_generation(
+                registration.necp_poll_generation);
+            // Draining the newest result can expose an older unread client.
+            // A partial drain must not produce a second EV_CLEAR edge.
+            if (generation != 0)
+                generation =
+                    std::max(generation, registration.clear_source_generation);
             return KeventSourceState {
-                .ready = policy->second->readable(),
+                .ready = generation != 0,
                 .available = static_cast<std::uint32_t>(registration.data),
-                .generation = policy->second->generation(),
+                .generation = generation,
             };
         }
         return std::nullopt;
