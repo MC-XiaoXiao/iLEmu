@@ -12,7 +12,11 @@
 #include <string>
 #include <string_view>
 
+#include "foundation/address_space64.hpp"
+#include "foundation/dyld_shared_cache.hpp"
+#include "foundation/macho.hpp"
 #include "foundation/userland_hle.hpp"
+#include "foundation/userland_hle64.hpp"
 
 namespace ilemu {
 namespace {
@@ -23,6 +27,8 @@ namespace {
     constexpr std::string_view core_bluetooth_image {
         "/CoreBluetooth.framework/CoreBluetooth"
     };
+    constexpr auto connection_class = "CBXpcConnection";
+    constexpr auto send_selector = "sendAsyncMsg:args:";
     constexpr std::string_view connection_ivar {
         "_OBJC_IVAR_$_CBXpcConnection._xpcConnection"
     };
@@ -75,9 +81,8 @@ void register_bluetooth_manager_hle(
         registry.register_guest_data_symbol(
             std::string { core_bluetooth_image }, std::string { symbol });
     registry.register_objc_instance_method(std::string { core_bluetooth_image },
-        "CBXpcConnection",
-        "sendAsyncMsg:args:", "-[CBXpcConnection sendAsyncMsg:args:]",
-        [](UserlandHleCall& call) {
+        connection_class, send_selector,
+        "-[CBXpcConnection sendAsyncMsg:args:]", [](UserlandHleCall& call) {
             if (nil_transport_field(call, connection_ivar) &&
                 nil_transport_field(call, barrier_ivar)) {
                 call.set_return(0);
@@ -85,6 +90,62 @@ void register_bluetooth_manager_hle(
             }
             call.resume_original_persistently();
         });
+}
+
+std::optional<CoreBluetoothTransport64> resolve_core_bluetooth64(
+    const DyldSharedCache& cache, DarwinVersion version)
+{
+    if (version != DarwinGeneration::Ios7)
+        return std::nullopt;
+    const auto library = cache.find_image(
+        "/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth");
+    if (!library)
+        return std::nullopt;
+    const auto image = cache.parse_arm64_image(library->index);
+    if (!image)
+        return std::nullopt;
+    const auto send =
+        image->find_objc_instance_method(connection_class, send_selector,
+            [&cache](auto address) { return cache.read_vm_c_string(address); });
+    const auto* connection = image->find_symbol(connection_ivar);
+    const auto* barrier = image->find_symbol(barrier_ivar);
+    if (!send || !connection || !connection->section || !barrier ||
+        !barrier->section)
+        return std::nullopt;
+    return CoreBluetoothTransport64 { *send, connection->value,
+        barrier->value };
+}
+
+void register_bluetooth_manager_hle64(UserlandHleRegistry64& registry,
+    CoreBluetoothTransport64 transport, std::uint32_t slide)
+{
+    const auto limit = AddressSpace64::user_address_end - slide;
+    if (transport.send_async >= limit || transport.connection_ivar >= limit ||
+        transport.barrier_ivar >= limit)
+        return;
+    static_cast<void>(registry.register_function(transport.send_async + slide,
+        [transport, slide](UserlandHleCall64& call) {
+            const auto self = call.argument(0);
+            const auto& memory = call.memory();
+            // Non-fragile ivar offsets are 32-bit even on LP64. Read them
+            // after Objective-C has realized the class in this process.
+            const auto connection =
+                memory.read32(transport.connection_ivar + slide);
+            const auto barrier = memory.read32(transport.barrier_ivar + slide);
+            const auto nil = [&](std::uint32_t offset) {
+                return offset >= sizeof(std::uint64_t) &&
+                       offset % sizeof(std::uint64_t) == 0 &&
+                       offset <= std::numeric_limits<std::int32_t>::max() &&
+                       memory.read64(self + offset) == 0;
+            };
+            if (self && self < AddressSpace64::user_address_end &&
+                self % sizeof(std::uint64_t) == 0 && connection && barrier &&
+                connection != barrier && nil(*connection) && nil(*barrier)) {
+                call.set_return(0);
+                return;
+            }
+            call.resume_original();
+        }));
 }
 
 } // namespace ilemu

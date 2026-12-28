@@ -137,6 +137,8 @@ struct MachSymbol64 {
 
 class MachOImage64 {
 public:
+    using VmStringResolver =
+        std::function<std::optional<std::string>(std::uint64_t)>;
     [[nodiscard]] static bool supports(const std::filesystem::path& path);
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] std::uint32_t cpu_type() const { return cpu_type_; }
@@ -159,6 +161,10 @@ public:
         return symbols_;
     }
     [[nodiscard]] const MachSymbol64* find_symbol(std::string_view name) const;
+    // Base methods of an exported Objective-C 2 class, at preferred addresses.
+    [[nodiscard]] std::optional<std::uint64_t> find_objc_instance_method(
+        std::string_view class_name, std::string_view selector,
+        const VmStringResolver& external_string = { }) const;
     [[nodiscard]] const std::optional<std::string>& dynamic_linker() const
     {
         return dynamic_linker_;

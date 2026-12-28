@@ -26,6 +26,7 @@ namespace kernel_iokit::keybag {
     inline constexpr std::uint32_t arm64_connection_type = 0U;
     inline constexpr std::uint32_t init_user_client_selector = 0U;
     inline constexpr std::uint32_t get_device_lock_state_selector = 17U;
+    inline constexpr std::uint32_t copy_keybag_uuid_selector = 23U;
     inline constexpr std::string_view effaceable_storage_service_class {
         "AppleEffaceableStorage"
     };
@@ -48,7 +49,8 @@ namespace kernel_iokit::keybag {
     [[nodiscard]] std::uint32_t ensure_effaceable_storage_service_locked(
         KernelSharedState& state, std::uint32_t parent_object);
 
-    [[nodiscard]] std::optional<MethodResult> dispatch_device_state_method(
+    [[nodiscard]] std::optional<MethodResult>
+    dispatch_device_state_method_locked(const KernelSharedState& state,
         std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
         std::span<const std::byte> inband_input,
         std::uint32_t scalar_output_capacity,

@@ -30,7 +30,6 @@ namespace {
     constexpr std::uint32_t get_extended_device_lock_state_selector = 35U;
     constexpr std::uint32_t load_key_stash_selector = 34U;
     constexpr std::uint32_t get_system_keybag_selector = 14U;
-    constexpr std::uint32_t copy_keybag_uuid_selector = 23U;
     constexpr std::uint32_t hold_keybag_assertion_selector = 26U;
     constexpr std::uint32_t drop_keybag_assertion_selector = 27U;
     constexpr std::uint32_t load_blastable_bytes_selector = 5U;
@@ -143,11 +142,24 @@ std::uint32_t ensure_effaceable_storage_service_locked(
     return object;
 }
 
-std::optional<MethodResult> dispatch_device_state_method(
-    std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+std::optional<MethodResult> dispatch_device_state_method_locked(
+    const KernelSharedState& state, std::uint32_t selector,
+    std::span<const std::uint64_t> scalar_input,
     std::span<const std::byte> inband_input,
     std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
 {
+    if (selector == copy_keybag_uuid_selector) {
+        constexpr std::uint32_t uuid_size = 16U;
+        if (scalar_input.size() != 1U || !inband_input.empty() ||
+            scalar_output_capacity != 0U || inband_output_capacity < uuid_size)
+            return MethodResult { iokit_abi::bad_argument, { }, { } };
+        // MobileKeyBag can skip cleanup of an unregistered special bag.
+        // A known handle exists, but the store cannot export its UUID.
+        const auto status = known_keybag_handle(state, scalar_input.front())
+                                ? iokit_abi::unsupported
+                                : iokit_abi::not_found;
+        return MethodResult { status, { }, { } };
+    }
     if (!scalar_input.empty() || !inband_input.empty() ||
         inband_output_capacity != 0U)
         return std::nullopt;
@@ -178,8 +190,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             KernelSharedState::IOKitUserClientKind::AppleKeyStore) {
         return std::nullopt;
     }
-    if (auto device_state = dispatch_device_state_method(selector, scalar_input,
-            inband_input, scalar_output_capacity, inband_output_capacity))
+    if (auto device_state =
+            dispatch_device_state_method_locked(state, selector, scalar_input,
+                inband_input, scalar_output_capacity, inband_output_capacity))
         return device_state;
     // The kernel key store owns the live system-bag handle. User space only
     // falls back to deserializing /private/var/keybags/systembag.kb when the
@@ -263,18 +276,6 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         if (!known_keybag_handle(state, scalar_input.front()))
             return MethodResult { iokit_abi::not_found, { }, { } };
         return MethodResult { iokit_abi::success, { 0U }, { } };
-    }
-    if (selector == copy_keybag_uuid_selector) {
-        constexpr std::uint32_t uuid_size = 16U;
-        if (scalar_input.size() != 1U || !inband_input.empty() ||
-            scalar_output_capacity != 0U || inband_output_capacity < uuid_size)
-            return MethodResult { iokit_abi::bad_argument, { }, { } };
-        // Handles allocated by this store are positive. Zero aliases the
-        // system bag; unregistered special bags and unknown handles do not
-        // exist. Native MobileKeyBag distinguishes absence from unsupported
-        // UUID export and can safely skip cleanup of an unregistered bag.
-        if (!known_keybag_handle(state, scalar_input.front()))
-            return MethodResult { iokit_abi::not_found, { }, { } };
     }
     // AppleKeyStore's symmetric system-bag ABI uses selectors 10/11 for
     // authenticated wrapping/unwrapping. The no-passcode model already exposes

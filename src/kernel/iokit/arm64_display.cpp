@@ -1011,9 +1011,10 @@ namespace {
                 std::move(control.inband_output) };
         } else if (kind == UserClient::AppleKeyStore) {
             if (request->selector == keybag::init_user_client_selector ||
-                request->selector == keybag::get_device_lock_state_selector) {
-                auto device_state = keybag::dispatch_device_state_method(
-                    request->selector, scalars, request->inband_input,
+                request->selector == keybag::get_device_lock_state_selector ||
+                request->selector == keybag::copy_keybag_uuid_selector) {
+                auto device_state = keybag::dispatch_device_state_method_locked(
+                    state, request->selector, scalars, request->inband_input,
                     request->scalar_output_capacity, output_capacity);
                 if (!device_state) {
                     status_reply(state, message, id, iokit_abi::bad_argument);

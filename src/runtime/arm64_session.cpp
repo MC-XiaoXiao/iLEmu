@@ -12,6 +12,7 @@
 #include "arm64_slice_continuation.hpp"
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
+#include "bluetooth/bluetooth_manager_hle.hpp"
 #include "debug/control_channel.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
@@ -344,6 +345,7 @@ namespace {
         std::shared_ptr<const LockdownPublicModel> public_model_;
         std::optional<LockdownPublicFunctions64> public_functions_;
         MemoryRoutineFunctions64 memory_functions_ {};
+        std::optional<CoreBluetoothTransport64> bluetooth_transport_;
         bool public_functions_probed_ { };
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
@@ -558,6 +560,8 @@ namespace {
                 "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
             if (cache) {
                 memory_functions_ = resolve_memory_routines64(*cache);
+                bluetooth_transport_ =
+                    resolve_core_bluetooth64(*cache, shared_->darwin_version);
                 // Preserve mode leaves all Lockdown queries in firmware.
                 if (public_model_)
                     public_functions_ = resolve_lockdown_public_functions64(*cache);
@@ -566,6 +570,9 @@ namespace {
         auto registry = std::make_unique<UserlandHleRegistry64>(
             *process.memory, process.cpu, process.kernel->pid());
         register_memory_routines64(*registry, *process.memory, memory_functions_, slide);
+        if (bluetooth_transport_)
+            register_bluetooth_manager_hle64(
+                *registry, *bluetooth_transport_, slide);
         if (public_functions_)
             register_lockdown_hle64(*registry, public_model_, *public_functions_,
                 slide,
