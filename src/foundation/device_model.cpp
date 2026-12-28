@@ -301,6 +301,14 @@ namespace {
                     .geometry = { 720U, 480U },
                 },
             },
+            .input = {
+                // N41AP /buttons/function-button_ringerab, GPIO pin 4.
+                .ringer_switch_function =
+                    DeviceInputProfile::RingerSwitchFunction {
+                        0x00, 0x00, 0x00, 0x0f, 0x4f, 0x49, 0x50, 0x47,
+                        0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                    },
+            },
             .keybag = virtual_keybag_capabilities,
             .baseband = {
                 .transport = BasebandTransport::Offline,

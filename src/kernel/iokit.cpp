@@ -472,6 +472,50 @@ namespace {
         return bytes_from_string(serialized);
     }
 
+    using RegistryProperties =
+        std::map<std::string, KernelSharedState::IOKitRegistryProperty>;
+
+    template<class Transform>
+    auto read_registry_properties_locked(const KernelSharedState& state,
+        std::uint32_t object, std::uint32_t options_object, Transform transform)
+        -> std::optional<
+            std::invoke_result_t<Transform, const RegistryProperties&>>
+    {
+        const auto service = state.iokit_services.find(object);
+        if (object == state.iokit_registry_root_object) {
+            auto properties = registry_root_properties(state);
+            if (service != state.iokit_services.end())
+                properties.insert(service->second.properties.begin(),
+                    service->second.properties.end());
+            return transform(properties);
+        }
+        if (options_object != 0 && object == options_object)
+            return transform(registry_options_properties(state));
+        if (service == state.iokit_services.end())
+            return std::nullopt;
+        return transform(service->second.properties);
+    }
+
+    bool requests_property_keys(DarwinVersion version, std::string_view name)
+    {
+        return version >= DarwinGeneration::Ios10 &&
+               name == "IORegistryEntryPropertyKeys";
+    }
+
+    // XNU handles this query before recursive lookup. The result is a
+    // snapshot of the entry's own keys and is not itself a stored property.
+    KernelSharedState::IOKitRegistryProperty registry_property_keys(
+        const RegistryProperties& properties)
+    {
+        using Property = KernelSharedState::IOKitRegistryProperty;
+        Property keys { Property::Kind::Array, { } };
+        keys.array_value.reserve(properties.size());
+        for (const auto& [name, value] : properties)
+            keys.array_value.emplace_back(
+                Property::Kind::String, bytes_from_string(name));
+        return keys;
+    }
+
     template<class Transform>
     auto read_registry_property_locked(const KernelSharedState& state,
         std::uint32_t object, const std::string& name, Transform transform)
@@ -1308,6 +1352,12 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
     const KernelSharedState& state, std::uint32_t object, std::string_view name,
     std::string_view plane, std::uint32_t options)
 {
+    if (requests_property_keys(state.darwin_version, name)) {
+        const auto keys = read_registry_properties_locked(state, object,
+            mach_task_identity::initial_io_registry_options_name,
+            registry_property_keys);
+        return keys ? serialize_property(*keys) : std::vector<std::byte> { };
+    }
     constexpr std::uint32_t iterate_recursively = 1U;
     constexpr std::uint32_t iterate_parents = 2U;
     const std::string key { name };
@@ -1403,25 +1453,11 @@ std::optional<kernel_iokit::SerializedRegistryProperties>
 kernel_iokit::serialize_registry_properties_locked(const KernelSharedState& state,
     std::uint32_t object, std::uint32_t options_object)
 {
-    const auto service = state.iokit_services.find(object);
-    if (object == state.iokit_registry_root_object) {
-        auto properties = registry_root_properties(state);
-        if (service != state.iokit_services.end())
-            properties.insert(service->second.properties.begin(),
-                service->second.properties.end());
-        return SerializedRegistryProperties {
-            serialize_properties(properties), properties.size() };
-    }
-    if (options_object != 0 && object == options_object) {
-        const auto properties = registry_options_properties(state);
-        return SerializedRegistryProperties {
-            serialize_properties(properties), properties.size() };
-    }
-    if (service == state.iokit_services.end())
-        return std::nullopt;
-    const auto& properties = service->second.properties;
-    return SerializedRegistryProperties {
-        serialize_properties(properties), properties.size() };
+    return read_registry_properties_locked(state, object, options_object,
+        [](const RegistryProperties& properties) {
+            return SerializedRegistryProperties {
+                serialize_properties(properties), properties.size() };
+        });
 }
 
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
@@ -2104,6 +2140,17 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     });
             if (service != shared_state.iokit_services.end()) {
                 entry_object = service->first;
+            } else if (path == "IODeviceTree:/buttons" &&
+                       shared_state.ringer_switch_function) {
+                // MobileGestalt discovers the physical switch here before
+                // SpringBoard will act on Telephony/Ring HID events.
+                const auto data = std::as_bytes(
+                    std::span { *shared_state.ringer_switch_function });
+                entry_object = publish_device_tree_entry_locked(shared_state,
+                    path,
+                    { { "function-button_ringerab",
+                        { KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                            { data.begin(), data.end() } } } });
             } else if (path == "IODeviceTree:/product" &&
                        shared_state.device_product_id) {
                 // MobileGestalt uses this binary ID to select the board's
@@ -2369,7 +2416,14 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         std::optional<KernelSharedState::IOKitRegistryProperty> property;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
-            if (shared_state.iokit_registry_root_object == remote_object) {
+            if (requests_property_keys(
+                    shared_state.darwin_version, property_name)) {
+                const auto options = resolve_task_name_locked(shared_state,
+                    process.pid, process.io_registry_options_port);
+                property = read_registry_properties_locked(shared_state,
+                    remote_object, options, registry_property_keys);
+            } else if (shared_state.iokit_registry_root_object ==
+                       remote_object) {
                 const auto properties = registry_root_properties(shared_state);
                 const auto value = properties.find(property_name);
                 if (value != properties.end())

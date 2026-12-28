@@ -588,6 +588,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         shared_state_->device_model_number =
             device_model_.identity.model_number;
         shared_state_->device_product_id = device_model_.identity.product_id;
+        shared_state_->ringer_switch_function =
+            device_model_.input.ringer_switch_function;
         shared_state_->device_ram_bytes = device_model_.memory.ram_bytes;
         shared_state_->device_cpu_type = mach_cpu_type_for_architecture(
             arm_architecture_for_model(device_model_.processor.model));

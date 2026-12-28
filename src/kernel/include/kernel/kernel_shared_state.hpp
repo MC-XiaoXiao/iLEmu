@@ -83,6 +83,7 @@
 #include "foundation/deadline_queue.hpp"
 #include "foundation/device_display_profile.hpp"
 #include "foundation/device_identity.hpp"
+#include "foundation/device_input_profile.hpp"
 #include "foundation/device_peripheral_profiles.hpp"
 #include "foundation/device_security_profile.hpp"
 #include "foundation/display_geometry.hpp"
@@ -670,6 +671,8 @@ struct KernelSharedState {
     std::string device_hardware_model;
     std::string device_model_number;
     std::optional<DeviceIdentity::ProductId> device_product_id;
+    std::optional<DeviceInputProfile::RingerSwitchFunction>
+        ringer_switch_function;
     std::uint64_t device_ram_bytes { };
     std::vector<std::byte> graphics_services_capability_memory;
     std::uint32_t device_cpu_type { arm_mach_cpu_type };
