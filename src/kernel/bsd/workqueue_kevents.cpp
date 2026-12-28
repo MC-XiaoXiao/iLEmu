@@ -654,7 +654,7 @@ bool CompatibilityKernel::prepare_workqueue_kevent_upcall(
     }
     const auto list_address = worker.pthread_address - list_size;
     const auto data_address = list_address - upcall_data_capacity;
-    KeventDataBuffer data_buffer { data_address, upcall_data_capacity };
+    KeventDataBuffer data_buffer { static_cast<std::uint32_t>(data_address), upcall_data_capacity };
     const auto events = collect_ready_kevents(worker.processor,
         darwin::kqueue::workqueue_descriptor, list_address,
         upcall_event_capacity, darwin::kqueue::WireFormat::QualityOfService,

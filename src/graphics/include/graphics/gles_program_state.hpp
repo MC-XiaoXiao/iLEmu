@@ -50,6 +50,8 @@ public:
         // Legacy locations (type == 0) have no reflected shape.
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+
+        void write_floats(std::span<const float>, std::size_t first = 0);
         [[nodiscard]] std::uint32_t components() const
         {
             return columns * rows;
@@ -105,6 +107,21 @@ public:
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
         std::map<std::int32_t, UniformValue> uniforms;
+        // ARM64 driver locations are dense and assigned in query order.
+        // Keep indices, never pointers into a copied or relinked program.
+        struct UniformReflection {
+            std::uint32_t type, size, element;
+            bool array;
+            std::int32_t base_location;
+        };
+        std::vector<UniformReflection> reflected_locations;
+        [[nodiscard]] std::int32_t remember_reflected_location(std::string_view base,
+            std::uint32_t type, std::uint32_t size, std::uint32_t element, bool array);
+        [[nodiscard]] UniformReflection* reflection(std::int32_t location)
+        {
+            return static_cast<std::size_t>(location) < reflected_locations.size()
+                ? &reflected_locations[static_cast<std::size_t>(location)] : nullptr;
+        }
         std::string vertex_source, fragment_source;
         [[nodiscard]] bool has_executable() const
         {
@@ -129,9 +146,11 @@ public:
         bool binary_retrievable_hint { };
         bool linked { };
         bool native_execution { };
+        bool deferred_cpu_compatible { };
         std::string info_log;
         bool delete_pending { };
 
+        [[nodiscard]] std::int32_t remember_uniform_location(std::string_view name);
         std::uint32_t pending_feedback_mode { gles_abi::interleaved_attribs };
         std::vector<std::string> pending_feedback_varyings;
         std::uint32_t feedback_mode { gles_abi::interleaved_attribs };
@@ -141,6 +160,7 @@ public:
     void reset();
 
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
+    [[nodiscard]] std::uint32_t create_shader(std::uint32_t type, std::uint32_t name);
     [[nodiscard]] Shader* shader(std::uint32_t name);
     [[nodiscard]] const Shader* shader(std::uint32_t name) const;
     [[nodiscard]] bool is_shader(std::uint32_t name) const
@@ -150,6 +170,7 @@ public:
     void delete_shader(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_program();
+    [[nodiscard]] std::uint32_t create_program(std::uint32_t name);
     [[nodiscard]] Program* program(std::uint32_t name);
     [[nodiscard]] const Program* program(std::uint32_t name) const;
     [[nodiscard]] bool is_program(std::uint32_t name) const
@@ -176,6 +197,8 @@ public:
         std::uint32_t program, std::string_view name) const;
     [[nodiscard]] std::int32_t uniform_location(
         std::uint32_t program, std::string_view name);
+    [[nodiscard]] bool set_uniform(std::uint32_t program, std::int32_t location,
+        std::int32_t value);
     [[nodiscard]] bool set_uniform(std::uint32_t program, std::int32_t location,
         Scalar scalar, std::uint32_t columns, std::uint32_t rows,
         std::span<const std::uint32_t> words, bool transpose);

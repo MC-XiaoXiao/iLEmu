@@ -21,7 +21,14 @@
 #include <utility>
 #include <vector>
 
+namespace ilemu {
+struct GuestVerifiedCodeFile;
+struct SemaphoreState;
+}
+
 namespace ilemu::bsd {
+
+struct FseventWatch;
 
 enum class AdvisoryLockKind : std::uint8_t {
     Shared,
@@ -62,6 +69,7 @@ struct RecordLockConflict : RecordLockRange {
 };
 
 class AdvisoryFileLockRegistry;
+struct PosixSharedMemoryObject;
 
 // XNU attaches flock locks to struct fileglob (the open file description),
 // rather than to a process or an fd-table slot.  This object is consequently
@@ -83,6 +91,21 @@ public:
     }
     [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
+    [[nodiscard]] const std::shared_ptr<FseventWatch>& fsevent_watch() const
+    {
+        return fsevent_watch_;
+    }
+    void set_fsevent_watch(std::shared_ptr<FseventWatch> watch)
+    {
+        fsevent_watch_ = std::move(watch);
+    }
+    // Directory-backed HFS devices share their seek position across dup and fork.
+    // ARM64 readers and seekers serialize it with the filesystem mutex.
+    std::optional<std::uint64_t> hfs_device_offset;
+    std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
+    std::shared_ptr<SemaphoreState> posix_semaphore;
+    // ARM64 registration and mmap access hold KernelSharedState's VFS lock.
+    std::shared_ptr<const GuestVerifiedCodeFile> verified_code;
     [[nodiscard]] std::uint32_t device_number() const { return device_number_; }
     [[nodiscard]] std::uint32_t filesystem_type() const { return filesystem_type_; }
     void set_volume_identity(std::uint32_t device, std::uint32_t type)
@@ -109,6 +132,7 @@ private:
     std::uint32_t close_owner_ {};
     std::function<void(int, std::uint32_t)> final_close_handler_;
     std::weak_ptr<AdvisoryFileLockRegistry> lock_registry_;
+    std::shared_ptr<FseventWatch> fsevent_watch_;
 };
 
 class AdvisoryFileLockRegistry

@@ -45,11 +45,15 @@ private:
     VkDeviceSize size_ { };
     VkExtent2D extent_;
 };
+struct VulkanFdProgramPublication {
+    std::shared_ptr<VulkanFdSemaphore> ready;
+    std::uint64_t incarnation {}, revision {}, generation {};
+};
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
     std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<std::shared_ptr<VulkanFdSemaphore>(
-        std::shared_ptr<VulkanFdSemaphore>)> publish);
+    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
+    std::function<bool(const VulkanFdProgramPublication&)> current);
 }

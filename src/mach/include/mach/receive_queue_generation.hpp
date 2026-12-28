@@ -192,6 +192,35 @@ public:
         return latest;
     }
 
+    [[nodiscard]] bool collect_changed_buckets_since(
+        std::uint64_t observed, std::array<std::uint16_t, 256>& buckets,
+        std::size_t& count) const noexcept
+    {
+        count = 0;
+        const auto current = snapshot();
+        if (current == observed)
+            return true;
+        if (current < observed || topology_.load(std::memory_order_acquire) > observed)
+            return false;
+        const auto distance = current - observed;
+        if (distance > std::min(journal_size, buckets.size()))
+            return false;
+        DependencyMask seen;
+        for (std::uint64_t offset = 1; offset <= distance; ++offset) {
+            const auto sequence = observed + offset;
+            const auto record = changes_[sequence % journal_size].load(std::memory_order_acquire);
+            if ((record & ~std::uint64_t { bucket_count - 1 }) !=
+                    (sequence << bucket_bits))
+                return false;
+            const auto changed = static_cast<std::uint16_t>(record & (bucket_count - 1));
+            if (!seen.test(changed)) {
+                seen.set(changed);
+                buckets[count++] = changed;
+            }
+        }
+        return true;
+    }
+
     static void add_dependency(DependencyMask& mask, std::uint32_t object)
     {
         mask.set(bucket(object));
@@ -209,11 +238,9 @@ public:
         if (current < observed ||
             topology_.load(std::memory_order_acquire) > observed)
             return true;
-        if (dependencies.none())
-            return false;
         const auto distance = current - observed;
         if (distance > std::min(journal_size, maximum_changes))
-            return true;
+            return !dependencies.none();
         constexpr auto bucket_mask = bucket_count - 1U;
         for (std::uint64_t offset = 1; offset <= distance; ++offset) {
             const auto sequence = observed + offset;
@@ -231,6 +258,7 @@ private:
     static constexpr unsigned bucket_bits = 10;
     static constexpr std::size_t journal_size = 256;
 
+public:
     [[nodiscard]] static constexpr std::size_t bucket(std::uint32_t object)
     {
         // Object identifiers normally advance by 0x100. Fold the upper bits
@@ -238,6 +266,7 @@ private:
         return (object ^ (object >> 8U) ^ (object >> 18U)) & (bucket_count - 1U);
     }
 
+private:
     std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
         subscribers_;
     std::atomic_uint64_t global_ { 1 };

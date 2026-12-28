@@ -395,17 +395,20 @@ namespace {
 
 } // namespace
 
-bool matches_service(std::span<const std::byte> matching)
+bool matches_service(std::span<const std::byte> matching, bool native_agx)
 {
-    return contains(matching, service_class);
+    return contains(matching, service_class) ||
+           (native_agx && contains(matching, agx_g6430_service_class));
 }
 
-std::uint32_t ensure_service_locked(
-    KernelSharedState& state, std::uint32_t platform_expert_object)
+std::uint32_t ensure_service_locked(KernelSharedState& state,
+    std::uint32_t platform_expert_object, bool native_agx)
 {
+    const auto class_name =
+        native_agx ? agx_g6430_service_class : service_class;
     const auto existing = std::find_if(state.iokit_services.begin(),
-        state.iokit_services.end(), [](const auto& entry) {
-            return entry.second.class_name == service_class;
+        state.iokit_services.end(), [class_name](const auto& entry) {
+            return entry.second.class_name == class_name;
         });
     if (existing != state.iokit_services.end()) {
         existing->second.user_client_kind =
@@ -421,10 +424,26 @@ std::uint32_t ensure_service_locked(
     std::map<std::string, KernelSharedState::IOKitRegistryProperty> properties;
     properties.emplace(
         "IOGLESBundleName", string_property(state.graphics_driver_bundle));
+    std::vector<std::string> conforms_to { "IOService" };
+    if (native_agx) {
+        // N51 prelinked AGX personality, IOMatchCategory IOAcceleratorES.
+        // The bundle and this service class select the stock device driver.
+        conforms_to.emplace_back(service_class);
+        properties.emplace(
+            "CFBundleIdentifier", string_property("com.apple.AGX"));
+        properties.emplace("IOClass", string_property(class_name));
+        properties.emplace("IOMatchCategory", string_property(service_class));
+        properties.emplace(
+            "AcceleratorKitPluginName", string_property("AGXAcceleratorKit"));
+        properties.emplace(
+            "IOProviderClass", string_property("AppleARMIODevice"));
+        properties.emplace("IONameMatch", string_property("sgx,s5l8960x"));
+        properties.emplace("IOSourceVersion", string_property("27.10"));
+    }
     state.iokit_services.emplace(object,
-        KernelSharedState::IOKitService { std::string { service_class },
-            { "IOService" }, std::move(properties),
-            "IOService:/IOPlatformExpertDevice/IOAcceleratorES",
+        KernelSharedState::IOKitService { std::string { class_name },
+            std::move(conforms_to), std::move(properties),
+            "IOService:/IOPlatformExpertDevice/" + std::string { class_name },
             platform_expert_object,
             KernelSharedState::IOKitUserClientKind::GraphicsAccelerator });
     return object;

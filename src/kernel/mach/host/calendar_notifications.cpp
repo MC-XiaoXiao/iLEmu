@@ -4,7 +4,10 @@
 
 #include "calendar_notifications.hpp"
 
+#include "../transport/kernel_reply.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
+#include "mach/mach_host_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 
 namespace ilemu::host_mig {
@@ -16,13 +19,61 @@ std::uint32_t CalendarNotifications::register_locked(KernelSharedState& state,
         return darwin::mach::invalid_argument;
     const auto object = mach_support::resolve_receive_object(
         state, process_id, name);
-    if (!object || !state.mach_port_objects.contains(*object))
+    if (!object)
         return darwin::mach::invalid_capability;
-    if (state.host_calendar_notifications.contains(*object))
+    const auto result = register_object_locked(state, *object, type);
+    if (result == darwin::mach::success)
+        state.mach_port_objects.make_send_once(*object);
+    return result;
+}
+
+std::uint32_t CalendarNotifications::register_object_locked(
+    KernelSharedState& state, std::uint32_t object, std::uint32_t type)
+{
+    const auto port = state.mach_port_objects.lookup(object);
+    if (!port)
+        return darwin::mach::invalid_capability;
+    if (type > calendar_set)
+        return darwin::mach::invalid_argument;
+    if (port->kernel_owned ||
+        !state.host_calendar_notifications.emplace(object, type).second)
         return darwin::mach::failure;
-    state.mach_port_objects.make_send_once(*object);
-    state.host_calendar_notifications.emplace(*object, type);
     return darwin::mach::success;
+}
+
+std::optional<std::uint32_t> CalendarNotifications::dispatch_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace darwin::mig_wire;
+    using mach_support::read_little_word;
+    using namespace xnu::mig::mach_host;
+    constexpr auto identifier = id(Routine::host_request_notification);
+    constexpr auto name = host_request_notification_arguments[2].request_offset;
+    constexpr auto flavor = host_request_notification_arguments[1].request_offset;
+    const auto reply = [&](std::uint32_t result) {
+        const std::array<std::uint32_t, 3> words { 0U, 1U, result };
+        return mach_ipc::enqueue_kernel_reply_locked(
+            state, request, identifier, words);
+    };
+    if (request.destination != mach_task_identity::initial_host_self_name)
+        return reply(darwin::mach::invalid_argument);
+    if (request.bytes.size() != flavor + 4U ||
+        (read_little_word(request.bytes, 0U) & message_complex_bit) == 0U ||
+        read_little_word(request.bytes, 24U) != 1U ||
+        read_little_word(request.bytes, name + 8U) !=
+            (disposition_make_send_once << 16U))
+        return reply(darwin::mig::bad_arguments);
+    if (request.port_transfers.size() != 1U ||
+        request.port_transfers.front().right != xnu::ipc::Right::SendOnce)
+        return reply(darwin::mach::invalid_capability);
+    const auto result = register_object_locked(state,
+        request.port_transfers.front().object,
+        read_little_word(request.bytes, flavor));
+    if (result == darwin::mach::success) {
+        // Registration now holds the token made by Mach message copyin.
+        request.port_transfers.clear();
+    }
+    return reply(result);
 }
 
 void CalendarNotifications::clock_set_locked(KernelSharedState& state)

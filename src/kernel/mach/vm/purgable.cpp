@@ -10,6 +10,7 @@
 
 #include "kernel/kernel.hpp"
 
+#include "foundation/vm_purgable.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "mach/vm_map_mig_ids.hpp"
 
@@ -30,11 +31,6 @@ namespace {
     constexpr std::uint32_t request_size = 44U;
     constexpr std::uint32_t reply_size = 40U;
     constexpr std::uint32_t kern_invalid_argument = 4U;
-
-    constexpr std::uint32_t vm_purgable_set_state = 0U;
-    constexpr std::uint32_t vm_purgable_get_state = 1U;
-    constexpr std::uint32_t vm_purgable_nonvolatile = 0U;
-    constexpr std::uint32_t vm_purgable_empty = 2U;
 
     constexpr std::uint32_t page_base(std::uint32_t address)
     {
@@ -89,17 +85,17 @@ bool CompatibilityKernel::dispatch_mach_vm_purgable_message(
         result = kern_invalid_argument;
     } else if (!memory_.mapped(*address)) {
         result = kern_invalid_address;
-    } else if (*control == vm_purgable_get_state) {
+    } else if (*control == vm_purgable::get_state) {
         const auto state = vm_purgable_states_.find(page_base(*address));
         output_state = state == vm_purgable_states_.end()
-                           ? vm_purgable_nonvolatile
+                           ? vm_purgable::nonvolatile
                            : state->second;
-    } else if (*control == vm_purgable_set_state &&
-               *input_state <= vm_purgable_empty) {
+    } else if (*control == vm_purgable::set_state &&
+               *input_state <= vm_purgable::empty) {
         const auto key = page_base(*address);
         const auto previous = vm_purgable_states_.find(key);
         output_state = previous == vm_purgable_states_.end()
-                           ? vm_purgable_nonvolatile
+                           ? vm_purgable::nonvolatile
                            : previous->second;
         vm_purgable_states_[key] = *input_state;
     } else {

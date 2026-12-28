@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Define ARM32 socket message, iovec and ancillary-data layouts.
+// Define Darwin socket message, iovec and ancillary-data layouts.
 //
 // Apple public ABI/behavior references (guest profiles may differ):
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/sys/socket.h
@@ -39,6 +39,24 @@ namespace ilemu::darwin::socket {
         inline constexpr std::uint32_t size = 8;
     } // namespace arm32_iovec
 
+    namespace arm64_message {
+        inline constexpr std::uint32_t name_offset = 0;
+        inline constexpr std::uint32_t name_length_offset = 8;
+        inline constexpr std::uint32_t iov_offset = 16;
+        inline constexpr std::uint32_t iov_count_offset = 24;
+        inline constexpr std::uint32_t control_offset = 32;
+        inline constexpr std::uint32_t control_length_offset = 40;
+        inline constexpr std::uint32_t flags_offset = 44;
+        inline constexpr std::uint32_t size = 48;
+    } // namespace arm64_message
+
+    namespace arm64_iovec {
+        inline constexpr std::uint32_t base_offset = 0;
+        inline constexpr std::uint32_t length_offset = 8;
+        inline constexpr std::uint32_t size = 16;
+    } // namespace arm64_iovec
+
+    inline constexpr std::uint32_t message_peek = 0x02;
     inline constexpr std::uint32_t message_control_truncated = 0x20;
     inline constexpr std::uint32_t message_dont_wait = 0x80;
 

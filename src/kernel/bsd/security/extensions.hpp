@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "arm64_file_extension_issuer.hpp"
 #include "sandbox.hpp"
 #include <compare>
 #include <cstdint>
@@ -21,6 +22,8 @@ public:
         std::uint32_t operation, std::uint32_t argument);
     void fork_process(std::uint32_t parent, std::uint32_t child);
     void exit_process(std::uint32_t pid);
+    // Shares the lifetime of this guest kernel, independent of legacy grants.
+    std::unique_ptr<Arm64FileExtensionIssuer> arm64_file_issuer;
 
 private:
     struct Grant {

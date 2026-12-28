@@ -277,7 +277,7 @@ namespace {
     std::size_t thumb_patch_size(const MachOImage& image, std::uint32_t address,
         ArmArchitectureVersion architecture)
     {
-        if (architecture != ArmArchitectureVersion::Armv7)
+        if (architecture == ArmArchitectureVersion::Armv6K)
             return sizeof(std::uint16_t);
         const auto instruction = image.read_vm_u16(address & ~1U);
         return instruction && thumb_instruction_is_32_bit(*instruction)

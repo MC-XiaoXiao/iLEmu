@@ -13,6 +13,7 @@
 #include "execution/native_dispatch.hpp"
 #include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "foundation/host_file_mapping.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "bsd/security/extensions.hpp"
@@ -39,11 +40,11 @@
 #include "network/darwin_route_socket.hpp"
 #include "network/dns_configuration_hle.hpp"
 #include "kernel/graphics_services_input.hpp"
-#include "device_state/graphics_services_capabilities.hpp"
 #include "kernel/graphics_services_input_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_bsd_interval_timer.hpp"
 #include "kernel/kernel_clock.hpp"
+#include "kernel/kernel_display_configuration.hpp"
 #include "kernel/kernel_iokit.hpp"
 #include "kernel/kernel_iokit_audio.hpp"
 #include "kernel/kernel_iokit_camera.hpp"
@@ -53,6 +54,7 @@
 #include "kernel/kernel_network.hpp"
 #include "storage/lockdown_hle.hpp"
 #include "kernel/mach_clock_abi.hpp"
+#include "kernel/mach_timer.hpp"
 #include "mach/mach_host_mig_ids.hpp"
 #include "mach/mach_port_mig_ids.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
@@ -400,6 +402,8 @@ namespace {
             return OpenGlesGuestCapabilitySet::Sgx535;
         case GraphicsAcceleratorKind::Sgx543:
             return OpenGlesGuestCapabilitySet::Sgx543;
+        case GraphicsAcceleratorKind::PowerVrG6430:
+            return OpenGlesGuestCapabilitySet::PowerVrG6430;
         }
         return OpenGlesGuestCapabilitySet::MbxLiteLegacy;
     }
@@ -556,7 +560,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     shared_state_->note_local_device_timer_transition();
     if (!parent) {
         auto resolved = std::move(*configuration);
-        shared_state_->display_console.configure(resolved.version);
+        configure_kernel_display(*shared_state_, rootfs_, device_model_);
         shared_state_->darwin_kernel_identity = std::move(resolved.identity);
         configure_darwin_notify_state();
         shared_state_->device_product_type =
@@ -569,10 +573,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             device_model_.identity.model_number;
         shared_state_->device_product_id = device_model_.identity.product_id;
         shared_state_->device_ram_bytes = device_model_.memory.ram_bytes;
-        shared_state_->graphics_services_capability_memory =
-            make_graphics_services_capability_memory(rootfs_, device_model_);
-        shared_state_->device_cpu_type = arm_mach_cpu_type;
-        shared_state_->graphics_accelerator = device_model_.screen.accelerator;
+        shared_state_->device_cpu_type = mach_cpu_type_for_architecture(
+            arm_architecture_for_model(device_model_.processor.model));
         shared_state_->audio_hardware_profile = device_model_.audio;
         shared_state_->graphics_driver_bundle =
             device_model_.screen.resolve_driver_bundle(rootfs_);
@@ -593,30 +595,12 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             device_model_.keybag.virtual_effaceable_storage_blob;
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_model_.processor.model);
-        const auto virtual_baseband =
-            device_model_.baseband.transport == BasebandTransport::Virtual;
-        const auto offline_baseband =
-            device_model_.baseband.transport == BasebandTransport::Offline;
-        const auto baseband_device_available =
-            virtual_baseband || device_model_.baseband.device_available;
         // Keep the registry/CoreTelephony surface present in Offline mode so
         // stock clients can settle on the normal Offline state. Offline still
         // exposes a fixed mux control endpoint for the daemon's setup ABI, but
         // it only records logical channels; it has no modem input and no
         // host-bound output.
-        shared_state_->baseband_device_state.set_available(
-            baseband_device_available);
-        shared_state_->baseband_device_state.set_transmit_queue_writable(
-            baseband_device_available);
-        shared_state_->baseband_device_state.set_dynamic_channels_available(
-            virtual_baseband ||
-            (offline_baseband && baseband_device_available));
-        shared_state_->baseband_device_state.set_mux_channel_capacity(
-            offline_baseband && baseband_device_available
-                ? bsd::baseband_device::offline_mux_channel_capacity
-                : 0U);
-        shared_state_->baseband_device_state.set_offline_control_enabled(
-            offline_baseband);
+        shared_state_->baseband_device_state.configure(device_model_.baseband);
         shared_state_->mounts.clear();
         // fstab describes available volumes, not already mounted filesystems.
         // The kernel boots from root; userland checks and mounts data
@@ -801,38 +785,32 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 "failed to initialize root Mach task identity"
             };
         }
-        shared_state_->processes[process_.pid] =
-            KernelSharedState::ProcessRecord {
-                .parent_pid = process_.parent_pid,
-                .membership = process_.membership,
-                .uid = process_.uid,
-                .effective_uid = process_.effective_uid,
-                .gid = process_.gid,
-                .effective_gid = process_.effective_gid,
-                .groups = process_.groups,
-                .persona = process_.persona,
-                .nice_value = process_.nice_value,
-                .exit_status = process_.exit_status,
-                .termination_signal = process_.termination_signal,
-                .exited = process_.exited,
-                .child_wait_status = { },
-                .command = "launchd",
-                .executable_path = "/sbin/launchd",
-                .arguments = { "/sbin/launchd" },
-                .environment = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
-                    "SHELL=/bin/sh" },
-                .code_signature_entitlements = { },
-                .code_signing_identity = { },
-                .core_animation_remote_abi = { },
-                .application_display = { },
-                .children_resource_usage = { },
-                .exit_resource_usage = { },
-                .memory_status = darwin::memorystatus::initial_state(shared_state_->darwin_version),
-                .syscall_counters = task_syscalls_,
-                .vm_events = task_vm_events_,
-                .execution_policy = process_.execution_policy,
-            };
+        KernelSharedState::ProcessRecord record { };
+        record.parent_pid = process_.parent_pid;
+        record.membership = process_.membership;
+        record.uid = process_.uid;
+        record.effective_uid = process_.effective_uid;
+        record.gid = process_.gid;
+        record.effective_gid = process_.effective_gid;
+        record.groups = process_.groups;
+        record.persona = process_.persona;
+        record.nice_value = process_.nice_value;
+        record.exit_status = process_.exit_status;
+        record.termination_signal = process_.termination_signal;
+        record.exited = process_.exited;
+        record.command = "launchd";
+        record.executable_path = "/sbin/launchd";
+        record.arguments = { "/sbin/launchd" };
+        record.environment = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME=/var/root", "SHELL=/bin/sh" };
+        record.execution_policy = process_.execution_policy;
         process_.execution_policy->importance()->set_donor(true);
+        record.memory_status =
+            darwin::memorystatus::initial_state(shared_state_->darwin_version);
+        record.syscall_counters = task_syscalls_;
+        record.vm_events = task_vm_events_;
+        shared_state_->processes.insert_or_assign(
+            process_.pid, std::move(record));
     }
     memory_.set_task_vm_events(task_vm_events_);
     install_commpage();
@@ -1806,6 +1784,7 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         ++events.exec_generation;
         if (events.exec_generation == 0U)
             events.exec_generation = 1U;
+        shared_state_->note_process_kevent_change_locked();
     }
     if (poll_gate_.attached())
         shared_state_->note_process_event_transition();
@@ -4990,34 +4969,7 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
     if (const auto shared_deadline = shared_timer_deadline_snapshot().deadline;
         shared_deadline && *shared_deadline <= deadline) {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        auto due_ports = shared_state_->mach_timer_deadlines.keys_due(deadline);
-        std::sort(due_ports.begin(), due_ports.end());
-        for (const auto port : due_ports) {
-            auto& timer = shared_state_->mach_timers.at(port);
-            KernelSharedState::MachMessage message;
-            message.bytes.resize(48);
-            const auto put32 = [&](std::size_t offset, std::uint32_t value) {
-                for (std::size_t byte = 0; byte < sizeof(value); ++byte) {
-                    message.bytes[offset + byte] =
-                        static_cast<std::byte>(value >> (byte * 8U));
-                }
-            };
-            put32(0, 19); // MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0)
-            put32(4, static_cast<std::uint32_t>(message.bytes.size()));
-            put32(8, port);
-            put32(12, 0);
-            put32(16, 0);
-            put32(20, 0);
-            message.destination = port;
-            shared_state_->enqueue_mach_message_locked(
-                port, std::move(message));
-            timer.deadline.reset();
-            shared_state_->mach_timer_deadlines.erase(port);
-            output_.write(
-                "[timer] expired port=" + std::to_string(port) + "\n");
-        }
-        if (!due_ports.empty())
-            shared_state_->note_kernel_event_transition();
+        mach_timer::deliver_due_locked(*shared_state_, deadline, output_);
         deliver_due_clock_alarms_locked(*shared_state_, deadline);
         kernel_iokit::display::deliver_due_vsync_locked(
             *shared_state_, deadline, shared_state_->iokit_display_vsync_deadlines.empty() ||
@@ -5984,47 +5936,7 @@ bool CompatibilityKernel::write_guest_statfs(
 bool CompatibilityKernel::write_guest_statfs64(
     std::uint32_t address, const hfs::VolumeMetadata& volume)
 {
-    // Darwin 9's 32-bit statfs64 ABI.  See xnu bsd/sys/mount.h:
-    // two 32-bit sizes, five 64-bit counters, fsid_t, owner/type/flags/subtype,
-    // then fixed-size type and path strings.
-    std::array<std::byte, 2168> bytes { };
-    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
-        for (std::size_t index = 0; index < 4; ++index) {
-            bytes[offset + index] =
-                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
-        }
-    };
-    const auto put64 = [&](std::size_t offset, std::uint64_t value) {
-        for (std::size_t index = 0; index < 8; ++index) {
-            bytes[offset + index] =
-                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
-        }
-    };
-    const auto put_string = [&](std::size_t offset, std::size_t capacity,
-                                std::string_view value) {
-        const auto count = std::min(capacity - 1, value.size());
-        for (std::size_t index = 0; index < count; ++index) {
-            bytes[offset + index] = static_cast<std::byte>(value[index]);
-        }
-    };
-
-    put32(0, volume.block_size);
-    put32(4, volume.io_block_size);
-    put64(8, volume.total_blocks);
-    put64(16, volume.free_blocks);
-    put64(24, volume.free_blocks);
-    put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
-    put64(40, 0xffff'ffffULL - volume.next_catalog_id);
-    put32(48, volume.device_number); // fsid[0]
-    put32(52, volume.filesystem_type); // fsid[1]
-    put32(56, 0); // owner
-    put32(60, volume.filesystem_type);
-    put32(64, volume.mount_flags);
-    put32(68, 0); // f_fssubtype
-    put_string(72, 16, "hfs");
-    put_string(88, 1024, volume.mount_point);
-    put_string(1112, 1024, volume.mounted_device);
-    return memory_.copy_in(address, bytes);
+    return memory_.copy_in(address, hfs::pack_statfs64(volume));
 }
 
 std::filesystem::path CompatibilityKernel::resolve_guest_path(

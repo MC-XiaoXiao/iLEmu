@@ -152,10 +152,17 @@ Lifecycle::Result Lifecycle::evaluate_locked(KernelSharedState& state,
         // ipc_object_rename allocates the destination before looking up old.
         if (state.mach_namespaces.contains(task, value))
             return { darwin::mach::name_exists };
-        if (!state.mach_namespaces.contains(task, name))
+        const auto entry = state.mach_namespaces.lookup(task, name);
+        if (!entry)
             return { darwin::mach::invalid_name };
         if (!state.mach_namespaces.rename(task, name, value))
             return { darwin::mach::resource_shortage };
+        constexpr auto receive_rights = xnu::ipc::type_mask(xnu::ipc::Right::Receive) |
+            xnu::ipc::type_mask(xnu::ipc::Right::PortSet);
+        // A rename can invalidate a receive name or change visibility and
+        // identity of an already posted port-set member.
+        if ((entry->type & receive_rights) != 0)
+            state.note_mach_queue_topology_change_locked();
         auto notification =
             state.mach_dead_name_notifications.extract({ task, name });
         if (!notification.empty()) {

@@ -64,6 +64,16 @@ public:
             threads_[processor] = { };
         }
     }
+    void disable_thread_signals(std::size_t processor)
+    {
+        if (processor < threads_.size())
+            threads_[processor].signals_disabled = true;
+    }
+    [[nodiscard]] bool thread_signals_enabled(std::size_t processor) const
+    {
+        return processor < threads_.size() && threads_[processor].active &&
+               !threads_[processor].signals_disabled;
+    }
     void reset(std::size_t processor, std::uint32_t value)
     {
         threads_.clear();
@@ -257,6 +267,7 @@ private:
         std::uint32_t pending { };
         std::uint64_t order { };
         std::uint32_t wait_mask { };
+        bool signals_disabled { };
     };
     std::vector<Thread> threads_ { Thread { 0, std::nullopt, true, 0, 1 } };
 };

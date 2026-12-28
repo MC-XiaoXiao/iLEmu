@@ -14,7 +14,8 @@ namespace ilemu::host_mig {
 // One evaluator for both transport paths and both statistics word layouts.
 class Statistics {
 public:
-    static InformationResult evaluate(AddressSpace& memory,
+    template<typename Memory>
+    static InformationResult evaluate(Memory& memory,
         const KernelSharedState& state, std::uint32_t flavor,
         std::uint32_t requested_count, bool wide)
     {
@@ -69,12 +70,13 @@ public:
         }
     }
 private:
-    static void resident_counts(AddressSpace& memory, const KernelSharedState& state,
+    template<typename Memory>
+    static void resident_counts(Memory& memory, const KernelSharedState& state,
         std::span<std::uint32_t> info)
     {
         const auto total_pages = std::min<std::uint64_t>(
-            state.device_ram_bytes / AddressSpace::page_size +
-                (state.device_ram_bytes % AddressSpace::page_size != 0),
+            state.device_ram_bytes / Memory::page_size +
+                (state.device_ram_bytes % Memory::page_size != 0),
             std::numeric_limits<std::uint32_t>::max());
         const auto resident_pages = std::min<std::uint64_t>(
             memory.resident_page_count(), total_pages);

@@ -211,6 +211,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 queue->ancillary.push_back(KernelSharedState::SocketAncillaryRecord {
                         ancillary_offset, std::move(transfers) });
             }
+            ++endpoint->second.description->lifetime->readiness_generation;
+            shared_state_->note_io_event_transition();
         }
         output_.write("[network] sendmsg pid=" +
                       std::to_string(process_.pid) + " fd=" +
@@ -711,6 +713,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         listener->pending_endpoints.push_back({ std::move(endpoints.second),
             listener->options->accepted_snapshot(
                 shared_state_->darwin_version) });
+        ++listener->connection_generation;
+        ++*listener->readiness_generation;
         shared_state_->note_io_object_transition(listener->options->unix_io_object_id);
         if (poll_gate_.attached()) {
             // Replace the unconnected socket subscription with the new pair.
@@ -1389,6 +1393,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
+            ++endpoint->second.description->lifetime->readiness_generation;
             shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;

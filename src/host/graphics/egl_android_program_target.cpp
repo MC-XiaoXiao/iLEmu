@@ -74,11 +74,11 @@ bool EglAndroidProgramTarget::supported(EGLDisplay display)
              " EGL_KHR_image_base ", " EGL_KHR_wait_sync " })
         if (egl_extensions.find(extension) == std::string::npos)
             return false;
-    for (const auto* name : { "eglGetNativeClientBufferANDROID", "eglCreateImageKHR",
-             "eglDestroyImageKHR", "glEGLImageTargetTexture2DOES", "eglCreateSyncKHR",
-             "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID" })
-        if (!eglGetProcAddress(name))
-            return false;
+    const auto& fn = procs();
+    if (!fn.get_client_buffer || !fn.create_image || !fn.destroy_image ||
+        !fn.image_target_2d || !fn.create_sync || !fn.destroy_sync ||
+        !fn.wait_sync || !fn.dup_fence)
+        return false;
     if (gl_extensions.find(" GL_OES_EGL_image ") == std::string::npos)
         return false;
     if (egl_extensions.find(" EGL_ANDROID_native_fence_sync ") != std::string::npos)

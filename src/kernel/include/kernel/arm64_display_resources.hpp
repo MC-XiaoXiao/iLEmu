@@ -1,0 +1,181 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include "graphics/display.hpp"
+#include "graphics/framebuffer_composition.hpp"
+#include "graphics/surface_store.hpp"
+#include "kernel/kernel_iokit_display.hpp"
+#include <atomic>
+#include <array>
+#include <list>
+#include <map>
+#include <optional>
+
+namespace ilemu::xnu::ipc {
+enum class Right : std::uint32_t;
+}
+
+namespace ilemu {
+
+class AddressSpace64;
+
+// The LCD and IOSurface registry are shared by the session. Each client
+// maps the same backing pages at an address in its own task.
+class Arm64DisplayResources {
+public:
+    enum class SwapWaitKind : std::uint32_t { Retirement = 0, Submission = 1, Drain = 2 };
+    struct SwapWait {
+        std::uint32_t connection;
+        std::uint32_t token;
+        SwapWaitKind kind;
+        std::optional<std::uint64_t> deadline;
+        std::uint32_t reply_object;
+        xnu::ipc::Right reply_right;
+    };
+
+    // Mach reply capabilities and deadlines are protected by mach_mutex.
+    struct SwapWaits {
+        std::list<SwapWait> pending;
+        std::optional<std::uint64_t> earliest;
+    };
+
+    explicit Arm64DisplayResources(DisplayGeometry geometry);
+
+    [[nodiscard]] DisplayState& display() noexcept { return display_; }
+    [[nodiscard]] const SurfaceStore& surface_store() const noexcept { return surfaces_; }
+    [[nodiscard]] bool allocate_default_surface();
+    [[nodiscard]] std::uint32_t next_swap_token() noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> current_swap_token() const noexcept
+    {
+        return current_swap_token_;
+    }
+    void set_powered_on(bool powered_on);
+    [[nodiscard]] SwapWaits& swap_waits() noexcept { return swap_waits_; }
+    [[nodiscard]] std::shared_ptr<SurfaceTransportLease> export_surface(
+        std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
+        std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] bool uses_tiled_gpu_view(
+        const SurfaceStore::SharedPages& pages) const;
+    [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
+        std::uint32_t pid, std::uint32_t id,
+        std::span<const std::uint32_t> pixels);
+    [[nodiscard]] std::shared_ptr<std::atomic<std::uint32_t>> deferred_surface_seed(
+        const SurfaceStore::SharedPages&) const;
+    [[nodiscard]] bool fill_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+        std::uint32_t argb, const HostRectangle& area,
+        std::optional<std::uint64_t>* published_generation = nullptr);
+    [[nodiscard]] bool write_retained_surface_argb(
+        const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area);
+    [[nodiscard]] bool write_retained_surface_argb(
+        const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations);
+    [[nodiscard]] bool write_retained_surface_argb(
+        const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+        std::optional<std::uint64_t>* published_generation = nullptr);
+    [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+        std::uint32_t id, std::uint32_t output_capacity);
+    [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+        std::uint32_t selector, std::span<const std::uint64_t> scalars,
+        std::span<const std::byte> input, std::uint32_t scalar_output_capacity,
+        std::uint32_t output_capacity);
+    [[nodiscard]] std::uint32_t submit_swap(
+        std::uint32_t pid, std::uint32_t connection, std::span<const std::byte> packet,
+        std::uint32_t signaled_layers);
+    [[nodiscard]] std::optional<std::uint32_t> signal_queued_swap(
+        std::uint32_t token, std::uint32_t layer);
+    [[nodiscard]] bool has_queued_swap(std::optional<std::uint32_t> token) const;
+    void cancel_queued_swaps(std::uint32_t connection);
+    [[nodiscard]] bool cancel_queued_swap(std::uint32_t token, std::uint32_t layer);
+    [[nodiscard]] bool has_surface_client(std::uint32_t pid,
+        std::uint32_t connection) const;
+    void close_surface_client(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection);
+    void close_surface_client(
+        AddressSpace64* memory, std::uint32_t pid, std::uint32_t connection);
+    void retire_process(std::uint32_t pid);
+
+private:
+    bool publish_surface_argb(const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+        std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid);
+    enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
+    struct SurfaceState {
+        explicit SurfaceState(bool visible,
+            SurfaceStorage kind = SurfaceStorage::Allocated, bool tiled_view = false)
+            : globally_visible(visible), storage(kind), tiled(tiled_view) {}
+        std::atomic<std::uint32_t> seed {};
+        bool globally_visible;
+        SurfaceStorage storage { SurfaceStorage::Allocated };
+        bool tiled { };
+    };
+
+    struct Mapping {
+        std::uint64_t address;
+        std::uint32_t size;
+        std::uint32_t references;
+        std::shared_ptr<SurfaceTransportLease> lease;
+        std::shared_ptr<SurfaceState> state;
+    };
+    struct Transport {
+        std::shared_ptr<SurfaceTransportLease> pages;
+        std::shared_ptr<SurfaceState> state;
+    };
+    struct SurfaceUse {
+        Transport retained;
+        std::uint32_t count;
+    };
+    struct Layer {
+        std::shared_ptr<const SurfaceStore::SharedPages> surface;
+        FramebufferRectangle source;
+        FramebufferRectangle destination;
+    };
+    struct Swap {
+        std::uint32_t pid;
+        std::uint32_t connection;
+        std::uint32_t token;
+        std::uint32_t enabled;
+        std::uint32_t completed;
+        std::uint32_t background;
+        std::array<Layer, 4> layers;
+    };
+    using Client = std::pair<std::uint32_t, std::uint32_t>;
+
+    kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
+        Client client, std::span<const std::byte> input);
+    kernel_iokit::display::MethodResult wrap_client_image(AddressSpace64& memory,
+        Client client, std::span<const std::byte> input);
+    kernel_iokit::display::MethodResult lookup_surface(AddressSpace64& memory,
+        Client client, std::uint32_t id, bool transferred = false);
+    std::uint32_t change_surface_use(Client client, std::uint32_t id, bool increment);
+    [[nodiscard]] bool may_access_surface(
+        std::uint32_t pid, std::uint32_t id) const;
+    std::uint32_t present_swap(const Swap& swap);
+    std::uint32_t present_ready_swaps();
+
+    DisplayState display_;
+    SurfaceStore surfaces_;
+    std::shared_ptr<SurfaceTransportLease> default_surface_;
+    std::shared_ptr<SurfaceState> default_surface_state_;
+    std::uint32_t next_swap_token_ { 1 };
+    std::optional<std::uint32_t> current_swap_token_;
+    std::map<Client, std::map<std::uint32_t, Mapping>> clients_;
+    std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
+    std::array<Layer, 4> layers_;
+    std::uint32_t background_argb_ { 0xff000000 };
+    SwapWaits swap_waits_;
+    std::map<Client, std::map<std::uint32_t, SurfaceUse>> uses_;
+    std::list<Swap> queued_swaps_;
+};
+
+} // namespace ilemu

@@ -12,8 +12,7 @@
 #include "kernel/kernel.hpp"
 
 #include "kernel/darwin_abi.hpp"
-
-#include "../support.hpp"
+#include "tracing.hpp"
 
 #include <cstdint>
 #include <string>
@@ -50,13 +49,13 @@ bool CompatibilityKernel::dispatch_bsd_debug(Cpu& cpu, std::uint32_t number)
         return true;
     }
 
-    if (number != 180)
+    if (number != darwin::syscall::kdebug_trace)
         return false;
 
     // xnu bsd/kern/kdebug.c returns EINVAL while kernel tracing is
     // disabled.  SpringBoard emits animation signposts through this syscall;
     // the unavailable trace sink must not stop the calling guest thread.
-    bsd_error(cpu, bsd_support::invalid_argument);
+    bsd_error(cpu, bsd::debug::trace_status);
     return true;
 }
 

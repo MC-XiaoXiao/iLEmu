@@ -32,10 +32,16 @@ namespace ilemu {
 namespace {
 
     constexpr std::uint32_t mh_magic = 0xfeedfaceU;
+    constexpr std::uint32_t mh_magic_64 = 0xfeedfacfU;
     constexpr std::uint32_t fat_magic = 0xcafebabeU;
-    constexpr std::uint32_t cpu_type_arm = 12;
+    constexpr std::uint32_t fat_magic_64 = 0xcafebabfU;
+    constexpr auto cpu_type_arm = arm_mach_cpu_type;
+    constexpr auto cpu_type_arm64 = arm64_mach_cpu_type;
+    constexpr std::uint32_t cpu_subtype_arm64_v8 = 1U;
+    constexpr std::uint32_t cpu_subtype_mask = 0x00ffffffU;
     constexpr std::uint32_t cpu_subtype_arm_v6 = 6U;
     constexpr std::uint32_t cpu_subtype_arm_v7 = 9U;
+    constexpr std::uint32_t cpu_subtype_arm_v7s = 11U;
     constexpr std::uint32_t lc_segment = 0x1;
     constexpr std::uint32_t lc_symtab = 0x2;
     constexpr std::uint32_t lc_dysymtab = 0xb;
@@ -49,6 +55,7 @@ namespace {
     constexpr std::uint32_t lc_load_weak_dylib = 0x80000018U;
     constexpr std::uint32_t lc_reexport_dylib = 0x8000001fU;
     constexpr std::uint32_t lc_lazy_load_dylib = 0x20;
+    constexpr std::uint32_t lc_segment_64 = 0x19;
     constexpr std::uint32_t lc_encryption_info = 0x21;
     constexpr std::uint32_t lc_load_upward_dylib = 0x80000023U;
     constexpr std::uint32_t lc_code_signature = 0x1d;
@@ -56,6 +63,7 @@ namespace {
     constexpr std::uint32_t lc_function_starts = 0x26;
     constexpr std::uint32_t lc_main = 0x80000028U;
     constexpr std::uint32_t arm_thread_state = 1;
+    constexpr std::uint32_t arm_thread_state64 = 6;
     constexpr std::uint32_t section_type_mask = 0xff;
     constexpr std::uint32_t s_symbol_stubs = 0x8;
     constexpr std::uint32_t indirect_symbol_local = 0x80000000U;
@@ -97,6 +105,92 @@ namespace {
                (std::to_integer<std::uint32_t>(bytes[offset + 1U]) << 16U) |
                (std::to_integer<std::uint32_t>(bytes[offset + 2U]) << 8U) |
                std::to_integer<std::uint32_t>(bytes[offset + 3U]);
+    }
+
+    std::uint64_t read_fat_slice_field(std::span<const std::byte> bytes,
+        std::size_t offset, bool wide)
+    {
+        const auto high_or_value = read_be_u32(bytes, offset).value();
+        if (!wide)
+            return high_or_value;
+        return (static_cast<std::uint64_t>(high_or_value) << 32U) |
+            read_be_u32(bytes, offset + 4U).value();
+    }
+
+    bool supported_arm64_subtype(std::uint32_t subtype)
+    {
+        return (subtype & cpu_subtype_mask) <= cpu_subtype_arm64_v8;
+    }
+
+    enum class FatGrade { Unsupported, Generic, Compatible, Preferred };
+
+    FatGrade grade_arm32_fat_subtype(
+        ArmArchitectureVersion architecture, std::uint32_t subtype)
+    {
+        switch (architecture) {
+        case ArmArchitectureVersion::Armv8:
+            subtype &= cpu_subtype_mask;
+            if (subtype == cpu_subtype_arm_v7s)
+                return FatGrade::Preferred;
+            if (subtype == cpu_subtype_arm_v7)
+                return FatGrade::Compatible;
+            break;
+        case ArmArchitectureVersion::Armv7:
+            subtype &= 0xffU;
+            if (subtype == cpu_subtype_arm_v7)
+                return FatGrade::Preferred;
+            if (subtype == cpu_subtype_arm_v6)
+                return FatGrade::Compatible;
+            break;
+        case ArmArchitectureVersion::Armv6K:
+            subtype &= 0xffU;
+            if (subtype == cpu_subtype_arm_v6)
+                return FatGrade::Preferred;
+            break;
+        }
+        return subtype == 0 ? FatGrade::Generic : FatGrade::Unsupported;
+    }
+
+    std::pair<std::size_t, std::size_t> arm64_fat_slice(
+        std::span<const std::byte> container, bool wide)
+    {
+        constexpr std::size_t fat_header_size = 8U;
+        const auto architecture_count = read_be_u32(container, 4U);
+        const auto record_size = wide ? 32U : 20U;
+        if (!architecture_count ||
+            *architecture_count >
+                (container.size() - fat_header_size) / record_size) {
+            throw std::runtime_error { "truncated FAT Mach-O header" };
+        }
+
+        std::optional<std::pair<std::size_t, std::size_t>> compatible;
+        for (std::size_t index = 0; index < *architecture_count; ++index) {
+            const auto record = fat_header_size + index * record_size;
+            if (read_be_u32(container, record) != cpu_type_arm64)
+                continue;
+            const auto subtype = read_be_u32(container, record + 4U).value();
+            if (!supported_arm64_subtype(subtype))
+                continue;
+            const auto offset =
+                read_fat_slice_field(container, record + 8U, wide);
+            const auto size =
+                read_fat_slice_field(container, record + (wide ? 16U : 12U),
+                    wide);
+            if (offset > container.size() || size > container.size() - offset)
+                continue;
+            const std::pair slice { static_cast<std::size_t>(offset),
+                static_cast<std::size_t>(size) };
+            if ((subtype & cpu_subtype_mask) == cpu_subtype_arm64_v8)
+                return slice;
+            if (!compatible)
+                compatible = slice;
+        }
+        if (!compatible) {
+            throw std::runtime_error {
+                "FAT Mach-O has no compatible ARM64 slice"
+            };
+        }
+        return *compatible;
     }
 
     std::vector<std::byte> extract_code_signature_entitlements(
@@ -168,9 +262,11 @@ namespace {
         return std::nullopt;
     }
 
-    std::optional<std::uint32_t> vm_address_for_file_offset(
-        std::span<const MachSegment> segments, std::uint64_t file_offset)
+    template <typename Segment>
+    std::optional<decltype(Segment::vm_address)> vm_address_for_file_offset(
+        const std::vector<Segment>& segments, std::uint64_t file_offset)
     {
+        using Address = decltype(Segment::vm_address);
         for (const auto& segment : segments) {
             const auto segment_file_offset =
                 static_cast<std::uint64_t>(segment.file_offset);
@@ -180,12 +276,11 @@ namespace {
                 file_offset - segment_file_offset >= segment_file_size) {
                 continue;
             }
-            const auto address =
-                static_cast<std::uint64_t>(segment.vm_address) +
-                file_offset - segment_file_offset;
-            if (address > std::numeric_limits<std::uint32_t>::max())
+            const auto delta = file_offset - segment_file_offset;
+            if (delta > std::numeric_limits<Address>::max() -
+                            segment.vm_address)
                 return std::nullopt;
-            return static_cast<std::uint32_t>(address);
+            return static_cast<Address>(segment.vm_address + delta);
         }
         return std::nullopt;
     }
@@ -270,10 +365,11 @@ namespace {
         };
     }
 
-    MachSymbol read_symbol(std::span<const std::byte> entry,
+    template <typename Symbol = MachSymbol>
+    Symbol read_symbol(std::span<const std::byte> entry,
         std::span<const std::byte> strings)
     {
-        MachSymbol result;
+        Symbol result;
         const auto name_offset = read_u32(entry, 0U);
         if (name_offset != 0U)
             result.name = table_string(strings, 0U,
@@ -283,7 +379,10 @@ namespace {
         result.description = static_cast<std::uint16_t>(
             std::to_integer<std::uint16_t>(entry[6]) |
             (std::to_integer<std::uint16_t>(entry[7]) << 8U));
-        result.value = read_u32(entry, 8U);
+        if constexpr (sizeof(result.value) == sizeof(std::uint64_t))
+            result.value = read_u64(entry, 8U);
+        else
+            result.value = read_u32(entry, 8U);
         return result;
     }
 
@@ -419,7 +518,432 @@ namespace {
             static_cast<std::int64_t>(file_stat.st_ctim.tv_nsec) };
     }
 
+    constexpr std::uint64_t mapped_snapshot_threshold = 128U * 1024U;
+
+    std::shared_ptr<const std::vector<std::byte>> read_file_snapshot(
+        const std::filesystem::path& path,
+        std::optional<GuestFileGeneration>& generation,
+        std::optional<ContentIdentity> known_identity = std::nullopt,
+        std::uint64_t architecture_key = 0U,
+        ImmutableSnapshotKind snapshot_kind = ImmutableSnapshotKind::RuntimeHot,
+        std::optional<ContentIdentity>* cached_container = nullptr,
+        std::shared_ptr<const ImmutableFileView>* mapped_view = nullptr)
+    {
+        ScopedFileDescriptor input;
+        std::shared_ptr<const std::vector<std::byte>> image_bytes;
+        do {
+            input.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        } while (input.value < 0 && errno == EINTR);
+        if (input.value < 0) {
+            throw std::runtime_error { "cannot open Mach-O: " + path.string() };
+        }
+        struct stat file_stat { };
+        if (::fstat(input.value, &file_stat) != 0 ||
+            !S_ISREG(file_stat.st_mode) || file_stat.st_size < 0 ||
+            static_cast<std::uintmax_t>(file_stat.st_size) >
+                std::numeric_limits<std::size_t>::max()) {
+            throw std::runtime_error { "cannot determine Mach-O size: " +
+                                       path.string() };
+        }
+        generation = file_generation_from_stat(file_stat);
+        if (!known_identity && cached_container) {
+            *cached_container = cached_file_identity(path, *generation);
+            known_identity = *cached_container;
+        }
+        if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold)
+            *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
+        if (known_identity && !(mapped_view && *mapped_view)) {
+            image_bytes = find_immutable_snapshot(*generation,
+                *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
+                architecture_key, snapshot_kind);
+        }
+        if (!image_bytes && !(mapped_view && *mapped_view)) {
+            auto loaded_bytes = std::make_shared<std::vector<std::byte>>(
+                static_cast<std::size_t>(file_stat.st_size));
+            std::size_t received = 0;
+            while (received < loaded_bytes->size()) {
+                const auto remaining = loaded_bytes->size() - received;
+                const auto requested =
+                    std::min<std::size_t>(remaining, 64U * 1024U);
+                ssize_t count = -1;
+                do {
+                    count =
+                        ::pread(input.value, loaded_bytes->data() + received,
+                            requested, static_cast<off_t>(received));
+                } while (count < 0 && errno == EINTR);
+                if (count <= 0) {
+                    throw std::runtime_error { "failed to read Mach-O: " +
+                                               path.string() };
+                }
+                received += static_cast<std::size_t>(count);
+            }
+            image_bytes = std::move(loaded_bytes);
+        }
+        struct stat final_file_stat { };
+        if (::fstat(input.value, &final_file_stat) != 0 ||
+            file_generation_from_stat(final_file_stat) !=
+                *generation) {
+            throw std::runtime_error { "Mach-O changed while reading: " +
+                                       path.string() };
+        }
+        return image_bytes;
+    }
+
+    bool read_architecture_probe(
+        int fd, off_t offset, std::span<std::byte> bytes)
+    {
+        while (!bytes.empty()) {
+            const auto count = ::pread(fd, bytes.data(), bytes.size(), offset);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                return false;
+            offset += count;
+            bytes = bytes.subspan(static_cast<std::size_t>(count));
+        }
+        return true;
+    }
+
+    template <typename Supports>
+    bool probe_macho_architecture(const std::filesystem::path& path,
+        std::uint32_t thin_magic, std::uint32_t cpu_type, bool allow_wide_fat,
+        Supports supports_subtype)
+    {
+        constexpr std::uint64_t fat_header_size = 8U;
+        ScopedFileDescriptor input;
+        do {
+            input.value =
+                ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        } while (input.value < 0 && errno == EINTR);
+        struct stat file_stat { };
+        if (input.value < 0 || ::fstat(input.value, &file_stat) != 0 ||
+            !S_ISREG(file_stat.st_mode) || file_stat.st_size < 12)
+            return false;
+
+        std::array<std::byte, 12> header;
+        if (!read_architecture_probe(input.value, 0, header))
+            return false;
+        if (read_u32(header, 0U) == thin_magic)
+            return read_u32(header, 4U) == cpu_type &&
+                   supports_subtype(read_u32(header, 8U), false);
+
+        const auto magic = read_be_u32(header, 0U);
+        const auto wide_fat = allow_wide_fat && magic == fat_magic_64;
+        if (magic != fat_magic && !wide_fat)
+            return false;
+        const auto count = read_be_u32(header, 4U).value();
+        const auto record_size = wide_fat ? 32U : 20U;
+        if (count >
+            (static_cast<std::uint64_t>(file_stat.st_size) - fat_header_size) /
+                record_size)
+            return false;
+        std::array<std::byte, 8> architecture;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            const auto record =
+                static_cast<off_t>(fat_header_size + index * record_size);
+            if (!read_architecture_probe(input.value, record, architecture))
+                return false;
+            if (read_be_u32(architecture, 0U) == cpu_type &&
+                supports_subtype(read_be_u32(architecture, 4U).value(), true))
+                return true;
+        }
+        return false;
+    }
+
+    MachSegment64 read_segment64(std::span<const std::byte> command,
+        std::size_t file_size, bool cache_image)
+    {
+        constexpr std::size_t header_size = 72U;
+        constexpr std::size_t section_size = 80U;
+        if (command.size() < header_size)
+            throw std::runtime_error { "truncated LC_SEGMENT_64" };
+        MachSegment64 segment;
+        segment.name = fixed_string(command, 8U, 16U);
+        segment.vm_address = read_u64(command, 24U);
+        segment.vm_size = read_u64(command, 32U);
+        segment.file_offset = read_u64(command, 40U);
+        segment.file_size = read_u64(command, 48U);
+        segment.max_protection = read_i32(command, 56U);
+        segment.initial_protection = read_i32(command, 60U);
+        const auto section_count = read_u32(command, 64U);
+        segment.flags = read_u32(command, 68U);
+        if (section_count > (command.size() - header_size) / section_size)
+            throw std::runtime_error { "truncated LC_SEGMENT_64 sections" };
+        if (segment.file_offset > file_size ||
+            segment.file_size > segment.vm_size ||
+            segment.vm_size > std::numeric_limits<std::uint64_t>::max() -
+                                  segment.vm_address) {
+            throw std::runtime_error { "invalid LC_SEGMENT_64 range" };
+        }
+        const auto available = file_size - segment.file_offset;
+        if (segment.file_size > available) {
+            if (!cache_image || segment.name != "__LINKEDIT")
+                throw std::runtime_error { "invalid LC_SEGMENT_64 file range" };
+            // A legacy cache can declare a shared __LINKEDIT VM range that
+            // extends beyond the file. Individual tables still need to fit
+            // in the present bytes.
+            segment.file_size = available;
+        }
+        segment.sections.reserve(section_count);
+        for (std::size_t index = 0; index < section_count; ++index) {
+            const auto raw = command.subspan(
+                header_size + index * section_size, section_size);
+            MachSection64 section;
+            section.name = fixed_string(raw, 0U, 16U);
+            section.segment = fixed_string(raw, 16U, 16U);
+            section.address = read_u64(raw, 32U);
+            section.size = read_u64(raw, 40U);
+            section.file_offset = read_u32(raw, 48U);
+            section.flags = read_u32(raw, 64U);
+            section.reserved1 = read_u32(raw, 68U);
+            section.reserved2 = read_u32(raw, 72U);
+            section.reserved3 = read_u32(raw, 76U);
+            if (section.size > std::numeric_limits<std::uint64_t>::max() -
+                                   section.address)
+                throw std::runtime_error { "invalid section_64 range" };
+            segment.sections.push_back(std::move(section));
+        }
+        return segment;
+    }
+
+    void read_symbols64(std::span<const std::byte> bytes,
+        std::span<const std::byte> command, std::vector<MachSymbol64>& symbols)
+    {
+        constexpr std::size_t record_size = 16U;
+        if (command.size() < 24U)
+            throw std::runtime_error { "truncated LC_SYMTAB" };
+        const auto symbol_offset = read_u32(command, 8U);
+        const auto symbol_count = read_u32(command, 12U);
+        const auto string_offset = read_u32(command, 16U);
+        const auto string_size = read_u32(command, 20U);
+        if (symbol_offset > bytes.size() ||
+            symbol_count > (bytes.size() - symbol_offset) / record_size ||
+            string_offset > bytes.size() ||
+            string_size > bytes.size() - string_offset)
+            throw std::runtime_error { "LC_SYMTAB points outside the Mach-O" };
+        const auto strings = bytes.subspan(string_offset, string_size);
+        symbols.reserve(symbol_count);
+        for (std::size_t index = 0; index < symbol_count; ++index) {
+            const auto record = bytes.subspan(
+                symbol_offset + index * record_size, record_size);
+            symbols.push_back(read_symbol<MachSymbol64>(record, strings));
+        }
+    }
+
+    void read_thread64(std::span<const std::byte> command,
+        std::optional<std::uint64_t>& pc, std::optional<std::uint64_t>& sp)
+    {
+        auto state = command.subspan(8U);
+        while (!state.empty()) {
+            constexpr std::size_t state_header_size = 8U;
+            if (state.size() < state_header_size)
+                throw std::runtime_error { "truncated ARM64 thread command" };
+            const auto flavor = read_u32(state, 0U);
+            const auto count = read_u32(state, 4U);
+            if (count > (state.size() - state_header_size) / 4U)
+                throw std::runtime_error { "truncated ARM64 thread state" };
+            if (flavor == arm_thread_state64) {
+                constexpr std::uint32_t arm_thread_state64_count = 68U;
+                if (count != arm_thread_state64_count)
+                    throw std::runtime_error { "invalid ARM_THREAD_STATE64" };
+                sp = read_u64(state, state_header_size + 31U * 8U);
+                pc = read_u64(state, state_header_size + 32U * 8U);
+            }
+            state = state.subspan(state_header_size +
+                static_cast<std::size_t>(count) * 4U);
+        }
+    }
+
 } // namespace
+
+bool MachOImage64::supports(const std::filesystem::path& path)
+{
+    return probe_macho_architecture(path, mh_magic_64, cpu_type_arm64, true,
+        [](std::uint32_t subtype, bool) {
+            return supported_arm64_subtype(subtype);
+        });
+}
+
+bool MachOImage::supports_arm32(
+    const std::filesystem::path& path, ArmArchitectureVersion architecture)
+{
+    const auto armv8_compatibility =
+        architecture == ArmArchitectureVersion::Armv8;
+    return probe_macho_architecture(path, mh_magic, cpu_type_arm,
+        armv8_compatibility, [&](std::uint32_t subtype, bool fat) {
+            return (!fat && !armv8_compatibility) ||
+                   grade_arm32_fat_subtype(architecture, subtype) !=
+                       FatGrade::Unsupported;
+        });
+}
+
+MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
+{
+    MachOImage64 image;
+    image.path_ = path;
+    std::optional<GuestFileGeneration> generation;
+    image.bytes_ = read_file_snapshot(path, generation);
+    image.slice_size_ = image.bytes_->size();
+    return parse_arm64_image(std::move(image), std::nullopt);
+}
+
+MachOImage64 MachOImage::parse_arm64_cache_image(
+    const std::filesystem::path& path,
+    std::shared_ptr<const ImmutableFileView> cache,
+    std::uint64_t image_header_offset)
+{
+    MachOImage64 image;
+    image.path_ = path;
+    image.immutable_file_view_ = std::move(cache);
+    return parse_arm64_image(std::move(image), image_header_offset);
+}
+
+MachOImage64 MachOImage::parse_arm64_image(
+    MachOImage64 image, std::optional<std::uint64_t> image_header_offset)
+{
+    const auto container = image.bytes();
+    image.slice_size_ = container.size();
+    const auto magic = read_be_u32(container, 0U);
+    if (!image_header_offset && (magic == fat_magic || magic == fat_magic_64)) {
+        image.fat_container_ = true;
+        const auto [offset, size] = arm64_fat_slice(
+            container, magic == fat_magic_64);
+        image.slice_offset_ = offset;
+        image.slice_size_ = size;
+    }
+
+    constexpr std::size_t header_size = 32U;
+    const auto bytes = image.bytes();
+    const auto offset = image_header_offset.value_or(0);
+    if (offset > bytes.size() || bytes.size() - offset < header_size ||
+        read_u32(bytes, offset) != mh_magic_64)
+        throw std::runtime_error { "expected a little-endian 64-bit Mach-O: " +
+                                   image.path_.string() };
+    const auto header = bytes.subspan(static_cast<std::size_t>(offset));
+    image.cpu_type_ = read_u32(header, 4U);
+    image.cpu_subtype_ = read_u32(header, 8U);
+    if (image.cpu_type_ != cpu_type_arm64 ||
+        !supported_arm64_subtype(image.cpu_subtype_))
+        throw std::runtime_error { "unsupported ARM64 Mach-O architecture: " +
+                                   image.path_.string() };
+    image.file_type_ = read_u32(header, 12U);
+    image.command_count_ = read_u32(header, 16U);
+    const auto command_bytes = read_u32(header, 20U);
+    image.flags_ = read_u32(header, 24U);
+    if (command_bytes > header.size() - header_size)
+        throw std::runtime_error { "Mach-O load command area is truncated" };
+
+    std::optional<std::uint64_t> main_entry_offset;
+    auto commands = header.subspan(header_size, command_bytes);
+    for (std::uint32_t index = 0; index < image.command_count_; ++index) {
+        if (commands.size() < 8U)
+            throw std::runtime_error { "truncated Mach-O load command header" };
+        const auto type = read_u32(commands, 0U);
+        const auto size = read_u32(commands, 4U);
+        if (size < 8U || size % 8U != 0U || size > commands.size())
+            throw std::runtime_error { "invalid ARM64 load command size" };
+        const auto command = commands.first(size);
+        switch (type) {
+        case lc_segment_64: {
+            auto segment = read_segment64(
+                command, bytes.size(), image_header_offset.has_value());
+            if (image_header_offset && segment.name == "__TEXT" &&
+                segment.file_offset == 0) {
+                // Legacy dyld cache text starts at the image header. Other
+                // segments and LINKEDIT tables use absolute cache positions.
+                if (segment.file_size > bytes.size() - offset)
+                    throw std::runtime_error {
+                        "ARM64 cache text exceeds file"
+                    };
+                segment.file_offset = offset;
+                for (auto& section : segment.sections) {
+                    if (offset > std::numeric_limits<std::uint32_t>::max() -
+                                     section.file_offset)
+                        throw std::runtime_error {
+                            "ARM64 cache section file offset overflows"
+                        };
+                    section.file_offset += static_cast<std::uint32_t>(offset);
+                }
+            }
+            image.segments_.push_back(std::move(segment));
+            break;
+        }
+        case lc_symtab:
+            read_symbols64(bytes, command, image.symbols_);
+            break;
+        case lc_thread:
+        case lc_unixthread:
+            read_thread64(command, image.entry_point_,
+                image.thread_stack_pointer_);
+            break;
+        case lc_main:
+            if (size < 24U)
+                throw std::runtime_error { "truncated LC_MAIN" };
+            main_entry_offset = read_u64(command, 8U);
+            image.stack_size_ = read_u64(command, 16U);
+            break;
+        case lc_load_dylinker:
+        case lc_id_dylinker:
+            if (size < 12U || read_u32(command, 8U) < 12U)
+                throw std::runtime_error { "invalid dylinker load command" };
+            image.dynamic_linker_ =
+                command_string(command, 0U, size, read_u32(command, 8U));
+            break;
+        case lc_uuid:
+            if (size < 24U)
+                throw std::runtime_error { "truncated LC_UUID" };
+            image.uuid_.emplace();
+            std::copy_n(command.begin() + 8U, image.uuid_->size(),
+                image.uuid_->begin());
+            break;
+        case lc_code_signature:
+            if (size < 16U)
+                throw std::runtime_error { "truncated LC_CODE_SIGNATURE" };
+            if (!image_header_offset) {
+                image.code_signature_range_ = std::pair { read_u32(command, 8U),
+                    read_u32(command, 12U) };
+            }
+            break;
+        default:
+            if (!is_dylib_command(type))
+                break;
+            if (size < 24U || read_u32(command, 8U) < 24U)
+                throw std::runtime_error { "invalid dylib load command" };
+            image.dylibs_.push_back(
+                MachDylib { command_string(command, 0U, size,
+                                read_u32(command, 8U)),
+                    type, false, MachDylibVersion { read_u32(command, 16U),
+                                     read_u32(command, 20U) } });
+            break;
+        }
+        commands = commands.subspan(size);
+    }
+    if (!commands.empty())
+        throw std::runtime_error {
+            "Mach-O load command sizes do not match sizeofcmds"
+        };
+    if (main_entry_offset) {
+        if (*main_entry_offset >
+            std::numeric_limits<std::uint64_t>::max() - offset)
+            throw std::runtime_error {
+                "LC_MAIN entryoff overflows file offset"
+            };
+        image.entry_point_ = vm_address_for_file_offset(
+            image.segments_, *main_entry_offset + offset);
+        if (!image.entry_point_)
+            throw std::runtime_error {
+                "LC_MAIN entryoff is outside a file-backed segment"
+            };
+    }
+    return image;
+}
+
+const MachSymbol64* MachOImage64::find_symbol(std::string_view name) const
+{
+    const auto symbol = std::find_if(symbols_.begin(), symbols_.end(),
+        [&](const MachSymbol64& candidate) { return candidate.name == name; });
+    return symbol == symbols_.end() ? nullptr : &*symbol;
+}
 
 MachOImage MachOImage::parse(const std::filesystem::path& path,
     ArmArchitectureVersion architecture,
@@ -453,68 +977,16 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     }
 
     std::optional<ContentIdentity> cached_container;
-    ScopedFileDescriptor input;
-    const auto map_snapshot = [&](std::uint64_t size) {
-        return snapshot_kind == ImmutableSnapshotKind::RuntimeHot &&
-            !image_header_offset && size >= 128U * 1024U;
-    };
-    if (!image_bytes && !image.immutable_file_view_) {
-        do {
-            input.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        } while (input.value < 0 && errno == EINTR);
-        if (input.value < 0) {
-            throw std::runtime_error { "cannot open Mach-O: " + path.string() };
-        }
-        struct stat file_stat { };
-        if (::fstat(input.value, &file_stat) != 0 ||
-            !S_ISREG(file_stat.st_mode) || file_stat.st_size < 0 ||
-            static_cast<std::uintmax_t>(file_stat.st_size) >
-                std::numeric_limits<std::size_t>::max()) {
-            throw std::runtime_error { "cannot determine Mach-O size: " +
-                                       path.string() };
-        }
-        image.file_generation_ = file_generation_from_stat(file_stat);
-        if (!known_identity) {
-            cached_container = cached_file_identity(path, *image.file_generation_);
+    const bool read_from_file = !image_bytes && !image.immutable_file_view_;
+    const bool map_snapshot = read_from_file && !image_header_offset &&
+        snapshot_kind == ImmutableSnapshotKind::RuntimeHot;
+    if (read_from_file) {
+        image_bytes = read_file_snapshot(path, image.file_generation_,
+            known_identity, static_cast<std::uint64_t>(architecture),
+            snapshot_kind, &cached_container,
+            map_snapshot ? &image.immutable_file_view_ : nullptr);
+        if (!known_identity)
             known_identity = cached_container;
-        }
-        if (known_identity && map_snapshot(image.file_generation_->file_size))
-            image.immutable_file_view_ = ImmutableFileView::snapshot(
-                *image.file_generation_, *known_identity);
-        if (known_identity && !image.immutable_file_view_) {
-            image_bytes = find_immutable_snapshot(*image.file_generation_,
-                *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
-                static_cast<std::uint64_t>(architecture), snapshot_kind);
-        }
-        if (!image_bytes && !image.immutable_file_view_) {
-            auto loaded_bytes = std::make_shared<std::vector<std::byte>>(
-                static_cast<std::size_t>(file_stat.st_size));
-            std::size_t received = 0;
-            while (received < loaded_bytes->size()) {
-                const auto remaining = loaded_bytes->size() - received;
-                const auto requested =
-                    std::min<std::size_t>(remaining, 64U * 1024U);
-                ssize_t count = -1;
-                do {
-                    count =
-                        ::pread(input.value, loaded_bytes->data() + received,
-                            requested, static_cast<off_t>(received));
-                } while (count < 0 && errno == EINTR);
-                if (count <= 0) {
-                    throw std::runtime_error { "failed to read Mach-O: " +
-                                               path.string() };
-                }
-                received += static_cast<std::size_t>(count);
-            }
-            image_bytes = std::move(loaded_bytes);
-        }
-        struct stat final_file_stat { };
-        if (::fstat(input.value, &final_file_stat) != 0 ||
-            file_generation_from_stat(final_file_stat) !=
-                *image.file_generation_) {
-            throw std::runtime_error { "Mach-O changed while reading: " +
-                                       path.string() };
-        }
     }
 
     const auto header_offset = image_header_offset.value_or(0U);
@@ -547,57 +1019,59 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     // reuse a generation-validated container identity for FAT images: an
     // older caller-provided catalog identity may name a selected slice.
     const auto container_magic = read_be_u32(container, 0U);
+    // An ARMv8 process can request this ARM32 parser after the runtime has
+    // selected its compatibility ABI.
+    const bool armv8_compatibility =
+        architecture == ArmArchitectureVersion::Armv8;
+    const bool wide_fat_container =
+        armv8_compatibility && container_magic == fat_magic_64;
     const bool fat_container =
-        !image_header_offset.has_value() && container_magic == fat_magic;
+        !image_header_offset.has_value() &&
+        (container_magic == fat_magic || wide_fat_container);
     if (fat_container && image.immutable_file_view_) {
         throw std::runtime_error {
             "FAT Mach-O cannot use a shared cache file view"
         };
     }
-    if (fat_container && input.value >= 0 && !cached_container)
+    if (fat_container && read_from_file && !cached_container)
         cached_container = cached_file_identity(path, *image.file_generation_);
     const auto& identity = fat_container ? cached_container : known_identity;
     const ContentIdentity container_identity = identity ? *identity : sha256(container);
     if (fat_container) {
         image.fat_container_ = true;
         const auto architecture_count = read_be_u32(container, 4U);
-        constexpr std::size_t fat_arch_size = 20U;
+        const std::size_t fat_arch_size = wide_fat_container ? 32U : 20U;
         if (container.size() < 8U || !architecture_count ||
             *architecture_count > (container.size() - 8U) / fat_arch_size) {
             throw std::runtime_error { "truncated FAT Mach-O header" };
         }
-        const auto requested_subtype =
-            architecture == ArmArchitectureVersion::Armv7 ? cpu_subtype_arm_v7
-                                                          : cpu_subtype_arm_v6;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> selected;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> compatible;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> fallback;
+        using Slice = std::pair<std::size_t, std::size_t>;
+        std::optional<Slice> selected;
+        auto best_grade = FatGrade::Unsupported;
         for (std::uint32_t index = 0; index < *architecture_count; ++index) {
             const auto offset =
                 8U + static_cast<std::size_t>(index) * fat_arch_size;
             const auto fat_architecture = read_be_u32(container, offset);
-            const auto subtype = read_be_u32(container, offset + 4U);
-            const auto slice_offset = read_be_u32(container, offset + 8U);
-            const auto slice_size = read_be_u32(container, offset + 12U);
-            if (!fat_architecture || !subtype || !slice_offset || !slice_size ||
-                *fat_architecture != cpu_type_arm ||
-                *slice_offset > container.size() ||
-                *slice_size > container.size() - *slice_offset) {
+            if (fat_architecture != cpu_type_arm)
+                continue;
+            const auto subtype = read_be_u32(container, offset + 4U).value();
+            const auto grade = grade_arm32_fat_subtype(architecture, subtype);
+            if (grade <= best_grade)
+                continue;
+            const auto slice_offset = read_fat_slice_field(
+                container, offset + 8U, wide_fat_container);
+            const auto slice_size = read_fat_slice_field(container,
+                offset + (wide_fat_container ? 16U : 12U), wide_fat_container);
+            if (slice_offset > container.size() ||
+                slice_size > container.size() - slice_offset) {
                 continue;
             }
-            if ((*subtype & 0xffU) == requested_subtype) {
-                selected = std::pair { *slice_offset, *slice_size };
+            selected = Slice { static_cast<std::size_t>(slice_offset),
+                static_cast<std::size_t>(slice_size) };
+            best_grade = grade;
+            if (grade == FatGrade::Preferred)
                 break;
-            }
-            if (architecture == ArmArchitectureVersion::Armv7 &&
-                (*subtype & 0xffU) == cpu_subtype_arm_v6 && !compatible) {
-                compatible = std::pair { *slice_offset, *slice_size };
-            }
-            if ((*subtype & 0xffU) == 0U && !fallback)
-                fallback = std::pair { *slice_offset, *slice_size };
         }
-        if (!selected)
-            selected = compatible ? compatible : fallback;
         if (!selected) {
             throw std::runtime_error {
                 "FAT Mach-O has no compatible 32-bit ARM slice"
@@ -613,7 +1087,8 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     image.bytes_ = std::move(image_bytes);
     image.content_identity_ = container_identity;
     if (image.file_generation_ && image.bytes_) {
-        if (!image.fat_container_ && input.value >= 0 && map_snapshot(image.bytes_->size())) {
+        if (!image.fat_container_ && map_snapshot &&
+            image.bytes_->size() >= mapped_snapshot_threshold) {
             image.immutable_file_view_ = ImmutableFileView::snapshot(
                 *image.file_generation_, image.content_identity_, *image.bytes_);
             if (image.immutable_file_view_)
@@ -647,6 +1122,9 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             "only 32-bit ARM Mach-O images are supported"
         };
     }
+    if (armv8_compatibility && grade_arm32_fat_subtype(architecture,
+                                   image.cpu_subtype_) == FatGrade::Unsupported)
+        throw std::runtime_error { "unsupported ARM32 compatibility subtype" };
     if (command_bytes > bytes.size() - header - 28U) {
         throw std::runtime_error { "Mach-O load command area is truncated" };
     }
@@ -998,6 +1476,18 @@ std::optional<CodeSignature> MachOImage::code_signature() const
         ::madvise(const_cast<std::byte*>(bytes.data()), bytes.size(), MADV_DONTNEED);
 #endif
     return signature;
+}
+
+std::optional<CodeSignature> MachOImage64::code_signature() const
+{
+    if (!code_signature_range_)
+        return std::nullopt;
+    const auto image = bytes();
+    const auto [offset, size] = *code_signature_range_;
+    if (offset > image.size() || size > image.size() - offset)
+        return std::nullopt;
+    return CodeSignature::inspect(
+        image.first(offset), image.subspan(offset, size));
 }
 
 std::span<const std::byte> MachOImage::byte_span() const noexcept
@@ -1557,6 +2047,8 @@ std::string mach_file_type_name(std::uint32_t file_type)
 
 std::string mach_cpu_name(std::uint32_t cpu_type, std::uint32_t cpu_subtype)
 {
+    if (cpu_type == cpu_type_arm64)
+        return "ARM64";
     if (cpu_type != cpu_type_arm) {
         return "cpu-" + std::to_string(cpu_type);
     }

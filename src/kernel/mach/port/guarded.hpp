@@ -9,6 +9,7 @@
 
 namespace ilemu {
 class AddressSpace;
+class AddressSpace64;
 struct KernelSharedState;
 
 // Shared IPC-space operations; callers hold mach_mutex and resolve a live task.
@@ -35,4 +36,7 @@ public:
 std::uint32_t dispatch_guarded_port_trap(KernelSharedState& state,
     AddressSpace& memory, std::uint32_t task,
     const std::array<std::uint32_t, 16>& registers, std::uint32_t trap);
+std::uint32_t dispatch_guarded_port_trap(KernelSharedState& state,
+    AddressSpace64& memory, std::uint32_t task,
+    const std::array<std::uint64_t, 8>& arguments, std::uint32_t trap);
 }

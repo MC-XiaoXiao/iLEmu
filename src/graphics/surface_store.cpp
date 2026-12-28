@@ -12,12 +12,17 @@
 #include "graphics/surface_twiddle.hpp"
 
 #include <algorithm>
+
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,6 +33,7 @@
 #include "foundation/address_space.hpp"
 #include "foundation/camera_input.hpp"
 #include "graphics/core_surface_abi.hpp"
+#include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
 #include "graphics/host_graphics.hpp"
@@ -407,6 +413,11 @@ public:
     {
     }
 
+    [[nodiscard]] bool matches(std::uint32_t id, std::uint64_t publication) const noexcept
+    {
+        return id_ == id && publication_sequence_ == publication;
+    }
+
 private:
     std::shared_ptr<SurfaceStore::SharedRegistry> registry_;
     std::uint32_t id_ { };
@@ -574,6 +585,582 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
     return true;
 }
 
+std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
+    Backing backing, std::uint32_t data_offset,
+    std::vector<std::shared_ptr<GuestPageBacking>> pages,
+    SharedPageOwnership ownership)
+{
+    if (backing.id == 0 || backing.base != 0 || backing.allocation_size == 0 ||
+        pages.size() >
+            std::numeric_limits<std::uint32_t>::max() / guest_memory_page_size)
+        return { };
+    const auto mapping_size =
+        static_cast<std::uint32_t>(pages.size() * guest_memory_page_size);
+    if (data_offset >= mapping_size ||
+        backing.allocation_size > mapping_size - data_offset ||
+        std::ranges::any_of(pages, [](const auto& page) { return !page; }))
+        return { };
+
+    const auto registry = registry_;
+    const auto sequence = allocate_host_surface_sequence();
+    if (ownership == SharedPageOwnership::NewlyAllocated) {
+        auto tracker = std::make_shared<GuestSurfaceWriteTracker>(sequence);
+        for (const auto& page : pages) {
+            if (!page->bind_surface_tracker(tracker)) {
+                tracker->disable();
+                break;
+            }
+        }
+    }
+    const auto id = backing.id;
+    auto lease =
+        std::make_shared<SurfaceTransportLease>(registry, id, sequence);
+    std::lock_guard lock { registry->mutex };
+    if (registry->objects.contains(id))
+        return { };
+
+    backing.provenance.publication_sequence = sequence;
+    SharedObject object;
+    object.metadata = std::move(backing);
+    object.page_offset = data_offset;
+    object.mapping_size = mapping_size;
+    object.pages = std::move(pages);
+    object.sync_state = std::make_shared<SyncState>();
+    object.store_references = 1;
+    registry->objects.emplace(id, std::move(object));
+    registry->publication_watermark = std::max(registry->publication_watermark, sequence);
+    return lease;
+}
+
+std::optional<SurfaceStore::SharedPages> SurfaceStore::shared_pages(
+    std::uint32_t id) const
+{
+    auto lease = acquire_transport_lease(id);
+    if (!lease)
+        return std::nullopt;
+    const auto registry = registry_;
+    std::lock_guard lock { registry->mutex };
+    const auto& object = registry->objects.at(id);
+    return SharedPages { { object.metadata, object.mapping_size },
+        object.page_offset, object.pages, std::move(lease) };
+}
+
+GuestSurfaceWriteTracker* SurfaceStore::shared_page_tracker(const SharedPages& surface)
+{
+    if (surface.pages.empty() || !surface.pages.front() || !surface.lease)
+        return nullptr;
+    auto* tracker = surface.pages.front()->surface_tracker();
+    // Several wrappers may cover all or part of the same physical backing.
+    // Only the publication that installed this tracker can represent its
+    // entire backing with this one counter.
+    return tracker && tracker->publication() ==
+            surface.mapping.metadata.provenance.publication_sequence
+        ? tracker : nullptr;
+}
+
+SurfacePublicationGate* SurfaceStore::shared_page_publication_gate(const SharedPages& surface)
+{
+    auto* tracker = shared_page_tracker(surface);
+    return tracker && tracker->usable() &&
+            surface.lease->matches(surface.mapping.metadata.id, tracker->publication())
+        ? &tracker->publication_gate() : nullptr;
+}
+
+bool SurfaceStore::pin_shared_argb_access(const SharedPages& surface, SurfaceCpuAccessSet& access)
+{
+    if (auto* owned = SurfaceStore::shared_page_publication_gate(surface))
+        return access.acquire(owned);
+    for (const auto& page : surface.pages) {
+        if (page && !access.acquire(page->surface_publication_gate()))
+            return false;
+    }
+    return true;
+}
+
+bool SurfaceStore::valid_shared_argb(const SharedPages& surface)
+{
+    const auto& metadata = surface.mapping.metadata;
+    const auto row_bytes = std::uint64_t { metadata.width } * 4U;
+    return surface_is_32bit(metadata.pixel_format) && metadata.width != 0 &&
+        metadata.height != 0 && row_bytes <= metadata.bytes_per_row &&
+        std::uint64_t { metadata.height - 1U } * metadata.bytes_per_row + row_bytes <=
+            metadata.allocation_size &&
+        surface.data_offset <= surface.mapping.mapping_size &&
+        metadata.allocation_size <= surface.mapping.mapping_size - surface.data_offset &&
+        surface.mapping.mapping_size % guest_memory_page_size == 0 &&
+        surface.pages.size() == surface.mapping.mapping_size / guest_memory_page_size;
+}
+
+namespace {
+    struct PublishedFrameCache {
+        struct Entry {
+            const GuestSurfaceWriteTracker* tracker;
+            // Guard against allocator reuse without retaining physical pages.
+            std::weak_ptr<GuestPageBacking> first;
+            std::uint64_t publication, generation;
+            std::uint32_t format, pitch, offset;
+            std::shared_ptr<const DisplayFrame> frame;
+            // Only a cache-owned payload is writable, and only until
+            // the first lookup. Even a weak reader could reacquire it later.
+            std::span<std::uint32_t> writable;
+            FramebufferCoverage coverage;
+
+            bool matches(const SurfaceStore::SharedPages& surface,
+                const GuestSurfaceWriteTracker& owner, std::uint64_t version) const
+            {
+                const auto& m = surface.mapping.metadata;
+                return tracker == &owner && first.lock() == surface.pages.front() &&
+                    publication == owner.publication() && generation == version &&
+                    frame->width == m.width && frame->height == m.height &&
+                    format == m.pixel_format && pitch == m.bytes_per_row && offset == surface.data_offset;
+            }
+        };
+        std::mutex mutex;
+        std::list<Entry> entries;
+        std::size_t bytes {};
+        static constexpr std::size_t budget = 32 * 1024 * 1024;
+    };
+
+    PublishedFrameCache& published_frames()
+    {
+        // Late drains during runtime teardown can outlive other statics.
+        static auto* cache = new PublishedFrameCache;
+        return *cache;
+    }
+} // namespace
+
+bool SurfaceStore::same_argb_backing(const SharedPages& a, const SharedPages& b)
+{
+    const auto& x = a.mapping.metadata;
+    const auto& y = b.mapping.metadata;
+    auto* gate = shared_page_publication_gate(a);
+    return gate && gate == shared_page_publication_gate(b) &&
+        valid_shared_argb(a) && valid_shared_argb(b) && x.width == y.width &&
+        x.height == y.height && x.pixel_format == y.pixel_format &&
+        x.bytes_per_row == y.bytes_per_row && a.data_offset == b.data_offset &&
+        (&a == &b || a.pages == b.pages);
+}
+
+static void cache_frame(const SurfaceStore::SharedPages& surface, std::uint64_t generation,
+    std::shared_ptr<const DisplayFrame> frame, std::span<std::uint32_t> writable,
+    std::optional<FramebufferCoverage> coverage = {})
+try {
+    const auto& m = surface.mapping.metadata;
+    auto* tracker = SurfaceStore::shared_page_tracker(surface);
+    if (!tracker || !SurfaceStore::shared_page_publication_gate(surface) || !SurfaceStore::valid_shared_argb(surface) ||
+        !frame || frame->width != m.width || frame->height != m.height ||
+        frame->pixels.size() != std::size_t { m.width } * m.height ||
+        frame->pixels.capacity() > PublishedFrameCache::budget / sizeof(std::uint32_t))
+        return;
+    if (!coverage)
+        coverage = framebuffer_coverage(frame->pixels, { m.width, m.height });
+    // Retired frames can return buffers to the pool or release a lease.
+    std::list<PublishedFrameCache::Entry> retired;
+    const auto bytes = frame->pixels.capacity() * sizeof(std::uint32_t);
+    auto& cache = published_frames();
+    const std::lock_guard guard(cache.mutex);
+    if (tracker->generation() != generation)
+        return;
+    const auto erase = [&](auto it) {
+        cache.bytes -= it->frame->pixels.capacity() * sizeof(std::uint32_t);
+        auto next = std::next(it);
+        retired.splice(retired.end(), cache.entries, it);
+        return next;
+    };
+    for (auto it = cache.entries.begin(); it != cache.entries.end();) {
+        if (it->tracker == tracker || it->first.expired())
+            it = erase(it);
+        else
+            ++it;
+    }
+    // Bound metadata even for tiny surfaces.
+    while (cache.bytes + bytes > cache.budget || cache.entries.size() >= 256)
+        erase(cache.entries.begin());
+    cache.entries.push_back({ tracker, surface.pages.front(), tracker->publication(),
+        generation, m.pixel_format, m.bytes_per_row, surface.data_offset, frame, writable, *coverage });
+    cache.bytes += bytes;
+} catch (const std::bad_alloc&) {
+    // Publication already succeeded. A later gather can reconstruct the frame.
+}
+
+void SurfaceStore::cache_published_argb_frame(const SharedPages& surface,
+    std::uint64_t generation, std::shared_ptr<const DisplayFrame> frame)
+{
+    cache_frame(surface, generation, std::move(frame), {});
+}
+
+SurfaceStore::PublishedFrameInfo SurfaceStore::find_published_argb_frame_info(
+    const SharedPages& surface, std::uint64_t generation)
+{
+    auto* tracker = shared_page_tracker(surface);
+    if (!tracker || !shared_page_publication_gate(surface) || !valid_shared_argb(surface))
+        return {};
+    auto& cache = published_frames();
+    PublishedFrameInfo info;
+    {
+        const std::lock_guard guard(cache.mutex);
+        for (auto& entry : cache.entries) {
+            if (entry.matches(surface, *tracker, generation) && tracker->generation() == generation) {
+                entry.writable = {};
+                info = { entry.frame, entry.coverage };
+                break;
+            }
+        }
+    }
+    if (info.frame && !info.coverage.all_opaque) {
+        info.coverage.all_opaque = framebuffer_opaque(info.frame->pixels);
+        const std::lock_guard guard(cache.mutex);
+        for (auto& entry : cache.entries)
+            if (entry.frame == info.frame)
+                entry.coverage.all_opaque = info.coverage.all_opaque;
+    }
+    return info;
+}
+
+std::shared_ptr<const DisplayFrame> SurfaceStore::find_published_argb_frame(
+    const SharedPages& surface, std::uint64_t generation)
+{
+    return find_published_argb_frame_info(surface, generation).frame;
+}
+
+SurfaceStore::PublishedFrameInfo SurfaceStore::read_frame_pinned(
+    const SharedPages& surface, const SurfacePublicationGate::CpuAccess& pin)
+{
+    auto* gate = shared_page_publication_gate(surface);
+    if (!gate || !pin.belongs_to(gate) || !valid_shared_argb(surface))
+        return {};
+    // The pin orders this gather after GPU publication, but CPU writers
+    // can still modify individual locked pages. Only a stable generation
+    // across the entire gather qualifies for reuse. A racing read is a
+    // one-off snapshot, with the same per-page guarantees as read_shared_argb.
+    const auto* tracker = shared_page_tracker(surface);
+    const auto generation = tracker->generation();
+    if (generation) {
+        auto info = find_published_argb_frame_info(surface, *generation);
+        if (info.frame)
+            return info;
+    }
+    auto pixels = gather_argb(surface);
+    if (!pixels)
+        return {};
+    const auto& m = surface.mapping.metadata;
+    auto frame = std::make_shared<DisplayFrame>(m.width, m.height, 0, std::move(*pixels));
+    const auto coverage = framebuffer_coverage(frame->pixels, { m.width, m.height });
+    if (generation && tracker->generation() == generation)
+        cache_frame(surface, *generation, frame, {}, coverage);
+    return { std::move(frame), coverage };
+}
+
+std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
+    const SharedPages& surface)
+{
+    if (!valid_shared_argb(surface))
+        return std::nullopt;
+    SurfaceCpuAccessSet access;
+    if (!pin_shared_argb_access(surface, access))
+        return std::nullopt;
+    return gather_argb(surface);
+}
+
+std::optional<std::vector<std::uint32_t>> SurfaceStore::gather_argb(const SharedPages& surface)
+{
+
+    const auto& metadata = surface.mapping.metadata;
+    // A native ARGB word already has the guest BGRA byte layout on
+    // little-endian hosts. Copy tight rows together so consecutive rows
+    // on the same physical page share one lock.
+    const bool native_bgra = std::endian::native == std::endian::little &&
+        metadata.pixel_format == surface_pixel_format_bgra;
+    const auto rows_per_copy = native_bgra &&
+        std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
+        ? metadata.height : 1U;
+    auto pixels = acquire_pixel_buffer(
+        std::size_t { metadata.width } * metadata.height);
+    std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { metadata.width } * 4U);
+    std::shared_lock<std::shared_mutex> page_lock;
+    auto locked_page = surface.pages.size();
+    for (std::uint32_t row = 0; row < metadata.height; row += rows_per_copy) {
+        auto offset = std::uint64_t { surface.data_offset } +
+                      std::uint64_t { row } * metadata.bytes_per_row;
+        auto output = std::span { pixels }.subspan(
+            std::size_t { row } * metadata.width,
+            std::size_t { rows_per_copy } * metadata.width);
+        auto destination = native_bgra ? std::as_writable_bytes(output)
+                                       : std::span { buffer };
+        while (!destination.empty()) {
+            const auto page_index = offset / guest_memory_page_size;
+            const auto& page = surface.pages[page_index];
+            if (page_index != locked_page) {
+                if (!page)
+                    return std::nullopt;
+                page_lock = {};
+                page_lock = page->lock_instruction_read();
+                page->materialize();
+                locked_page = page_index;
+            }
+            const auto in_page = offset % guest_memory_page_size;
+            const auto bytes = std::min<std::size_t>(
+                destination.size(), guest_memory_page_size - in_page);
+            std::memcpy(
+                destination.data(), page->bytes.data() + in_page, bytes);
+            destination = destination.subspan(bytes);
+            offset += bytes;
+        }
+        if (!native_bgra) {
+            for (std::uint32_t column = 0; column < metadata.width; ++column) {
+                output[column] = decode_32bit_pixel(
+                    metadata.pixel_format, buffer.data() + std::size_t { column } * 4U);
+            }
+        }
+    }
+    return pixels;
+}
+
+bool SurfaceStore::write_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area)
+{
+    return write_shared_argb(surface, pixels, area, {});
+}
+
+bool SurfaceStore::write_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations)
+{
+    return write_shared_argb(surface, pixels, area, expected_generations,
+        ArgbSource::FullSurface);
+}
+
+bool SurfaceStore::write_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, ArgbSource source_layout)
+{
+    SurfaceCpuAccessSet access;
+    return pin_shared_argb_access(surface, access) &&
+        write_shared_argb_impl(surface, pixels, area, expected_generations, source_layout);
+}
+
+bool SurfaceStore::publish_deferred_shared_argb(const SharedPages& surface,
+    std::vector<std::uint32_t>&& pixels, const HostRectangle& area,
+    const SurfacePublicationGate::Publication& authority,
+    std::optional<FramebufferCoverage> coverage)
+{
+    return publish_deferred_argb_impl(surface, pixels, area, authority, &pixels, coverage);
+}
+
+bool SurfaceStore::publish_deferred_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    const SurfacePublicationGate::Publication& authority)
+{
+    return publish_deferred_argb_impl(surface, pixels, area, authority, nullptr);
+}
+
+bool SurfaceStore::publish_deferred_argb_impl(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned,
+    std::optional<FramebufferCoverage> full_coverage)
+{
+    auto* tracker = shared_page_tracker(surface);
+    if (!tracker || !authority.belongs_to(&tracker->publication_gate()) ||
+        !surface.lease->matches(surface.mapping.metadata.id, tracker->publication()) ||
+        !std::ranges::all_of(surface.pages, [tracker](const auto& page) {
+            return page && page->surface_tracker() == tracker;
+        }))
+        return false;
+    const auto prior = tracker->generation();
+    if (!write_shared_argb_impl(surface, pixels, area, {}, ArgbSource::Rectangle))
+        return false;
+
+    try {
+        if (!prior || tracker->generation() != *prior + 1)
+            return true;
+        const auto& m = surface.mapping.metadata;
+        if (area == HostRectangle { 0, 0, m.width, m.height }) {
+            if (owned) {
+                auto frame = std::make_shared<DisplayFrame>(m.width, m.height, 0, std::move(*owned));
+                cache_frame(surface, *prior + 1, frame, frame->pixels, full_coverage);
+            }
+            return true;
+        }
+        // Bound the work performed under the global cache lock.
+        if (pixels.size() > 16 * 1024 || area.height > 256)
+            return true;
+        const auto patch = [&](std::span<std::uint32_t> target) {
+            const auto start = std::size_t(area.y) * m.width + std::size_t(area.x);
+            for (std::size_t y = 0; y < area.height; ++y)
+                std::copy_n(pixels.data() + y * area.width, area.width,
+                    target.data() + start + y * m.width);
+        };
+        FramebufferCoverage coverage;
+        std::shared_ptr<const DisplayFrame> baseline;
+        {
+            auto& cache = published_frames();
+            const std::lock_guard guard(cache.mutex);
+            for (auto& entry : cache.entries) {
+                if (!entry.matches(surface, *tracker, *prior))
+                    continue;
+                coverage = entry.coverage;
+                if (coverage.all_opaque == true)
+                    coverage.all_opaque = framebuffer_opaque(pixels);
+                else
+                    coverage.all_opaque.reset();
+                const auto top = static_cast<std::uint32_t>(area.y);
+                coverage.first_nonzero_row = std::min(coverage.first_nonzero_row, top);
+                coverage.last_nonzero_row_exclusive =
+                    std::max(coverage.last_nonzero_row_exclusive, top + area.height);
+                if (!entry.writable.empty()) {
+                    entry.coverage = coverage;
+                    patch(entry.writable);
+                    ++entry.generation;
+                    return true;
+                }
+                baseline = entry.frame;
+                break;
+            }
+        }
+        if (baseline) {
+            // Copy exposed pixels outside the lock. Reinsertion rechecks the
+            // generation and accounts for the new vector's actual capacity.
+            auto copy = std::make_shared<DisplayFrame>(m.width, m.height, 0, baseline->pixels);
+            patch(copy->pixels);
+            cache_frame(surface, *prior + 1, copy, copy->pixels, coverage);
+        }
+    } catch (const std::bad_alloc&) {
+        // The guest write has committed. Cache maintenance is optional.
+    }
+    return true;
+}
+
+bool SurfaceStore::fill_shared_argb(const SharedPages& surface,
+    std::uint32_t argb, const HostRectangle& area)
+{
+    SurfaceCpuAccessSet access;
+    return pin_shared_argb_access(surface, access) &&
+        write_shared_argb_impl(surface, {}, area, {}, ArgbSource::Rectangle, argb);
+}
+
+bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, ArgbSource source_layout,
+    std::optional<std::uint32_t> solid)
+{
+    const auto& metadata = surface.mapping.metadata;
+    const auto compact = source_layout == ArgbSource::Rectangle;
+    const auto source_width = compact ? area.width : metadata.width;
+    const auto source_height = compact ? area.height : metadata.height;
+    if ((!expected_generations.empty() && expected_generations.size() != surface.pages.size()) ||
+        !valid_shared_argb(surface) ||
+        (!solid && pixels.size() != std::size_t { source_width } * source_height) ||
+        area.x < 0 || area.y < 0 || area.width == 0 || area.height == 0 ||
+        std::uint64_t { static_cast<std::uint32_t>(area.x) } + area.width >
+            metadata.width ||
+        std::uint64_t { static_cast<std::uint32_t>(area.y) } + area.height >
+            metadata.height ||
+        std::ranges::any_of(
+            surface.pages, [](const auto& page) { return !page; }))
+        return false;
+
+    const auto left = static_cast<std::uint32_t>(area.x);
+    const auto top = static_cast<std::uint32_t>(area.y);
+    const bool native_bgra = std::endian::native == std::endian::little &&
+        metadata.pixel_format == surface_pixel_format_bgra;
+    const auto rows_per_copy = (solid || native_bgra) && left == 0 && area.width == metadata.width &&
+        std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
+        ? area.height : 1U;
+    // Repeat twice so a page boundary can split a pixel at any byte.
+    std::array<std::byte, 8> pattern;
+    if (solid) {
+        encode_32bit_pixel(metadata.pixel_format, *solid, pattern.data());
+        std::memcpy(pattern.data() + 4, pattern.data(), 4);
+    }
+    std::vector<std::byte> buffer(solid || native_bgra ? 0 : std::size_t { area.width } * 4U);
+    // Only generation-tracked callers need to account for physical aliases.
+    // Check before taking any page lock or committing any part of the write.
+    bool aliased = false;
+    if (!expected_generations.empty() && surface.pages.size() > 1) {
+        std::unordered_set<const GuestPageBacking*> seen;
+        seen.reserve(surface.pages.size());
+        aliased = std::ranges::any_of(surface.pages, [&](const auto& page) {
+            return !seen.insert(page.get()).second;
+        });
+    }
+    auto* tracker = shared_page_tracker(surface);
+    if (tracker && !tracker->usable())
+        tracker = nullptr;
+    const GuestSurfaceWriteTracker::Write surface_write { tracker };
+    std::unique_lock<std::shared_mutex> page_lock;
+    auto locked_page = surface.pages.size();
+    std::optional<GuestSurfaceWriteTracker::Write> alias_write;
+    const auto flush_locked_page = [&] {
+        if (locked_page == surface.pages.size())
+            return;
+        const auto& page = surface.pages[locked_page];
+        page->invalidate_verified_code();
+        // Tracking can be disabled on wrapped pages. Count only our own
+        // publication under this lock, preserving any pre-existing mismatch.
+        const auto before = expected_generations.empty() ? 0 : page->shared_write_generation();
+        page->mark_shared_write();
+        if (!expected_generations.empty() && page->shared_write_generation() != before) {
+            if (!aliased) {
+                ++expected_generations[locked_page];
+            } else {
+                for (std::size_t i = 0; i < surface.pages.size(); ++i)
+                    if (surface.pages[i].get() == page.get())
+                        ++expected_generations[i];
+            }
+        }
+        alias_write.reset();
+    };
+    for (auto y = top; y < top + area.height; y += rows_per_copy) {
+        const auto start = compact ? std::size_t { y - top } * area.width
+                                   : std::size_t { y } * metadata.width + left;
+        const auto row_pixels = std::size_t { rows_per_copy } * area.width;
+        const auto source_rows = solid ? pixels : pixels.subspan(start, row_pixels);
+        auto source = std::as_bytes(source_rows);
+        if (!solid && !native_bgra) {
+            for (std::uint32_t x = 0; x < area.width; ++x) {
+                encode_32bit_pixel(metadata.pixel_format, source_rows[x],
+                    buffer.data() + std::size_t { x } * 4U);
+            }
+            source = buffer;
+        }
+        auto offset = std::uint64_t { surface.data_offset } +
+                      std::uint64_t { y } * metadata.bytes_per_row +
+                      std::uint64_t { left } * 4U;
+        for (std::size_t done = 0; done < row_pixels * 4;) {
+            const auto page_index = offset / guest_memory_page_size;
+            const auto& page = surface.pages[page_index];
+            if (page_index != locked_page) {
+                // Rows in a cropped or padded surface can reuse the current
+                // page. Release it before acquiring a potentially aliased page.
+                flush_locked_page();
+                page_lock = {};
+                page_lock = page->lock_instruction_write();
+                page->materialize();
+                locked_page = page_index;
+                if (!tracker)
+                    alias_write.emplace(page->surface_tracker());
+            }
+            const auto in_page = static_cast<std::uint32_t>(offset % guest_memory_page_size);
+            const auto bytes = std::min<std::size_t>(row_pixels * 4 - done, guest_memory_page_size - in_page);
+            auto* out = page->bytes.data() + in_page;
+            if (solid) {
+                const auto* pixel = pattern.data() + (done & 3);
+                std::size_t i = 0;
+                for (; i + 4 <= bytes; i += 4)
+                    std::memcpy(out + i, pixel, 4);
+                std::memcpy(out + i, pixel, bytes - i);
+            } else {
+                std::memcpy(out, source.data() + done, bytes);
+            }
+            page->invalidate_reservation_identity(in_page, bytes);
+            done += bytes;
+            offset += bytes;
+        }
+    }
+    flush_locked_page();
+    return true;
+}
+
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
     std::uint32_t id) const
 {
@@ -632,9 +1219,28 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
 {
     if (mapping_lease_token)
         *mapping_lease_token = 0;
+    const auto id = expected.metadata.id;
+    {
+        const std::lock_guard lock { mutex_ };
+        if (const auto local = backings_.find(id); local != backings_.end()) {
+            if (mapping_lease_token)
+                return std::nullopt;
+            return local->second;
+        }
+    }
+    // An earlier FIFO command can retire a transport lease before the
+    // readback runs. Keep the pins across the later mapping without waiting
+    // under either SurfaceStore mutex.
+    const auto retained = shared_pages(id);
+    SurfaceCpuAccessSet surface_access;
+    if (!retained || retained->mapping.metadata.provenance.publication_sequence !=
+            expected.metadata.provenance.publication_sequence ||
+        retained->mapping.mapping_size != expected.mapping_size ||
+        !pin_shared_argb_access(*retained, surface_access)) {
+        return std::nullopt;
+    }
     const auto registry = registry_;
     std::scoped_lock lock { mutex_, registry->mutex };
-    const auto id = expected.metadata.id;
     if (const auto local = backings_.find(id); local != backings_.end()) {
         if (mapping_lease_token)
             return std::nullopt;
@@ -854,7 +1460,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_argb(
     if (!surface || !shared_gles_renderer()->map_cpu(
                         *surface, true, PerfCpuMapReason::CoreSurface))
         return std::nullopt;
-    auto mapping = surface->map_cpu(false, PerfCpuMapReason::CoreSurface);
+    const auto mapping = surface->map_cpu(false, PerfCpuMapReason::CoreSurface);
     return mapping.frame().pixels;
 }
 
@@ -882,7 +1488,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         writer && !writer->succeeded())
         return { writer->ready() ? CpuReadResult::State::Failed
                                  : CpuReadResult::State::PendingGpu, { }, 0 };
-    if (surface && surface->gpu_generation() > surface->cpu_generation())
+    if (surface && surface->generations().gpu_newer())
         return { CpuReadResult::State::PendingGpu, { }, 0 };
     // Sample before reading. A concurrent write through a shared alias must
     // remain visible to the next texture lookup even if this read missed it.

@@ -919,11 +919,9 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
     dyld_shared_cache_attempted_ = true;
     dyld_shared_cache_path_ = path;
     DyldSharedCacheOptions options;
-    options.architecture =
-        arm_architecture_for_model(device_model_.processor.model) ==
-                ArmArchitectureVersion::Armv7
-            ? "armv7"
-            : "armv6k";
+    const auto architecture =
+        arm_architecture_for_model(device_model_.processor.model);
+    options.architecture = aarch32_dyld_cache_architecture(architecture);
     if (const auto parsed = DyldSharedCache::parse(path, options)) {
         const auto previous_generation = dyld_shared_cache_;
         dyld_shared_cache_ = parsed.shared();
@@ -934,8 +932,7 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
                 " images=" +
                 std::to_string(dyld_shared_cache_->images().size()) + "\n");
         }
-        userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_,
-            arm_architecture_for_model(device_model_.processor.model));
+        userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_, architecture);
     } else {
         // Never publish a stale generation after a failed revalidation.
         dyld_shared_cache_.reset();

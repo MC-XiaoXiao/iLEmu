@@ -43,6 +43,7 @@ struct DyldSharedCache::ImageStore {
     std::map<std::pair<std::uint32_t, std::uint8_t>,
         std::shared_ptr<const MachOImage>>
         images;
+    std::map<std::uint32_t, std::shared_ptr<const MachOImage64>> arm64_images;
 };
 
 struct DyldSharedCache::FileViewStore {
@@ -1995,6 +1996,45 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
     }
 }
 
+std::shared_ptr<const MachOImage64> DyldSharedCache::parse_arm64_image(
+    std::uint32_t image_index) const
+{
+    if (!image_store_ || image_index >= images().size())
+        return { };
+    const std::lock_guard image_lock { image_store_->mutex };
+    auto& parsed = image_store_->arm64_images;
+    if (const auto cached = parsed.find(image_index); cached != parsed.end()) {
+        ++image_hits;
+        return cached->second;
+    }
+    const auto image = image_view_at(image_index);
+    for (std::size_t index = 0; index < files().size(); ++index) {
+        for (const auto& mapping : file_view_at(index).mappings) {
+            if (image.unslid_load_address < mapping.address)
+                continue;
+            const auto offset = image.unslid_load_address - mapping.address;
+            if (offset >= mapping.size ||
+                add_overflows(mapping.file_offset, offset))
+                continue;
+            const auto cache = immutable_file_view_at(index);
+            if (!cache)
+                return { };
+            try {
+                auto result = std::make_shared<const MachOImage64>(
+                    MachOImage::parse_arm64_cache_image(
+                        std::filesystem::path { image.path }, cache,
+                        mapping.file_offset + offset));
+                parsed.emplace(image_index, result);
+                ++image_builds;
+                return result;
+            } catch (const std::exception&) {
+                return { };
+            }
+        }
+    }
+    return { };
+}
+
 std::shared_ptr<const DyldSharedCache::InstallationImages>
 DyldSharedCache::installation_images(std::uint32_t file_index,
     std::uint64_t file_offset, std::uint64_t size) const
@@ -2112,6 +2152,11 @@ DyldCacheImageView DyldSharedCache::image_view_at(std::size_t index) const
         image.unslid_load_address, image.text_uuid, image.text_segment_size,
         std::span<const DyldCacheRange> { image.executable_ranges },
         image.text_identity };
+}
+
+DyldCacheFileView DyldSharedCache::main_cache() const
+{
+    return file_view_at(0U);
 }
 
 DyldCacheFileRange DyldSharedCache::files() const noexcept

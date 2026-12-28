@@ -79,7 +79,8 @@ void CompatibilityKernel::apply_psynch_mutex_qos(
     for (const auto& update : updates) {
         const auto processor = update.thread.processor;
         auto resources = pthread_runtime_.resource_qos_overrides(processor);
-        resources.set_mutex(update.address, update.priority);
+        resources.set_mutex(
+            static_cast<std::uint32_t>(update.address), update.priority);
         pthread_runtime_.set_resource_qos_overrides(processor, std::move(resources));
         if (thread_qos_override_handler_)
             static_cast<void>(thread_qos_override_handler_(processor,

@@ -39,6 +39,8 @@ struct DeviceProcessorProfile {
             return "Cortex-A9";
         case ArmCpuModelKind::AppleSwift:
             return "Apple Swift";
+        case ArmCpuModelKind::AppleCyclone:
+            return "Apple Cyclone";
         }
         return {};
     }
@@ -50,6 +52,8 @@ struct DeviceProcessorProfile {
             return "ARMv6KZ + Thumb";
         case ArmArchitectureVersion::Armv7:
             return "ARMv7 + Thumb-2";
+        case ArmArchitectureVersion::Armv8:
+            return "ARMv8-A / AArch64";
         }
         return {};
     }

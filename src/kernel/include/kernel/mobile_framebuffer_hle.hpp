@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "graphics/host_graphics.hpp"
+#include "graphics/framebuffer_composition.hpp"
 #include "kernel/graphics_call_lease.hpp"
 
 namespace ilemu {
@@ -99,14 +100,7 @@ private:
     [[nodiscard]] bool ensure_scanout_surface();
     [[nodiscard]] std::shared_ptr<HostSurface> acquire_composition_surface();
 
-    struct Rectangle {
-        float x { };
-        float y { };
-        float width { };
-        float height { };
-
-        bool operator==(const Rectangle&) const = default;
-    };
+    using Rectangle = FramebufferRectangle;
     struct LayerState {
         std::uint32_t surface_id { };
         Rectangle source;

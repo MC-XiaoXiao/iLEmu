@@ -55,6 +55,22 @@ namespace {
 
 using namespace mach_support;
 
+std::optional<std::pair<std::uint32_t, std::uint32_t>>
+mach_support::signal_one_semaphore_locked(KernelSharedState& state,
+    SemaphoreState& semaphore, bool prepost)
+{
+    if (!semaphore.waiters.empty()) {
+        const auto waiter = semaphore.waiters.front();
+        state.semaphore_wakeups.insert(waiter);
+        state.note_task_wait_locked(waiter.first);
+        semaphore.waiters.pop_front();
+        return waiter;
+    }
+    if (prepost)
+        ++semaphore.count;
+    return std::nullopt;
+}
+
 std::optional<CompatibilityKernel::SchedulerYieldRequest>
 CompatibilityKernel::consume_scheduler_yield(std::size_t processor_id)
 {
@@ -124,13 +140,11 @@ std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
         waiters.clear();
         // semaphore_signal_all never leaves a prepost behind.
         semaphore.count = 0;
-    } else if (!waiters.empty()) {
-        shared_state_->semaphore_wakeups.insert(waiters.front());
-        if (woken_thread)
-            *woken_thread = waiters.front();
-        waiters.pop_front();
-    } else if (prepost) {
-        ++semaphore.count;
+    } else {
+        const auto waiter =
+            signal_one_semaphore_locked(*shared_state_, semaphore, prepost);
+        if (waiter && woken_thread)
+            *woken_thread = waiter;
     }
     if (wake_posix)
         shared_state_->note_io_object_transition(semaphore.io_object_id);

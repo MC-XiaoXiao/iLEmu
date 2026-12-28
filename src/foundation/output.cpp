@@ -31,6 +31,7 @@ namespace {
             "[process]",
             "[cpu] fatal",
             "[cpu] exception",
+            "[arm64] Unimplemented syscall",
             "[display]",
             "[baseband]",
             "[watch]",

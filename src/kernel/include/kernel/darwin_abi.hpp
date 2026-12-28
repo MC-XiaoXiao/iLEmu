@@ -64,6 +64,8 @@ namespace open_flag {
     inline constexpr std::uint32_t read_write = 0x0002;
     inline constexpr std::uint32_t non_block = 0x0004;
     inline constexpr std::uint32_t append = 0x0008;
+    inline constexpr std::uint32_t shared_lock = 0x0010;
+    inline constexpr std::uint32_t exclusive_lock = 0x0020;
     inline constexpr std::uint32_t create = 0x0200;
     inline constexpr std::uint32_t truncate = 0x0400;
     inline constexpr std::uint32_t exclusive = 0x0800;
@@ -103,6 +105,7 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_record_lock = 7;
     inline constexpr std::uint32_t set_record_lock = 8;
     inline constexpr std::uint32_t set_record_lock_wait = 9;
+    inline constexpr std::uint32_t preallocate = 42;
     inline constexpr std::uint32_t set_ofd_lock = 90;
     inline constexpr std::uint32_t set_ofd_lock_wait = 91;
     inline constexpr std::uint32_t get_ofd_lock = 92;
@@ -128,6 +131,9 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_protection_class = 63;
     inline constexpr std::uint32_t set_protection_class = 64;
     inline constexpr std::uint32_t duplicate_descriptor_close_on_exec = 67;
+    inline constexpr std::uint32_t static_content = 68;
+    inline constexpr std::uint32_t single_writer = 76;
+    inline constexpr std::uint32_t single_writer_status = 0x0400'0000;
     inline constexpr std::uint32_t set_no_sigpipe = 73;
     inline constexpr std::uint32_t get_no_sigpipe = 74;
 } // namespace fcntl_command
@@ -135,6 +141,7 @@ namespace fcntl_command {
 namespace ptrace_request {
     inline constexpr std::uint32_t trace_me = 0;
     inline constexpr std::uint32_t attach = 10;
+    inline constexpr std::uint32_t attach_exception = 14;
     inline constexpr std::uint32_t deny_attach = 31;
 } // namespace ptrace_request
 
@@ -177,6 +184,7 @@ namespace mach {
     inline constexpr std::uint32_t not_supported = 46;
     inline constexpr std::uint32_t operation_timed_out = 49;
     inline constexpr std::uint32_t vm_flags_anywhere = 1;
+    inline constexpr std::uint32_t vm_flags_purgable = 2;
     inline constexpr std::uint32_t vm_flags_overwrite = 0x4000U;
 } // namespace mach
 
@@ -260,12 +268,14 @@ namespace syscall {
     inline constexpr std::uint32_t get_session_id = 310;
     // gettid(2) reports a thread's temporary credential override, rather than
     // returning a numeric thread identifier.
+    inline constexpr std::uint32_t set_thread_identity = 285;
     inline constexpr std::uint32_t get_thread_identity = 286;
     inline constexpr std::uint32_t get_priority = 100;
     inline constexpr std::uint32_t unlink = 10;
     inline constexpr std::uint32_t change_mode = 15;
     inline constexpr std::uint32_t change_owner = 16;
     inline constexpr std::uint32_t change_owner_no_follow = 364;
+    inline constexpr std::uint32_t stack_snapshot = 365;
     inline constexpr std::uint32_t change_flags = 34;
     inline constexpr std::uint32_t change_flags_fd = 35;
     inline constexpr std::uint32_t revoke = 56;
@@ -311,6 +321,7 @@ namespace syscall {
     inline constexpr std::uint32_t update_file_times_fd = 139;
     inline constexpr std::uint32_t code_signing_operations = 169;
     inline constexpr std::uint32_t code_signing_audit_operations = 170;
+    inline constexpr std::uint32_t kdebug_trace = 180;
     inline constexpr std::uint32_t set_group_id = 181;
     inline constexpr std::uint32_t set_effective_group_id = 182;
     inline constexpr std::uint32_t set_effective_user_id = 183;
@@ -418,8 +429,10 @@ namespace signal {
     inline constexpr std::uint32_t count = 32;
     inline constexpr std::uint32_t abort = 6;
     inline constexpr std::uint32_t kill = 9;
+    inline constexpr std::uint32_t segmentation_fault = 11;
     inline constexpr std::uint32_t bad_system_call = 12;
     inline constexpr std::uint32_t broken_pipe = 13;
+    inline constexpr std::uint32_t terminate = 15;
     inline constexpr std::uint32_t urgent = 16;
     inline constexpr std::uint32_t stop = 17;
     inline constexpr std::uint32_t terminal_stop = 18;
@@ -441,6 +454,8 @@ namespace extended_attribute {
     inline constexpr std::uint32_t no_follow = 0x0001;
     inline constexpr std::uint32_t create = 0x0002;
     inline constexpr std::uint32_t replace = 0x0004;
+    inline constexpr std::uint32_t no_security = 0x0008;
+    inline constexpr std::uint32_t no_default = 0x0010;
     inline constexpr std::size_t maximum_name_length = 127;
     inline constexpr std::string_view finder_info_name {
         "com.apple.FinderInfo"

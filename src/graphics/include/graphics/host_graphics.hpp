@@ -11,6 +11,7 @@
 #include <compare>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -111,11 +112,8 @@ public:
         CpuMapping& operator=(CpuMapping&&) = delete;
         ~CpuMapping();
 
-        [[nodiscard]] DisplayFrame& frame() { return surface_->cpu_frame_; }
-        [[nodiscard]] const DisplayFrame& frame() const
-        {
-            return surface_->cpu_frame_;
-        }
+        [[nodiscard]] DisplayFrame& frame();
+        [[nodiscard]] const DisplayFrame& frame() const;
         // Read the pixel generation under the mapping's existing surface lock.
         [[nodiscard]] std::uint64_t generation() const
         {
@@ -183,10 +181,11 @@ public:
         std::uint64_t cpu, gpu;
         [[nodiscard]] bool gpu_newer() const { return gpu > cpu; }
     };
-    // Compare the two representations under a single surface lock.
+    // Compare both representations under one surface lock.
     [[nodiscard]] Generations generations() const;
     [[nodiscard]] std::uint64_t cpu_generation() const;
     [[nodiscard]] std::uint64_t gpu_generation() const;
+    [[nodiscard]] std::uint64_t pixel_generation() const;
     [[nodiscard]] bool presentation_leased() const;
     // Published by the render FIFO only after a successful shared-target
     // flush. Any later writer revokes the region before it can be reused.
@@ -209,6 +208,19 @@ public:
     [[nodiscard]] CpuSnapshot snapshot_cpu(PerfCpuMapReason reason) const;
     [[nodiscard]] bool commit_cpu_readback(const CpuSnapshot& snapshot);
     void replace_cpu(std::span<const std::uint32_t> pixels);
+    void replace_cpu(std::vector<std::uint32_t>&& pixels);
+    // Publish a full CPU image with immutable pixels for an asynchronous consumer.
+    [[nodiscard]] std::shared_ptr<const DisplayFrame> replace_cpu_retained(
+        std::vector<std::uint32_t>&& pixels);
+    // Consume a readback baseline and keep a complete immutable image for
+    // future draws. A still-borrowed baseline stays immutable via COW.
+    // Prepare the new host image before publishing guest pixels. The publisher
+    // can lock guest pages, but must not call into this surface or a driver.
+    [[nodiscard]] std::shared_ptr<const DisplayFrame> replace_cpu_retained_region(
+        HostRectangle rectangle, std::span<const std::uint32_t> pixels,
+        std::shared_ptr<const DisplayFrame> baseline,
+        const std::function<bool()>& publish_guest,
+        std::optional<std::uint32_t> solid = std::nullopt);
     void replace_cpu_region(
         HostRectangle rectangle, std::span<const std::uint32_t> pixels);
     [[nodiscard]] std::optional<HostRectangle> cpu_damage() const;
@@ -234,6 +246,8 @@ private:
         std::vector<HostRectangle> rectangles;
     };
 
+    [[nodiscard]] const DisplayFrame& current_cpu_frame_locked() const;
+    [[nodiscard]] DisplayFrame& mutable_cpu_frame_locked();
     [[nodiscard]] std::size_t pixel_count() const
     {
         return static_cast<std::size_t>(descriptor_.width) * descriptor_.height;
@@ -243,6 +257,7 @@ private:
         std::optional<HostRectangle> damage = std::nullopt);
     void record_damage_locked(
         std::uint64_t generation, std::span<const HostRectangle> rectangles);
+    void trim_damage_history_locked() noexcept;
     void retain_presentation_lease();
     void release_presentation_lease();
 
@@ -250,6 +265,8 @@ private:
     HostSurfaceDescriptor descriptor_;
     mutable std::mutex mutex_;
     DisplayFrame cpu_frame_;
+    struct RetainedCpuPublication;
+    std::shared_ptr<RetainedCpuPublication> retained_cpu_frame_;
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
     std::shared_ptr<const CameraScanout> camera_scanout_;

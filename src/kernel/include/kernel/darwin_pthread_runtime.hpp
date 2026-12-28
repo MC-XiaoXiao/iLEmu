@@ -22,8 +22,8 @@
 namespace ilemu {
 
 struct DarwinPthreadRegistration {
-    std::uint32_t thread_start { };
-    std::uint32_t workqueue_thread_start { };
+    std::uint64_t thread_start { };
+    std::uint64_t workqueue_thread_start { };
     std::uint32_t pthread_size { };
     std::uint32_t reserved { };
     std::uint32_t target_concurrency { };
@@ -48,10 +48,10 @@ struct DarwinWorkqueueItem {
 struct DarwinWorkqueueWorker {
     std::uint32_t processor { };
     std::uint32_t port_name { };
-    std::uint32_t allocation_base { };
+    std::uint64_t allocation_base { };
     std::uint32_t allocation_size { };
-    std::uint32_t pthread_address { };
-    std::uint32_t stack_bottom { };
+    std::uint64_t pthread_address { };
+    std::uint64_t stack_bottom { };
     std::uint32_t priority { };
     bool idle { };
     bool overcommit { };
@@ -137,6 +137,14 @@ public:
         std::uint32_t processor) const;
     [[nodiscard]] std::optional<DarwinWorkqueueWorker> idle_worker() const;
     [[nodiscard]] std::vector<std::uint32_t> active_worker_processors() const;
+    [[nodiscard]] std::size_t workqueue_worker_count() const noexcept
+    {
+        return workers_.size();
+    }
+    [[nodiscard]] std::uint8_t workqueue_limit_flags() const noexcept
+    {
+        return workqueue_limit_flags_;
+    }
     void mark_worker_running(std::uint32_t processor, std::uint32_t priority,
         bool overcommit, std::uint32_t thread_class = 0U);
     void park_worker(std::uint32_t processor);
@@ -177,6 +185,7 @@ private:
 
     std::optional<DarwinPthreadRegistration> registration_;
     bool workqueue_open_ { };
+    std::uint8_t workqueue_limit_flags_ { };
     std::uint32_t workqueue_priority_count_ { };
     std::array<std::deque<DarwinWorkqueueItem>,
         maximum_workqueue_priority_count>

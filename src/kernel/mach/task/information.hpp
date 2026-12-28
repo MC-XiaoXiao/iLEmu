@@ -9,6 +9,10 @@
 #include <mach/xnu_task_statistics.hpp>
 #include <array>
 
+namespace ilemu {
+class XnuScheduler;
+}
+
 namespace ilemu::task_mig {
 class Information {
 public:
@@ -19,6 +23,9 @@ public:
         KernelSharedState& state, std::uint32_t caller, std::uint32_t object,
         KernelSharedState::MachMessage& request, const TaskMemoryStatisticsQuery& query,
         const TaskStatisticsQuery& time_query);
+    static std::optional<std::uint32_t> dispatch_arm64_locked(
+        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState::MachMessage& request, const XnuScheduler* scheduler);
     static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
         KernelSharedState& state, const ProcessContext& process,
         std::span<const std::uint32_t> registers, std::uint32_t bits,

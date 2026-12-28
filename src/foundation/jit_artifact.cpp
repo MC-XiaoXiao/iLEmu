@@ -177,8 +177,8 @@ namespace {
         return !key.content_identity.empty() && !key.layout_identity.empty() &&
                key.guest_pc == descriptor_pc && key.thumb == descriptor_thumb &&
                key.host_isa != JitHostIsa::Unknown &&
-               key.architecture <= ArmArchitectureVersion::Armv7 &&
-               key.cpu_model <= ArmCpuModelKind::AppleSwift;
+               key.architecture <= ArmArchitectureVersion::Armv8 &&
+               key.cpu_model <= ArmCpuModelKind::AppleCyclone;
     }
 
     class ArtifactFileLock {
@@ -1160,9 +1160,9 @@ namespace {
                 const auto format = read_u32(stream);
                 if (!host_features || !format ||
                     *architecture > static_cast<std::uint8_t>(
-                                        ArmArchitectureVersion::Armv7) ||
+                                        ArmArchitectureVersion::Armv8) ||
                     *cpu_model > static_cast<std::uint8_t>(
-                                     ArmCpuModelKind::AppleSwift) ||
+                                     ArmCpuModelKind::AppleCyclone) ||
                     *host_isa > static_cast<std::uint8_t>(JitHostIsa::Arm64)) {
                     return std::nullopt;
                 }

@@ -8,9 +8,11 @@
 #include "information.hpp"
 #include <algorithm>
 #include "cpu_time.hpp"
+#include "foundation/address_space64.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "../transport/kernel_reply.hpp"
 #include "kernel/mach_task_info_abi.hpp"
+#include "mach/xnu_scheduler.hpp"
 
 namespace ilemu::task_mig {
 using namespace mach_support;
@@ -139,6 +141,68 @@ std::optional<std::uint32_t> Information::dispatch_locked(AddressSpace& memory,
 {
     const auto result = evaluate_locked(memory, state, caller, object, request.bytes, query, time_query);
     return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier, result.payload());
+}
+
+std::optional<std::uint32_t> Information::dispatch_arm64_locked(
+    KernelSharedState& state, const ProcessContext& process,
+    KernelSharedState::MachMessage& request, const XnuScheduler* scheduler)
+{
+    const auto send = [&](const Result& result) {
+        return mach_ipc::enqueue_kernel_reply_locked(
+            state, request, identifier, result.payload());
+    };
+    const auto bytes = std::span { request.bytes };
+    if (bytes.size() != 40U ||
+        (read_little_word(bytes, 0U) & darwin::mig_wire::message_complex_bit) != 0U)
+        return send(Result { darwin::mig::bad_arguments });
+    const auto reply = request.reply_object
+        ? state.mach_port_objects.lookup(*request.reply_object) : std::nullopt;
+    if (request.destination_send_object != request.destination ||
+        !reply || reply->receive_owner != process.pid)
+        return send(Result { darwin::mach::invalid_argument });
+
+    const auto control = state.task_port_pids.find(request.destination);
+    const auto name = state.task_name_port_pids.find(request.destination);
+    if ((control == state.task_port_pids.end() || control->second != process.pid) &&
+        name == state.task_name_port_pids.end())
+        return send(Result { darwin::mach::invalid_argument });
+    const auto pid = name == state.task_name_port_pids.end()
+        ? process.pid : name->second;
+    const auto target = state.processes.find(pid);
+    if (target == state.processes.end() || target->second.exited)
+        return send(Result { darwin::mach::invalid_argument });
+
+    // A task name grants only these aggregate counters.
+    const auto flavor = read_little_word(bytes, 32U);
+    const bool active_threads = flavor == thread_times_flavor;
+    const auto count = active_threads ? thread_times_word_count
+        : flavor == basic_64_2_flavor ? basic_64_2_word_count : 0U;
+    if (count == 0U || read_little_word(bytes, 36U) < count || !scheduler)
+        return send(Result { darwin::mach::invalid_argument });
+    const auto statistics = scheduler->task_statistics(pid, active_threads);
+    if (!statistics)
+        return send(Result { darwin::mach::invalid_argument });
+
+    Result result;
+    result.words[3] = static_cast<std::uint32_t>(count);
+    result.count = 4U + count;
+    auto info = std::span { result.words }.subspan(4U, count);
+    CpuTime::write(flavor, *statistics, info);
+    if (!active_threads) {
+        const auto memory = state.arm64_task_address_spaces.find(pid);
+        if (memory == state.arm64_task_address_spaces.end())
+            return send(Result { darwin::mach::invalid_argument });
+        const auto usage = memory->second->memory_usage();
+        const auto wide = [&info](std::size_t offset, std::uint64_t value) {
+            info[offset] = static_cast<std::uint32_t>(value);
+            info[offset + 1] = static_cast<std::uint32_t>(value >> 32U);
+        };
+        info[0] = target->second.task_user_stop_count;
+        wide(1, usage.virtual_bytes);
+        wide(3, usage.resident_bytes);
+        info[9] = timeshare_policy;
+    }
+    return send(result);
 }
 
 std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& memory,

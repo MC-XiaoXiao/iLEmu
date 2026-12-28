@@ -31,6 +31,22 @@ class ConnectMethodCodec {
     static constexpr std::uint32_t mach_ndr_native = 0;
     static constexpr std::uint32_t mach_ndr_little_endian = 1;
     static constexpr std::uint32_t mig_reply_id_delta = 100;
+    // Async requests prepend a make-send descriptor and compressed references.
+    static constexpr auto reference_count_offset =
+        darwin::mig_wire::complex_request_word(1, 0);
+    static constexpr auto reference_offset =
+        darwin::mig_wire::complex_request_word(1, 1);
+    static constexpr auto maximum_async_prefix =
+        reference_offset - iokit_abi::connect_method::selector_offset +
+        iokit_abi::display_vsync::async_reference_count *
+            iokit_abi::connect_method::scalar_size;
+    static constexpr auto maximum_request_size = maximum_async_prefix +
+        iokit_abi::connect_method::scalar_input_offset +
+        iokit_abi::connect_method::inband_count_size +
+        iokit_abi::connect_method::maximum_scalar_count *
+            iokit_abi::connect_method::scalar_size +
+        iokit_abi::connect_method::maximum_inband_size +
+        iokit_abi::connect_method::mach_vm64_trailing_request_size;
 
 public:
     // Output ordering and address width are independent MIG ABI properties.
@@ -77,7 +93,6 @@ public:
         std::uint32_t& error, IOKitMethodHle::Call* native_call = nullptr,
         bool asynchronous = false)
     {
-        using namespace iokit_abi::connect_method;
         error = darwin::mig::bad_arguments;
         // ipc_kmsg_get validates transfer size and copies the entire request
         // before MIG checks its compressed arrays or calls a user client.
@@ -86,19 +101,6 @@ public:
             error = darwin::mach_message::send_message_too_small;
             return std::nullopt;
         }
-        // io_connect_async_method adds a make-send descriptor and a
-        // compressed array of 64-bit references before the selector. The
-        // scalar, structure and OOL fields use the synchronous layout.
-        constexpr auto reference_count_offset =
-            darwin::mig_wire::complex_request_word(1, 0);
-        constexpr auto reference_offset =
-            darwin::mig_wire::complex_request_word(1, 1);
-        constexpr auto maximum_async_prefix = reference_offset - selector_offset +
-            iokit_abi::display_vsync::async_reference_count * scalar_size;
-        constexpr auto maximum_request_size =
-            scalar_input_offset + inband_count_size +
-            maximum_scalar_count * scalar_size + maximum_inband_size +
-            mach_vm64_trailing_request_size + maximum_async_prefix;
         if (static_cast<std::uint64_t>(address) + send_size > (1ULL << 32U)) {
             error = darwin::mach_message::send_invalid_data;
             return std::nullopt;
@@ -113,6 +115,22 @@ public:
             error = darwin::mach_message::send_invalid_data;
             return std::nullopt;
         }
+        return decode(std::span { bytes }.first(send_size), version, error,
+            native_call, asynchronous);
+    }
+
+    static std::optional<Request> decode(std::span<const std::byte> bytes,
+        DarwinVersion version, std::uint32_t& error,
+        IOKitMethodHle::Call* native_call = nullptr, bool asynchronous = false)
+    {
+        using namespace iokit_abi::connect_method;
+        error = darwin::mig::bad_arguments;
+        const auto send_size = bytes.size();
+        const auto minimum_size =
+            scalar_input_offset + inband_count_size + trailing_request_size;
+        if (send_size < minimum_size || send_size > maximum_request_size ||
+            send_size % darwin::mig_wire::word_size != 0)
+            return std::nullopt;
         const auto word = [&](std::size_t offset) {
             std::uint32_t value = 0;
             for (std::size_t index = 0; index < sizeof(value); ++index)
@@ -124,11 +142,9 @@ public:
             return static_cast<std::uint64_t>(word(offset)) |
                    (static_cast<std::uint64_t>(word(offset + 4U)) << 32U);
         };
-        constexpr auto minimum_size =
-            scalar_input_offset + inband_count_size + trailing_request_size;
         const bool complex = (word(darwin::mig_wire::header_bits_offset) &
             darwin::mig_wire::message_complex_bit) != 0;
-        if (complex != asynchronous || send_size < minimum_size)
+        if (complex != asynchronous)
             return std::nullopt;
         Request request;
         std::uint32_t prefix = 0;
@@ -163,9 +179,11 @@ public:
             return std::nullopt;
         const auto tail =
             input_offset + aligned_inband_output_size(input_count);
+        if (tail > send_size)
+            return std::nullopt;
         const auto tail_size = send_size - tail;
-        if (tail > send_size || (tail_size != trailing_request_size &&
-                tail_size != mach_vm64_trailing_request_size))
+        if (tail_size != trailing_request_size &&
+            tail_size != mach_vm64_trailing_request_size)
             return std::nullopt;
         request.profile = Profile::fallback(version);
         request.profile.wide = tail_size == mach_vm64_trailing_request_size;
@@ -239,15 +257,12 @@ public:
         return 0;
     }
 
-    static std::uint32_t write_reply(AddressSpace& memory,
-        std::uint32_t address, std::uint32_t local_port,
-        std::uint32_t message_id, std::uint32_t receive_size,
+    static std::vector<std::uint32_t> encode_reply_payload(
         const Result& result, Profile profile,
         std::uint64_t out_of_line_output_size)
     {
         if (result.return_code != iokit_abi::success)
-            return write_error(memory, address, local_port, message_id,
-                receive_size, result.return_code);
+            return { mach_ndr_native, mach_ndr_little_endian, result.return_code };
         using namespace iokit_abi::connect_method;
         const auto scalar_count =
             static_cast<std::uint32_t>(std::min<std::size_t>(
@@ -279,54 +294,67 @@ public:
         }
         const auto ool_reply_size =
             mach_vm64_ool ? mach_vm64_ool_reply_size : natural32_ool_reply_size;
-        const auto encoded_reply_size =
-            static_cast<std::uint32_t>(ool_output_offset + ool_reply_size);
-        if (encoded_reply_size > receive_size)
-            return mach_rcv_invalid_data;
-        const std::vector<std::byte> cleared_reply(encoded_reply_size);
-        if (!memory.copy_in(address, cleared_reply))
-            return mach_rcv_invalid_data;
+        constexpr auto header_size = darwin::mig_wire::message_header_size;
+        constexpr auto word_size = darwin::mig_wire::word_size;
+        std::vector<std::uint32_t> payload(
+            (ool_output_offset + ool_reply_size - header_size) / word_size);
         const auto write = [&](std::uint32_t offset, std::uint32_t value) {
-            return memory.write32(address + offset, value);
+            payload[(offset - header_size) / word_size] = value;
         };
-        if (!write(darwin::mig_wire::header_bits_offset, mach_reply_bits) ||
-            !write(darwin::mig_wire::header_size_offset, encoded_reply_size) ||
-            !write(darwin::mig_wire::header_remote_port_offset, local_port) ||
-            !write(darwin::mig_wire::header_identifier_offset,
-                message_id + mig_reply_id_delta) ||
-            !write(darwin::mig_wire::message_header_size, mach_ndr_native) ||
-            !write(darwin::mig_wire::message_header_size +
-                       darwin::mig_wire::word_size,
-                mach_ndr_little_endian) ||
-            !write(return_code_offset, result.return_code) ||
-            !write(scalar_count_offset, scalar_count) ||
-            !write(inband_count_offset, inband_count)) {
-            return mach_rcv_invalid_data;
-        }
+        write(header_size, mach_ndr_native);
+        write(header_size + word_size, mach_ndr_little_endian);
+        write(return_code_offset, result.return_code);
+        write(scalar_count_offset, scalar_count);
+        write(inband_count_offset, inband_count);
         for (std::uint32_t index = 0; index < scalar_count; ++index) {
             const auto scalar_offset =
                 scalar_bytes_offset + index * scalar_size;
-            if (!write(scalar_offset,
-                    static_cast<std::uint32_t>(result.scalar_output[index])) ||
-                !write(scalar_offset + sizeof(std::uint32_t),
-                    static_cast<std::uint32_t>(
-                        result.scalar_output[index] >> 32U))) {
-                return mach_rcv_invalid_data;
+            write(scalar_offset,
+                static_cast<std::uint32_t>(result.scalar_output[index]));
+            write(scalar_offset + word_size,
+                static_cast<std::uint32_t>(result.scalar_output[index] >> 32U));
+        }
+        for (std::uint32_t index = 0; index < inband_count; ++index) {
+            payload[(inband_bytes_offset - header_size + index) / word_size] |=
+                std::to_integer<std::uint32_t>(result.inband_output[index])
+                << (index % word_size * 8U);
+        }
+        write(ool_output_offset,
+            static_cast<std::uint32_t>(out_of_line_output_size));
+        if (mach_vm64_ool)
+            write(ool_output_offset + word_size,
+                static_cast<std::uint32_t>(out_of_line_output_size >> 32U));
+        return payload;
+    }
+
+    static std::uint32_t write_reply(AddressSpace& memory,
+        std::uint32_t address, std::uint32_t local_port,
+        std::uint32_t message_id, std::uint32_t receive_size,
+        const Result& result, Profile profile,
+        std::uint64_t out_of_line_output_size)
+    {
+        constexpr auto header_size = darwin::mig_wire::message_header_size;
+        constexpr auto word_size = darwin::mig_wire::word_size;
+        const auto payload =
+            encode_reply_payload(result, profile, out_of_line_output_size);
+        const auto size =
+            static_cast<std::uint32_t>(header_size + payload.size() * word_size);
+        if (size > receive_size)
+            return mach_rcv_invalid_data;
+        const std::array header {
+            mach_reply_bits, size, local_port, 0U, 0U, message_id + mig_reply_id_delta
+        };
+        auto cursor = address;
+        const auto write_words = [&](std::span<const std::uint32_t> words) {
+            for (const auto word : words) {
+                if (!memory.write32(cursor, word))
+                    return false;
+                cursor += word_size;
             }
-        }
-        if (inband_count != 0 &&
-            !memory.copy_in(address + inband_bytes_offset,
-                std::span<const std::byte> {
-                    result.inband_output.data(), inband_count })) {
+            return true;
+        };
+        if (!write_words(header) || !write_words(payload))
             return mach_rcv_invalid_data;
-        }
-        if (!write(ool_output_offset,
-                static_cast<std::uint32_t>(out_of_line_output_size)) ||
-            (mach_vm64_ool && !write(ool_output_offset + sizeof(std::uint32_t),
-                                  static_cast<std::uint32_t>(
-                                      out_of_line_output_size >> 32U)))) {
-            return mach_rcv_invalid_data;
-        }
         return 0;
     }
 };

@@ -31,12 +31,12 @@ namespace {
     constexpr std::uint32_t workqueue_stack_size = 512U * 1024U;
     constexpr std::uint32_t pthread_dynamic_base = 0x1000'0000U;
     [[nodiscard]] std::uint32_t thread_pointer_for_pthread(
-        const DarwinPthreadRegistration& registration, std::uint32_t pthread_address) noexcept
+        const DarwinPthreadRegistration& registration, std::uint64_t pthread_address) noexcept
     {
-        return pthread_address + registration.tsd_offset;
+        return static_cast<std::uint32_t>(pthread_address) + registration.tsd_offset;
     }
 
-    std::uint32_t pthread_start_cpsr(std::uint32_t entry)
+    std::uint32_t pthread_start_cpsr(std::uint64_t entry)
     {
         return (entry & 1U) != 0U ? std::uint32_t { 0x30U }
                                   : std::uint32_t { 0x10U };
@@ -48,9 +48,9 @@ namespace {
         bool reuse)
     {
         std::array<std::uint32_t, 16> state { };
-        state[0] = worker.pthread_address;
+        state[0] = static_cast<std::uint32_t>(worker.pthread_address);
         state[1] = worker.port_name;
-        state[2] = worker.stack_bottom;
+        state[2] = static_cast<std::uint32_t>(worker.stack_bottom);
         state[3] = item.address;
         state[4] = reuse ? 1U : 0U;
         if (item.delivery == DarwinWorkqueueDelivery::DispatchThread ||
@@ -68,8 +68,9 @@ namespace {
                 (item.overcommit ? DarwinPthreadRuntime::workqueue_overcommit : 0U);
         }
         state[5] = 0;
-        state[13] = worker.pthread_address & ~std::uint32_t { 0x0fU };
-        state[15] = registration.workqueue_thread_start & ~std::uint32_t { 1U };
+        state[13] = state[0] & ~std::uint32_t { 0x0fU };
+        state[15] = static_cast<std::uint32_t>(registration.workqueue_thread_start) &
+                    ~std::uint32_t { 1U };
         return state;
     }
 
@@ -506,7 +507,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
         state[4] = stack_argument;
         state[5] = flags;
         state[13] = stack_pointer & ~std::uint32_t { 0x0fU };
-        state[15] = registration->thread_start & ~std::uint32_t { 1U };
+        state[15] = static_cast<std::uint32_t>(registration->thread_start) &
+                    ~std::uint32_t { 1U };
         const auto cpsr = (registration->thread_start & 1U) != 0U
                               ? std::uint32_t { 0x30U }
                               : std::uint32_t { 0x10U };

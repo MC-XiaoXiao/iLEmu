@@ -170,7 +170,7 @@ struct XnuThreadSchedulingInfo {
     bool depressed { };
 };
 
-enum class XnuThreadSuspension : std::uint8_t { User, Process, Preparation };
+enum class XnuThreadSuspension : std::uint8_t { User, Process, Preparation, CpuLimit };
 
 // Mach absolute-time values, independent of execution tick rounding.
 struct XnuRealtimePolicy {
@@ -262,6 +262,7 @@ public:
         std::int32_t task_priority, std::int32_t priority);
     bool set_requested_qos(XnuThreadId thread, XnuThreadQosPolicy policy);
     void set_task_qos_policy(std::uint32_t process, XnuTaskQosPolicy policy);
+    void set_task_background(std::uint32_t process, bool background);
     bool set_qos_override_priority(
         XnuThreadId thread, std::optional<std::int32_t> priority);
     bool promote_user_thread(XnuThreadId owner, XnuThreadId donor,
@@ -273,7 +274,8 @@ public:
     bool set_realtime(XnuThreadId thread, std::uint64_t period_ticks,
         std::uint64_t computation_ticks, std::uint64_t constraint_ticks,
         bool preemptible);
-    bool set_realtime_policy(XnuThreadId thread, XnuRealtimePolicy policy);
+    bool set_realtime_policy(XnuThreadId thread, XnuRealtimePolicy policy,
+        std::uint64_t absolute_time_frequency = 1'000'000'000U);
     // Realtime policy deadlines are defined from mach_absolute_time(), not
     // from the amount of guest execution that has completed. The interactive
     // host loop updates this converted device-clock value before processing
@@ -345,7 +347,9 @@ public:
     }
 
     [[nodiscard]] XnuPreemption preemption_for(
-        XnuThreadId running_thread, std::size_t processor) const;
+        XnuThreadId running_thread, std::size_t processor,
+        std::span<const XnuScheduledSlice> completed_lanes = {},
+        bool* equal_peer = nullptr) const;
     // XNU's scheduler policy owns the yield decision. Resolve the physical
     // processor from the running thread instead of confusing it with the
     // emulator's per-process CPU-context slot.
@@ -381,6 +385,11 @@ public:
         return processor_run_queues_.size();
     }
     [[nodiscard]] std::size_t runnable_count() const { return runnable_count_; }
+    static constexpr std::uint64_t load_average_scale = 2048;
+    [[nodiscard]] const std::array<std::uint32_t, 3>& load_average() const noexcept
+    {
+        return load_average_;
+    }
     [[nodiscard]] std::size_t host_await_count() const { return host_await_count_; }
     [[nodiscard]] bool host_continuation_allowed(XnuThreadId thread) const;
     // Host cooperation may use this read-only count to bound one wall-clock
@@ -505,7 +514,8 @@ private:
         std::optional<std::size_t> queued_processor;
         std::optional<std::uint64_t> depression_deadline;
         std::uint32_t suspend_count { };
-        std::array<std::uint32_t, 3> suspension_counts { };
+        std::array<std::uint32_t,
+            static_cast<std::size_t>(XnuThreadSuspension::CpuLimit) + 1> suspension_counts { };
         std::uint64_t user_ticks { };
         bool resume_runnable { };
         bool wake_pending { };
@@ -604,6 +614,8 @@ private:
     std::size_t waiting_count_ { };
     std::size_t host_await_count_ { };
     XnuSchedulerLoad scheduler_load_;
+    std::array<std::uint32_t, 3> load_average_ { };
+    std::uint64_t load_average_sample_tick_ { };
     std::uint64_t quantum_ticks_ { };
     std::uint64_t scheduler_tick_ticks_ { };
     std::uint32_t guest_ticks_per_second_ { };

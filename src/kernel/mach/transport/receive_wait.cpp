@@ -7,32 +7,67 @@
 
 namespace ilemu {
 
+KernelSharedState::MachReceiveWaiters::Ticket*
+KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destination)
+{
+    if (mach_receive_waiters.empty())
+        return nullptr;
+    auto* selected = mach_receive_waiters.first(destination);
+    auto position =
+        selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
+    if (const auto links = mach_port_set_links_by_member.find(destination);
+        links != mach_port_set_links_by_member.end()) {
+        for (const auto& link : links->second) {
+            if (link.wait_queue_sequence >= position)
+                continue;
+            if (auto* receiver = mach_receive_waiters.first(link.set_object)) {
+                selected = receiver;
+                position = link.wait_queue_sequence;
+            }
+        }
+    }
+    return selected;
+}
+
 std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message)
 {
-    using State = MachReceiveWaiters::State;
     if (mach_receive_waiters.empty())
         return std::nullopt;
     const auto queue = mach_queues.find(destination);
     // An older queued message must win over a newly arriving one.
     if (queue != mach_queues.end() && !queue->second.empty())
         return std::nullopt;
+    const auto receiver = assign_mach_message_to_waiter_locked(destination, message);
+    if (receiver)
+        note_mach_message_dequeued_locked(destination);
+    return receiver;
+}
+
+void KernelSharedState::handoff_queued_mach_messages_locked(
+    std::uint32_t destination)
+{
+    if (mach_receive_waiters.empty())
+        return;
+    const auto queue = mach_queues.find(destination);
+    if (queue == mach_queues.end())
+        return;
+    // XNU ipc_mqueue_add matches queued messages to new waiters immediately.
+    // Once selected, delivery survives changes to the port's set membership.
+    auto& messages = queue->second;
+    while (!messages.empty() &&
+           assign_mach_message_to_waiter_locked(destination, messages.front())) {
+        messages.pop_front();
+        note_mach_message_dequeued_locked(destination);
+    }
+}
+
+std::optional<XnuThreadId> KernelSharedState::assign_mach_message_to_waiter_locked(
+    std::uint32_t destination, MachMessage& message)
+{
+    using State = MachReceiveWaiters::State;
     for (;;) {
-        auto* selected = mach_receive_waiters.first(destination);
-        auto position =
-            selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
-        if (const auto links = mach_port_set_links_by_member.find(destination);
-            links != mach_port_set_links_by_member.end()) {
-            for (const auto& link : links->second) {
-                if (link.wait_queue_sequence >= position)
-                    continue;
-                if (auto* receiver =
-                        mach_receive_waiters.first(link.set_object)) {
-                    selected = receiver;
-                    position = link.wait_queue_sequence;
-                }
-            }
-        }
+        auto* selected = preferred_mach_receive_waiter_locked(destination);
         if (!selected)
             return std::nullopt;
         const auto& receive = selected->receive;
@@ -53,15 +88,17 @@ std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
             mach_queue_generation.note_enqueue(object);
             continue;
         }
-        selected->message_size =
-            static_cast<std::uint32_t>(message.bytes.size());
+        const auto message_size = selected->wide_descriptors
+            ? mach_ipc::lp64_message_size(message.bytes)
+            : message.bytes.size();
+        selected->message_size = static_cast<std::uint32_t>(message_size);
         if ((receive.options & darwin::mach_message::option_receive_large) !=
                 0 &&
             receive.receive_size <
                 mach_ipc::receive_buffer_size(
-                    message.bytes.size(), receive.options, darwin_version)) {
-            // LARGE reports size without consuming. Continue with the next
-            // waiter before publishing this message to the port queue.
+                    message_size, receive.options, darwin_version)) {
+            // LARGE reports size without consuming. Offer the same message
+            // to the next waiter.
             mach_receive_waiters.complete(*selected, State::TooLarge);
             mach_queue_generation.note_enqueue(object);
             continue;
@@ -76,9 +113,6 @@ std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
         mach_queue_generation.note_enqueue(object);
         const auto receiver = XnuThreadId { selected->task,
             static_cast<std::uint32_t>(receive.processor) };
-        // Direct delivery releases the slot now, even when the receiver is
-        // suspended. Existing sender reservations and notifications share it.
-        note_mach_message_dequeued_locked(destination);
         return receiver;
     }
 }

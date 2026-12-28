@@ -327,9 +327,10 @@ namespace {
         }
     }
 
-    std::size_t common_fixed_size(std::uint32_t mask)
+    std::size_t common_fixed_size(std::uint32_t mask, AttributeTimeLayout layout)
     {
         using namespace attribute;
+        const auto timespec_size = layout == AttributeTimeLayout::Time64 ? 16U : 8U;
         std::size_t size = 0;
         if (mask & common_name)
             size += 8;
@@ -350,15 +351,15 @@ namespace {
         if (mask & common_script)
             size += 4;
         if (mask & common_creation_time)
-            size += 8;
+            size += timespec_size;
         if (mask & common_modification_time)
-            size += 8;
+            size += timespec_size;
         if (mask & common_change_time)
-            size += 8;
+            size += timespec_size;
         if (mask & common_access_time)
-            size += 8;
+            size += timespec_size;
         if (mask & common_backup_time)
-            size += 8;
+            size += timespec_size;
         if (mask & common_finder_info)
             size += 32;
         if (mask & common_owner_id)
@@ -752,7 +753,7 @@ static std::vector<std::byte> pack_object_attributes(const Metadata& metadata,
     std::size_t type_size)
 {
     using namespace attribute;
-    const auto fixed_size = 4U + common_fixed_size(request.common) + type_size;
+    const auto fixed_size = 4U + common_fixed_size(request.common, request.time_layout) + type_size;
     const auto name_size = (request.common & common_name) != 0
                                ? (metadata.name.size() + 1U + 3U) & ~3U
                                : 0U;
@@ -775,8 +776,13 @@ static std::vector<std::byte> pack_object_attributes(const Metadata& metadata,
         word(0);
     };
     auto timestamp = [&](Timestamp value) {
-        word(static_cast<std::uint32_t>(value.seconds));
-        word(static_cast<std::uint32_t>(value.nanoseconds));
+        if (request.time_layout == AttributeTimeLayout::Time64) {
+            wide(static_cast<std::uint64_t>(value.seconds));
+            wide(static_cast<std::uint64_t>(value.nanoseconds));
+        } else {
+            word(static_cast<std::uint32_t>(value.seconds));
+            word(static_cast<std::uint32_t>(value.nanoseconds));
+        }
     };
     // ATTR_CMN_RETURNED_ATTRS precedes all ordinary common attributes.
     if (request.common & common_returned_attributes) {
@@ -887,6 +893,31 @@ static std::vector<std::byte> pack_object_attributes(const Metadata& metadata,
     return result;
 }
 
+bool append_directory_entry64(std::vector<std::byte>& buffer,
+    std::size_t capacity, std::string_view name, std::uint64_t catalog_id,
+    std::uint64_t seek_offset, std::uint8_t type)
+{
+    constexpr std::size_t maximum_name_length = 1023;
+    if (name.size() > maximum_name_length || buffer.size() > capacity)
+        return false;
+    // HFS EXT_DIRENT_LEN adds the terminating NUL and struct tail padding.
+    const auto record_size = (25U + name.size() + 7U) & ~std::size_t { 7 };
+    if (record_size > capacity - buffer.size())
+        return false;
+    const auto start = buffer.size();
+    buffer.resize(start + record_size);
+    const auto record = std::span(buffer).subspan(start, record_size);
+    write64(record, 0, catalog_id);
+    write64(record, 8, seek_offset);
+    record[16] = static_cast<std::byte>(record_size);
+    record[17] = static_cast<std::byte>(record_size >> 8U);
+    record[18] = static_cast<std::byte>(name.size());
+    record[19] = static_cast<std::byte>(name.size() >> 8U);
+    record[20] = static_cast<std::byte>(type);
+    std::memcpy(record.data() + 21, name.data(), name.size());
+    return true;
+}
+
 std::vector<std::byte> MetadataProvider::pack_attributes(
     const Metadata& metadata, const AttributeRequest& request,
     std::string_view guest_path)
@@ -901,7 +932,7 @@ std::size_t MetadataProvider::directory_entry_budget(const AttributeRequest& req
     // HFS sizes its catalog batch using the fixed fields and an estimated
     // 22-byte name, even when ATTR_CMN_NAME was not requested.
     constexpr std::size_t average_name_size = 22;
-    return 4U + common_fixed_size(request.common) +
+    return 4U + common_fixed_size(request.common, request.time_layout) +
            directory_fixed_size(request.directory) + file_fixed_size(request.file) +
            average_name_size;
 }
@@ -920,7 +951,7 @@ std::vector<std::byte> MetadataProvider::pack_volume_attributes(
     const AttributeRequest& request)
 {
     using namespace attribute;
-    const auto fixed_size = 4U + common_fixed_size(request.common) +
+    const auto fixed_size = 4U + common_fixed_size(request.common, request.time_layout) +
                             volume_fixed_size(request.volume);
     std::size_t variable_size = 0;
     if (request.common & common_name) {
@@ -952,8 +983,13 @@ std::vector<std::byte> MetadataProvider::pack_volume_attributes(
         word(0);
     };
     auto timestamp = [&](Timestamp value) {
-        word(static_cast<std::uint32_t>(value.seconds));
-        word(static_cast<std::uint32_t>(value.nanoseconds));
+        if (request.time_layout == AttributeTimeLayout::Time64) {
+            wide(static_cast<std::uint64_t>(value.seconds));
+            wide(static_cast<std::uint64_t>(value.nanoseconds));
+        } else {
+            word(static_cast<std::uint32_t>(value.seconds));
+            word(static_cast<std::uint32_t>(value.nanoseconds));
+        }
     };
     auto string = [&](std::string_view value) {
         word(static_cast<std::uint32_t>(variable_cursor - cursor));
@@ -1134,10 +1170,11 @@ std::optional<std::vector<std::byte>> MetadataProvider::named_attribute(
 {
     if (name.empty() || name.size() > 127U)
         return std::nullopt;
-    if (name == "com.apple.ResourceFork") {
+    if (name == "com.apple.ResourceFork" && !path.empty()) {
         const auto sidecar = resource_sidecar(path);
         std::error_code error;
-        if (std::filesystem::is_regular_file(sidecar, error)) {
+        if (std::filesystem::is_regular_file(
+                std::filesystem::symlink_status(sidecar, error))) {
             const auto size = std::filesystem::file_size(sidecar, error);
             if (error || size == 0 ||
                 size > static_cast<std::uint64_t>(
@@ -1160,8 +1197,6 @@ std::optional<std::vector<std::byte>> MetadataProvider::named_attribute(
             [](std::byte value) { return value == std::byte { }; })) {
         return std::nullopt;
     }
-    if (result && result->empty())
-        return std::nullopt;
     return result;
 }
 

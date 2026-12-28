@@ -343,7 +343,7 @@ namespace {
     std::optional<HostAddress> to_host_address(std::span<const std::byte> bytes,
         HostNetworkPolicy policy, bool binding, std::uint32_t& error,
         bool* dns_redirected = nullptr,
-        bool* local_address_redirected = nullptr)
+        bool* local_address_redirected = nullptr, bool virtual_loopback_address = false)
     {
         if (dns_redirected)
             *dns_redirected = false;
@@ -373,9 +373,10 @@ namespace {
                 &address.sin_addr, bytes.data() + 4, sizeof(address.sin_addr));
             const auto guest_client_address = std::equal(bytes.begin() + 4,
                 bytes.begin() + 8, virtual_network::client_address.begin());
-            if (binding && policy == HostNetworkPolicy::Host &&
-                guest_client_address) {
-                address.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (binding && guest_client_address &&
+                (policy == HostNetworkPolicy::Host || virtual_loopback_address)) {
+                address.sin_addr.s_addr = htonl(policy == HostNetworkPolicy::Loopback
+                    ? INADDR_LOOPBACK : INADDR_ANY);
                 if (local_address_redirected)
                     *local_address_redirected = true;
             } else if (!binding && policy == HostNetworkPolicy::Host &&
@@ -675,13 +676,15 @@ HostSocketResult HostSocket::finish_connect()
     return result;
 }
 
-HostSocketResult HostSocket::bind(std::span<const std::byte> darwin_address)
+HostSocketResult HostSocket::bind(std::span<const std::byte> darwin_address,
+    bool virtual_loopback_address)
 {
     const ReadinessMutation mutation { event_resource_ };
     std::uint32_t address_error = 0;
     bool local_address_redirected = false;
     const auto address = to_host_address(darwin_address, policy_, true,
-        address_error, nullptr, &local_address_redirected);
+        address_error, nullptr, &local_address_redirected,
+        policy_ == HostNetworkPolicy::Loopback && virtual_loopback_address);
     if (!address)
         return darwin_error_result(address_error);
     if (::bind(descriptor_,
@@ -801,12 +804,13 @@ HostSocketResult HostSocket::send(std::span<const std::byte> bytes,
 }
 
 HostSocketResult HostSocket::receive(
-    std::size_t capacity, SocketReceiveTarget* target)
+    std::size_t capacity, SocketReceiveTarget* target, bool peek)
 {
     const ReadinessMutation mutation { event_resource_ };
     std::lock_guard lock {receive_mutex_};
     const bool stable_destination = target && target->can_copy_without_fault(capacity);
-    auto result = receive_locked(capacity, target && !stable_destination ? MSG_PEEK : 0);
+    auto result = receive_locked(
+        capacity, peek || (target && !stable_destination) ? MSG_PEEK : 0);
     if (result.status != HostSocketStatus::Success)
         return result;
     if (receive_metadata_consumed_) {
@@ -815,6 +819,11 @@ HostSocketResult HostSocket::receive(
         result.destination_address.clear();
         result.interface_index.reset();
         result.hop_limit.reset();
+    }
+    if (peek) {
+        if (target && !target->copy(result.bytes))
+            return error_result(EFAULT);
+        return result;
     }
     if (!target) {
         receive_metadata_consumed_ = false;
@@ -862,6 +871,13 @@ HostSocketResult HostSocket::receive_locked(std::size_t capacity, int flags)
     result.transferred = static_cast<std::size_t>(transferred);
     result.bytes.resize(result.transferred);
     result.address = to_darwin_address(address, message.msg_namelen);
+    if (address.ss_family == AF_INET6 && result.address.size() == 28) {
+        const auto& source = reinterpret_cast<const sockaddr_in6&>(address);
+        if (source.sin6_scope_id != 0) {
+            const auto index = to_darwin_interface_index(policy_, source.sin6_scope_id);
+            std::memcpy(result.address.data() + 24, &index, sizeof(index));
+        }
+    }
     const bool dns_reply = (connected_to_dns_proxy_ || sent_to_dns_proxy_) &&
                            is_resolver_reply(address);
     if (dns_reply && result.address.size() >= 8)

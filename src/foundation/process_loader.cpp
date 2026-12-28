@@ -130,6 +130,41 @@ namespace {
 
 } // namespace
 
+ProcessImageAbi select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture)
+{
+    return device_architecture == ArmArchitectureVersion::Armv8 &&
+            MachOImage64::supports(executable)
+        ? ProcessImageAbi::Arm64
+        : ProcessImageAbi::Arm32;
+}
+
+std::optional<ProcessImageAbi> select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture,
+    std::span<const std::uint32_t> binary_preferences)
+{
+    constexpr std::uint32_t cpu_type_any = 0xffffffffU;
+    if (binary_preferences.empty() || binary_preferences.front() == 0)
+        return select_process_image_abi(executable, device_architecture);
+
+    for (const auto preference : binary_preferences) {
+        if (preference == 0)
+            break;
+        if (preference == cpu_type_any)
+            return select_process_image_abi(executable, device_architecture);
+        if (preference == arm64_mach_cpu_type &&
+            device_architecture == ArmArchitectureVersion::Armv8 &&
+            MachOImage64::supports(executable))
+            return ProcessImageAbi::Arm64;
+        if (preference == arm_mach_cpu_type &&
+            MachOImage::supports_arm32(executable, device_architecture))
+            return ProcessImageAbi::Arm32;
+    }
+    return std::nullopt;
+}
+
 ProcessImageLoader::ProcessImageLoader(std::filesystem::path rootfs,
     ArmArchitectureVersion architecture, ExecutableCatalog* catalog)
     : rootfs_ { std::move(rootfs) }

@@ -3,12 +3,21 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_runtime STATIC
+    arm64_gles_bridge.cpp
+    arm64_host_gles.cpp
+    arm64_program_gles.cpp
+    arm64_sync_gles.cpp
+    arm64_process_image.cpp
+    arm64_session.cpp
+    arm64_perf.cpp
+    arm64_thread_contexts.cpp
     boot_options.cpp
     emulator_session.cpp
     guest_host_continuation.cpp
     realtime_pacer.cpp
     resource_policy.cpp
     session_catalog.cpp
+    session_device_state.cpp
     session_diagnostics.cpp
     session_snapshots.cpp
     sensor_control.cpp
@@ -19,4 +28,4 @@ ilemu_configure_module(ilemu_runtime)
 target_link_libraries(ilemu_runtime
     PUBLIC iLEmu::foundation iLEmu::device_state iLEmu::graphics iLEmu::network
            iLEmu::debug
-    PRIVATE iLEmu::kernel iLEmu::crypto)
+    PRIVATE iLEmu::kernel iLEmu::crypto iLEmu::storage)

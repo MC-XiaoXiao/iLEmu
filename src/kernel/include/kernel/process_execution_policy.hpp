@@ -103,6 +103,27 @@ public:
     {
         return type_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] bool darwin_backgrounded() const noexcept
+    {
+        return darwin_background_.load(std::memory_order_relaxed) != 0;
+    }
+    void set_darwin_background(bool external, bool enabled) noexcept
+    {
+        set_requested_flag(darwin_background_, external, enabled);
+    }
+    void inherit_darwin_background(const ProcessExecutionPolicy& parent) noexcept
+    {
+        darwin_background_.store(parent.darwin_background_.load(
+            std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool gpu_denied() const noexcept
+    {
+        return gpu_denied_.load(std::memory_order_relaxed) != 0;
+    }
+    void set_gpu_denied(bool external, bool enabled) noexcept
+    {
+        set_requested_flag(gpu_denied_, external, enabled);
+    }
     [[nodiscard]] XnuTaskQosPolicy qos_policy() const noexcept
     {
         XnuTaskQosPolicy result { XnuQosTier::UserInitiated,
@@ -150,12 +171,25 @@ public:
     }
 
 private:
+    static void set_requested_flag(std::atomic<std::uint8_t>& policy,
+        bool external, bool enabled) noexcept
+    {
+        const std::uint8_t mask = external ? 2U : 1U;
+        if (enabled)
+            policy.fetch_or(mask, std::memory_order_relaxed);
+        else
+            policy.fetch_and(static_cast<std::uint8_t>(~mask),
+                std::memory_order_relaxed);
+    }
+
     std::shared_ptr<xnu::ipc::TaskImportance> importance_ {
         std::make_shared<xnu::ipc::TaskImportance>() };
     std::shared_ptr<std::atomic_bool> policy_dirty_;
     std::atomic<DarwinProcessRole> role_ { DarwinProcessRole::Default };
     std::atomic<DarwinProcessType> type_ { DarwinProcessType::Unspecified };
     std::atomic<XnuQosTier> clamp_ { XnuQosTier::Unspecified };
+    std::atomic<std::uint8_t> darwin_background_ { };
+    std::atomic<std::uint8_t> gpu_denied_ { };
 };
 
 } // namespace ilemu

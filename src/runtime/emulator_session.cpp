@@ -8,6 +8,7 @@
 #include "graphics/frame_work_counters.hpp"
 #include "foundation/host_file_pager.hpp"
 #include "runtime/emulator_session.hpp"
+#include "arm64_session.hpp"
 #include "crypto/key_store.hpp"
 #include "debug/control_channel.hpp"
 #include "execution/native_a32_layout.hpp"
@@ -41,6 +42,7 @@
 #include "sensor_control.hpp"
 #include "session_catalog.hpp"
 #include "session_debugger.hpp"
+#include "session_device_state.hpp"
 #include "session_diagnostics.hpp"
 #include "session_snapshots.hpp"
 
@@ -105,6 +107,7 @@
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/process_loader.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/userland_hle.hpp"
 #include "graphics/display.hpp"
 #include "graphics/frame_file_presenter.hpp"
@@ -302,6 +305,17 @@ void EmulatorSession::run()
             "; provide a supported iOS build code"
         };
     }
+    const auto guest_architecture =
+        arm_architecture_for_model(options.device.processor.model);
+    if (guest_architecture == ArmArchitectureVersion::Armv8) {
+        const auto binary =
+            RootfsPathResolver { options.rootfs }.resolve(options.binary);
+        if (select_process_image_abi(binary, guest_architecture) ==
+            ProcessImageAbi::Arm64) {
+            run_arm64_session(options, darwin_configuration, host, output);
+            return;
+        }
+    }
     host.initialize_graphics();
     const auto& rootfs = options.rootfs;
     const auto host_cache = options.host_cache.empty()
@@ -322,7 +336,7 @@ void EmulatorSession::run()
     }
     const auto native_thread_qos = resolve_pthread_contract(darwin_version).supports_bsdthread_ctl;
     SessionCatalog session_catalog { rootfs,
-        arm_architecture_for_model(device.processor.model), catalog_manifest,
+        guest_architecture, catalog_manifest,
         output, options.catalog || options.jit_profile_mode != JitProfileMode::Off
                     ? SessionCatalog::Population::FullTree
                     : SessionCatalog::Population::OnDemand };
@@ -356,28 +370,12 @@ void EmulatorSession::run()
         std::string {
             darwin_version_source_name(darwin_configuration.version_source) } +
         " detail=" + darwin_configuration.version_source_detail);
-    const auto activation = options.activation;
-    const std::string activation_value =
-        activation == LockdownActivation::Activated     ? "activated"
-        : activation == LockdownActivation::Unactivated ? "unactivated"
-                                                        : "preserve";
-    const auto lockdown_capabilities = detect_lockdown_capabilities(
-        rootfs, arm_architecture_for_model(device.processor.model));
-    const auto activation_result =
-        apply_lockdown_state(rootfs, activation, lockdown_capabilities);
-    output.line(
-        "[device-state] activation=" + activation_value +
-        " path=" + activation_result.path.string() + " changed=" +
-        std::to_string(activation_result.changed) + " registration-profile=" +
-        std::to_string(lockdown_capabilities.registration_state) +
-        " brick-profile=" + std::to_string(lockdown_capabilities.brick_state));
-    const auto activation_override =
-        activation == LockdownActivation::Preserve
-            ? std::optional<bool> { }
-            : std::optional<bool> { activation ==
-                                    LockdownActivation::Activated };
-    darwin_configuration.activation.apply(
-        device.identity, activation_override.value_or(false));
+    const auto configured_device_state = configure_session_device_state(rootfs,
+        options.activation, guest_architecture, darwin_configuration.activation,
+        device.identity, output);
+    const auto& lockdown_capabilities =
+        configured_device_state.lockdown_capabilities;
+    const auto activation_override = configured_device_state.activation_override;
     const auto ticks_option = options.ticks;
     const auto bounded_execution = ticks_option.has_value();
     const auto device_time_policy =
@@ -450,7 +448,6 @@ void EmulatorSession::run()
     }
     const auto cpu_model = make_arm_cpu_model(
         device.processor.model, device.processor.frequency_hz());
-    const auto guest_architecture = cpu_model->architecture_version();
     const auto guest_ticks_per_second = cpu_model->ticks_per_second();
     GuestTickClock guest_tick_clock { guest_ticks_per_second };
     const auto explicit_processor_count = options.cores;
@@ -1753,7 +1750,7 @@ void EmulatorSession::run()
                 performance_counters().record_cpu_present_fallback(
                     (frame.panel_refresh ? 0U : frame.sequence), frame.submitted_at);
                 if (diagnostic_window) {
-                    const auto pixels = frame.pixels;
+                    const auto pixels = frame.pixel_span();
                     performance_counters().record_diagnostic_frame_content(
                         (frame.panel_refresh ? 0U : frame.sequence), frame.owner_process_id,
                         frame.submitted_at, frame.width, frame.height, pixels);
@@ -1761,11 +1758,9 @@ void EmulatorSession::run()
                 }
                 if (!file_output_enabled)
                     return;
-                const auto pixels =
-                    !frame.pixels.empty()
-                        ? frame.pixels
-                        : (frame.read_pixels ? frame.read_pixels()
-                                             : std::vector<std::uint32_t> { });
+                if (frame.pixel_span().empty() && frame.read_pixels)
+                    frame.pixels = frame.read_pixels();
+                const auto pixels = frame.pixel_span();
                 // A content-diagnostic window is part of the measured presenter
                 // path. Do not turn it into a per-frame stdout-flush benchmark:
                 // the in-memory content record above already retains the
@@ -7335,18 +7330,7 @@ void EmulatorSession::run()
             std::to_string(reclamation.peak_runtimes) + " drain-ns=" +
             std::to_string(reclamation.drain_nanoseconds));
     }
-    if (activation != LockdownActivation::Preserve) {
-        // Native lockdownd may publish its runtime decision back into data_ark
-        // during boot. Reapply the explicit simulator profile only after every
-        // Guest runtime has been retired, so the requested state persists for
-        // the next launch without racing a live daemon.
-        const auto shutdown_activation_result =
-            apply_lockdown_state(rootfs, activation, lockdown_capabilities);
-        output.line(
-            "[device-state] shutdown-reapply=" + activation_value +
-            " path=" + shutdown_activation_result.path.string() +
-            " changed=" + std::to_string(shutdown_activation_result.changed));
-    }
+    persist_session_device_state(rootfs, configured_device_state, output);
     if (report_performance) {
         // Make the reported disk footprint include artifacts generated during
         // the run. The store still performs the same atomic save again at

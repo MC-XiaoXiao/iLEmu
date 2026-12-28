@@ -481,11 +481,15 @@ struct SdlDisplay::Impl {
             frame.presentation_staging_surface, held);
     }
 
-    void set_last_presented_frame_locked(DisplayFrame frame)
+    // The worker owns frame until after unlocking. Give it the displaced
+    // repaint entry so leases and producer deleters can call back into SDL.
+    void set_last_presented_frame_locked(DisplayFrame& frame)
     {
         if (last_presented_frame)
             set_frame_surface_held_locked(*last_presented_frame, false);
-        last_presented_frame = std::move(frame);
+        else
+            last_presented_frame.emplace();
+        std::swap(*last_presented_frame, frame);
         set_frame_surface_held_locked(*last_presented_frame, true);
     }
 
@@ -496,14 +500,16 @@ struct SdlDisplay::Impl {
 
     // Reuse a queued lease credit without disturbing an active worker,
     // the frame crossing poll_events(), or an ordered native failure recovery.
-    bool evict_pending_frame_locked()
+    bool evict_pending_frame_locked(std::optional<QueuedFrame>& retired)
     {
         if (!pending_frames.empty()) {
+            retired.emplace(std::move(pending_frames.front()));
             pending_frames.pop_front();
             return true;
         }
         if (!pending_native_frames.empty()) {
             release_frame_surface_in_use_locked(pending_native_frames.front());
+            retired.emplace(std::move(pending_native_frames.front()));
             pending_native_frames.pop_front();
             presentation_idle.notify_all();
             return true;
@@ -515,23 +521,10 @@ struct SdlDisplay::Impl {
         if (cpu == pending_cpu_frames.end())
             return false;
         release_frame_surface_in_use_locked(cpu->frame);
+        retired.emplace(std::move(cpu->frame));
         pending_cpu_frames.erase(cpu);
         cpu_presentation_idle.notify_all();
         return true;
-    }
-
-    void reset_presentation_surface_pool_locked()
-    {
-        for (auto& slot : cpu_present_surfaces) {
-            slot.in_use = false;
-            slot.held_by_last = false;
-            slot.surface.reset();
-        }
-        for (auto& slot : oriented_present_surfaces) {
-            slot.in_use = false;
-            slot.held_by_last = false;
-            slot.surface.reset();
-        }
     }
 
     void release_queued_frame(const DisplayFrame* frame = nullptr)
@@ -564,19 +557,35 @@ struct SdlDisplay::Impl {
         presentation_space_available.notify_all();
     }
 
-    void abandon_queued_frames_locked()
+    // Swap whole queues on shutdown, including uncredited repaints. The
+    // caller constructs this before taking frame_mutex and retires it after.
+    struct RetiredFrames {
+        std::array<std::shared_ptr<HostSurface>, 2 * presentation_surface_capacity> surfaces;
+        std::deque<QueuedFrame> pending, native, fallback;
+        std::deque<CpuPresentationFrame> cpu;
+        std::optional<DisplayFrame> last;
+    };
+
+    void abandon_queued_frames_locked(RetiredFrames& retired)
     {
         admitted_orientation = orientation;
-        pending_frames.clear();
-        pending_native_frames.clear();
-        native_fallback_frames.clear();
+        retired.pending.swap(pending_frames);
+        retired.native.swap(pending_native_frames);
+        retired.fallback.swap(native_fallback_frames);
         native_fallback_active = false;
-        pending_cpu_frames.clear();
+        retired.cpu.swap(pending_cpu_frames);
         queued_frame_count = 0;
         if (last_presented_frame)
             set_frame_surface_held_locked(*last_presented_frame, false);
-        last_presented_frame.reset();
-        reset_presentation_surface_pool_locked();
+        retired.last.swap(last_presented_frame);
+        auto output = retired.surfaces.begin();
+        for (auto* pool : { &cpu_present_surfaces, &oriented_present_surfaces }) {
+            for (auto& slot : *pool) {
+                slot.in_use = false;
+                slot.held_by_last = false;
+                *output++ = std::move(slot.surface);
+            }
+        }
     }
 
     void update_orientation(DisplayOrientation next_orientation)
@@ -637,9 +646,9 @@ struct SdlDisplay::Impl {
         }
         const auto expected =
             static_cast<std::size_t>(frame.width) * frame.height;
-        if (frame.pixels.size() != expected && frame.read_pixels)
+        if (frame.pixel_span().size() != expected && frame.read_pixels)
             frame.pixels = frame.read_pixels();
-        if (frame.pixels.size() != expected)
+        if (frame.pixel_span().size() != expected)
             return false;
         const auto descriptor =
             HostSurfaceDescriptor { frame.width, frame.height,
@@ -676,9 +685,9 @@ struct SdlDisplay::Impl {
                 reusable_surface->descriptor().bytes_per_row !=
                     descriptor.bytes_per_row) {
                 staged_surface = graphics->create_surface(
-                    slot_key, descriptor, frame.pixels);
+                    slot_key, descriptor, frame.pixel_span());
             } else {
-                reusable_surface->replace_cpu(frame.pixels);
+                reusable_surface->replace_cpu(frame.pixel_span());
                 staged_surface = reusable_surface;
             }
         } catch (...) {
@@ -769,13 +778,14 @@ struct SdlDisplay::Impl {
                 throw;
             }
         }
+        std::shared_ptr<HostSurface> retired_surface;
         {
             std::lock_guard lock { frame_mutex };
             auto& slot = oriented_present_surfaces[slot_index];
             if (!slot.in_use) {
                 return false;
             }
-            slot.surface = oriented_surface;
+            retired_surface = std::exchange(slot.surface, oriented_surface);
             if (slot.surface == nullptr) {
                 slot.in_use = false;
                 return false;
@@ -828,6 +838,7 @@ struct SdlDisplay::Impl {
         frame.width = output_geometry.width;
         frame.height = output_geometry.height;
         frame.pixels.clear();
+        frame.shared_pixels.reset();
         frame.host_surface = oriented;
         frame.presentation_lease =
             make_host_surface_presentation_lease(oriented);
@@ -864,10 +875,10 @@ struct SdlDisplay::Impl {
         } else if (requested_orientation != DisplayOrientation::Portrait) {
             const auto raw_geometry = DisplayGeometry { frame.width, frame.height };
             const auto expected = raw_geometry.pixel_count();
-            if (frame.pixels.size() != expected && frame.read_pixels)
+            if (frame.pixel_span().size() != expected && frame.read_pixels)
                 frame.pixels = frame.read_pixels();
             auto oriented = orient_display_pixels(
-                raw_geometry, frame.pixels, requested_orientation);
+                raw_geometry, frame.pixel_span(), requested_orientation);
             if (oriented.empty())
                 return false;
             frame.pixels = std::move(oriented);
@@ -896,9 +907,9 @@ struct SdlDisplay::Impl {
         }
         const auto expected =
             static_cast<std::size_t>(frame.width) * frame.height;
-        if (frame.pixels.size() != expected && frame.read_pixels)
+        if (frame.pixel_span().size() != expected && frame.read_pixels)
             frame.pixels = frame.read_pixels();
-        if (frame.pixels.size() != expected)
+        if (frame.pixel_span().size() != expected)
             return false;
 
         std::lock_guard lock { sdl_mutex };
@@ -906,8 +917,8 @@ struct SdlDisplay::Impl {
         if (telemetry_enabled)
             performance.record_diagnostic_frame_content((frame.panel_refresh ? 0U : frame.sequence),
                 frame.owner_process_id, frame.submitted_at, frame.width,
-                frame.height, frame.pixels);
-        if (SDL_UpdateTexture(texture, nullptr, frame.pixels.data(),
+                frame.height, frame.pixel_span());
+        if (SDL_UpdateTexture(texture, nullptr, frame.pixel_span().data(),
                 static_cast<int>(frame.width * sizeof(std::uint32_t))) != 0) {
             throw std::runtime_error { "SDL texture upload failed: " +
                                        std::string { SDL_GetError() } };
@@ -947,7 +958,7 @@ struct SdlDisplay::Impl {
                 for (auto iterator = pending_cpu_frames.rbegin();
                     iterator != pending_cpu_frames.rend(); ++iterator) {
                     if (iterator->repainting) {
-                        iterator->frame = std::move(frame);
+                        std::swap(iterator->frame, frame);
                         return true;
                     }
                 }
@@ -957,7 +968,7 @@ struct SdlDisplay::Impl {
                 if (tail.queued && !tail.native_failed &&
                     supersedes(frame, tail.frame)) {
                     release_frame_surface_in_use_locked(tail.frame);
-                    tail.frame = std::move(frame);
+                    std::swap(tail.frame, frame);
                     --queued_frame_count;
                     performance_counters().record_display_queue_depth(
                         queued_frame_count);
@@ -965,8 +976,8 @@ struct SdlDisplay::Impl {
                     return true;
                 }
             }
-            pending_cpu_frames.push_back(CpuPresentationFrame {
-                std::move(frame), queued, native_failed, repainting });
+            pending_cpu_frames.emplace_back(
+                std::move(frame), queued, native_failed, repainting);
         }
         cpu_presentation_available.notify_one();
         return true;
@@ -986,15 +997,16 @@ struct SdlDisplay::Impl {
 #if defined(__linux__) || defined(__ANDROID__)
             pthread_setname_np(pthread_self(), "ilemu-sdl-cpu");
 #endif
-            std::unique_lock lock { frame_mutex };
             while (true) {
+                std::optional<CpuPresentationFrame> active;
+                std::unique_lock lock { frame_mutex };
                 cpu_presentation_available.wait(lock, [this] {
                     return cpu_presentation_stopping ||
                            !pending_cpu_frames.empty();
                 });
                 if (cpu_presentation_stopping)
                     return;
-                auto pending = std::move(pending_cpu_frames.front());
+                auto& pending = active.emplace(std::move(pending_cpu_frames.front()));
                 pending_cpu_frames.pop_front();
                 cpu_presentation_active = true;
                 lock.unlock();
@@ -1024,7 +1036,7 @@ struct SdlDisplay::Impl {
                     // copying its pixel vector while holding frame_mutex; Guest
                     // admission can then continue independently of this
                     // bookkeeping.
-                    set_last_presented_frame_locked(std::move(pending.frame));
+                    set_last_presented_frame_locked(pending.frame);
                     presented_frames.fetch_add(1, std::memory_order_release);
                     performance_counters().record_cpu_present_fallback(
                         frame_sequence, frame_submitted_at);
@@ -1167,8 +1179,9 @@ struct SdlDisplay::Impl {
             CameraPresenter camera { frame_signal, camera_input_key,
                 camera_output_key };
 #endif
-            std::unique_lock lock { frame_mutex };
             while (true) {
+                std::optional<QueuedFrame> active;
+                std::unique_lock lock { frame_mutex };
                 presentation_available.wait(lock, [this] {
                     if (presentation_stopping)
                         return true;
@@ -1239,7 +1252,7 @@ struct SdlDisplay::Impl {
 #else
                 std::chrono::steady_clock::time_point* submission_time = nullptr;
 #endif
-                auto frame = std::move(pending_native_frames.front());
+                auto& frame = active.emplace(std::move(pending_native_frames.front()));
                 pending_native_frames.pop_front();
                 presentation_active = true;
                 auto graphics = host_graphics;
@@ -1328,7 +1341,7 @@ struct SdlDisplay::Impl {
                 if (result != HostGraphicsDevice::PresentResult::Failed) {
                     release_frame_surface_in_use_locked(frame);
                     if (result == HostGraphicsDevice::PresentResult::Queued)
-                        set_last_presented_frame_locked(std::move(frame));
+                        set_last_presented_frame_locked(frame);
                     if (queued_frame_count != 0) {
                         --queued_frame_count;
                         released_depth = queued_frame_count;
@@ -1348,11 +1361,10 @@ struct SdlDisplay::Impl {
                 presentation_idle.notify_all();
                 if (released_depth != 0 || queued_frame_count == 0)
                     presentation_space_available.notify_all();
-                if (released_depth != 0 || queued_frame_count == 0) {
-                    lock.unlock();
+                const bool record_depth = released_depth != 0 || queued_frame_count == 0;
+                lock.unlock();
+                if (record_depth)
                     performance.record_display_queue_depth(released_depth);
-                    lock.lock();
-                }
             }
         });
     }
@@ -1485,8 +1497,9 @@ SdlDisplay::~SdlDisplay()
         impl_->stop_native_presenter();
         impl_->stop_cpu_presenter();
         {
+            Impl::RetiredFrames retired;
             std::lock_guard lock { impl_->frame_mutex };
-            impl_->abandon_queued_frames_locked();
+            impl_->abandon_queued_frames_locked(retired);
         }
         impl_->presentation_space_available.notify_all();
         {
@@ -1586,15 +1599,18 @@ void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
     impl_->stop_cpu_presenter();
 #endif
     {
+        std::shared_ptr<HostGraphicsDevice> retired_graphics;
+        std::unique_ptr<CommandEncoder> retired_encoder;
+        Impl::RetiredFrames retired;
         std::lock_guard lock { impl_->frame_mutex };
         // Release frames before dropping the renderer. A deferred readback
         // keeps a shared host-graphics reference alive; retaining it until Impl
         // is destroyed would let Vulkan tear down a Wayland surface after SDL
         // has already destroyed its window.
-        impl_->abandon_queued_frames_locked();
+        impl_->abandon_queued_frames_locked(retired);
         impl_->source_paced = false;
-        impl_->last_presented_frame.reset();
-        impl_->host_graphics = std::move(graphics);
+        retired_graphics = std::exchange(impl_->host_graphics, std::move(graphics));
+        retired_encoder = std::move(impl_->orientation_encoder);
         impl_->presentation_failed = false;
         impl_->orientation_encoder =
             impl_->host_graphics
@@ -1631,17 +1647,18 @@ void SdlDisplay::present(DisplayFrame submitted)
     QueuedFrame frame { std::move(submitted) };
     if (frame.width != impl_->guest_geometry.width ||
         frame.height != impl_->guest_geometry.height ||
-        (frame.pixels.empty() && !frame.read_pixels)) {
+        (frame.pixel_span().empty() && !frame.read_pixels)) {
         return;
     }
     // DisplayState emits powered-off submissions as explicit opaque black
     // CPU pixels with no cadence. Check outside frame_mutex, never read back.
     frame.black_panel = !frame.host_surface && !frame.read_pixels &&
-        frame.nominal_period.count() == 0 && !frame.pixels.empty() &&
-        std::ranges::all_of(frame.pixels,
+        frame.nominal_period.count() == 0 && !frame.pixel_span().empty() &&
+        std::ranges::all_of(frame.pixel_span(),
             [](std::uint32_t pixel) { return pixel == 0xff000000U; });
     std::uint64_t depth { };
     bool coalesced { };
+    std::optional<QueuedFrame> retired;
 #if defined(__ANDROID__)
     bool queued_directly { };
 #endif
@@ -1678,7 +1695,7 @@ void SdlDisplay::present(DisplayFrame submitted)
                 ++impl_->queued_frame_count;
             } else {
                 impl_->release_frame_surface_in_use_locked(pending.back());
-                pending.back() = std::move(frame);
+                std::swap(pending.back(), frame);
                 performance.record_native_present_mailbox_coalesced();
             }
             performance.record_display_queue_depth(impl_->queued_frame_count);
@@ -1686,7 +1703,7 @@ void SdlDisplay::present(DisplayFrame submitted)
 #endif
         } else if (!impl_->pending_frames.empty() &&
                    supersedes(frame, impl_->pending_frames.back())) {
-            impl_->pending_frames.back() = std::move(frame);
+            std::swap(impl_->pending_frames.back(), frame);
             coalesced = true;
             depth = impl_->queued_frame_count;
         } else {
@@ -1699,6 +1716,7 @@ void SdlDisplay::present(DisplayFrame submitted)
                     static_cast<std::size_t>(impl_->presentation_active) &&
                 supersedes(frame, native.back())) {
                 impl_->release_frame_surface_in_use_locked(native.back());
+                retired.emplace(std::move(native.back()));
                 native.pop_back();
                 --impl_->queued_frame_count;
                 performance_counters().record_native_present_mailbox_coalesced();
@@ -1710,7 +1728,7 @@ void SdlDisplay::present(DisplayFrame submitted)
             } else {
                 // Reuse one credit, or reject the incoming frame if every
                 // credit belongs to in-flight work or failure recovery.
-                if (impl_->evict_pending_frame_locked())
+                if (impl_->evict_pending_frame_locked(retired))
                     impl_->pending_frames.push_back(std::move(frame));
                 coalesced = true;
             }
@@ -1759,10 +1777,11 @@ void SdlDisplay::flush_presentation()
         if (!poll_events() || std::chrono::steady_clock::now() >= deadline) {
             std::uint64_t depth { };
             {
+                Impl::RetiredFrames retired;
                 std::lock_guard lock { impl_->frame_mutex };
                 impl_->fail_presentation_locked();
                 depth = impl_->queued_frame_count;
-                impl_->abandon_queued_frames_locked();
+                impl_->abandon_queued_frames_locked(retired);
             }
             if (depth != 0)
                 performance_counters().record_display_queue_depth(0);
@@ -1773,9 +1792,10 @@ void SdlDisplay::flush_presentation()
         if (!impl_->flush_native_presenter()) {
             std::uint64_t depth { };
             {
+                Impl::RetiredFrames retired;
                 std::lock_guard lock { impl_->frame_mutex };
                 depth = impl_->queued_frame_count;
-                impl_->abandon_queued_frames_locked();
+                impl_->abandon_queued_frames_locked(retired);
             }
             if (depth != 0)
                 performance_counters().record_display_queue_depth(0);
@@ -1786,9 +1806,10 @@ void SdlDisplay::flush_presentation()
         if (!impl_->flush_cpu_presenter()) {
             std::uint64_t depth { };
             {
+                Impl::RetiredFrames retired;
                 std::lock_guard lock { impl_->frame_mutex };
                 depth = impl_->queued_frame_count;
-                impl_->abandon_queued_frames_locked();
+                impl_->abandon_queued_frames_locked(retired);
             }
             if (depth != 0)
                 performance_counters().record_display_queue_depth(0);
@@ -1938,7 +1959,7 @@ bool SdlDisplay::poll_events()
                             supersedes(*frame, pending.back())) {
                             impl_->release_frame_surface_in_use_locked(
                                 pending.back());
-                            pending.back() = std::move(*frame);
+                            std::swap(pending.back(), *frame);
                             --impl_->queued_frame_count;
                             performance.record_display_queue_depth(
                                 impl_->queued_frame_count);
@@ -1967,10 +1988,10 @@ bool SdlDisplay::poll_events()
             const auto raw_geometry =
                 DisplayGeometry { frame->width, frame->height };
             const auto expected = raw_geometry.pixel_count();
-            if (frame->pixels.size() != expected && frame->read_pixels)
+            if (frame->pixel_span().size() != expected && frame->read_pixels)
                 frame->pixels = frame->read_pixels();
             auto oriented = orient_display_pixels(
-                raw_geometry, frame->pixels, requested_orientation);
+                raw_geometry, frame->pixel_span(), requested_orientation);
             if (oriented.empty()) {
                 if (queued_frame) {
                     impl_->release_queued_frame(&*frame);

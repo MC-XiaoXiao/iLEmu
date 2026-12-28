@@ -1545,23 +1545,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, darwin::error::operation_not_permitted);
                 return;
             }
-            std::vector<darwin::network::InterfaceSnapshot> interfaces;
-            {
-                std::lock_guard network_lock { shared_state_->network_mutex };
-                interfaces.reserve(shared_state_->network_interfaces.size());
-                for (const auto& [name, interface] :
-                    shared_state_->network_interfaces) {
-                    interfaces.push_back(
-                        kernel_network::make_interface_snapshot(
-                            name, interface));
-                }
-            }
-            std::sort(interfaces.begin(), interfaces.end(),
-                [](const auto& left, const auto& right) {
-                    return left.index < right.index;
-                });
             const auto records = darwin::network::make_route_interface_list(
-                interfaces, *address_family, *interface_index);
+                kernel_network::snapshot_interfaces(*shared_state_),
+                *address_family, *interface_index);
             const auto required = static_cast<std::uint32_t>(records.size());
             if (!memory_.write32(registers[3], required)) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -1891,13 +1877,12 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 // Darwin 11 exposes struct clockinfo for KERN_CLOCKRATE:
                 // hz, tick, tickadj, stathz and profhz. These are stable
                 // kernel timing values, independent of host scheduling.
-                constexpr std::array<std::uint32_t, 5> clock_info {
-                    100U, 10'000U, 0U, 100U, 100U };
+                constexpr auto clock_info = darwin::sysctl::clock_rate_words;
                 std::array<std::byte, clock_info.size() * sizeof(std::uint32_t)>
                     bytes { };
                 for (std::size_t index = 0; index < clock_info.size();
                     ++index) {
-                    const auto value = clock_info[index];
+                    const auto value = static_cast<std::uint32_t>(clock_info[index]);
                     for (std::size_t byte = 0; byte < sizeof(value); ++byte)
                         bytes[index * sizeof(value) + byte] =
                             static_cast<std::byte>(value >> (byte * 8U));
@@ -2044,8 +2029,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 case 7:
                     value = 12'288;
                     break; // KERN_MAXFILES
-                case 8:
-                    value = 262'144;
+                case darwin::sysctl::kernel_argmax:
+                    value = darwin::sysctl::maximum_exec_argument_bytes;
                     break; // KERN_ARGMAX
                 case darwin::sysctl::kernel_maximum_files_per_process:
                     value = static_cast<std::uint32_t>(
@@ -2115,9 +2100,11 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 case darwin::sysctl::hardware_l2_settings:
                     value = 0;
                     break; // HW_L2SETTINGS
-                case darwin::sysctl::hardware_l2_cache_size:
-                    value = 1024U * 1024U;
+                case darwin::sysctl::hardware_l2_cache_size: {
+                    const auto l2 = device_model_.processor.topology.l2_cache_bytes;
+                    value = l2 != 0 ? l2 : 1024U * 1024U;
                     break; // HW_L2CACHESIZE
+                }
                 case darwin::sysctl::hardware_l3_settings:
                 case darwin::sysctl::hardware_l3_cache_size:
                     value = 0;

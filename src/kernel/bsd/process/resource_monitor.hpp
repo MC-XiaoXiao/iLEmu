@@ -8,6 +8,7 @@
 
 namespace ilemu {
 class AddressSpace;
+class AddressSpace64;
 struct KernelSharedState;
 struct ProcessContext;
 namespace kernel_bsd::resource_monitor {
@@ -22,11 +23,17 @@ inline constexpr DarwinAbiRoute ledger_route { DarwinAbiDomain::BsdSyscall,
 std::uint32_t query_ledger(AddressSpace& memory, KernelSharedState& state,
     std::uint32_t command, std::uint32_t argument1,
     std::uint32_t argument2, std::uint32_t argument3);
+std::uint32_t query_ledger(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint32_t command, std::uint64_t argument1,
+    std::uint64_t argument2, std::uint64_t argument3);
 
 // Returns a Darwin errno (zero on success). Resource accounting is guest
 // state; host process limits must never be consulted or modified here.
 std::uint32_t control(AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& caller, std::uint32_t pid, std::uint32_t flavor,
     std::uint32_t argument);
+std::uint32_t control(AddressSpace64& memory, KernelSharedState& state,
+    const ProcessContext& caller, std::uint32_t pid, std::uint32_t flavor,
+    std::uint64_t argument);
 }
 } // namespace ilemu

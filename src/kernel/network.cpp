@@ -90,6 +90,9 @@ namespace {
         };
     }
 
+} // namespace
+
+namespace kernel_network {
     void post_kernel_event_locked(KernelSharedState& state,
         std::uint32_t event_class, std::uint32_t event_subclass,
         std::uint32_t event_code, std::span<const std::byte> event_data)
@@ -98,6 +101,9 @@ namespace {
             std::make_shared<const KernelSharedState::KernelEvent>(
                 make_kernel_event_locked(state, event_class, event_subclass,
                     event_code, event_data));
+        state.kernel_events.push_back(*event);
+        if (state.kernel_events.size() > darwin::network::maximum_retained_kernel_events)
+            state.kernel_events.pop_front();
         std::erase_if(state.system_event_listeners, [&](const auto& entry) {
             const auto socket = entry.lock();
             if (socket)
@@ -107,9 +113,6 @@ namespace {
         state.note_io_event_transition();
     }
 
-} // namespace
-
-namespace kernel_network {
     darwin::network::InterfaceSnapshot make_interface_snapshot(
         std::string_view name,
         const KernelSharedState::NetworkInterface& interface)
@@ -137,6 +140,18 @@ namespace kernel_network {
             result.ipv6_netmask = interface.ipv6_netmask;
         }
         return result;
+    }
+    std::vector<darwin::network::InterfaceSnapshot> snapshot_interfaces(
+        const KernelSharedState& state)
+    {
+        std::lock_guard lock { state.network_mutex };
+        std::vector<darwin::network::InterfaceSnapshot> interfaces;
+        interfaces.reserve(state.network_interfaces.size());
+        for (const auto& [name, interface] : state.network_interfaces)
+            interfaces.push_back(make_interface_snapshot(name, interface));
+        std::ranges::sort(interfaces, {},
+            &darwin::network::InterfaceSnapshot::index);
+        return interfaces;
     }
 } // namespace kernel_network
 
@@ -526,8 +541,11 @@ bool CompatibilityKernel::receive_socket_message(
                     return import_descriptor(transfer);
                 });
         });
-    if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-        shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+    if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+        ++endpoint->second.description->lifetime->readiness_generation;
+        if (poll_gate_.attached())
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+    }
     if (!received.ready)
         return false;
     if (received.error != 0) {
@@ -758,8 +776,11 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                         return import_descriptor(transfer);
                     });
             });
-        if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+        if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+            ++endpoint->second.description->lifetime->readiness_generation;
+            if (poll_gate_.attached())
+                shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+        }
     }
     if (!received.ready)
         return false;
@@ -914,6 +935,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     if (!accepted_fd) {
         if (shared_state_->darwin_version >= DarwinGeneration::Ios6) {
             listener->second->pending_endpoints.pop_front();
+            ++*listener->second->readiness_generation;
             shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         }
         bsd_error(cpu, 24); // EMFILE
@@ -922,6 +944,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     auto accepted =
         std::move(listener->second->pending_endpoints.front());
     listener->second->pending_endpoints.pop_front();
+    ++*listener->second->readiness_generation;
     if (poll_gate_.attached()) {
         shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         shared_state_->note_io_object_transition(accepted.endpoint.io_object_id());
@@ -1086,7 +1109,7 @@ void CompatibilityKernel::inject_wifi_driver_event(std::uint32_t code)
             listener->enqueue(event);
         return !listener;
     });
-    post_kernel_event_locked(*shared_state_, driver::event_class,
+    kernel_network::post_kernel_event_locked(*shared_state_, driver::event_class,
         driver::event_subclass, code, event.kernel_data("en0"));
 }
 
@@ -1115,7 +1138,7 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
 
     {
         std::lock_guard socket_lock { shared_state_->socket_mutex };
-        post_kernel_event_locked(*shared_state_,
+        kernel_network::post_kernel_event_locked(*shared_state_,
             darwin::network::kernel_event_network_class, event_subclass,
             event_code, event_data);
     }

@@ -67,6 +67,7 @@ internal data class DeviceChassis(
             "iPhone3,1" to glassPhone,
             "iPhone4,1" to glassPhone.copy(height = 1.96f, antennaY = listOf(.10f, 1.70f)),
             "iPhone5,1" to tallPhone,
+            "iPhone6,1" to tallPhone,
             "iPod1,1" to flatPlayer,
             "iPod2,1" to curvedPlayer,
             "iPad1,1" to tablet,

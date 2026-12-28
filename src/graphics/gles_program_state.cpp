@@ -34,7 +34,11 @@ std::uint32_t GlesProgramState::allocate_object_name()
 
 std::uint32_t GlesProgramState::create_shader(std::uint32_t type)
 {
-    const auto name = allocate_object_name();
+    return create_shader(type, allocate_object_name());
+}
+
+std::uint32_t GlesProgramState::create_shader(std::uint32_t type, std::uint32_t name)
+{
     Shader value;
     value.type = type;
     shaders_.emplace(name, std::move(value));
@@ -65,7 +69,11 @@ void GlesProgramState::delete_shader(std::uint32_t name)
 
 std::uint32_t GlesProgramState::create_program()
 {
-    const auto name = allocate_object_name();
+    return create_program(allocate_object_name());
+}
+
+std::uint32_t GlesProgramState::create_program(std::uint32_t name)
+{
     programs_.try_emplace(name);
     return name;
 }
@@ -155,6 +163,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->fragment_locations.clear();
     program_value->active_attributes.clear();
     program_value->feedback_varyings.clear();
+    program_value->reflected_locations.clear();
     program_value->uniforms.clear();
     program_value->uniform_locations.clear();
     program_value->draw_uniforms = { };
@@ -324,6 +333,7 @@ void GlesProgramState::initialize_uniforms(Program& object)
 {
     object.draw_uniforms = { };
     object.uniform_locations.clear();
+    object.reflected_locations.clear();
     object.uniforms.clear();
     std::int32_t location = 0;
     std::size_t remaining = 2U * maximum_uniform_components;
@@ -432,6 +442,76 @@ const GlesProgramState::UniformValue* GlesProgramState::uniform_at(
         return nullptr;
     offset = index * it->second.components();
     return &it->second;
+}
+
+std::int32_t GlesProgramState::Program::remember_reflected_location(std::string_view base,
+    std::uint32_t type, std::uint32_t size, std::uint32_t element, bool array)
+{
+    std::string indexed;
+    if (element)
+        indexed = std::string { base } + '[' + std::to_string(element) + ']';
+    const auto name = element ? std::string_view { indexed } : base;
+    if (const auto found = uniform_locations.find(name); found != uniform_locations.end())
+        return found->second;
+
+    // Allocate before publishing a new location. A failed query must not
+    // leave a location without its matching reflection.
+    const auto next = uniform_locations.size();
+    if (next >= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        return -1;
+    auto base_location = static_cast<std::int32_t>(next);
+    if (element) {
+        const auto existing = uniform_locations.find(base);
+        base_location = existing == uniform_locations.end() ? -1 : existing->second;
+    }
+    reflected_locations.resize(next + 1);
+    reflected_locations[next] = { type, size, element, array, base_location };
+    try {
+        return remember_uniform_location(name);
+    } catch (...) {
+        reflected_locations.pop_back();
+        throw;
+    }
+}
+
+std::int32_t GlesProgramState::Program::remember_uniform_location(std::string_view name)
+{
+    if (const auto found = uniform_locations.find(name); found != uniform_locations.end())
+        return found->second;
+    if (uniform_locations.size() >=
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        return -1;
+    }
+    const auto location = static_cast<std::int32_t>(uniform_locations.size());
+    UniformValue uniform;
+    uniform.name = name;
+    auto entry = uniform_locations.emplace(uniform.name, location).first;
+    try {
+        uniforms.emplace(location, std::move(uniform));
+    } catch (...) {
+        uniform_locations.erase(entry);
+        throw;
+    }
+    return location;
+}
+
+void GlesProgramState::UniformValue::write_floats(
+    std::span<const float> update, std::size_t first)
+{
+    // Zero-initialize any unassigned elements and preserve prior uploads.
+    if (values.size() < first + update.size())
+        values.resize(first + update.size());
+    std::ranges::copy(update, std::span { values }.subspan(first).begin());
+    value_count = values.size();
+    integer.reset();
+}
+
+bool GlesProgramState::set_uniform(std::uint32_t program_name,
+    std::int32_t location, std::int32_t value)
+{
+    const auto word = std::bit_cast<std::uint32_t>(value);
+    return set_uniform(program_name, location, Scalar::Int, 1, 1,
+        std::span { &word, 1 }, false);
 }
 
 bool GlesProgramState::set_uniform(std::uint32_t program_name,

@@ -15,6 +15,7 @@
 #include "kernel/kernel_shared_state.hpp"
 
 namespace ilemu {
+enum class HostNetworkPolicy : std::uint8_t;
 class AddressSpace;
 }
 
@@ -41,6 +42,21 @@ inline constexpr std::string_view isolated_ipv6_stream_descriptor {
     std::string_view name,
     const KernelSharedState::NetworkInterface& interface);
 
+[[nodiscard]] std::vector<darwin::network::InterfaceSnapshot>
+snapshot_interfaces(const KernelSharedState& state);
+
+[[nodiscard]] std::shared_ptr<WifiState> create_arm64_wifi_radio(HostNetworkPolicy);
+
+// The caller holds socket_mutex when appending to the kernel event queue.
+void post_kernel_event_locked(KernelSharedState&, std::uint32_t event_class,
+    std::uint32_t event_subclass, std::uint32_t event_code,
+    std::span<const std::byte> event_data);
+[[nodiscard]] std::optional<std::uint64_t> next_arm64_wifi_scan_deadline(
+    const KernelSharedState&);
+void deliver_due_arm64_wifi_scan(KernelSharedState&, std::uint64_t now);
+void cancel_arm64_wifi_requests_locked(KernelSharedState&);
+// The caller holds socket_mutex while applying a radio state transition.
+void sync_arm64_wifi_link_locked(KernelSharedState&, HostNetworkPolicy);
 // Both SIOCGIFFUNCTIONALTYPE and NECP describe the same physical link.
 [[nodiscard]] std::uint32_t functional_type(
     const KernelSharedState::NetworkInterface& interface);

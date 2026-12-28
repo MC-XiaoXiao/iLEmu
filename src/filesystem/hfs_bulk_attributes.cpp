@@ -8,7 +8,7 @@
 
 namespace ilemu::hfs {
 namespace {
-    // ARM32 Darwin attrlist layout. RETURNED_ATTRS and ERROR precede NAME.
+    // RETURNED_ATTRS and ERROR precede NAME.
     // Recognized optional attributes without backend data remain invalid; their
     // slots are present only with FSOPT_PACK_INVAL_ATTRS.
     constexpr std::uint32_t error_attribute = 0x20000000U;
@@ -37,7 +37,8 @@ namespace {
         for (unsigned i = 0; i != 4; ++i)
             bytes[offset + i] = static_cast<std::byte>(value >> (8 * i));
     }
-    std::vector<Field> fields(const Masks& masks, bool directory)
+    std::vector<Field> fields(
+        const Masks& masks, bool directory, AttributeTimeLayout time_layout)
     {
         std::vector<Field> result;
         const auto add = [&](std::size_t group, std::uint32_t bit,
@@ -47,8 +48,12 @@ namespace {
         };
         add(0, error_attribute, 4);
         for (unsigned i = 0; i != 31; ++i) {
-            if (i != 29)
-                add(0, 1U << i, common_sizes[i]);
+            if (i != 29) {
+                const bool timestamp = (i >= 9 && i <= 13) || i == 28;
+                const auto size = timestamp && time_layout == AttributeTimeLayout::Time64
+                    ? 16U : common_sizes[i];
+                add(0, 1U << i, size);
+            }
         }
         if (directory) {
             for (unsigned i = 0; i != 3; ++i)
@@ -83,6 +88,7 @@ std::vector<std::byte> MetadataProvider::pack_returned_attributes(
         .common = request.common & common_supported_mask,
         .directory = metadata.directory ? request.directory : 0,
         .file = metadata.directory ? 0 : request.file,
+        .time_layout = request.time_layout,
     };
     if (error) {
         base.common = common_name | common_returned_attributes;
@@ -96,7 +102,7 @@ std::vector<std::byte> MetadataProvider::pack_returned_attributes(
         metadata.directory ? request.directory : 0,
         metadata.directory ? 0 : request.file, 0 }
                                       : actual;
-    const auto layout_fields = fields(layout, metadata.directory);
+    const auto layout_fields = fields(layout, metadata.directory, request.time_layout);
     std::size_t fixed_size = 24;
     for (const auto& field : layout_fields)
         fixed_size += field.size;

@@ -90,6 +90,9 @@ namespace mach_support {
     [[nodiscard]] std::optional<std::uint32_t> resolve_name_with_right(
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name,
         xnu::ipc::Right right);
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    signal_one_semaphore_locked(KernelSharedState& state,
+        SemaphoreState& semaphore, bool prepost);
     // mach_msg receive accepts only a task-local receive right or port-set
     // right. A generic namespace resolve is intentionally insufficient because
     // send-only names resolve to the same global object but are not receive
@@ -114,6 +117,11 @@ namespace mach_support {
     [[nodiscard]] std::uint32_t create_surface_transport_send_right_locked(
         KernelSharedState& state, SurfaceStore& surfaces,
         std::uint32_t process_id, std::uint32_t surface_id);
+    [[nodiscard]] std::uint32_t surface_transport_object_locked(
+        KernelSharedState& state, std::uint32_t surface_id,
+        std::shared_ptr<SurfaceTransportLease> lease);
+    void release_unreferenced_surface_transport_locked(
+        KernelSharedState& state, std::uint32_t object);
     [[nodiscard]] std::optional<std::uint32_t> resolve_surface_transport_locked(
         const KernelSharedState& state, std::uint32_t process_id,
         std::uint32_t port_name);
@@ -156,6 +164,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t pid);
     void cleanup_exited_process_metadata_locked(
         KernelSharedState& state, std::uint32_t pid);
+    void terminate_task_ipc_space_locked(KernelSharedState& state, std::uint32_t pid);
     void release_unreferenced_iokit_object_locked(
         KernelSharedState& state, std::uint32_t object);
     void cancel_dead_name_notification_locked(

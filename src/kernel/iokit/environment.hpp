@@ -23,6 +23,12 @@ namespace kernel_iokit::environment {
 
     [[nodiscard]] bool matches_hid_service(std::span<const std::byte> matching);
 
+    enum class BuiltinHidMatch { None, Generic, Digitizer, Buttons, Sensor };
+    [[nodiscard]] bool supports_builtin_hid_service(
+        const KernelSharedState& state);
+    [[nodiscard]] BuiltinHidMatch match_builtin_hid_service(
+        std::span<const std::byte> matching);
+
     // The caller holds KernelSharedState::mach_mutex.
     [[nodiscard]] std::uint32_t ensure_hid_service_locked(
         KernelSharedState& state);

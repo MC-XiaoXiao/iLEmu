@@ -13,7 +13,7 @@ namespace ilemu {
 
 namespace {
 
-    constexpr std::array<DeviceModel, 11> models {
+    constexpr std::array<DeviceModel, 12> models {
         DeviceModel {
             .identity = {
                 .product_type = "iPhone1,1",
@@ -317,6 +317,48 @@ namespace {
                 .max_still_width = 3264,
                 .max_still_height = 2448,
             },
+        },
+        DeviceModel {
+            .identity = {
+                .product_type = "iPhone6,1",
+                .board_config = "N51AP",
+                .model_number = "ME305",
+            },
+            .processor = {
+                .soc = "Apple A7 (S5L8960)",
+                .model = ArmCpuModelKind::AppleCyclone,
+                .bus_hz = 100'000'000,
+                // iPhone6,1 on iOS 7.0.1 exposes a shared 1024 KiB L2 cache.
+                // https://browser.geekbench.com/v3/cpu/81095
+                .topology = GuestCpuTopology::symmetric_cores(2U, 1'300'000'000U,
+                    GuestCpuPerformanceClass::Performance,
+                    guest_cpu_isa::armv8 | guest_cpu_isa::armv7 |
+                        guest_cpu_isa::thumb | guest_cpu_isa::thumb2,
+                    11U, 1'048'576U),
+            },
+            .memory = {
+                .ram_bytes = 1024ULL * 1024ULL * 1024ULL,
+                .storage_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL,
+            },
+            .screen = {
+                .panel = DisplayGeometry { 640U, 1136U },
+                .user_interface = DisplayGeometry { 320U, 568U },
+                .accelerator = GraphicsAcceleratorKind::PowerVrG6430,
+                .framebuffer_service_class = "AppleCLCD",
+                .graphics_services = {
+                    .device_name = "iPhone",
+                    .marketing_name = "iPhone 5s",
+                    .supports_multitasking = true,
+                    .supports_cellular_data = true,
+                },
+            },
+            .keybag = virtual_keybag_capabilities,
+            .baseband = {
+                .transport = BasebandTransport::Offline,
+                .device_available = true,
+            },
+            .audio =
+                AudioHardwareProfile::CodecBasebandVoiceRoutingSpeakerProtection,
         },
         DeviceModel {
             .identity = {

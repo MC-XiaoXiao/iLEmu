@@ -19,6 +19,10 @@ public:
 
     const std::uint32_t io_object_id;
 
+    [[nodiscard]] std::uint32_t owner() const { return owner_; }
+    [[nodiscard]] std::uint32_t group() const { return group_; }
+    [[nodiscard]] std::uint32_t mode() const { return mode_; }
+
     std::uint32_t change_owner(std::uint32_t caller_uid, std::uint32_t caller_gid,
         std::uint32_t owner, std::uint32_t group)
     {

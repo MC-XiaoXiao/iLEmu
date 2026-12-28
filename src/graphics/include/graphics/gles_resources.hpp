@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -48,20 +49,32 @@ public:
 
         [[nodiscard]] std::span<const std::uint32_t> pixels() const
         {
+            if (immutable_)
+                return *immutable_;
             return argb_ ? std::span<const std::uint32_t> { *argb_ }
                          : std::span<const std::uint32_t> { };
         }
         [[nodiscard]] std::uint32_t base_format() const;
         void set_pixels(std::vector<std::uint32_t> pixels)
         {
+            immutable_.reset();
             texels.reset();
             argb_ = pixels.empty() ? nullptr
                 : std::make_shared<std::vector<std::uint32_t>>(std::move(pixels));
         }
+        void set_shared_pixels(std::shared_ptr<const std::vector<std::uint32_t>> pixels)
+        {
+            texels.reset();
+            argb_.reset();
+            immutable_ = std::move(pixels);
+        }
         void assign_pixels(std::span<const std::uint32_t> pixels)
         {
             texels.reset();
-            if (argb_ && argb_.use_count() == 1)
+            if (immutable_) {
+                argb_ = std::make_shared<std::vector<std::uint32_t>>(pixels.begin(), pixels.end());
+                immutable_.reset();
+            } else if (argb_ && argb_.use_count() == 1)
                 argb_->assign(pixels.begin(), pixels.end());
             else
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(
@@ -70,7 +83,10 @@ public:
         [[nodiscard]] std::vector<std::uint32_t>& writable_pixels()
         {
             texels.reset();
-            if (!argb_)
+            if (immutable_) {
+                argb_ = std::make_shared<std::vector<std::uint32_t>>(*immutable_);
+                immutable_.reset();
+            } else if (!argb_)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>();
             else if (argb_.use_count() != 1)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(*argb_);
@@ -101,8 +117,10 @@ public:
         // Queued draws retain immutable pixels. Only a later guest mutation
         // separates shared storage; snapshots never copy the image payload.
         std::shared_ptr<std::vector<std::uint32_t>> argb_;
+        std::shared_ptr<const std::vector<std::uint32_t>> immutable_;
     };
     struct Sampler {
+        bool operator==(const Sampler&) const = default;
         std::uint32_t min_filter { gles_abi::nearest_mipmap_linear };
         std::uint32_t mag_filter { gles_abi::linear };
         std::uint32_t wrap_s { gles_abi::repeat }, wrap_t { gles_abi::repeat },
@@ -114,6 +132,7 @@ public:
         [[nodiscard]] std::optional<double> get(std::uint32_t parameter) const;
     };
     struct TextureParameters : Sampler {
+        bool operator==(const TextureParameters&) const = default;
         // Rectangle defaults differ from 2D for exactly these three fields.
         // Explicitly setting a 2D default must still override a rectangle default.
         bool min_filter_set { }, wrap_s_set { }, wrap_t_set { };
@@ -194,6 +213,12 @@ public:
         std::uint32_t type, std::uint32_t pixels, const GlesPixelUnpack& unpack,
         GlesClientBitmapProfile client_bitmap_profile,
         const Buffer* unpack_buffer = nullptr);
+    [[nodiscard]] std::uint32_t define_texture_2d(std::uint32_t name,
+        std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
+        std::uint32_t height, std::vector<std::uint32_t> pixels);
+    [[nodiscard]] std::uint32_t define_texture_2d(std::uint32_t name,
+        std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
+        std::uint32_t height, std::shared_ptr<const std::vector<std::uint32_t>> pixels);
     [[nodiscard]] std::uint32_t allocate_texture_2d(std::uint32_t name,
         std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
         std::uint32_t height);
@@ -227,6 +252,13 @@ public:
         std::uint32_t level, std::span<const std::uint32_t> pixels);
     void update_texture_render_target_generation(
         std::uint32_t name, std::uint32_t level);
+    // The ABI adapter copies bytes synchronously. An empty upload source
+    // allocates zeroed storage, as glBufferData does for a null pointer.
+    using ReadBuffer = std::function<bool(std::span<std::byte>)>;
+    [[nodiscard]] std::uint32_t upload_buffer(std::uint32_t name,
+        std::uint64_t size, std::uint32_t usage, const ReadBuffer& read);
+    [[nodiscard]] std::uint32_t update_buffer(std::uint32_t name,
+        std::uint64_t offset, std::uint64_t size, const ReadBuffer& read);
     [[nodiscard]] std::uint32_t upload_buffer(AddressSpace& memory,
         std::uint32_t name, std::uint32_t size, std::uint32_t data,
         std::uint32_t usage);

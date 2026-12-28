@@ -93,14 +93,7 @@ namespace {
         if (input.button == SystemButton::Lock && !native_queues)
             return { 0x0bU, 0x23U, input.phase == SystemButtonPhase::Down };
 
-        std::uint32_t usage = 0;
-        switch (input.button) {
-        case SystemButton::Home: usage = 0x40U; break;
-        case SystemButton::Lock: usage = 0x30U; break;
-        case SystemButton::VolumeUp: usage = 0xe9U; break;
-        case SystemButton::VolumeDown: usage = 0xeaU; break;
-        }
-        return { 0x0cU, usage, input.phase == SystemButtonPhase::Down };
+        return hid_button_input(input);
     }
 
     void clear_springboard_enqueued_gesture_locked(KernelSharedState& state)
@@ -1840,8 +1833,10 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     // also publishes the legacy GraphicsServices port.
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
         state.hid_event_queue.enqueue({ hid_button(input, native_controls),
-            state.clock.now(), sequence }))
+            state.clock.now(), sequence })) {
+        state.note_io_event_transition();
         return EnqueueResult::Queued;
+    }
     if (service == state.bootstrap_service_objects.end()) {
         state.pending_graphics_system_events.push_back(
             KernelSharedState::PendingGraphicsSystemEvent {

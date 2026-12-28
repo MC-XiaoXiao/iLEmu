@@ -2,17 +2,87 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Recognize the ARM32 EAGL context and dispatch-table calling
-// convention.
+// Recognize the EAGL context and dispatch-table calling conventions.
 
 #include "graphics/eagl_dispatch_profile.hpp"
 
+#include "foundation/dyld_shared_cache.hpp"
+#include "foundation/macho.hpp"
+
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <limits>
+#include <string>
 
 namespace ilemu {
 namespace {
+
+    std::optional<EaglContextFirstArm64Profile::QuartzCoreBitmap>
+    quartzcore_bitmap_profile(const DyldSharedCache& cache, std::uint32_t texture_slot)
+    {
+        // This QuartzCore image uses a context-first GLI table and a
+        // bitmap image containing a variable-length array of row pitches.
+        constexpr std::array uuid {
+            std::byte { 0x8e }, std::byte { 0xfb }, std::byte { 0x09 }, std::byte { 0xef },
+            std::byte { 0xcb }, std::byte { 0xbd }, std::byte { 0x33 }, std::byte { 0x0c },
+            std::byte { 0xbc }, std::byte { 0x93 }, std::byte { 0x92 }, std::byte { 0xdc },
+            std::byte { 0x26 }, std::byte { 0xfe }, std::byte { 0x56 }, std::byte { 0x6f },
+        };
+        const auto info = cache.find_image(
+            "/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+        if (!info)
+            return std::nullopt;
+        const auto image = cache.parse_arm64_image(info->index);
+        if (!image || image->uuid() != uuid)
+            return std::nullopt;
+        const auto text = std::ranges::find(image->segments(), "__TEXT", &MachSegment64::name);
+        const auto data = std::ranges::find(image->segments(), "__DATA", &MachSegment64::name);
+        constexpr auto bitmap_vtable_offset = 0x31e0U;
+        if (text == image->segments().end() || !(text->initial_protection & 4) ||
+            data == image->segments().end() || data->file_size < bitmap_vtable_offset + 8U ||
+            data->vm_address > std::numeric_limits<std::uint64_t>::max() - bitmap_vtable_offset)
+            return std::nullopt;
+
+        const auto bytes = image->bytes();
+        if (text->file_offset > bytes.size() ||
+            text->file_size > bytes.size() - text->file_offset)
+            return std::nullopt;
+        const auto code = bytes.subspan(text->file_offset, text->file_size);
+        const auto matches = [&](std::size_t offset, std::uint32_t expected) {
+            static_assert(std::endian::native == std::endian::little);
+            if (offset > code.size() || code.size() - offset < sizeof(expected))
+                return false;
+            std::uint32_t value;
+            std::memcpy(&value, code.data() + offset, sizeof(value));
+            return value == expected;
+        };
+
+        using Profile = EaglContextFirstArm64Profile;
+        // A leading context pointer precedes the indexed GLI functions.
+        const auto load_x8 = 0xf9400368U | ((texture_slot + 1U) << 10U);
+        const auto load_x9 = load_x8 | 1U;
+        constexpr auto loop_branch = 0xd63f0100U;   // BLR X8
+        constexpr auto single_branch = 0xd63f0120U; // BLR X9
+        constexpr auto loop_load = 0x261f4U, loop_call = 0x26254U;
+        constexpr auto single_load = 0x262e4U, single_call = 0x26310U;
+        if (text->vm_address > std::numeric_limits<std::uint64_t>::max() - single_call - 4U ||
+            !matches(loop_load, load_x8) || !matches(loop_call, loop_branch) ||
+            !matches(single_load, load_x9) || !matches(single_call, single_branch) ||
+            !matches(0x24dc4U, 0xa903e6baU) || // Store the pixel base at image + 0x38.
+            !matches(0x24e4cU, 0xf8008509U))   // Store the producer's row bytes.
+            return std::nullopt;
+        const auto address = text->vm_address;
+        return Profile::QuartzCoreBitmap {
+            .uploads = { {
+                { address + loop_load, address + loop_call + 4U, load_x8, loop_branch, true },
+                { address + single_load, address + single_call + 4U, load_x9, single_branch, false },
+            } },
+            .vtable = data->vm_address + bitmap_vtable_offset,
+        };
+    }
+
     std::uint32_t thumb_modified_immediate(std::uint32_t imm12)
     {
         const auto byte = imm12 & 0xffU;
@@ -162,6 +232,234 @@ std::optional<std::uint32_t> EaglContextFirstArm32Profile::dispatch_slot(
         offset += wide ? 4U : 2U;
     }
     return std::nullopt;
+}
+
+std::optional<EaglContextFirstArm64Profile>
+EaglContextFirstArm64Profile::from_dispatch_bytes(std::uint32_t bytes)
+{
+    if (bytes == dispatch_bytes)
+        return EaglContextFirstArm64Profile { };
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> EaglContextFirstArm64Profile::client_api(
+    std::uint64_t flags) const
+{
+    switch (flags & 0x78U) {
+    case 0x10:
+        return 1;
+    case 0x20:
+        return 2;
+    case 0x40:
+        return 3;
+    default:
+        return std::nullopt;
+    }
+}
+
+std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
+    std::span<const std::byte> code) const
+{
+    constexpr std::uint32_t tpidrro_el0 = 0xd53bd060;
+    constexpr std::uint32_t word_size = sizeof(std::uint32_t);
+    constexpr std::uint32_t pointer_size = sizeof(std::uint64_t);
+    constexpr std::uint32_t register_mask = 31;
+    constexpr std::uint32_t load_mask = 0xffc00000;
+    constexpr std::uint32_t load_x_register = 0xf9400000;
+    const auto words = code.size() / word_size;
+    const auto instruction = [code](std::size_t index) {
+        std::uint32_t result = 0;
+        for (std::size_t i = 0; i < word_size; ++i) {
+            result |=
+                std::to_integer<std::uint32_t>(code[index * word_size + i])
+                << (i * 8U);
+        }
+        return result;
+    };
+    const auto is_load_from = [](std::uint32_t word, std::uint32_t base) {
+        return (word & load_mask) == load_x_register &&
+               ((word >> 5U) & register_mask) == base;
+    };
+    const auto load_offset = [](std::uint32_t word) {
+        return ((word >> 10U) & 0xfffU) * pointer_size;
+    };
+
+    std::optional<std::uint32_t> private_register;
+    std::size_t position = 0;
+    for (; position + 3U < words; ++position) {
+        const auto word = instruction(position);
+        if (word == 0xd65f03c0 || (word & 0xfc000000) == 0x14000000)
+            return std::nullopt;
+        if ((word & ~register_mask) != tpidrro_el0)
+            continue;
+        const auto tls = word & register_mask;
+        // AND Xn, Xn, #~7; LDR private, [Xn,#0xf0]; CBZ private, fallback.
+        if (instruction(position + 1U) != (0x927df000U | (tls << 5U) | tls))
+            return std::nullopt;
+        const auto load = instruction(position + 2U);
+        if (!is_load_from(load, tls) || load_offset(load) != 0xf0U)
+            return std::nullopt;
+        private_register = load & register_mask;
+        if ((instruction(position + 3U) & 0xff00001fU) !=
+            (0xb4000000U | *private_register))
+            return std::nullopt;
+        position += 4U;
+        break;
+    }
+    if (!private_register)
+        return std::nullopt;
+
+    std::array<std::optional<std::uint32_t>, 32> slots;
+    std::array<bool, 32> context_registers { };
+    for (; position < words; ++position) {
+        const auto word = instruction(position);
+        if ((word & 0xffdffc1fU) == 0xd61f0000U) { // BR / BLR Xn.
+            if (context_registers[0])
+                return slots[(word >> 5U) & register_mask];
+            return std::nullopt;
+        }
+        if (word == 0xd65f03c0 || (word & 0xfc000000) == 0x14000000)
+            return std::nullopt;
+        const auto destination = word & register_mask;
+        // A wrapper may load context into a scratch register while reshuffling
+        // integer arguments, then move that register into X0.
+        if ((word & 0xffe0ffe0U) == 0xaa0003e0U) { // MOV Xd, Xm (ORR with XZR).
+            const auto source = (word >> 16U) & register_mask;
+            context_registers[destination] = context_registers[source];
+            slots[destination] = slots[source];
+            continue;
+        }
+        if ((word & load_mask) != load_x_register)
+            continue;
+        slots[destination].reset();
+        const auto displacement = load_offset(word);
+        const auto from_private = is_load_from(word, *private_register);
+        context_registers[destination] = from_private && displacement == context_offset;
+        if (from_private && displacement >= front_dispatch_offset &&
+            displacement < back_dispatch_offset) {
+            slots[destination] =
+                (displacement - front_dispatch_offset) / pointer_size;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<EaglContextFirstArm64Profile::Functions>
+EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
+    std::span<const std::string_view> gl_symbols,
+    std::span<const std::string_view> host_gl_symbols,
+    std::span<const std::string_view> programmable_symbols,
+    std::span<const std::string_view> extension_symbols) const
+{
+    const auto library = cache.find_image(
+        "/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
+    const auto engine =
+        cache.find_image("/System/Library/Frameworks/OpenGLES.framework/"
+                         "GLEngine.bundle/GLEngine");
+    if (!library || !engine)
+        return std::nullopt;
+    const auto gl = cache.parse_arm64_image(library->index);
+    const auto gli = cache.parse_arm64_image(engine->index);
+    if (!gl || !gli)
+        return std::nullopt;
+
+    const auto entry = [](const MachOImage64& image, std::string_view name) {
+        const auto symbol = image.find_symbol(name);
+        return symbol && symbol->section != 0 ? symbol->value : 0;
+    };
+    Functions functions { entry(*gli, "_gliCreateContextWithShared"),
+        entry(*gli, "_gliDestroyContext"), entry(*gli, "_gliGetInteger"),
+        entry(*gli, "_gliSetInteger"), { }, std::nullopt };
+    if (functions.create_context_with_shared == 0 ||
+        functions.destroy_context == 0 || functions.get_integer == 0 ||
+        functions.set_integer == 0)
+        return std::nullopt;
+
+    constexpr auto wrapper_limit = 192U;
+    const auto slot_for = [&](std::string_view name) -> std::optional<std::uint32_t> {
+        const auto address = entry(*gl, name);
+        const auto segment = std::ranges::find_if(
+            gl->segments(), [address](const auto& candidate) {
+                return (candidate.initial_protection & 4) != 0 &&
+                       address >= candidate.vm_address &&
+                       address - candidate.vm_address < candidate.file_size;
+            });
+        if (segment == gl->segments().end())
+            return std::nullopt;
+        const auto offset = address - segment->vm_address;
+        const auto bytes = gl->bytes().subspan(segment->file_offset + offset,
+            std::min<std::uint64_t>(
+                segment->file_size - offset, wrapper_limit));
+        return dispatch_slot(bytes);
+    };
+    for (const auto name : gl_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot)
+            return std::nullopt;
+        functions.slots.push_back(*slot);
+    }
+    if (host_gl_symbols.empty())
+        return functions;
+    const auto shared_info = cache.find_image(
+        "/System/Library/Frameworks/OpenGLES.framework/libGFXShared.dylib");
+    if (!shared_info)
+        return functions;
+    const auto shared = cache.parse_arm64_image(shared_info->index);
+    if (!shared)
+        return functions;
+    Functions::HostEntries host { entry(*gli, "_gliChoosePixelFormat"),
+        entry(*gli, "_gliDestroyPixelFormat"), entry(*gli, "_gliCreateContext"),
+        entry(*shared, "_gfxCreateSharedState"),
+        entry(*shared, "_gfxRetainSharedStateAndHash"),
+        entry(*shared, "_gfxReleaseSharedStateAndHash"), functions.slots };
+    if (!host.choose_pixel_format || !host.destroy_pixel_format ||
+        !host.create_context || !host.create_shared || !host.retain_shared ||
+        !host.release_shared)
+        return functions;
+    for (const auto name : host_gl_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot)
+            return functions;
+        host.slots.push_back(*slot);
+    }
+    for (const auto name : programmable_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end()) {
+            host.programmable_slots.clear();
+            break;
+        }
+        const auto previous = std::ranges::find(host.programmable_slots, *slot);
+        if (previous != host.programmable_slots.end()) {
+            const auto earlier = programmable_symbols[previous - host.programmable_slots.begin()];
+            if (!(earlier == "_glDeleteShader" && name == "_glDeleteProgram") &&
+                !(earlier == "_glDeleteProgram" && name == "_glDeleteShader")) {
+                host.programmable_slots.clear();
+                break;
+            }
+        }
+        host.programmable_slots.push_back(*slot);
+    }
+    if (const auto texture = std::ranges::find(programmable_symbols, "_glTexImage2D");
+        !host.programmable_slots.empty() && texture != programmable_symbols.end())
+        host.quartzcore_bitmap = quartzcore_bitmap_profile(cache,
+            host.programmable_slots[texture - programmable_symbols.begin()]);
+    // Optional operations are independent of each other and of the core
+    // tables. Preserve request order even if a wrapper is absent or aliased.
+    for (const auto name : extension_symbols) {
+        auto slot = slot_for(name);
+        if (!slot && (name == "_glFenceSync" || name == "_glIsSync" ||
+                name == "_glDeleteSync" || name == "_glClientWaitSync" ||
+                name == "_glWaitSync" || name == "_glGetSynciv"))
+            slot = slot_for(std::string(name) + "APPLE");
+        if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end() ||
+            std::ranges::find(host.programmable_slots, *slot) != host.programmable_slots.end() ||
+            std::ranges::find(host.extension_slots, slot) != host.extension_slots.end())
+            host.extension_slots.push_back(std::nullopt);
+        else
+            host.extension_slots.push_back(slot);
+    }
+    functions.host = std::move(host);
+    return functions;
 }
 
 } // namespace ilemu

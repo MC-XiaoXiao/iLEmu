@@ -2,11 +2,25 @@
 #include "foundation/shared_file_writeback.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ilemu {
 namespace {
     constexpr std::size_t maximum_batch_bytes = 256U * 1024U;
+
+    void retire_snapshots(const FileWritebackRange& range)
+    {
+        if (!range.file)
+            return;
+        const auto& owner = range.file->object_identity;
+        const std::scoped_lock lock { owner->writeback_mutex };
+        for (const auto& [offset, snapshot] : range.snapshots) {
+            const auto entry = owner->pending_writeback_pages.find(offset);
+            if (entry != owner->pending_writeback_pages.end() && entry->second == snapshot)
+                owner->pending_writeback_pages.erase(entry);
+        }
+    }
 
     bool write_range(const FileWritebackRange& range)
     {
@@ -37,16 +51,7 @@ namespace {
                 static_cast<void>(registry->publish_descriptor(file->path,
                     descriptor, GuestFileMutationKind::SharedWriteback));
         }
-        {
-            const auto& owner = file->object_identity;
-            const std::scoped_lock lock { owner->writeback_mutex };
-            for (const auto& [offset, snapshot] : range.snapshots) {
-                const auto entry = owner->pending_writeback_pages.find(offset);
-                if (entry != owner->pending_writeback_pages.end() &&
-                    entry->second == snapshot)
-                    owner->pending_writeback_pages.erase(entry);
-            }
-        }
+        retire_snapshots(range);
         return current && written == count;
     }
 }
@@ -114,6 +119,20 @@ SharedFileWriteback::SharedFileWriteback(
         writer_->builders_.fetch_add(1, std::memory_order_acq_rel);
 }
 
+SharedFileWriteback::~SharedFileWriteback()
+{
+    if (!deferred_)
+        return;
+    // A parked caller can exit before its operation reaches the FIFO head.
+    // Drop only this generation and leave its pages eligible for another sync.
+    for (const auto& range : captured_)
+        retire_snapshots(range);
+    retire_snapshots(range_);
+    request_->succeeded_.store(false, std::memory_order_release);
+    request_->pending_.store(0, std::memory_order_release);
+    request_->pending_.notify_all();
+}
+
 void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
 {
     const auto& file = page->file_writeback_;
@@ -157,7 +176,9 @@ void SharedFileWriteback::flush()
 {
     if (!range_.file)
         return;
-    if (writer_)
+    if (deferred_)
+        captured_.push_back(std::move(range_));
+    else if (writer_)
         writer_->write(std::move(range_), request_);
     else if (!write_range(range_))
         request_->succeeded_.store(false, std::memory_order_release);
@@ -167,6 +188,13 @@ void SharedFileWriteback::flush()
 std::shared_ptr<FileWritebackRequest> SharedFileWriteback::finish(
     bool synchronous)
 {
+    if (deferred_) {
+        for (const auto& range : captured_)
+            if (!write_range(range))
+                request_->succeeded_.store(false, std::memory_order_release);
+        captured_.clear();
+        deferred_ = false;
+    }
     flush();
     if (synchronous && !files_.empty()) {
         if (writer_)

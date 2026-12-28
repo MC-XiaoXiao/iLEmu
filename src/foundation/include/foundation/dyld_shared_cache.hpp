@@ -28,7 +28,22 @@
 namespace ilemu {
 
 class MachOImage;
+class MachOImage64;
 class DyldSharedCache;
+
+[[nodiscard]] constexpr std::string_view aarch32_dyld_cache_architecture(
+    ArmArchitectureVersion device_architecture) noexcept
+{
+    switch (device_architecture) {
+    case ArmArchitectureVersion::Armv6K:
+        return "armv6k";
+    case ArmArchitectureVersion::Armv7:
+        return "armv7";
+    case ArmArchitectureVersion::Armv8:
+        return "armv7s";
+    }
+    return {};
+}
 
 using DyldCacheUuid = std::array<std::byte, 16>;
 
@@ -296,10 +311,13 @@ public:
     using InstallationImages = std::vector<InstallationImage>;
     [[nodiscard]] std::shared_ptr<const InstallationImages> installation_images(
         std::uint32_t file_index, std::uint64_t file_offset, std::uint64_t size) const;
+    [[nodiscard]] std::shared_ptr<const MachOImage64> parse_arm64_image(
+        std::uint32_t image_index) const;
     [[nodiscard]] std::vector<std::uint32_t> images_intersecting_file_range(
         std::uint32_t file_index, std::uint64_t file_offset,
         std::uint64_t size) const;
 
+    [[nodiscard]] DyldCacheFileView main_cache() const;
     [[nodiscard]] DyldCacheFileRange files() const noexcept;
     // Resolve only views already supplied by a live parsed generation.
     [[nodiscard]] static std::shared_ptr<const DyldSharedCache>

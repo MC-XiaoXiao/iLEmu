@@ -75,6 +75,10 @@ public:
     }
     [[nodiscard]] bool admits(std::size_t size) const;
     void push(std::shared_ptr<FileIoOperation> operation);
+    // Serialized callers can separate the FIFO mutation from worker start.
+    void stage(std::shared_ptr<FileIoOperation> operation);
+    void retire_front();
+    [[nodiscard]] std::shared_ptr<FileIoOperation> front() const;
     [[nodiscard]] std::shared_ptr<FileIoOperation> completed(
         std::uint32_t owner) const;
     [[nodiscard]] bool empty() const
@@ -106,11 +110,32 @@ public:
     {
         admissions_.push_back(std::move(operation));
     }
+    [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
     [[nodiscard]] std::shared_ptr<FileIoOperation> admissible(
         std::uint32_t owner) const;
     void retire_admission() { admissions_.pop_front(); }
+    // Admissions carry no issued host work and can be freed on image exit.
+    void prune_abandoned_admissions()
+    {
+        std::erase_if(admissions_,
+            [](const auto& operation) { return operation->abandoned; });
+    }
     void pop();
     void abandon(std::uint32_t owner);
+    void abandon(std::uint32_t owner,
+        const std::function<bool(const FileIoOperation&)>& matches)
+    {
+        for (const auto* list : { &operations_, &admissions_ }) {
+            for (const auto& operation : *list) {
+                if (operation->owner != owner || !matches(*operation))
+                    continue;
+                operation->abandoned = true;
+                if (!operation->request && !operation->sync_request &&
+                    !operation->host_work)
+                    operation->cancelled = true;
+            }
+        }
+    }
     void repeat_write(FileIoOperation& operation);
     void cancel(const std::shared_ptr<FileIoOperation>& operation);
     [[nodiscard]] bool owns(std::uint32_t owner) const;

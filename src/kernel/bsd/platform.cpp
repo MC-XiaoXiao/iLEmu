@@ -4,6 +4,7 @@
 //
 // Handle guest platform identity and power-management syscalls.
 
+#include "platform.hpp"
 #include "kernel/kernel.hpp"
 
 #include "foundation/content_identity.hpp"
@@ -23,30 +24,27 @@ namespace {
     constexpr std::size_t arm32_timespec_size = 8;
     constexpr std::size_t host_uuid_size = 16;
 
-    std::array<std::byte, host_uuid_size> platform_uuid(
-        const DeviceModel& profile)
-    {
-        // A platform UUID identifies the emulated device, not the host that is
-        // currently running it. Derive it from stable hardware-profile fields
-        // so moving a data volume or changing the host graphics backend cannot
-        // alter the guest-visible identity.
-        std::string identity { "iLEmu-platform-uuid-v1" };
-        for (const auto field :
-            { profile.identity.product_type, profile.identity.board_config,
-                profile.identity.model_number, profile.processor.soc }) {
-            identity.push_back('\0');
-            identity.append(field);
-        }
-
-        const auto digest = sha256(
-            std::as_bytes(std::span { identity.data(), identity.size() }));
-        std::array<std::byte, host_uuid_size> uuid { };
-        for (std::size_t index = 0; index < uuid.size(); ++index)
-            uuid[index] = digest.digest[index];
-        return uuid;
-    }
-
 } // namespace
+
+std::array<std::byte, host_uuid_size> kernel_bsd::platform::uuid(
+    const DeviceModel& profile)
+{
+    // Derive a guest platform UUID that survives changes in host or backing
+    // volume from the device model's stable hardware identity.
+    std::string identity { "iLEmu-platform-uuid-v1" };
+    for (const auto field :
+        { profile.identity.product_type, profile.identity.board_config,
+            profile.identity.model_number, profile.processor.soc }) {
+        identity.push_back('\0');
+        identity.append(field);
+    }
+    const auto digest = sha256(
+        std::as_bytes(std::span { identity.data(), identity.size() }));
+    std::array<std::byte, host_uuid_size> uuid { };
+    for (std::size_t index = 0; index < uuid.size(); ++index)
+        uuid[index] = digest.digest[index];
+    return uuid;
+}
 
 void CompatibilityKernel::dispatch_bsd_platform(
     Cpu& cpu, std::uint32_t number)
@@ -67,7 +65,7 @@ void CompatibilityKernel::dispatch_bsd_platform(
         return;
     }
 
-    const auto uuid = platform_uuid(device_model_);
+    const auto uuid = kernel_bsd::platform::uuid(device_model_);
     if (!memory_.copy_in(registers[0], uuid)) {
         bsd_error(cpu, bsd_support::bad_address);
         return;

@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "kernel/arm64_darwin_kernel.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/darwin_errno.hpp"
+#include "foundation/output.hpp"
+#include "foundation/virtual_clock.hpp"
+#include "kernel/kernel_shared_state.hpp"
+#include "mach/support.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <new>
+
+namespace ilemu {
+namespace {
+
+    constexpr std::uint32_t thread_return = 4U;
+    constexpr std::uint32_t query_dispatch_spi = 0x10U;
+    constexpr std::uint32_t request_dispatch_threads = 0x20U;
+    constexpr std::uint32_t dispatch_spi = 0x00040000U;
+    constexpr std::uint32_t thread_reuse = 0x00020000U;
+    constexpr std::uint32_t priority_mask = 0x0000ffffU;
+    constexpr auto overcommit = DarwinPthreadRuntime::workqueue_overcommit;
+    constexpr auto priority_count = DarwinPthreadRuntime::maximum_workqueue_priority_count;
+    constexpr std::uint64_t stack_size = 512U * 1024U;
+    // N51 pthread.kext applies THREAD_PRECEDENCE_POLICY after updating
+    // the worker's background policy on transitions to or from class 3.
+    constexpr std::array<std::int32_t, priority_count> workqueue_importance {
+        2, 0, -2, std::numeric_limits<std::int32_t>::min()
+    };
+
+} // namespace
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_open()
+{
+    using namespace darwin::error;
+    if (pthread_runtime_.workqueue_open())
+        return { };
+    const auto& registration = pthread_runtime_.registration();
+    if (!registration || registration->workqueue_thread_start % 4U != 0 ||
+        !memory_.accessible(registration->workqueue_thread_start, 4,
+            MemoryPermission::Execute))
+        return ReturnValue::failure(invalid_argument);
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        shared_state_->arm64_workqueues.insert_or_assign(pid(), &pthread_runtime_);
+        if (!pthread_runtime_.open_workqueue(
+                device_.processor.topology.logical_cpu_count, priority_count))
+            return ReturnValue::failure(invalid_argument);
+    }
+    output_.line("[pthread] arm64 workqueue open pid=" + std::to_string(pid()));
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
+    Cpu64& cpu, const Arguments& args)
+{
+    using namespace darwin::error;
+    const auto operation = static_cast<std::uint32_t>(args[0]);
+    if (operation == query_dispatch_spi) {
+        return pthread_runtime_.registration() ? ReturnValue { }
+                                               : ReturnValue::failure(invalid_argument);
+    }
+    if (!pthread_runtime_.workqueue_open())
+        return ReturnValue::failure(invalid_argument);
+
+    if (operation == thread_return) {
+        const auto worker = pthread_runtime_.worker(current_thread_slot_);
+        if (!worker)
+            return ReturnValue::failure(invalid_argument);
+        if (shared_state_->darwin_version == DarwinGeneration::Ios7) {
+            if (worker->idle)
+                return ReturnValue::failure(invalid_argument);
+            // Darwin 13 uses the idle count before insertion. Use the
+            // earliest expiry when timer coalescing is not modelled.
+            constexpr std::uint64_t idle_interval_us = 5'000'000;
+            constexpr std::uint64_t idle_step_us = 50'000;
+            const auto idle_count = std::min<std::uint64_t>(
+                workqueue_idle_threads_.size(), idle_interval_us / idle_step_us - 1);
+            const auto duration = VirtualClock::scale_ticks(
+                idle_interval_us - idle_count * idle_step_us, 1'000'000,
+                cpu.counter_frequency(), true);
+            const auto now = cpu.counter_ticks();
+            const auto deadline = std::min(now, UINT64_MAX - duration) + duration;
+            const auto position = std::ranges::upper_bound(workqueue_idle_threads_,
+                deadline, {}, &IdleWorkqueueThread::deadline);
+            try {
+                workqueue_idle_threads_.insert(position, { deadline, current_thread_slot_ });
+            } catch (const std::bad_alloc&) {
+                return ReturnValue::failure(no_memory);
+            }
+        }
+        signals_.reset_workqueue_thread(current_thread_slot_);
+        ++wait_summary_revision_;
+        pthread_runtime_.park_worker(current_thread_slot_);
+        thread_blocked_ = true;
+        return { };
+    }
+    if (operation != request_dispatch_threads)
+        return ReturnValue::failure(invalid_argument);
+    const auto count = static_cast<std::uint32_t>(args[2]);
+    const auto encoded = static_cast<std::uint32_t>(args[3]);
+    const auto priority = encoded & priority_mask;
+    if (count == 0 || count > INT32_MAX ||
+        priority >= priority_count || (encoded & ~(priority_mask | overcommit)) != 0)
+        return ReturnValue::failure(invalid_argument);
+    if (!pthread_runtime_.request_dispatch_threads(
+            count, priority, (encoded & overcommit) != 0, priority))
+        return ReturnValue::failure(no_memory);
+    ++wait_summary_revision_;
+    // Dispatch can request work without parking its caller. Start eligible
+    // workers at the slice boundary, before the session considers sleeping.
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    shared_state_->note_task_wait_locked(pid());
+    return { };
+}
+
+void Arm64DarwinKernel::expire_workqueue_idle_locked(std::uint64_t now)
+{
+    if (!scheduler_ || exited() || workqueue_idle_threads_.empty() ||
+        workqueue_idle_threads_.front().deadline > now)
+        return;
+
+    const auto due = std::ranges::upper_bound(workqueue_idle_threads_,
+        now, {}, &IdleWorkqueueThread::deadline);
+    for (auto entry = workqueue_idle_threads_.begin(); entry != due; ++entry) {
+        // Finish the saved workq_kernreturn. Libpthread owns the exit
+        // continuation and releases the pthread stack and port itself.
+        static_cast<void>(scheduler_->wake_thread({ pid(), entry->slot }));
+        pthread_runtime_.remove_worker(entry->slot);
+    }
+    ++wait_summary_revision_;
+    workqueue_idle_threads_.erase(workqueue_idle_threads_.begin(), due);
+}
+
+void Arm64DarwinKernel::cancel_workqueue_idle(std::uint32_t slot)
+{
+    if (std::erase_if(workqueue_idle_threads_,
+            [slot](const auto& thread) { return thread.slot == slot; }))
+        ++wait_summary_revision_;
+}
+
+std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
+    const XnuScheduler& scheduler)
+{
+    if (!pthread_runtime_.has_pending_workitems())
+        return std::nullopt;
+    {
+        // The session polls workqueues even while a task is stopped. Leave
+        // the request queued until a new worker can join the runnable task.
+        std::lock_guard lock { shared_state_->mach_mutex };
+        const auto& task = shared_state_->processes.at(pid());
+        if (exited() || task.task_user_stop_count != 0 || task.signal_stopped)
+            return std::nullopt;
+    }
+
+    DarwinPthreadRuntime::ActiveWorkers active;
+    for (const auto slot : pthread_runtime_.active_worker_processors()) {
+        const auto scheduling = scheduler.info({ pid(), slot });
+        if (scheduling && (scheduling->state == XnuThreadState::Runnable ||
+                           scheduling->state == XnuThreadState::Running)) {
+            const auto worker = pthread_runtime_.worker(slot);
+            ++active.classes[worker->thread_class];
+        }
+    }
+    auto worker = pthread_runtime_.idle_worker();
+    const bool reuse = worker.has_value();
+    if (!reuse && next_thread_slot_ == 0)
+        return std::nullopt;
+    ++wait_summary_revision_;
+    const auto item = pthread_runtime_.take_workitem(active, std::nullopt, !reuse);
+    if (!item)
+        return std::nullopt;
+    if (!reuse) {
+        const auto stack = allocate_pthread_stack(stack_size);
+        if (!stack) {
+            static_cast<void>(pthread_runtime_.enqueue_workitem(*item, true));
+            return std::nullopt;
+        }
+        const auto slot = next_thread_slot_;
+        const auto port = create_pthread_port(slot);
+        if (port == xnu::ipc::null_name) {
+            static_cast<void>(memory_.unmap(stack->base, stack->size));
+            static_cast<void>(pthread_runtime_.enqueue_workitem(*item, true));
+            return std::nullopt;
+        }
+        worker = DarwinWorkqueueWorker { .processor = slot, .port_name = port,
+            .allocation_base = stack->base,
+            .allocation_size = static_cast<std::uint32_t>(stack->size),
+            .pthread_address = stack->pthread, .stack_bottom = stack->bottom };
+        if (!pthread_runtime_.add_worker(*worker)) {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            const auto pid = process_->pid;
+            const auto& ports = shared_state_->task_thread_port_objects;
+            const auto object = ports.find(pid)->second.at(slot);
+            shared_state_->task_thread_port_objects.erase_slot(pid, slot);
+            static_cast<void>(namespace_.deallocate(pid, port));
+            mach_support::terminate_receive_object_locked(*shared_state_, object);
+            static_cast<void>(memory_.unmap(stack->base, stack->size));
+            static_cast<void>(pthread_runtime_.enqueue_workitem(*item, true));
+            return std::nullopt;
+        }
+        ++next_thread_slot_;
+        signals_.initialize_thread(slot, current_thread_slot_);
+        signals_.reset_workqueue_thread(slot);
+    }
+
+    const auto slot = worker->processor;
+    if (reuse)
+        cancel_workqueue_idle(slot);
+    Arm64ThreadStart start { .slot = slot, .state = { }, .reuse = reuse };
+    if (!reuse || worker->thread_class != item->thread_class)
+        start.workqueue_importance = workqueue_importance[item->thread_class];
+    pthread_runtime_.mark_worker_running(
+        slot, item->priority, item->overcommit, item->thread_class);
+    start.state.pc = pthread_runtime_.registration()->workqueue_thread_start;
+    start.state.sp = worker->pthread_address;
+    start.state.x[0] = worker->pthread_address;
+    start.state.x[1] = worker->port_name;
+    start.state.x[2] = worker->stack_bottom;
+    // Darwin 13 passes the dispatch priority and reuse flags in X4.
+    start.state.x[4] = dispatch_spi | item->priority |
+                       (item->overcommit ? overcommit : 0U) |
+                       (reuse ? thread_reuse : 0U);
+    if (!reuse) {
+        output_.line("[pthread] arm64 workqueue create pid=" +
+            std::to_string(pid()) + " slot=" + std::to_string(slot));
+    }
+    return start;
+}
+
+} // namespace ilemu

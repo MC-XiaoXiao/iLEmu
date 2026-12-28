@@ -22,13 +22,13 @@ namespace {
             std::shared_ptr<HostSurface> surface, DeviceIdentity device,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
             std::shared_ptr<VulkanFdSemaphore> ready,
-            std::function<std::shared_ptr<VulkanFdSemaphore>(
-                std::shared_ptr<VulkanFdSemaphore>)>
-                publish)
+            std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
+            std::function<bool(const VulkanFdProgramPublication&)> current)
             : FdProgramTarget { std::move(owner), std::move(surface), device }
             , allocation_ { std::move(allocation) }
             , ready_ { std::move(ready) }
             , publish_ { std::move(publish) }
+            , current_ { std::move(current) }
         {
         }
         std::uint64_t allocation_size() const override
@@ -48,15 +48,23 @@ namespace {
         }
         int publish() override
         {
-            return publish_(std::move(publication_))->export_fd();
+            published_ = publish_(std::move(publication_));
+            const auto fd = published_.ready->export_fd();
+            published_.ready.reset();
+            return fd;
+        }
+        bool publication_current(const GlesRenderer& renderer, const HostSurface& surface) const override
+        {
+            return owner_.get() == &renderer && surface_.get() == &surface &&
+                published_.generation != 0 && current_(published_);
         }
 
     private:
         std::shared_ptr<VulkanFdProgramAllocation> allocation_;
         std::shared_ptr<VulkanFdSemaphore> ready_, publication_;
-        std::function<std::shared_ptr<VulkanFdSemaphore>(
-            std::shared_ptr<VulkanFdSemaphore>)>
-            publish_;
+        std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish_;
+        std::function<bool(const VulkanFdProgramPublication&)> current_;
+        VulkanFdProgramPublication published_;
     };
 }
 std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
@@ -265,11 +273,10 @@ std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
     std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<std::shared_ptr<VulkanFdSemaphore>(
-        std::shared_ptr<VulkanFdSemaphore>)>
-        publish)
+    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
+    std::function<bool(const VulkanFdProgramPublication&)> current)
 {
     return std::make_shared<SharedTarget>(std::move(owner), std::move(surface),
-        device, std::move(allocation), std::move(ready), std::move(publish));
+        device, std::move(allocation), std::move(ready), std::move(publish), std::move(current));
 }
 }

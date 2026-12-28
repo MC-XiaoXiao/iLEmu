@@ -35,6 +35,11 @@ enum class HostNetworkPolicy : std::uint8_t {
     Host,
 };
 
+[[nodiscard]] constexpr bool uses_host_sockets(HostNetworkPolicy policy)
+{
+    return policy == HostNetworkPolicy::Loopback || policy == HostNetworkPolicy::Host;
+}
+
 [[nodiscard]] std::optional<HostNetworkPolicy> parse_host_network_policy(
     std::string_view value);
 [[nodiscard]] std::string_view host_network_policy_name(
@@ -87,7 +92,7 @@ public:
         std::span<const std::byte> darwin_address);
     [[nodiscard]] HostSocketResult finish_connect();
     [[nodiscard]] HostSocketResult bind(
-        std::span<const std::byte> darwin_address);
+        std::span<const std::byte> darwin_address, bool virtual_loopback_address = false);
     [[nodiscard]] HostSocketResult listen(std::uint32_t backlog);
     [[nodiscard]] HostSocketResult accept();
     void restore_accept(HostSocketResult accepted);
@@ -95,7 +100,7 @@ public:
     [[nodiscard]] HostSocketResult send(std::span<const std::byte> bytes,
         std::span<const std::byte> darwin_destination = { });
     [[nodiscard]] HostSocketResult receive(
-        std::size_t capacity, SocketReceiveTarget* target = nullptr);
+        std::size_t capacity, SocketReceiveTarget* target = nullptr, bool peek = false);
     [[nodiscard]] HostSocketResult set_option(std::uint32_t darwin_level,
         std::uint32_t darwin_option, std::span<const std::byte> value);
     [[nodiscard]] HostSocketResult local_address() const;

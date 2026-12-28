@@ -13,7 +13,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -120,12 +122,26 @@ public:
     bool deallocate(TaskId task, MachName name);
 
 private:
+    // Store a singleton inline. Only aliases need a contiguous sorted array.
+    struct Ids {
+        std::uint32_t first {};
+        std::unique_ptr<std::vector<std::uint32_t>> many;
+        std::span<const std::uint32_t> values() const
+        {
+            if (many)
+                return *many;
+            return { &first, 1 };
+        }
+        void insert(std::uint32_t id);
+        bool remove(std::uint32_t id);
+    };
     struct ObjectNames {
-        std::vector<MachName> names;
+        Ids names;
         MachTypeMask rights { };
     };
 
     struct Space {
+        TaskId task {};
         MachName next_name { first_dynamic_name };
         std::unordered_map<MachName, NameEntry> entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -136,10 +152,10 @@ private:
         std::unordered_map<MachObject, ObjectNames> names_by_object;
     };
 
-    void index_name(Space& space, MachObject object, MachName name);
+    void index_name(Space& space, MachName name, const NameEntry& entry);
     void unindex_name(Space& space, MachObject object, MachName name);
     void refresh_indexed_rights(Space& space, MachObject object);
-    [[nodiscard]] static const std::vector<MachName>* indexed_names(
+    [[nodiscard]] static std::span<const MachName> indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
     void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
@@ -151,8 +167,12 @@ private:
         const Space* space {};
     };
     mutable std::array<SpaceHint, 64> hints_ {};
+    Space& ensure_space(TaskId task);
     const Space* find_space(TaskId task) const;
+    void unindex_task(MachObject object, TaskId task);
     std::unordered_map<TaskId, Space> spaces_;
+    std::vector<Space*> fast_spaces_;
+    std::unordered_map<MachObject, Ids> object_tasks_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;
 };

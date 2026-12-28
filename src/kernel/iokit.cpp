@@ -23,12 +23,14 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "foundation/address_space.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/output.hpp"
+#include "iokit/hid/arm64.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_audio.hpp"
 #include "kernel/kernel_iokit_audio_abi.hpp"
@@ -46,12 +48,14 @@
 #include "mach/mig_wire_abi.hpp"
 #include "network/wifi_state.hpp"
 
+#include "iokit/arm64_display.hpp"
 #include "iokit/battery.hpp"
 #include "iokit/connect_method.hpp"
 #include "iokit/diagnostic_data.hpp"
 #include "iokit/display/backlight.hpp"
 #include "iokit/environment.hpp"
 #include "iokit/power.hpp"
+#include "iokit/seatbelt.hpp"
 #include "mach/support.hpp"
 
 namespace ilemu {
@@ -468,6 +472,31 @@ namespace {
         return bytes_from_string(serialized);
     }
 
+    template<class Transform>
+    auto read_registry_property_locked(const KernelSharedState& state,
+        std::uint32_t object, const std::string& name, Transform transform)
+    {
+        using Property = KernelSharedState::IOKitRegistryProperty;
+        using Result = std::optional<std::invoke_result_t<Transform, const Property&>>;
+        const auto read = [&](const auto& properties) -> Result {
+            const auto property = properties.find(name);
+            if (property == properties.end())
+                return std::nullopt;
+            return transform(property->second);
+        };
+        if (object == state.iokit_registry_root_object) {
+            if (auto value = read(registry_root_properties(state)))
+                return value;
+        }
+        if (object == mach_task_identity::initial_io_registry_options_name) {
+            if (auto value = read(registry_options_properties(state)))
+                return value;
+        }
+        const auto service = state.iokit_services.find(object);
+        return service == state.iokit_services.end()
+            ? Result { } : read(service->second.properties);
+    }
+
     bool trace_repeated_call(std::uint64_t count)
     {
         constexpr std::uint64_t initial_trace_count = 16;
@@ -480,6 +509,7 @@ namespace {
     {
         switch (profile) {
         case KernelSharedState::IOKitUserClientKind::Generic:
+        case KernelSharedState::IOKitUserClientKind::Baseband:
             return "generic";
         case KernelSharedState::IOKitUserClientKind::SerialMultiplexer:
             return "serial-multiplexer";
@@ -507,8 +537,14 @@ namespace {
             return "apple-effaceable-storage";
         case KernelSharedState::IOKitUserClientKind::MultitouchHid:
             return "multitouch-hid";
+        case KernelSharedState::IOKitUserClientKind::AmbientLightHid:
+            return "ambient-light-hid";
         case KernelSharedState::IOKitUserClientKind::HidEventService:
             return "hid-event-service";
+        case KernelSharedState::IOKitUserClientKind::PowerRoot:
+            return "power-root";
+        case KernelSharedState::IOKitUserClientKind::NetworkStack:
+            return "network-stack";
         case KernelSharedState::IOKitUserClientKind::None:
             break;
         }
@@ -527,6 +563,8 @@ namespace {
             return kernel_iokit::audio::IOKitAudioAbi::io_audio2()
                 .service_type;
         if (profile == KernelSharedState::IOKitUserClientKind::Generic ||
+            profile == KernelSharedState::IOKitUserClientKind::Baseband ||
+            profile == KernelSharedState::IOKitUserClientKind::NetworkStack ||
             profile ==
                 KernelSharedState::IOKitUserClientKind::SerialMultiplexer ||
             profile == KernelSharedState::IOKitUserClientKind::AppleKeyStore ||
@@ -745,12 +783,17 @@ namespace {
         return object;
     }
 
-    std::uint32_t ensure_wifi_service_locked(KernelSharedState& shared_state)
+    std::uint32_t ensure_wifi_service_locked(
+        KernelSharedState& shared_state, bool native_64)
     {
         if (shared_state.wifi_service != 0)
             return shared_state.wifi_service;
 
-        const auto bus_object = ensure_wifi_bus_service_locked(shared_state);
+        // The N51's physical WLAN sits on USB. Publish the virtual
+        // controller without the legacy virtual SDIO provider.
+        const auto parent = native_64
+            ? shared_state.iokit_registry_root_object
+            : ensure_wifi_bus_service_locked(shared_state);
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
@@ -758,7 +801,9 @@ namespace {
 
         KernelSharedState::IOKitService service {
             std::string { io80211_controller_class }, { "IOService" }, { },
-            "IOService:/AppleARMIODevice/IO80211Controller", bus_object
+            native_64 ? "IOService:/IO80211Controller"
+                      : "IOService:/AppleARMIODevice/IO80211Controller",
+            parent
         };
         // The BSD identity belongs to IO80211Interface. Publishing it on
         // the controller makes IOBSDNameMatching resolve the wrong hierarchy.
@@ -800,17 +845,18 @@ namespace {
             object, KernelSharedState::IOKitService {
                         std::string { io_network_stack_class }, { "IOService" },
                         { }, "IOService:/IONetworkStack", 0,
-                        KernelSharedState::IOKitUserClientKind::Generic });
+                        KernelSharedState::IOKitUserClientKind::NetworkStack });
         return object;
     }
 
     std::uint32_t ensure_wifi_interface_service_locked(
-        KernelSharedState& shared_state)
+        KernelSharedState& shared_state, bool native_64)
     {
         if (shared_state.wifi_interface_service != 0)
             return shared_state.wifi_interface_service;
 
-        const auto controller_object = ensure_wifi_service_locked(shared_state);
+        const auto controller_object =
+            ensure_wifi_service_locked(shared_state, native_64);
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_interface_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
@@ -821,7 +867,8 @@ namespace {
             { std::string { io_ethernet_interface_class },
                 std::string { io_network_interface_class }, "IOService" },
             { },
-            "IOService:/AppleARMIODevice/IO80211Controller/IO80211Interface",
+            shared_state.iokit_services.at(controller_object).registry_path +
+                "/IO80211Interface",
             controller_object };
         service.properties.emplace(std::string { bsd_name_property },
             KernelSharedState::IOKitRegistryProperty {
@@ -933,13 +980,27 @@ namespace {
 
     void populate_matching_services_locked(KernelSharedState& shared_state,
         std::span<const std::byte> matching,
-        std::deque<std::uint32_t>& services)
+        std::deque<std::uint32_t>& services, std::uint32_t pid,
+        bool native_64 = false)
     {
+        if (native_64 &&
+            serialized_matching_string(matching, "IOProviderClass") ==
+                kernel_iokit::power_root_class) {
+            if (const auto root =
+                    kernel_iokit::ensure_power_root_service_locked(
+                        shared_state))
+                services.push_back(root);
+            return;
+        }
         if (const auto bsd_name =
                 serialized_matching_string(matching, bsd_name_property)) {
+            // BSD-name matching compares an actual registry property.
+            // Class/path discovery does not open any returned user client.
+            if (!kernel_iokit::seatbelt::can_read_locked(shared_state, pid))
+                return;
             if (shared_state.wifi_service_available) {
                 static_cast<void>(
-                    ensure_wifi_interface_service_locked(shared_state));
+                    ensure_wifi_interface_service_locked(shared_state, native_64));
             }
             for (const auto& [object, service] : shared_state.iokit_services) {
                 const auto property =
@@ -971,29 +1032,70 @@ namespace {
             services.push_back(
                 kernel_iokit::DiagnosticDataService::ensure_locked(shared_state));
         }
-        if (kernel_iokit::graphics::matches_service(matching) &&
+        const auto native_agx =
+            native_64 && shared_state.graphics_accelerator ==
+                             GraphicsAcceleratorKind::PowerVrG6430;
+        if (kernel_iokit::graphics::matches_service(matching, native_agx) &&
             shared_state.graphics_accelerator !=
                 GraphicsAcceleratorKind::MbxLite &&
             !shared_state.graphics_driver_bundle.empty()) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             services.push_back(kernel_iokit::graphics::ensure_service_locked(
-                shared_state, platform_expert));
+                shared_state, platform_expert, native_agx));
         }
-        if (kernel_iokit::hid::matches_service(matching)) {
-            const auto platform_expert =
-                ensure_platform_expert_service_locked(shared_state);
-            services.push_back(kernel_iokit::hid::ensure_service_locked(
-                shared_state, platform_expert));
-            if (shared_state.darwin_version >= DarwinGeneration::Ios10) {
-                services.push_back(
-                    kernel_iokit::hid::ensure_button_service_locked(
-                        shared_state, platform_expert));
-            }
+        using kernel_iokit::environment::BuiltinHidMatch;
+        const auto builtin_hid =
+            native_64 &&
+            kernel_iokit::environment::supports_builtin_hid_service(
+                shared_state);
+        const auto hid_match =
+            builtin_hid && (contains_text(matching, "IOPropertyMatch") ||
+                               contains_text(matching, "IOHIDEventService") ||
+                               contains_text(matching, "HIDServiceSupport") ||
+                               contains_text(
+                                   matching, kernel_iokit::hid::service_class) ||
+                               contains_text(matching,
+                                   kernel_iokit::hid::n51_button_service_class))
+                ? kernel_iokit::environment::match_builtin_hid_service(matching)
+                : BuiltinHidMatch::None;
+        if (hid_match == BuiltinHidMatch::Sensor) {
             services.push_back(
                 kernel_iokit::environment::ensure_hid_service_locked(
                     shared_state));
-        } else if (kernel_iokit::environment::matches_hid_service(matching)) {
+        } else if (hid_match == BuiltinHidMatch::Digitizer ||
+                   hid_match == BuiltinHidMatch::Buttons ||
+                   hid_match == BuiltinHidMatch::Generic ||
+                   kernel_iokit::hid::matches_service(matching)) {
+            const auto platform_expert =
+                ensure_platform_expert_service_locked(shared_state);
+            if (native_64) {
+                for (const auto keyboard : { false, true }) {
+                    if ((keyboard && hid_match == BuiltinHidMatch::Digitizer) ||
+                        (!keyboard && hid_match == BuiltinHidMatch::Buttons))
+                        continue;
+                    const auto service =
+                        kernel_iokit::hid::ensure_arm64_service_locked(
+                            shared_state, platform_expert, keyboard);
+                    if (service != 0)
+                        services.push_back(service);
+                }
+                if (hid_match == BuiltinHidMatch::Generic)
+                    services.push_back(
+                        kernel_iokit::environment::ensure_hid_service_locked(
+                            shared_state));
+            } else {
+                services.push_back(kernel_iokit::hid::ensure_service_locked(
+                    shared_state, platform_expert));
+                if (shared_state.darwin_version >= DarwinGeneration::Ios10)
+                    services.push_back(kernel_iokit::hid::ensure_button_service_locked(
+                        shared_state, platform_expert));
+                services.push_back(
+                    kernel_iokit::environment::ensure_hid_service_locked(
+                        shared_state));
+            }
+        } else if (!builtin_hid &&
+                   kernel_iokit::environment::matches_hid_service(matching)) {
             services.push_back(
                 kernel_iokit::environment::ensure_hid_service_locked(
                     shared_state));
@@ -1056,7 +1158,7 @@ namespace {
             contains_text(matching, io80211_controller_class)) {
             // Publish the entire stack before a matching callback can walk it.
             static_cast<void>(
-                ensure_wifi_interface_service_locked(shared_state));
+                ensure_wifi_interface_service_locked(shared_state, native_64));
             services.push_back(shared_state.wifi_service);
         }
         if (shared_state.wifi_service_available &&
@@ -1064,7 +1166,7 @@ namespace {
                 contains_text(matching, io_ethernet_interface_class) ||
                 contains_text(matching, io_network_interface_class))) {
             services.push_back(
-                ensure_wifi_interface_service_locked(shared_state));
+                ensure_wifi_interface_service_locked(shared_state, native_64));
         }
         // IONetworkStack represents the guest kernel's networking subsystem,
         // not an external Wi-Fi uplink. It remains published for loopback and
@@ -1074,7 +1176,7 @@ namespace {
             services.push_back(
                 ensure_network_stack_service_locked(shared_state));
         }
-        if (shared_state.wifi_service_available &&
+        if (!native_64 && shared_state.wifi_service_available &&
             contains_text(matching, sdio_device_name)) {
             services.push_back(ensure_wifi_bus_service_locked(shared_state));
         }
@@ -1193,6 +1295,135 @@ namespace {
 
 } // namespace
 
+std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
+    KernelSharedState& state, std::span<const std::byte> matching,
+    std::uint32_t pid)
+{
+    std::deque<std::uint32_t> services;
+    populate_matching_services_locked(state, matching, services, pid, true);
+    return services;
+}
+
+std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
+    const KernelSharedState& state, std::uint32_t object, std::string_view name,
+    std::string_view plane, std::uint32_t options)
+{
+    constexpr std::uint32_t iterate_recursively = 1U;
+    constexpr std::uint32_t iterate_parents = 2U;
+    const std::string key { name };
+    const auto belongs_to_plane = [&](std::uint32_t entry,
+                                      const auto& service) {
+        if (entry == state.iokit_registry_root_object)
+            return true;
+        const std::string_view path { service.registry_path };
+        const auto separator = path.find(':');
+        return separator == std::string_view::npos
+                   ? plane == "IOService"
+                   : path.substr(0, separator) == plane;
+    };
+    std::vector<std::uint32_t> pending { object };
+    std::set<std::uint32_t> visited;
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current).second)
+            continue;
+        if (auto value = read_registry_property_locked(state, current, key, serialize_property))
+            return std::move(*value);
+        const auto service = state.iokit_services.find(current);
+        if ((options & iterate_recursively) == 0 || plane.empty() ||
+            (service != state.iokit_services.end() &&
+                !belongs_to_plane(current, service->second)))
+            continue;
+        if ((options & iterate_parents) != 0) {
+            if (service == state.iokit_services.end() ||
+                service->second.parent_object == 0)
+                continue;
+            const auto parent =
+                state.iokit_services.find(service->second.parent_object);
+            if (service->second.parent_object ==
+                    state.iokit_registry_root_object ||
+                (parent != state.iokit_services.end() &&
+                    belongs_to_plane(parent->first, parent->second)))
+                pending.push_back(service->second.parent_object);
+        } else {
+            for (auto child = state.iokit_services.rbegin();
+                child != state.iokit_services.rend(); ++child) {
+                if (child->second.parent_object == current &&
+                    belongs_to_plane(child->first, child->second))
+                    pending.push_back(child->first);
+            }
+        }
+    }
+    return { };
+}
+
+kernel_iokit::RegistryPropertyBytes kernel_iokit::registry_property_bytes_locked(
+    const KernelSharedState& state, std::uint32_t object,
+    std::string_view name, std::size_t capacity)
+{
+    const auto convert = [capacity](const auto& property) -> RegistryPropertyBytes {
+        using Kind = KernelSharedState::IOKitRegistryProperty::Kind;
+        auto value = std::span<const std::byte> { property.value };
+        const bool string = property.kind == Kind::String;
+        switch (property.kind) {
+        case Kind::Boolean: {
+            static constexpr char yes[] = "Yes";
+            static constexpr char no[] = "No";
+            value = !value.empty() && value.front() != std::byte { }
+                ? std::as_bytes(std::span<const char> { yes })
+                : std::as_bytes(std::span<const char> { no });
+            break;
+        }
+        case Kind::String:
+            value = value.first(static_cast<std::size_t>(
+                std::ranges::find(value, std::byte { }) - value.begin()));
+            break;
+        case Kind::Data:
+        case Kind::Number:
+            break;
+        case Kind::Array:
+        case Kind::Dictionary:
+            return { iokit_abi::bad_argument, { } };
+        }
+        if (value.size() > capacity || (string && value.size() == capacity))
+            return { iokit_abi::ipc_error, { } };
+        RegistryPropertyBytes result { iokit_abi::success, { value.begin(), value.end() } };
+        if (string)
+            result.bytes.push_back(std::byte { });
+        return result;
+    };
+    auto result = read_registry_property_locked(state, object, std::string { name }, convert);
+    if (!result)
+        return { iokit_abi::no_resources, { } };
+    return std::move(*result);
+}
+
+std::optional<kernel_iokit::SerializedRegistryProperties>
+kernel_iokit::serialize_registry_properties_locked(const KernelSharedState& state,
+    std::uint32_t object, std::uint32_t options_object)
+{
+    const auto service = state.iokit_services.find(object);
+    if (object == state.iokit_registry_root_object) {
+        auto properties = registry_root_properties(state);
+        if (service != state.iokit_services.end())
+            properties.insert(service->second.properties.begin(),
+                service->second.properties.end());
+        return SerializedRegistryProperties {
+            serialize_properties(properties), properties.size() };
+    }
+    if (options_object != 0 && object == options_object) {
+        const auto properties = registry_options_properties(state);
+        return SerializedRegistryProperties {
+            serialize_properties(properties), properties.size() };
+    }
+    if (service == state.iokit_services.end())
+        return std::nullopt;
+    const auto& properties = service->second.properties;
+    return SerializedRegistryProperties {
+        serialize_properties(properties), properties.size() };
+}
+
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
     Output& output, KernelSharedState& shared_state, ProcessContext& process,
     std::uint32_t message_id, std::uint32_t message_address,
@@ -1209,9 +1440,44 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         !output.enabled("[iokit]"))
         return std::nullopt;
 
-    if (!resolved_object) {
+    {
         std::lock_guard mach_lock { shared_state.mach_mutex };
-        resolved_object = resolve_task_name_locked(shared_state, process.pid, remote_port);
+        if (!resolved_object)
+            resolved_object = resolve_task_name_locked(shared_state, process.pid, remote_port);
+        const auto remote_object = *resolved_object;
+        using namespace kernel_iokit::seatbelt;
+        const bool denied_properties =
+            reads_properties(message_id) &&
+            !can_read_locked(shared_state, process.pid);
+        constexpr auto set_client_properties =
+            device_mig::id(device_mig::Routine::io_connect_set_properties);
+        const auto connection =
+            shared_state.iokit_connections.contains(remote_object);
+        bool denied_connection =
+            connection && message_id != set_client_properties &&
+            uses_connection(message_id) &&
+            !can_use_locked(shared_state, process.pid, remote_object);
+        constexpr auto add_client =
+            device_mig::id(device_mig::Routine::io_connect_add_client);
+        if (!denied_connection && message_id == add_client && connection) {
+            constexpr auto argument =
+                device_mig::io_connect_add_client_arguments[1];
+            const auto target =
+                send_size >= argument.request_offset + 4U
+                    ? memory.read32(message_address + argument.request_offset)
+                          .value_or(0)
+                    : 0U;
+            denied_connection =
+                target != 0 && !can_use_locked(shared_state, process.pid,
+                                   resolve_task_name_locked(
+                                       shared_state, process.pid, target));
+        }
+        if (denied_properties || denied_connection) {
+            if (receive_size < 36U)
+                return mach_rcv_invalid_data;
+            return write_status_reply(memory, message_address, local_port,
+                message_id, iokit_abi::not_permitted);
+        }
     }
     const auto remote_object = *resolved_object;
     const bool async_method = message_id ==
@@ -1478,8 +1744,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 shared_state.iokit_iterators.try_emplace(iterator_object);
             static_cast<void>(inserted);
             populate_matching_services_locked(
-                shared_state, *matching, iterator->second);
-            matching_service_count = iterator->second.size();
+                shared_state, *matching, iterator->second.pending, process.pid);
+            matching_service_count = iterator->second.pending.size();
             iterator_name =
                 copyout_send_locked(shared_state, process.pid, iterator_object);
         }
@@ -1526,7 +1792,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             std::lock_guard mach_lock { shared_state.mach_mutex };
             std::deque<std::uint32_t> services;
             populate_matching_services_locked(
-                shared_state, *matching, services);
+                shared_state, *matching, services, process.pid);
             matching_service_count = services.size();
             if (!services.empty()) {
                 service_object = services.front();
@@ -1624,9 +1890,11 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             auto [iterator, inserted] =
                 shared_state.iokit_iterators.try_emplace(iterator_object);
             static_cast<void>(inserted);
+            iterator->second.kind =
+                KernelSharedState::IOKitIterator::Kind::MatchingNotification;
             populate_matching_services_locked(
-                shared_state, *matching_bytes, iterator->second);
-            matching_service_count = iterator->second.size();
+                shared_state, *matching_bytes, iterator->second.pending, process.pid);
+            matching_service_count = iterator->second.pending.size();
             std::string type;
             type.reserve(type_bytes->size());
             for (const auto byte : *type_bytes) {
@@ -1662,9 +1930,9 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             if (auto iterator =
                     shared_state.iokit_iterators.find(remote_object);
                 iterator != shared_state.iokit_iterators.end() &&
-                !iterator->second.empty()) {
-                object_port = iterator->second.front();
-                iterator->second.pop_front();
+                !iterator->second.pending.empty()) {
+                object_port = iterator->second.pending.front();
+                iterator->second.pending.pop_front();
                 object_name =
                     copyout_send_locked(shared_state, process.pid, object_port);
             }
@@ -1827,7 +2095,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             std::deque<std::uint32_t> providers;
             populate_matching_services_locked(shared_state,
                 std::as_bytes(std::span { path.data(), path.size() }),
-                providers);
+                providers, process.pid);
             const auto service =
                 std::find_if(shared_state.iokit_services.begin(),
                     shared_state.iokit_services.end(),
@@ -1955,13 +2223,13 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                         shared_state.iokit_services.find(remote_object);
                     service != shared_state.iokit_services.end() &&
                     service->second.parent_object != 0) {
-                    iterator->second.push_back(service->second.parent_object);
+                    iterator->second.pending.push_back(service->second.parent_object);
                 }
             } else {
                 for (const auto& [object, service] :
                     shared_state.iokit_services) {
                     if (service.parent_object == remote_object)
-                        iterator->second.push_back(object);
+                        iterator->second.pending.push_back(object);
                 }
             }
             iterator_name =
@@ -1977,37 +2245,19 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         if (receive_size < property_reply_size)
             return mach_rcv_invalid_data;
 
-        std::optional<std::vector<std::byte>> serialized;
-        std::size_t property_count = 0;
+        std::optional<kernel_iokit::SerializedRegistryProperties> serialized;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
-            if (shared_state.iokit_registry_root_object == remote_object) {
-                auto properties = registry_root_properties(shared_state);
-                if (const auto service =
-                        shared_state.iokit_services.find(remote_object);
-                    service != shared_state.iokit_services.end()) {
-                    properties.insert(service->second.properties.begin(),
-                        service->second.properties.end());
-                }
-                serialized = serialize_properties(properties);
-                property_count = properties.size();
-            } else if (resolve_task_name_locked(shared_state, process.pid,
-                           process.io_registry_options_port) == remote_object) {
-                auto properties = registry_options_properties(shared_state);
-                serialized = serialize_properties(properties);
-                property_count = properties.size();
-            } else if (const auto service =
-                           shared_state.iokit_services.find(remote_object);
-                service != shared_state.iokit_services.end()) {
-                serialized = serialize_properties(service->second.properties);
-                property_count = service->second.properties.size();
-            }
+            const auto options = resolve_task_name_locked(
+                shared_state, process.pid, process.io_registry_options_port);
+            serialized = kernel_iokit::serialize_registry_properties_locked(
+                shared_state, remote_object, options);
         }
         if (!serialized)
             return mach_rcv_invalid_data;
 
         const auto serialized_size =
-            static_cast<std::uint32_t>(serialized->size());
+            static_cast<std::uint32_t>(serialized->bytes.size());
         const auto mapped_size =
             (serialized_size + AddressSpace::page_size - 1U) &
             ~(AddressSpace::page_size - 1U);
@@ -2016,7 +2266,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         if (!region ||
             !memory.map(*region, mapped_size,
                 MemoryPermission::Read | MemoryPermission::Write) ||
-            !memory.copy_in(*region, *serialized)) {
+            !memory.copy_in(*region, serialized->bytes)) {
             if (region)
                 static_cast<void>(memory.unmap(*region, mapped_size));
             return mach_rcv_invalid_data;
@@ -2035,7 +2285,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             static_cast<void>(memory.unmap(*region, mapped_size));
         output.write("[iokit] properties pid=" + std::to_string(process.pid) +
                      " service-object=" + std::to_string(remote_object) +
-                     " count=" + std::to_string(property_count) + "\n");
+                     " count=" + std::to_string(serialized->count) + "\n");
         return result;
     }
 
@@ -2213,46 +2463,51 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         const auto data = descriptor_count == 1 && data_size <= 64U * 1024U
                               ? memory.read_bytes(data_address, data_size)
                               : std::nullopt;
-        bool network_stack_connection = false;
-        if (message_id ==
-            device_mig::id(device_mig::Routine::io_connect_set_properties)) {
+        auto result = iokit_abi::bad_argument;
+        if (data) {
             std::lock_guard mach_lock { shared_state.mach_mutex };
+            using namespace kernel_iokit::seatbelt;
             const auto connection =
                 shared_state.iokit_connections.find(remote_object);
-            if (connection != shared_state.iokit_connections.end()) {
+            const auto entry_write =
+                message_id ==
+                static_cast<std::uint32_t>(
+                    iokit_abi::Message::RegistryEntrySetProperties);
+            if (!can_write_locked(shared_state, process.pid) ||
+                (!entry_write &&
+                    connection != shared_state.iokit_connections.end() &&
+                    !can_use_locked(
+                        shared_state, process.pid, remote_object))) {
+                result = iokit_abi::not_permitted;
+            } else if (entry_write) {
+                result = iokit_abi::success;
+                const auto service =
+                    shared_state.iokit_services.find(remote_object);
+                if (service != shared_state.iokit_services.end() &&
+                    service->second.properties.contains("backlight-control")) {
+                    result = kernel_iokit::BacklightControl::set_properties(
+                        shared_state, service->second, *data);
+                } else if (service != shared_state.iokit_services.end() &&
+                           service->second.user_client_kind ==
+                               KernelSharedState::IOKitUserClientKind::AmbientLightHid) {
+                    result = kernel_iokit::environment::set_hid_properties_locked(
+                        shared_state, service->second, *data);
+                } else if (service != shared_state.iokit_services.end() &&
+                           service->second.user_client_kind ==
+                               KernelSharedState::IOKitUserClientKind::HidEventService) {
+                    result = remote_object == shared_state.ambient_light_hid_service
+                        ? kernel_iokit::environment::set_hid_properties_locked(
+                              shared_state, service->second, *data)
+                        : iokit_abi::unsupported;
+                } else {
+                    shared_state.nvram_serialized = *data;
+                }
+            } else if (connection != shared_state.iokit_connections.end()) {
                 const auto service = shared_state.iokit_services.find(
                     connection->second.service_port);
-                network_stack_connection =
-                    service != shared_state.iokit_services.end() &&
-                    service->second.class_name == io_network_stack_class;
-            }
-        }
-        const auto accepted =
-            data &&
-            (message_id !=
-                    device_mig::id(
-                        device_mig::Routine::io_connect_set_properties) ||
-                network_stack_connection);
-        auto result = accepted ? iokit_abi::success : iokit_abi::bad_argument;
-        if (data &&
-            message_id == static_cast<std::uint32_t>(
-                              iokit_abi::Message::RegistryEntrySetProperties)) {
-            std::lock_guard mach_lock { shared_state.mach_mutex };
-            const auto service =
-                shared_state.iokit_services.find(remote_object);
-            if (service != shared_state.iokit_services.end() &&
-                service->second.properties.contains("backlight-control")) {
-                result = kernel_iokit::BacklightControl::set_properties(
-                    shared_state, service->second, *data);
-            } else if (service != shared_state.iokit_services.end() &&
-                       service->second.user_client_kind ==
-                           KernelSharedState::IOKitUserClientKind::HidEventService) {
-                result = remote_object == shared_state.ambient_light_hid_service
-                    ? kernel_iokit::environment::set_hid_properties_locked(
-                          shared_state, service->second, *data)
-                    : iokit_abi::unsupported;
-            } else {
-                shared_state.nvram_serialized = *data;
+                if (service != shared_state.iokit_services.end() &&
+                    service->second.class_name == io_network_stack_class)
+                    result = iokit_abi::success;
             }
         }
         const std::array<std::uint32_t, 10> reply {
@@ -2304,12 +2559,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         // registry entry. All services exposed by the modeled registry have
         // completed registration, matching, publication, and first-match
         // notification before they can be returned to a client.
-        constexpr std::uint64_t registered = 1ULL << 1U;
-        constexpr std::uint64_t matched = 1ULL << 2U;
-        constexpr std::uint64_t first_publish = 1ULL << 3U;
-        constexpr std::uint64_t first_match = 1ULL << 4U;
         constexpr std::uint64_t active_state =
-            registered | matched | first_publish | first_match;
+            iokit_abi::published_service_state;
         const bool busy_accounting =
             (shared_state.darwin_version >= DarwinGeneration::IphoneOs3);
         const std::uint32_t reply_size = busy_accounting ? 56U : 44U;
@@ -2417,9 +2668,16 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 owning_pid->second != process.pid) {
                 return mach_rcv_invalid_data;
             }
-            if (!shared_state.iokit_services.contains(remote_object)) {
+            const auto service =
+                shared_state.iokit_services.find(remote_object);
+            if (service == shared_state.iokit_services.end()) {
                 return write_port_reply(
                     memory, message_address, local_port, message_id, 0);
+            }
+            if (!kernel_iokit::seatbelt::can_open_locked(shared_state,
+                    process.pid, service->second.user_client_kind)) {
+                return write_status_reply(memory, message_address, local_port,
+                    message_id, iokit_abi::not_permitted);
             }
             connection_object = shared_state.allocate_mach_object();
             static_cast<void>(
@@ -2462,7 +2720,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 : 0U;
         std::uint32_t connection_object = 0;
         std::uint32_t connection_name = 0;
-        bool supported_service = false;
+        auto result = iokit_abi::unsupported;
         KernelSharedState::IOKitUserClientKind profile {
             KernelSharedState::IOKitUserClientKind::None
         };
@@ -2472,10 +2730,13 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 shared_state.iokit_services.find(remote_object);
             if (service != shared_state.iokit_services.end()) {
                 profile = service->second.user_client_kind;
-                supported_service =
-                    profile != KernelSharedState::IOKitUserClientKind::None;
+                if (profile != KernelSharedState::IOKitUserClientKind::None)
+                    result = kernel_iokit::seatbelt::can_open_locked(
+                                 shared_state, process.pid, profile)
+                                 ? iokit_abi::success
+                                 : iokit_abi::not_permitted;
             }
-            if (supported_service) {
+            if (result == iokit_abi::success) {
                 connection_object = shared_state.allocate_mach_object();
                 static_cast<void>(
                     shared_state.mach_port_objects.create(connection_object));
@@ -2491,8 +2752,6 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                     shared_state, process.pid, connection_object);
             }
         }
-        const auto result =
-            supported_service ? iokit_abi::success : iokit_abi::unsupported;
         const std::array<std::uint32_t, reply_word_count> reply {
             0x80000012U,
             reply_size,
@@ -2515,7 +2774,10 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             " connection-object=" + std::to_string(connection_object) +
             " profile=" + std::string { user_client_kind_name(profile) } +
             " type=" + std::to_string(requested_connect_type) + " result=" +
-            (supported_service ? "success" : "unsupported") + "\n");
+            (result == iokit_abi::success            ? "success"
+                : result == iokit_abi::not_permitted ? "not-permitted"
+                                                     : "unsupported") +
+            "\n");
         return write_reply(memory, message_address, reply);
     }
 
