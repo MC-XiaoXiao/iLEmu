@@ -319,6 +319,7 @@ public:
     virtual void request_stop(StopReason) noexcept = 0;
     virtual void clear_stop() noexcept = 0;
     // Owner-only, outside a backend invocation. Interpreters have no cache.
+    virtual bool has_code_cache() const noexcept { return true; }
     virtual void clear_cache() { }
     // Sources can inspect their entire instruction region during translation.
     // Backends without dependency tracking retain conservative invalidation.

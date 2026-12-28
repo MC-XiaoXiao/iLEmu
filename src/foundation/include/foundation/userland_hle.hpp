@@ -413,6 +413,10 @@ public:
     // Scalar arguments use the saved syscall register ABI, not the C stack.
     [[nodiscard]] bool run_kernel_operation(Cpu& cpu, std::uint32_t process_id,
         std::string_view operation, Handler handler);
+    void set_pending_call_observer(std::function<void(std::size_t, bool)> observer)
+    {
+        pending_call_observer_ = std::move(observer);
+    }
     [[nodiscard]] bool pending_call(std::size_t processor) const;
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
@@ -668,6 +672,7 @@ private:
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>, std::less<>>
         call_gates_;
+    std::function<void(std::size_t, bool)> pending_call_observer_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;

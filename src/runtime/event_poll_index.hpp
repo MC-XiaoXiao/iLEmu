@@ -97,6 +97,9 @@ public:
         }
     }
 
+    [[nodiscard]] std::uint64_t next_guest_deadline() const { return earliest_.guest; }
+    [[nodiscard]] std::int64_t next_host_deadline() const { return earliest_.host; }
+
     [[nodiscard]] std::size_t next()
     {
         while (word_ < ready_.size() && !ready_[word_])

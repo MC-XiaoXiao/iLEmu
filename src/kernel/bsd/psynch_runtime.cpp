@@ -235,6 +235,30 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::drop_mutex_locked(
     return outcome;
 }
 
+std::optional<std::uint32_t> DarwinPsynchRuntime::try_uncontended_wake(
+    std::uint32_t process_id, std::uint32_t number, std::uint32_t address,
+    std::uint32_t low, std::uint32_t high, std::uint32_t sequence, std::uint32_t flags)
+{
+    if (flags & process_shared_flag)
+        return std::nullopt;
+    const DarwinPsynchObject object { address, std::nullopt };
+    const auto family = number == 302 ? QueueFamily::Mutex :
+        number == 304 ? QueueFamily::Condition : QueueFamily::RwLock;
+    std::lock_guard lock { mutex_ };
+    const auto key = queue_key(process_id, object, flags, family);
+    if (const auto it = queues_.find(key); it != queues_.end() && !it->second.waiters.empty())
+        return std::nullopt;
+    if (family == QueueFamily::Mutex) {
+        if (const auto it = mutex_owners_.find(key); it != mutex_owners_.end() && it->second.boosted)
+            return std::nullopt;
+        return drop_mutex_locked(process_id, object, low, high, flags).result;
+    }
+    if (family == QueueFamily::Condition)
+        return signal_condition_locked(process_id, object, low | (std::uint64_t { high } << 32),
+            sequence, flags, std::nullopt).result;
+    return unlock_rwlock_locked(process_id, object, low, high, sequence, flags).result;
+}
+
 DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::drop_mutex(
     std::uint32_t process_id, DarwinPsynchObject object,
     std::uint32_t lock_generation, std::uint32_t unlock_generation,
@@ -295,6 +319,15 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::signal_condition(
     std::optional<DarwinPsynchThread> target)
 {
     std::lock_guard lock { mutex_ };
+    return signal_condition_locked(process_id, object, lock_and_signal_generation, unlock_generation, flags, target);
+}
+
+DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::signal_condition_locked(
+    std::uint32_t process_id, DarwinPsynchObject object,
+    std::uint64_t lock_and_signal_generation,
+    std::uint32_t unlock_generation, std::uint32_t flags,
+    std::optional<DarwinPsynchThread> target)
+{
     const auto key =
         queue_key(process_id, object, flags, QueueFamily::Condition);
     auto& queue = queues_[key];
@@ -467,6 +500,14 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::unlock_rwlock(
     std::uint32_t sequence_word, std::uint32_t flags)
 {
     std::lock_guard lock { mutex_ };
+    return unlock_rwlock_locked(process_id, object, lock_generation, unlock_generation, sequence_word, flags);
+}
+
+DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::unlock_rwlock_locked(
+    std::uint32_t process_id, DarwinPsynchObject object,
+    std::uint32_t lock_generation, std::uint32_t unlock_generation,
+    std::uint32_t sequence_word, std::uint32_t flags)
+{
     const auto key =
         queue_key(process_id, object, flags, QueueFamily::RwLock);
     auto& queue = queues_[key];

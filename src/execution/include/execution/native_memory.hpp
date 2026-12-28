@@ -168,6 +168,11 @@ public:
     };
 
     virtual ~NativeMemoryLease() = default;
+    // Release only metadata ownership. The native admission and VM pins
+    // survive until the reply journal has been consumed under metadata.
+    virtual void begin_carrier(void (*)(void*) noexcept, void*) {}
+    virtual void end_carrier() {}
+    virtual bool has_running_peer() const noexcept { return false; }
     virtual std::unique_ptr<NativeMemorySession>& session() noexcept = 0;
     // Preflight the executable image's fixed address without faulting it in.
     virtual std::optional<std::uint32_t> image_probe_address() const noexcept

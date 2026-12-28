@@ -40,11 +40,14 @@ namespace {
     }
 
     std::uint32_t copy_container_path(AddressSpace& memory, std::uint32_t argument,
-        std::uint32_t pid, KernelSharedState& state)
+        std::uint32_t pid, KernelSharedState& state, bool lane)
     {
         // libsandbox passes three 64-bit slots even for a 32-bit task.
         constexpr auto request_size = 3U * sizeof(std::uint64_t);
         if (!argument || argument > UINT32_MAX - (request_size - 1U))
+            return darwin::error::bad_address;
+        if (lane && (!memory.private_anonymous_range(argument, request_size) ||
+                !memory.accessible(argument, request_size, MemoryPermission::Read)))
             return darwin::error::bad_address;
         const auto target = memory.read64(argument);
         const auto buffer = memory.read64(argument + 8U);
@@ -72,13 +75,17 @@ namespace {
         if (*buffer + path.size() > UINT32_MAX)
             return darwin::error::bad_address;
         const auto bytes = std::as_bytes(std::span { path.c_str(), path.size() + 1U });
+        if (lane && (!memory.private_anonymous_range(static_cast<std::uint32_t>(*buffer),
+                         static_cast<std::uint32_t>(bytes.size())) ||
+                !memory.accessible(static_cast<std::uint32_t>(*buffer), bytes.size(), MemoryPermission::Write)))
+            return darwin::error::bad_address;
         return memory.copy_in(static_cast<std::uint32_t>(*buffer), bytes)
             ? 0U : darwin::error::bad_address;
     }
 
 } // namespace
 
-bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number)
+bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number, bool lane)
 {
     if (number == 483U) {
         dispatch_bsd_csr(cpu);
@@ -88,7 +95,11 @@ bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number)
         return false;
 
     const auto& registers = cpu.registers();
-    const auto policy = memory_.read_c_string(registers[0], 128U);
+    const auto policy = lane ? memory_.read_resident_c_string(registers[0], 128U)
+                             : memory_.read_c_string(registers[0], 128U);
+    if (lane && (!policy || *policy != "Sandbox" ||
+            (registers[1] != 1 && registers[1] != 2 && registers[1] != container_path_for_pid)))
+        return false;
     if (!policy) {
         bsd_error(cpu, darwin::error::bad_address);
         return true;
@@ -98,7 +109,9 @@ bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number)
         if (registers[1] == container_path_for_pid &&
             shared_state_->darwin_version >= DarwinGeneration::Ios8) {
             const auto error = copy_container_path(
-                memory_, registers[2], process_.pid, *shared_state_);
+                memory_, registers[2], process_.pid, *shared_state_, lane);
+            if (lane && error == darwin::error::bad_address)
+                return false;
             if (error)
                 bsd_error(cpu, error);
             else
@@ -106,7 +119,10 @@ bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number)
             return true;
         }
         auto result = bsd::sandbox::dispatch(
-            memory_, shared_state_->darwin_version, registers[1], registers[2]);
+            memory_, shared_state_->darwin_version, registers[1], registers[2], lane);
+        if (lane && (result == bsd::sandbox::CallResult::BadAddress ||
+                result == bsd::sandbox::CallResult::Unsupported))
+            return false;
         if (result == bsd::sandbox::CallResult::Unsupported &&
             (shared_state_->darwin_version >= DarwinGeneration::Ios6) &&
             registers[1] >= 5U && registers[1] <= 7U) {

@@ -109,28 +109,28 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             if (result.error || !memory)
                 return true;
             auto metadata = *work->metadata;
-            const hfs::VolumeMetadata* selected_volume = nullptr;
+            hfs::VolumeMetadata volume;
             {
                 const std::lock_guard lock { state->filesystem_mutex };
-                selected_volume = &kernel_bsd::mounted_volume_for_host_path(
+                volume = kernel_bsd::mounted_volume_for_host_path(
                     volumes, root, state->mounts, work->path);
-                kernel_bsd::set_volume_identity(metadata, *selected_volume);
+                kernel_bsd::set_volume_identity(metadata, volume);
                 const auto update = state->hfs_metadata_overrides.find(metadata.host_identity);
                 if (update != state->hfs_metadata_overrides.end())
                     hfs::MetadataProvider::apply_override(metadata, update->second);
             }
-            const auto& volume = *selected_volume;
+            const auto mounts = state->mount_snapshot();
             const auto guest = (std::filesystem::path { "/" } /
                 work->path.lexically_relative(root)).lexically_normal().generic_string();
-            const auto mount_root = std::ranges::find_if(state->mounts,
+            const auto mount_root = std::ranges::find_if(mounts,
                 [&](const auto& mount) { return mount.path == guest; });
-            if (request.volume != 0U && mount_root == state->mounts.end()) {
+            if (request.volume != 0U && mount_root == mounts.end()) {
                 result.error = bsd_support::invalid_argument;
                 return true;
             }
             std::vector<std::byte> bytes;
             if (request.volume != 0U) {
-                auto mounted_volume = volumes.for_guest_path(volume.mount_point);
+                auto mounted_volume = volumes.volume_for_path(volume.mount_point);
                 mounted_volume.mount_point = mount_root->path;
                 if (!mount_root->source.empty())
                     mounted_volume.mounted_device = mount_root->source;
@@ -159,7 +159,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
     } else {
         const auto mode = registers[number == 475U ? 2U : 1U] & ~process_.file_creation_mask;
         operation->host_call = [work, root, directory, path = *path, provider, state,
-                                  volumes = hfs_volumes_.snapshot(), mounts = state->mounts,
+                                  volumes = hfs_volumes_.snapshot(), mounts = state->mount_snapshot(),
                                   mode, uid = process_.effective_uid,
                                   gid = process_.effective_gid]() mutable {
             work->started_ns = steady_nanoseconds();

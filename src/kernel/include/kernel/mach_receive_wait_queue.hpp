@@ -36,6 +36,7 @@ public:
             const auto pos = std::lower_bound(fifo.begin(), fifo.end(), receive.wait_queue_sequence,
                 [](const Ticket* item, auto sequence) { return item->receive.wait_queue_sequence < sequence; });
             fifo.insert(pos, &it->second);
+            indexed_[*receive.receive_object].push_back(&it->second);
         }
     }
     Ticket* find(std::uint64_t sequence)
@@ -48,6 +49,15 @@ public:
         const auto it = waiting_.find(object);
         return it == waiting_.end() ? nullptr : it->second.front();
     }
+    // Completed tickets remain visible until copyout or cancellation.
+    template<class Visitor>
+    void visit(std::uint32_t object, std::uint32_t task, Visitor visitor) const
+    {
+        if (const auto it = indexed_.find(object); it != indexed_.end())
+            for (const auto* ticket : it->second)
+                if (ticket->task == task)
+                    visitor(ticket->receive);
+    }
     bool empty() const { return waiting_.empty(); }
     void complete(Ticket& ticket, State state)
     {
@@ -59,7 +69,7 @@ public:
         const auto it = tickets_.find(sequence);
         if (it == tickets_.end())
             return;
-        detach(it->second);
+        remove(it->second);
         tickets_.erase(it);
     }
     template <class Discard>
@@ -75,7 +85,7 @@ public:
                 ++it;
                 continue;
             }
-            detach(ticket);
+            remove(ticket);
             if (ticket.message)
                 messages.push_back(std::move(*ticket.message));
             it = tickets_.erase(it);
@@ -85,6 +95,15 @@ public:
     }
 
 private:
+    void remove(const Ticket& ticket)
+    {
+        detach(ticket);
+        auto it = indexed_.find(*ticket.receive.receive_object);
+        auto& entries = it->second;
+        entries.erase(std::find(entries.begin(), entries.end(), &ticket));
+        if (entries.empty())
+            indexed_.erase(it);
+    }
     void detach(const Ticket& ticket)
     {
         const auto it = waiting_.find(*ticket.receive.receive_object);
@@ -97,6 +116,6 @@ private:
             waiting_.erase(it);
     }
     std::unordered_map<std::uint64_t, Ticket> tickets_;
-    std::unordered_map<std::uint32_t, boost::container::small_vector<Ticket*, 2>> waiting_;
+    std::unordered_map<std::uint32_t, boost::container::small_vector<Ticket*, 2>> waiting_, indexed_;
 };
 } // namespace ilemu

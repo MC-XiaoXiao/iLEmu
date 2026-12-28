@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 
 #include "execution/native_memory.hpp"
+#include "execution/native_dispatch.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/file_page_transform.hpp"
 #include "foundation/native_host_load_guard.hpp"
@@ -23,91 +24,48 @@
 
 namespace ilemu {
 namespace {
-#if defined(__ANDROID__)
-// libc++ broadcasts on every exclusive unlock. Bionic's rwlock skips
-// the wake syscall when there are no waiters. Keep writer preference so
-// writers cannot starve behind arriving readers of the same backing.
-class AdmissionMutex {
-public:
-    AdmissionMutex()
+// A pthread rwlock must be released on its acquiring thread. The first
+// and last lane can differ, so reserve all stripes as one mask transaction.
+struct NativeStripes {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<unsigned, 64> readers {};
+    std::uint64_t writers {}, occupied {};
+    void acquire(std::uint64_t reads, std::uint64_t writes)
     {
-        pthread_rwlockattr_t attributes;
-        check(pthread_rwlockattr_init(&attributes));
-        int error = pthread_rwlockattr_setkind_np(&attributes,
-            PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-        if (!error)
-            error = pthread_rwlock_init(&lock_, &attributes);
-        pthread_rwlockattr_destroy(&attributes);
-        check(error);
+        if (!(reads | writes))
+            return;
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return !(writers & (reads | writes)) && !(occupied & writes); });
+        writers |= writes;
+        occupied |= reads;
+        for (; reads; reads &= reads - 1)
+            ++readers[static_cast<std::size_t>(std::countr_zero(reads))];
     }
-    ~AdmissionMutex() { pthread_rwlock_destroy(&lock_); }
-    AdmissionMutex(const AdmissionMutex&) = delete;
-    AdmissionMutex& operator=(const AdmissionMutex&) = delete;
-
-    void lock() { check(pthread_rwlock_wrlock(&lock_)); }
-    void lock_shared() { check(pthread_rwlock_rdlock(&lock_)); }
-    void unlock() noexcept { pthread_rwlock_unlock(&lock_); }
-    void unlock_shared() noexcept { unlock(); }
-
-private:
-    static void check(int error)
+    void release(std::uint64_t reads, std::uint64_t writes)
     {
-        if (error)
-            throw std::system_error(error, std::generic_category(), "native memory admission");
+        if (!(reads | writes))
+            return;
+        std::lock_guard lock(mutex);
+        writers &= ~writes;
+        for (; reads; reads &= reads - 1)
+            if (!--readers[static_cast<std::size_t>(std::countr_zero(reads))])
+                occupied &= ~(reads & -reads);
+        changed.notify_all();
     }
-    pthread_rwlock_t lock_;
-};
-#else
-using AdmissionMutex = std::shared_mutex;
-#endif
-
-std::array<AdmissionMutex, 64> native_execution_admission;
-
-class NativeAdmission {
-    struct Locks {
-        std::uint64_t held {}, writers {};
-        ~Locks()
-        {
-            while (held) {
-                const auto index = std::bit_width(held) - 1;
-                const auto bit = std::uint64_t { 1 } << index;
-                auto& lock = native_execution_admission[static_cast<std::size_t>(index)];
-                if (writers & bit)
-                    lock.unlock();
-                else
-                    lock.unlock_shared();
-                held ^= bit;
-            }
-        }
-    };
-public:
-    explicit NativeAdmission(AddressSpace& memory) : access_ { memory }
-    {
-        // Recheck under the VM gate. Publish writes before releasing any stripe.
-        locks_.writers = memory.native_shared_write_mask();
-        for (auto pending = memory.native_shared_read_mask() | locks_.writers; pending; pending &= pending - 1) {
-            const auto index = std::countr_zero(pending);
-            const auto bit = std::uint64_t { 1 } << index;
-            auto& lock = native_execution_admission[static_cast<std::size_t>(index)];
-            if (locks_.writers & bit)
-                lock.lock();
-            else
-                lock.lock_shared();
-            locks_.held |= bit;
-        }
-    }
-
-private:
-    AddressSpace::ExclusiveAccess access_;
-    Locks locks_;
-};
+} native_execution_admission;
 
 class SoftwareAssistLease final : public execution::NativeSoftwareAssistLease {
 public:
-    explicit SoftwareAssistLease(AddressSpace& memory) : admission_ { memory } {}
-
+    explicit SoftwareAssistLease(AddressSpace& memory)
+        : access_(memory), reads_(memory.native_shared_read_mask()), writes_(memory.native_shared_write_mask())
+    {
+        native_execution_admission.acquire(reads_, writes_);
+    }
+    ~SoftwareAssistLease() override { native_execution_admission.release(reads_, writes_); }
 private:
-    NativeAdmission admission_;
+    AddressSpace::ExclusiveAccess access_;
+    std::uint64_t reads_, writes_;
 };
 
 constexpr auto native_permission(execution::NativeAccess access)
@@ -131,11 +89,53 @@ static_assert(native_permission(execution::NativeAccess::Execute) ==
 
 class AddressSpace::NativeLease final : public execution::NativeMemoryLease {
 public:
-    NativeLease(AddressSpace& memory, std::optional<MemoryFault>& fault)
+    NativeLease(AddressSpace& memory, std::optional<MemoryFault>& fault, bool carrier = false)
         : memory_ { memory }
-        , admission_ { memory }
+        , access_ { memory, carrier }
         , fault_ { fault }
     {
+        // Metadata ownership serializes cohort joins, departures and mask
+        // changes. Mapping transactions drain the cohort before adding aliases.
+        const auto reads = memory.native_shared_read_mask();
+        const auto writes = memory.native_shared_write_mask();
+        if (!memory.native_active_lanes_) {
+            native_execution_admission.acquire(reads, writes);
+            memory.active_reads_ = reads;
+            memory.active_writes_ = writes;
+        } else if ((reads & ~(memory.active_reads_ | memory.active_writes_)) ||
+                   (writes & ~memory.active_writes_)) {
+            throw std::logic_error("native alias changed during admission");
+        }
+        ++memory.native_active_lanes_;
+    }
+
+    ~NativeLease() override
+    {
+        if (!--memory_.native_active_lanes_)
+            native_execution_admission.release(memory_.active_reads_, memory_.active_writes_);
+    }
+
+    bool has_running_peer() const noexcept override { return memory_.native_active_lanes_ > 1; }
+
+    void begin_carrier(void (*interrupt)(void*) noexcept, void* context) override
+    {
+        if (!access_.lock_.owns_lock())
+            return;
+        carrier_.emplace(memory_.mutex_, interrupt, context, nullptr);
+        exclusive_access_ = access_.previous_;
+        access_.lock_.unlock();
+        carrier_->resume();
+    }
+
+    void end_carrier() override
+    {
+        if (!carrier_)
+            return;
+        carrier_->suspend();
+        memory_.mutex_.lock_carrier(true);
+        access_.lock_ = std::unique_lock { memory_.mutex_, std::adopt_lock };
+        exclusive_access_ = &access_;
+        carrier_.reset();
     }
 
     std::unique_ptr<execution::NativeMemorySession>& session() noexcept override
@@ -1044,7 +1044,8 @@ private:
     }
 
     AddressSpace& memory_;
-    NativeAdmission admission_;
+    ExclusiveAccess access_;
+    std::optional<GuestMemoryGate::Lease> carrier_;
     std::optional<MemoryFault>& fault_;
 };
 
@@ -1124,7 +1125,7 @@ std::size_t AddressSpace::trim_idle_native_memory()
         note_native_page_change_locked(address);
         uncache_page_locked(address);
         pages_->erase(std::prev(it));
-        --resident_pages_.current;
+        --resident_current_;
         refresh_jit_page_locked(address);
         released += page_size;
     }
@@ -1134,7 +1135,8 @@ std::size_t AddressSpace::trim_idle_native_memory()
 void AddressSpace::with_native_memory(std::optional<MemoryFault>& fault, void* context,
     execution::NativeMemory::LeaseCallback callback)
 {
-    NativeLease lease(*this, fault);
+    const auto* dispatch = execution::NativeDispatchScope::current();
+    NativeLease lease(*this, fault, dispatch && dispatch->same_vm);
     callback(context, lease);
 }
 

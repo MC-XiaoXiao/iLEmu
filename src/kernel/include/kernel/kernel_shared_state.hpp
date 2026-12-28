@@ -866,6 +866,7 @@ struct KernelSharedState {
     };
     std::optional<PlatformTrustCache> platform_trust_cache;
     struct ProcessRecord {
+        std::weak_ptr<EventPollGate::Signal> poll_signal;
         std::uint32_t parent_pid { };
         std::shared_ptr<ProcessMembership> membership { std::make_shared<ProcessMembership>() };
         std::uint32_t uid { };
@@ -1421,6 +1422,11 @@ struct KernelSharedState {
     std::uint32_t next_route_message_identifier { 1 };
     std::uint64_t next_route_socket_identifier { 1 };
     std::deque<RouteSocketMessage> route_socket_messages;
+    [[nodiscard]] std::vector<MountEntry> mount_snapshot() const
+    {
+        const std::lock_guard lock { filesystem_mutex };
+        return mounts;
+    }
     std::vector<MountEntry> mounts { { "hfs", "/", "/dev/disk0s1",
         0x00005001U } };
     std::vector<std::byte> nvram_serialized;
@@ -1702,6 +1708,8 @@ struct KernelSharedState {
     MachSendWaiters mach_send_waiters;
     using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
     MachReceiveWaiters mach_receive_waiters;
+    std::optional<std::size_t> preferred_pending_mach_receiver_locked(
+        std::uint32_t task, std::uint32_t object) const;
     std::optional<XnuThreadId> handoff_mach_message_locked(
         std::uint32_t destination, MachMessage& message);
     void cancel_mach_receives_locked(std::uint32_t task,
@@ -2703,7 +2711,8 @@ struct KernelSharedState {
     std::shared_ptr<bsd::sandbox::Extensions> sandbox_extensions;
     mutable std::mutex socket_mutex;
     // Created on first use under filesystem_mutex; shared across processes.
-    FileIoQueue file_io;
+    mutable std::recursive_mutex file_io_mutex;
+    FileIoQueue file_io { file_io_mutex };
     std::shared_ptr<HostSharedFileWriter> shared_file_writer {
         std::make_shared<HostSharedFileWriter>()
     };

@@ -23,12 +23,87 @@ namespace ilemu {
 using namespace mach_support;
 
 bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
-    Cpu& cpu, std::uint32_t trap)
+    Cpu& cpu, std::uint32_t trap, bool lane)
 {
     auto& registers = cpu.registers();
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto target = target_task_for_port(
         *shared_state_, process_.pid, registers[0]);
+    if (lane) {
+        if (!target || *target != process_.pid)
+            return false;
+        using xnu::ipc::Right;
+        const auto name = registers[1];
+        auto& state = *shared_state_;
+        if (trap == 16U) {
+            if (!memory_.private_anonymous_range(registers[2], 4) ||
+                !memory_.accessible(registers[2], 4, MemoryPermission::Write))
+                return false;
+        } else if (trap == 24U) {
+            if (!memory_.private_anonymous_range(name, GuardedPorts::options_size) ||
+                !memory_.private_anonymous_range(registers[4], 4))
+                return false;
+        } else if (trap == 21U) {
+            const auto disposition = registers[3];
+            if (disposition < 19U || disposition > 21U)
+                return false;
+            // Failed MAKE_SEND_ONCE copyout would enqueue a notification.
+            if (disposition == 21U) {
+                const auto source = state.mach_namespaces.lookup(*target, registers[2]);
+                if (!name || name == xnu::ipc::dead_name || state.mach_namespaces.contains(*target, name) ||
+                    !source || !(source->type & type_mask(Right::Receive)) ||
+                    !state.mach_port_objects.contains(source->object))
+                    return false;
+            } else if (disposition == 20U && registers[2] != name) {
+                const auto source = state.mach_namespaces.lookup(*target, registers[2]);
+                if (source && state.mach_notifications.contains({ source->object, mach_notify_no_senders }))
+                    return false;
+            }
+        } else if (const auto entry = state.mach_namespaces.lookup(*target, name)) {
+            // Extra send urefs are entirely local. Last-right operations
+            // require a plain receive port with no delivery or teardown work.
+            const auto refs = state.mach_namespaces.user_references(*target, name, Right::Send).value_or(0);
+            const bool local_refs = (trap == 18U && refs > 1) ||
+                (trap == 19U && registers[2] == static_cast<unsigned>(Right::Send) &&
+                    static_cast<std::int64_t>(refs) + static_cast<std::int32_t>(registers[3]) > 0);
+            const bool dead_name = (trap == 18U && entry->type == type_mask(Right::DeadName)) ||
+                (trap == 19U && registers[2] == static_cast<unsigned>(Right::DeadName));
+            const bool dropping_send = (trap == 18U && entry->type == type_mask(Right::Send)) ||
+                (trap == 19U && registers[2] == static_cast<unsigned>(Right::Send));
+            if (!local_refs && state.mach_dead_name_notifications.contains({ *target, name }))
+                return false;
+            if (!local_refs && !dead_name) {
+                const auto object = entry->object;
+                const auto port = state.mach_port_objects.find(object);
+                const auto inflight = state.mach_inflight_send_rights.find(object);
+                const bool surviving_send = dropping_send && refs && port && !port->importance_receiver &&
+                    !state.mach_notifications.contains({ object, mach_notify_no_senders }) &&
+                    !state.notifications_by_target.contains(object) &&
+                    !state.mach_send_possible_armed_destinations.contains(object) &&
+                    state.mach_namespaces.right_reference_count(object, Right::Send) > refs;
+                if (!surviving_send && (!(entry->type & type_mask(Right::Receive)) ||
+                    (entry->type & type_mask(Right::SendOnce)) || !port || port->send_once_rights ||
+                    port->kernel_owned || port->receive_owner != *target || port->importance_receiver ||
+                    state.mach_receive_waiters.first(object) || !state.mach_send_waiters.empty() ||
+                    !receive_queue_empty_locked(state, object) ||
+                    state.mach_port_set_links_by_member.contains(object) ||
+                    state.mach_notifications.contains({ object, mach_notify_port_destroyed }) ||
+                    state.mach_notifications.contains({ object, mach_notify_no_senders }) ||
+                    state.notifications_by_target.contains(object) ||
+                    state.host_calendar_notifications.contains(object) ||
+                    state.mach_kernel_send_rights.contains(object) ||
+                    (inflight != state.mach_inflight_send_rights.end() && inflight->second) ||
+                    state.mach_namespaces.right_reference_count(object, Right::Send) != refs ||
+                    state.mach_send_possible_armed_destinations.contains(object) ||
+                    state.iokit_connections.contains(object) || state.iokit_display_vsync.contains(object) ||
+                    state.surface_transport_port_leases.contains(object) ||
+                    state.mach_fileports.contains(object) || state.mach_vouchers.contains(object) ||
+                    state.task_port_pids.contains(object) || state.mach_semaphores.contains(object) ||
+                    state.mach_timers.contains(object) || state.mach_memory_entries.contains(object)))
+                    return false;
+            }
+        }
+    }
     if (trap >= 24U) {
         registers[0] = dispatch_guarded_port_trap(*shared_state_, memory_,
             target && *target == process_.pid ? *target : 0U, registers, trap);

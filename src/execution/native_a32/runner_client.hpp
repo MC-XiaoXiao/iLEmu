@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -117,6 +118,30 @@ public:
         }
     };
 
+    struct AsyncChannel {
+        unsigned index {}, mach_slot {};
+        pid_t tid {};
+        bool leased {}, direct {};
+        std::mutex publication;
+        std::uint32_t generation {};
+        bool cancelled {};
+        IlemuA32RunResult result {};
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty {};
+    };
+    bool supports_async_channels() const noexcept { return async_supported_; }
+    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false);
+    void release_channel(AsyncChannel&) noexcept;
+    void interrupt_channel(AsyncChannel&) noexcept;
+    bool channel_running(const AsyncChannel&) const noexcept;
+    void interrupt_all() noexcept;
+    void flush_restores()
+    {
+        if (!restores_.empty())
+            command(ILEMU_A32_QUIESCE, {}, {}, {});
+    }
+    RunOutcome run_async(AsyncChannel&, const CpuThreadState&, std::uint32_t timeout,
+        bool background, const IlemuKernelView* view, Repair* repair = nullptr);
+
     explicit RunnerClient(const std::filesystem::path&,
         const std::atomic_bool* start_cancelled = nullptr,
         const RunnerStartupControl* startup = nullptr, std::shared_ptr<RunnerReaper> reaper = {});
@@ -124,7 +149,11 @@ public:
     RunnerClient(const RunnerClient&) = delete;
     RunnerClient& operator=(const RunnerClient&) = delete;
 
-    [[nodiscard]] pid_t process_id() const noexcept { return pid_; }
+    [[nodiscard]] pid_t process_id() const noexcept
+    {
+        std::lock_guard lock(control_mutex_);
+        return pid_;
+    }
     [[nodiscard]] bool waiting_for_first_command() const noexcept;
     // Only used on an unpublished worker. The owner clears it before publish.
     void set_startup_control(const RunnerStartupControl* startup) noexcept { startup_ = startup; }
@@ -142,7 +171,7 @@ public:
     }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
     void set_thread_slot(std::uint32_t slot, bool background,
-        const IlemuKernelView* view = nullptr);
+        const IlemuKernelView* view = nullptr, bool wide_placement = false);
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
@@ -257,6 +286,11 @@ private:
     void command(std::uint32_t opcode, std::span<const std::byte> body,
         std::span<const std::byte> data, std::span<std::byte> reply);
 
+    // Nested control transactions (e.g. UNMAP + alias FD + MAP) must
+    // stay contiguous, including their stream fallback.
+    mutable std::recursive_mutex control_mutex_;
+    bool async_supported_ {};
+    std::unique_ptr<AsyncChannel[]> channels_;
     class RunExchange;
     std::shared_ptr<RunExchange> exchange_;
     bool exchange_active_ = false;
@@ -293,6 +327,7 @@ private:
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
+    std::optional<bool> last_background_placement_;
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     std::uint8_t svc_copyout_opcode_ = 0;

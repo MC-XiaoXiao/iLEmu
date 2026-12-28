@@ -33,11 +33,11 @@ public:
     static std::optional<std::uint32_t> dispatch_locked(Processor& cpu,
         KernelSharedState& state, const ProcessContext& process,
         std::uint32_t object, KernelSharedState::MachMessage& request,
-        const Query& query, const Update& update)
+        const Query& query, const Update& update, std::unique_lock<std::mutex>& lock)
     {
         const auto id = mach_support::read_little_word(request.bytes, 20U);
         const auto result = evaluate_locked(cpu, state, process, object,
-            id, request.bytes, query, update);
+            id, request.bytes, query, update, lock);
         return mach_ipc::enqueue_kernel_reply_locked(state, request, id, result.payload());
     }
 
@@ -46,7 +46,7 @@ public:
         Processor& cpu, KernelSharedState& state, const ProcessContext& process,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t id,
-        const Query& query, const Update& update)
+        const Query& query, const Update& update, std::unique_lock<std::mutex>& lock)
     {
         const auto size = registers[2];
         if (size < 40U || size > maximum_request_size)
@@ -76,7 +76,7 @@ public:
             return std::nullopt;
         state.mach_port_objects.make_send_once(destination->reply_object);
         const auto result = evaluate_locked(cpu, state, process,
-            destination->task_object, id, bytes, query, update, owner);
+            destination->task_object, id, bytes, query, update, lock, owner);
         return mach_ipc::copyout_kernel_reply_locked<payload_words>(memory, state,
             receive_address, reply_name, destination->reply_object, id, result.payload());
     }
@@ -94,7 +94,7 @@ private:
     static Result evaluate_locked(Processor& cpu, KernelSharedState& state,
         const ProcessContext& process, std::uint32_t object, std::uint32_t id,
         std::span<const std::byte> bytes, const Query& query, const Update& update,
-        std::optional<Owner> owner = std::nullopt)
+        std::unique_lock<std::mutex>& lock, std::optional<Owner> owner = std::nullopt)
     {
         using namespace mach_support;
         if (bytes.size() < 40U ||
@@ -115,6 +115,14 @@ private:
         // act_{get,set}_state explicitly exclude current_thread().
         if ((id == act_get_id || id == act_id) && current)
             return Result { darwin::mach::invalid_argument };
+        // The owner and request have been copied. A remote register access
+        // may wait for a worker that itself needs mach_mutex to retire a trap.
+        struct Relock {
+            std::unique_lock<std::mutex>& lock;
+            ~Relock() { if (!lock.owns_lock()) lock.lock(); }
+        } relock { lock };
+        if (owner->first != process.pid)
+            lock.unlock();
         if (!gets_state(id)) {
             std::array<std::uint32_t, darwin::arm_thread::floating_state_word_count> requested;
             for (std::size_t i = 0; i < register_count; ++i)

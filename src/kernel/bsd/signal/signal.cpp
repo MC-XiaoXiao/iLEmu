@@ -276,13 +276,16 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
 std::uint32_t CompatibilityKernel::signal_process(
     std::uint32_t target_pid, std::uint32_t signal)
 {
-    const auto target = shared_state_->processes.find(target_pid);
-    if (target == shared_state_->processes.end())
-        return darwin::error::no_such_process;
-    if (target->second.exited)
-        return 0;
-    if (process_.effective_uid != 0 && process_.effective_uid != target->second.uid)
-        return darwin::error::operation_not_permitted;
+    {
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(target_pid);
+        if (target == shared_state_->processes.end())
+            return darwin::error::no_such_process;
+        if (target->second.exited)
+            return 0;
+        if (process_.effective_uid != 0 && process_.effective_uid != target->second.uid)
+            return darwin::error::operation_not_permitted;
+    }
     if (signal == 0)
         return 0;
     if (signal == darwin::signal::kill && output_.verbose())
@@ -438,10 +441,13 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
             return;
         }
         const auto target_pid = static_cast<std::uint32_t>(pid);
-        const auto target = shared_state_->processes.find(target_pid);
-        if (target == shared_state_->processes.end() || target->second.exited) {
-            bsd_error(cpu, darwin::error::no_such_process);
-            return;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            const auto target = shared_state_->processes.find(target_pid);
+            if (target == shared_state_->processes.end() || target->second.exited) {
+                bsd_error(cpu, darwin::error::no_such_process);
+                return;
+            }
         }
         const auto reason_code = static_cast<std::uint64_t>(registers[2]) |
                                  (static_cast<std::uint64_t>(registers[3]) << 32U);
@@ -478,6 +484,7 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
             requested_pid == 0 ? process_.membership->group()
                                : static_cast<std::uint32_t>(
                                      -static_cast<std::int64_t>(requested_pid));
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
         for (const auto& [pid, record] : shared_state_->processes) {
             if (record.exited) {
                 continue;
@@ -496,9 +503,12 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
     bool found = false;
     bool permitted = false;
     for (const auto target_pid : targets) {
-        const auto target = shared_state_->processes.find(target_pid);
-        if (target == shared_state_->processes.end()) {
-            continue;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            const auto target = shared_state_->processes.find(target_pid);
+            if (target == shared_state_->processes.end()) {
+                continue;
+            }
         }
         found = true;
         const auto error = signal_process(target_pid, signal);

@@ -299,8 +299,92 @@ decltype(auto) measure(Timing timing, std::chrono::nanoseconds NativeTurnTiming:
     }
 }
 
+// The VM metadata transaction protects channel ownership and session
+// lifetime. Only the independent request/reply wait runs outside it.
+struct CarrierTurn {
+    RunnerSession& session;
+    NativeMemoryLease& memory;
+    NativeDispatch* dispatch;
+    native_a32::RunnerClient::AsyncChannel* channel {};
+    std::unique_lock<std::mutex> metadata;
+
+    CarrierTurn(RunnerSession& owner, NativeMemoryLease& lease, NativeDispatch* request)
+        : session(owner), memory(lease), dispatch(request), metadata(owner.session_mutex_)
+    {
+        if (owner.retired)
+            throw std::runtime_error("native-a32 session was retired");
+        if (dispatch && dispatch->same_vm && owner.runner.supports_async_channels()) {
+            channel = &owner.runner.acquire_channel(dispatch->slot, dispatch->direct_owner);
+            ++owner.active_carriers;
+        }
+    }
+
+    ~CarrierTurn()
+    {
+        session.clear_scratch();
+        if (!channel)
+            return;
+        session.runner.release_channel(*channel);
+        --session.active_carriers;
+    }
+
+    static void interrupt(void* context) noexcept
+    {
+        auto& turn = *static_cast<CarrierTurn*>(context);
+        turn.session.runner.interrupt_channel(*turn.channel);
+    }
+
+    auto run(const CpuThreadState& thread, std::uint32_t timeout)
+    {
+        session.runner.flush_restores();
+        auto& repair = session.scratch().repair.command;
+        if (repair.operation)
+            session.stage_async_grant(repair);
+        std::shared_lock running(session.vm_quiesce_mutex_);
+        memory.begin_carrier(interrupt, this);
+        auto& hook = dispatch->interrupt_callback;
+        if (hook) {
+            std::lock_guard lock(hook->mutex);
+            hook->context = this;
+            hook->callback = interrupt;
+            if (GuestCooperationScope::requested())
+                interrupt(this);
+        }
+        metadata.unlock();
+        const auto rejoin = [&] {
+            // Drain coordinator callbacks before a sibling can retire the VM.
+            // Gate callbacks may outlive this point and use the client's lock.
+            if (hook) {
+                std::lock_guard lock(hook->mutex);
+                hook->callback = nullptr;
+                hook->context = nullptr;
+            }
+            running.unlock();
+            memory.end_carrier();
+            metadata.lock();
+        };
+        auto outcome = [&] {
+            try {
+                return session.runner.run_async(*channel, thread, timeout, dispatch->background,
+                    dispatch->entry.view ? &*dispatch->entry.view : nullptr,
+                    repair.operation ? &repair : nullptr);
+            } catch (...) {
+                rejoin();
+                throw;
+            }
+        }();
+        rejoin();
+        repair = {};
+        if (session.retired)
+            throw std::runtime_error("native-a32 sibling failed during execution");
+        dispatch->concurrent_slots = std::max<unsigned>(dispatch->concurrent_slots,
+            outcome.result.concurrent_slots);
+        return outcome;
+    }
+};
+
 GuestExit run_guest(CpuThreadState& thread,
-    NativeMemoryLease& memory, RunnerSession& session, Executor& assist,
+    NativeMemoryLease& memory, RunnerSession& session, CarrierTurn& turn, Executor& assist,
     ArmInstructionProfile profile, std::uint64_t thread_incarnation,
     bool allow_setup_overrun, Clock::time_point deadline, SvcBatch* svc_batch, RegisterCallBatch* calls,
     const auto& checkpoint, auto timing)
@@ -313,6 +397,9 @@ GuestExit run_guest(CpuThreadState& thread,
     // A software exclusive window above can itself change the mirrors.
     // Revalidate after its stores, under the same lease, before any RUN.
     const auto refreshed = measure(timing, &NativeTurnTiming::refresh, [&] {
+        if (memory.has_running_peer())
+            return StopReason::None;
+        std::unique_lock stopped(session.vm_quiesce_mutex_);
         const auto reason = session.refresh(memory, checkpoint);
         if (reason == StopReason::None)
             session.refresh_read_shadows(memory);
@@ -323,6 +410,7 @@ GuestExit run_guest(CpuThreadState& thread,
     if (!session.permits(entry, NativeAccess::Execute)) {
         if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
             return stopped(reason, entry);
+        ++session.mapping_epoch;
         const auto fault = measure(timing, &NativeTurnTiming::refresh,
             [&] { return session.load(memory, entry, NativeAccess::Execute); });
         if (fault)
@@ -330,7 +418,12 @@ GuestExit run_guest(CpuThreadState& thread,
         if (session.requires_assist(entry))
             return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
     }
-    RunnerSession::FaultRepair repair;
+    auto& repair = session.scratch().repair;
+    auto* pending_repair = turn.channel ? nullptr : &repair;
+    if (turn.channel) {
+        svc_batch = nullptr;
+        calls = nullptr;
+    }
     for (unsigned attempts = 0;;) {
         // Copying mirrors can exhaust the wall deadline before the first guest
         // instruction runs. Its fetch or data pages can then need individual
@@ -347,8 +440,11 @@ GuestExit run_guest(CpuThreadState& thread,
         assist.clear_exclusive_state();
         const auto timeout_ms = watchdog_ms(deadline, checked_at);
         const auto* journal = calls;
+        const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             auto* dispatch = NativeDispatchScope::current();
+            if (turn.channel)
+                return turn.run(thread, timeout_ms);
             if (attempts == 1 && dispatch && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
@@ -362,6 +458,8 @@ GuestExit run_guest(CpuThreadState& thread,
                 dispatch->register_calls += journal->completed;
         }
         session.accept_promoted_pages(outcome.promoted_pages());
+        if (turn.channel && memory.has_running_peer() && session.journal_full())
+            session.runner.interrupt_all();
         const auto& result = outcome.result;
         if (auto* kernel_entry = KernelEntryScope::current())
             kernel_entry->retire(result.unix_calls, result.fast_traps);
@@ -426,7 +524,7 @@ GuestExit run_guest(CpuThreadState& thread,
                     if (operand >= low_address_limit &&
                         (operand & (inst.access_size - 1U)) == 0 &&
                         arm::condition_passed(inst.condition, thread.cpsr) &&
-                        session.permit_write(operand, WriteGuard::PrivateSwap, &repair))
+                        session.permit_write(operand, WriteGuard::PrivateSwap, pending_repair))
                         continue;
                     return ArmInstructionTrap { result.exception_pc, instruction,
                         ArmAssist::LegacySwap };
@@ -467,9 +565,12 @@ GuestExit run_guest(CpuThreadState& thread,
             if (check_exclusive)
                 session.observe_guarded_exclusive(memory, result.fault_address,
                     result.exception_pc, thread_incarnation, thumb);
-            return session.permit_write(result.fault_address, WriteGuard::Writable, &repair);
+            return session.permit_write(result.fault_address, WriteGuard::Writable, pending_repair);
         };
         if (access == NativeAccess::Write && result.signal_number == SIGSEGV) {
+            if (turn.channel && session.is_write_granted(result.fault_address) &&
+                (check_exclusive || mapping_epoch != session.mapping_epoch))
+                continue;
             if (permit_write())
                 continue;
             // A guarded STREX exits without granting the page. A peer can
@@ -480,11 +581,15 @@ GuestExit run_guest(CpuThreadState& thread,
             if (std::ranges::find(promoted, page_base(result.fault_address)) != promoted.end())
                 continue;
         }
+        if (turn.channel && mapping_epoch != session.mapping_epoch &&
+            session.permits(result.fault_address, access) && result.signal_number == SIGSEGV)
+            continue;
         if (!session.permits(result.fault_address, access)) {
+            ++session.mapping_epoch;
             // A guarded exclusive retry needs its data mirror immediately
             // for observe_guarded_exclusive, even before the next RUN.
             if (const auto fault = session.load(memory, result.fault_address, access,
-                    check_exclusive ? nullptr : &repair))
+                    check_exclusive ? nullptr : pending_repair))
                 return memory_fault(result.exception_pc, access, *fault);
             if (session.requires_assist(result.fault_address)) {
                 if (session.prepare_read_shadow(memory, result, thread))
@@ -660,9 +765,23 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
     auto* svc_batch = request.svc_batch;
     auto* calls = request.register_calls;
     const auto native_attempt = [&](bool allow_setup_overrun, NativeMemoryLease* memory) -> GuestExit {
-        if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-            return stopped(reason, thread.registers[15]);
         auto& session = memory->session();
+        // If an earlier sibling skipped publish_writes while this lane held a
+        // lease, publish before leaving the last active lane even on early exit.
+        const auto publish_if_last_unlocked = [&] {
+            auto* active = session ? session->a32_session() : nullptr;
+            if (!active || memory->has_running_peer())
+                return;
+            std::lock_guard meta(active->session_mutex_);
+            if (active->retired || !active->has_dirty_pages())
+                return;
+            std::unique_lock stopped(active->vm_quiesce_mutex_);
+            measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
+        };
+        if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None) {
+            publish_if_last_unlocked();
+            return stopped(reason, thread.registers[15]);
+        }
         try {
             if (!session) {
                 const native_a32::RunnerStartupControl startup {
@@ -692,13 +811,28 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                                active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
 
-            RunnerSession::TurnBuffers buffers { *active };
-            const auto* dispatch = NativeDispatchScope::current();
+            auto* dispatch = NativeDispatchScope::current();
+            CarrierTurn turn(*active, *memory, dispatch);
+            const auto publish = [&] {
+                if (memory->has_running_peer() || active->retired)
+                    return;
+                std::unique_lock stopped(active->vm_quiesce_mutex_);
+                measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
+                if constexpr (timed)
+                    timing->mirrors = active->mirror_count();
+            };
+            std::optional<RunnerSession::TurnBuffers> buffers;
+            if (!turn.channel)
+                buffers.emplace(*active);
             active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
                 dispatch && dispatch->background,
-                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr);
+                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
+                dispatch && dispatch->wide_placement);
             active->probe_image(memory->image_probe_address());
-            if (const auto window = active->take_guarded_exclusive_window(
+            if (!memory->has_running_peer() && active->has_dirty_pages())
+                publish();
+            if (const auto window = memory->has_running_peer() ? std::nullopt :
+                    active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
                 // The stopped helper has no writes pending here. The native
                 // lease and standalone software-assist lease hold the same
@@ -720,18 +854,15 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                     result.reason != StopReason::UnsupportedInstruction)
                     return result;
             }
-            const auto publish = [&] {
-                measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
-                if constexpr (timed)
-                    timing->mirrors = active->mirror_count();
-            };
             GuestExit result;
             try {
-                result = run_guest(thread, *memory, *active,
+                result = run_guest(thread, *memory, *active, turn,
                     *low_address_assist_, source.arm_instruction_profile(),
                     request.guest_thread_incarnation, allow_setup_overrun,
                     std::min(request.deadline, assist_deadline),
                     std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checkpoint, timing);
+            } catch (const RunnerSession::RetryAfterPeers&) {
+                return stopped(StopReason::HostDeadline, thread.registers[15]);
             } catch (const native_a32::RunnerResponseError&) {
                 // A matched error reply leaves the transport synchronized.
                 // Publish writes from earlier native slices under this lease.
@@ -743,9 +874,15 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         } catch (...) {
             // A failed exchange may still be executing. Confirm death under
             // the lease before another owner can touch canonical memory.
-            if (auto* active = session ? session->a32_session() : nullptr)
+            if (auto* active = session ? session->a32_session() : nullptr) {
+                active->runner.interrupt_all();
+                std::unique_lock stopped(active->vm_quiesce_mutex_);
+                active->retired = true;
                 active->runner.retire();
-            session.reset();
+            }
+            // Returning lanes still hold references to their channel storage.
+            if (!memory->has_running_peer())
+                session.reset();
             throw;
         }
     };

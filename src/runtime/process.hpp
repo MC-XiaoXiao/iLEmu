@@ -173,13 +173,13 @@ struct Runtime {
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
-    static constexpr std::uint8_t initial_compute_credit = 0;
+    bool event_delivery_pending {};
+    static constexpr std::uint8_t initial_compute_credit = 1;
     std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
         std::array<std::uint8_t, maximum_guest_threads> credits;
         credits.fill(initial_compute_credit);
         return credits;
     }();
-    std::size_t native_retry_slot { };
     std::uint32_t last_native_runner_pid { };
 
     // Called by the coordinator between execution windows. Live promotions
@@ -214,7 +214,6 @@ struct Runtime {
         resume_after_execution_prepare = false;
         reported_native_runner = false;
         native_compute_credits.fill(initial_compute_credit);
-        native_retry_slot = 0;
         set_image_activation_pending(false);
         activation_release_deadline.reset();
         return next_epoch;

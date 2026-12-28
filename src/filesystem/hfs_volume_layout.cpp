@@ -344,16 +344,16 @@ std::optional<std::vector<std::byte>> VolumeLayout::read_device(
     return result;
 }
 
-const VolumeMetadata& VolumeLayout::for_host_path(
+VolumeMetadata VolumeLayout::for_host_path(
     const std::filesystem::path& path) const
 {
-    return for_guest_path(path.lexically_relative(rootfs_).generic_string());
+    return volume_for_path(path.lexically_relative(rootfs_).generic_string());
 }
 
-const VolumeMetadata& VolumeLayout::for_guest_path(std::string_view path) const
+std::optional<VolumeMetadata> VolumeLayout::for_guest_path(std::string_view path) const
 {
     const auto normalized = normalize_guest_path(path);
-    VolumeMetadata* result = nullptr;
+    const VolumeMetadata* result = nullptr;
     for (auto& volume : *volumes_) {
         if (contains_path(volume.mount_point, normalized) &&
             (!result ||
@@ -361,18 +361,20 @@ const VolumeMetadata& VolumeLayout::for_guest_path(std::string_view path) const
             result = &volume;
         }
     }
-    auto& volume = result ? *result : volumes_->front();
+    if (volumes_->empty())
+        return std::nullopt;
+    auto volume = result ? *result : volumes_->front();
     constexpr std::uint32_t mount_quota = 0x00002000U;
     volume.mount_flags = (volume.mount_flags & ~mount_quota) |
         (quotas.active(volume.mount_point) ? mount_quota : 0U);
     return volume;
 }
 
-const VolumeMetadata& VolumeLayout::for_mounted_device(
+VolumeMetadata VolumeLayout::for_mounted_device(
     std::string_view device) const
 {
     const auto* found = find_device(device);
-    return for_guest_path(found ? found->mount_point : "/");
+    return volume_for_path(found ? found->mount_point : "/");
 }
 
 const VolumeMetadata* VolumeLayout::find_device(std::string_view device) const
@@ -399,7 +401,7 @@ bool VolumeLayout::is_mount_root(std::string_view path) const
 {
     const auto normalized =
         std::filesystem::path { normalize_guest_path(path) }.lexically_normal();
-    return normalized.generic_string() == for_guest_path(path).mount_point;
+    return normalized.generic_string() == volume_for_path(path).mount_point;
 }
 
 } // namespace ilemu::hfs

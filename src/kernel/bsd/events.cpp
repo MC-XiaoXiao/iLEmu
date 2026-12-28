@@ -114,7 +114,8 @@ namespace {
 
 namespace ilemu {
 
-void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
+void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
+    std::optional<LaneSysctl> validated)
 {
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     auto& registers = cpu.registers();
@@ -166,7 +167,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 }
                 return;
             case 0x40086419U: { // DKIOCGETBLOCKCOUNT
-                const auto& volume = hfs_volumes_.for_guest_path(
+                const auto& volume = hfs_volumes_.volume_for_path(
                     file_descriptors_.at(fd).lexically_relative(rootfs_).generic_string());
                 const auto size = hfs::VolumeLayout::device_size(volume);
                 if (!memory_.write64(registers[2], size / 512U)) {
@@ -177,7 +178,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 return;
             }
             case 0x40046419U: { // DKIOCGETBLOCKCOUNT32
-                const auto& volume = hfs_volumes_.for_guest_path(
+                const auto& volume = hfs_volumes_.volume_for_path(
                     file_descriptors_.at(fd).lexically_relative(rootfs_).generic_string());
                 const auto size = hfs::VolumeLayout::device_size(volume);
                 if (!memory_.write32(registers[2],
@@ -1246,7 +1247,10 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
         std::optional<darwin::sysctl::ObjectIdentifier> named_identifier;
         std::array<std::byte, darwin::sysctl::maximum_name_components *
                                   sizeof(std::uint32_t)> numeric_name;
-        if (number == darwin::syscall::posix_semaphore_get_value) {
+        if (validated) {
+            named_identifier = darwin::sysctl::ObjectIdentifier {
+                { validated->node, validated->leaf }, 2 };
+        } else if (number == darwin::syscall::posix_semaphore_get_value) {
             constexpr std::uint32_t maximum_name_length = 1024;
             if (registers[1] >= maximum_name_length) {
                 bsd_error(cpu, darwin::error::name_too_long);
@@ -1319,7 +1323,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, darwin::error::operation_not_permitted);
             return;
         }
-        const auto old_size = registers[3] != 0
+        const auto old_size = validated ? std::optional { validated->capacity } : registers[3] != 0
                                   ? memory_.read32(registers[3])
                                   : std::optional<std::uint32_t> { 0 };
         if (!mib0 || !mib1 || !old_size ||
@@ -1593,6 +1597,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, darwin::error::operation_not_permitted);
                 return;
             }
+            std::unique_lock process_lock { shared_state_->mach_mutex };
             const auto process = shared_state_->processes.find(*requested_pid);
             if (process == shared_state_->processes.end()) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -1608,6 +1613,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                           path, record.arguments, record.environment)
                     : darwin::sysctl::encode_process_arguments(
                           path, record.arguments, record.environment);
+            process_lock.unlock();
             const auto required = static_cast<std::uint32_t>(bytes.size());
             if (registers[2] == 0) {
                 if (!memory_.write32(registers[3], required)) {
@@ -1726,10 +1732,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 return;
             }
 
-            using ProcessMatch =
-                std::pair<std::uint32_t,
-                    const KernelSharedState::ProcessRecord*>;
-            std::vector<ProcessMatch> matching_processes;
+            std::vector<std::vector<std::byte>> matching_processes;
+            std::unique_lock process_lock { shared_state_->mach_mutex };
             matching_processes.reserve(shared_state_->processes.size());
             for (const auto& [pid, record] : shared_state_->processes) {
                 bool matches = false;
@@ -1761,8 +1765,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                     break;
                 }
                 if (matches)
-                    matching_processes.emplace_back(pid, &record);
+                    matching_processes.push_back(encode_process_info(pid, record));
             }
+            process_lock.unlock();
 
             const auto record_size =
                 darwin::sysctl::arm32_kernel_process_info_size;
@@ -1797,8 +1802,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 matching_processes.size(), *old_size / record_size);
             auto destination = registers[2];
             for (std::size_t index = 0; index < record_count; ++index) {
-                const auto [pid, record] = matching_processes[index];
-                const auto bytes = encode_process_info(pid, *record);
+                const auto& bytes = matching_processes[index];
                 if (!memory_.copy_to_user(destination, bytes)) {
                     bsd_error(cpu, bsd_support::bad_address);
                     return;

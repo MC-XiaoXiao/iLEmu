@@ -48,7 +48,7 @@ bool DarwinPthreadRuntime::request_dispatch_threads(
         return false;
     for (std::uint32_t index = 0; index < count; ++index)
         queue.push_back(DarwinWorkqueueItem { 0U, priority, 0U, overcommit,
-            DarwinWorkqueueDelivery::DispatchThread, thread_class });
+            DarwinWorkqueueDelivery::DispatchThread, thread_class, false, 0U, {} });
     return true;
 }
 
@@ -60,7 +60,7 @@ bool DarwinPthreadRuntime::has_pending_workitems() const noexcept
 
 std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
     const ActiveWorkers& active_workers,
-    std::optional<std::uint32_t> returning_processor, bool requires_new_worker)
+    std::optional<std::uint32_t> returning_processor, bool requires_new_worker, bool peek)
 {
     if (!workqueue_open_)
         return std::nullopt;
@@ -92,7 +92,8 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
         if (ready == queue.end())
             continue;
         const auto item = *ready;
-        queue.erase(ready);
+        if (!peek)
+            queue.erase(ready);
         return item;
     }
     return std::nullopt;

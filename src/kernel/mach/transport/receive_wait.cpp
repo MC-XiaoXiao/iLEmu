@@ -7,6 +7,34 @@
 
 namespace ilemu {
 
+std::optional<std::size_t> KernelSharedState::preferred_pending_mach_receiver_locked(
+    std::uint32_t task, std::uint32_t port) const
+{
+    std::optional<std::size_t> processor;
+    std::pair<std::uint64_t, std::uint64_t> best { UINT64_MAX, UINT64_MAX };
+    const auto visit = [&](std::uint32_t object, bool set, std::uint64_t link) {
+        mach_receive_waiters.visit(object, task, [&](const auto& receive) {
+            if (receive.receive_is_port_set != set ||
+                !(set ? mach_port_sets.contains(object) : mach_port_objects.contains(object)) ||
+                !mach_namespaces.owns_right(task, object,
+                    set ? xnu::ipc::Right::PortSet : xnu::ipc::Right::Receive))
+                return;
+            const auto sequence = receive.wait_queue_sequence;
+            const std::pair order { set ? link : sequence, sequence };
+            if (!processor || order < best) {
+                best = order;
+                processor = receive.processor;
+            }
+        });
+    };
+    visit(port, false, 0);
+    if (const auto links = mach_port_set_links_by_member.find(port);
+        links != mach_port_set_links_by_member.end())
+        for (const auto& link : links->second)
+            visit(link.set_object, true, link.wait_queue_sequence);
+    return processor;
+}
+
 std::optional<XnuThreadId> KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message)
 {

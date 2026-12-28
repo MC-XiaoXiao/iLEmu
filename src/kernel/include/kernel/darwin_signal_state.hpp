@@ -95,6 +95,13 @@ public:
         }
         return true;
     }
+    [[nodiscard]] bool has_pending() const
+    {
+        for (const auto& thread : threads_)
+            if (thread.pending)
+                return true;
+        return false;
+    }
     void suspend(std::size_t processor, std::uint32_t value)
     {
         const auto previous = mask(processor);

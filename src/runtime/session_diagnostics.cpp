@@ -121,7 +121,8 @@ void SessionDiagnostics::processes(std::string_view filter) const
     output_.marker(reply.str());
 }
 
-void SessionDiagnostics::threads(std::string_view filter) const
+void SessionDiagnostics::threads(std::string_view filter,
+    const std::function<void(std::uint32_t)>& quiesce) const
 {
     std::ostringstream reply;
     std::size_t matched { };
@@ -136,6 +137,8 @@ void SessionDiagnostics::threads(std::string_view filter) const
                   << " runtime=retired exited=" << process.exited;
             continue;
         }
+        if (quiesce)
+            quiesce(process.pid);
         for (std::size_t index = 0; index < runtime->allocated.size(); ++index) {
             if (!runtime->allocated[index])
                 continue;
@@ -303,7 +306,7 @@ void SessionDiagnostics::stopped(std::uint32_t stopped_pid,
         }
         message << " code=";
         const auto code_base =
-            stopped_registers[15] - 8U * sizeof(std::uint32_t);
+            stopped_registers[15] - static_cast<std::uint32_t>(8U * sizeof(std::uint32_t));
         for (std::size_t index = 0; index < 16; ++index) {
             const auto word = stopped_runtime->memory->read32(
                 code_base + static_cast<std::uint32_t>(index * 4U));

@@ -210,9 +210,14 @@ public:
         shared_state_->panel_backlight.set_enabled(enabled);
     }
     void dispatch(Cpu& cpu, std::uint32_t svc_immediate);
-    void prepare_thread_entry(const Cpu&, execution::KernelEntry&) const;
+    void set_device_quiesce_handler(std::function<void(std::uint32_t)> handler)
+    {
+        device_quiesce_ = std::move(handler);
+    }
+    void prepare_thread_entry(const Cpu&, execution::KernelEntry&);
     void charge_thread_entry(execution::KernelEntry&);
-    [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate);
+    [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate,
+        std::optional<XnuThreadQosPolicy> requested_qos = {});
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked
     // worker from their active-concurrency count and start queued work on a
@@ -298,13 +303,8 @@ public:
     void wait_for_file_page(Cpu& cpu, FilePageFault fault);
     [[nodiscard]] bool thread_wait_uninterruptible(std::size_t processor) const
     {
-        return userland_hle_.pending_call(processor) ||
-               pending_file_ios_.contains(processor) ||
-               pending_file_renames_.contains(processor) ||
-               pending_filesystem_dispatches_.contains(processor) ||
-               pending_file_mappings_.contains(processor) ||
-               pending_file_page_faults_.contains(processor) ||
-               pending_process_images_.contains(processor);
+        return processor < uninterruptible_wait_slots_.size() &&
+            uninterruptible_wait_slots_[processor].load() != 0;
     }
     [[nodiscard]] bool thread_awaits_host(std::size_t processor) const
     {
@@ -852,13 +852,15 @@ private:
         std::uint32_t catalog_id { };
     };
 
+    void prepare_thread_entry_locked(const Cpu&, execution::KernelEntry&) const;
+    static bool is_credential_setter(std::uint32_t number);
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
     [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
-        bool thread_only = false);
+        bool thread_only = false, std::optional<XnuThreadQosPolicy> requested_qos = {});
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
@@ -932,6 +934,10 @@ private:
     [[nodiscard]] bool dispatch_bsd_process_spawn(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
+    bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
+        bool follow, bool ordinary = false) const;
+    void apply_volume_metadata_locked(hfs::Metadata& metadata) const;
     void dispatch_bsd_directory_attributes(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const std::vector<DirectoryEntry>* cached_directory_entries(
         const std::filesystem::path& path, std::uint32_t& error,
@@ -949,13 +955,15 @@ private:
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_filesystem_timestamps(
         Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number, bool thread_only = false);
+    void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number);
+    bool try_simple_mach_send(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
         const std::filesystem::path& path, int descriptor = -1);
     [[nodiscard]] bool dispatch_bsd_debug(Cpu& cpu, std::uint32_t number);
-    [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number);
+    [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number, bool lane = false);
     void dispatch_bsd_csr(Cpu& cpu);
     void dispatch_bsd_persona(Cpu& cpu);
     [[nodiscard]] std::uint32_t read_spawn_persona(
@@ -969,14 +977,20 @@ private:
     void dispatch_bsd_getentropy(Cpu& cpu);
     void dispatch_bsd_code_signing(Cpu& cpu, bool require_audit_token = false);
     void dispatch_bsd_socket(Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
+        std::optional<std::uint32_t> lane_flags = {}, std::span<const KeventValue> changes = {});
+    bool try_lane_kevent(Cpu& cpu);
     void dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus_options(Cpu& cpu, nexus::Controller& controller, bool set);
     void refresh_network_policy_clients();
     bool reject_guarded_descriptor(Cpu& cpu, std::uint32_t fd, std::uint32_t flags);
-    void dispatch_bsd_events(Cpu& cpu, std::uint32_t number);
+    struct LaneSysctl {
+        std::uint32_t node, leaf, capacity;
+    };
+    void dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
+        std::optional<LaneSysctl> validated = {});
     void dispatch_bsd_select(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool ioctl_bpf_device(Cpu& cpu, std::uint32_t fd);
     [[nodiscard]] bool create_kernel_control_socket(Cpu& cpu);
@@ -992,7 +1006,8 @@ private:
     void dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap);
     void dispatch_mach_scheduler_trap(Cpu& cpu, std::uint32_t trap);
     void dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap);
-    void dispatch_mach_voucher_trap(Cpu& cpu, std::uint32_t trap);
+    void dispatch_mach_voucher_trap(Cpu& cpu, std::uint32_t trap,
+        std::optional<std::uint32_t> lane_capacity = {});
     struct MachVoucherCreation {
         std::uint32_t error;
         std::uint32_t name;
@@ -1001,9 +1016,9 @@ private:
         std::uint32_t host_name, std::span<const std::byte> recipes);
 
     [[nodiscard]] bool dispatch_mach_port_kernel_rpc_trap(
-        Cpu& cpu, std::uint32_t trap);
+        Cpu& cpu, std::uint32_t trap, bool lane = false);
     [[nodiscard]] bool dispatch_mach_vm_kernel_rpc_trap(
-        Cpu& cpu, std::uint32_t trap);
+        Cpu& cpu, std::uint32_t trap, bool lane = false);
     void dispatch_mach_message(Cpu& cpu,
         std::optional<std::uint32_t> receive_address = std::nullopt);
     [[nodiscard]] bool dispatch_mach_host_message(
@@ -1629,6 +1644,7 @@ private:
     std::map<std::size_t, MachExceptionDelivery::Exception> synchronous_exceptions_;
     ThreadCreateHandler thread_create_handler_;
     ThreadTerminateHandler thread_terminate_handler_;
+    std::function<void(std::uint32_t)> device_quiesce_;
     ThreadStateQuery thread_state_query_;
     ThreadStateUpdateHandler thread_state_update_handler_;
     ThreadPointerUpdateHandler thread_pointer_update_handler_;
@@ -1650,14 +1666,30 @@ private:
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
     std::uint32_t non_empty_wait_maps_ { };
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    std::array<std::atomic<std::uint32_t>,
+        DarwinPthreadRuntime::maximum_workqueue_workers + 64U> uninterruptible_wait_slots_ {};
+    void publish_wait(std::size_t slot, std::uint32_t bit, bool pending)
+    {
+        if (slot >= uninterruptible_wait_slots_.size())
+            return;
+        auto& flags = uninterruptible_wait_slots_[slot];
+        if (pending)
+            flags.fetch_or(bit);
+        else
+            flags.fetch_and(~bit);
+    }
     // Keep the summary and timer snapshot in sync at the mutation boundary.
     template<class T>
     class WaitMap : private std::map<std::size_t, T> {
         using Map = std::map<std::size_t, T>;
         CompatibilityKernel& kernel_;
         std::uint32_t bit_;
-        void changed()
+        bool uninterruptible() const { return bit_ & ((1U << 7) | (31U << 9)); }
+        void changed(std::size_t slot)
         {
+            if (uninterruptible())
+                kernel_.publish_wait(slot, bit_, Map::contains(slot));
             if (empty())
                 kernel_.non_empty_wait_maps_ &= ~bit_;
             else
@@ -1680,33 +1712,42 @@ private:
         T& operator[](std::size_t slot)
         {
             auto& value = Map::operator[](slot);
-            changed();
+            changed(slot);
             return value;
         }
         template<class... Args> auto emplace(Args&&... args)
         {
             auto result = Map::emplace(std::forward<Args>(args)...);
-            changed();
+            changed(result.first->first);
             return result;
         }
         template<class... Args> auto insert_or_assign(Args&&... args)
         {
             auto result = Map::insert_or_assign(std::forward<Args>(args)...);
-            changed();
+            changed(result.first->first);
             return result;
         }
         template<class Key> auto erase(Key key)
         {
+            const std::size_t slot = [&]() -> std::size_t {
+                if constexpr (std::is_convertible_v<Key, std::size_t>)
+                    return key;
+                else
+                    return key->first;
+            }();
             auto count = size();
             auto result = Map::erase(key);
             if (size() != count)
-                changed();
+                changed(slot);
             return result;
         }
         void clear()
         {
+            if (uninterruptible())
+                for (const auto& item : *this)
+                    kernel_.publish_wait(item.first, bit_, false);
             Map::clear();
-            changed();
+            changed(0);
         }
     };
     WaitMap<PendingProcessImage> pending_process_images_ { *this, 1U << 13 };

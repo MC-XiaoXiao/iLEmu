@@ -88,6 +88,8 @@ void UserlandHleRegistry::park_call(UserlandHleCall& call)
                       call.return_boundary_ == UserlandHleCall::ReturnBoundary::LinkRegister,
                   call.pending_host_continuation_, std::move(call.pending_ready_),
                   std::move(call.pending_completion_), call.return_boundary_ });
+    if (pending_call_observer_)
+        pending_call_observer_(slot, true);
     // The serial completion owner installs a replacement wait directly.
     if (pending_call_wake_ && !call.reparking_)
         pending_call_wake_(slot);
@@ -151,6 +153,8 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
         return EventDelivery::NegativeCached;
     auto pending = std::move(found->second);
     pending_host_calls_.erase(found); // one consumer, before any continuation
+    if (pending_call_observer_)
+        pending_call_observer_(slot, false);
     if (pending.process_id != process_id ||
         pending.incarnation != process_incarnation_ ||
         pending.mapping_generation != mapping_generation_ ||
@@ -193,12 +197,16 @@ void UserlandHleRegistry::register_call_gate(
 
 void UserlandHleRegistry::cancel_pending_call(std::size_t processor)
 {
-    pending_host_calls_.erase(processor);
+    if (pending_host_calls_.erase(processor) && pending_call_observer_)
+        pending_call_observer_(processor, false);
     ++host_call_thread_generations_[processor];
 }
 
 void UserlandHleRegistry::cancel_pending_calls()
 {
+    if (pending_call_observer_)
+        for (const auto& item : pending_host_calls_)
+            pending_call_observer_(item.first, false);
     pending_host_calls_.clear();
     host_call_thread_generations_.clear();
     ++mapping_generation_;

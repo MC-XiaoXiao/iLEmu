@@ -39,7 +39,7 @@ bool GuestHostContinuation::eligible(bool resume_guest)
     // there is a specific ready peer to bound the turn.
     if (!peer_runnable || !peer_runnable())
         return disable_scheduler_preemption_ || serial_scanout_ || preemption == XnuPreemption::None;
-    if (serial_scanout_)
+    if (serial_scanout_ || execution::NativeDispatchScope::current())
         return false;
     // Ordinary competition may allow the host ticket to finish, but the
     // scheduler must arbitrate before another instruction executes.

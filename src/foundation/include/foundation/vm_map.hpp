@@ -65,7 +65,8 @@ public:
         std::uint32_t address) const;
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
-    void clear() { regions_.clear(); }
+    std::uint64_t mapped_bytes() const { return mapped_bytes_; }
+    void clear() { regions_.clear(); mapped_bytes_ = 0; }
 
 private:
     struct Region {
@@ -79,6 +80,7 @@ private:
     void split_at(std::uint64_t point);
     void coalesce(std::uint32_t start, std::uint64_t end);
 
+    std::uint64_t mapped_bytes_ {};
     std::map<std::uint32_t, Region> regions_;
 };
 

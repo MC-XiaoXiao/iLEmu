@@ -289,9 +289,8 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
 std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
     std::uint32_t object)
 {
-    std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return preferred_pending_mach_receiver_locked(object);
+    return shared_state_->preferred_pending_mach_receiver_locked(process_.pid, object);
 }
 
 std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(

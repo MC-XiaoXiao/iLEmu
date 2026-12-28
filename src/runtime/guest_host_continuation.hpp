@@ -18,7 +18,7 @@ public:
         : kernel_ { kernel }, scheduler_ { scheduler }, thread_ { thread },
           serial_scanout_ { serial_scanout }, disable_scheduler_preemption_ { disable_scheduler_preemption } { }
 
-    // Bound to the serial dispatch turn only. Empty for parallel native sessions.
+    // Bound to the serial dispatch turn only. Async peers never own a continuation.
     std::function<bool()> peer_runnable;
 
     bool resume(Cpu& cpu, CpuRunResult& result,

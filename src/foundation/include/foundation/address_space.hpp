@@ -152,7 +152,7 @@ public:
     // can execute independently; shared writable backings use checked access.
     class ExclusiveAccess {
     public:
-        explicit ExclusiveAccess(AddressSpace& memory);
+        explicit ExclusiveAccess(AddressSpace& memory, bool carrier = false);
         ~ExclusiveAccess();
         ExclusiveAccess(const ExclusiveAccess&) = delete;
         ExclusiveAccess& operator=(const ExclusiveAccess&) = delete;
@@ -390,8 +390,10 @@ public:
         const CopyInOperation& preceding_store);
     [[nodiscard]] bool copy_out(
         std::uint32_t address, std::span<std::byte> data) const;
-    // Only a positive answer certifies a match. Missing and nonresident
-    // pages stay on the caller's ordinary checked read path.
+    // Missing and nonresident pages stay on the caller's ordinary checked read path.
+    [[nodiscard]] std::optional<std::string> read_resident_c_string(
+        std::uint32_t address, std::size_t max_bytes = 4096) const;
+    [[nodiscard]] std::optional<std::uint32_t> read_resident_u32(std::uint32_t address) const;
     [[nodiscard]] bool matches_resident_bytes(
         std::uint32_t address, std::span<const std::byte> expected) const;
     // Installs page-aligned immutable file backing. A guest write automatically
@@ -631,6 +633,8 @@ public:
     [[nodiscard]] std::size_t mapped_page_count() const;
     // Demand-zero mappings do not become resident until their first write.
     [[nodiscard]] std::size_t resident_page_count() const;
+    // For synchronous kernel entries under the task's execution lease.
+    [[nodiscard]] bool private_anonymous_range(std::uint32_t address, std::uint32_t size) const;
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };
@@ -883,7 +887,7 @@ private:
     VmMap translation_profile_map_;
     // Guarded by the memory gate; count mapped backings, including aliases.
     // COW replacement does not change residency. Never update per load/store.
-    ResidentPageStatistics resident_pages_;
+    std::atomic<std::size_t> mapped_page_count_ {}, resident_current_ {}, resident_maximum_ {};
     void record_resident_page_locked();
     [[nodiscard]] static TaskVmEvents* access_actor(const ExecutionMemoryContext* context) noexcept
     {
@@ -1008,6 +1012,8 @@ private:
     void adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept;
     std::array<std::uint32_t, 64> native_shared_read_counts_ {}, native_shared_write_counts_ {};
     std::atomic<std::uint64_t> native_shared_read_mask_ {}, native_shared_write_mask_ {};
+    std::size_t native_active_lanes_ {};
+    std::uint64_t active_reads_ {}, active_writes_ {};
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>,
         execution::native_canonical_arena_count> native_canonical_arenas_;

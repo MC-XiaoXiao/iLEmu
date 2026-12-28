@@ -10,19 +10,19 @@ static void update_occupancy(size_t first, size_t count, bool mapped)
     for (size_t chunk = first / 64; chunk * 64 < first + count; ++chunk) {
         const uint64_t bit = UINT64_C(1) << (chunk % 64);
         if (mapped) {
-            page_l2[chunk / 64] |= bit;
+            __atomic_fetch_or(&page_l2[chunk / 64], bit, __ATOMIC_RELEASE);
             continue;
         }
         // Only boundary chunks can still have a neighbouring mapping.
         size_t i = chunk * 64;
         const size_t end = i + 64;
         if (i < first || end > first + count) {
-            while (i < end && !(pages[i] & GUEST_MAPPED))
+            while (i < end && !(__atomic_load_n(&pages[i], __ATOMIC_ACQUIRE) & GUEST_MAPPED))
                 ++i;
             if (i != end)
                 continue;
         }
-        page_l2[chunk / 64] &= ~bit;
+        __atomic_fetch_and(&page_l2[chunk / 64], ~bit, __ATOMIC_RELEASE);
     }
 }
 
@@ -30,7 +30,7 @@ static size_t next_mapped_page(size_t index)
 {
     while (index < sizeof(pages)) {
         const size_t chunk = index / 64;
-        const uint64_t remaining = page_l2[chunk / 64] >> (chunk % 64);
+        const uint64_t remaining = __atomic_load_n(&page_l2[chunk / 64], __ATOMIC_ACQUIRE) >> (chunk % 64);
         if (!remaining) {
             index = (chunk / 64 + 1) * 4096;
             continue;
@@ -39,7 +39,7 @@ static size_t next_mapped_page(size_t index)
             index = (chunk + __builtin_ctzll(remaining)) * 64;
             continue;
         }
-        if (!(pages[index] & GUEST_MAPPED)) {
+        if (!(__atomic_load_n(&pages[index], __ATOMIC_ACQUIRE) & GUEST_MAPPED)) {
             ++index;
             continue;
         }

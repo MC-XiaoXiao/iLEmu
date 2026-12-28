@@ -24,7 +24,7 @@ enum class CallResult {
 };
 
 [[nodiscard]] CallResult dispatch(AddressSpace& memory, DarwinVersion version,
-    std::uint32_t operation, std::uint32_t argument);
+    std::uint32_t operation, std::uint32_t argument, bool lane = false);
 
 } // namespace bsd::sandbox
 } // namespace ilemu

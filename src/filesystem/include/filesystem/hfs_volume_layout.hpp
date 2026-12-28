@@ -32,11 +32,16 @@ public:
     [[nodiscard]] static std::optional<std::vector<std::byte>> read_device(
         const VolumeMetadata& volume, std::uint64_t offset, std::size_t size);
     [[nodiscard]] static std::uint64_t device_size(const VolumeMetadata& volume);
-    [[nodiscard]] const VolumeMetadata& for_guest_path(
+    [[nodiscard]] std::optional<VolumeMetadata> for_guest_path(
         std::string_view path) const;
-    [[nodiscard]] const VolumeMetadata& for_host_path(
+    [[nodiscard]] VolumeMetadata volume_for_path(std::string_view path) const
+    {
+        // Construction always installs a root volume.
+        return for_guest_path(path).value();
+    }
+    [[nodiscard]] VolumeMetadata for_host_path(
         const std::filesystem::path& path) const;
-    [[nodiscard]] const VolumeMetadata& for_mounted_device(
+    [[nodiscard]] VolumeMetadata for_mounted_device(
         std::string_view device) const;
     [[nodiscard]] const VolumeMetadata* find_device(std::string_view device) const;
     [[nodiscard]] const VolumeMetadata* find_filesystem(
@@ -52,8 +57,6 @@ public:
     }
     [[nodiscard]] std::span<const VolumeMetadata> volumes() const
     {
-        for (auto& volume : *volumes_)
-            static_cast<void>(for_guest_path(volume.mount_point));
         return *volumes_;
     }
     Quotas quotas;

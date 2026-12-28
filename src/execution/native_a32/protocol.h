@@ -15,6 +15,8 @@
 #define ILEMU_A32_EXCHANGE_FD 6
 /* The slot layout and backing size are versioned together. Older
  * peers must stay on the version-independent stream transport. */
+#define ILEMU_A32_EXCHANGE_V4_ENV "ILEMU_A32_FRAME_EXCHANGE_V4"
+#define ILEMU_A32_MAX_ASYNC_CHANNELS 8U
 #define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V3"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
 /* Only clients accepting both HELLO sizes pass this spawn option. */
@@ -127,6 +129,9 @@ enum {
     ILEMU_A32_SET_KERNEL_VIEW = 36,
     ILEMU_A32_MAP_IMMUTABLE = 37,
     ILEMU_A32_RESET_KEEP_IMMUTABLE = 38,
+    ILEMU_A32_OPEN_ASYNC_CHANNEL = 39,
+    ILEMU_A32_QUIESCE = 40,
+    ILEMU_A32_INTERRUPT_CHANNEL = 41,
 };
 
 enum {
@@ -223,6 +228,10 @@ typedef struct {
     uint32_t status;
 } IlemuA32Header;
 
+typedef struct { uint32_t channel; } IlemuA32OpenAsyncChannelRequest;
+typedef struct { uint32_t tid; } IlemuA32OpenAsyncChannelReply;
+typedef struct { uint32_t channel; } IlemuA32InterruptChannelRequest;
+
 typedef struct {
     uint32_t page_size;
     uint32_t capabilities;
@@ -245,6 +254,7 @@ enum {
     ILEMU_A32_EXT_COMPACT_CALLS = 1024,
     ILEMU_A32_EXT_REPLY_FUTEX = 2048U,
     ILEMU_A32_EXT_KEEP_IMMUTABLE = 4096U,
+    ILEMU_A32_EXT_ASYNC_CHANNELS = 8192U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.

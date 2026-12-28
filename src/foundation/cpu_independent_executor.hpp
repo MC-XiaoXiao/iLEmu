@@ -3,6 +3,7 @@
 #include "execution/factory.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/execution_memory.hpp"
+#include <atomic>
 #include <mutex>
 
 namespace ilemu {
@@ -36,6 +37,7 @@ private:
     ExecutionMemory::WriteObserver backend_write_observer_;
     execution::ExecutorFactory factory_;
     std::unique_ptr<execution::Executor> executor_;
+    std::atomic_bool has_code_cache_ { false };
     std::size_t cache_bytes_;
     // SVC/debug callbacks can clear caches at an already returned native
     // boundary.

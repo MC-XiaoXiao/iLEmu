@@ -10,6 +10,8 @@
 #include <string>
 #include <cstdint>
 #include <span>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 namespace ilemu::execution {
@@ -57,11 +59,28 @@ struct NativeTurnTiming {
     std::size_t mirrors {};
 };
 
+struct NativeInterrupt {
+    std::mutex mutex;
+    void (*callback)(void*) noexcept = nullptr;
+    void* context = nullptr;
+
+    void interrupt() noexcept
+    {
+        std::lock_guard lock(mutex);
+        if (callback)
+            callback(context);
+    }
+};
+
 struct NativeDispatch {
+    bool same_vm = false;
+    bool direct_owner = false;
+    std::shared_ptr<NativeInterrupt> interrupt_callback;
     // Slot numbers are local to one address space. Scheduling order and
     // the number of virtual CPUs never select the host thread.
     static constexpr unsigned capacity = 576;
     static constexpr std::chrono::milliseconds max_watchdog { 12 };
+    bool wide_placement = false;
     bool background = false;
     std::uint32_t slot = 0;
     std::span<NativePeer> peers {};

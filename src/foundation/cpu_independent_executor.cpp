@@ -96,6 +96,7 @@ void IndependentCpuExecutor::ensure_executor()
         auto executor = factory_(cache_bytes_);
         if (!executor)
             throw std::runtime_error("executor factory returned no backend");
+        has_code_cache_.store(executor->has_code_cache(), std::memory_order_release);
         executor_ = std::move(executor);
     }
 }
@@ -107,6 +108,8 @@ void IndependentCpuExecutor::prepare(const std::function<bool()>& cancelled)
 }
 void IndependentCpuExecutor::clear_cache()
 {
+    if (!has_code_cache_.load(std::memory_order_acquire))
+        return;
     const std::lock_guard lock { mutex_ };
     if (executor_)
         executor_->clear_cache();
@@ -114,13 +117,16 @@ void IndependentCpuExecutor::clear_cache()
 void IndependentCpuExecutor::release_code_cache()
 {
     const std::lock_guard lock { mutex_ };
+    has_code_cache_.store(false, std::memory_order_release);
     executor_.reset();
 }
 void IndependentCpuExecutor::invalidate_cache_range(
     std::uint32_t address, std::size_t size)
 {
+    if (size == 0 || !has_code_cache_.load(std::memory_order_acquire))
+        return;
     const std::lock_guard lock { mutex_ };
-    if (executor_ && size != 0)
+    if (executor_)
         executor_->invalidate_cache_range(address, size);
 }
 void IndependentCpuExecutor::clear_exclusive_state()
@@ -135,6 +141,7 @@ void IndependentCpuExecutor::set_cache_size(std::size_t bytes)
     if (owner_)
         throw std::logic_error("cannot resize an active executor");
     if (cache_bytes_ != bytes) {
+        has_code_cache_.store(false, std::memory_order_release);
         executor_.reset();
         cache_bytes_ = bytes;
     }
@@ -176,7 +183,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     bool single_step, bool cooperative, std::chrono::nanoseconds host_budget,
     std::uint32_t process_id)
 {
-    const std::lock_guard lock { mutex_ };
+    std::unique_lock lock { mutex_ };
     if (owner_)
         throw std::logic_error("recursive CPU execution is not supported");
     ensure_executor();
@@ -344,9 +351,18 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.svc = run.svc;
             ++result.svc_calls;
             performance_counters().record_svc();
+            struct UnlockGuard {
+                std::unique_lock<std::recursive_mutex>& guard;
+                UnlockGuard(std::unique_lock<std::recursive_mutex>& lock) : guard(lock) { guard.unlock(); }
+                ~UnlockGuard() { guard.lock(); }
+            };
             auto* entry = execution::KernelEntryScope::current();
-            if (allow_offers && entry && entry->view && entry->service &&
-                entry->service(*run.svc)) {
+            bool serviced = false;
+            if (allow_offers && entry && entry->view && entry->service) {
+                const UnlockGuard unlocked { lock };
+                serviced = entry->service(*run.svc);
+            }
+            if (serviced) {
                 ++entry->serviced;
                 result.svc.reset(); // Retired here. Never replay at the join.
             } else {
@@ -358,7 +374,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 }
                 if (allow_offers)
                     cpu.svc_offer_ = &offer;
-                cpu.svc_handler_(cpu, *run.svc);
+                {
+                    const UnlockGuard unlocked { lock };
+                    cpu.svc_handler_(cpu, *run.svc);
+                }
                 cpu.svc_offer_ = nullptr;
             }
             offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;

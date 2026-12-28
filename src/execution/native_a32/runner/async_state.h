@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+struct AsyncState {
+    IlemuA32AsyncChannel *frames;
+    IlemuA32RunRequest request;
+    IlemuA32RunResult result;
+    IlemuKernelView view;
+    uint32_t generation, count;
+    uint32_t dirty[ILEMU_A32_MAX_DIRTY_PAGES];
+};

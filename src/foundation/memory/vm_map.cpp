@@ -82,6 +82,7 @@ void VmMap::map_or(
             regions_.emplace_hint(region, static_cast<std::uint32_t>(cursor),
                 Region { gap_end, permissions, attributes.inheritance,
                     attributes.maximum_permissions });
+            mapped_bytes_ += gap_end - cursor;
             cursor = gap_end;
             continue;
         }
@@ -101,6 +102,7 @@ void VmMap::unmap(std::uint32_t start, std::uint64_t end)
     split_at(end);
     auto region = regions_.lower_bound(start);
     while (region != regions_.end() && region->first < end) {
+        mapped_bytes_ -= region->second.end - region->first;
         region = regions_.erase(region);
     }
 }

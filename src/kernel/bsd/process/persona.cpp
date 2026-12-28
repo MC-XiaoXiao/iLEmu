@@ -67,7 +67,6 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
 {
     const auto& r = cpu.registers();
     const auto operation = r[0], info_address = r[2], id_address = r[3];
-    const std::lock_guard lock { shared_state_->mach_mutex };
     auto& registry = shared_state_->personas;
     const auto error = [&](std::uint32_t value) { bsd_error(cpu, value); };
     const auto copy_info = [&](const PersonaInfo& info) {
@@ -110,12 +109,16 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
         }
         input.name.back() = '\0';
         if (operation == 1U) {
-            const auto allocated = registry.allocate(input);
+            const auto allocated = [&] {
+                std::lock_guard lock { shared_state_->mach_mutex };
+                return registry.allocate(input);
+            }();
             if (allocated.error != 0U) {
                 error(allocated.error);
                 return;
             }
             if (!memory_.write32(id_address, allocated.id)) {
+                std::lock_guard lock { shared_state_->mach_mutex };
                 registry.remove(allocated.id);
                 error(darwin::error::bad_address);
                 return;
@@ -130,7 +133,10 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
                 error(darwin::error::invalid_argument);
                 return;
             }
-            const auto found = registry.find(input);
+            const auto found = [&] {
+                std::lock_guard lock { shared_state_->mach_mutex };
+                return registry.find(input);
+            }();
             for (std::size_t i = 0; i < std::min<std::size_t>(*count, found.size()); ++i) {
                 if (!memory_.write32(id_address + static_cast<std::uint32_t>(i) * 4U, found[i])) {
                     static_cast<void>(memory_.write32(r[4], static_cast<std::uint32_t>(found.size())));
@@ -162,6 +168,7 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
             error(darwin::error::bad_address);
             return;
         }
+        std::unique_lock lock { shared_state_->mach_mutex };
         auto identity = registry.lookup(*id);
         if (operation == 5U) {
             if (process_.effective_uid != 0U && *id != process_.pid) {
@@ -179,6 +186,7 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
                 bsd_success(cpu, 0U);
             return;
         }
+        lock.unlock();
         if (!identity)
             error(darwin::error::no_such_process);
         else if (copy_info(*identity))

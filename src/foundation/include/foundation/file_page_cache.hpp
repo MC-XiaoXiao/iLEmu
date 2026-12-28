@@ -391,6 +391,9 @@ private:
 };
 
 struct GuestPageBacking {
+    // The first export or import fixes the stripe for every future alias.
+    std::atomic<std::uint64_t> shared_group_id {};
+
 private:
     using ByteView = std::span<const std::byte, guest_memory_page_size>;
     // Preserve vector and cache-line alignment for owned storage.

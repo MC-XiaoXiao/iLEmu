@@ -71,14 +71,18 @@ bool AddressSpace::protect(
 unsigned AddressSpace::shared_bucket(const GuestFileBacking* file) noexcept
 {
     if (!file || !file->object_identity)
-        return 63;
+        return 0;
     const auto identity = reinterpret_cast<std::uintptr_t>(file->object_identity.get());
-    return static_cast<unsigned>(((identity >> 4) * 0x9e3779b97f4a7c15ULL) % 63);
+    return static_cast<unsigned>(((identity >> 4) * 0x9e3779b97f4a7c15ULL) >> 58);
 }
 
 unsigned AddressSpace::shared_bucket(const Page& page) noexcept
 {
-    return shared_bucket(page.backing->file_writeback_.get());
+    const auto* file = page.backing->file_writeback_.get();
+    if (file && file->object_identity)
+        return shared_bucket(file);
+    const auto group = page.backing->shared_group_id.load(std::memory_order_relaxed);
+    return static_cast<unsigned>((group * 0x9e3779b97f4a7c15ULL) >> 58);
 }
 
 void AddressSpace::adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept

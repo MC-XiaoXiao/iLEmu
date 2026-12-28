@@ -96,6 +96,7 @@ struct MirrorPage : NativePageState {
     std::optional<std::uint64_t> incoming_generation;
     bool runner_current = false;
     bool dirty = false;
+    bool concurrent_grant = false;
     bool exclusive_store = false;
     std::uint8_t writebacks = 0;
 };

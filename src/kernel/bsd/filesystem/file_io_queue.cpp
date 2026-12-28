@@ -14,11 +14,13 @@ bool FileIoOperation::ready() const
 }
 bool FileIoQueue::admits(std::size_t size) const
 {
+    const std::lock_guard lock { mutex_ };
     return operations_.size() < maximum_operations &&
            size <= maximum_bytes - bytes_;
 }
 void FileIoQueue::push(std::shared_ptr<FileIoOperation> operation)
 {
+    const std::lock_guard lock { mutex_ };
     bytes_ += operation->size;
     operations_.push_back(std::move(operation));
     if (operations_.size() == 1)
@@ -27,6 +29,7 @@ void FileIoQueue::push(std::shared_ptr<FileIoOperation> operation)
 std::shared_ptr<FileIoOperation> FileIoQueue::completed(
     std::uint32_t owner) const
 {
+    const std::lock_guard lock { mutex_ };
     if (operations_.empty())
         return nullptr;
     const auto& operation = operations_.front();
@@ -39,6 +42,7 @@ std::shared_ptr<FileIoOperation> FileIoQueue::completed(
 std::shared_ptr<FileIoOperation> FileIoQueue::admissible(
     std::uint32_t owner) const
 {
+    const std::lock_guard lock { mutex_ };
     if (admissions_.empty())
         return nullptr;
     const auto& waiting = admissions_.front();
@@ -50,6 +54,7 @@ std::shared_ptr<FileIoOperation> FileIoQueue::admissible(
 }
 void FileIoQueue::pop()
 {
+    const std::lock_guard lock { mutex_ };
     bytes_ -= operations_.front()->size;
     operations_.pop_front();
     if (!operations_.empty())
@@ -96,6 +101,7 @@ void FileIoQueue::start()
 }
 void FileIoQueue::start_ready()
 {
+    const std::lock_guard lock { mutex_ };
     if (!operations_.empty() && !operations_.front()->committed &&
         !operations_.front()->request && !operations_.front()->sync_request &&
         !operations_.front()->host_work)
@@ -103,6 +109,7 @@ void FileIoQueue::start_ready()
 }
 void FileIoQueue::repeat_write(FileIoOperation& operation)
 {
+    const std::lock_guard lock { mutex_ };
     const auto offset = operation.request->offset();
     auto bytes = operation.request->take_bytes();
     operation.writeback_revision =
@@ -113,6 +120,7 @@ void FileIoQueue::repeat_write(FileIoOperation& operation)
 }
 void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
 {
+    const std::lock_guard lock { mutex_ };
     const auto found =
         std::find(operations_.begin(), operations_.end(), operation);
     const auto first = found == operations_.begin();
@@ -128,6 +136,7 @@ void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
 }
 void FileIoQueue::abandon(std::uint32_t owner)
 {
+    const std::lock_guard lock { mutex_ };
     for (const auto* list : { &operations_, &admissions_ })
         for (const auto& operation : *list)
             if (operation->owner == owner) {
@@ -139,6 +148,7 @@ void FileIoQueue::abandon(std::uint32_t owner)
 }
 bool FileIoQueue::owns(std::uint32_t owner) const
 {
+    const std::lock_guard lock { mutex_ };
     for (const auto* list : { &operations_, &admissions_ })
         if (std::any_of(
                 list->begin(), list->end(), [owner](const auto& operation) {
