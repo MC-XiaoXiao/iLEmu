@@ -311,7 +311,7 @@ public:
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>
     [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
-        std::size_t processor, Eligible eligible) const
+        std::size_t processor, Eligible eligible, std::size_t queue_limit = SIZE_MAX) const
     {
         if (processor >= processor_run_queues_.size())
             return std::nullopt;
@@ -322,16 +322,29 @@ public:
                     record.info.realtime_deadline, record.enqueue_sequence,
                     record.info.realtime, record.front_continuation, local };
             };
-            for (const auto& key : queue.realtime_order)
+            // A speculative peer search can bound each queue independently.
+            // Normal dispatch still considers every runnable thread.
+            auto remaining = queue_limit;
+            for (const auto& key : queue.realtime_order) {
+                if (!remaining)
+                    return std::nullopt;
+                --remaining;
                 if (eligible(key.thread))
                     return candidate(threads_.at(key.thread));
+            }
             for (auto word = queue.bitmap.size(); word-- > 0;) {
                 for (auto bits = queue.bitmap[word]; bits;) {
                     const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
                     bits &= ~(std::uint32_t { 1 } << bit);
-                    for (const auto& record : queue.queues[word * 32U + bit])
-                        if (!record.realtime_queue_key && eligible(record.id))
+                    for (const auto& record : queue.queues[word * 32U + bit]) {
+                        if (!remaining)
+                            return std::nullopt;
+                        if (record.realtime_queue_key)
+                            continue;
+                        --remaining;
+                        if (eligible(record.id))
                             return candidate(record);
+                    }
                 }
             }
             return std::nullopt;

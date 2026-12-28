@@ -126,7 +126,7 @@ void CompatibilityKernel::begin_mach_receive(
         process_.waiting_for_events = true;
         // With no competing FIFO waiters, attempt the receive before
         // allocating a map node. Publish only a genuinely blocked receive.
-        if (!receive.receive_is_port_set && pending_mach_receives_.empty()) {
+        if (pending_mach_receives_.empty()) {
             if (const auto result = receive_mach_message_locked(receive, false, false)) {
                 registers[0] = result->status;
                 process_.waiting_for_events = false;
@@ -139,15 +139,10 @@ void CompatibilityKernel::begin_mach_receive(
             if (deliver_pending_mach_locked(cpu, false))
                 return;
         }
-        if (!poll)
-            shared_state_->mach_receive_waiters.wait(process_.pid,
-                pending_mach_receives_.at(cpu.processor_id()));
-    }
-    if (poll) {
-        pending_mach_receives_.erase(cpu.processor_id());
-        process_.waiting_for_events = false;
-        registers[0] = darwin::mach_message::receive_timed_out;
-        return;
+        // With an expired deadline receive_mach_message_locked always
+        // returns either the message or a terminal error under this lock.
+        shared_state_->mach_receive_waiters.wait(process_.pid,
+            pending_mach_receives_.at(cpu.processor_id()));
     }
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }

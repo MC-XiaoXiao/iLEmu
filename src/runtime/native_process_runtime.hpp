@@ -162,6 +162,9 @@ public:
         // Siblings borrow one lease, independent VMs need one channel each.
         const auto limit = siblings ? maximum_guest_threads :
             std::min(host_concurrency_, std::size_t { execution::NativeDispatch::capacity });
+        // A peer is optional. Do not rescan the entire shared run queue
+        // for every processor when only a few lanes can make progress.
+        const auto peer_search_limit = 2 * std::min(host_concurrency_, width);
         auto processor = leader;
         std::size_t missed = 0;
         while (batch.size() < limit && missed < width && scheduler.runnable_count()) {
@@ -181,7 +184,7 @@ public:
                         std::ranges::none_of(batch, [&](const auto& slice) {
                             return runtimes_by_pid.find(slice.thread.process)->memory == other->memory;
                         });
-                });
+                }, peer_search_limit);
             if (!peer)
                 continue;
             if (!siblings && coordinator.ensure_channels(batch.size() + 1) <= batch.size())
