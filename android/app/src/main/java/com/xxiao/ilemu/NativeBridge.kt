@@ -62,9 +62,11 @@ internal object NativeBridge {
 
     external fun notifyKeyInput()
     external fun observePanel(enabled: Boolean)
+    external fun setSurfaceAvailable(available: Boolean)
     external fun submitAndroidTouchBatch(sdlActivity: Class<*>, samples: IntArray,
         times: LongArray, count: Int)
     external fun isRunning(): Boolean
+    external fun installApplication(stagingDirectory: String): Int
     private val nativeCacheKey: SecretKey by lazy {
         val alias = "ilemu.native-cache.hmac.v1"
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

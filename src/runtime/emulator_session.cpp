@@ -29,6 +29,7 @@
 #include "process.hpp"
 #include "jit_lifecycle.hpp"
 #include "resource_policy.hpp"
+#include "runtime/application_installation.hpp"
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/physical_input.hpp"
 #include "runtime/live_touch_scheduler.hpp"
@@ -3769,6 +3770,10 @@ void EmulatorSession::run()
                 commands.push_back(std::move(command));
             for (const auto& command : commands) {
                 switch (command.kind) {
+                case LiveControlCommandKind::InstallApplication:
+                    install_session_application(command.installation, rootfs,
+                        darwin_version, guest_architecture, runtimes, output);
+                    break;
                 case LiveControlCommandKind::Text:
                     note_interactive_host_activity();
                     output.marker(initial_runtime->kernel->enqueue_text_input(

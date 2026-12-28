@@ -51,6 +51,14 @@
 namespace ilemu {
 namespace {
 
+#if defined(__ANDROID__)
+    // SDLActivity has one SDLSurface. The document picker may replace its
+    // ANativeWindow without changing the size of the SDL window.
+    std::mutex android_surface_mutex;
+    std::atomic<std::uint64_t> android_surface { };
+    std::uint64_t next_android_surface { };
+#endif
+
 #if defined(ILEMU_HAS_SDL2)
     // sdl2-compat defaults to emulating X11's non-DPI-aware behavior on
     // Wayland. Opt into logical window coordinates backed by the compositor's
@@ -182,6 +190,13 @@ struct SdlDisplay::Impl {
     SDL_Window* window { };
 #if defined(__ANDROID__)
     android_touch_timing::EventWatch android_touch_watch;
+    std::uint64_t presentation_surface { android_surface.load() };
+
+    bool surface_detached() const
+    {
+        const auto current = android_surface.load();
+        return !current || current != presentation_surface;
+    }
 #endif
     SDL_Renderer* renderer { };
     SDL_Texture* texture { };
@@ -897,6 +912,10 @@ struct SdlDisplay::Impl {
 #if defined(ILEMU_HAS_SDL2)
     bool present_cpu_frame(DisplayFrame& frame)
     {
+#if defined(__ANDROID__)
+        if (!android_surface.load())
+            return true; // Preserve the frame in the redraw cache.
+#endif
         auto& performance = performance_counters();
         const auto telemetry_enabled = performance.enabled();
         if (frame.host_surface) {
@@ -1105,6 +1124,10 @@ struct SdlDisplay::Impl {
             std::chrono::steady_clock::now() + presentation_flush_timeout;
         auto& performance = performance_counters();
         while (true) {
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+            if (surface_detached())
+                return HostGraphicsDevice::PresentResult::Skipped;
+#endif
             performance.record_native_present_attempt();
             const auto started = std::chrono::steady_clock::now();
             auto* panel = dynamic_cast<PanelPresenter*>(graphics.get());
@@ -1113,6 +1136,10 @@ struct SdlDisplay::Impl {
                             frame.orientation, frame.backlight_level,
                             submitted_at)
                       : graphics->present(scanout, frame.nominal_period);
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+            if (surface_detached())
+                return HostGraphicsDevice::PresentResult::Skipped;
+#endif
             if (result != HostGraphicsDevice::PresentResult::Skipped)
                 return result;
             performance.record_native_present_skipped();
@@ -1340,7 +1367,11 @@ struct SdlDisplay::Impl {
 #endif
                 if (result != HostGraphicsDevice::PresentResult::Failed) {
                     release_frame_surface_in_use_locked(frame);
-                    if (result == HostGraphicsDevice::PresentResult::Queued)
+                    if (result == HostGraphicsDevice::PresentResult::Queued
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+                        || surface_detached()
+#endif
+                    )
                         set_last_presented_frame_locked(frame);
                     if (queued_frame_count != 0) {
                         --queued_frame_count;
@@ -1524,6 +1555,21 @@ SdlDisplay::~SdlDisplay()
 #endif
 }
 
+#if defined(__ANDROID__)
+void SdlDisplay::set_android_surface_available(bool available)
+{
+    {
+        std::lock_guard lock { android_surface_mutex };
+        android_surface.store(available ? ++next_android_surface : 0);
+    }
+    if (available && SDL_WasInit(SDL_INIT_EVENTS)) {
+        SDL_Event wake { };
+        wake.type = SDL_USEREVENT;
+        SDL_PushEvent(&wake);
+    }
+}
+#endif
+
 std::optional<VulkanPresenterConfiguration>
 SdlDisplay::vulkan_presenter_configuration() const
 {
@@ -1549,6 +1595,13 @@ SdlDisplay::vulkan_presenter_configuration() const
     auto* implementation = impl_.get();
     configuration.create_surface = [implementation](std::uintptr_t instance) {
         std::lock_guard callback_lock { implementation->sdl_mutex };
+#if defined(__ANDROID__)
+        // SDL_Vulkan_CreateSurface passes SDL's native window directly to
+        // the driver. Serialize that access with SurfaceHolder teardown.
+        std::lock_guard surface_lock { android_surface_mutex };
+        if (!android_surface.load())
+            return std::uintptr_t { };
+#endif
         VkSurfaceKHR surface { };
         if (SDL_Vulkan_CreateSurface(implementation->window,
                 reinterpret_cast<VkInstance>(instance), &surface) != SDL_TRUE) {
@@ -1856,14 +1909,28 @@ bool SdlDisplay::poll_events()
     }
     if (!input_running)
         impl_->presentation_available.notify_all();
-    const auto redraw_requested = impl_->input.take_redraw_request();
-    const auto surface_change_requested =
+    auto redraw_requested = impl_->input.take_redraw_request();
+    auto surface_change_requested =
         impl_->input.take_surface_change_request();
+#if defined(__ANDROID__)
+    const auto surface = android_surface.load();
+    const bool restored = surface && surface != impl_->presentation_surface;
+    redraw_requested |= restored;
+    surface_change_requested = surface && (surface_change_requested || restored);
+#endif
     if (surface_change_requested && impl_->presentation_thread.joinable()) {
         impl_->stop_native_presenter();
         static_cast<void>(impl_->host_graphics->refresh_presentation_surface());
+#if defined(__ANDROID__)
+        impl_->presentation_surface = surface;
+#endif
         impl_->start_native_presenter();
     }
+#if defined(__ANDROID__)
+    else if (restored && !impl_->presentation_thread.joinable()) {
+        impl_->presentation_surface = surface;
+    }
+#endif
     std::optional<QueuedFrame> frame;
     bool native_failed { };
     bool repainting { };

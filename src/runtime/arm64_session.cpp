@@ -43,6 +43,7 @@
 #include "mach/xnu_scheduler.hpp"
 #include "network/host_socket_events.hpp"
 #include "process.hpp"
+#include "runtime/application_installation.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/live_touch_scheduler.hpp"
@@ -967,6 +968,11 @@ namespace {
     void Arm64Session::control_command(const LiveControlCommand& command)
     {
         switch (command.kind) {
+        case LiveControlCommandKind::InstallApplication:
+            if (command.installation)
+                command.installation->result.set_value(
+                    ApplicationInstallStatus::Unsupported);
+            break;
         case LiveControlCommandKind::Touch:
             deliver_input(command.touch);
             break;

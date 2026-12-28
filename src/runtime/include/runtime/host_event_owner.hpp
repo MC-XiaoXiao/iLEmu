@@ -485,6 +485,20 @@ public:
         state_->physical_input.publish();
         state_->wake_owner();
     }
+    // Unlike text commands, requests with a reply cannot travel over the FIFO.
+    bool post_control(LiveControlCommand command)
+    {
+        {
+            std::lock_guard lock { state_->mutex };
+            if (state_->done || state_->stopping.load() ||
+                state_->commands.size() >= max_queued_commands)
+                return false;
+            state_->commands.push_back(std::move(command));
+        }
+        state_->physical_input.publish();
+        state_->wake_guest(true);
+        return true;
+    }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)
     {
         return std::make_unique<Display>(state_, std::move(real));

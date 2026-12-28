@@ -16,6 +16,7 @@ add_library(ilemu_runtime STATIC
     guest_host_continuation.cpp
     realtime_pacer.cpp
     resource_policy.cpp
+    session_application.cpp
     session_catalog.cpp
     session_device_state.cpp
     session_diagnostics.cpp

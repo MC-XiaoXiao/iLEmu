@@ -1662,6 +1662,28 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
             "/QuartzCore.framework/QuartzCore",
             std::string { ca_transaction_flush });
     }
+    if (guest_path == "/System/Library/CoreServices/SpringBoard.app/SpringBoard") {
+        const auto version = shared_state_->darwin_version;
+        if (version == DarwinGeneration::Ios7) {
+            for (const auto name : { "_objc_getClass", "_sel_registerName", "_objc_msgSend" })
+                userland_hle_.register_guest_function("/libobjc.A.dylib", name);
+        }
+        if (version == DarwinGeneration::Ios5 || version == DarwinGeneration::Ios6) {
+            userland_hle_.register_guest_function(
+                "/CoreFoundation", "_CFURLCreateFromFileSystemRepresentation");
+            userland_hle_.register_guest_function("/CoreFoundation", "_CFRelease");
+            userland_hle_.register_guest_function("/MobileCoreServices", "_LSRegisterURL");
+        }
+        if (version < DarwinGeneration::Ios6) {
+            for (const auto library : { "/libSystem.B.dylib", "/libnotify.dylib",
+                     "/libsystem_notify.dylib" })
+                userland_hle_.register_guest_function(library, "_notify_post");
+            userland_hle_.register_guest_function(
+                "/MobileInstallation", "__MobileInstallationRebuildMap");
+            for (const auto name : { "_kCFBooleanTrue", "_kCFBooleanFalse" })
+                userland_hle_.register_guest_data_symbol("/CoreFoundation", name);
+        }
+    }
     process_image_ = guest_path;
     auto name = std::filesystem::path { guest_path }.filename().string();
     if (name.empty())

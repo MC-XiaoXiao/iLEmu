@@ -2,7 +2,7 @@
 #include "device_state/legacy_application_containers.hpp"
 
 #if defined(ILEMU_HAS_LIBPLIST)
-#include "foundation/application_path.hpp"
+#include "application_storage.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 
 #include <cerrno>
@@ -24,51 +24,56 @@
 
 namespace ilemu {
 #if defined(ILEMU_HAS_LIBPLIST)
-namespace {
-    constexpr char installation_cache[] = "com.apple.mobile.installation.plist";
+namespace application_storage {
     constexpr char invalidation_pending[] =
         ".ilemu-launch-services-invalidation";
-    constexpr std::string_view applications_prefix {
-        "/var/mobile/Applications/"
-    };
-    constexpr std::string_view private_prefix { "/private" };
-    constexpr int directory_flags =
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
-    struct Descriptor {
-        explicit Descriptor(int fd)
-            : value { fd }
-        {
-        }
-        ~Descriptor()
-        {
-            if (value >= 0)
-                ::close(value);
-        }
-        Descriptor(const Descriptor&) = delete;
-        Descriptor& operator=(const Descriptor&) = delete;
-        const int value;
-    };
-
-    [[noreturn]] void fail(const char* operation)
+    Descriptor open_var(const std::filesystem::path& rootfs)
     {
-        throw std::system_error(errno, std::generic_category(), operation);
+        const auto var_path =
+            RootfsPathResolver { rootfs }.resolve("/var").lexically_relative(
+                rootfs);
+        if (var_path != "private/var" && var_path != "var")
+            return Descriptor { -1 };
+        const Descriptor root { ::open(
+            rootfs.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        const Descriptor private_dir { var_path == "private/var"
+                                           ? ::openat(root.value, "private",
+                                                 directory_flags)
+                                           : -1 };
+        const auto var_parent =
+            var_path == "private/var" ? private_dir.value : root.value;
+        return Descriptor { ::openat(var_parent, "var", directory_flags) };
     }
 
-    std::string_view plist_string(plist_t node)
+    Plist read_dictionary(int fd, struct stat& info, plist_format_t& format)
     {
-        std::uint64_t size { };
-        const auto* value = plist_get_string_ptr(node, &size);
-        return value
-                   ? std::string_view { value, static_cast<std::size_t>(size) }
-                   : std::string_view { };
-    }
-
-    std::string_view without_private_prefix(std::string_view path)
-    {
-        if (path.starts_with("/private/"))
-            path.remove_prefix(private_prefix.size());
-        return path;
+        if (fd < 0 || ::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_size <= 0 ||
+            static_cast<std::uintmax_t>(info.st_size) >
+                std::numeric_limits<std::uint32_t>::max()) {
+            return { nullptr, plist_free };
+        }
+        std::string bytes(static_cast<std::size_t>(info.st_size), '\0');
+        for (std::size_t offset = 0; offset < bytes.size();) {
+            const auto received =
+                ::read(fd, bytes.data() + offset, bytes.size() - offset);
+            if (received < 0 && errno == EINTR)
+                continue;
+            if (received <= 0)
+                return { nullptr, plist_free };
+            offset += static_cast<std::size_t>(received);
+        }
+        plist_t parsed = nullptr;
+        const auto result = plist_from_memory(bytes.data(),
+            static_cast<std::uint32_t>(bytes.size()), &parsed, &format);
+        Plist document { parsed, plist_free };
+        if (result != PLIST_ERR_SUCCESS || !document ||
+            plist_get_node_type(parsed) != PLIST_DICT ||
+            (format != PLIST_FORMAT_BINARY && format != PLIST_FORMAT_XML)) {
+            return { nullptr, plist_free };
+        }
+        return document;
     }
 
     bool ensure_mobile_directory(int parent, const char* name)
@@ -104,6 +109,35 @@ namespace {
         if (::fstatat(parent, name, &mode, AT_SYMLINK_NOFOLLOW) == 0)
             return S_ISDIR(mode.st_mode);
         return errno == ENOENT;
+    }
+
+    bool prepare_home(int data)
+    {
+        const Descriptor existing_library { ::openat(
+            data, "Library", directory_flags) };
+        if ((existing_library.value < 0 && errno != ENOENT) ||
+            (existing_library.value >= 0 &&
+                (!directory_or_missing(existing_library.value, "Caches") ||
+                    !directory_or_missing(
+                        existing_library.value, "Preferences"))) ||
+            !directory_or_missing(data, "Documents") ||
+            !directory_or_missing(data, "tmp")) {
+            return false;
+        }
+        // Repair empty directory slots without replacing any guest content.
+        if (!ensure_mobile_directory(data, "Documents") ||
+            !ensure_mobile_directory(data, "Library") ||
+            !ensure_mobile_directory(data, "tmp")) {
+            return false;
+        }
+        const Descriptor library { ::openat(data, "Library", directory_flags) };
+        if (library.value < 0 ||
+            !ensure_mobile_directory(library.value, "Caches") ||
+            !ensure_mobile_directory(library.value, "Preferences")) {
+            return false;
+        }
+
+        return true;
     }
 
     bool prepare_record(int applications, plist_t record)
@@ -151,30 +185,8 @@ namespace {
             !S_ISREG(manifest.st_mode)) {
             return false;
         }
-        const Descriptor existing_library { ::openat(
-            data.value, "Library", directory_flags) };
-        if ((existing_library.value < 0 && errno != ENOENT) ||
-            (existing_library.value >= 0 &&
-                (!directory_or_missing(existing_library.value, "Caches") ||
-                    !directory_or_missing(
-                        existing_library.value, "Preferences"))) ||
-            !directory_or_missing(data.value, "Documents") ||
-            !directory_or_missing(data.value, "tmp")) {
+        if (!prepare_home(data.value))
             return false;
-        }
-        // Repair empty directory slots without replacing any guest content.
-        if (!ensure_mobile_directory(data.value, "Documents") ||
-            !ensure_mobile_directory(data.value, "Library") ||
-            !ensure_mobile_directory(data.value, "tmp")) {
-            return false;
-        }
-        const Descriptor library { ::openat(
-            data.value, "Library", directory_flags) };
-        if (library.value < 0 ||
-            !ensure_mobile_directory(library.value, "Caches") ||
-            !ensure_mobile_directory(library.value, "Preferences")) {
-            return false;
-        }
 
         const std::string home { container ? existing_home
                                            : expected_container };
@@ -290,8 +302,7 @@ namespace {
             fail("clear LaunchServices cache marker");
     }
 
-    bool publish_cache(int caches, int input, const struct stat& original,
-        plist_t root, plist_format_t format)
+    void write_dictionary(int fd, plist_t root, plist_format_t format)
     {
         char* serialized = nullptr;
         std::uint32_t size { };
@@ -301,8 +312,22 @@ namespace {
         const std::unique_ptr<char, decltype(&std::free)> bytes { serialized,
             std::free };
         if (result != PLIST_ERR_SUCCESS || !bytes || size == 0U)
-            throw std::runtime_error { "serialize MobileInstallation cache" };
+            throw std::runtime_error { "serialize application property list" };
 
+        for (std::size_t offset = 0; offset < size;) {
+            const auto written =
+                ::write(fd, bytes.get() + offset, size - offset);
+            if (written < 0 && errno == EINTR)
+                continue;
+            if (written <= 0)
+                fail("write application property list");
+            offset += static_cast<std::size_t>(written);
+        }
+    }
+
+    bool publish_cache(int caches, int input, const struct stat& original,
+        plist_t root, plist_format_t format)
+    {
         auto path = "/proc/self/fd/" + std::to_string(caches) +
                     "/.ilemu-installation-XXXXXX";
         const Descriptor output { ::mkstemp(path.data()) };
@@ -313,15 +338,7 @@ namespace {
             const char* name;
             ~TemporaryCache() { ::unlinkat(directory, name, 0); }
         } temporary { caches, path.c_str() + path.rfind('/') + 1U };
-        for (std::size_t offset = 0; offset < size;) {
-            const auto written =
-                ::write(output.value, bytes.get() + offset, size - offset);
-            if (written < 0 && errno == EINTR)
-                continue;
-            if (written <= 0)
-                fail("write MobileInstallation cache");
-            offset += static_cast<std::size_t>(written);
-        }
+        write_dictionary(output.value, root, format);
         copy_guest_attributes(input, output.value);
         if (::fchmod(output.value, original.st_mode & 0777U) != 0 ||
             ::fsync(output.value) != 0)
@@ -340,7 +357,7 @@ namespace {
             fail("publish MobileInstallation cache");
         return true;
     }
-} // namespace
+} // namespace application_storage
 #endif
 
 void prepare_legacy_application_containers(
@@ -350,20 +367,8 @@ void prepare_legacy_application_containers(
     if (version < DarwinGeneration::IphoneOs2 ||
         version >= DarwinGeneration::Ios8)
         return;
-    const auto var_path =
-        RootfsPathResolver { rootfs }.resolve("/var").lexically_relative(
-            rootfs);
-    if (var_path != "private/var" && var_path != "var")
-        return;
-    const Descriptor root { ::open(
-        rootfs.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
-    const Descriptor private_dir { var_path == "private/var"
-                                       ? ::openat(root.value, "private",
-                                             directory_flags)
-                                       : -1 };
-    const auto var_parent =
-        var_path == "private/var" ? private_dir.value : root.value;
-    const Descriptor var { ::openat(var_parent, "var", directory_flags) };
+    using namespace application_storage;
+    const auto var = open_var(rootfs);
     const Descriptor mobile { ::openat(var.value, "mobile", directory_flags) };
     const Descriptor applications { ::openat(
         mobile.value, "Applications", directory_flags) };
@@ -376,32 +381,11 @@ void prepare_legacy_application_containers(
     const Descriptor file { ::openat(caches.value, installation_cache,
         O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) };
     struct stat info { };
-    if (file.value < 0 || ::fstat(file.value, &info) != 0 ||
-        !S_ISREG(info.st_mode) || info.st_size <= 0 ||
-        static_cast<std::uintmax_t>(info.st_size) >
-            std::numeric_limits<std::uint32_t>::max()) {
+    plist_format_t format { };
+    const auto document = read_dictionary(file.value, info, format);
+    if (!document)
         return;
-    }
-    std::string bytes(static_cast<std::size_t>(info.st_size), '\0');
-    for (std::size_t offset = 0; offset < bytes.size();) {
-        const auto received =
-            ::read(file.value, bytes.data() + offset, bytes.size() - offset);
-        if (received < 0 && errno == EINTR)
-            continue;
-        if (received <= 0)
-            return;
-        offset += static_cast<std::size_t>(received);
-    }
-    plist_t parsed = nullptr;
-    plist_format_t format = PLIST_FORMAT_NONE;
-    const auto result = plist_from_memory(bytes.data(),
-        static_cast<std::uint32_t>(bytes.size()), &parsed, &format);
-    const std::unique_ptr<void, decltype(&plist_free)> document { parsed,
-        plist_free };
-    if (result != PLIST_ERR_SUCCESS || !document ||
-        (format != PLIST_FORMAT_BINARY && format != PLIST_FORMAT_XML)) {
-        return;
-    }
+    const auto parsed = document.get();
     const auto user = plist_dict_get_item(parsed, "User");
     if (!user || plist_get_node_type(user) != PLIST_DICT)
         return;

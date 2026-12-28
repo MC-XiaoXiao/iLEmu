@@ -11,8 +11,9 @@
 namespace ilemu {
 
 class HostEventOwner;
+struct LiveControlCommand;
 
-void set_android_control_wake(std::function<void()> wake);
+bool post_android_control(LiveControlCommand command);
 void notify_android_control_input();
 
 class AndroidHost final : public SessionHost {

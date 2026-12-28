@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "foundation/touch_input.hpp"
 
 namespace ilemu {
+
+struct ApplicationInstallRequest;
 
 enum class LiveControlCommandKind {
     Text,
@@ -32,6 +35,7 @@ enum class LiveControlCommandKind {
     VolumeDown,
     RingerRing,
     RingerSilent,
+    InstallApplication,
     Snapshot,
     SnapshotSequence,
     PerfBegin,
@@ -64,6 +68,7 @@ struct LiveControlCommand {
     std::chrono::milliseconds snapshot_interval { };
     std::size_t snapshot_count { };
     std::string message;
+    std::shared_ptr<ApplicationInstallRequest> installation;
 };
 
 class ControlChannel {

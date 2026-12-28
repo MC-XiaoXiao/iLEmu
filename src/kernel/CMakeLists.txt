@@ -41,6 +41,7 @@ target_link_libraries(ilemu_syscall_routes PUBLIC iLEmu::device_state)
 
 add_library(ilemu_kernel STATIC
     kernel.cpp
+    application_installation.cpp
     commpage.cpp
     graphics/device_configuration.cpp
     iokit_method_hle.cpp

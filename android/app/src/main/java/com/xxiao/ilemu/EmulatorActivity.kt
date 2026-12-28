@@ -2,7 +2,9 @@ package com.xxiao.ilemu
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -23,6 +25,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -40,6 +43,11 @@ import com.xxiao.ilemu.containers.ContainerTasks
 import com.xxiao.ilemu.ui.DeviceChassis
 import com.xxiao.ilemu.ui.PhoneFrame
 import com.xxiao.ilemu.ui.ScreenUi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
 import java.io.File
@@ -47,6 +55,10 @@ import java.net.Inet4Address
 
 /** SDL remains the display/input host; Android chrome only sends public control commands. */
 class EmulatorActivity : SDLActivity() {
+    private companion object {
+        const val PICK_IPA = 101
+    }
+
     private var hostCamera: HostCamera? = null
     private var hostSensors: HostSensors? = null
     private var frame: PhoneFrame? = null
@@ -56,6 +68,9 @@ class EmulatorActivity : SDLActivity() {
     private var stopDialog: AlertDialog? = null
     private var logDialog: AlertDialog? = null
     private var sheetDialog: BottomSheetDialog? = null
+    private var installDialog: AlertDialog? = null
+    private var pickingIpa = false
+    private val installScope = CoroutineScope(Dispatchers.Main.immediate)
     private var modeMenuItem: MenuItem? = null
     private var borderlessBar: LinearLayout? = null
     private var borderlessRingerBtn: MaterialButton? = null
@@ -63,6 +78,7 @@ class EmulatorActivity : SDLActivity() {
     private val heldVolumeKeys = mutableSetOf<String>()
     private var edgeToEdgeConfigured = false
     private val containerId get() = intent.getStringExtra("containerId")
+    private val booting get() = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
     private val density get() = resources.displayMetrics.density
     private val stageColor = 0xff12151a.toInt()
     private val barColor = 0xff1a1e25.toInt()
@@ -122,18 +138,6 @@ class EmulatorActivity : SDLActivity() {
         edgeToEdgeConfigured = true
         applyEdgeToEdge()
         val settings = AppSettings(this)
-        val booting = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
-        if (booting && settings.useHostCamera) {
-            hostCamera = HostCamera(this).also { it.start() }
-        }
-        if (booting) hostSensors = HostSensors(this) {
-            // Replace SDLSurface's accelerometer-driven orientation polling.
-            val orientation = SDLActivity.getCurrentOrientation()
-            if (orientation != mCurrentOrientation) {
-                mCurrentOrientation = orientation
-                SDLActivity.onNativeOrientationChanged(orientation)
-            }
-        }.also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         val keepAwake = settings.keepAwake
@@ -413,6 +417,10 @@ class EmulatorActivity : SDLActivity() {
             bottomMargin = dp(8)
         })
 
+        if (booting) ui.settingsRow(container, getString(R.string.emulator_install_ipa)).root.setOnClickListener {
+            sheet.dismiss()
+            pickIpa()
+        }
         ui.settingsRow(container, getString(R.string.emulator_view_logs)).root.setOnClickListener {
             sheet.dismiss()
             showLog()
@@ -430,6 +438,66 @@ class EmulatorActivity : SDLActivity() {
         sheet.setOnDismissListener { sheetDialog = null }
         sheetDialog = sheet
         sheet.show()
+    }
+
+    @Suppress("DEPRECATION") // SDLActivity extends the platform Activity.
+    private fun pickIpa() {
+        if (pickingIpa || installDialog != null) return
+        if (!NativeBridge.isRunning()) {
+            Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Providers disagree on the MIME type of .ipa (ZIP, octet-stream or unknown).
+            type = "*/*"
+        }
+        pickingIpa = true
+        try {
+            startActivityForResult(picker, PICK_IPA)
+        } catch (_: ActivityNotFoundException) {
+            pickingIpa = false
+            Toast.makeText(this, R.string.ipa_picker_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("SDLActivity uses the platform activity result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_IPA || !pickingIpa) return
+        pickingIpa = false
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK || isFinishing || isDestroyed || !NativeBridge.isRunning()) return
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            setPadding(dp(24), dp(12), dp(24), dp(16))
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.ipa_installing)
+            .setView(progress)
+            .setCancelable(false)
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        installDialog = dialog
+        val job = installScope.launch {
+            try {
+                val message = IpaInstaller.install(applicationContext, uri) {
+                    // Only extraction is cancellable. Publishing must finish or roll back.
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                    dialog.setTitle(R.string.ipa_registering)
+                }
+                Toast.makeText(this@EmulatorActivity, message, Toast.LENGTH_LONG).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Toast.makeText(this@EmulatorActivity,
+                    getString(R.string.ipa_install_failed, error.message), Toast.LENGTH_LONG).show()
+            } finally {
+                dialog.dismiss()
+                installDialog = null
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { job.cancel() }
     }
 
     private fun showLog() {
@@ -578,9 +646,18 @@ class EmulatorActivity : SDLActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (mBrokenLibraries || !booting) return
+        if (AppSettings(this).useHostCamera) hostCamera = HostCamera(this).also { it.start() }
+        hostSensors = HostSensors(this) {
+            // Replace SDLSurface's accelerometer-driven orientation polling.
+            val orientation = SDLActivity.getCurrentOrientation()
+            if (orientation != mCurrentOrientation) {
+                mCurrentOrientation = orientation
+                SDLActivity.onNativeOrientationChanged(orientation)
+            }
+        }.also { it.start() }
         val args = intent.getStringArrayExtra("arguments").orEmpty()
-        if (mBrokenLibraries || args.firstOrNull() != "boot" ||
-            SessionExecutor.fromArguments(args) != SessionExecutor.NATIVE_A32) return
+        if (SessionExecutor.fromArguments(args) != SessionExecutor.NATIVE_A32) return
         val manager = getSystemService(DisplayManager::class.java) ?: return
         panelManager = manager
         manager.registerDisplayListener(panelListener, null)
@@ -589,7 +666,8 @@ class EmulatorActivity : SDLActivity() {
 
     override fun onPause() {
         releaseAllControls()
-        if (!mBrokenLibraries) sendCommand("quit")
+        // The document picker temporarily covers our SDL surface. Keep this boot alive.
+        if (!mBrokenLibraries && !pickingIpa) sendCommand("quit")
         hostCamera?.stop()
         hostCamera = null
         panelManager?.let {
@@ -599,6 +677,7 @@ class EmulatorActivity : SDLActivity() {
             NativeBridge.observePanel(false)
         }
         hostSensors?.stop()
+        hostSensors = null
         super.onPause()
     }
 
@@ -642,6 +721,9 @@ class EmulatorActivity : SDLActivity() {
     }
 
     override fun onDestroy() {
+        installScope.cancel()
+        installDialog?.dismiss()
+        if (pickingIpa && !mBrokenLibraries) sendCommand("quit")
         logDialog?.dismiss()
         sheetDialog?.dismiss()
         hostCamera?.stop()

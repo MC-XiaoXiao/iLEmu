@@ -85,6 +85,7 @@ namespace ilemu {
 
 namespace execution { struct KernelEntry; }
 class MachOImage;
+struct InstalledApplication;
 struct KeventValue;
 class WorkqueueQosProbe;
 
@@ -605,6 +606,9 @@ public:
     graphics_input_receiver_process_id() const;
     void set_ringer_switch_active(bool active);
     void toggle_ringer_switch();
+    [[nodiscard]] bool can_register_application() const;
+    [[nodiscard]] bool register_installed_application(
+        const InstalledApplication& app, std::function<void(bool)> completion);
     [[nodiscard]] bool display_powered_on() const;
     [[nodiscard]] std::uint8_t display_backlight_level() const;
     [[nodiscard]] std::vector<std::byte> take_baseband_output();
