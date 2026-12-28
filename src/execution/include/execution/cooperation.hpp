@@ -10,10 +10,13 @@ namespace ilemu::execution {
 // existing cooperative checkpoints, without touching mutable Guest state.
 class GuestCooperationSignal {
 public:
-    void notify() noexcept { generation_.fetch_add(1, std::memory_order_release); }
-    [[nodiscard]] std::uint64_t generation() const noexcept
+    void notify(std::memory_order order = std::memory_order_release) noexcept
     {
-        return generation_.load(std::memory_order_acquire);
+        generation_.fetch_add(1, order);
+    }
+    [[nodiscard]] std::uint64_t generation(std::memory_order order = std::memory_order_acquire) const noexcept
+    {
+        return generation_.load(order);
     }
 private:
     std::atomic<std::uint64_t> generation_ { };
@@ -43,10 +46,10 @@ public:
     }
     GuestCooperationScope(const GuestCooperationScope&) = delete;
     GuestCooperationScope& operator=(const GuestCooperationScope&) = delete;
-    [[nodiscard]] static bool requested() noexcept
+    [[nodiscard]] static bool requested(std::memory_order order = std::memory_order_acquire) noexcept
     {
-        return (signal_ && signal_->generation() != observed_) ||
-            (commit_signal_ && commit_signal_->generation() != commit_observed_);
+        return (signal_ && signal_->generation(order) != observed_) ||
+            (commit_signal_ && commit_signal_->generation(order) != commit_observed_);
     }
 private:
     const GuestCooperationSignal* previous_signal_;

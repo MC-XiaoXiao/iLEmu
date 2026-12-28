@@ -19,6 +19,12 @@
 #include <thread>
 #include <utility>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
+#endif
+
 #if defined(__linux__) || defined(__ANDROID__)
 #include <pthread.h>
 #include <sched.h>
@@ -28,6 +34,26 @@ namespace ilemu {
 
 namespace {
 thread_local bool execution_channel_active { };
+
+using Clock = std::chrono::steady_clock;
+
+template <typename Ready>
+void spin_until(Clock::time_point deadline, Ready ready)
+{
+    do {
+        for (unsigned i = 0; i < 16U; ++i) {
+            if (ready())
+                return;
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#elif defined(_M_ARM64)
+            __yield();
+#elif defined(__aarch64__)
+            asm volatile("yield");
+#endif
+        }
+    } while (Clock::now() < deadline);
+}
 }
 
 bool GuestExecutionCoordinator::in_execution_channel() noexcept
@@ -37,18 +63,25 @@ bool GuestExecutionCoordinator::in_execution_channel() noexcept
 
 struct GuestExecutionCoordinator::Impl {
     enum class State { Idle, Submitted, Running, Completed };
-    struct Channel {
+    struct alignas(64) Channel {
+        std::atomic<State> state { State::Idle };
+        std::atomic_bool worker_sleeping {};
+        // Only the control owner changes these, before Submitted or after
+        // acquiring Completed. The worker never touches them after publication.
+        GuestExecutionRequest* request {};
+        bool async {};
+        // An interrupt may race collection. Retain the native hook separately
+        // so the interrupter never has to dereference a borrowed request.
+        std::atomic<std::shared_ptr<execution::NativeInterrupt>> interrupt;
+
         std::condition_variable work_available;
         execution::GuestCooperationSignal cooperation_signal;
         std::thread worker;
         // Indexed by scheduled processor, independent of the worker carrying it.
         std::uint64_t last_owner { };
-        GuestExecutionRequest* request { };
 #if defined(__ANDROID__)
         bool affinity_initialized {};
 #endif
-        bool async {};
-        State state { State::Idle };
     };
     Impl(std::size_t worker_count, CpuTimeSource source)
         : channels(worker_count), cpu_time_source(std::move(source))
@@ -69,7 +102,41 @@ struct GuestExecutionCoordinator::Impl {
     // Parked workers retain references across additions at the back.
     std::deque<Channel> channels;
     std::size_t outstanding { };
-    bool stopping { };
+    std::atomic_bool stopping {};
+    alignas(64) std::atomic_bool control_sleeping {};
+
+    // Both sides store before loading, in the same SC order. Either the
+    // predicate observes publication or the publisher observes the sleeper
+    // and takes mutex across the transition into the condition variable.
+    template <typename Ready>
+    void wait_for_completion(Ready ready, Clock::time_point deadline = Clock::time_point::max())
+    {
+        if (ready())
+            return;
+        std::unique_lock lock { mutex };
+        control_sleeping.store(true, std::memory_order_seq_cst);
+        if (deadline == Clock::time_point::max())
+            completion_available.wait(lock, ready);
+        else
+            completion_available.wait_until(lock, deadline, ready);
+        control_sleeping.store(false, std::memory_order_release);
+    }
+
+    void wake_control()
+    {
+        if (control_sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock { mutex };
+            completion_available.notify_one();
+        }
+    }
+
+    bool any_completed() const
+    {
+        return std::ranges::any_of(channels, [](const auto& channel) {
+            return channel.state.load(std::memory_order_seq_cst) == State::Completed;
+        });
+    }
+
     CpuTimeSource cpu_time_source;
     execution::GuestCooperationSignal commit_signal;
 };
@@ -133,17 +200,15 @@ void GuestExecutionCoordinator::stop() noexcept
 
 void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
 {
-    std::lock_guard lock { impl_->mutex };
-    submit_locked(request.channel(), request, false);
+    submit_request(request.channel(), request, false);
 }
 
 void GuestExecutionCoordinator::submit_async(std::size_t channel, GuestExecutionRequest& request)
 {
-    std::lock_guard lock { impl_->mutex };
-    submit_locked(channel, request, true);
+    submit_request(channel, request, true);
 }
 
-void GuestExecutionCoordinator::submit_locked(std::size_t channel_index,
+void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     GuestExecutionRequest& request, bool async)
 {
     if (!request.cpu || channel_index >= impl_->channels.size() ||
@@ -179,10 +244,10 @@ void GuestExecutionCoordinator::submit_locked(std::size_t channel_index,
         request.host_channel = channel_index;
         request.continuation = nullptr;
     }
-    publish_locked(request, nullptr, 0, false, async);
+    publish(request, nullptr, 0, false, async);
 }
 
-void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
+void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     execution::GuestCooperationSignal* commit_signal,
     std::uint64_t commit_generation, bool control_owner, bool async)
 {
@@ -195,36 +260,40 @@ void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     }
     request.commit_signal = commit_signal;
     request.commit_generation = commit_generation;
+    if (request.native_dispatch && request.native_dispatch->interrupt_callback)
+        channel.interrupt.store(request.native_dispatch->interrupt_callback, std::memory_order_release);
     channel.request = &request;
     channel.async = async;
-    channel.state = control_owner ? Impl::State::Running : Impl::State::Submitted;
     ++impl_->outstanding;
-    if (!control_owner)
+    channel.state.store(control_owner ? Impl::State::Running : Impl::State::Submitted,
+        std::memory_order_seq_cst);
+    if (!control_owner && channel.worker_sleeping.load(std::memory_order_seq_cst)) {
+        std::lock_guard lock { impl_->mutex };
         channel.work_available.notify_one();
+    }
+}
+
+GuestExecutionRequest* GuestExecutionCoordinator::release_channel(std::size_t index)
+{
+    auto& channel = impl_->channels[index];
+    auto* request = std::exchange(channel.request, nullptr);
+    if (request->native_dispatch && request->native_dispatch->interrupt_callback)
+        channel.interrupt.store(nullptr, std::memory_order_release);
+    if (channel.async)
+        completed_count_.fetch_sub(1, std::memory_order_release);
+    channel.state.store(Impl::State::Idle, std::memory_order_release);
+    --impl_->outstanding;
+    return request;
 }
 
 GuestExecutionRequest* GuestExecutionCoordinator::wait()
 {
-    std::unique_lock lock { impl_->mutex };
-    if (impl_->outstanding == 0U)
+    if (!impl_->outstanding)
         return nullptr;
-    impl_->completion_available.wait(lock, [this] {
-        for (const auto& channel : impl_->channels)
-            if (channel.state == Impl::State::Completed)
-                return true;
-        return false;
-    });
-    for (auto& channel : impl_->channels) {
-        if (channel.state != Impl::State::Completed)
-            continue;
-        auto* request = channel.request;
-        channel.request = nullptr;
-        if (channel.async)
-            completed_count_.fetch_sub(1, std::memory_order_release);
-        channel.state = Impl::State::Idle;
-        --impl_->outstanding;
-        return request;
-    }
+    impl_->wait_for_completion([this] { return impl_->any_completed(); });
+    for (std::size_t i = 0; i < impl_->channels.size(); ++i)
+        if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
+            return release_channel(i);
     std::terminate();
 }
 
@@ -240,86 +309,87 @@ void GuestExecutionCoordinator::arm_host_completions(bool pending)
 
 void GuestExecutionCoordinator::notify_host_completion() noexcept
 {
-    {
-        std::lock_guard lock { impl_->mutex };
-        host_completions_.notify();
-    }
-    impl_->completion_available.notify_one();
+    host_completions_.notify(std::memory_order_seq_cst);
+    impl_->wake_control();
 }
 
 void GuestExecutionCoordinator::interrupt_channel(std::size_t index)
 {
-    std::lock_guard lock { impl_->mutex };
     auto& channel = impl_->channels.at(index);
     channel.cooperation_signal.notify();
-    if (channel.request && channel.request->native_dispatch)
-        if (const auto& callback = channel.request->native_dispatch->interrupt_callback)
-            callback->interrupt();
+    if (const auto callback = channel.interrupt.load(std::memory_order_acquire))
+        callback->interrupt();
 }
 
-void GuestExecutionCoordinator::collect_locked(std::vector<std::size_t>& completed)
+void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
 {
     completed.clear();
     completed.reserve(impl_->outstanding);
     for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
-        auto& channel = impl_->channels[i];
-        if (channel.state != Impl::State::Completed)
+        if (impl_->channels[i].state.load(std::memory_order_acquire) != Impl::State::Completed)
             continue;
         completed.push_back(i);
-        if (channel.async)
-            completed_count_.fetch_sub(1, std::memory_order_release);
-        channel.request = nullptr;
-        channel.state = Impl::State::Idle;
-        --impl_->outstanding;
+        release_channel(i);
     }
 }
 
 void GuestExecutionCoordinator::try_collect_completed(std::vector<std::size_t>& completed)
 {
-    completed.clear();
-    if (!has_completed_async())
-        return;
-    std::unique_lock lock { impl_->mutex, std::try_to_lock };
-    if (lock.owns_lock())
-        collect_locked(completed);
+    if (has_completed_async())
+        collect(completed);
+    else
+        completed.clear();
 }
 
-void GuestExecutionCoordinator::wait_any(std::chrono::steady_clock::time_point deadline,
+void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     std::vector<std::size_t>& completed)
 {
-    std::unique_lock lock { impl_->mutex };
-    impl_->completion_available.wait_until(lock, deadline, [&] {
-        return host_completions_.generation() != polled_completion_generation_ ||
-            std::ranges::any_of(impl_->channels, [](const auto& channel) {
-                return channel.state == Impl::State::Completed;
-            });
-    });
-    collect_locked(completed);
+    const auto ready = [this] {
+        return has_completed_async() || host_completions_.generation() != polled_completion_generation_;
+    };
+    completed.clear();
+    if (!impl_->outstanding)
+        return;
+    if (!ready()) {
+        const auto now = Clock::now();
+        if (now < deadline)
+            spin_until(std::min(now + std::chrono::microseconds { 10 }, deadline), ready);
+    }
+    // The count is an early hint. If the publisher is between increment
+    // and Completed, wait for the actual transfer of request ownership.
+    if (ready()) {
+        collect(completed);
+        if (!completed.empty() || host_completions_.generation() != polled_completion_generation_)
+            return;
+    }
+    if (Clock::now() < deadline)
+        impl_->wait_for_completion([this] {
+            return host_completions_.generation(std::memory_order_seq_cst) != polled_completion_generation_ ||
+                impl_->any_completed();
+        }, deadline);
+    collect(completed);
 }
 
 void GuestExecutionCoordinator::wait_channel(std::size_t index)
 {
-    std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels.at(index);
-    if (channel.state == Impl::State::Idle)
+    if (channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
         return;
-    impl_->completion_available.wait(lock, [&] { return channel.state == Impl::State::Completed; });
-    if (channel.async)
-        completed_count_.fetch_sub(1, std::memory_order_release);
-    channel.request = nullptr;
-    channel.state = Impl::State::Idle;
-    --impl_->outstanding;
+    impl_->wait_for_completion([&] {
+        return channel.state.load(std::memory_order_seq_cst) == Impl::State::Completed;
+    });
+    release_channel(index);
 }
 
 void GuestExecutionCoordinator::drain_all(std::vector<std::size_t>& completed)
 {
-    std::unique_lock lock { impl_->mutex };
-    impl_->completion_available.wait(lock, [&] {
+    impl_->wait_for_completion([this] {
         return std::ranges::none_of(impl_->channels, [](const auto& channel) {
-            return channel.state == Impl::State::Submitted || channel.state == Impl::State::Running;
+            const auto state = channel.state.load(std::memory_order_seq_cst);
+            return state == Impl::State::Submitted || state == Impl::State::Running;
         });
     });
-    collect_locked(completed);
+    collect(completed);
 }
 
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
@@ -339,7 +409,6 @@ void GuestExecutionCoordinator::run_window(
     std::span<GuestExecutionRequest*> requests,
     const std::function<void()>& service_host, bool use_control_lane)
 {
-    std::unique_lock lock { impl_->mutex };
     if (impl_->outstanding != 0U)
         throw std::logic_error { "guest execution windows cannot overlap" };
     if (impl_->stopping)
@@ -374,54 +443,35 @@ void GuestExecutionCoordinator::run_window(
     auto* control_request = use_control_lane && requests.size() > 1U
         ? requests.front() : nullptr;
     for (auto* request : requests)
-        publish_locked(*request, commit_signal, commit_generation,
+        publish(*request, commit_signal, commit_generation,
             request == control_request);
 
     try {
         if (control_request) {
             std::exception_ptr execution_error;
-            lock.unlock();
             try {
                 execute_on_channel(*control_request);
             } catch (...) {
                 execution_error = std::current_exception();
             }
-            lock.lock();
             impl_->channels[control_request->channel()].state =
                 Impl::State::Completed;
             if (execution_error)
                 std::rethrow_exception(execution_error);
         }
         while (impl_->outstanding != 0U) {
-            const auto completed = [this] {
-                return std::any_of(impl_->channels.begin(), impl_->channels.end(),
-                    [](const auto& channel) {
-                        return channel.state == Impl::State::Completed;
-                    });
-            };
-            if (service_host)
-                impl_->completion_available.wait_until(
-                    lock, next_host_service, completed);
-            else
-                impl_->completion_available.wait(lock, completed);
-            for (auto& channel : impl_->channels) {
-                if (channel.state == Impl::State::Completed) {
-                    channel.request = nullptr;
-                    channel.state = Impl::State::Idle;
-                    --impl_->outstanding;
-                }
-            }
+            impl_->wait_for_completion([this] { return impl_->any_completed(); },
+                service_host ? next_host_service : Clock::time_point::max());
+            for (std::size_t i = 0; i < impl_->channels.size(); ++i)
+                if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
+                    release_channel(i);
             if (service_host && std::chrono::steady_clock::now() >= next_host_service) {
-                lock.unlock();
                 service_host();
                 next_host_service = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds { 1 };
-                lock.lock();
             }
         }
     } catch (...) {
-        if (lock.owns_lock())
-            lock.unlock();
         while (wait()) { }
         throw;
     }
@@ -432,37 +482,20 @@ void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& requ
 {
     const auto host_service_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
-    {
-        std::lock_guard lock { impl_->mutex };
-        if (impl_->outstanding != 0U || impl_->stopping ||
-            !request.cpu || request.channel() >= impl_->channels.size() ||
-            request.scheduled_processor.value_or(0) >= impl_->channels.size())
-            throw std::logic_error { "invalid control-owner execution window" };
-        auto& channel = impl_->channels[request.channel()];
-        if (channel.state != Impl::State::Idle)
-            throw std::logic_error { "control-owner execution channel is occupied" };
-        request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
-        request.completion_generation = polled_completion_generation_;
-        request.commit_signal = nullptr;
-        request.commit_generation = impl_->commit_signal.generation();
-        channel.request = &request;
-        channel.state = Impl::State::Running;
-        ++impl_->outstanding;
-    }
-    const auto release = [&] {
-        std::lock_guard lock { impl_->mutex };
-        auto& channel = impl_->channels[request.channel()];
-        channel.request = nullptr;
-        channel.state = Impl::State::Idle;
-        --impl_->outstanding;
-    };
+    if (impl_->outstanding != 0U || impl_->stopping ||
+        !request.cpu || request.channel() >= impl_->channels.size() ||
+        request.scheduled_processor.value_or(0) >= impl_->channels.size())
+        throw std::logic_error { "invalid control-owner execution window" };
+    if (impl_->channels[request.channel()].state != Impl::State::Idle)
+        throw std::logic_error { "control-owner execution channel is occupied" };
+    publish(request, nullptr, impl_->commit_signal.generation(), true);
     try {
         execute_on_channel(request);
     } catch (...) {
-        release();
+        release_channel(request.channel());
         throw;
     }
-    release();
+    release_channel(request.channel());
     // Frontend collection continues independently during execute(). Deliver its
     // retained commands on the same overdue final boundary as run(singleton).
     if (service_host && std::chrono::steady_clock::now() >= host_service_deadline)
@@ -526,7 +559,6 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         const execution::GuestCooperationScope cooperation {
             request.tick_budget_only ? nullptr : request.cooperation_signal, request.completion_generation,
             request.tick_budget_only ? nullptr : request.commit_signal, request.commit_generation };
-        using Clock = std::chrono::steady_clock;
         if (!request.tick_budget_only && request.absolute_deadline) {
             request.host_deadline = std::min(request.host_deadline, *request.absolute_deadline);
             if (Clock::now() >= request.host_deadline || execution::GuestCooperationScope::requested()) {
@@ -639,31 +671,45 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     std::snprintf(name, sizeof(name), "ilemu-lane-%zu", index + 1);
     pthread_setname_np(pthread_self(), name);
 #endif
+    // Deque growth is serialized with this initial lookup. The reference
+    // remains valid when the owner adds channels between windows.
     std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels[index];
+    lock.unlock();
+    const auto ready = [&] {
+        return channel.state.load(std::memory_order_acquire) == Impl::State::Submitted ||
+            impl_->stopping.load(std::memory_order_acquire);
+    };
     for (;;) {
-        channel.work_available.wait(lock, [this, &channel] {
-            return impl_->stopping || channel.state == Impl::State::Submitted;
-        });
-        if (channel.state != Impl::State::Submitted)
+        if (!ready()) {
+            lock.lock();
+            channel.worker_sleeping.store(true, std::memory_order_seq_cst);
+            // Completed may still await collection, and Running may belong
+            // to the control owner. Only Submitted gives this worker a turn.
+            channel.work_available.wait(lock, [&] {
+                return channel.state.load(std::memory_order_seq_cst) == Impl::State::Submitted ||
+                    impl_->stopping.load(std::memory_order_acquire);
+            });
+            channel.worker_sleeping.store(false, std::memory_order_release);
+            lock.unlock();
+        }
+        if (channel.state.load(std::memory_order_acquire) != Impl::State::Submitted)
             return;
 #if defined(__ANDROID__)
-        if (!channel.affinity_initialized && impl_->have_affinity) {
+        if (channel.async && !channel.affinity_initialized && impl_->have_affinity) {
             sched_setaffinity(0, sizeof(impl_->affinity), &impl_->affinity);
             channel.affinity_initialized = true;
         }
 #endif
-        channel.state = Impl::State::Running;
-        auto* request = channel.request;
-        lock.unlock();
-        // The same scope/accounting wrapper is used by the independent
-        // control owner for singleton requests.
-        execute_on_channel(*request);
-        lock.lock();
-        channel.state = Impl::State::Completed;
-        if (channel.async)
-            completed_count_.fetch_add(1, std::memory_order_release);
-        impl_->completion_available.notify_one();
+        channel.state.store(Impl::State::Running, std::memory_order_relaxed);
+        const bool async = channel.async;
+        execute_on_channel(*channel.request);
+        if (async)
+            completed_count_.fetch_add(1, std::memory_order_acq_rel);
+        channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
+        impl_->wake_control();
+        if (async && !ready())
+            spin_until(Clock::now() + std::chrono::microseconds { 12 }, ready);
     }
 }
 

@@ -1800,7 +1800,7 @@ public:
             ~MemoryPause() { memory.resume_parallel_access(); }
         };
         if (owner_->svc_dispatch_mode_ == SvcDispatchMode::Deferred) {
-            if (owner_->parallel_svc_handler_ && !FilePageFaultScope::suspended()) {
+            if (const auto callback = owner_->parallel_svc_handler_; callback.fn && !FilePageFaultScope::suspended()) {
                 // While bound, Cpu::registers()/cpsr() alias the live JIT state
                 // in both directions. Save the post-SVC frame for serial retry.
                 const auto registers = jit_->Regs();
@@ -1810,14 +1810,21 @@ public:
                     // not the enclosing instruction's page-fault retry.
                     FilePageFaultScope faults;
                     std::optional<MemoryPause> pause;
-                    if (GuestExecutionCoordinator::in_execution_channel())
+                    if (!memory_.owns_exclusive_access() && GuestExecutionCoordinator::in_execution_channel())
                         pause.emplace(memory_);
-                    return owner_->parallel_svc_handler_(*owner_, immediate) &&
+                    return callback.fn(callback.ctx, *owner_, immediate) &&
                         !FilePageFaultScope::suspended();
                 };
+                const auto exec_gen = memory_.executable_content_generation();
                 if (try_fast()) {
                     svc_.reset();
-                    maybe_check_host_yield(0, true);
+                    if (memory_.executable_content_generation() != exec_gen)
+                        jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                    // Cancellation is cheap to sample on every trap. Bound the
+                    // clock probes for short syscalls, but always time long HLEs.
+                    if (immediate != 0x80U || execution::GuestCooperationScope::requested(std::memory_order_relaxed) ||
+                        (++fast_syscalls_ & 15U) == 0U)
+                        maybe_check_host_yield(0, true);
                     return;
                 }
                 jit_->Regs() = registers;
@@ -2546,6 +2553,7 @@ private:
     std::uint64_t ticks_remaining_ { };
     std::uint64_t consumed_ { };
     std::optional<std::uint32_t> svc_;
+    std::uint32_t fast_syscalls_ {};
     std::uint64_t svc_calls_ { };
     std::optional<MemoryFault> fault_;
     std::optional<std::uint32_t> breakpoint_;
@@ -6572,9 +6580,9 @@ void Cpu::set_svc_handler(SvcHandler handler)
 {
     svc_handler_ = std::move(handler);
 }
-void Cpu::set_parallel_svc_handler(ParallelSvcHandler handler)
+void Cpu::set_parallel_svc_handler(ParallelSvcCallback handler) noexcept
 {
-    parallel_svc_handler_ = std::move(handler);
+    parallel_svc_handler_ = handler;
 }
 void Cpu::set_svc_dispatch_mode(SvcDispatchMode mode)
 {
