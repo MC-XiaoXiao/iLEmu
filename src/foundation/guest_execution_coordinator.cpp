@@ -37,22 +37,60 @@ thread_local bool execution_channel_active { };
 
 using Clock = std::chrono::steady_clock;
 
-template <typename Ready>
-void spin_until(Clock::time_point deadline, Ready ready)
+inline void spin_pause()
 {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(_M_ARM64)
+    __yield();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield");
+#endif
+}
+
+#if defined(__aarch64__)
+inline std::uint64_t counter_ticks()
+{
+    std::uint64_t ticks;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+#endif
+
+template <typename Ready>
+void spin_until(std::chrono::nanoseconds budget, Ready ready,
+    Clock::time_point deadline = Clock::time_point::max())
+{
+#if defined(__aarch64__)
+    const auto start = counter_ticks();
+    if (deadline != Clock::time_point::max()) {
+        const auto now = Clock::now();
+        if (now >= deadline)
+            return;
+        budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+    }
+    std::uint64_t frequency;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    const auto ticks = frequency * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
+    constexpr unsigned max_outer_iters = 65536U;
+    unsigned outer_iters = 0;
+    const auto spinning = [&] {
+        return ++outer_iters < max_outer_iters && counter_ticks() - start < ticks;
+    };
+#else
+    const auto now = Clock::now();
+    if (now >= deadline)
+        return;
+    const auto until = std::min(now + std::chrono::duration_cast<Clock::duration>(budget), deadline);
+    const auto spinning = [until] { return Clock::now() < until; };
+#endif
     do {
         for (unsigned i = 0; i < 16U; ++i) {
             if (ready())
                 return;
-#if defined(__x86_64__) || defined(_M_X64)
-            _mm_pause();
-#elif defined(_M_ARM64)
-            __yield();
-#elif defined(__aarch64__)
-            asm volatile("yield");
-#endif
+            spin_pause();
         }
-    } while (Clock::now() < deadline);
+    } while (spinning());
 }
 }
 
@@ -70,9 +108,51 @@ struct GuestExecutionCoordinator::Impl {
         // acquiring Completed. The worker never touches them after publication.
         GuestExecutionRequest* request {};
         bool async {};
-        // An interrupt may race collection. Retain the native hook separately
-        // so the interrupter never has to dereference a borrowed request.
-        std::atomic<std::shared_ptr<execution::NativeInterrupt>> interrupt;
+        // The signal generation and optional native hook belong to one turn.
+        // Interrupters never need to dereference the borrowed request.
+        std::shared_ptr<execution::NativeInterrupt> interrupt;
+        std::atomic_flag interrupt_lock = ATOMIC_FLAG_INIT;
+        bool interrupt_active { false };
+
+        void lock_interrupt() noexcept
+        {
+            while (interrupt_lock.test_and_set(std::memory_order_acquire))
+                spin_pause();
+        }
+
+        void activate_interrupt(GuestExecutionRequest& turn) noexcept
+        {
+            lock_interrupt();
+            if (async) {
+                turn.cooperation_signal = &cooperation_signal;
+                turn.completion_generation = cooperation_signal.generation();
+            }
+            interrupt = turn.native_dispatch ? turn.native_dispatch->interrupt_callback : nullptr;
+            interrupt_active = true;
+            interrupt_lock.clear(std::memory_order_release);
+        }
+
+        void retire_interrupt() noexcept
+        {
+            lock_interrupt();
+            interrupt_active = false;
+            auto old = std::move(interrupt);
+            interrupt_lock.clear(std::memory_order_release);
+            // Destroy the displaced callback outside the lock.
+        }
+
+        void request_interrupt() noexcept
+        {
+            std::shared_ptr<execution::NativeInterrupt> callback;
+            lock_interrupt();
+            if (interrupt_active) {
+                cooperation_signal.notify();
+                callback = interrupt;
+            }
+            interrupt_lock.clear(std::memory_order_release);
+            if (callback)
+                callback->interrupt();
+        }
 
         std::condition_variable work_available;
         execution::GuestCooperationSignal cooperation_signal;
@@ -191,11 +271,15 @@ void GuestExecutionCoordinator::stop() noexcept
         std::lock_guard lock { impl_->mutex };
         impl_->stopping = true;
     }
-    for (auto& channel : impl_->channels)
+    for (auto& channel : impl_->channels) {
         channel.work_available.notify_one();
-    for (auto& channel : impl_->channels)
+        channel.request_interrupt();
+    }
+    for (auto& channel : impl_->channels) {
         if (channel.worker.joinable())
             channel.worker.join();
+        channel.retire_interrupt();
+    }
 }
 
 void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
@@ -254,16 +338,11 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     auto& channel = impl_->channels[request.channel()];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
-    if (async) {
-        request.cooperation_signal = &channel.cooperation_signal;
-        request.completion_generation = channel.cooperation_signal.generation();
-    }
     request.commit_signal = commit_signal;
     request.commit_generation = commit_generation;
-    if (request.native_dispatch && request.native_dispatch->interrupt_callback)
-        channel.interrupt.store(request.native_dispatch->interrupt_callback, std::memory_order_release);
     channel.request = &request;
     channel.async = async;
+    channel.activate_interrupt(request);
     ++impl_->outstanding;
     channel.state.store(control_owner ? Impl::State::Running : Impl::State::Submitted,
         std::memory_order_seq_cst);
@@ -276,9 +355,8 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
 GuestExecutionRequest* GuestExecutionCoordinator::release_channel(std::size_t index)
 {
     auto& channel = impl_->channels[index];
+    channel.retire_interrupt();
     auto* request = std::exchange(channel.request, nullptr);
-    if (request->native_dispatch && request->native_dispatch->interrupt_callback)
-        channel.interrupt.store(nullptr, std::memory_order_release);
     if (channel.async)
         completed_count_.fetch_sub(1, std::memory_order_release);
     channel.state.store(Impl::State::Idle, std::memory_order_release);
@@ -315,10 +393,7 @@ void GuestExecutionCoordinator::notify_host_completion() noexcept
 
 void GuestExecutionCoordinator::interrupt_channel(std::size_t index)
 {
-    auto& channel = impl_->channels.at(index);
-    channel.cooperation_signal.notify();
-    if (const auto callback = channel.interrupt.load(std::memory_order_acquire))
-        callback->interrupt();
+    impl_->channels.at(index).request_interrupt();
 }
 
 void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
@@ -350,11 +425,8 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     completed.clear();
     if (!impl_->outstanding)
         return;
-    if (!ready()) {
-        const auto now = Clock::now();
-        if (now < deadline)
-            spin_until(std::min(now + std::chrono::microseconds { 10 }, deadline), ready);
-    }
+    if (!ready())
+        spin_until(std::chrono::microseconds { 10 }, ready, deadline);
     // The count is an early hint. If the publisher is between increment
     // and Completed, wait for the actual transfer of request ownership.
     if (ready()) {
@@ -709,7 +781,7 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
         impl_->wake_control();
         if (async && !ready())
-            spin_until(Clock::now() + std::chrono::microseconds { 12 }, ready);
+            spin_until(std::chrono::microseconds { 12 }, ready);
     }
 }
 

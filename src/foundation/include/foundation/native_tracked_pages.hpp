@@ -51,6 +51,33 @@ public:
         return true;
     }
 
+    // Mark page bases in [first, end), counting only newly set bits.
+    void insert_range(std::uint32_t first, std::uint64_t end)
+    {
+        auto page = (std::uint64_t { first } + PageSize - 1U) / PageSize;
+        const auto limit = (std::min(end, address_space_end) + PageSize - 1U) / PageSize;
+        if (page >= limit)
+            return;
+        if (!chunks_)
+            chunks_ = std::make_unique<Chunks>();
+        while (page < limit) {
+            auto& chunk = (*chunks_)[page / chunk_pages];
+            if (!chunk)
+                chunk = std::make_unique<Chunk>();
+            const auto chunk_end = std::min(limit, (page / chunk_pages + 1U) * chunk_pages);
+            do {
+                const auto next_word = (page / word_bits + 1U) * word_bits;
+                const auto stop = std::min(chunk_end, next_word);
+                const auto mask = (~Word { 0 } << (page % word_bits)) &
+                    (~Word { 0 } >> (next_word - stop));
+                auto& word = (*chunk)[page / word_bits % chunk_words];
+                count_ += static_cast<std::size_t>(std::popcount(mask & ~word));
+                word |= mask;
+                page = stop;
+            } while (page < chunk_end);
+        }
+    }
+
     // Return the first marked page base in [first, end), or end. A 64-bit
     // exclusive end also represents the limit of the AArch32 address space.
     [[nodiscard]] std::uint64_t next(std::uint64_t first, std::uint64_t end) const noexcept

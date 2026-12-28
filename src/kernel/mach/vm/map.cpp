@@ -132,7 +132,7 @@ bool CompatibilityKernel::try_anonymous_vm_map_locked(
     if (word(1, 4U) || word(2, 4U) || word(3, 4U) || !size ||
         (flags & ~(0xff00'0000U | darwin::mach::vm_flags_anywhere)) ||
         word(6) || word(6, 4U) || word(7) ||
-        ((protection | maximum) & ~3U) ||
+        (protection & ~3U) || (maximum & ~vm_protection_mask) ||
         inheritance > static_cast<std::uint32_t>(VmInheritance::None) ||
         !select_map_address(memory_, address, *size, mask, flags))
         return false;

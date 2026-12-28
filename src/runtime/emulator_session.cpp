@@ -6898,23 +6898,38 @@ void EmulatorSession::run()
                     throw std::logic_error { "invalid native singleton reservation" };
                 auto& request = first.execution;
                 auto* kernel = first.runtime->kernel.get();
-                if (!gdb_server && !request.single_step && !request.progress_step) {
-                    auto& entry = native_process_runtime.entry(0);
+                auto& entry = native_process_runtime.entry(0);
+                const bool install_service = !gdb_server && !request.single_step && !request.progress_step;
+                if (install_service)
                     kernel->prepare_thread_entry(*request.cpu, entry);
-                    entry.service = [kernel, cpu = request.cpu, &lanes](std::uint32_t svc) {
-                        const bool handled = kernel->try_thread_dispatch(*cpu, svc);
-                        if (handled && lanes.refill_due())
-                            cpu->request_host_checkpoint();
-                        return handled;
-                    };
-                }
                 GlesCopyAssist assist { request.continuation != nullptr };
                 const RestoreInput restore;
                 if (physical_input && request.continuation)
                     Cpu::serial_input = &serial_input;
                 if (direct)
                     lanes.start_direct_turn();
-                native_process_runtime.run_singleton(*guest_execution_coordinator, request, service_host);
+                {
+                    // Keep the callable small enough for std::function's inline storage.
+                    struct DirectService {
+                        CompatibilityKernel* kernel;
+                        Cpu* cpu;
+                        NativeAsyncLanes* lanes;
+                    } direct_service { kernel, request.cpu, &lanes };
+                    struct ClearService {
+                        execution::KernelEntry& entry;
+                        ~ClearService() { entry.service = {}; }
+                    } clear_service { entry };
+                    if (install_service) {
+                        entry.service = [&direct_service](std::uint32_t svc) {
+                            const auto& [owner, cpu, active_lanes] = direct_service;
+                            const bool handled = owner->try_thread_dispatch(*cpu, svc);
+                            if (handled && active_lanes->refill_due())
+                                cpu->request_host_checkpoint();
+                            return handled;
+                        };
+                    }
+                    native_process_runtime.run_singleton(*guest_execution_coordinator, request, service_host);
+                }
                 lanes.set_direct_owner(nullptr);
                 first.runtime->last_native_run = std::chrono::steady_clock::now();
                 native_process_runtime.account_calls(*kernel, request);

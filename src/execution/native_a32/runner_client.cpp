@@ -31,6 +31,11 @@
 #include <unistd.h>
 #include <utility>
 
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
 namespace ilemu::execution::native_a32 {
 namespace {
 
@@ -200,24 +205,56 @@ bool spin_for_reply([[maybe_unused]] IlemuA32FrameSlot& reply,
     [[maybe_unused]] bool control_owner, [[maybe_unused]] bool background)
 {
 #if defined(__aarch64__)
+    const auto ready = [&] {
+        return __atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING;
+    };
+    if (ready())
+        return true;
     static const std::uint64_t counter_frequency = [] {
         std::uint64_t frequency = 0;
         asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
         return frequency;
     }();
-    const auto spin_us = control_owner ? 80U : (background ? 12U : 40U);
-    const auto iterations = control_owner ? 32U : 16U;
-    std::uint64_t now;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
-    const auto until = now + counter_frequency * spin_us / 1'000'000U;
-    do {
-        for (unsigned i = 0; i < iterations; ++i) {
-            if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
+    constexpr unsigned max_probes = 4096U;
+    if (!counter_frequency) {
+        for (unsigned i = 0; i < max_probes; ++i) {
+            if (ready())
                 return true;
             asm volatile("yield");
         }
-        asm volatile("mrs %0, cntvct_el0" : "=r"(now));
-    } while (now < until);
+        return ready();
+    }
+    static const bool wfe_event_stream_available = (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
+    const auto counter_ticks = [] {
+        std::uint64_t ticks;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+        return ticks;
+    };
+    const auto spin_us = control_owner ? 80U : (background ? 12U : 40U);
+    const std::uint64_t budget = counter_frequency * spin_us / 1'000'000U;
+    const auto start = counter_ticks();
+    auto now = start;
+    if (wfe_event_stream_available) {
+        // The monitor catches publication and the event stream bounds idle waits.
+        constexpr unsigned max_wakes = 4096U;
+        for (unsigned i = 0; i < max_wakes && now - start < budget; ++i) {
+            std::uint32_t state;
+            asm volatile("ldaxr %w0, [%1]" : "=&r"(state) : "r"(&reply.state) : "memory");
+            if (state != ILEMU_A32_LISTENING)
+                break;
+            asm volatile("wfe" ::: "memory");
+            now = counter_ticks();
+        }
+        asm volatile("clrex" ::: "memory");
+    } else {
+        for (unsigned i = 0; i < max_probes && now - start < budget; ++i) {
+            if (ready())
+                return true;
+            asm volatile("yield");
+            now = counter_ticks();
+        }
+    }
+    return ready();
 #elif defined(__x86_64__) || defined(__i386__)
     for (unsigned i = 0; i < 512; ++i) {
         if (__atomic_load_n(&reply.state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)

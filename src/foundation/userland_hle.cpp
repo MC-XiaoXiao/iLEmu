@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -4015,13 +4016,19 @@ std::uint32_t UserlandHleRegistry::allocate_data(
     return 0;
 }
 
+std::size_t UserlandHleRegistry::SymbolIndex::slot_count(std::size_t rows)
+{
+    return std::bit_ceil(std::max<std::size_t>(rows * 2 + 1, 8));
+}
+
 void UserlandHleRegistry::SymbolIndex::rebuild()
 {
-    slots.assign(size() * 2 + 1, 0);
+    slots.assign(slot_count(size()), 0);
+    mask = slots.size() - 1;
     for (std::size_t i = 0; i < size(); ++i) {
-        auto pos = std::hash<std::string_view>{}((*this)[i]->name) % slots.size();
+        auto pos = (*this)[i]->name_hash & mask;
         while (slots[pos])
-            pos = pos + 1 == slots.size() ? 0 : pos + 1;
+            pos = (pos + 1) & mask;
         slots[pos] = static_cast<std::uint32_t>(i + 1);
     }
 }
@@ -4033,12 +4040,13 @@ const UserlandHleRegistry::SymbolBinding* UserlandHleRegistry::binding(
         return nullptr;
     const auto& index = *installed_symbols_;
     const auto& slots = index.slots;
-    auto pos = std::hash<std::string_view>{}(name) % slots.size();
+    const auto h = std::hash<std::string_view>{}(name);
+    auto pos = h & index.mask;
     while (const auto row = slots[pos]) {
         const auto& item = *index[row - 1];
-        if (item.name == name)
+        if (item.name_hash == h && item.name == name)
             return &item.binding;
-        pos = pos + 1 == slots.size() ? 0 : pos + 1;
+        pos = (pos + 1) & index.mask;
     }
     return nullptr;
 }
@@ -4068,17 +4076,24 @@ void UserlandHleRegistry::SymbolBatch::commit()
     if (changes.empty())
         return;
     using Table = std::vector<InstalledSymbol>;
-    using Row = std::pair<std::string_view, SymbolBinding>;
-    std::vector<Row> rows(changes.begin(), changes.end());
-    std::ranges::sort(rows, {}, &Row::first);
+    struct Row {
+        std::string_view name;
+        SymbolBinding binding;
+        std::size_t name_hash;
+    };
+    std::vector<Row> rows;
+    rows.reserve(changes.size());
+    for (const auto& [name, value] : changes)
+        rows.push_back({ name, value, std::hash<std::string_view>{}(name) });
+    std::ranges::sort(rows, {}, &Row::name);
 
     // Share only identical resolved bindings, including slide, mode and any
     // process-specific alias decisions. The weak cache never pins an image.
     static std::mutex mutex;
     static std::unordered_map<std::size_t, std::weak_ptr<const Table>> cache;
     std::size_t key = rows.size();
-    for (const auto& [name, value] : rows)
-        key = key * 33U + std::hash<std::string_view>{}(name) + value.address;
+    for (const auto& row : rows)
+        key = key * 33U + row.name_hash + row.binding.address;
     std::shared_ptr<const Table> table;
     {
         const std::scoped_lock lock { mutex };
@@ -4091,12 +4106,12 @@ void UserlandHleRegistry::SymbolBatch::commit()
         table = slot.lock();
         if (!table || !std::ranges::equal(*table, rows,
                 [](const InstalledSymbol& item, const Row& row) {
-                    return item.name == row.first && item.binding == row.second;
+                    return item.name == row.name && item.binding == row.binding;
                 })) {
             auto fresh = std::make_shared<Table>();
             fresh->reserve(rows.size());
-            for (const auto& [name, value] : rows)
-                fresh->push_back({ std::string { name }, value });
+            for (const auto& row : rows)
+                fresh->push_back({ std::string { row.name }, row.binding, row.name_hash });
             slot = table = std::move(fresh);
         }
     }
@@ -4105,7 +4120,7 @@ void UserlandHleRegistry::SymbolBatch::commit()
     auto merged = std::make_shared<SymbolIndex>();
     const auto capacity = (index ? index->size() : 0) + table->size();
     merged->reserve(capacity);
-    merged->slots.reserve(capacity * 2 + 1);
+    merged->slots.reserve(SymbolIndex::slot_count(capacity));
     // Move unique entries without touching their reference counts. A
     // concurrent fork owner keeps its old index and all of its rows intact.
     const bool unique = index.use_count() == 1;

@@ -3,6 +3,13 @@
 
 #include "run_exchange.h"
 
+#if defined(__arm__)
+#include <asm/hwcap.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/auxv.h>
+#endif
+
 /* Private dispatcher state. Only the frame bytes and the two atomic slot
  * states cross processes. The inherited descriptor is closed before HELLO. */
 static IlemuA32RunExchange *exchange;
@@ -41,15 +48,66 @@ _Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Heade
                short_exchange_offset + ILEMU_A32_PAGE_SIZE,
                "short RUN response stays in the middle page");
 
+#if defined(__arm__)
+static uint32_t runner_cntfrq;
+static bool runner_wfe_enabled;
+static sigjmp_buf timer_probe_env;
+
+static inline uint64_t runner_cntvct(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("mrrc p15, 1, %0, %1, c14" : "=r"(lo), "=r"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void timer_probe_sigill(int signo)
+{
+    siglongjmp(timer_probe_env, signo);
+}
+
+// Startup is single-threaded, before guest signal handlers or TLS. Either
+// register can trap independently, even on a CPU with an event stream.
+static uint32_t probe_runner_timer(void)
+{
+    sigset_t mask;
+    struct sigaction previous;
+    if (sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, SIGILL) != 0 ||
+        sigaction(SIGILL, NULL, &previous) != 0)
+        return 0;
+
+    uint32_t frequency;
+    if (sigsetjmp(timer_probe_env, 1) == 0) {
+        struct sigaction action = { .sa_handler = timer_probe_sigill };
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGILL, &action, NULL) != 0)
+            return 0;
+        __asm__ volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(frequency));
+        (void)runner_cntvct();
+    } else {
+        frequency = 0;
+    }
+    if (sigaction(SIGILL, &previous, NULL) != 0)
+        finish(1); // Never leave a handler targeting a stale jump buffer.
+    return frequency;
+}
+
+static inline uint32_t runner_ldrex_u32(const volatile uint32_t *address)
+{
+    uint32_t value;
+    __asm__ volatile("ldrex %0, [%1]" : "=&r"(value) : "r"(address) : "memory");
+    return value;
+}
+#endif
+
 static void prepare_exchange(void)
 {
     const char *mode = getenv(ILEMU_A32_EXCHANGE_V4_ENV);
     const bool v4 = mode != NULL;
     if (!mode)
         mode = getenv(ILEMU_A32_EXCHANGE_ENV);
-    exchange_size = v4 ? sizeof(*exchange_v4) : sizeof(*exchange);
     if (!mode)
         return;
+    exchange_size = v4 ? sizeof(*exchange_v4) : sizeof(*exchange);
     const int fd = ILEMU_A32_EXCHANGE_FD;
     struct stat64 info;
     const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
@@ -62,6 +120,10 @@ static void prepare_exchange(void)
         if (v4)
             exchange_v4 = mapped;
         request_wait_enabled = strcmp(mode, ILEMU_A32_EXCHANGE_WAIT_MODE) == 0;
+#if defined(__arm__)
+        runner_cntfrq = probe_runner_timer();
+        runner_wfe_enabled = runner_cntfrq != 0 && (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
+#endif
     }
 }
 
@@ -96,15 +158,16 @@ static bool publish_reply(uint32_t size)
     return true;
 }
 
-static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot)
+static inline bool probe_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot)
 {
-    // A client that hasn't taken our reply may need this very CPU. Only
-    // extend the probe through host work if the client is already running.
-    // The final take_frame acquires the payload, so probes need no barrier.
+#if defined(__arm__)
+    enum { reply_probes = 1024, max_request_probes = 4096 };
+#else
     enum { reply_probes = 8192, max_request_probes = 65536 };
+#endif
     for (unsigned i = 0; i < max_request_probes; ++i) {
         if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
-            return;
+            return true;
         if (i == reply_probes && (!reply_slot ||
                 frame_state(reply_slot) > ILEMU_A32_WAITING))
             break;
@@ -114,6 +177,53 @@ static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *r
         __builtin_ia32_pause();
 #endif
     }
+    return false;
+}
+
+static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot)
+{
+    // A client that hasn't taken our reply may need this very CPU. Only
+    // extend the probe through host work if the client is already running.
+    // The final take_frame acquires the payload, so probes need no barrier.
+#if defined(__arm__)
+    if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
+        return;
+    if (runner_cntfrq) {
+        const uint64_t start = runner_cntvct();
+        // Reduce the 12.5 us and 80 us conversions to 32-bit constant divisions.
+        // Guest TLS may be installed, so avoid even a 64-bit division helper.
+        const uint64_t unconsumed_budget = runner_cntfrq / 80000U;
+        const uint64_t budget = runner_cntfrq / 12500U;
+        // Publication wakes the exclusive monitor. Only an event stream
+        // also wakes WFE when no request arrives to end the spin.
+        const bool use_wfe = runner_wfe_enabled;
+        const unsigned limit = 4096U;
+        for (unsigned i = 0; i < limit; ++i) {
+            const uint32_t state = use_wfe ? runner_ldrex_u32(&slot->state) :
+                __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
+            if (state != ILEMU_A32_LISTENING) {
+                if (use_wfe)
+                    __asm__ volatile("clrex" ::: "memory");
+                return;
+            }
+            const uint64_t elapsed = runner_cntvct() - start;
+            if (elapsed >= budget || (elapsed >= unconsumed_budget &&
+                    (!reply_slot || frame_state(reply_slot) > ILEMU_A32_WAITING)))
+                break;
+            if (use_wfe)
+                __asm__ volatile("wfe" ::: "memory");
+            else
+                __asm__ volatile("yield");
+        }
+        if (use_wfe)
+            __asm__ volatile("clrex" ::: "memory");
+    } else if (probe_request(slot, reply_slot)) {
+        return;
+    }
+#else
+    if (probe_request(slot, reply_slot))
+        return;
+#endif
     if (!request_wait_enabled)
         return;
 

@@ -847,6 +847,7 @@ private:
     struct InstalledSymbol {
         std::string name;
         SymbolBinding binding;
+        std::size_t name_hash {};
     };
     // Each index entry aliases a row in an immutable per-mapping table.
     // A fork shares the entire ordered index until the next publication.
@@ -854,6 +855,8 @@ private:
         // Open addressing with one-based row numbers. Rows and slots are
         // published together and shared by forks.
         std::vector<std::uint32_t> slots;
+        std::size_t mask {};
+        static std::size_t slot_count(std::size_t rows);
         void rebuild();
     };
     std::uint64_t symbol_generation_ {};

@@ -2700,17 +2700,17 @@ void AddressSpace::ensure_jit_page_tables_locked()
     }
 }
 
-void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
+void AddressSpace::refresh_jit_page_tables_locked(std::uint32_t address,
     JitPageRefresh refresh)
 {
     // Removing a reservation guard restores only write eligibility. Its old
     // native write views were revoked on entry, and existing read views still
     // name the same backing; keep them until a mapping/content change.
-    if (refresh == JitPageRefresh::All)
+    if (refresh == JitPageRefresh::All && parallel_state_)
         invalidate_parallel_page_locked(address);
     // Mapping publication and COW may replace the backing of a guarded page.
     // Record the new identity before exposing any updated JIT pointers.
-    if (refresh == JitPageRefresh::All &&
+    if (refresh == JitPageRefresh::All && !exclusive_write_tracked_pages_.empty() &&
         exclusive_write_tracked_pages_.contains(page_base(address))) {
         const auto* page = find_page_locked(address);
         if (page != nullptr && page->shared_writable && page->backing)
@@ -2797,7 +2797,7 @@ bool AddressSpace::allows_direct_write_locked(std::uint32_t base,
            !page->backing->shared_write_tracking_enabled() &&
            !write_tracked_pages_.contains(base) &&
            (!observes_native_mirror || !native_write_tracked_pages_.contains(base)) &&
-           !exclusive_write_tracked_pages_.contains(base);
+           (exclusive_write_tracked_pages_.empty() || !exclusive_write_tracked_pages_.contains(base));
 }
 
 void AddressSpace::refresh_jit_page_range_locked(

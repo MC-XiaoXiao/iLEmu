@@ -879,7 +879,14 @@ private:
         const Page* page, std::uint8_t permissions, std::uint8_t translation,
         bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
-        JitPageRefresh refresh = JitPageRefresh::All);
+        JitPageRefresh refresh = JitPageRefresh::All)
+    {
+        if (!parallel_state_ && exclusive_write_tracked_pages_.empty() &&
+            !jit_instruction_page_table_ && !jit_read_page_table_ && !jit_write_page_table_)
+            return;
+        refresh_jit_page_tables_locked(address, refresh);
+    }
+    void refresh_jit_page_tables_locked(std::uint32_t address, JitPageRefresh refresh);
     void refresh_jit_page_range_locked(
         std::uint32_t address, std::uint64_t end);
     void finish_shared_write_tracking_locked(std::uint64_t initial_epoch,
