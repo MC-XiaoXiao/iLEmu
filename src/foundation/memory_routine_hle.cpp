@@ -159,6 +159,11 @@ namespace {
 
 } // namespace
 
+void accelerate_legacy_memset(UserlandHleCall& call, const FirmwareRoutine& fingerprint)
+{
+    MemoryRoutineAccelerator { MemoryRoutine::LegacyFill, fingerprint }(call);
+}
+
 void register_memory_routine_hle(
     UserlandHleRegistry& registry, ArmArchitectureVersion architecture)
 {
@@ -168,33 +173,33 @@ void register_memory_routine_hle(
     constexpr auto overlay = UserlandHleRegistry::EntryPatch::InstructionFetch;
     constexpr auto acceleration = UserlandHleRegistry::RoutineKind::Acceleration;
     const UserlandHleRegistry::Handler legacy_fill =
-        MemoryRoutineAccelerator { MemoryRoutine::LegacyFill, neon_memory_fill };
+        [](UserlandHleCall& call) { accelerate_legacy_memset(call, neon_memory_fill); };
     registry.register_prefix("/libsystem_c.dylib", "_memset$VARIANT$",
-        legacy_fill, Lookup::ImageAndCacheLocals, overlay, acceleration);
+        legacy_fill, Lookup::ImageAndCacheLocals, overlay, acceleration, true);
     registry.register_function(
-        "/libsystem_c.dylib", "_memset", legacy_fill, Lookup::Image, overlay, acceleration);
+        "/libsystem_c.dylib", "_memset", legacy_fill, Lookup::Image, overlay, acceleration, true);
     const UserlandHleRegistry::Handler legacy_move =
         MemoryRoutineAccelerator { MemoryRoutine::Move, legacy_neon_memory_move };
     for (const auto* symbol : { "_memcpy$VARIANT$", "_memmove$VARIANT$" }) {
         registry.register_prefix("/libsystem_c.dylib", symbol, legacy_move,
-            Lookup::ImageAndCacheLocals, overlay, acceleration);
+            Lookup::ImageAndCacheLocals, overlay, acceleration, true);
     }
     constexpr auto platform_image = "/libsystem_platform.dylib";
     const UserlandHleRegistry::Handler platform_fill = MemoryRoutineAccelerator {
         MemoryRoutine::PlatformFill, neon_memory_fill };
     registry.register_function(platform_image, "__platform_memset",
-        platform_fill, Lookup::Image, overlay, acceleration);
+        platform_fill, Lookup::Image, overlay, acceleration, true);
     registry.register_function(platform_image, "__platform_memmove",
         MemoryRoutineAccelerator { MemoryRoutine::Move, neon_memory_move },
-        Lookup::Image, overlay, acceleration);
+        Lookup::Image, overlay, acceleration, true);
     registry.register_function(platform_image,
         "__platform_memset$VARIANT$Swift", platform_fill,
-        Lookup::ImageAndCacheLocals, overlay, acceleration);
+        Lookup::ImageAndCacheLocals, overlay, acceleration, true);
     registry.register_function(platform_image,
         "__platform_memmove$VARIANT$Swift",
         MemoryRoutineAccelerator { MemoryRoutine::Move,
             swift_platform_memory_move },
-        Lookup::ImageAndCacheLocals, overlay, acceleration);
+        Lookup::ImageAndCacheLocals, overlay, acceleration, true);
 }
 
 } // namespace ilemu

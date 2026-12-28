@@ -21,6 +21,10 @@ namespace {
     {
         // ccn uses fixed-width, little-endian ARM32 units, including leading
         // zero units. Read both operands before writing to allow output aliasing.
+        if (call.arguments_would_fault(4U)) {
+            call.resume_original_persistently();
+            return;
+        }
         const auto units = call.argument(0);
         constexpr std::uint32_t maximum_units = 512U;
         if (units == 0U || units > maximum_units) {
@@ -29,10 +33,16 @@ namespace {
         }
         const auto size =
             static_cast<std::size_t>(units) * sizeof(std::uint32_t);
-        const auto first = call.memory().read_bytes(call.argument(2), size);
-        const auto second = call.memory().read_bytes(call.argument(3), size);
         const auto result_size = size * (multiple ? 2U : 1U);
         const auto destination = call.argument(1);
+        if (call.would_fault(call.argument(2), size) ||
+            call.would_fault(call.argument(3), size) ||
+            call.would_fault(destination, result_size)) {
+            call.resume_original_persistently();
+            return;
+        }
+        const auto first = call.memory().read_bytes(call.argument(2), size);
+        const auto second = call.memory().read_bytes(call.argument(3), size);
         if (!first || !second || !call.memory().accessible(
                                     destination, result_size, MemoryPermission::Write)) {
             call.resume_original_persistently();
@@ -63,6 +73,10 @@ namespace {
 
     void power_modulo_arguments(UserlandHleCall& call, std::size_t first)
     {
+        if (call.arguments_would_fault(first + 4U) || call.would_fault(call.argument(first), 12U)) {
+            call.resume_original_persistently();
+            return;
+        }
         const auto context = call.argument(first);
         const auto destination = call.argument(first + 1U);
         const auto reduction = call.symbol_address("_cczp_mod");
@@ -79,6 +93,13 @@ namespace {
         }
         const auto size =
             static_cast<std::size_t>(*units) * sizeof(std::uint32_t);
+        if (call.would_fault(call.argument(first + 2U), size) ||
+            call.would_fault(call.argument(first + 3U), size) ||
+            call.would_fault(context + profile->modulus_offset, size) ||
+            call.would_fault(destination, size)) {
+            call.resume_original_persistently();
+            return;
+        }
         const auto base = call.memory().read_bytes(call.argument(first + 2U), size);
         const auto exponent =
             call.memory().read_bytes(call.argument(first + 3U), size);
@@ -119,26 +140,29 @@ void register_core_crypto_hle(UserlandHleRegistry& registry)
     for (const auto* image :
         { "/Security.framework/Security", "/libcorecrypto.dylib" }) {
         registry.register_guest_function(image, "_cczp_mod");
-        registry.register_function(image, "_cczp_power", power_modulo);
+        registry.register_function(image, "_cczp_power", power_modulo,
+            UserlandHleRegistry::SymbolLookup::Image,
+            UserlandHleRegistry::EntryPatch::Memory,
+            UserlandHleRegistry::RoutineKind::Bridge, true);
         // Private arithmetic entries can be covered by native code-integrity
         // checks. Accelerate instruction fetches without changing data reads.
         registry.register_function(image, "_cczp_power_ssma", power_modulo,
             UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals,
             UserlandHleRegistry::EntryPatch::InstructionFetch,
-            UserlandHleRegistry::RoutineKind::Acceleration);
+            UserlandHleRegistry::RoutineKind::Acceleration, true);
         registry.register_function(image, "_cczp_power_ssma_ws",
             power_modulo_workspace,
             UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals,
             UserlandHleRegistry::EntryPatch::InstructionFetch,
-            UserlandHleRegistry::RoutineKind::Acceleration);
+            UserlandHleRegistry::RoutineKind::Acceleration, true);
         registry.register_function(image, "_ccn_lcm", least_common_multiple,
             UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals,
             UserlandHleRegistry::EntryPatch::InstructionFetch,
-            UserlandHleRegistry::RoutineKind::Acceleration);
+            UserlandHleRegistry::RoutineKind::Acceleration, true);
         registry.register_function(image, "_ccn_gcd", greatest_common_divisor,
             UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals,
             UserlandHleRegistry::EntryPatch::InstructionFetch,
-            UserlandHleRegistry::RoutineKind::Acceleration);
+            UserlandHleRegistry::RoutineKind::Acceleration, true);
     }
 }
 

@@ -21,6 +21,8 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
     std::string_view* failed_symbol, bool allow_sparse, std::size_t* installed_count,
     std::vector<ArmFrontendPatch>* saved_patches, std::uint32_t data_pages)
 {
+    if (defer_parallel_call())
+        return {};
     if (installed_count)
         *installed_count = 0;
     if (failed_symbol)
@@ -219,6 +221,8 @@ UserlandHleCall::HostWait UserlandHleCall::take_host_wait()
 
 bool UserlandHleCall::restore_arm_frontend(std::span<const ArmFrontendPatch> patches)
 {
+    if (defer_parallel_call())
+        return false;
     if (patches.empty())
         return true;
     const AddressSpace::ExclusiveAccess access { memory_ };
@@ -298,6 +302,8 @@ std::optional<UserlandHleCall::ArmFrame> UserlandHleCall::prepare_arm_frame(
     std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
     std::uint32_t frame_bytes)
 {
+    if (defer_parallel_call())
+        return {};
     constexpr auto page = AddressSpace::page_size;
     if (registry_.routine_policy() != UserlandHleRegistry::RoutinePolicy::PreferFirmware ||
         std::endian::native != std::endian::little || image.empty() ||

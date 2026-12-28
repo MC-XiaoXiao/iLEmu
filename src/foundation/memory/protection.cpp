@@ -45,8 +45,8 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
             region_end, region->permissions);
         if (has_permission(region->permissions, MemoryPermission::Write)) {
             ensure_unique_page_map_locked();
-            for (auto page = pages_->lower_bound(static_cast<std::uint32_t>(cursor));
-                page != pages_->end() && page->first < region_end; ++page) {
+            for (auto page = pages_->pages.lower_bound(static_cast<std::uint32_t>(cursor));
+                page != pages_->pages.end() && page->first < region_end; ++page) {
                 if (page->second.file_writeback_capable)
                     page->second.file_writeback = true;
             }
@@ -113,7 +113,7 @@ void AddressSpace::update_shared_permissions_locked(std::uint32_t address, std::
     for (auto it = file_mappings_.lower_bound(address); it != file_mappings_.end() && it->first < end; ++it)
         if (it->second.mode != PageMappingMode::CopyOnWrite && !it->second.needs_copy)
             adjust(shared_bucket(it->second.backing.get()), it->first);
-    for (auto it = pages_->lower_bound(address); it != pages_->end() && it->first < end; ++it)
+    for (auto it = pages_->pages.lower_bound(address); it != pages_->pages.end() && it->first < end; ++it)
         if (it->second.shared_writable)
             adjust(shared_bucket(it->second), it->first);
 }
@@ -160,8 +160,8 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     // Publish previous shared writes before removing their writeback owner.
     // Subsequent writes use the same private-backing detach path as fork.
     static_cast<void>(flush_shared_file_pages_locked(address, end));
-    for (auto entry = pages_->lower_bound(address);
-        entry != pages_->end() && entry->first < end; ++entry) {
+    for (auto entry = pages_->pages.lower_bound(address);
+        entry != pages_->pages.end() && entry->first < end; ++entry) {
         auto& page = entry->second;
         page.copy_may_observe_shared |= page.shared_writable;
         page.shared_writable = false;

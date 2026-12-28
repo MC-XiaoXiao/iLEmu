@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -337,6 +338,9 @@ private:
 struct BlockArtifact {
     JitArtifactKey key;
     JitArtifactData data;
+    // Session-pool hits may outlive their store, but are never readmitted
+    // to another store's LRU. Only a resident owner consumes this credit.
+    mutable std::atomic<bool> native_reused { false };
 };
 
 enum class JitArtifactLookupProvenance : std::uint8_t {
@@ -456,7 +460,7 @@ public:
     void record_staged(const JitArtifactLookup& lookup) const noexcept;
     void record_native_imported(const JitArtifactLookup& lookup) const noexcept;
     // A successful native-template lookup is paired with completion even when
-    // import fails. Account for validation and its outcome under one lock.
+    // import fails. Only admission and removal require the store lock.
     void record_native_template_completed(const JitArtifactLookup& lookup,
         bool imported, bool newly_emitted, bool immutable_resident = false) const noexcept;
     void record_already_present(const JitArtifactLookup& lookup) const noexcept;
@@ -561,7 +565,12 @@ private:
         std::uint64_t benefit_generation { };
         std::uint64_t benefit_hits { };
         bool boot_working_set { };
-        bool native_reused { };
+        bool retention_checked { };
+
+        [[nodiscard]] bool retention_ready() const noexcept
+        {
+            return retention_checked && (boot_working_set || artifact->data.native_only());
+        }
     };
     struct PendingWriteback {
         std::shared_ptr<const BlockArtifact> artifact;
@@ -572,7 +581,7 @@ private:
         bool boot_working_set { };
     };
     struct DiskReadFlight {
-        std::condition_variable condition;
+        std::condition_variable_any condition;
         std::shared_ptr<const BlockArtifact> artifact;
         bool complete { };
         bool disk_hit { };
@@ -684,6 +693,7 @@ private:
         Failed,
     };
 
+    [[nodiscard]] bool lru_entry_already_hot(const ArtifactRecord& record) const;
     void touch_locked(ArtifactMap::iterator iterator) const;
     void erase_resident_locked(ArtifactMap::iterator iterator) const;
     void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
@@ -691,7 +701,7 @@ private:
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
     void note_artifact_consumed_locked(
         const JitArtifactLookup& lookup) const noexcept;
-    void record_native_imported_locked(
+    void record_first_native_import(
         const JitArtifactLookup& lookup) const noexcept;
     void mark_hotset_dirty_locked() const noexcept;
     [[nodiscard]] std::optional<HotsetSnapshot> hotset_snapshot_locked() const;
@@ -742,7 +752,7 @@ private:
         const CancellationCheck& cancellation_check,
         JitArtifactCompactionResult* compaction_result) const noexcept;
 
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     // Pointer-keyed resident and pending metadata is anchored by the immutable
     // artifact shared_ptr in each value. Their order lists borrow the same key.
     mutable ArtifactMap artifacts_;
@@ -781,7 +791,7 @@ private:
     mutable bool hotset_dirty_ { };
     mutable std::uint64_t hotset_mutation_generation_ { };
     mutable std::mutex persistence_mutex_;
-    mutable std::condition_variable writeback_condition_;
+    mutable std::condition_variable_any writeback_condition_;
     mutable bool writeback_stopping_ { };
     std::atomic<bool> writeback_pressure_ { };
     mutable bool writeback_disabled_ { };
@@ -794,6 +804,15 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
+    mutable std::atomic<std::uint64_t> lookups_ { };
+    mutable std::atomic<std::uint64_t> memory_hits_ { };
+    mutable std::atomic<std::uint64_t> memory_published_lookups_ { };
+    mutable std::atomic<std::uint64_t> native_pack_lookups_ { };
+    mutable std::atomic<std::uint64_t> validation_successes_ { };
+    mutable std::atomic<std::uint64_t> native_imported_ { };
+    mutable std::atomic<std::uint64_t> already_present_ { };
+    mutable std::atomic<std::uint64_t> demand_native_emitted_ { };
+    mutable std::atomic<std::uint64_t> demand_emit_failed_ { };
     mutable std::atomic<bool> portable_artifacts_available_ { };
     std::shared_ptr<JitNativeCache> native_persistent_cache_;
     std::filesystem::path native_cache_namespace_;

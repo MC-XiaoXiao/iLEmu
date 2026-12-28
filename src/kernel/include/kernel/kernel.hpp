@@ -197,9 +197,11 @@ public:
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
+    enum class ChildTopology { Initialize, Inherit };
     CompatibilityKernel(AddressSpace& memory, const CompatibilityKernel& parent,
         std::optional<bool> activated = std::nullopt,
-        LockdownCapabilities lockdown_capabilities = { });
+        LockdownCapabilities lockdown_capabilities = { },
+        ChildTopology topology = ChildTopology::Inherit);
 
     void attach(Cpu& cpu);
     void set_key_store(std::shared_ptr<KeyStore> key_store)
@@ -819,7 +821,8 @@ private:
         std::optional<DarwinConfiguration> configuration,
         std::shared_ptr<DisplayState> display,
         const CompatibilityKernel* parent,
-        UserlandHleRegistry::RoutinePolicy routine_policy);
+        UserlandHleRegistry::RoutinePolicy routine_policy,
+        ChildTopology topology = ChildTopology::Initialize);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;
@@ -1141,7 +1144,7 @@ private:
         std::uint32_t mapping_size, std::uint64_t file_offset,
         bool shared_cache_mapping = false,
         std::shared_ptr<const MachOImage> parsed_image = { }, int descriptor = -1);
-    void install_commpage();
+    void install_commpage(bool reuse_resident = false);
     void configure_darwin_notify_state();
     struct PendingMachSend {
         KernelSharedState::MachSendWaiters::Handle ticket;

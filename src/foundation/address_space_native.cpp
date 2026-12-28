@@ -410,7 +410,7 @@ public:
                 if (!lock)
                     return {};
             }
-            auto [entry, inserted] = memory_.pages_->try_emplace(base);
+            auto [entry, inserted] = memory_.pages_->pages.try_emplace(base);
             if (!inserted)
                 return {};
             auto& resident = entry->second;
@@ -551,7 +551,8 @@ public:
         if (memory_.find_page_locked(base))
             return eligible(base, true) ? mirror_page(base, true) : std::nullopt;
         // Never clone a fork-shared page map for a speculative read.
-        if (memory_.pages_.use_count() != 1 || memory_.vm_translation_locked(base / page_size))
+        if (memory_.pages_->shared.load(std::memory_order_acquire) ||
+            memory_.vm_translation_locked(base / page_size))
             return {};
         const auto offset = mapping->file_offset + (base - start);
         if (offset >= mapping->backing->end_offset)
@@ -945,7 +946,7 @@ private:
         return JitBackendCapabilities::runtime_memory_table_links &&
                memory_.jit_page_table_enabled_ && memory_.jit_write_page_table_enabled_ &&
                !memory_.exclusive_write_observer_ &&
-               memory_.parallel_access_ && memory_.pages_.use_count() == 1;
+               memory_.parallel_access_ && !memory_.pages_->shared.load(std::memory_order_acquire);
     }
 
     bool validate_canonical_page(CanonicalPage& mapping, std::uint64_t file_copy_revision) const
@@ -1097,10 +1098,10 @@ std::size_t AddressSpace::trim_idle_native_memory()
             pool->trim_idle();
     }
     file_page_cache_->trim_idle();
-    if (pages_.use_count() != 1)
+    if (pages_->shared.load(std::memory_order_acquire))
         return 0;
     std::size_t released = 0;
-    for (auto it = pages_->begin(); it != pages_->end();) {
+    for (auto it = pages_->pages.begin(); it != pages_->pages.end();) {
         const auto& [base, page] = *it++;
         if (!page.backing || !page.file_cached || page.write_generation || page.instructions ||
             page.shared_writable || page.copy_may_observe_shared || page.file_writeback_capable ||
@@ -1124,7 +1125,7 @@ std::size_t AddressSpace::trim_idle_native_memory()
         // tracking until VM unmap and revalidate before the next execution.
         note_native_page_change_locked(address);
         uncache_page_locked(address);
-        pages_->erase(std::prev(it));
+        pages_->pages.erase(std::prev(it));
         --resident_current_;
         refresh_jit_page_locked(address);
         released += page_size;

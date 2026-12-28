@@ -532,6 +532,12 @@ public:
     {
         return std::shared_lock { cold().instruction_mutex };
     }
+    [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read(bool acquire) const
+    {
+        if (!acquire)
+            return {};
+        return lock_instruction_read();
+    }
     [[nodiscard]] std::shared_lock<std::shared_mutex> try_lock_instruction_read() const
     {
         return std::shared_lock { cold().instruction_mutex, std::try_to_lock };
@@ -577,6 +583,16 @@ public:
     // checked callback path.
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
+    // Once published to a fork peer, the original bytes stay read-only
+    // even after the other address space drops its last reference.
+    void mark_copy_on_write_shared() noexcept
+    {
+        copy_on_write_shared_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool copy_on_write_shared() const noexcept
+    {
+        return copy_on_write_shared_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool reflects_file_writes() const noexcept
     {
         return reflects_file_writes_;
@@ -659,6 +675,7 @@ private:
     bool shared_vnode_ { };
     // A published weak owner token must survive the next private write.
     std::atomic<bool> shared_identity_published_ { };
+    std::atomic<bool> copy_on_write_shared_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
@@ -958,7 +975,7 @@ private:
         const Key& key);
     void prune_mutable_pages_locked();
 
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     FilePageCacheLimits limits_;
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;

@@ -2541,7 +2541,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count)
 {
     const auto key = file_page_key(mapping, file_offset, byte_count, false);
-    std::unique_lock cache_lock { mutex_, std::try_to_lock };
+    std::shared_lock cache_lock { mutex_, std::try_to_lock };
     if (!cache_lock)
         return {};
     const auto entry = pages_.find(key);
@@ -2578,7 +2578,13 @@ bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& map
     if (mapping->immutable_snapshot || mapping->immutable_file_view)
         return false;
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
-    const std::scoped_lock lock { mutex_ };
+    if (!shared_vnode) {
+        std::shared_lock lock { mutex_ };
+        const auto cached = pages_.find(key);
+        if (cached != pages_.end() && cached->second.page)
+            return cached->second.page->needs_file_read();
+    }
+    const std::unique_lock lock { mutex_ };
     auto page = find_page_locked(key);
     return !page || page->needs_file_read();
 }
@@ -3089,6 +3095,14 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     if (mapping->shared_anonymous_pages)
         return mapping->shared_anonymous_pages->at(file_offset);
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
+    if (!shared_vnode) {
+        const std::shared_lock lock { mutex_ };
+        const auto cached = pages_.find(key);
+        if (cached != pages_.end() && cached->second.page &&
+            (pages_.size() < limits_.maximum_pages - limits_.maximum_pages / 4U ||
+                std::next(cached->second.position) == lru_.end()))
+            return cached->second.page;
+    }
     // Recheck EOF after publication, outside the cache lock. An old mapping
     // can win the insertion race even after a new generation has been opened.
     const auto refresh = [&](const std::shared_ptr<GuestPageBacking>& page) {
@@ -3417,13 +3431,13 @@ bool native_tracked_writes(std::uint64_t from, std::uint64_t to,
 
 std::size_t FilePageCache::page_count() const
 {
-    const std::scoped_lock lock { mutex_ };
+    const std::shared_lock lock { mutex_ };
     return lru_.size();
 }
 
 FilePageCacheStats FilePageCache::stats() const
 {
-    const std::scoped_lock lock { mutex_ };
+    const std::shared_lock lock { mutex_ };
     return stats_;
 }
 

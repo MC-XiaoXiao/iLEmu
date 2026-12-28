@@ -18,6 +18,8 @@ namespace ilemu {
 void UserlandHleCall::suspend_until(std::function<bool()> ready,
     Continuation completion, std::uint64_t completion_sequence)
 {
+    if (defer_parallel_call())
+        return;
     if (!ready || !completion || pending_ready_ || tail_call_address_ ||
         resume_original_ || resume_original_persistently_)
         throw std::logic_error { "invalid pending HLE continuation" };
@@ -29,6 +31,8 @@ void UserlandHleCall::suspend_until(std::function<bool()> ready,
 void UserlandHleCall::suspend_for_host(std::function<bool()> ready,
     Continuation completion, HostCompletionTicket ticket)
 {
+    if (defer_parallel_call())
+        return;
     suspend_until(std::move(ready), std::move(completion));
     pending_ticket_ = std::move(ticket);
     pending_host_continuation_ = true;

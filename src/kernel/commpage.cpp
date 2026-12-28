@@ -13,7 +13,7 @@
 
 namespace ilemu {
 
-void CompatibilityKernel::install_commpage()
+void CompatibilityKernel::install_commpage(bool reuse_resident)
 {
     // ARM cpu_capabilities.h: capabilities at +0x20, configured CPU count
     // at +0x22, and active/physical/logical counts at +0x34/35/36.
@@ -47,6 +47,17 @@ void CompatibilityKernel::install_commpage()
         page[0x37] = page_shift;
     }
     const auto install = [&](std::uint32_t address) {
+        // Rewriting an unchanged fork page detaches the entire cloned page
+        // map. Verify the bytes, since a guest can replace its mapping.
+        if (reuse_resident) {
+            const TaskVmEvents::Scope inspection { nullptr };
+            if (memory_.matches_private_resident_bytes(address, page))
+                return;
+            // A replacement may be shared with the parent or have an
+            // instruction overlay. Install a fresh private page in the child.
+            if (memory_.mapped(address))
+                static_cast<void>(memory_.unmap(address, AddressSpace::page_size));
+        }
         if (!memory_.mapped(address))
             static_cast<void>(memory_.map(
                 address, AddressSpace::page_size, MemoryPermission::Read));

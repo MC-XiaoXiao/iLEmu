@@ -29,7 +29,11 @@ void FileIoQueue::stage(std::shared_ptr<FileIoOperation> operation)
 {
     const std::lock_guard lock { mutex_ };
     const auto size = operation->size;
-    operations_.push_back(std::move(operation));
+    {
+        const std::lock_guard owners { owners_mutex_ };
+        operations_.push_back(std::move(operation));
+        publish_size_locked();
+    }
     bytes_ += size;
 }
 std::shared_ptr<FileIoOperation> FileIoQueue::front() const
@@ -79,7 +83,11 @@ void FileIoQueue::retire_front()
 {
     const std::lock_guard lock { mutex_ };
     bytes_ -= operations_.front()->size;
-    operations_.pop_front();
+    {
+        const std::lock_guard owners { owners_mutex_ };
+        operations_.pop_front();
+        publish_size_locked();
+    }
 }
 void FileIoQueue::start()
 {
@@ -146,7 +154,11 @@ void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
         std::find(operations_.begin(), operations_.end(), operation);
     const auto first = found == operations_.begin();
     bytes_ -= operation->size;
-    operations_.erase(found);
+    {
+        const std::lock_guard owners { owners_mutex_ };
+        operations_.erase(found);
+        publish_size_locked();
+    }
     operation->error = darwin::error::operation_canceled;
     operation->committed = true;
     operation->description.reset();
@@ -169,7 +181,20 @@ void FileIoQueue::abandon(std::uint32_t owner)
 }
 bool FileIoQueue::owns(std::uint32_t owner) const
 {
-    const std::lock_guard lock { mutex_ };
+    if (empty())
+        return false;
+    const std::lock_guard lock { owners_mutex_ };
+    return owns_locked(owner);
+}
+bool FileIoQueue::owns_concurrent(std::uint32_t owner) const
+{
+    if (empty())
+        return false;
+    const std::unique_lock lock { owners_mutex_, std::try_to_lock };
+    return !lock.owns_lock() || owns_locked(owner);
+}
+bool FileIoQueue::owns_locked(std::uint32_t owner) const
+{
     for (const auto* list : { &operations_, &admissions_ })
         if (std::any_of(
                 list->begin(), list->end(), [owner](const auto& operation) {

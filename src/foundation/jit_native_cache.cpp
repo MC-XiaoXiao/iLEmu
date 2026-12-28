@@ -1269,7 +1269,7 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
             if (decoded) decoded->data.native_template = Dynarmic::A32::DeserializeNativeCodeTemplate(decoded->native);
             if (decoded && decoded->data.native_template &&
                 decoded->data.native_template->LocationDescriptor() == key.location_descriptor) {
-                auto artifact = std::make_shared<const BlockArtifact>(BlockArtifact{key, std::move(decoded->data)});
+                auto artifact = std::make_shared<const BlockArtifact>(key, std::move(decoded->data));
                 impl_->decoded_hits.fetch_add(1, std::memory_order_relaxed);
                 return artifact;
             }

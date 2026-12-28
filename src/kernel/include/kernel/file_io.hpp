@@ -8,6 +8,7 @@
 #include "foundation/shared_file_writeback.hpp"
 #include "kernel/guest_read_buffer.hpp"
 #include "kernel/open_file_offset.hpp"
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <filesystem>
@@ -89,8 +90,7 @@ public:
         std::uint32_t owner) const;
     [[nodiscard]] bool empty() const
     {
-        const std::lock_guard lock { mutex_ };
-        return operations_.empty() && admissions_.empty();
+        return active_entries_.load(std::memory_order_acquire) == 0U;
     }
     [[nodiscard]] bool abandoned_head() const
     {
@@ -119,7 +119,9 @@ public:
     void wait(std::shared_ptr<FileIoOperation> operation)
     {
         const std::lock_guard lock { mutex_ };
+        const std::lock_guard owners { owners_mutex_ };
         admissions_.push_back(std::move(operation));
+        publish_size_locked();
     }
     [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
     [[nodiscard]] std::shared_ptr<FileIoOperation> admissible(
@@ -127,14 +129,18 @@ public:
     void retire_admission()
     {
         const std::lock_guard lock { mutex_ };
+        const std::lock_guard owners { owners_mutex_ };
         admissions_.pop_front();
+        publish_size_locked();
     }
     // Admissions carry no issued host work and can be freed on image exit.
     void prune_abandoned_admissions()
     {
         const std::lock_guard lock { mutex_ };
+        const std::lock_guard owners { owners_mutex_ };
         std::erase_if(admissions_,
             [](const auto& operation) { return operation->abandoned; });
+        publish_size_locked();
     }
     void pop();
     void abandon(std::uint32_t owner);
@@ -156,6 +162,8 @@ public:
     void repeat_write(FileIoOperation& operation);
     void cancel(const std::shared_ptr<FileIoOperation>& operation);
     [[nodiscard]] bool owns(std::uint32_t owner) const;
+    // A busy queue can conservatively force a serial retry.
+    [[nodiscard]] bool owns_concurrent(std::uint32_t owner) const;
     void set_shared_file_writer(std::shared_ptr<HostSharedFileWriter> writer)
     {
         const std::lock_guard lock { mutex_ };
@@ -164,7 +172,16 @@ public:
     void start_ready();
 
 private:
+    // Writers hold mutex_ before owners_mutex_. Ownership queries only
+    // inspect queue membership and the immutable owner of each entry.
     std::recursive_mutex& mutex_;
+    mutable std::mutex owners_mutex_;
+    std::atomic<std::size_t> active_entries_ {};
+    void publish_size_locked()
+    {
+        active_entries_.store(operations_.size() + admissions_.size(), std::memory_order_release);
+    }
+    [[nodiscard]] bool owns_locked(std::uint32_t owner) const;
     void start();
     std::function<void()> completion_wake_;
     bool reliable_completion_wake_ { };

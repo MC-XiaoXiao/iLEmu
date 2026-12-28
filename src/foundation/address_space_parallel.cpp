@@ -150,7 +150,7 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
             const auto base = access.address & ~(page_size - 1U);
             const auto* page = vm.find_page_locked(base);
             return access.size && access.size <= page_size - (access.address - base) &&
-                page && page->backing && !page->shared_writable && !page->file_cached &&
+                page && page->backing && !page->externally_mutable_backing() && !page->file_cached &&
                 !page->copy_on_write_possible && !vm.exclusive_write_observer_ &&
                 !page->backing->shared_write_tracking_enabled() && vm.native_memory_session_ &&
                 vm.native_memory_session_->has_canonical_page(base);
@@ -161,7 +161,7 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
     // Shared aliases, faults, COW and observers retain the full safe point.
     if (size == 0 || size > page_size ||
         (address & (page_size - 1U)) > page_size - size ||
-        !page || !page->backing || page->shared_writable || page->file_cached ||
+        !page || !page->backing || page->externally_mutable_backing() || page->file_cached ||
         page->copy_on_write_possible || exclusive_write_observer_ ||
         page->backing->shared_write_tracking_enabled()) {
         mutex_.quiesce();
@@ -194,7 +194,7 @@ void AddressSpace::grant_parallel_page_locked(std::uint32_t address, bool writin
     const auto* page = find_page_locked(base);
     // Cross-address-space writable aliases and observed shared storage retain
     // the existing checked path. COW writes detach before reaching this point.
-    if (!page || !page->backing || page->shared_writable ||
+    if (!page || !page->backing || page->externally_mutable_backing() ||
         page->backing->shared_write_tracking_enabled() ||
         !jit_read_page_table_)
         return;

@@ -195,8 +195,8 @@ bool AddressSpace::verify_canonical_immutable_domain()
                     return false;
             }
         }
-        for (auto it = pages_->lower_bound(interval.guest_start);
-             it != pages_->end() && it->first < interval.guest_end; ++it) {
+        for (auto it = pages_->pages.lower_bound(interval.guest_start);
+             it != pages_->pages.end() && it->first < interval.guest_end; ++it) {
             const auto& page = it->second;
             const auto offset = interval.file_offset + (it->first - interval.guest_start);
             if (!page.backing || !page.file_cached || page.shared_writable ||
@@ -341,6 +341,8 @@ bool AddressSpace::overlay_instructions(
                 return false;
             auto [entry, inserted] = prepared.try_emplace(base);
             if (inserted) {
+                const auto backing_read = page->backing->lock_instruction_read(
+                    !page->instructions && page->externally_mutable_backing());
                 entry->second = std::make_shared<Bytes>(
                     page->instructions ? *page->instructions
                                        : page->backing->copy_bytes());

@@ -14,6 +14,7 @@
 #include "foundation/shared_page_group.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <boost/container_hash/hash.hpp>
 #include <cstring>
 #include <iterator>
@@ -51,6 +52,18 @@ namespace {
     std::atomic<std::uint64_t> write_batch_failures { };
     std::atomic<std::uint64_t> write_touched_pages { };
     std::atomic<std::uint64_t> write_copy_on_write_detaches { };
+
+    std::shared_ptr<GuestPageBacking> copy_page_backing(const auto& page)
+    {
+        const auto lock = page.backing->lock_instruction_read(page.externally_mutable_backing());
+        auto copy = std::make_shared<GuestPageBacking>(*page.backing);
+        // Replacing foreign native storage must keep an existing alias in
+        // the bucket already charged to the VM's read and write masks.
+        if (page.writable_alias() && page.backing->native_slot())
+            copy->shared_group_id.store(page.backing->shared_group_id.load(
+                std::memory_order_relaxed), std::memory_order_relaxed);
+        return copy;
+    }
 
     constexpr std::uint32_t page_base(std::uint32_t address)
     {
@@ -190,7 +203,11 @@ void AddressSpace::set_task_vm_events(std::shared_ptr<TaskVmEvents> events)
     auto lock = write_lock();
     task_vm_events_ = std::move(events);
     clear_jit_page_table_locked();
-    for (const auto& [address, page] : *pages_) {
+    // A fresh clone has no JIT tables yet. Creation populates them later.
+    if (!jit_read_page_table_ && !jit_write_page_table_ &&
+        !jit_instruction_page_table_ && exclusive_write_tracked_pages_.empty())
+        return;
+    for (const auto& [address, page] : pages_->pages) {
         static_cast<void>(page);
         refresh_jit_page_locked(address);
     }
@@ -339,7 +356,7 @@ std::optional<SharedMemoryIdentity> AddressSpace::shared_memory_identity(
             // Publish a stable ordinary backing before exporting its owner
             // token. Active mirrors will drop the old slot by identity.
             note_canonical_page_change_locked(page_base(address));
-            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
+            page.backing = copy_page_backing(page);
             changed = true;
         }
         if (changed) {
@@ -383,7 +400,7 @@ void AddressSpace::set_parallel_access(bool enabled)
     jit_page_table_enabled_ = true;
     if (!jit_read_page_table_ && !jit_write_page_table_)
         return;
-    for (const auto& [address, page] : *pages_) {
+    for (const auto& [address, page] : pages_->pages) {
         static_cast<void>(page);
         refresh_jit_page_locked(address);
     }
@@ -405,7 +422,7 @@ std::uint8_t** AddressSpace::jit_instruction_page_table()
     auto lock = write_lock();
     if (!jit_instruction_page_table_) {
         jit_instruction_page_table_ = std::make_unique<JitPageTableStorage>();
-        for (const auto& [address, page] : *pages_) {
+        for (const auto& [address, page] : pages_->pages) {
             static_cast<void>(page);
             refresh_jit_page_locked(address);
         }
@@ -593,9 +610,9 @@ void AddressSpace::track_exclusive_access(
     for (std::uint64_t base = first; base < end; base += page_size) {
         const auto page_address = static_cast<std::uint32_t>(base);
         const auto mask = reservation_granule_mask(address, size, page_address);
-        const auto [tracked, inserted] =
+        const auto [reservation, inserted] =
             exclusive_write_tracked_pages_.try_emplace(page_address, 0U);
-        tracked.value() |= mask;
+        reservation.value() |= mask;
         const auto* page = find_page_locked(page_address);
         if (page != nullptr && page->shared_writable && page->backing)
             track_exclusive_backing_locked(page->backing.get());
@@ -860,8 +877,8 @@ void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     } else if (jit_read_page_table_ || jit_write_page_table_) {
         // map_or adds permissions. A data-only addition cannot change execute
         // access, and data translations exist only for materialized pages.
-        for (auto it = pages_->lower_bound(first);
-             it != pages_->end() && it->first < end; ++it)
+        for (auto it = pages_->pages.lower_bound(first);
+             it != pages_->pages.end() && it->first < end; ++it)
             refresh_jit_page_locked(it->first);
     }
     note_native_range_change_locked(first, end);
@@ -979,19 +996,20 @@ void AddressSpace::unmap_range_locked(
     note_native_range_change_locked(address, end);
     native_write_tracked_pages_.erase_range(address, end);
     native_canonical_tracked_pages_.erase_range(address, end);
-    auto page = pages_->lower_bound(address);
-    if (pages_.use_count() != 1 && page != pages_->end() && page->first < end) {
+    auto page = pages_->pages.lower_bound(address);
+    if (page != pages_->pages.end() && page->first < end &&
+        pages_->shared.load(std::memory_order_acquire)) {
         ensure_unique_page_map_locked();
-        page = pages_->lower_bound(address);
+        page = pages_->pages.lower_bound(address);
     }
-    while (page != pages_->end() && page->first < end) {
+    while (page != pages_->pages.end() && page->first < end) {
         const auto base = page->first;
         uncache_page_locked(base);
         resident_current_ -= page->second.backing ? 1U : 0U;
-        if (page->second.shared_writable || page->second.copy_may_observe_shared)
+        if (page->second.writable_alias())
             adjust_shared_locked(shared_bucket(page->second), -1,
                 -(page->second.shared_writable && writable_page_locked(base)));
-        page = pages_->erase(page);
+        page = pages_->pages.erase(page);
         refresh_jit_page_locked(base);
     }
     clear_page_permissions_locked(address, end);
@@ -1040,8 +1058,8 @@ std::shared_ptr<FileWritebackRequest> AddressSpace::flush_shared_file_pages_lock
     std::uint32_t address, std::uint64_t end, bool synchronous)
 {
     SharedFileWriteback writeback { shared_file_writer_ };
-    auto page = pages_->lower_bound(address);
-    while (page != pages_->end() && page->first < end) {
+    auto page = pages_->pages.lower_bound(address);
+    while (page != pages_->pages.end() && page->first < end) {
         if (page->second.file_writeback && page->second.backing &&
             page->second.backing->file_backed())
             writeback.append(page->second.backing);
@@ -1104,9 +1122,9 @@ class AddressSpace::RetiredMappings {
 public:
     VmMap vm_map;
     VmMap translation_profile_map;
-    std::shared_ptr<PageMap> pages { std::make_shared<PageMap>() };
+    std::shared_ptr<SharedPageMap> pages { std::make_shared<SharedPageMap>() };
     std::map<std::uint32_t, FileMapping> file_mappings;
-    std::array<std::unique_ptr<PageLookupChunk>, page_lookup_chunk_count> page_lookup;
+    std::array<std::shared_ptr<PageLookupChunk>, page_lookup_chunk_count> page_lookup;
     std::array<std::shared_ptr<PagePermissionChunk>, page_permission_chunk_count> page_permissions;
     std::array<std::unique_ptr<PagePermissionChunk>, page_permission_chunk_count> vm_translations;
 };
@@ -1134,6 +1152,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     native_image_probe_address_.reset();
     native_release_store_.reset();
     native_canonical_arenas_.fill({});
+    imported_native_slots_ = false;
     invalidate_native_mirrors_locked();
     native_write_tracked_pages_.clear();
     native_canonical_tracked_pages_.clear();
@@ -1148,6 +1167,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     pages_.swap(retired->pages);
     file_mappings_.swap(retired->file_mappings);
     page_lookup_.swap(retired->page_lookup);
+    shared_lookup_chunks_.reset();
     page_permissions_.swap(retired->page_permissions);
     shared_permission_chunks_.reset();
     vm_translations_.swap(retired->vm_translations);
@@ -1303,7 +1323,7 @@ bool AddressSpace::private_data_range_locked(std::uint32_t address,
         const auto* page = find_page_locked(current);
         // Leave aliases and demand-paged files to the guest. Anonymous zero
         // pages and private COW backings can be written without a file fault.
-        if (page && page->shared_writable)
+        if (page && page->externally_mutable_backing())
             return false;
         if (page && page->backing) {
             if (page->backing->shared_write_tracking_enabled())
@@ -1334,7 +1354,7 @@ bool AddressSpace::direct_private_data_range_locked(std::uint32_t address,
         if (!table->entries()[base / page_size])
             return false;
         const auto* page = find_page_locked(static_cast<std::uint32_t>(base));
-        if (!page || !page->backing || page->shared_writable ||
+        if (!page || !page->backing || page->externally_mutable_backing() ||
             page->backing->shared_write_tracking_enabled())
             return false;
     }
@@ -1357,7 +1377,7 @@ bool AddressSpace::try_write_leased_locked(
     auto* page = find_page_locked(base);
     if (!allows_direct_write_locked(base, page,
             page_permission_locked(index), vm_translation_locked(index), false) ||
-        page->shared_writable || page->copy_may_observe_shared ||
+        page->externally_mutable_backing() ||
         page->backing.use_count() != 1 || page->backing->file_backed() ||
         page->backing->has_immutable_bytes())
         return false;
@@ -1585,9 +1605,9 @@ bool AddressSpace::private_anonymous_range(std::uint32_t address, std::uint32_t 
     if ((file != file_mappings_.end() && file->first < end) ||
         (file != file_mappings_.begin() && std::prev(file)->second.end > first))
         return false;
-    for (auto it = pages_->lower_bound(first); it != pages_->end() && it->first < end; ++it) {
+    for (auto it = pages_->pages.lower_bound(first); it != pages_->pages.end() && it->first < end; ++it) {
         const auto& page = it->second;
-        if (page.shared_writable || page.copy_may_observe_shared || page.file_cached ||
+        if (page.externally_mutable_backing() || page.file_cached ||
             (page.backing && page.backing->file_backed()))
             return false;
     }
@@ -1650,6 +1670,18 @@ std::optional<std::uint32_t> AddressSpace::read_resident_u32(std::uint32_t addre
 bool AddressSpace::matches_resident_bytes(
     std::uint32_t address, std::span<const std::byte> expected) const
 {
+    return matches_resident_bytes_impl(address, expected, false);
+}
+
+bool AddressSpace::matches_private_resident_bytes(
+    std::uint32_t address, std::span<const std::byte> expected) const
+{
+    return matches_resident_bytes_impl(address, expected, true);
+}
+
+bool AddressSpace::matches_resident_bytes_impl(std::uint32_t address,
+    std::span<const std::byte> expected, bool require_private) const
+{
     if (expected.empty() || range_overflows(address, expected.size()))
         return false;
     auto lock = read_lock();
@@ -1662,8 +1694,13 @@ bool AddressSpace::matches_resident_bytes(
         const auto* page = find_page_locked(address);
         if (!page || !page->backing)
             return false;
+        if (require_private && (page->file_cached || page->externally_mutable_backing() ||
+                page->backing->shared_write_tracking_enabled() || page->instructions))
+            return false;
         const auto offset = address & (page_size - 1U);
         const auto chunk = std::min<std::size_t>(page_size - offset, expected.size());
+        const auto backing_read = page->backing->lock_instruction_read(
+            page->externally_mutable_backing());
         if (std::memcmp(page->backing->bytes().data() + offset, expected.data(), chunk) != 0)
             return false;
         expected = expected.subspan(chunk);
@@ -1679,10 +1716,13 @@ void AddressSpace::copy_resident_bytes_locked(
         const auto* page = find_page_locked(address);
         const auto offset = address & (page_size - 1U);
         const auto chunk = std::min<std::size_t>(page_size - offset, data.size());
-        if (page && page->backing)
+        if (page && page->backing) {
+            const auto backing_read = page->backing->lock_instruction_read(
+                page->externally_mutable_backing());
             std::copy_n(page->backing->bytes().begin() + offset, chunk, data.begin());
-        else
+        } else {
             std::fill_n(data.begin(), chunk, std::byte { });
+        }
         data = data.subspan(chunk);
         address += static_cast<std::uint32_t>(chunk);
     }
@@ -1762,7 +1802,7 @@ bool AddressSpace::install_immutable_patched_pages(std::uint32_t base,
         const auto& view = atlas->immutable_file_view;
         auto backing = std::make_shared<GuestPageBacking>(GuestPageBacking::BorrowedBytes {
             view->range(position, page_size).first<page_size>(), atlas, position });
-        auto [it, inserted] = pages_->try_emplace(va);
+        auto [it, inserted] = pages_->pages.try_emplace(va);
         auto& page = it->second;
         if (inserted)
             cache_page_locked(va, page);
@@ -1845,8 +1885,8 @@ bool AddressSpace::transform_file_mapping(std::uint32_t address,
     if (mapping == file_mappings_.end() ||
         mapping->second.mode != PageMappingMode::CopyOnWrite)
         return false;
-    const auto resident = pages_->lower_bound(address);
-    if (resident != pages_->end() && resident->first < mapping->second.end)
+    const auto resident = pages_->pages.lower_bound(address);
+    if (resident != pages_->pages.end() && resident->first < mapping->second.end)
         return false;
     immutable_change_locked(address, mapping->second.end, true);
     note_native_range_change_locked(address, mapping->second.end);
@@ -1877,7 +1917,7 @@ AddressSpace::share_pages(std::uint32_t address, std::uint32_t size)
 bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
     std::vector<std::shared_ptr<GuestPageBacking>>* output)
 {
-    const bool shared_page_map = pages_.use_count() != 1;
+    const bool shared_page_map = pages_->shared.load(std::memory_order_acquire);
     for (std::uint64_t base = address; base < end; base += page_size) {
         if (!ensure_page_locked(static_cast<std::uint32_t>(base)))
             return false;
@@ -1897,18 +1937,16 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
         if (!page.backing) {
             page.backing = std::make_shared<GuestPageBacking>();
             record_resident_page_locked();
-        } else if (page.backing->native_slot() || page.file_cached ||
-                   (page.copy_on_write_possible && !page.shared_writable &&
-                       page.backing.use_count() != 1)) {
-            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
+        } else if (page.backing->native_slot() || page.needs_private_copy()) {
+            page.backing = copy_page_backing(page);
         }
         page.file_cached = false;
         atlas_pages_.erase(static_cast<std::uint32_t>(base));
         group.attach(*page.backing);
         if (!page.shared_writable)
             adjust_shared_locked(shared_bucket(page), 1, writable_page_locked(static_cast<std::uint32_t>(base)));
-        page.copy_may_observe_shared = false;
         page.shared_writable = true;
+        page.copy_may_observe_shared = false;
         if (page.instructions)
             mark_written_locked(static_cast<std::uint32_t>(base), page_size);
         page.copy_on_write_possible = false;
@@ -2004,12 +2042,12 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
     const auto initial_tracking_epoch =
         GuestPageBacking::shared_write_tracking_epoch();
     std::size_t tracking_transitions = 0;
-    bool check_all_canonical = pages_.use_count() != 1;
+    bool check_all_canonical = pages_->shared.load(std::memory_order_acquire);
     ensure_unique_page_map_locked();
     for (std::size_t index = 0; index < backings.size(); ++index) {
         const auto base =
             address + static_cast<std::uint32_t>(index * page_size);
-        if (pages_->contains(base))
+        if (pages_->pages.contains(base))
             return false;
     }
     // An imported COW view can still observe writes through the owner's
@@ -2024,7 +2062,10 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
             ++region;
         const auto permissions = region->permissions;
         const auto base = address + offset;
-        check_all_canonical |= static_cast<bool>(backings[index]->native_slot());
+        if (backings[index]->native_slot()) {
+            imported_native_slots_ = true;
+            check_all_canonical = true;
+        }
         const auto file_writeback_capable =
             mode == PageMappingMode::SharedFile &&
             backings[index]->file_backed();
@@ -2035,14 +2076,14 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
         // including before the first write to a copy-on-write mapping.
         if (auto* tracker = backings[index]->surface_tracker())
             tracker->disable();
-        auto [page, inserted] = pages_->emplace(base,
+        auto [page, inserted] = pages_->pages.emplace(base,
             Page { backings[index], 0, backings[index]->has_immutable_bytes(),
                 shared_writable, file_writeback_capable, file_writeback,
                 !shared_writable, { },
                 !shared_writable && !backings[index]->has_immutable_bytes() });
         if (inserted) {
             record_resident_page_locked();
-            if (shared_writable || page->second.copy_may_observe_shared) {
+            if (page->second.writable_alias()) {
                 group.attach(*backings[index]);
                 adjust_shared_locked(shared_bucket(page->second), 1,
                     shared_writable && has_permission(permissions, MemoryPermission::Write));
@@ -2251,6 +2292,8 @@ std::optional<std::vector<std::byte>> AddressSpace::read_bytes(
                     const auto chunk = std::min<std::size_t>(
                         page_size - offset, size - copied);
                     if (page != nullptr && page->backing) {
+                        const auto backing_read = page->backing->lock_instruction_read(
+                            page->externally_mutable_backing());
                         std::copy_n(page->backing->bytes().begin() + offset,
                             chunk,
                             result.begin() +
@@ -2295,6 +2338,8 @@ std::optional<std::string> AddressSpace::read_c_string(
                     page_size - offset, maximum_size - consumed);
                 if (page == nullptr || !page->backing)
                     return result;
+                const auto backing_read = page->backing->lock_instruction_read(
+                    page->externally_mutable_backing());
                 const auto bytes = page->backing->bytes();
                 for (std::size_t index = 0; index < chunk; ++index) {
                     const auto value = std::to_integer<char>(
@@ -2319,14 +2364,14 @@ const AddressSpace::Page* AddressSpace::find_page_locked(
 {
     const auto index = static_cast<std::size_t>(address / page_size);
     const auto& chunk = page_lookup_[index / page_lookup_chunk_size];
-    return chunk ? (*chunk)[index % page_lookup_chunk_size] : nullptr;
+    return chunk ? chunk->pages[index % page_lookup_chunk_size] : nullptr;
 }
 
 AddressSpace::Page* AddressSpace::find_page_locked(std::uint32_t address)
 {
     const auto index = static_cast<std::size_t>(address / page_size);
     const auto& chunk = page_lookup_[index / page_lookup_chunk_size];
-    return chunk ? (*chunk)[index % page_lookup_chunk_size] : nullptr;
+    return chunk ? chunk->pages[index % page_lookup_chunk_size] : nullptr;
 }
 
 const AddressSpace::FileMapping* AddressSpace::find_file_mapping_locked(
@@ -2345,7 +2390,7 @@ AddressSpace::Page* AddressSpace::ensure_page_locked(std::uint32_t address)
     if (auto* page = find_page_locked(address); page && page->backing)
         return page;
     const auto base = page_base(address);
-    auto [page, inserted] = pages_->try_emplace(base);
+    auto [page, inserted] = pages_->pages.try_emplace(base);
     if (inserted)
         cache_page_locked(base, page->second);
     bool faulted = false;
@@ -2393,6 +2438,8 @@ bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
                 return false;
         }
     }
+    if (mapping.transform && backing->native_slot())
+        imported_native_slots_ = true;
     if (!page.backing)
         record_resident_page_locked();
     page.backing = std::move(backing);
@@ -2465,7 +2512,7 @@ bool AddressSpace::fault_file_pages(std::uint32_t address, std::size_t size)
         const auto byte_count =
             static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 page_size, mapping.backing->end_offset - file_offset));
-        auto [resident, inserted] = pages_->try_emplace(current);
+        auto [resident, inserted] = pages_->pages.try_emplace(current);
         if (inserted)
             cache_page_locked(current, resident->second);
         if (!fault_file_page_locked(
@@ -2552,28 +2599,39 @@ void AddressSpace::unmap_file_mappings_locked(
     }
 }
 
+AddressSpace::PageLookupChunk& AddressSpace::writable_lookup_chunk_locked(std::size_t index)
+{
+    auto& chunk = page_lookup_[index];
+    if (!chunk)
+        chunk = std::make_shared<PageLookupChunk>();
+    else if (shared_lookup_chunks_.test(index))
+        chunk = std::make_shared<PageLookupChunk>(*chunk);
+    shared_lookup_chunks_.reset(index);
+    return *chunk;
+}
+
 void AddressSpace::cache_page_locked(std::uint32_t address, Page& page)
 {
     const auto index = static_cast<std::size_t>(address / page_size);
-    auto& chunk = page_lookup_[index / page_lookup_chunk_size];
-    if (!chunk)
-        chunk = std::make_unique<PageLookupChunk>();
-    (*chunk)[index % page_lookup_chunk_size] = &page;
+    auto& chunk = writable_lookup_chunk_locked(index / page_lookup_chunk_size);
+    chunk.set(index % page_lookup_chunk_size, &page);
 }
 
 void AddressSpace::uncache_page_locked(std::uint32_t address)
 {
     const auto index = static_cast<std::size_t>(address / page_size);
-    auto& chunk = page_lookup_[index / page_lookup_chunk_size];
-    if (chunk)
-        (*chunk)[index % page_lookup_chunk_size] = nullptr;
+    const auto chunk = index / page_lookup_chunk_size;
+    if (page_lookup_[chunk])
+        writable_lookup_chunk_locked(chunk).set(index % page_lookup_chunk_size, nullptr);
 }
 
 void AddressSpace::ensure_unique_page_map_locked()
 {
-    if (pages_.use_count() == 1)
+    if (!pages_->shared.load(std::memory_order_acquire))
         return;
-    pages_ = std::make_shared<PageMap>(*pages_);
+    auto detached = std::make_shared<SharedPageMap>();
+    detached->pages = pages_->pages;
+    pages_ = std::move(detached);
     rebuild_page_lookup_locked();
 }
 
@@ -2581,7 +2639,8 @@ void AddressSpace::rebuild_page_lookup_locked()
 {
     for (auto& chunk : page_lookup_)
         chunk.reset();
-    for (auto& [address, page] : *pages_)
+    shared_lookup_chunks_.reset();
+    for (auto& [address, page] : pages_->pages)
         cache_page_locked(address, page);
 }
 
@@ -2597,7 +2656,7 @@ void AddressSpace::ensure_jit_page_tables_locked()
         jit_private_exclusive_bitmap_ = std::make_unique<JitPageBitmapStorage>();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
-    for (const auto& [address, page] : *pages_) {
+    for (const auto& [address, page] : pages_->pages) {
         static_cast<void>(page);
         refresh_jit_page_locked(address);
     }
@@ -2635,6 +2694,14 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     auto* read_table = refresh == JitPageRefresh::All ? jit_read_page_table_.get() : nullptr;
     auto* write_entry = jit_write_page_table_ ? &jit_write_page_table_->entries()[index] : nullptr;
     if (write_entry && *write_entry) {
+        // A fork revokes writes even in dormant worker views. Unlike a
+        // backing change, it leaves the read pointer and touched set valid.
+        if (refresh == JitPageRefresh::Write && parallel_state_) {
+            for (auto& [slot, view] : parallel_state_->views) {
+                static_cast<void>(slot);
+                view->writes.set_entry(index, nullptr);
+            }
+        }
         *write_entry = nullptr;
         if (jit_private_exclusive_bitmap_)
             jit_private_exclusive_bitmap_->set_bit(index, false);
@@ -2653,14 +2720,14 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     const auto* page = find_page_locked(base);
     // The table is selected only while this address space is exclusively
     // owned. Shared mappings still require their backing's synchronization.
-    const bool direct_read_safe = !parallel_access_ ||
-        (page != nullptr && !page->shared_writable && page->backing &&
-            !page->backing->shared_write_tracking_enabled());
+    const bool direct_read_safe = page && page->backing &&
+        !page->externally_mutable_backing() &&
+        (!parallel_access_ || !page->backing->shared_write_tracking_enabled());
     const auto translation = task_vm_events_ ? vm_translation_locked(index) : 7U;
     if (read_table) {
         std::uint8_t* pointer = nullptr;
         if (direct_read_safe && (translation & permission_bits(MemoryPermission::Read)) != 0U &&
-            (flags & read_required) == read_required && page && page->backing)
+            (flags & read_required) == read_required)
             pointer = jit_page_pointer(page->backing->bytes().data(), base);
         read_table->set_entry(index, pointer);
     }
@@ -2777,18 +2844,13 @@ GuestPageBacking& AddressSpace::writable_backing_locked(
     if (!page.backing) {
         page.backing = std::make_shared<GuestPageBacking>();
         record_resident_page_locked();
-    } else {
-        if (page.file_cached ||
-            (page.copy_on_write_possible && !page.shared_writable &&
-                page.backing.use_count() != 1)) {
-            if (performance_counters().enabled())
-                write_copy_on_write_detaches.fetch_add(
-                    1, std::memory_order_relaxed);
-            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
-            if (guest_write)
-                if (auto* actor = access_actor(context))
-                    actor->copy_on_write();
-        }
+    } else if (page.needs_private_copy()) {
+        if (performance_counters().enabled())
+            write_copy_on_write_detaches.fetch_add(1, std::memory_order_relaxed);
+        page.backing = copy_page_backing(page);
+        if (guest_write)
+            if (auto* actor = access_actor(context))
+                actor->copy_on_write();
     }
     page.file_cached = false;
     page.copy_on_write_possible = false;
@@ -3033,13 +3095,13 @@ void AddressSpace::stamp_instruction_pages_locked(
     // Execute permission can return after untracked data writes, including
     // direct JIT stores. Reuse the local write stamp at that boundary; ordinary
     // data mapping changes need not revoke instruction views elsewhere.
-    const auto first = pages_->lower_bound(address);
-    if (first == pages_->end() || first->first >= end)
+    const auto first = pages_->pages.lower_bound(address);
+    if (first == pages_->pages.end() || first->first >= end)
         return;
     ensure_unique_page_map_locked();
     const auto generation = ++write_generation_;
-    for (auto page = pages_->lower_bound(address);
-        page != pages_->end() && page->first < end; ++page)
+    for (auto page = pages_->pages.lower_bound(address);
+        page != pages_->pages.end() && page->first < end; ++page)
         page->second.write_generation = generation;
 }
 
@@ -3085,8 +3147,10 @@ std::optional<T> AddressSpace::read_integer(
                 const auto* page = find_page_locked(address);
                 if (page != nullptr && page->backing) {
                     T value = 0;
-                    const auto bytes = access == MemoryPermission::Execute &&
-                                               page->instructions
+                    const bool overlay = access == MemoryPermission::Execute && page->instructions;
+                    const auto backing_read = page->backing->lock_instruction_read(
+                        !overlay && page->externally_mutable_backing());
+                    const auto bytes = overlay
                         ? std::span<const std::byte, page_size> { *page->instructions }
                         : page->backing->bytes();
                     for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -3107,9 +3171,14 @@ std::optional<T> AddressSpace::read_integer(
                         address + static_cast<std::uint32_t>(i);
                     const auto* page = find_page_locked(current);
                     const auto byte_offset = current & (page_size - 1U);
+                    const bool overlay = access == MemoryPermission::Execute && page &&
+                        page->instructions;
+                    const auto backing_read = !overlay && page && page->backing
+                        ? page->backing->lock_instruction_read(
+                              page->externally_mutable_backing())
+                        : std::shared_lock<std::shared_mutex> { };
                     const auto byte = std::to_integer<T>(
-                        access == MemoryPermission::Execute && page &&
-                                page->instructions
+                        overlay
                             ? (*page->instructions)[byte_offset]
                             : read_byte_locked(page, byte_offset));
                     value |= static_cast<T>(byte << (i * 8U));
@@ -3238,11 +3307,17 @@ bool AddressSpace::compare_exchange_integer(
                 return failed();
         }
         T current_value = 0;
-        for (std::size_t index = 0; index < sizeof(T); ++index) {
-            current_value |=
-                static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
-                                   offset + static_cast<std::uint32_t>(index)))
-                               << (index * 8U));
+        {
+            const auto backing_read = page.backing
+                ? page.backing->lock_instruction_read(
+                      !instruction_write.owns_lock() && page.externally_mutable_backing())
+                : std::shared_lock<std::shared_mutex> { };
+            for (std::size_t index = 0; index < sizeof(T); ++index) {
+                current_value |=
+                    static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
+                                       offset + static_cast<std::uint32_t>(index)))
+                                   << (index * 8U));
+            }
         }
         if (current_value != expected) {
             if constexpr (!Reserved)
@@ -3273,6 +3348,9 @@ bool AddressSpace::compare_exchange_integer(
         if (!initialized)
             return failed();
         auto& page = *initialized;
+        const auto backing_read = page.backing
+            ? page.backing->lock_instruction_read(page.externally_mutable_backing())
+            : std::shared_lock<std::shared_mutex> { };
         current_value |= static_cast<T>(std::to_integer<T>(read_byte_locked(
                                             &page, current & (page_size - 1U)))
                                         << (i * 8U));
@@ -3364,11 +3442,17 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
                                            page.shared_writable)
                                      : std::unique_lock<std::shared_mutex> { };
         T previous = 0;
-        for (std::size_t index = 0; index < sizeof(T); ++index) {
-            previous |=
-                static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
-                                   offset + static_cast<std::uint32_t>(index)))
-                               << (index * 8U));
+        {
+            const auto backing_read = page.backing
+                ? page.backing->lock_instruction_read(
+                      !instruction_write.owns_lock() && page.externally_mutable_backing())
+                : std::shared_lock<std::shared_mutex> { };
+            for (std::size_t index = 0; index < sizeof(T); ++index) {
+                previous |=
+                    static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
+                                       offset + static_cast<std::uint32_t>(index)))
+                                   << (index * 8U));
+            }
         }
         bool jit_eligibility_changed = false;
         auto& backing = writable_backing_locked(
@@ -3391,6 +3475,9 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
         if (!initialized)
             return std::nullopt;
         auto& page = *initialized;
+        const auto backing_read = page.backing
+            ? page.backing->lock_instruction_read(page.externally_mutable_backing())
+            : std::shared_lock<std::shared_mutex> { };
         previous |= static_cast<T>(std::to_integer<T>(read_byte_locked(
                                        &page, current & (page_size - 1U)))
                                    << (index * 8U));
@@ -3462,6 +3549,12 @@ bool AddressSpace::write64(std::uint32_t address, std::uint64_t value,
     const ExecutionMemoryContext* context)
 {
     return write_integer(address, value, context);
+}
+
+bool AddressSpace::needs_file_fault(std::uint32_t address, std::size_t size) const
+{
+    auto lock = metadata_lock();
+    return range_needs_file_fault_locked(address, size);
 }
 
 bool AddressSpace::accessible(
@@ -3627,7 +3720,7 @@ bool AddressSpace::matches_immutable_file_data(std::uint32_t base,
                 page = find_page_locked(page_address);
                 // Instruction-fetch overlays have separate storage. A private
                 // data patch is acceptable only if every requested byte agrees.
-                if (page && (!page->backing || page->shared_writable ||
+                if (page && (!page->backing || page->externally_mutable_backing() ||
                         page->backing->shared_write_tracking_enabled()))
                     return false;
                 previous_page = page_address;
@@ -3927,9 +4020,10 @@ std::size_t AddressSpace::resident_page_count() const
 std::size_t AddressSpace::shared_page_count() const
 {
     auto lock = read_lock();
-    const auto shared_metadata = pages_.use_count() != 1;
+    // Diagnostics count live peers. Only the sticky flag may authorize mutation.
+    const bool shared_metadata = pages_.use_count() > 1;
     return static_cast<std::size_t>(std::count_if(
-        pages_->begin(), pages_->end(), [shared_metadata](const auto& entry) {
+        pages_->pages.begin(), pages_->pages.end(), [shared_metadata](const auto& entry) {
             return entry.second.backing &&
                    (shared_metadata || entry.second.backing.use_count() != 1);
         }));
@@ -3939,7 +4033,7 @@ std::size_t AddressSpace::cached_file_mapping_count() const
 {
     auto lock = read_lock();
     return static_cast<std::size_t>(
-        std::count_if(pages_->begin(), pages_->end(),
+        std::count_if(pages_->pages.begin(), pages_->pages.end(),
             [](const auto& entry) { return entry.second.file_cached; }));
 }
 
@@ -4001,20 +4095,24 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
 
     // Fork can change the write eligibility of every parent-private backing.
     invalidate_native_mirrors_locked();
-    // Copy direct storage before either address space can inherit it. A
-    // stopped helper may retain the old slot until its next mapping refresh;
-    // its slot pin is independent of these guest backing references.
     auto* source = const_cast<AddressSpace*>(this);
-    for (auto& [base, page] : *source->pages_) {
-        if (page.backing && page.backing->native_slot()) {
-            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
-            source->refresh_jit_page_locked(base);
-        }
-    }
     result->vm_map_ = vm_map_;
     result->translation_profile_map_ = translation_profile_map_;
     std::size_t non_copy_index = 0;
-    for (const auto& [address, page] : *pages_) {
+    constexpr auto write = permission_bits(MemoryPermission::Write);
+    // A local slot pins its arena even after the native session ends.
+    // Avoid fetching every backing's cold metadata on ordinary JIT forks.
+    const bool check_slots = native_memory_session_ || imported_native_slots_ ||
+        std::ranges::any_of(native_canonical_arenas_, [](const auto& arena) { return bool(arena); });
+    const auto inherit_page = [&](std::uint32_t address, Page& page) {
+        if (!page.backing)
+            return;
+        // A stopped native helper can still pin a slot after its session
+        // ends. Replacing the backing requires a full refresh, even for
+        // mappings that will be omitted from the child.
+        const bool native = check_slots && page.backing->native_slot();
+        if (native)
+            page.backing = copy_page_backing(page);
         while (non_copy_index < non_copy_regions.size() &&
                non_copy_regions[non_copy_index].end <= address) {
             ++non_copy_index;
@@ -4025,14 +4123,42 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
             non_copy_regions[non_copy_index].end > address &&
             non_copy_regions[non_copy_index].inheritance ==
                 VmInheritance::None;
-        if (!absent_from_child && page.backing && !page.shared_writable) {
-            page.copy_on_write_possible = true;
-            const_cast<AddressSpace*>(this)->trim_vm_translations_locked(
-                address, static_cast<std::uint64_t>(address) + page_size,
-                static_cast<std::uint8_t>(7U & ~static_cast<unsigned>(permission_bits(MemoryPermission::Write))));
-            const_cast<AddressSpace*>(this)->refresh_jit_page_locked(address);
+        if (!absent_from_child && !page.shared_writable) {
+            page.backing->mark_copy_on_write_shared();
+            const bool was_cow = page.copy_on_write_possible;
+            // Direct writes are impossible on a private COW page. A VM
+            // write charge, however, can precede a failed multi-page store
+            // or survive VM_PROT_COPY. Preserve fork's pmap accounting.
+            if (!was_cow || (vm_translation_locked(address / page_size) & write)) {
+                source->trim_vm_translations_locked(address,
+                    static_cast<std::uint64_t>(address) + page_size,
+                    static_cast<std::uint8_t>(7U & ~static_cast<unsigned>(write)));
+            }
+            if (!was_cow) {
+                page.copy_on_write_possible = true;
+                if (!native)
+                    source->refresh_jit_page_locked(address, JitPageRefresh::Write);
+            }
+        }
+        if (native)
+            source->refresh_jit_page_locked(address);
+    };
+    // Both lookups refer to the same PageMap. Detaching it rebuilds all
+    // pointers, and individual chunk edits must also detach published storage.
+    for (std::size_t c = 0; c < page_lookup_.size(); ++c) {
+        const auto& chunk = page_lookup_[c];
+        if (!chunk)
+            continue;
+        result->page_lookup_[c] = chunk;
+        for (std::size_t word = 0; word < chunk->occupied.size(); ++word) {
+            for (auto bits = chunk->occupied[word]; bits; bits &= bits - 1) {
+                const auto offset = word * 64U + static_cast<unsigned>(std::countr_zero(bits));
+                const auto index = c * page_lookup_chunk_size + offset;
+                inherit_page(static_cast<std::uint32_t>(index * page_size), *chunk->pages[offset]);
+            }
         }
     }
+    pages_->shared.store(true, std::memory_order_release);
     result->pages_ = pages_;
     result->resident_current_ = resident_current_.load();
     result->mapped_page_count_ = mapped_page_count_.load();
@@ -4042,7 +4168,8 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     result->native_shared_write_counts_ = native_shared_write_counts_;
     result->native_shared_read_mask_ = native_shared_read_mask();
     result->native_shared_write_mask_ = native_shared_write_mask();
-    result->rebuild_page_lookup_locked();
+    source->shared_lookup_chunks_.set();
+    result->shared_lookup_chunks_.set();
     result->page_permissions_ = page_permissions_;
     source->shared_permission_chunks_.set();
     result->shared_permission_chunks_.set();

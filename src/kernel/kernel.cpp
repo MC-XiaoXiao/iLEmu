@@ -435,10 +435,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
 
 CompatibilityKernel::CompatibilityKernel(AddressSpace& memory,
     const CompatibilityKernel& parent, std::optional<bool> activated,
-    LockdownCapabilities lockdown_capabilities)
+    LockdownCapabilities lockdown_capabilities, ChildTopology topology)
     : CompatibilityKernel { memory, parent.output_, parent.rootfs_,
         parent.device_model_, activated, lockdown_capabilities, std::nullopt,
-        parent.display_state_, &parent, parent.userland_hle_.routine_policy() }
+        parent.display_state_, &parent, parent.userland_hle_.routine_policy(), topology }
 {
 }
 
@@ -448,7 +448,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::optional<DarwinConfiguration> configuration,
     std::shared_ptr<DisplayState> display,
     const CompatibilityKernel* parent,
-    UserlandHleRegistry::RoutinePolicy routine_policy)
+    UserlandHleRegistry::RoutinePolicy routine_policy, ChildTopology topology)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::move(rootfs) }
@@ -456,7 +456,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     , hfs_volumes_ { parent ? parent->hfs_volumes_
                             : hfs::VolumeLayout { rootfs_,
                                   device_model_.memory.storage_bytes } }
-    , hfs_metadata_ { rootfs_ }
+    , hfs_metadata_ { parent ? parent->hfs_metadata_ : hfs::MetadataProvider { rootfs_ } }
     , display_state_ { display ? std::move(display)
                               : std::make_shared<DisplayState>(
                                     device_model_.screen.panel,
@@ -521,11 +521,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     memory_.set_file_generation_registry(
         shared_state_->guest_file_generation_registry);
     memory_.set_shared_file_writer(shared_state_->shared_file_writer);
-    shared_state_->file_io.set_shared_file_writer(shared_state_->shared_file_writer);
-    audio_service_->set_output_gain(shared_state_->audio_output_gain);
     core_audio_hle_.set_output_gain(shared_state_->audio_output_gain);
-    shared_state_->shared_mapping_page_cache->set_generation_registry(
-        shared_state_->guest_file_generation_registry);
     opengles_hle_.set_surface_clients(core_surface_hle_);
     opengles_hle_.set_scanout_query([this](std::uint32_t id) {
         return mobile_framebuffer_hle_.scans_surface(id);
@@ -533,6 +529,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     opengles_hle_.set_guest_capabilities(
         open_gles_capabilities_for_device(device_model_.screen.accelerator));
     if (!parent) {
+        shared_state_->file_io.set_shared_file_writer(shared_state_->shared_file_writer);
+        audio_service_->set_output_gain(shared_state_->audio_output_gain);
+        shared_state_->shared_mapping_page_cache->set_generation_registry(
+            shared_state_->guest_file_generation_registry);
         display_state_->set_orientation_resolver(
             [state = shared_state_, scenes = scene_coordinator_](
                 std::uint32_t owner_process_id) {
@@ -833,7 +833,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             process_.pid, std::move(record));
     }
     memory_.set_task_vm_events(task_vm_events_);
-    install_commpage();
+    const bool inherited = parent && topology == ChildTopology::Inherit;
+    if (inherited)
+        virtual_processor_count_ = parent->virtual_processor_count_;
+    install_commpage(inherited);
 }
 
 void CompatibilityKernel::configure_darwin_notify_state()
@@ -911,8 +914,9 @@ bool CompatibilityKernel::set_virtual_processor_count(
         processor_count > std::numeric_limits<std::uint8_t>::max()) {
         return false;
     }
+    const bool unchanged = virtual_processor_count_ == processor_count;
     virtual_processor_count_ = static_cast<std::uint32_t>(processor_count);
-    install_commpage();
+    install_commpage(unchanged);
     return true;
 }
 
@@ -5499,7 +5503,7 @@ bool CompatibilityKernel::can_continue_thread(const Cpu& cpu) const
     // An enabled sampler need not exclude the entire one-second period.
     constexpr std::chrono::nanoseconds watchdog = execution::NativeDispatch::max_watchdog;
     return !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
-        pending_thread_aborts_.empty() && !shared_state_->file_io.owns(process_.pid) &&
+        pending_thread_aborts_.empty() && !shared_state_->file_io.owns_concurrent(process_.pid) &&
         !userland_hle_.has_deferred_guest_calls() &&
         (!shared_state_->microstackshots.sample_due_within(
              shared_state_->clock.last_sampled_now(), 2 * watchdog.count()) ||

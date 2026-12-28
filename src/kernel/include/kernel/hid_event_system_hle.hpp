@@ -43,6 +43,12 @@ public:
     [[nodiscard]] bool is_event_consumer(
         std::uint32_t process, std::size_t processor) const;
     [[nodiscard]] bool has_pending_or_consumer(std::uint32_t process, std::size_t processor) const;
+    // Conservatively defer polls that could need the input queue or a
+    // sensor deadline, without taking either device lock in a JIT lane.
+    [[nodiscard]] bool may_receive_samples(std::uint32_t process, std::size_t processor) const
+    {
+        return consumer_process_ == process && consumer_processor_ == processor;
+    }
     [[nodiscard]] bool pending_event_ready(
         std::uint32_t process, std::size_t processor, std::uint64_t now) const;
     void visit_interactive_processors(std::uint32_t process,
