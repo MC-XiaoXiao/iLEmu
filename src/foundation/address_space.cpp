@@ -1115,6 +1115,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     file_mappings_.swap(retired->file_mappings);
     page_lookup_.swap(retired->page_lookup);
     page_permissions_.swap(retired->page_permissions);
+    shared_permission_chunks_.reset();
     vm_translations_.swap(retired->vm_translations);
     resident_pages_ = { };
     clear_jit_page_table_locked();
@@ -3829,6 +3830,8 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     result->file_mappings_ = file_mappings_;
     result->rebuild_page_lookup_locked();
     result->page_permissions_ = page_permissions_;
+    source->shared_permission_chunks_.set();
+    result->shared_permission_chunks_.set();
     result->tracked_write_ranges_ = tracked_write_ranges_;
     result->write_tracked_pages_ = write_tracked_pages_;
     result->write_generation_ = write_generation_;
@@ -3899,20 +3902,14 @@ void AddressSpace::add_page_permissions_locked(
         const auto chunk_begin = page % page_permission_chunk_size;
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
-        auto& chunk = page_permissions_[chunk_index];
-        if (!chunk) {
-            chunk = std::make_shared<PagePermissionChunk>();
-            std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-                chunk->begin() +
-                    static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-                static_cast<std::uint8_t>(mapped_page_flag | bits));
+        const auto flags = static_cast<std::uint8_t>(mapped_page_flag | bits);
+        const bool empty = !page_permissions_[chunk_index];
+        auto& chunk = writable_page_permission_chunk_locked(page);
+        if (empty) {
+            std::fill_n(chunk.begin() + static_cast<std::ptrdiff_t>(chunk_begin), chunk_end, flags);
         } else {
-            if (chunk.use_count() != 1)
-                chunk = std::make_shared<PagePermissionChunk>(*chunk);
-            for (auto index = chunk_begin; index < chunk_begin + chunk_end;
-                ++index)
-                (*chunk)[index] |=
-                    static_cast<std::uint8_t>(mapped_page_flag | bits);
+            for (auto index = chunk_begin; index < chunk_begin + chunk_end; ++index)
+                chunk[index] |= flags;
         }
         page += chunk_end;
     }
@@ -3935,7 +3932,7 @@ void AddressSpace::set_page_permissions_locked(
         auto& chunk = page_permissions_[chunk_index];
         if (chunk_end == page_permission_chunk_size && permission_bits(permissions) < 8) {
             // Large cache mappings repeat the same complete chunks in
-            // every process. The permanent owner forces COW on partial edits.
+            // every process. Detach before the first partial edit.
             static const auto uniform = [] {
                 std::array<std::shared_ptr<PagePermissionChunk>, 8> chunks;
                 for (unsigned i = 0; i < chunks.size(); ++i) {
@@ -3945,18 +3942,12 @@ void AddressSpace::set_page_permissions_locked(
                 return chunks;
             }();
             chunk = uniform[permission_bits(permissions)];
+            shared_permission_chunks_.set(chunk_index);
             page += chunk_end;
             continue;
         }
-        if (!chunk) {
-            chunk = std::make_shared<PagePermissionChunk>();
-        } else if (chunk.use_count() != 1) {
-            chunk = std::make_shared<PagePermissionChunk>(*chunk);
-        }
-        std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-            chunk->begin() +
-                static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-            flags);
+        auto& writable = writable_page_permission_chunk_locked(page);
+        std::fill_n(writable.begin() + static_cast<std::ptrdiff_t>(chunk_begin), chunk_end, flags);
         page += chunk_end;
     }
 }
@@ -3976,13 +3967,11 @@ void AddressSpace::clear_page_permissions_locked(
         auto& chunk = page_permissions_[chunk_index];
         if (chunk_end == page_permission_chunk_size) {
             chunk.reset();
+            shared_permission_chunks_.reset(chunk_index);
         } else if (chunk) {
-            if (chunk.use_count() != 1)
-                chunk = std::make_shared<PagePermissionChunk>(*chunk);
-            std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-                chunk->begin() +
-                    static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-                std::uint8_t { });
+            auto& writable = writable_page_permission_chunk_locked(page);
+            std::fill_n(writable.begin() + static_cast<std::ptrdiff_t>(chunk_begin),
+                chunk_end, std::uint8_t { });
         }
         page += chunk_end;
     }
@@ -3998,12 +3987,15 @@ std::uint8_t AddressSpace::page_permission_locked(std::size_t page_index) const
 AddressSpace::PagePermissionChunk&
 AddressSpace::writable_page_permission_chunk_locked(std::size_t page_index)
 {
-    auto& chunk = page_permissions_[page_index / page_permission_chunk_size];
-    if (!chunk) {
+    const auto index = page_index / page_permission_chunk_size;
+    auto& chunk = page_permissions_[index];
+    if (!chunk)
         chunk = std::make_shared<PagePermissionChunk>();
-    } else if (chunk.use_count() != 1) {
+    else if (!shared_permission_chunks_.test(index))
+        return *chunk;
+    else
         chunk = std::make_shared<PagePermissionChunk>(*chunk);
-    }
+    shared_permission_chunks_.reset(index);
     return *chunk;
 }
 

@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -907,6 +908,9 @@ private:
     std::array<std::shared_ptr<PagePermissionChunk>,
         page_permission_chunk_count>
         page_permissions_ { };
+    // A fork or a uniform mapping publishes an immutable chunk. The first
+    // partial edit detaches even if the other VM has since dropped its copy.
+    std::bitset<page_permission_chunk_count> shared_permission_chunks_;
     std::unique_ptr<JitPageTableStorage> jit_instruction_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_read_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_write_page_table_;
