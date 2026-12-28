@@ -1271,19 +1271,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     if (vnode == 0)
         return ReturnValue::failure(error::not_supported);
     namespace wire = darwin::record_lock;
-    if (!memory_.accessible(address, wire::size, MemoryPermission::Read))
+    struct UserFlock {
+        std::int64_t start;
+        std::int64_t length;
+        std::uint32_t pid;
+        std::uint16_t type;
+        std::uint16_t whence;
+    };
+    static_assert(sizeof(UserFlock) == wire::size &&
+                  std::endian::native == std::endian::little);
+    UserFlock request;
+    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { &request, 1 })))
         return ReturnValue::failure(error::bad_address);
-    const auto start = memory_.read64(address + wire::start_offset);
-    const auto length = memory_.read64(address + wire::length_offset);
-    const auto kind = memory_.read16(address + wire::type_offset);
-    const auto whence = memory_.read16(address + wire::whence_offset);
-    if (!start || !length || !kind || !whence)
-        return ReturnValue::failure(error::bad_address);
-    if (*kind != wire::read && *kind != wire::write && *kind != wire::unlock)
+    const bool query = operation == darwin::fcntl_command::get_record_lock;
+    if (request.type != wire::read && request.type != wire::write &&
+        (query || request.type != wire::unlock))
         return ReturnValue::failure(error::invalid_argument);
 
     std::int64_t base = 0;
-    switch (*whence) {
+    switch (request.whence) {
     case SEEK_SET:
         break;
     case SEEK_CUR:
@@ -1302,8 +1308,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         return ReturnValue::failure(error::invalid_argument);
     }
     constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
-    const auto relative = std::bit_cast<std::int64_t>(*start);
-    const auto span = std::bit_cast<std::int64_t>(*length);
+    const auto relative = request.start;
+    const auto span = request.length;
     if (base < 0 || relative < -base)
         return ReturnValue::failure(error::invalid_argument);
     if (relative > maximum - base)
@@ -1314,7 +1320,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     if (span > 0 && span - 1 > maximum - beginning)
         return ReturnValue::failure(error::value_too_large);
 
-    const auto mode = *kind == wire::write ? bsd::AdvisoryLockKind::Exclusive
+    const auto mode = request.type == wire::write ? bsd::AdvisoryLockKind::Exclusive
                                            : bsd::AdvisoryLockKind::Shared;
     const auto low = static_cast<std::uint64_t>(beginning + std::min<std::int64_t>(span, 0));
     const auto high = static_cast<std::uint64_t>(beginning) +
@@ -1323,14 +1329,30 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         span == 0 ? std::nullopt : std::optional { high } };
     const auto owner = bsd::RecordLockOwner::process(pid());
     const auto& registry = shared_state_->advisory_file_locks;
-    if (*kind == wire::unlock) {
+    if (query) {
+        const auto conflict = registry->record_conflict(vnode, owner, range);
+        if (conflict) {
+            request.start = static_cast<std::int64_t>(conflict->start);
+            request.length = conflict->end
+                ? static_cast<std::int64_t>(*conflict->end - conflict->start) : 0;
+            request.pid = conflict->owner_pid;
+            request.type = conflict->kind == bsd::AdvisoryLockKind::Exclusive
+                ? wire::write : wire::read;
+            request.whence = SEEK_SET;
+        } else {
+            request.type = wire::unlock;
+        }
+        return memory_.copy_to_user(address, std::as_bytes(std::span { &request, 1 }))
+            ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+    }
+    if (request.type == wire::unlock) {
         registry->unlock_record_lock(vnode, owner, range);
         shared_state_->note_io_event_transition();
         return { };
     }
     const auto access = opened.status_flags & flags::access_mode;
-    if ((*kind == wire::read && access == flags::write_only) ||
-        (*kind == wire::write && access == flags::read_only))
+    if ((request.type == wire::read && access == flags::write_only) ||
+        (request.type == wire::write && access == flags::read_only))
         return ReturnValue::failure(error::bad_file_descriptor);
     if (registry->try_set_record_lock(vnode, owner, range)) {
         shared_state_->note_io_event_transition();

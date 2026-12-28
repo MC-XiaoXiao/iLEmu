@@ -947,7 +947,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         return preallocate_file(args);
     if (operation == 51U || operation == 85U) // F_FULLFSYNC / F_BARRIERFSYNC
         return sync_file(fd, file_sync);
-    if (operation == fcntl_command::set_record_lock ||
+    if (operation == fcntl_command::get_record_lock ||
+        operation == fcntl_command::set_record_lock ||
         operation == fcntl_command::set_record_lock_wait)
         return record_lock(fd, operation, args[2]);
     if (operation == fcntl_command::static_content)
