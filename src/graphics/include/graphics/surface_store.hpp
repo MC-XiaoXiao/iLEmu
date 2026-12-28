@@ -170,6 +170,8 @@ public:
         // Client-owned images can be rewritten through the original mapping
         // without a writable CoreSurface lock.
         bool client_memory { };
+        // Only set for an owned IOSurface with a resolved non-global property.
+        bool non_global {};
     };
 
     struct Backing {
@@ -207,19 +209,22 @@ public:
     // registry; callers import individual mappings through Lookup as firmware
     // passes their IDs between tasks.
     void share_registry(const SurfaceStore& peer);
+    [[nodiscard]] bool process_private(std::uint32_t id) const;
+    void mark_externally_shared(std::uint32_t id);
     // Device-assigned transport names are published explicitly and must not
     // be issued to ordinary automatically numbered surfaces.
     void reserve_identifier(std::uint32_t id);
     [[nodiscard]] std::uint32_t allocate_identifier();
     [[nodiscard]] std::uint64_t publication_watermark() const;
     [[nodiscard]] bool publish(AddressSpace& memory, Backing backing);
+    enum class Lookup { NumericId, ResolvedMachPort };
     enum class SharedPageOwnership { Borrowed, NewlyAllocated };
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease> publish_shared_pages(
         Backing backing, std::uint32_t data_offset,
         std::vector<std::shared_ptr<GuestPageBacking>> pages,
         SharedPageOwnership ownership = SharedPageOwnership::Borrowed);
     [[nodiscard]] std::optional<SharedPages> shared_pages(
-        std::uint32_t id) const;
+        std::uint32_t id, Lookup lookup = Lookup::NumericId) const;
     // Logical row and mapping bounds only. Never observes pending pixels.
     [[nodiscard]] static bool valid_shared_argb(const SharedPages&);
     [[nodiscard]] static bool same_argb_backing(const SharedPages&, const SharedPages&);
@@ -266,18 +271,19 @@ public:
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         const SurfacePublicationGate::Publication& authority);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
-        std::uint32_t id) const;
+        std::uint32_t id, Lookup lookup = Lookup::NumericId) const;
     // A kernel transport port retains its shared backing independently of
     // every process-local client until the port object itself is reclaimed.
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease>
-    acquire_transport_lease(std::uint32_t id, const HostSurface* expected = nullptr) const;
+    acquire_transport_lease(std::uint32_t id, const HostSurface* expected = nullptr,
+        Lookup lookup = Lookup::NumericId) const;
     [[nodiscard]] bool matches_publication(
         std::uint32_t id, std::uint64_t sequence) const;
     [[nodiscard]] std::optional<Backing> import(
         AddressSpace& memory, std::uint32_t id, std::uint32_t mapping_address);
     [[nodiscard]] std::optional<Backing> import(AddressSpace& memory,
         const SharedMapping& expected, std::uint32_t mapping_address,
-        std::uint64_t* mapping_lease_token);
+        std::uint64_t* mapping_lease_token, Lookup lookup = Lookup::NumericId);
     // CoreSurface wrappers and graphics API surfaces own the shared backing
     // independently. Retain/release local ownership without duplicating the
     // process mapping or the registry's per-store reference.
@@ -368,7 +374,13 @@ private:
     struct SyncState {
         std::mutex mutex;
         std::vector<std::uint64_t> shared_page_generations;
+        // Initial and cleared surfaces often have a uniform guest baseline.
+        // Preserve it losslessly even across GPU writes and shared aliases.
         std::vector<std::uint32_t> guest_pixel_snapshot;
+        std::size_t uniform_count {};
+        std::uint32_t uniform_pixel {};
+        void compact_snapshot();
+        std::vector<std::uint32_t>& snapshot();
         std::uint64_t guest_gpu_generation { };
         std::shared_ptr<GlesRendererOwner> video_owner;
         std::shared_ptr<HostSurface> video_surface;
@@ -388,8 +400,11 @@ private:
         // Do not keep the hold alive from the registry itself.
         std::weak_ptr<SurfaceTransportLease> transport;
         std::size_t store_references { };
+        // Fork and export permanently revoke GPU flush elision.
+        bool flush_shared { };
     };
     struct SharedRegistry {
+        std::atomic_uint32_t default_scanout_producer_pid_ { };
         mutable std::mutex mutex;
         std::map<std::uint32_t, SharedObject> objects;
         std::set<std::uint32_t> reserved_identifiers;
@@ -412,6 +427,13 @@ private:
     bool update_guest_snapshot(const Backing& backing, HostRectangle rectangle,
         std::span<const std::uint32_t> pixels, bool encode_pixels = false) const;
 
+public:
+    static constexpr std::uint32_t default_scanout_id = 0x100U;
+    std::uint32_t default_scanout_producer() const noexcept
+    {
+        return registry_->default_scanout_producer_pid_.load(std::memory_order_acquire);
+    }
+private:
     mutable std::mutex mutex_;
     std::map<std::uint32_t, Backing> backings_;
     std::map<std::uint32_t, std::size_t> backing_references_;

@@ -8,12 +8,15 @@
 
 #include "graphics/gles_program_interface_profile.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +53,7 @@ public:
         // Legacy locations (type == 0) have no reflected shape.
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+        std::uint64_t revision { 1 };
 
         void write_floats(std::span<const float>, std::size_t first = 0);
         [[nodiscard]] std::uint32_t components() const
@@ -68,6 +72,79 @@ public:
         };
         std::map<std::string, std::uint32_t, std::less<>> bindings;
         std::map<std::string, Value, std::less<>> values;
+    };
+
+    // Locations are assigned in increasing order at link time. Pack them
+    // contiguously and share the immutable snapshot with queued draws.
+    struct Program;
+    class Uniforms {
+        friend struct Program;
+        friend class GlesProgramState;
+        using Entry = std::pair<std::int32_t, UniformValue>;
+        struct Entries {
+            std::vector<Entry> values;
+            std::uint64_t revision { 1 };
+        };
+        std::shared_ptr<Entries> entries_;
+        const Entries& read() const
+        {
+            static const Entries empty;
+            return entries_ ? *entries_ : empty;
+        }
+        Entries& write()
+        {
+            if (!entries_)
+                entries_ = std::make_shared<Entries>();
+            else if (entries_.use_count() != 1)
+                entries_ = std::make_shared<Entries>(*entries_);
+            return *entries_;
+        }
+    public:
+        auto begin() const { return read().values.begin(); }
+        auto end() const { return read().values.end(); }
+        bool empty() const { return read().values.empty(); }
+        auto size() const { return read().values.size(); }
+        std::uint64_t revision() const { return read().revision; }
+        void clear() { entries_.reset(); }
+        auto upper_bound(std::int32_t location) const
+        {
+            return std::ranges::upper_bound(read().values, location, {}, &Entry::first);
+        }
+        auto find(std::int32_t location) const
+        {
+            const auto it = std::ranges::lower_bound(read().values, location, {}, &Entry::first);
+            return it != end() && it->first == location ? it : end();
+        }
+        void emplace(std::int32_t location, UniformValue value)
+        {
+            auto& entries = write();
+            auto& values = entries.values;
+            const auto it = std::ranges::lower_bound(values, location, {}, &Entry::first);
+            if (it == values.end() || it->first != location) {
+                auto inserted = values.emplace(it, location, std::move(value));
+                inserted->second.revision = ++entries.revision;
+            }
+        }
+        // ARM64 uploads edit a reflected location directly. Detach before
+        // returning the reference and invalidate both EGL revision checks.
+        UniformValue& at(std::int32_t location)
+        {
+            auto& entries = write();
+            auto& values = entries.values;
+            const auto it = std::ranges::lower_bound(values, location, {}, &Entry::first);
+            if (it == values.end() || it->first != location)
+                throw std::out_of_range { "unknown GLES uniform location" };
+            it->second.revision = ++entries.revision;
+            return it->second;
+        }
+        UniformValue& operator[](std::int32_t location)
+        {
+            auto& entries = write().values;
+            auto it = std::ranges::lower_bound(entries, location, {}, &Entry::first);
+            if (it == entries.end() || it->first != location)
+                it = entries.emplace(it, location, UniformValue {});
+            return it->second;
+        }
     };
 
     struct Program {
@@ -106,7 +183,7 @@ public:
         // linked program while retaining the map for arbitrary API queries.
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
-        std::map<std::int32_t, UniformValue> uniforms;
+        Uniforms uniforms;
         // ARM64 driver locations are dense and assigned in query order.
         // Keep indices, never pointers into a copied or relinked program.
         struct UniformReflection {
@@ -136,7 +213,9 @@ public:
         std::vector<UniformBlock> uniform_blocks;
         FragmentLocations fragment_locations;
         using SampledUnits = std::array<bool, gles_abi::programmable_texture_unit_count>;
-        [[nodiscard]] SampledUnits sampled_units() const;
+        SampledUnits sampled_units_ {};
+        void refresh_sampled_units();
+        [[nodiscard]] const SampledUnits& sampled_units() const { return sampled_units_; }
         [[nodiscard]] std::vector<std::byte> binary() const;
         [[nodiscard]] bool load_binary(
             std::span<const std::byte> data, BinaryState& saved);
@@ -158,6 +237,8 @@ public:
     };
 
     void reset();
+    const auto& linked_mask() const { return linked_mask_; }
+    void refresh_linked_mask(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type, std::uint32_t name);
@@ -213,6 +294,8 @@ private:
     [[nodiscard]] std::uint32_t allocate_object_name();
     void collect_deleted_shaders();
 
+    std::array<std::uint32_t, 32> linked_mask_ {};
+    std::uint64_t uniform_revision_ { 1 };
     std::map<std::uint32_t, Shader> shaders_;
     std::map<std::uint32_t, Program> programs_;
     std::uint32_t next_object_name_ { 1U };

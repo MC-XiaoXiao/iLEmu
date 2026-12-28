@@ -94,7 +94,12 @@ public:
         const GuestFileGeneration& generation, const ContentIdentity& identity,
         std::span<const std::byte> bytes = {});
 
-    [[nodiscard]] int read_only_descriptor() const noexcept { return file_descriptor_; }
+    [[nodiscard]] static std::shared_ptr<const ImmutableFileView> publish(
+        std::span<const std::byte> bytes);
+    // Hold the returned pin until the descriptor has been sent to the runner.
+    [[nodiscard]] std::shared_ptr<const int> acquire_read_only_descriptor() const;
+    // Legacy borrowers require a stable descriptor for the lifetime of the view.
+    [[nodiscard]] int read_only_descriptor() const noexcept;
     [[nodiscard]] std::uint64_t size() const noexcept { return byte_size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
     [[nodiscard]] std::span<const std::byte> range(
@@ -113,18 +118,23 @@ public:
     }
 
 private:
-    ImmutableFileView(int file_descriptor, void* mapping,
+    static std::shared_ptr<const ImmutableFileView> open_impl(
+        const std::filesystem::path& source_path, const GuestFileGeneration& generation,
+        const ContentIdentity& identity, std::span<const std::byte> generated);
+    ImmutableFileView(std::uint64_t device, std::uint64_t inode, void* mapping,
         std::uint64_t byte_size, std::filesystem::path backing_path,
         std::filesystem::path lease_path, GuestFileGeneration generation,
         ContentIdentity content_identity) noexcept;
 
-    int file_descriptor_ { -1 };
+    std::uint64_t device_, inode_;
     void* mapping_ { };
     std::uint64_t byte_size_ { };
     std::filesystem::path backing_path_;
     std::filesystem::path lease_path_;
     GuestFileGeneration generation_;
     ContentIdentity content_identity_;
+    mutable std::once_flag descriptor_once_;
+    mutable std::shared_ptr<const int> borrowed_descriptor_;
 };
 
 enum class GuestFileMutationKind : std::uint8_t {
@@ -445,6 +455,9 @@ private:
 };
 
 struct GuestPageBacking {
+    // The first export or import fixes the stripe for every future alias.
+    std::atomic<std::uint64_t> shared_group_id {};
+
 private:
     using ByteView = std::span<const std::byte, guest_memory_page_size>;
     // Preserve vector and cache-line alignment for owned storage.
@@ -517,19 +530,18 @@ public:
     // Private writes are excluded by their AddressSpace lease or detach via COW.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read() const
     {
-        return std::shared_lock { instruction_mutex_ };
+        return std::shared_lock { cold().instruction_mutex };
     }
     [[nodiscard]] std::shared_lock<std::shared_mutex> try_lock_instruction_read() const
     {
-        return std::shared_lock { instruction_mutex_, std::try_to_lock };
+        return std::shared_lock { cold().instruction_mutex, std::try_to_lock };
     }
     [[nodiscard]] std::unique_lock<std::shared_mutex> lock_instruction_write(
         bool shared = true) const
     {
-        std::unique_lock lock { instruction_mutex_, std::defer_lock };
-        if (shared)
-            lock.lock();
-        return lock;
+        if (!shared)
+            return {};
+        return std::unique_lock { cold().instruction_mutex };
     }
 
     // Shared aliases use the same physical granule identity. Only writes to
@@ -614,13 +626,24 @@ private:
     // bytes for the backing's lifetime.
     const std::byte* const bytes_;
     mutable std::mutex mutex_;
-    mutable std::shared_mutex instruction_mutex_;
+    // File origin and the reservation seed stay inline: immutable views
+    // pin their source, and storage_identity() must remain allocation-free.
+    struct ColdState {
+        std::shared_mutex instruction_mutex;
+        std::shared_ptr<const GuestPageBytes> flushed;
+        std::shared_ptr<FileWritebackRequest> request;
+        std::shared_ptr<std::atomic<std::uint64_t>> token;
+    };
+    ColdState& cold() const
+    {
+        std::call_once(cold_once_, [this] { cold_ = std::make_unique<ColdState>(); });
+        return *cold_;
+    }
+    mutable std::unique_ptr<ColdState> cold_;
     mutable std::shared_ptr<GuestFileBacking> file_backing_;
     std::shared_ptr<GuestFileBacking> file_writeback_;
     std::uint64_t file_offset_ { };
     std::uint32_t file_byte_count_ { };
-    std::shared_ptr<const GuestPageBytes> file_flushed_bytes_;
-    std::shared_ptr<FileWritebackRequest> file_writeback_request_;
     std::atomic<std::uint64_t> reservation_identity_ { };
     std::atomic<std::uint32_t> verified_code_range_ { };
     using ReservationGranules = std::array<std::atomic<std::uint64_t>,
@@ -630,6 +653,7 @@ private:
     mutable std::atomic<ReservationGranules*> reservation_granules_ { };
     // Set before this page is published and never changed afterwards. This
     // avoids taking the page lock for anonymous and already-private pages.
+    mutable std::once_flag cold_once_;
     bool has_file_source_ { };
     bool reflects_file_writes_ { };
     bool shared_vnode_ { };
@@ -640,7 +664,6 @@ private:
     std::atomic<std::uint64_t> shared_write_generation_ { };
     // The observer owns only the token; it cannot make a COW backing look
     // shared. The backing owns its token for the whole publication lifetime.
-    std::shared_ptr<std::atomic<std::uint64_t>> shared_write_token_;
     std::atomic<std::atomic<std::uint64_t>*> shared_write_token_ptr_ { };
     std::shared_ptr<GuestSurfaceWriteTracker> surface_tracker_owner_;
     std::atomic<GuestSurfaceWriteTracker*> surface_tracker_ { };
@@ -663,7 +686,11 @@ private:
 struct FilePageCacheLimits {
     // Zero means unbounded. Eviction only drops the cache's reference; an
     // AddressSpace that still maps a page keeps the backing alive.
+#if defined(__ANDROID__)
+    std::size_t maximum_pages { 8192U };
+#else
     std::size_t maximum_pages { 32U * 1024U };
+#endif
     // The identity index is metadata-only. A mapping retains its immutable
     // generation and content identity independently after this entry is
     // evicted.
@@ -792,6 +819,8 @@ public:
     explicit FilePageCache(FilePageCacheLimits limits = { },
         std::shared_ptr<GuestFileGenerationRegistry> generation_registry = { });
 
+    void trim_idle();
+    bool release_idle_page(const std::shared_ptr<GuestPageBacking>& page);
     void set_generation_registry(
         std::shared_ptr<GuestFileGenerationRegistry> generation_registry);
 
@@ -924,7 +953,7 @@ private:
     void erase_identity_locked(
         std::map<std::string, Identity>::iterator iterator);
     void evict_identity_locked();
-    void evict_locked();
+    void evict_locked(std::size_t limit);
     [[nodiscard]] std::shared_ptr<GuestPageBacking> find_page_locked(
         const Key& key);
     void prune_mutable_pages_locked();

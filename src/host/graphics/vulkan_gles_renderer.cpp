@@ -20,6 +20,7 @@
 #include <unistd.h>
 #elif defined(__linux__)
 #include "vulkan_fd_program_target.hpp"
+#include "graphics/program_target_cache.hpp"
 #endif
 
 #include <algorithm>
@@ -66,6 +67,7 @@ namespace {
     // Keep a full multi-pass compositor frame in one slot. Ordered quads
     // still need a unique, nonzero eight-bit stencil reference per draw.
     constexpr std::size_t maximum_batch_draws = 192;
+    constexpr auto sets_per_slot = maximum_batch_draws + 1; // immutable white set
     constexpr std::size_t guest_slot_count = 6;
     constexpr std::size_t present_slot_count = 2;
     constexpr std::size_t command_ring_size = guest_slot_count + present_slot_count;
@@ -489,6 +491,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical, ProgramTargetLoad load) override;
+        void capture_program_samples(std::span<ProgramCapture> batch) override;
+        void capture_android_targets(std::span<ProgramCapture> batch,
+            bool inverted_vertical, ProgramTargetLoad load);
         bool publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation,
             int ready_fd, bool inverted_vertical);
@@ -616,6 +621,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkDeviceSize size { };
             void* mapped { };
             bool coherent { };
+            VkDeviceSize allocation_size {}, dirty_end {};
 
             Buffer() = default;
             Buffer(const Buffer&) = delete;
@@ -632,6 +638,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkDevice device { };
             VkImage image { };
             VkImageView view { };
+            std::uint64_t incarnation {};
             VkSampler sampler { };
             std::uint32_t width { };
             std::uint32_t height { };
@@ -786,6 +793,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
 
         struct Target {
+            std::uint64_t last_use_serial {};
             Image image;
             Image render_target_snapshot;
             Image stencil;
@@ -849,6 +857,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             if (!command_recording_ || recording_present_)
                 return;
+            target.last_use_serial = batch_sequence_;
             if (std::ranges::find(guest_snapshots_, &target,
                     &TargetSnapshot::target) == guest_snapshots_.end())
                 guest_snapshots_.push_back(TargetSnapshot::capture(target));
@@ -896,7 +905,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::uint64_t revision { };
             std::uint64_t last_used { };
             std::uint64_t last_upload_batch { };
-            std::uint64_t last_draw_batch { };
+            std::uint64_t last_use_serial { };
         };
 
         struct RetiredResources {
@@ -926,7 +935,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             });
         }
 
+        struct Binding {
+            VkSampler sampler {};
+            VkImageView view {};
+            // Vulkan may recycle a destroyed view's numerical handle.
+            std::uint64_t incarnation {};
+            bool operator==(const Binding&) const = default;
+        };
+        using Bindings = std::array<Binding, gles_abi::texture_unit_count + 1>;
         struct CommandSlot {
+            std::uint64_t serial {};
             VkCommandBuffer command { };
             std::shared_ptr<VulkanSubmissionFence> fence;
             VkSemaphore image_available { };
@@ -939,7 +957,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #if defined(__ANDROID__) || defined(__linux__)
             std::vector<std::shared_ptr<void>> program_targets;
 #endif
-            std::array<VkDescriptorSet, maximum_batch_draws> descriptors { };
+            std::array<VkDescriptorSet, sets_per_slot> descriptors {};
+            std::array<Bindings, sets_per_slot> written {};
+            std::size_t used_sets {};
             Buffer staging;
             Buffer vertex;
             Buffer uniform;
@@ -1052,7 +1072,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] PresentResult present_target(
             HostSurface& surface, std::chrono::nanoseconds nominal_period,
             DisplayOrientation orientation, std::uint8_t backlight,
-            std::unique_lock<std::mutex>& lock,
+            std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline,
             std::chrono::steady_clock::time_point* submitted_at);
         void create_panel_pass();
         void record_panel_draw(Target& target, std::uint32_t image_index,
@@ -1091,11 +1111,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkInstance instance_ { };
         bool native_program_target_ { };
 #if defined(__ANDROID__)
-        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_, sample_pool_;
+        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_;
+        // Allow the eight-entry immutable sample cache and a capture batch
+        // to coexist without evicting every full-resolution retired image.
+        ProgramTargetPool<VulkanProgramTargetAllocation, 12ULL * 1024U * 1024U> sample_pool_;
         PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ {};
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd_ {};
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
+        ProgramTargetPool<VulkanFdProgramAllocation> program_pool_, sample_pool_;
         GlesProgramTarget::DeviceIdentity program_device_ { };
 #endif
         VulkanPresenterConfiguration presenter_;
@@ -1170,8 +1194,40 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             default_texture_cache_budget
         };
         std::uint64_t texture_use_sequence_ { };
-        std::uint64_t batch_sequence_ { 1 };
+        // All slots submit to one ordered queue. Discarded batches leave
+        // harmless gaps in the sequence.
+        std::uint64_t batch_sequence_ { 1 }, completed_serial_ {};
+        std::vector<std::pair<std::uint64_t, Image>> retired_images_;
+
+        void retire_texture(CachedTexture& texture)
+        {
+            if (texture.last_use_serial > completed_serial_)
+                retired_images_.emplace_back(texture.last_use_serial, std::move(texture.image));
+        }
+
+        void complete_slot(CommandSlot& slot)
+        {
+            slot.in_flight = false;
+            slot.depth_stencil_allocations.clear();
+            completed_serial_ = std::max(completed_serial_, slot.serial);
+            std::erase_if(retired_images_, [this](const auto& item) {
+                return item.first <= completed_serial_;
+            });
+        }
+        Image white_image_;
+        mutable std::uint64_t image_sequence_ {};
+        VkDeviceSize atom_size_ { 1 };
         VkDeviceSize uniform_stride_ { };
+        struct BoundState {
+            VkPipeline pipeline {};
+            VkBuffer vertex {};
+            VkViewport viewport {};
+            VkRect2D scissor {};
+            std::array<float, 2> bias {};
+            std::array<float, 4> blend {};
+        } bound_;
+        VkDescriptorSet descriptor_for(CommandSlot& slot, const Bindings& bindings);
+        void initialize_descriptors();
         std::array<CommandSlot, command_ring_size> command_slots_;
         std::size_t command_slot_index_ { };
         std::size_t present_slot_index_ { guest_slot_count };
@@ -1231,6 +1287,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         , size { std::exchange(other.size, 0) }
         , mapped { std::exchange(other.mapped, nullptr) }
         , coherent { std::exchange(other.coherent, false) }
+        , allocation_size { other.allocation_size }
+        , dirty_end { std::exchange(other.dirty_end, 0) }
     {
     }
 
@@ -1251,6 +1309,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         size = std::exchange(other.size, 0);
         mapped = std::exchange(other.mapped, nullptr);
         coherent = std::exchange(other.coherent, false);
+        allocation_size = other.allocation_size;
+        dirty_end = std::exchange(other.dirty_end, 0);
         return *this;
     }
 
@@ -1271,6 +1331,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         , device { std::exchange(other.device, VK_NULL_HANDLE) }
         , image { std::exchange(other.image, VK_NULL_HANDLE) }
         , view { std::exchange(other.view, VK_NULL_HANDLE) }
+        , incarnation { other.incarnation }
         , sampler { std::exchange(other.sampler, VK_NULL_HANDLE) }
         , width { std::exchange(other.width, 0) }
         , height { std::exchange(other.height, 0) }
@@ -1292,6 +1353,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         device = std::exchange(other.device, VK_NULL_HANDLE);
         image = std::exchange(other.image, VK_NULL_HANDLE);
         view = std::exchange(other.view, VK_NULL_HANDLE);
+        incarnation = other.incarnation;
         sampler = std::exchange(other.sampler, VK_NULL_HANDLE);
         width = std::exchange(other.width, 0);
         height = std::exchange(other.height, 0);
@@ -1751,6 +1813,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // the attachment before a fetch overlapping an earlier write.
             isolate_feedback_ = physical_properties.vendorID == 0x5143 &&
                 physical_properties.apiVersion < VK_API_VERSION_1_2;
+            atom_size_ = physical_properties.limits.nonCoherentAtomSize;
             const auto uniform_alignment = std::max<VkDeviceSize>(
                 1, physical_properties.limits.minUniformBufferOffsetAlignment);
             uniform_stride_ =
@@ -2027,7 +2090,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 2 + gles_abi::texture_unit_count>
                 bindings { };
             bindings[0].binding = 0;
-            bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
             bindings[0].descriptorCount = 1;
             bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             for (std::uint32_t binding = 1; binding < bindings.size();
@@ -2065,20 +2128,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 "vkCreatePipelineLayout");
 
             std::array<VkDescriptorPoolSize, 3> pool_sizes { };
-            pool_sizes[0] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            pool_sizes[0] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
                 static_cast<std::uint32_t>(
-                    maximum_batch_draws * command_ring_size) };
+                    sets_per_slot * command_ring_size) };
             pool_sizes[1] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                static_cast<std::uint32_t>(maximum_batch_draws *
+                static_cast<std::uint32_t>(sets_per_slot *
                                            command_ring_size *
                                            gles_abi::texture_unit_count) };
             pool_sizes[2] = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
-                static_cast<std::uint32_t>(maximum_batch_draws * command_ring_size) };
+                static_cast<std::uint32_t>(sets_per_slot * command_ring_size) };
             auto descriptor_pool_info =
                 make_vulkan_structure<VkDescriptorPoolCreateInfo>(
                     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
             descriptor_pool_info.maxSets = static_cast<std::uint32_t>(
-                maximum_batch_draws * command_ring_size);
+                sets_per_slot * command_ring_size);
             descriptor_pool_info.poolSizeCount =
                 static_cast<std::uint32_t>(pool_sizes.size());
             descriptor_pool_info.pPoolSizes = pool_sizes.data();
@@ -2091,13 +2154,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
             descriptor_info.descriptorPool = descriptor_pool_;
             std::array<VkDescriptorSetLayout,
-                maximum_batch_draws * command_ring_size>
+                sets_per_slot * command_ring_size>
                 layouts;
             layouts.fill(descriptor_layout_);
             descriptor_info.descriptorSetCount =
                 static_cast<std::uint32_t>(layouts.size());
             descriptor_info.pSetLayouts = layouts.data();
-            std::array<VkDescriptorSet, maximum_batch_draws * command_ring_size>
+            std::array<VkDescriptorSet, sets_per_slot * command_ring_size>
                 descriptors { };
             require_success(vkAllocateDescriptorSets(
                                 device_, &descriptor_info, descriptors.data()),
@@ -2106,11 +2169,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 ++index) {
                 std::copy_n(
                     descriptors.begin() + static_cast<std::ptrdiff_t>(
-                                              index * maximum_batch_draws),
-                    maximum_batch_draws,
+                                              index * sets_per_slot),
+                    sets_per_slot,
                     command_slots_[index].descriptors.begin());
             }
 
+            initialize_descriptors();
             vertex_shader_ = create_shader_module(vertex_shader_code);
             fragment_shader_ = create_shader_module(fragment_shader_code);
             fetch_shader_ = create_shader_module(fetch_shader_code);
@@ -2479,6 +2543,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             target_pool_.clear();
             target_pool_bytes_ = 0;
             depth_targets_.clear();
+            white_image_.reset();
+            retired_images_.clear();
             texture_cache_.clear();
             texture_cache_bytes_ = 0;
             for (auto& slot : command_slots_)
@@ -2574,6 +2640,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             get_semaphore_fd_ = nullptr;
             import_semaphore_fd_ = nullptr;
             forget_android_program_target_device(device_);
+#endif
+#if defined(__ANDROID__) || defined(__linux__)
             program_pool_ = {};
             sample_pool_ = {};
 #endif
@@ -2636,6 +2704,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
         auto allocation = make_vulkan_structure<VkMemoryAllocateInfo>(
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        result.allocation_size = requirements.size;
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memory_type;
         require_success(
@@ -2753,6 +2822,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                 &result.sampler),
                 "vkCreateSampler");
         }
+        result.incarnation = ++image_sequence_;
         result.allocation_owner = std::make_shared<VulkanImageAllocation>(
             result.allocator, result.allocation, result.device, result.image,
             result.view, result.sampler);
@@ -2835,22 +2905,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             found->second.image.image != VK_NULL_HANDLE) {
             if (command_recording_)
                 submit_commands(false, PerfSubmitReason::ResourceLifetime);
-            if (recording_present_) {
-                // A resized staging surface can reuse its key. The guest
-                // batch was flushed before entering the reserved slot, so
-                // retire the old binding behind that submission without
-                // waiting on the entire guest ring after image acquisition.
+            if (found->second.last_use_serial <= completed_serial_) {
+                auto node = targets_.extract(found);
+                pool_target(std::move(node.mapped()));
+            } else {
+                // Retain the exact submission fence even if its slot rotates.
                 auto retired = std::make_shared<RetiredResources>();
                 retired->completion = last_submission_;
+                for (const auto& slot : command_slots_)
+                    if (slot.in_flight && slot.serial == found->second.last_use_serial)
+                        retired->completion = slot.fence;
                 retired->bytes = target_allocation_size(found->second);
                 retired_resources_.push_back(retired);
                 retired->targets.insert(targets_.extract(found));
                 retired->detached = true;
-            } else {
-                wait_for_all_slots();
-                auto retired = std::move(found->second);
-                targets_.erase(found);
-                pool_target(std::move(retired));
             }
         } else if (found != targets_.end()) {
             targets_.erase(found);
@@ -2865,6 +2933,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         collect_retired_resources();
         if (auto pooled = take_pooled_target(width, height)) {
             pooled->incarnation = incarnation;
+            pooled->last_use_serial = 0;
             pooled->revision = 1;
             pooled->solid_color.reset();
             pooled->cpu_generation = 0;
@@ -3194,15 +3263,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::memcpy(
             static_cast<std::byte*>(buffer.mapped) + offset, data, size);
         performance_counters().record_upload(size, surface);
-        if (!buffer.coherent) {
-            auto range = make_vulkan_structure<VkMappedMemoryRange>(
-                VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
-            range.memory = buffer.memory;
-            range.offset = 0;
-            range.size = VK_WHOLE_SIZE;
-            require_success(vkFlushMappedMemoryRanges(device_, 1, &range),
-                "vkFlushMappedMemoryRanges");
-        }
+        if (!buffer.coherent)
+            buffer.dirty_end = std::max(buffer.dirty_end, offset + size);
     }
 
     std::span<const std::byte> VulkanGlesRenderer::mapped_download(
@@ -3233,6 +3295,87 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::memcpy(destination, bytes.data(), bytes.size());
     }
 
+    void VulkanGlesRenderer::initialize_descriptors()
+    {
+        white_image_ = create_image(1, 1, VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT, true, false);
+        begin_commands();
+        const auto command = command_slot().command;
+        transition_image(command, white_image_.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        constexpr VkClearColorValue white { { 1.F, 1.F, 1.F, 1.F } };
+        constexpr VkImageSubresourceRange range { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(command, white_image_.image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+        transition_image(command, white_image_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+        submit_commands();
+        const VkDescriptorImageInfo image { white_image_.sampler, white_image_.view,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        for (auto& slot : command_slots_) {
+            ensure_buffer(slot.uniform, uniform_stride_ * maximum_batch_draws,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            const VkDescriptorBufferInfo uniform { slot.uniform.buffer, 0, sizeof(GpuFixedFunctionState) };
+            for (std::size_t j = 0; j < sets_per_slot; ++j) {
+                std::array<VkWriteDescriptorSet, 5> writes {};
+                for (std::uint32_t b = 0; b < writes.size(); ++b) {
+                    auto& write = writes[b];
+                    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    write.dstSet = slot.descriptors[j];
+                    write.dstBinding = b;
+                    write.descriptorCount = 1;
+                    if (!b) {
+                        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                        write.pBufferInfo = &uniform;
+                    } else {
+                        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        write.pImageInfo = &image;
+                        slot.written[j][b - 1] = { image.sampler, image.imageView, white_image_.incarnation };
+                    }
+                }
+                vkUpdateDescriptorSets(device_, writes.size(), writes.data(), 0, nullptr);
+            }
+        }
+    }
+
+    VkDescriptorSet VulkanGlesRenderer::descriptor_for(CommandSlot& slot, const Bindings& bindings)
+    {
+        // Never update a set referenced by an earlier draw in this recording.
+        if (bindings == slot.written[0])
+            return slot.descriptors[0];
+        const auto& last = slot.written[slot.used_sets];
+        if (std::equal(bindings.begin(), bindings.end() - (bindings.back().view ? 0 : 1), last.begin()))
+            return slot.descriptors[slot.used_sets];
+        const auto index = ++slot.used_sets;
+        auto& previous = slot.written[index];
+        std::array<VkDescriptorImageInfo, 5> images {};
+        std::array<VkWriteDescriptorSet, 5> writes {};
+        std::uint32_t count = 0;
+        for (std::uint32_t b = 0; b < bindings.size(); ++b) {
+            const auto& binding = bindings[b];
+            if (!binding.view || previous[b] == binding)
+                continue;
+            const bool input = b == gles_abi::texture_unit_count;
+            images[b] = { binding.sampler, binding.view, input ? VK_IMAGE_LAYOUT_GENERAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            auto& write = writes[count++];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = slot.descriptors[index];
+            write.dstBinding = b + 1;
+            write.descriptorCount = 1;
+            write.descriptorType = input ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                                         : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &images[b];
+            previous[b] = binding;
+        }
+        if (count)
+            vkUpdateDescriptorSets(device_, count, writes.data(), 0, nullptr);
+        return slot.descriptors[index];
+    }
+
     void VulkanGlesRenderer::begin_commands()
     {
         collect_readbacks();
@@ -3250,6 +3393,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         require_success(
             vkBeginCommandBuffer(slot.command, &begin), "vkBeginCommandBuffer");
         command_recording_.store(true, std::memory_order_release);
+        bound_ = {};
         render_pass_open_ = false;
         color_write_count_ = 0;
     }
@@ -3265,8 +3409,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(slot.fence->wait(fence_timeout_nanoseconds), "vkWaitForFences");
         else
             require_success(status, "vkGetFenceStatus");
-        slot.in_flight = false;
-        slot.depth_stencil_allocations.clear();
+        complete_slot(slot);
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
 #endif
@@ -3281,7 +3424,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (wait_result == VK_NOT_READY)
             return false;
         require_success(wait_result, "vkGetFenceStatus");
-        slot.in_flight = false;
+        complete_slot(slot);
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
 #endif
@@ -3300,6 +3443,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (!render_pass_open_)
             return;
         vkCmdEndRenderPass(command_slot().command);
+        bound_ = {};
         render_pass_open_ = false;
         color_write_count_ = 0;
         render_pass_target_.reset();
@@ -3334,6 +3478,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores = &signal_semaphore;
             }
+            std::array<VkMappedMemoryRange, 3> ranges {};
+            std::uint32_t count = 0;
+            for (auto* buffer : { &submitted.vertex, &submitted.uniform, &submitted.staging }) {
+                if (!buffer->dirty_end)
+                    continue;
+                auto& range = ranges[count++];
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = buffer->memory;
+                range.size = std::min(buffer->allocation_size,
+                    (buffer->dirty_end + atom_size_ - 1) & ~(atom_size_ - 1));
+            }
+            if (count)
+                require_success(vkFlushMappedMemoryRanges(device_, count, ranges.data()),
+                    "vkFlushMappedMemoryRanges");
             {
                 std::lock_guard queue_lock { queue_mutex_ };
                 require_success(
@@ -3348,8 +3506,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         guest_snapshots_.clear();
         command_recording_.store(false, std::memory_order_release);
+        submitted.serial = batch_sequence_;
         submitted.in_flight = true;
         last_submission_ = submitted.fence;
+        submitted.vertex.dirty_end = submitted.uniform.dirty_end = submitted.staging.dirty_end = 0;
+        submitted.used_sets = 0;
         submitted.draw_count = 0;
         submitted.staging_bytes_used = 0;
         submitted.vertex_bytes_used = 0;
@@ -3408,6 +3569,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         color_write_count_ = 0;
         render_pass_target_.reset();
         render_pass_framebuffer_ = VK_NULL_HANDLE;
+        slot.vertex.dirty_end = slot.uniform.dirty_end = slot.staging.dirty_end = 0;
+        slot.used_sets = 0;
         slot.draw_count = 0;
         slot.staging_bytes_used = 0;
         slot.vertex_bytes_used = 0;
@@ -4095,6 +4258,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             mapping.emplace(source->map_cpu(false, reason));
             snapshot->cpu_generation = mapping->generation();
             snapshot->gpu_generation = mapping->gpu_generation();
+            snapshot->needs_full_readback = mapping->needs_full_readback();
+            if (snapshot->needs_full_readback &&
+                (found == targets_.end() || !found->second.valid))
+                return false;
         }
 
         std::optional<HostRectangle> native_damage;
@@ -4105,16 +4272,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             snapshot && snapshot->cpu_generation > snapshot->gpu_generation;
         if (!cpu_newer && found != targets_.end() && found->second.valid) {
             const auto& surface = found->second;
-            const bool direct_read = snapshot && surface.direct_read_since_cache;
+            const bool require_full = snapshot &&
+                (surface.direct_read_since_cache || snapshot->needs_full_readback);
             const bool stale_cpu_cache = snapshot &&
                 snapshot->cpu_generation < snapshot->gpu_generation;
-            if (surface.dirty || stale_cpu_cache || direct_read) {
+            if (surface.dirty || stale_cpu_cache || require_full) {
                 // A direct-frame read can clear damage without refreshing
                 // the matching HostSurface cache. Rebuild that cache in full.
                 const HostRectangle full_damage {
                     0, 0, surface.image.width, surface.image.height
                 };
-                native_damage = direct_read
+                native_damage = require_full
                     ? full_damage : surface.dirty.value_or(full_damage);
                 full_replacement = *native_damage == full_damage;
             }
@@ -4656,7 +4824,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     HostGraphicsDevice::PresentResult VulkanGlesRenderer::present_target(
         HostSurface& surface, std::chrono::nanoseconds nominal_period,
         DisplayOrientation orientation, std::uint8_t backlight,
-        std::unique_lock<std::mutex>& lock,
+        std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline,
         std::chrono::steady_clock::time_point* submitted_at)
     {
         // A failed guest flush has already discarded its recording. No
@@ -4681,11 +4849,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // present_mutex_ pins both this slot and the swapchain through
         // acquisition and capture. Guest submissions rotate only guest slots.
         // Finish all bounded slot waits before acquiring an image.
+        using namespace std::chrono;
+        const auto remaining = [&] {
+            return duration_cast<nanoseconds>(deadline - steady_clock::now()).count();
+        };
         auto& reserved = command_slots_[present_slot_index_];
         if (!try_wait_for_slot(reserved)) {
             auto fence = reserved.fence;
             lock.unlock();
-            const auto status = fence->wait(16'000'000ULL);
+            const auto budget = remaining();
+            const auto status = budget > 0 ? fence->wait(static_cast<std::uint64_t>(budget)) : VK_TIMEOUT;
             lock.lock();
             if (status == VK_TIMEOUT)
                 return PresentResult::Skipped;
@@ -4697,9 +4870,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkResult acquired;
         {
             const PerformanceLatencyScope latency { PerfLatencyKind::Acquire };
+            const auto budget = std::max<std::int64_t>(remaining(), 0);
             lock.unlock();
             acquired = vkAcquireNextImageKHR(device_, presentation_swapchain_,
-                16'000'000ULL, acquire_semaphore_, VK_NULL_HANDLE,
+                static_cast<std::uint64_t>(budget), acquire_semaphore_, VK_NULL_HANDLE,
                 &image_index);
             lock.lock();
         }
@@ -4753,6 +4927,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         return;
                     snapshot.restore();
                     static_cast<void>(vkResetCommandBuffer(slot.command, 0));
+                    slot.vertex.dirty_end = slot.uniform.dirty_end = slot.staging.dirty_end = 0;
+                    slot.used_sets = 0;
                     slot.draw_count = 0;
                     slot.staging_bytes_used = 0;
                     slot.vertex_bytes_used = 0;
@@ -4786,6 +4962,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     }
                 } pending { presentation_submissions_pending_ };
                 end_render_pass();
+                target.last_use_serial = batch_sequence_;
                 if (panel_pass_)
                     record_panel_draw(target, image_index, orientation, backlight);
                 else
@@ -5060,102 +5237,148 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<HostSurface> surface, bool inverted_vertical,
         ProgramTargetLoad load)
     {
-        const bool allow_clear = load != ProgramTargetLoad::Sample;
-        const auto descriptor = surface->descriptor();
+        ProgramCapture item { std::move(surface), {} };
+        capture_android_targets(std::span { &item, 1 }, inverted_vertical, load);
+        return std::move(item.image);
+    }
+
+    void VulkanGlesRenderer::capture_program_samples(std::span<ProgramCapture> batch)
+    {
+        capture_android_targets(batch, true, ProgramTargetLoad::Sample);
+    }
+
+    void VulkanGlesRenderer::capture_android_targets(std::span<ProgramCapture> batch,
+        bool inverted_vertical, ProgramTargetLoad load)
+    {
+        if (batch.empty())
+            return;
+        constexpr auto limit = gles_abi::programmable_texture_unit_count;
+        if (batch.size() > limit || (batch.size() > 1 && load != ProgramTargetLoad::Sample))
+            throw std::invalid_argument("invalid shader capture batch");
         FrameWorkTimer timer { frame_work.capture_ns };
-        ++frame_work.captures;
-        auto preparation = capture_surface_preparation(*surface);
+        const bool allow_clear = load != ProgramTargetLoad::Sample;
+        std::array<SurfacePreparation, limit> preparations;
+        std::array<std::shared_ptr<VulkanProgramTargetAllocation>, limit> allocations;
+        for (std::size_t i = 0; i < batch.size(); ++i)
+            preparations[i] = capture_surface_preparation(*batch[i].surface);
+
         std::lock_guard lock { mutex_ };
-        auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
-            preparation.cpu_generation, preparation.gpu_generation,
-            std::move(preparation.cpu_damage));
-        if (!target.valid)
-            throw std::runtime_error {
-                "shader input has no current native image"
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            ++frame_work.captures;
+            auto& surface = batch[i].surface;
+            const auto descriptor = surface->descriptor();
+            auto& preparation = preparations[i];
+            auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
+                preparation.cpu_generation, preparation.gpu_generation,
+                std::move(preparation.cpu_damage));
+            if (!target.valid)
+                throw std::runtime_error("shader input has no current native image");
+            // Both pools may feed EGL samplers. A null fence means never
+            // bound. Each bind installs an unsignaled sentinel until retired.
+            const auto ready = [](const auto& item) {
+                return !item.sampled_fence || item.sample_retired();
             };
-        const auto wrap = [&](std::shared_ptr<VulkanProgramTargetAllocation> allocation,
-                              int ready_fd) {
-            ProgramTargetFence owned { ready_fd };
-            std::function<bool(int)> publish =
-                [this, surface, allocation, inverted_vertical](int fd) {
-                    return publish_program_target(*surface, allocation, fd, inverted_vertical);
-                };
-            return make_android_program_target(shared_from_this(), std::move(surface),
-                std::move(allocation), owned.take(), std::move(publish));
-        };
-        // Program outputs may also have been sampled by EGL. A sampled
-        // input without a known retirement fence is never safe to recycle.
-        const auto ready_for_program = [](const auto& item) {
-            return !item.sampled_fence || item.sample_retired();
-        };
-        const auto ready_for_sample = [](const auto& item) {
-            return item.sample_retired();
-        };
-        const auto take_program = [&] {
-            return program_pool_.take(descriptor.width, descriptor.height, ready_for_program);
-        };
-        const auto take_sample = [&] {
-            return sample_pool_.take(descriptor.width, descriptor.height, ready_for_sample);
-        };
-        auto allocation = allow_clear ? take_program() : take_sample();
-        if (!allocation)
-            allocation = allow_clear ? take_sample() : take_program();
-        if (allocation) {
-            allocation->sampled_fence.reset();
-            if (allow_clear)
-                ++frame_work.reused;
-            else
-                ++frame_work.sample_pool_hits;
-        } else {
-            allocation = std::make_shared<VulkanProgramTargetAllocation>(
-                physical_device_, device_, descriptor.width, descriptor.height);
+            const auto take_program = [&] {
+                return program_pool_.take(descriptor.width, descriptor.height, ready);
+            };
+            const auto take_sample = [&] {
+                return sample_pool_.take(descriptor.width, descriptor.height, ready);
+            };
+            const auto reuse = [&] {
+                auto item = allow_clear ? take_program() : take_sample();
+                return item ? item : allow_clear ? take_sample() : take_program();
+            };
+            auto allocation = reuse();
+            if (!allocation) {
+                // A completed transfer may still hold the last non-pool reference
+                // until its slot rotates. Release completed slots without waiting.
+                bool released = false;
+                for (auto& slot : command_slots_)
+                    if (slot.in_flight && !slot.program_targets.empty() && try_wait_for_slot(slot))
+                        released = true;
+                if (released)
+                    allocation = reuse();
+            }
+            if (allocation) {
+                allocation->sampled_fence.reset();
+                if (allow_clear)
+                    ++frame_work.reused;
+                else
+                    ++frame_work.sample_pool_hits;
+            } else {
+                allocation = std::make_shared<VulkanProgramTargetAllocation>(
+                    physical_device_, device_, descriptor.width, descriptor.height);
+            }
+            // A proven full overwrite needs no old color. Use the same EGL
+            // initialization as a solid fill, retaining normal pool retirement
+            // and the immediate publish fence for every destination.
+            allocation->initial_color = load == ProgramTargetLoad::Overwrite
+                ? std::optional<std::uint32_t> { 0U }
+                : allow_clear ? target.solid_color : std::nullopt;
+            if (allocation->initial_color) {
+                ++frame_work.clear_imports;
+                allocations[i] = std::move(allocation);
+                continue;
+            }
+            begin_commands();
+            snapshot_guest_target(target);
+            auto& slot = command_slot();
+            if (slot.program_target_ready == VK_NULL_HANDLE) {
+                auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
+                    VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
+                exported.handleTypes =
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
+                    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+                semaphore.pNext = &exported;
+                require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
+                                    &slot.program_target_ready),
+                    "create shader input fence");
+            }
+            slot.program_targets.push_back(allocation);
+            end_render_pass();
+            transition_image(slot.command, target.image.image, target.layout,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            allocation->encode(
+                slot.command, target.image.image, queue_family_, inverted_vertical);
+            allocations[i] = std::move(allocation);
         }
-        // A proven full overwrite needs no old color. Use the same EGL
-        // initialization as a solid fill, retaining normal pool retirement
-        // and the immediate publish fence for every destination.
-        allocation->initial_color = load == ProgramTargetLoad::Overwrite
-            ? std::optional<std::uint32_t> { 0U }
-            : allow_clear ? target.solid_color : std::nullopt;
-        if (allocation->initial_color) {
-            ++frame_work.clear_imports;
-            return wrap(std::move(allocation), -1);
-        }
-        begin_commands();
-        snapshot_guest_target(target);
-        auto& slot = command_slot();
-        if (slot.program_target_ready == VK_NULL_HANDLE) {
-            auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
-                VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
-            exported.handleTypes =
-                VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
-                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-            semaphore.pNext = &exported;
-            require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
-                                &slot.program_target_ready),
-                "create shader input fence");
-        }
-        slot.program_targets.push_back(allocation);
-        end_render_pass();
-        transition_image(slot.command, target.image.image, target.layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        allocation->encode(
-            slot.command, target.image.image, queue_family_, inverted_vertical);
-        const auto ready = slot.program_target_ready;
-        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
-        auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
-            VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
-        info.semaphore = ready;
-        info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+
         int fd { -1 };
-        require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
-        if (!allow_clear)
-            sample_pool_.retain(allocation, descriptor.width, descriptor.height);
-        return wrap(std::move(allocation), fd);
+        if (!allocations.front()->initial_color) {
+            const auto ready = command_slot().program_target_ready;
+            submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
+            auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
+                VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
+            info.semaphore = ready;
+            info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
+        }
+        // Export once. Each EGL import consumes its descriptor independently,
+        // even if a cached image is first sampled in a later draw.
+        ProgramTargetFence fence { fd };
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            auto& surface = batch[i].surface;
+            auto& allocation = allocations[i];
+            if (!allow_clear) {
+                const auto descriptor = surface->descriptor();
+                sample_pool_.retain(allocation, descriptor.width, descriptor.height);
+            }
+            const bool duplicate = i + 1 < batch.size() && fence.get() >= 0;
+            ProgramTargetFence owned { duplicate ? dup(fence.get()) : fence.take() };
+            if (duplicate && owned.get() < 0)
+                throw std::runtime_error("duplicate shader input fence");
+            std::function<bool(int)> publish =
+                [this, surface, allocation, inverted_vertical](int ready_fd) {
+                    return publish_program_target(*surface, allocation, ready_fd, inverted_vertical);
+                };
+            batch[i].image = make_android_program_target(shared_from_this(), surface,
+                std::move(allocation), owned.take(), std::move(publish));
+        }
     }
 
     bool VulkanGlesRenderer::publish_program_target(HostSurface& surface,
@@ -5221,12 +5444,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
         std::shared_ptr<HostSurface> surface, bool inverted_vertical,
-        ProgramTargetLoad /* load */)
+        ProgramTargetLoad load)
     {
         const auto descriptor = surface->descriptor();
-        auto allocation = std::make_shared<VulkanFdProgramAllocation>(
-            physical_device_, device_, descriptor.width, descriptor.height);
-        auto ready = std::make_shared<VulkanFdSemaphore>(device_);
         auto preparation = capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
         auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
@@ -5236,21 +5456,45 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw std::runtime_error {
                 "program input has no current native image"
             };
+        const bool sample = load == ProgramTargetLoad::Sample;
+        auto& pool = sample ? sample_pool_ : program_pool_;
+        auto allocation = pool.take(descriptor.width, descriptor.height,
+            [](const auto& item) { return item.released; });
+        if (!allocation) {
+            allocation = std::make_shared<VulkanFdProgramAllocation>(
+                physical_device_, device_, descriptor.width, descriptor.height);
+            allocation->ready = std::make_shared<VulkanFdSemaphore>(device_);
+        } else if (sample) {
+            ++frame_work.sample_pool_hits;
+        } else {
+            ++frame_work.reused;
+        }
+        allocation->initial_color = load == ProgramTargetLoad::Overwrite
+            ? std::optional<std::uint32_t> { 0U }
+            : sample ? std::nullopt : target.solid_color;
+        auto ready = allocation->ready;
         begin_commands();
         snapshot_guest_target(target);
         auto& slot = command_slot();
         slot.program_targets.push_back(allocation);
         slot.program_targets.push_back(ready);
         end_render_pass();
-        transition_image(slot.command, target.image.image, target.layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        if (!allocation->initial_color) {
+            transition_image(slot.command, target.image.image, target.layout,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        }
         allocation->encode(slot.command, target.image.image, queue_family_,
             inverted_vertical, false);
-        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
+        if (allocation->released)
+            slot.program_targets.push_back(allocation->written);
+        const auto wait = allocation->released ? allocation->written->handle() : VK_NULL_HANDLE;
+        allocation->released = false;
+        submit_commands(false, PerfSubmitReason::GlesSync, wait,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready->handle());
+        pool.retain(allocation, descriptor.width, descriptor.height);
         return make_fd_program_target(shared_from_this(), surface,
             program_device_, allocation, std::move(ready),
             [this, surface, allocation, inverted_vertical](auto written) {
@@ -5269,7 +5513,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<VulkanFdProgramAllocation> allocation,
         std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical)
     {
-        auto ready = std::make_shared<VulkanFdSemaphore>(device_);
+        // GL signals written after consuming the prior ready signal.
+        auto ready = allocation->ready;
         std::lock_guard lock { mutex_ };
         const auto descriptor = surface.descriptor();
         auto& target =
@@ -5803,19 +6048,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         upload(commands.vertex, vertices.data(),
             static_cast<std::size_t>(vertex_bytes), vertex_offset);
 
-        const auto descriptor = commands.descriptors[commands.draw_count];
-        const VkDescriptorImageInfo image_info { sampler,
-            source.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        auto write = make_vulkan_structure<VkWriteDescriptorSet>(
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        write.dstSet = descriptor;
-        write.dstBinding = 1;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &image_info;
-        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
-
+        auto bindings = commands.written[0];
+        bindings[0] = { sampler, source.image.view, source.image.incarnation };
+        const auto descriptor = descriptor_for(commands, bindings);
+        constexpr std::uint32_t dynamic_offset = 0;
         begin_commands();
+        source.last_use_serial = batch_sequence_;
         if (!panel)
             snapshot_guest_target(destination);
         if (ordered_quad)
@@ -5881,7 +6119,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             commands.command, 0, 1, &commands.vertex.buffer, &vertex_offset);
         vkCmdBindDescriptorSets(commands.command,
             VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-            &descriptor, 0, nullptr);
+            &descriptor, 1, &dynamic_offset);
         VkViewport vulkan_viewport { };
         vulkan_viewport.x = static_cast<float>(viewport.x);
         vulkan_viewport.y = static_cast<float>(viewport.y);
@@ -5917,6 +6155,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         vkCmdDraw(commands.command,
             static_cast<std::uint32_t>(vertices.size()), 1U, 0U, 0U);
+        bound_ = {};
         if (isolate_feedback_ && !panel && !ordered_quad)
             track_color_write(vulkan_scissor);
         ++commands.draw_count;
@@ -6088,6 +6327,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         return false;
                 } else {
                     begin_commands();
+                    source_target.last_use_serial = batch_sequence_;
                     snapshot_guest_target(destination_target);
                     end_render_pass();
                     if (source_target.layout !=
@@ -6378,11 +6618,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return writer->ready() ? PresentResult::Failed : PresentResult::Skipped;
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() +
+            (nominal_period.count() > 0 ? nominal_period : std::chrono::milliseconds { 16 });
         std::lock_guard lifetime { present_mutex_ };
         std::unique_lock lock { mutex_ };
         try {
             return present_target(*surface, nominal_period, orientation,
-                backlight, lock, submitted_at);
+                backlight, lock, deadline, submitted_at);
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
@@ -6739,27 +6981,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 return texture_cache_bytes_ > texture_cache_budget_bytes_ ||
                        texture_cache_.size() > maximum_texture_cache_entries;
             };
-            if (texture_cache_over_budget() && command_recording_) {
-                submit_commands(false, PerfSubmitReason::TextureHazard);
-            }
-            // Descriptor sets in any ring slot may still reference these
-            // views. Neither eviction nor replacement tracks last-use fences.
-            if (texture_cache_over_budget()) {
-                wait_for_all_slots();
-            }
-            while (texture_cache_over_budget()) {
-                const auto oldest = std::min_element(texture_cache_.begin(),
-                    texture_cache_.end(),
-                    [](const auto& left, const auto& right) {
-                        return left.second.last_used < right.second.last_used;
-                    });
-                if (oldest == texture_cache_.end())
-                    break;
-                texture_cache_bytes_ -= std::min(
-                    texture_cache_bytes_, oldest->second.image.allocation_size);
-                texture_cache_.erase(oldest);
-            }
-
             constexpr std::array<std::uint32_t, 1> white_pixel { 0xffffffffU };
             std::array<bool, gles_abi::texture_unit_count> texture_changed { };
             std::array<bool, gles_abi::texture_unit_count>
@@ -6770,8 +6991,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 selected_surface_targets { };
             std::array<VkDeviceSize, gles_abi::texture_unit_count>
                 selected_upload_offsets { };
-            std::array<const std::uint32_t*, gles_abi::texture_unit_count>
-                selected_pixels { };
             std::array<std::optional<GlesTextureMipChain>,
                 gles_abi::texture_unit_count> selected_mips;
             std::array<VkDeviceSize, gles_abi::texture_unit_count>
@@ -6781,8 +7000,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             for (std::size_t index = 0; index < selected_textures.size();
                 ++index) {
                 const auto& unit = state.texture_units[index];
+                if (!unit.enabled)
+                    continue;
                 const GlesResourceStore::TextureLevel* level { };
-                if (unit.enabled && unit.texture != 0 &&
+                if (unit.texture != 0 &&
                     state.resources != nullptr) {
                     if (const auto* texture =
                             state.resources->texture(unit.texture)) {
@@ -6790,8 +7011,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         if (found != texture->levels.end() &&
                             found->second.width != 0 &&
                             found->second.height != 0 &&
-                            (found->second.host_surface != nullptr ||
-                                found->second.pixels().size() ==
+                            (found->second.host_surface != nullptr || found->second.surface_id ||
+                                found->second.pixel_count() ==
                                     static_cast<std::size_t>(
                                         found->second.width) *
                                         found->second.height)) {
@@ -6818,14 +7039,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         continue;
                     }
                 }
-                if (level && level->pixels().size() !=
-                                 static_cast<std::size_t>(width) * height) {
+                if (level && gpu_newer_host_surfaces[index]) {
                     last_failure_reason_.store(PerfFallbackReason::TargetBusy,
                         std::memory_order_relaxed);
                     return false;
                 }
-                const auto* pixels =
-                    level ? level->pixels().data() : white_pixel.data();
                 auto byte_count = static_cast<VkDeviceSize>(width) *
                                   height * sizeof(std::uint32_t);
                 auto revision = level ? level->revision : 1U;
@@ -6835,7 +7053,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     const auto levels = selected_mips[index]->levels();
                     for (std::size_t mip = 1; mip < levels.size(); ++mip) {
                         byte_count +=
-                            levels[mip]->pixels().size() * sizeof(std::uint32_t);
+                            levels[mip]->pixel_count() * sizeof(std::uint32_t);
                         revision = std::max(revision, levels[mip]->revision);
                     }
                 }
@@ -6860,24 +7078,25 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     cached.image.width != width ||
                     cached.image.height != height ||
                     cached.image.mip_levels != mip_count) {
-                    if (cached.image.image != VK_NULL_HANDLE) {
-                        submit_commands(
-                            false, PerfSubmitReason::ResourceLifetime);
-                        wait_for_all_slots();
-                    }
                     auto replacement = create_image(width, height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                             VK_IMAGE_USAGE_SAMPLED_BIT,
                         true, unit.rectangle, color_format,
                         VK_IMAGE_ASPECT_COLOR_BIT, mip_count);
-                    texture_cache_bytes_ -= std::min(
-                        texture_cache_bytes_, cached.image.allocation_size);
+                    const auto old_bytes = cached.image.allocation_size;
+                    retire_texture(cached);
+                    cached.last_use_serial = 0;
+                    texture_cache_bytes_ -= std::min(texture_cache_bytes_, old_bytes);
                     texture_cache_bytes_ += replacement.allocation_size;
                     cached.image = std::move(replacement);
                     cached.revision = 0;
                 }
                 selected_textures[index] = &cached;
-                selected_pixels[index] = pixels;
+                if (cached.revision != revision && level &&
+                    level->pixel_count() != static_cast<std::size_t>(width) * height) {
+                    last_failure_reason_.store(PerfFallbackReason::TargetBusy, std::memory_order_relaxed);
+                    return false;
+                }
                 selected_byte_counts[index] = byte_count;
                 texture_revisions[index] = revision;
                 texture_changed[index] =
@@ -6908,12 +7127,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     VK_IMAGE_LAYOUT_UNDEFINED;
             }
 
-            // Descriptor sets in any ring slot may still reference these
-            // views. Neither eviction nor replacement tracks last-use fences.
+            // Exclude this draw, then prefer completed images before LRU.
             if (texture_cache_over_budget()) {
-                if (command_recording_)
-                    submit_commands(false, PerfSubmitReason::TextureHazard);
-                wait_for_all_slots();
+                for (auto& slot : command_slots_)
+                    if (slot.in_flight && slot.serial > completed_serial_)
+                        (void)try_wait_for_slot(slot);
+                const auto rank = [&](const CachedTexture& texture) {
+                    return std::pair { texture.last_use_serial > completed_serial_, texture.last_used };
+                };
                 while (texture_cache_over_budget()) {
                     auto oldest = texture_cache_.end();
                     for (auto candidate = texture_cache_.begin();
@@ -6924,8 +7145,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         if (selected != selected_textures.end())
                             continue;
                         if (oldest == texture_cache_.end() ||
-                            candidate->second.last_used <
-                                oldest->second.last_used) {
+                            rank(candidate->second) < rank(oldest->second)) {
                             oldest = candidate;
                         }
                     }
@@ -6936,6 +7156,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         break;
                     texture_cache_bytes_ -= std::min(texture_cache_bytes_,
                         oldest->second.image.allocation_size);
+                    retire_texture(oldest->second);
                     texture_cache_.erase(oldest);
                 }
             }
@@ -6991,9 +7212,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 std::max(vertex_bytes, minimum_vertex_arena_bytes),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
             auto& commands = command_slot();
-            ensure_buffer(commands.uniform,
-                uniform_stride_ * maximum_batch_draws,
-                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             const auto vertex_offset = commands.vertex_bytes_used;
             const auto uniform_offset =
                 uniform_stride_ *
@@ -7007,9 +7225,39 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 upload(commands.vertex, triangle.data(), sizeof(triangle),
                     vertex_offset + draw_bytes);
             }
-            const auto uniforms = fixed_function_state(state);
-            upload(
-                commands.uniform, &uniforms, sizeof(uniforms), uniform_offset);
+            if (pipeline_key.simple_units) {
+                // The specialized shader only consumes mode, projection,
+                // base format, rectangle flags and target premultiplication.
+                auto& buffer = commands.uniform;
+                auto* base = static_cast<std::byte*>(buffer.mapped) + uniform_offset;
+                for (unsigned j = 0; j < pipeline_key.simple_units; ++j) {
+                    const auto& unit = state.texture_units[j];
+                    auto* dst = base + sizeof(GpuTextureEnvironment) * j;
+                    const std::array<std::int32_t, 4> modes {
+                        static_cast<std::int32_t>(unit.environment.mode), 0, 0,
+                        unit.enabled ? (unit.projected ? 2 : 1) : 0 };
+                    std::memcpy(dst, modes.data(), sizeof(modes));
+                    if (!unit.enabled)
+                        continue;
+                    const auto format = static_cast<std::int32_t>(unit.base_format);
+                    std::memcpy(dst + offsetof(GpuTextureEnvironment, alpha_sources_base_format) +
+                        3 * sizeof(format), &format, sizeof(format));
+                    const std::array flags { unit.rectangle ? 1.F : 0.F, 0.F };
+                    std::memcpy(dst + offsetof(GpuTextureEnvironment, scales_rectangle) +
+                        2 * sizeof(float), flags.data(), sizeof(flags));
+                }
+                const std::array<std::int32_t, 4> flags {
+                    state.render_target_premultiplied && !state.blend_enabled ? 1 : 0, 0, 0, 0 };
+                constexpr auto end = offsetof(GpuFixedFunctionState, target_flags) + sizeof(flags);
+                std::memcpy(base + offsetof(GpuFixedFunctionState, target_flags), flags.data(), sizeof(flags));
+                if (!buffer.coherent)
+                    buffer.dirty_end = uniform_offset + end;
+                performance_counters().record_upload(sizeof(flags) + 28U * pipeline_key.simple_units,
+                    PerfSurfaceKind::Unknown);
+            } else {
+                const auto uniforms = fixed_function_state(state);
+                upload(commands.uniform, &uniforms, sizeof(uniforms), uniform_offset);
+            }
             VkDeviceSize target_upload_offset { };
             if (!gpu_target.valid) {
                 target_upload_offset =
@@ -7027,14 +7275,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto byte_count = selected_byte_counts[index];
                 const auto offset = align_staging(commands.staging_bytes_used);
                 if (!selected_mips[index]) {
-                    upload(commands.staging, selected_pixels[index],
+                    upload(commands.staging, white_pixel.data(),
                         static_cast<std::size_t>(byte_count), offset);
                 } else {
                     auto mip_offset = offset;
                     for (const auto* mip : selected_mips[index]->levels()) {
-                        const auto size =
-                            mip->pixels().size() * sizeof(std::uint32_t);
-                        upload(commands.staging, mip->pixels().data(), size,
+                        std::vector<std::uint32_t> scratch;
+                        const auto pixels = mip->upload_pixels(scratch);
+                        const auto size = pixels.size_bytes();
+                        if (pixels.size() != mip->pixel_count())
+                            return false;
+                        upload(commands.staging, pixels.data(), size,
                             mip_offset);
                         mip_offset += size;
                     }
@@ -7043,12 +7294,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 selected_upload_offsets[index] = offset;
             }
 
-            const auto descriptor = commands.descriptors[commands.draw_count];
-            VkDescriptorBufferInfo uniform_info { commands.uniform.buffer,
-                uniform_offset, sizeof(GpuFixedFunctionState) };
-            std::array<VkDescriptorImageInfo, gles_abi::texture_unit_count>
-                image_infos { };
-            for (std::size_t index = 0; index < image_infos.size(); ++index) {
+            auto bindings = commands.written[0];
+            for (std::size_t index = 0; index < state.texture_units.size(); ++index) {
+                if (!state.texture_units[index].enabled)
+                    continue;
                 const auto& image = selected_render_target_snapshots[index]
                                         ? gpu_target.render_target_snapshot
                                     : selected_surface_targets[index]
@@ -7065,40 +7314,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         sampler = texture_sampler(sampling);
                     }
                 }
-                image_infos[index] = { sampler, image.view,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+                bindings[index] = { sampler, image.view, image.incarnation };
             }
-            std::array<VkWriteDescriptorSet, 2 + gles_abi::texture_unit_count>
-                writes { };
-            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[0].dstSet = descriptor;
-            writes[0].dstBinding = 0;
-            writes[0].descriptorCount = 1;
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[0].pBufferInfo = &uniform_info;
-            for (std::uint32_t index = 0; index < image_infos.size(); ++index) {
-                auto& write = writes[index + 1U];
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = descriptor;
-                write.dstBinding = index + 1U;
-                write.descriptorCount = 1;
-                write.descriptorType =
-                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                write.pImageInfo = &image_infos[index];
-            }
-            const VkDescriptorImageInfo input { VK_NULL_HANDLE,
-                gpu_target.image.view, VK_IMAGE_LAYOUT_GENERAL };
-            auto write_count = static_cast<std::uint32_t>(writes.size() - 1);
-            if (pipeline_key.input_attachment) {
-                auto& write = writes.back();
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = descriptor;
-                write.dstBinding = write_count++;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-                write.pImageInfo = &input;
-            }
-            vkUpdateDescriptorSets(device_, write_count, writes.data(), 0, nullptr);
+            if (pipeline_key.input_attachment)
+                bindings.back() = { VK_NULL_HANDLE, gpu_target.image.view, gpu_target.image.incarnation };
+            const auto descriptor = descriptor_for(commands, bindings);
+            const auto dynamic_offset = static_cast<std::uint32_t>(uniform_offset);
 
             begin_commands();
             snapshot_guest_target(gpu_target);
@@ -7153,6 +7374,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 prepare_color_attachment(commands.command, gpu_target);
             }
             for (auto* source : selected_surface_targets) {
+                if (source)
+                    source->last_use_serial = batch_sequence_;
                 if (source == nullptr ||
                     source->layout ==
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -7243,7 +7466,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto snapshot_source_access =
                     gpu_target.render_target_snapshot_layout ==
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        ? VK_ACCESS_SHADER_READ_BIT
+                        ? VkAccessFlags { VK_ACCESS_SHADER_READ_BIT }
                         : VkAccessFlags { };
                 transition_image(commands.command,
                     gpu_target.render_target_snapshot.image,
@@ -7380,8 +7603,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                 &commands.vertex.buffer, &vertex_offset);
                             vkCmdBindDescriptorSets(command,
                                 VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                pipeline_layout_, 0, 1, &descriptor, 0,
-                                nullptr);
+                                pipeline_layout_, 0, 1, &descriptor, 1,
+                                &dynamic_offset);
                             constexpr std::array<float, 4> bounds { -1.0F };
                             vkCmdPushConstants(command, pipeline_layout_,
                                 VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(bounds),
@@ -7401,6 +7624,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                 command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
                             vkCmdDraw(command, 3, 1,
                                 static_cast<std::uint32_t>(expanded.size()), 0);
+                            bound_ = {};
                         }
                     }
                     depth.stencil_generation = state.stencil_generation;
@@ -7408,18 +7632,36 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 depth.last_batch = batch_sequence_;
             }
-            vkCmdBindPipeline(commands.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                selected_pipeline);
-            vkCmdBindVertexBuffers(commands.command, 0, 1,
-                &commands.vertex.buffer, &vertex_offset);
+            const bool first = !bound_.pipeline;
+            if (bound_.pipeline != selected_pipeline) {
+                vkCmdBindPipeline(commands.command, VK_PIPELINE_BIND_POINT_GRAPHICS, selected_pipeline);
+                bound_.pipeline = selected_pipeline;
+            }
+            if (bound_.vertex != commands.vertex.buffer) {
+                constexpr VkDeviceSize zero = 0;
+                vkCmdBindVertexBuffers(commands.command, 0, 1, &commands.vertex.buffer, &zero);
+                bound_.vertex = commands.vertex.buffer;
+            }
             vkCmdBindDescriptorSets(commands.command,
                 VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-                &descriptor, 0, nullptr);
-            vkCmdSetViewport(commands.command, 0, 1, &viewport);
-            vkCmdSetScissor(commands.command, 0, 1, &scissor);
-            vkCmdSetDepthBias(
-                commands.command, state.polygon_units, 0, state.polygon_factor);
-            vkCmdSetBlendConstants(commands.command, state.blend_color.data());
+                &descriptor, 1, &dynamic_offset);
+            if (first || std::memcmp(&bound_.viewport, &viewport, sizeof(viewport))) {
+                vkCmdSetViewport(commands.command, 0, 1, &viewport);
+                bound_.viewport = viewport;
+            }
+            if (first || std::memcmp(&bound_.scissor, &scissor, sizeof(scissor))) {
+                vkCmdSetScissor(commands.command, 0, 1, &scissor);
+                bound_.scissor = scissor;
+            }
+            const std::array bias { state.polygon_units, state.polygon_factor };
+            if (first || bound_.bias != bias) {
+                vkCmdSetDepthBias(commands.command, bias[0], 0, bias[1]);
+                bound_.bias = bias;
+            }
+            if (first || bound_.blend != state.blend_color) {
+                vkCmdSetBlendConstants(commands.command, state.blend_color.data());
+                bound_.blend = state.blend_color;
+            }
             if (pipeline_key.guest_stencil) {
                 const auto set_face = [&](VkStencilFaceFlags face, bool front) {
                     vkCmdSetStencilCompareMask(commands.command, face,
@@ -7449,7 +7691,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     1, &barrier, 0, nullptr, 0, nullptr);
             }
             vkCmdDraw(commands.command,
-                static_cast<std::uint32_t>(expanded.size()), 1, 0, 0);
+                static_cast<std::uint32_t>(expanded.size()), 1,
+                static_cast<std::uint32_t>(vertex_offset / sizeof(GpuVertex)), 0);
             if (isolate_feedback_ && !depth_framebuffer)
                 track_color_write(written);
             record_damage(gpu_target,
@@ -7464,7 +7707,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             gpu_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             for (auto* texture : selected_textures) {
                 if (texture != nullptr)
-                    texture->last_draw_batch = batch_sequence_;
+                    texture->last_use_serial = batch_sequence_;
             }
             ++commands.draw_count;
             commands.vertex_bytes_used += vertex_bytes;

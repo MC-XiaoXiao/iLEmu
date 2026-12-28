@@ -68,7 +68,8 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     bpf_descriptors_.erase(descriptor);
     descriptor_flags_.erase(descriptor);
     descriptor_guards_.erase(descriptor);
-    host_sockets_.erase(descriptor);
+    if (host_sockets_.erase(descriptor))
+        ++host_sockets_generation_;
     wifi_driver_event_streams_.erase(descriptor);
     virtual_udp_sockets_.erase(descriptor);
     isolated_stream_sockets_.erase(descriptor);

@@ -87,12 +87,12 @@ namespace {
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
 
-    // Staging never crosses the FIFO. Recycle small client vectors after
+    // Staging never crosses the FIFO. Recycle small packed buffers after
     // snapshotting, but not their sampler references or large guest uploads.
     // A slow continuation takes the vectors by move and owns them instead.
     struct DrawScratch {
         std::vector<GlesProgramDraw::Attribute> attributes;
-        std::array<std::vector<std::byte>, maximum_vertex_attributes> clients;
+        std::vector<std::byte> spill;
         std::vector<std::uint16_t> indices;
         std::vector<GlesProgramDraw::ResidentSample> resident;
         std::vector<GlesProgramDraw::FeedbackSample> feedback;
@@ -105,6 +105,7 @@ namespace {
         RecycleDraw(GlesProgramDraw& packet, DrawScratch& storage) : draw(packet), scratch(storage)
         {
             draw.attributes.swap(scratch.attributes);
+            draw.spill.swap(scratch.spill);
             draw.indices.swap(scratch.indices);
             draw.resident_samples.swap(scratch.resident);
             draw.feedback_samples.swap(scratch.feedback);
@@ -121,11 +122,9 @@ namespace {
             draw.indices.clear();
             if (draw.indices.capacity() <= 32768)
                 draw.indices.swap(scratch.indices);
-            for (auto& attribute : draw.attributes) {
-                if (attribute.location < scratch.clients.size() && !attribute.client.empty() &&
-                    attribute.client.capacity() <= 64 * 1024)
-                    attribute.client.swap(scratch.clients[attribute.location]);
-            }
+            draw.spill.clear();
+            if (draw.spill.capacity() <= 64 * 1024)
+                draw.spill.swap(scratch.spill);
             draw.attributes.clear();
             if (draw.attributes.capacity() <= 2 * maximum_vertex_attributes)
                 draw.attributes.swap(scratch.attributes);
@@ -2383,10 +2382,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             attribute.type = vertex.type;
             attribute.normalized = vertex.normalized;
             attribute.stride = stride;
-            attribute.client.swap(scratch.clients[location]);
-            attribute.client.resize(static_cast<std::size_t>(size));
+            const auto bytes = draw.append_attribute(attribute, static_cast<std::size_t>(size));
             if (!copy_arm64_vertices(memory, vertex.address, vertex.stride, first,
-                    source_vertices, stride, attribute.client))
+                    source_vertices, stride, bytes))
                 return set_error(context, invalid_operation);
         }
     }

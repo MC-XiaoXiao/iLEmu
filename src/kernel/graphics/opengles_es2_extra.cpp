@@ -274,16 +274,19 @@ void OpenGlesHle::set_uniform(const StateCall& call, std::uint32_t program,
     std::array<std::uint32_t, 16> local;
     std::vector<std::uint32_t> data;
     if (!call.live) {
-        // The ARM producer inlines exactly one vector or matrix in place
+        // The ARM producer inlines vectors or matrices in place
         // of the guest pointer. Never follow a pointer during a drain.
         const auto offset = vector ? input : first;
-        if (count != 1 || transpose || call.words.size() != offset + components)
+        if (count > 128U / components || transpose ||
+            call.words.size() != offset + count * components)
             return set_gl_error(call.processor, gl::invalid_value);
         words = call.words.subspan(offset);
+        if (vector)
+            ++frame_work.uniforms;
     } else if (vector && !call.live->uniform_payload().empty()) {
         ++frame_work.uniforms;
         words = call.live->uniform_payload();
-        if (count > (matrix ? 1U : 4U) || transpose || words.size() != count * components)
+        if (count > (matrix ? 1U : 16U / components) || transpose || words.size() != count * components)
             return set_gl_error(call.processor, gl::invalid_value);
     } else if (vector) {
         const auto address = call.argument(input);
@@ -553,12 +556,12 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
     scalar_uniform("_glUniform2fv", setter(Scalar::Float, 2, true), Abi::Vector2);
     scalar_uniform("_glUniform3fv", setter(Scalar::Float, 3, true), Abi::Vector3);
     scalar_uniform("_glUniform4fv", setter(Scalar::Float, 4, true), Abi::Vector4);
-    add("_glUniform1iv", setter(Scalar::Int, 1, true));
-    add("_glUniform2iv", setter(Scalar::Int, 2, true));
-    add("_glUniform3iv", setter(Scalar::Int, 3, true));
-    add("_glUniform4iv", setter(Scalar::Int, 4, true));
-    add("_glUniformMatrix2fv", setter(Scalar::Float, 2, true, 2));
-    add("_glUniformMatrix3fv", setter(Scalar::Float, 3, true, 3));
+    scalar_uniform("_glUniform1iv", setter(Scalar::Int, 1, true), Abi::Vector1);
+    scalar_uniform("_glUniform2iv", setter(Scalar::Int, 2, true), Abi::Vector2);
+    scalar_uniform("_glUniform3iv", setter(Scalar::Int, 3, true), Abi::Vector3);
+    scalar_uniform("_glUniform4iv", setter(Scalar::Int, 4, true), Abi::Vector4);
+    scalar_uniform("_glUniformMatrix2fv", setter(Scalar::Float, 2, true, 2), Abi::Matrix2);
+    scalar_uniform("_glUniformMatrix3fv", setter(Scalar::Float, 3, true, 3), Abi::Matrix3);
     scalar_uniform("_glUniformMatrix4fv", setter(Scalar::Float, 4, true, 4), Abi::Matrix4);
 
     add("_glMapBuffer", [this](UserlandHleCall& call) { map_buffer(call); });

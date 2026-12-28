@@ -116,6 +116,7 @@ struct RunRequest {
     std::uint64_t guest_thread_incarnation = 0;
     SvcBatch* svc_batch = nullptr;
     RegisterCallBatch* register_calls = nullptr;
+    std::chrono::steady_clock::time_point sampled_at {};
 };
 struct RunResult {
     StopReason reason = StopReason::None;
@@ -312,11 +313,13 @@ public:
 class Executor {
 public:
     virtual ~Executor() = default;
+    virtual void prepare(InstructionSource&, const std::function<bool()>&) { }
     virtual RunResult run(
         CpuThreadState&, InstructionSource&, const RunRequest&) = 0;
     virtual void request_stop(StopReason) noexcept = 0;
     virtual void clear_stop() noexcept = 0;
     // Owner-only, outside a backend invocation. Interpreters have no cache.
+    virtual bool has_code_cache() const noexcept { return true; }
     virtual void clear_cache() { }
     // Sources can inspect their entire instruction region during translation.
     // Backends without dependency tracking retain conservative invalidation.

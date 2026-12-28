@@ -3,6 +3,7 @@
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
 
+#include <thread>
 #include <utility>
 
 namespace ilemu {
@@ -41,6 +42,7 @@ HostFilePager::HostFilePager(
     : completion_wake_ { std::move(completion_wake) }
     , reliable_completion_wake_ {
           reliable_completion_wake && static_cast<bool>(completion_wake_) }
+    , worker_ { HostResourceBudget { .worker_count = std::thread::hardware_concurrency() >= 4 ? 2U : 1U } }
 {
 }
 

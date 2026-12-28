@@ -263,6 +263,18 @@ public:
         return true;
     }
 
+    [[nodiscard]] const PortObject* find(PortObjectId object) const
+    {
+        const auto it = objects_.find(object);
+        return it == objects_.end() ? nullptr : &it->second;
+    }
+
+    [[nodiscard]] std::uint32_t fetch_increment_sequence_number(PortObjectId object)
+    {
+        const auto it = objects_.find(object);
+        return it == objects_.end() ? 0 : it->second.sequence_number++;
+    }
+
     [[nodiscard]] bool increment_sequence_number(PortObjectId object)
     {
         const auto found = objects_.find(object);

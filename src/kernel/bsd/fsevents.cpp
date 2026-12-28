@@ -26,7 +26,7 @@ void publish_record(KernelSharedState& state,
             .lexically_normal().generic_string();
         // need_fsevent excludes VT_DEVFS, not journal/log directory names.
         const KernelSharedState::MountEntry* selected = nullptr;
-        for (const auto& mount : state.mounts) {
+        for (const auto& mount : state.mount_snapshot()) {
             if ((selected && selected->path.size() >= mount.path.size()) ||
                 !path.starts_with(mount.path))
                 continue;

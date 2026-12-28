@@ -7,10 +7,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <bit>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ilemu::execution::native_a32 {
 
@@ -91,43 +93,160 @@ struct MirrorPage : NativePageState {
 
     MirrorImage bytes;
     std::shared_ptr<DataAliasBacking> alias = {};
+    std::optional<std::uint64_t> incoming_generation;
+    bool runner_current = false;
     bool dirty = false;
+    bool concurrent_grant = false;
     bool exclusive_store = false;
     std::uint8_t writebacks = 0;
 };
 
 class MirrorPageMap {
-    using Tree = std::map<std::uint32_t, MirrorPage>;
-    // The out-of-range key keeps a value-initialized iterator from
-    // being returned even for malformed lookup addresses.
-    struct CachedPage {
-        std::uint64_t base = std::uint64_t { 1 } << 32U;
-        Tree::iterator position {};
+    static constexpr unsigned page_bytes = native_page_size;
+    static constexpr unsigned width = 1024;
+    static constexpr unsigned limit = width * width;
+    static_assert(std::uint64_t { limit } * native_page_size == (std::uint64_t { 1 } << 32));
+    using Entry = std::pair<const std::uint32_t, MirrorPage>;
+
+    struct Bitmap {
+        std::array<std::uint64_t, width / 64> words {};
+        unsigned occupied = 0;
+
+        void set(unsigned i)
+        {
+            words[i / 64] |= 1ULL << (i % 64);
+            occupied |= 1U << (i / 64);
+        }
+        void reset(unsigned i)
+        {
+            auto& word = words[i / 64];
+            word &= ~(1ULL << (i % 64));
+            if (!word)
+                occupied &= ~(1U << (i / 64));
+        }
+        unsigned next(unsigned i) const
+        {
+            if (i >= width)
+                return width;
+            const auto word = i / 64;
+            if (const auto hits = words[word] & (~0ULL << (i % 64)))
+                return word * 64 + unsigned(std::countr_zero(hits));
+            const auto rest = occupied & (~0U << (word + 1));
+            if (!rest)
+                return width;
+            const auto hit = unsigned(std::countr_zero(rest));
+            return hit * 64 + unsigned(std::countr_zero(words[hit]));
+        }
     };
+    struct Leaf {
+        using Ptr = std::unique_ptr<Entry>;
+        struct Dense {
+            Bitmap bitmap;
+            std::array<Ptr, width> entries;
+            unsigned count {};
+        };
+        static constexpr unsigned threshold = 32;
+        std::vector<Ptr> sparse;
+        std::unique_ptr<Dense> dense;
+
+        static unsigned offset(const Ptr& entry) noexcept
+        {
+            return entry->first / page_bytes % width;
+        }
+        auto lower(unsigned i) noexcept
+        {
+            return std::ranges::lower_bound(sparse, i, {}, offset);
+        }
+        Entry* find(unsigned i) noexcept
+        {
+            if (dense)
+                return dense->entries[i].get();
+            auto it = lower(i);
+            return it != sparse.end() && offset(*it) == i ? it->get() : nullptr;
+        }
+        Entry* next(unsigned i) noexcept
+        {
+            if (!dense) {
+                auto it = lower(i);
+                return it == sparse.end() ? nullptr : it->get();
+            }
+            auto hit = dense->bitmap.next(i);
+            return hit == width ? nullptr : dense->entries[hit].get();
+        }
+        void insert(unsigned i, Ptr entry)
+        {
+            if (!dense && sparse.size() < threshold) {
+                sparse.insert(lower(i), std::move(entry));
+                return;
+            }
+            if (!dense) {
+                dense = std::make_unique<Dense>();
+                for (auto& item : sparse) {
+                    auto index = offset(item);
+                    dense->bitmap.set(index);
+                    dense->entries[index] = std::move(item);
+                }
+                dense->count = threshold;
+                sparse.clear(); // Retain capacity for allocation-free demotion.
+            }
+            dense->entries[i] = std::move(entry);
+            dense->bitmap.set(i);
+            ++dense->count;
+        }
+        bool erase(unsigned i) noexcept
+        {
+            if (!dense) {
+                sparse.erase(lower(i));
+                return sparse.empty();
+            }
+            dense->entries[i].reset();
+            dense->bitmap.reset(i);
+            if (--dense->count == threshold) {
+                for (auto j = dense->bitmap.next(0); j < width; j = dense->bitmap.next(j + 1))
+                    sparse.push_back(std::move(dense->entries[j]));
+                dense.reset();
+            }
+            return false;
+        }
+    };
+    Bitmap bitmap_;
+    std::array<std::unique_ptr<Leaf>, width> leaves_ {};
+    std::size_t size_ = 0;
 
 public:
-    using iterator = Tree::iterator;
+    class iterator {
+        friend class MirrorPageMap;
+        MirrorPageMap* owner_ = nullptr;
+        Entry* entry_ = nullptr;
+        iterator(MirrorPageMap* owner, Entry* entry) : owner_(owner), entry_(entry) {}
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = Entry;
+        using difference_type = std::ptrdiff_t;
+        using pointer = Entry*;
+        using reference = Entry&;
+        iterator() = default;
+        bool operator==(const iterator&) const = default;
+        pointer operator->() const { return entry_; }
+        reference operator*() const { return *entry_; }
+        iterator& operator++() { return *this = owner_->next(entry_->first / page_bytes + 1); }
+        iterator operator++(int) { auto copy = *this; ++*this; return copy; }
+    };
 
-    MirrorPageMap() = default;
-    MirrorPageMap(const MirrorPageMap&) = delete;
-    MirrorPageMap& operator=(const MirrorPageMap&) = delete;
+    iterator begin() noexcept { return next(0); }
+    iterator end() noexcept { return { this, nullptr }; }
+    std::size_t size() const noexcept { return size_; }
 
-    iterator begin() noexcept { return pages_.begin(); }
-    iterator end() noexcept { return pages_.end(); }
-    std::size_t size() const noexcept { return pages_.size(); }
-
-    // Validation scans can cover thousands of cold pages. Preserve the hot entries.
-    iterator lower_bound(std::uint32_t base) { return pages_.lower_bound(base); }
-    iterator find_uncached(std::uint32_t base) { return pages_.find(base); }
-
-    iterator find(std::uint32_t base)
+    iterator lower_bound(std::uint32_t base) noexcept
     {
-        auto& cached = slot(base);
-        if (cached.base != base)
-            cached = { base, pages_.find(base) };
-        return cached.position;
+        return next(base / page_bytes + (base % page_bytes != 0));
     }
-
+    iterator find(std::uint32_t base) noexcept
+    {
+        const auto number = base / page_bytes;
+        const auto& leaf = leaves_[number / width];
+        return { this, leaf && !(base % page_bytes) ? leaf->find(number % width) : nullptr };
+    }
     bool contains(std::uint32_t base) { return find(base) != end(); }
 
     MirrorPage& at(std::uint32_t base)
@@ -140,44 +259,54 @@ public:
 
     std::pair<iterator, bool> emplace(std::uint32_t base, MirrorPage&& snapshot)
     {
-        const auto insertion = pages_.emplace(base, std::move(snapshot));
-        slot(base) = { base, insertion.first };
-        return insertion;
+        if (base % page_bytes)
+            throw std::invalid_argument("unaligned native-a32 mirror page");
+        const auto number = base / page_bytes;
+        auto& leaf = leaves_[number / width];
+        if (!leaf)
+            leaf = std::make_unique<Leaf>();
+        if (auto* existing = leaf->find(number % width))
+            return { iterator(this, existing), false };
+        auto entry = std::make_unique<Entry>(base, std::move(snapshot));
+        auto* inserted = entry.get();
+        leaf->insert(number % width, std::move(entry));
+        bitmap_.set(number / width);
+        ++size_;
+        return { iterator(this, inserted), true };
     }
-
     void erase(std::uint32_t base)
     {
-        const auto page = find(base);
-        if (page != end())
+        if (const auto page = find(base); page != end())
             erase(page);
     }
-
     void erase(iterator page)
     {
-        auto& cached = slot(page->first);
-        if (cached.base == page->first)
-            cached = {};
-        pages_.erase(page);
+        const auto number = page->first / page_bytes;
+        auto& leaf = leaves_[number / width];
+        if (leaf->erase(number % width)) {
+            bitmap_.reset(number / width);
+            leaf.reset();
+        }
+        --size_;
     }
-
     void clear()
     {
-        cache_.fill({});
-        pages_.clear();
+        leaves_ = {};
+        bitmap_ = {};
+        size_ = 0;
     }
 
 private:
-    CachedPage& slot(std::uint32_t base) noexcept
+    iterator next(unsigned number) noexcept
     {
-        const auto number = base / native_page_size;
-        const auto folded = number ^ (number >> 6U) ^ (number >> 12U);
-        return cache_[folded % cache_.size()];
+        auto index = bitmap_.next(number / width);
+        if (index == width)
+            return end();
+        if (auto* entry = leaves_[index]->next(index == number / width ? number % width : 0))
+            return { this, entry };
+        index = bitmap_.next(index + 1);
+        return index == width ? end() : iterator(this, leaves_[index]->next(0));
     }
-
-    Tree pages_;
-    // The tree preserves address-order refresh and stable iterators for
-    // the shared index. The cache serves repeated instruction and dirty-page lookups.
-    std::array<CachedPage, 64> cache_ {};
 };
 
 } // namespace ilemu::execution::native_a32

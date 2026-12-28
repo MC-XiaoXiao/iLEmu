@@ -264,45 +264,46 @@ void OpenGlesHle::finish_program_link(UserlandHleCall& call,
     const auto name = call.argument(0);
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
+    programs_.refresh_linked_mask(name);
     // The host compiler links complete programs. Single separable stages
     // retain the guest linker's interface and typed uniforms.
     if (!prepared->linked ||
         (prepared->separable && (prepared->vertex_source.empty() ||
-                                    prepared->fragment_source.empty())) ||
-        (!prepared->interface_profile.requires_glsl_execution &&
-            prepared->interface_profile.position_attribute ==
-                "vertex_position")) {
+                                    prepared->fragment_source.empty()))) {
         if (saved && prepared->linked)
             prepared->restore_values(*saved);
         sync_guest_frontend(call.memory());
         return;
     }
-    // Until a host link is actually accepted/completed, an abandoned call
-    // must not leave a successful guest executable with no native program.
+    // Simple programs have a complete raster executable even when the
+    // optional host compiler rejects the shader or cannot start.
+    const auto& profile = prepared->interface_profile;
+    auto fallback = !profile.requires_glsl_execution &&
+            profile.position_attribute == "vertex_position"
+        ? std::make_shared<GlesProgramState::Program>(*prepared) : nullptr;
     prepared->linked = false;
+    programs_.refresh_linked_mask(name);
     sync_guest_frontend(call.memory());
-    with_program_renderer(
-        call, [this, name, saved](UserlandHleCall& ready, bool available) {
-            if (!available) {
-                if (auto* failed = programs_.program(name)) {
-                    failed->linked = false;
-                    failed->info_log = program_renderer_error_;
-                }
-                ready.output().marker("[gles] GLSL executor unavailable: " +
-                                      program_renderer_error_);
-                return;
-            }
-            enqueue_program_link(ready, name, false,
-                [this, name, saved](UserlandHleCall& completed, bool linked) {
-                    auto* program = programs_.program(name);
-                    if (linked && saved && program && program->linked)
-                        program->restore_values(*saved);
-                    sync_guest_frontend(completed.memory());
-                    if (!linked && program)
-                        completed.output().marker(
-                            "[gles] GLSL link failed: " + program->info_log);
-                });
-        });
+    auto finish = [this, name, saved, fallback](UserlandHleCall& completed, bool linked) {
+        auto* program = programs_.program(name);
+        if (program) {
+            if ((!linked || !program->linked) && fallback)
+                *program = std::move(*fallback);
+            if (program->linked && saved)
+                program->restore_values(*saved);
+            if (!program->linked)
+                completed.output().marker("[gles] GLSL link failed: " + program->info_log);
+        }
+        programs_.refresh_linked_mask(name);
+        sync_guest_frontend(completed.memory());
+    };
+    with_program_renderer(call, [this, name, finish](UserlandHleCall& ready, bool available) {
+        if (available)
+            return enqueue_program_link(ready, name, false, finish);
+        if (auto* failed = programs_.program(name))
+            failed->info_log = program_renderer_error_;
+        finish(ready, false);
+    });
 }
 
 void OpenGlesHle::restore_program_for_draw(UserlandHleCall& call, bool indexed)

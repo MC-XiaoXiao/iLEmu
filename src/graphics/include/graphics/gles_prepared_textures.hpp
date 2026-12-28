@@ -17,10 +17,11 @@ class GlesPreparedTextures {
 public:
     [[nodiscard]] static std::size_t payload_bytes(
         const GlesResourceStore& source, std::span<const std::uint32_t> names,
-        std::size_t limit);
+        std::size_t limit, const GlesProgramDraw* draw = nullptr);
     GlesPreparedTextures() = default;
     GlesPreparedTextures(const GlesResourceStore& source,
-        std::span<const std::uint32_t> names, const SurfaceStore& surfaces);
+        std::span<const std::uint32_t> names, const SurfaceStore& surfaces,
+        const GlesProgramDraw* draw = nullptr);
     [[nodiscard]] bool needs_capture() const { return !sources_.empty(); }
     [[nodiscard]] bool capture(const std::shared_ptr<GlesRenderer>& renderer,
         GlesProgramDraw* shared_draw = nullptr, class ProgramSampleCache* cache = nullptr);

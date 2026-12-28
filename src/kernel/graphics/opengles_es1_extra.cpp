@@ -241,6 +241,75 @@ void OpenGlesHle::texture_parameter_vector(UserlandHleCall& call)
         set_tex_parameterf(state);
 }
 
+void OpenGlesHle::set_parameter(const StateCall& call)
+{
+    if (!call.context)
+        return set_gl_error(call.processor, gl::invalid_operation);
+    auto& context = *call.context;
+    const auto symbol = call.symbol;
+    const bool fog = symbol.starts_with("_glFog");
+    const bool vector = symbol.ends_with('v');
+    const bool fixed = symbol.ends_with('x') || symbol.ends_with("xv");
+    const auto name = call.argument(0);
+    if (fog ? (name < 0x0b62U || name > 0x0b66U)
+            : (name < 0x8126U || name > 0x8129U))
+        return set_gl_error(call.processor, gl::invalid_enum);
+    const auto count = name == 0x0b66U ? 4U : name == 0x8129U ? 3U : 1U;
+    if (!vector && count != 1)
+        return set_gl_error(call.processor, gl::invalid_enum);
+    std::array<std::uint32_t, 4> raw { call.argument(1) };
+    if (vector && call.live) {
+        if (!read_words(*call.live, raw[0], std::span { raw }.first(count)))
+            return set_gl_error(call.processor, gl::invalid_value);
+    } else if (vector) {
+        std::copy_n(call.words.begin() + 1, count, raw.begin());
+    }
+    if (name == 0x0b65U) {
+        const auto mode =
+            fixed ? static_cast<double>(raw[0])
+                  : static_cast<double>(std::bit_cast<float>(raw[0]));
+        if (mode != gl::linear && mode != 0x0800U && mode != 0x0801U)
+            return set_gl_error(call.processor, gl::invalid_enum);
+        context.fog.mode = static_cast<std::uint32_t>(mode);
+        return;
+    }
+    Vec4 values { };
+    for (auto i = 0U; i < count; ++i) {
+        values[i] = real(raw[i], fixed);
+        if (!std::isfinite(values[i]) ||
+            ((!fog || name == 0x0b62U) && values[i] < 0))
+            return set_gl_error(call.processor, gl::invalid_value);
+    }
+    switch (name) {
+    case 0x0b62U:
+        context.fog.density = values[0];
+        break;
+    case 0x0b63U:
+        context.fog.start = values[0];
+        break;
+    case 0x0b64U:
+        context.fog.end = values[0];
+        break;
+    case 0x0b66U:
+        for (auto& v : values)
+            v = std::clamp(v, 0.0F, 1.0F);
+        context.fog.color = values;
+        break;
+    case 0x8126U:
+        context.point_size_min = values[0];
+        break;
+    case 0x8127U:
+        context.point_size_max = values[0];
+        break;
+    case 0x8128U:
+        context.point_fade_threshold = values[0];
+        break;
+    case 0x8129U:
+        context.point_attenuation = { values[0], values[1], values[2] };
+        break;
+    }
+}
+
 void OpenGlesHle::register_es1_extra(UserlandHleRegistry& registry)
 {
     const auto add = [this, &registry](std::string_view symbol, auto handler) {
@@ -252,71 +321,10 @@ void OpenGlesHle::register_es1_extra(UserlandHleRegistry& registry)
                 handler(call, *context);
             });
     };
-    const auto parameter = [this](
-                               UserlandHleCall& call, ContextState& context) {
-        const auto symbol = call.symbol();
-        const bool fog = symbol.starts_with("_glFog");
-        const bool vector = symbol.ends_with('v');
-        const bool fixed = symbol.ends_with('x') || symbol.ends_with("xv");
-        const auto name = call.argument(0);
-        if (fog ? (name < 0x0b62U || name > 0x0b66U)
-                : (name < 0x8126U || name > 0x8129U))
-            return set_gl_error(call, gl::invalid_enum);
-        const auto count = name == 0x0b66U ? 4U : name == 0x8129U ? 3U : 1U;
-        if (!vector && count != 1)
-            return set_gl_error(call, gl::invalid_enum);
-        std::array<std::uint32_t, 4> raw { call.argument(1) };
-        if (vector && !read_words(call, raw[0], std::span { raw }.first(count)))
-            return set_gl_error(call, gl::invalid_value);
-        if (name == 0x0b65U) {
-            const auto mode =
-                fixed ? static_cast<double>(raw[0])
-                      : static_cast<double>(std::bit_cast<float>(raw[0]));
-            if (mode != gl::linear && mode != 0x0800U && mode != 0x0801U)
-                return set_gl_error(call, gl::invalid_enum);
-            context.fog.mode = static_cast<std::uint32_t>(mode);
-            return;
-        }
-        Vec4 values { };
-        for (auto i = 0U; i < count; ++i) {
-            values[i] = real(raw[i], fixed);
-            if (!std::isfinite(values[i]) ||
-                ((!fog || name == 0x0b62U) && values[i] < 0))
-                return set_gl_error(call, gl::invalid_value);
-        }
-        switch (name) {
-        case 0x0b62U:
-            context.fog.density = values[0];
-            break;
-        case 0x0b63U:
-            context.fog.start = values[0];
-            break;
-        case 0x0b64U:
-            context.fog.end = values[0];
-            break;
-        case 0x0b66U:
-            for (auto& v : values)
-                v = std::clamp(v, 0.0F, 1.0F);
-            context.fog.color = values;
-            break;
-        case 0x8126U:
-            context.point_size_min = values[0];
-            break;
-        case 0x8127U:
-            context.point_size_max = values[0];
-            break;
-        case 0x8128U:
-            context.point_fade_threshold = values[0];
-            break;
-        case 0x8129U:
-            context.point_attenuation = { values[0], values[1], values[2] };
-            break;
-        }
-    };
     for (auto symbol : { "_glFogf", "_glFogfv", "_glFogx", "_glFogxv",
              "_glPointParameterf", "_glPointParameterfv", "_glPointParameterx",
              "_glPointParameterxv" })
-        add(symbol, parameter);
+        registry.register_function("/OpenGLES.framework/OpenGLES", symbol, setter(&OpenGlesHle::set_parameter));
 
     const auto plane = [this](UserlandHleCall& call, ContextState& context) {
         const auto index = call.argument(0) - gl::clip_plane0;

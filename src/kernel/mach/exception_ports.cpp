@@ -77,8 +77,11 @@ namespace {
             auto& action = actions[type];
             const auto previous_port = action.port_object;
             const bool changed = previous_port != replacement.port_object;
-            if (changed && replacement.port_object != xnu::ipc::dead_name)
+            if (changed && replacement.port_object != xnu::ipc::null_name &&
+                replacement.port_object != xnu::ipc::dead_name) {
+                state.exception_port_references.insert(replacement.port_object);
                 retain_kernel_send_right_locked(state, replacement.port_object);
+            }
             action = replacement;
             if (changed)
                 release_kernel_send_right_locked(state, previous_port);

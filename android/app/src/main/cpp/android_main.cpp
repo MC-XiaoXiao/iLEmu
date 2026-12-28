@@ -1,6 +1,10 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
+
 #include "android_host.hpp"
 #include "android_camera.hpp"
 #include "android_sensors.hpp"
@@ -270,6 +274,9 @@ extern "C" int SDL_main(int argc, char** argv)
 {
     if (running.exchange(true))
         return 1;
+#if defined(__ANDROID__) && defined(M_DECAY_TIME)
+    mallopt(M_DECAY_TIME, 1);
+#endif
     pthread_setname_np(pthread_self(), "ilemu-sdl");
     struct RunningGuard {
         ~RunningGuard()

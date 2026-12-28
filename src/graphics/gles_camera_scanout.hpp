@@ -53,9 +53,7 @@ inline std::shared_ptr<const CameraScanout> camera_quad(
         for (const auto& a : draw.attributes) {
             if (a.location != location)
                 continue;
-            const auto bytes = a.buffer.empty()
-                                   ? std::span<const std::byte> { a.client }
-                                   : a.buffer;
+            const auto bytes = draw.bytes_for(a);
             if (a.type != gles_abi::float_type || a.size * 4 != values.size() ||
                 a.stride != a.size * sizeof(float) || a.divisor ||
                 bytes.size() < values.size_bytes())

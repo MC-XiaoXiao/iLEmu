@@ -307,6 +307,69 @@ public:
     // Select a leader before choosing its processor. A local winner
     // must still be reserved on its bound processor.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_any_processor() const;
+    struct QueueCandidate {
+        XnuThreadId thread;
+        std::int32_t priority { };
+        std::uint64_t realtime_deadline { };
+        std::uint64_t enqueue_sequence { };
+        bool realtime { };
+        bool front_continuation { };
+        bool local { };
+    };
+
+    [[nodiscard]] static bool candidate_is_better(
+        const QueueCandidate& left, const QueueCandidate& right);
+
+    // Bound only speculative work. The policy pick can be arbitrarily
+    // deep in its queue and must be visited exactly once.
+    template<class Visit>
+    void for_each_runnable_candidate(Visit visit, std::size_t queue_limit = SIZE_MAX,
+        std::optional<XnuThreadId> preferred = std::nullopt) const
+    {
+        const auto emit = [&](const ThreadRecord& record) {
+            visit(QueueCandidate { record.id, record.info.scheduled_priority,
+                record.info.realtime_deadline, record.enqueue_sequence,
+                record.info.realtime, record.front_continuation,
+                record.info.bound_processor.has_value() }, record.info.bound_processor);
+        };
+        if (preferred) {
+            const auto found = threads_.find(*preferred);
+            if (found != threads_.end() && found->second.queued)
+                emit(found->second);
+        }
+        const auto scan = [&](const RunQueue& queue) {
+            if (!queue.count)
+                return;
+            auto remaining = queue_limit;
+            const auto peer = [&](const ThreadRecord& record) {
+                if (record.id != preferred) {
+                    --remaining;
+                    emit(record);
+                }
+            };
+            for (const auto& key : queue.realtime_order) {
+                if (!remaining)
+                    return;
+                peer(threads_.at(key.thread));
+            }
+            for (auto word = queue.bitmap.size(); word-- > 0;) {
+                for (auto bits = queue.bitmap[word]; bits;) {
+                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
+                    bits &= ~(std::uint32_t { 1 } << bit);
+                    for (const auto& record : queue.queues[word * 32U + bit]) {
+                        if (!remaining)
+                            return;
+                        if (!record.realtime_queue_key)
+                            peer(record);
+                    }
+                }
+            }
+        };
+        for (const auto& queue : processor_run_queues_)
+            scan(queue);
+        scan(processor_set_run_queue_);
+    }
+
     // Read-only dispatch hint. Search only queued records, preserving local
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>
@@ -473,16 +536,6 @@ private:
         std::size_t count { };
     };
 
-    struct QueueCandidate {
-        XnuThreadId thread;
-        std::int32_t priority { };
-        std::uint64_t realtime_deadline { };
-        std::uint64_t enqueue_sequence { };
-        bool realtime { };
-        bool front_continuation { };
-        bool local { };
-    };
-
     static constexpr std::size_t no_usage_index = static_cast<std::size_t>(-1);
     struct Links {
         ThreadRecord* prev {};
@@ -574,8 +627,6 @@ private:
     void unindex_thread(XnuThreadId thread);
     [[nodiscard]] std::optional<QueueCandidate> candidate_for_queue(
         const RunQueue& run_queue, bool local) const;
-    [[nodiscard]] static bool candidate_is_better(
-        const QueueCandidate& left, const QueueCandidate& right);
     [[nodiscard]] RunQueue* selected_run_queue(std::size_t processor);
     [[nodiscard]] const RunQueue* selected_run_queue(
         std::size_t processor) const;

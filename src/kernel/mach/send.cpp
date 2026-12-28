@@ -58,6 +58,10 @@
 #include "thread/policy.hpp"
 #include "thread/info_server.hpp"
 #include "transport/copyin_cleanup.hpp"
+#include "transport/message_qos.hpp"
+#include "transport/message_importance.hpp"
+#include "mach/device_mig_ids.hpp"
+#include "kernel/iokit_abi.hpp"
 #include "transport/ool_copyin.hpp"
 #include "transport/port_copyin.hpp"
 #include "transport/message_trace.hpp"
@@ -81,6 +85,84 @@
 
 namespace ilemu {
 using namespace mach_support;
+// Only COPY_SEND without a reply or voucher has no namespace mutation
+// before admission. Keep the Mach lock from lookup through ordinary post.
+bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
+{
+    using namespace darwin::mach_message;
+    const auto& r = cpu.registers();
+    constexpr auto allowed = option_send | option_send_timeout | option_send_override;
+    if (!(r[1] & option_send) || (r[1] & ~allowed) ||
+        r[2] < darwin::mig_wire::message_header_size || r[2] > 65536 || r[2] % 4 ||
+        !memory_.private_anonymous_range(r[0], r[2]) ||
+        pending_mach_receives_.contains(cpu.processor_id()) ||
+        pending_mach_sends_.contains(cpu.processor_id()))
+        return false;
+    auto bytes = memory_.read_bytes(r[0], r[2]);
+    if (!bytes || read_little_word(*bytes, 0) != darwin::mig_wire::disposition_copy_send ||
+        read_little_word(*bytes, 12) || read_little_word(*bytes, 16))
+        return false;
+    const auto id = read_little_word(*bytes, 20);
+    // These messages can enter a service or trigger a session observation.
+    if ((id >= xnu::mig::device::subsystem_base && id <= static_cast<std::uint32_t>(
+            iokit_abi::Message::ServiceGetMatchingServiceAfterVariableOutput)) ||
+        protocol_vproc::contract_for_log_message(id) ||
+        id == mig_message_id(xnu::mig::bootstrap::Routine::look_up) ||
+        id == mig_message_id(xnu::mig::bootstrap::Routine::get_self) ||
+        id == mig_message_id(xnu::mig::bootstrap::Routine::check_in) ||
+        id == mig_message_id(xnu::mig::bootstrap::Routine::mig_register) ||
+        media_library_service::is_request_identifier(id) ||
+        celestial_volume_protocol::observation(id) != celestial_volume_protocol::Observation::None ||
+        graphics_services_input::event_type(*bytes))
+        return false;
+    auto& state = *shared_state_;
+    std::unique_lock lock { state.mach_mutex };
+    const auto object = resolve_name_with_right(state, process_.pid,
+        read_little_word(*bytes, 8), xnu::ipc::Right::Send);
+    if (!object || kernel_clock::Server::identify(*object, id))
+        return false;
+    const auto port = state.mach_port_objects.lookup(*object);
+    if (!port || port->kernel_owned || !port->receive_owner ||
+        state.mach_message_count_locked(*object) >= port->queue_limit ||
+        state.mach_receive_waiters.first(*object))
+        return false;
+    if (const auto links = state.mach_port_set_links_by_member.find(*object);
+        links != state.mach_port_set_links_by_member.end())
+        for (const auto& link : links->second)
+            if (state.mach_receive_waiters.first(link.set_object))
+                return false;
+    if (const auto sender = state.processes.find(process_.pid);
+        sender != state.processes.end() && sender->second.core_animation_remote_abi) {
+        const auto& profile = *sender->second.core_animation_remote_abi;
+        if (profile.is_transaction_message(id))
+            return false;
+        if (profile.render_server_port_rendezvous) {
+            const auto server = state.bootstrap_service_objects.find(
+                std::string { graphics_services_input::render_server_service });
+            if (server != state.bootstrap_service_objects.end() && server->second == *object)
+                return false;
+        }
+    }
+    const auto receiver = state.processes.find(port->receive_owner);
+    auto signal = receiver == state.processes.end() ? nullptr : receiver->second.poll_signal.lock();
+    const auto msg_header_size = read_little_word(*bytes, 4);
+    if (!mach_ipc::normalize_send_header(*bytes, r[2], darwin::mig_wire::disposition_copy_send))
+        return false;
+    KernelSharedState::MachMessage message;
+    message.bytes = std::move(*bytes);
+    message.destination = *object;
+    message.destination_send_object = *object;
+    message.qos = mach_transport::copyin_message_qos(state, message, r[1], r[6]);
+    mach_transport::copyin_message_importance(state, process_, message, r[1], port);
+    ++state.mach_inflight_send_rights[*object];
+    // No waiting receiver can appear under this lock. Suppress the scheduler
+    // search, but retain sender audit data, queue generations and preposts.
+    post_mach_send(cpu, std::move(message), msg_header_size, false, {}, lock, true);
+    if (signal)
+        signal->notify();
+    return true;
+}
+
 void CompatibilityKernel::begin_mach_receive(
     Cpu& cpu, std::optional<std::uint32_t> receive_address)
 {
@@ -170,6 +252,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     const auto remote_port = read_little_word(bytes, 8U);
     const auto message_id = read_little_word(bytes, 20U);
     const auto reply_object = queued.reply_object;
+    const auto message_qos = queued.qos.override_tier;
     const auto& ool_payloads = queued.ool_payloads;
     const auto clock_service =
         kernel_clock::Server::identify(remote_object, message_id);
@@ -342,7 +425,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                   thread_statistics_query_)
             : thread_mig::State::handles(message_id)
             ? thread_mig::State::dispatch_locked(cpu, *shared_state_, process_,
-                  remote_object, queued, thread_state_query_, thread_state_update_handler_)
+                  remote_object, queued, thread_state_query_, thread_state_update_handler_, mach_lock)
             : thread_mig::Policy::handles(message_id)
             ? thread_mig::Policy::dispatch_locked(*shared_state_, remote_object, queued,
                   thread_policy_handler_, legacy_thread_policy_handler_, thread_statistics_query_)
@@ -387,13 +470,21 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
         remote_owner = port->receive_owner;
+    // Retire only the donation for this reply port after a successful enqueue.
+    if (!kernel_service_handled && shared_state_->foreground_ipc_boosts_active.load(
+            std::memory_order_relaxed)) {
+        auto& boosts = shared_state_->foreground_ipc_boosts;
+        std::erase_if(boosts, [&](const auto& boost) {
+            return boost.pid == process_.pid && boost.reply_object == remote_object;
+        });
+        if (boosts.empty())
+            shared_state_->foreground_ipc_boosts_active.store(false, std::memory_order_release);
+    }
     if (!kernel_service_handled && remote_owner != 0U &&
-        remote_owner != process_.pid && reply_object.has_value() &&
-        userland_hle_.routine_policy() ==
-            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
-        const bool foreground = system_ui_process() ||
+        remote_owner != process_.pid && reply_object.has_value()) {
+        const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
+            process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
             shared_state_->foreground_application_attempt_process_id == process_.pid ||
-            process_.execution_policy->role() == DarwinProcessRole::FocalUi ||
             process_.execution_policy->visible().value_or(false) ||
             (shared_state_->active_application_scene &&
                 shared_state_->active_application_scene->process_id == process_.pid);
@@ -405,7 +496,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                 shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
             if (hops > 0U)
                 shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
-                    now + std::chrono::milliseconds { 250 }, now);
+                    now + std::chrono::milliseconds { 250 }, now, *reply_object);
         }
     }
     const bool trace_enqueue = !kernel_service_handled && output_.enabled("[mach]");

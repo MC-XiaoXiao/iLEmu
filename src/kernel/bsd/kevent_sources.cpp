@@ -15,6 +15,9 @@ CompatibilityKernel::kevent_source_state(
     switch (registration.filter) {
     case filter_process: {
         KeventSourceState state;
+        const auto proc_gen = shared_state_->io_generations->process.load(std::memory_order_acquire);
+        if (proc_gen && registration.inactive_process_generation == proc_gen)
+            return state;
         std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->process_kevent_states.find(
             static_cast<std::uint32_t>(registration.ident));
@@ -36,6 +39,8 @@ CompatibilityKernel::kevent_source_state(
         }
         state.result_flags |= event_clear;
         state.ready = state.filter_flags != 0U;
+        if (!state.ready)
+            registration.inactive_process_generation = proc_gen;
         return state;
     }
     case filter_vnode: {

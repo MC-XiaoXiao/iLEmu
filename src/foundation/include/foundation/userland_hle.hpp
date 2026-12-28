@@ -80,6 +80,7 @@ public:
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
         std::size_t size, std::size_t alignment = alignof(std::max_align_t));
+    [[nodiscard]] std::uint64_t symbol_generation() const;
     [[nodiscard]] std::optional<std::uint32_t> symbol_address(
         std::string_view symbol) const;
     [[nodiscard]] bool image_loaded(std::string_view image_suffix) const;
@@ -169,7 +170,7 @@ public:
     // replacing the trapping call's ABI. A suspended command must be resumed
     // with its own arguments before the outer call can continue.
     [[nodiscard]] UserlandHleCall frontend_command(std::string_view symbol,
-        std::span<const std::uint32_t> arguments) const;
+        std::span<const std::uint32_t> arguments, std::uint32_t context = 0) const;
     struct HostWait {
         std::function<bool()> ready;
         Continuation resume;
@@ -205,6 +206,7 @@ public:
     [[nodiscard]] std::uint32_t entry_address() const { return entry_address_; }
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleRegistry;
     struct ArmFrame {
         std::uint32_t entry;
@@ -265,7 +267,7 @@ public:
         return routine_policy_;
     }
 
-    void compact_registrations() { registrations_.shrink_to_fit(); }
+    void compact_registrations();
 
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
@@ -278,7 +280,7 @@ public:
     // without guest memory access, callbacks or scheduling. ContextFirst
     // allows up to three arguments plus an optional r0 context. Larger
     // signatures declare their exact arity excluding the context.
-    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4 };
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4, Matrix2, Matrix3, MatrixPointer };
     void register_state_function(std::string image_suffix, std::string symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
@@ -411,6 +413,10 @@ public:
     // Scalar arguments use the saved syscall register ABI, not the C stack.
     [[nodiscard]] bool run_kernel_operation(Cpu& cpu, std::uint32_t process_id,
         std::string_view operation, Handler handler);
+    void set_pending_call_observer(std::function<void(std::size_t, bool)> observer)
+    {
+        pending_call_observer_ = std::move(observer);
+    }
     [[nodiscard]] bool pending_call(std::size_t processor) const;
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
@@ -438,9 +444,11 @@ public:
     }
 
     void reset_mappings();
+    void inherit_prepared_cache(const UserlandHleRegistry& parent);
     void inherit_mappings(const UserlandHleRegistry& parent);
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleCall;
 
     struct Registration {
@@ -469,6 +477,7 @@ private:
         EntryPatch patch { EntryPatch::Memory };
         RoutineKind kind { RoutineKind::Bridge };
         StateAbi state_abi { StateAbi::None };
+        const std::function<void(UserlandHleCall&, const Handler&)>* gate {};
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
@@ -655,6 +664,7 @@ private:
             UserlandHleCall::ReturnBoundary::LinkRegister };
     };
     void park_call(UserlandHleCall& call);
+    void add_registration(Registration registration);
     void invoke(UserlandHleCall& call, const Registration& registration);
     execution::RegisterCallBatch* register_calls(
         const Registration& registration, std::uint32_t entry,
@@ -662,6 +672,7 @@ private:
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>, std::less<>>
         call_gates_;
+    std::function<void(std::size_t, bool)> pending_call_observer_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
@@ -687,6 +698,30 @@ private:
     };
 
     struct PreparedSharedCache;
+    struct SharedInstalledCall {
+        std::uint64_t file_offset;
+        std::uint16_t id;
+        bool thumb, thumb_patchable_8;
+        std::uint8_t original_size;
+        std::array<std::byte, 4> original;
+        std::string_view symbol;
+    };
+    struct SharedCallExtent {
+        std::uint32_t base, size, file;
+        std::uint64_t offset;
+        std::shared_ptr<const PreparedSharedCache> prepared;
+    };
+    std::vector<SharedCallExtent> shared_calls_;
+    std::set<std::uint32_t> removed_calls_;
+    const SharedInstalledCall* shared_call(std::uint32_t address) const;
+    std::optional<InstalledCall> installed_call(std::uint32_t address) const;
+    bool has_call(std::uint32_t address) const;
+    void remove_call(std::uint32_t address);
+    std::shared_ptr<PreparedSharedCache> build_prepared_cache(const DyldSharedCache& cache,
+        std::shared_ptr<const SharedHlePlan> plan, bool& complete);
+    std::shared_ptr<const void> configuration_;
+    std::uint64_t configuration_generation_ {};
+
     [[nodiscard]] std::vector<SharedCacheDataSymbol> prepare_shared_cache_data_symbols(
         const DyldSharedCache& cache, ArmArchitectureVersion architecture, bool& complete);
 
@@ -715,7 +750,7 @@ private:
         std::uint8_t prefix_arguments;
         bool thumb;
     };
-    std::array<DispatchEntry, 128> dispatch_cache_ { };
+    std::array<DispatchEntry, 512> dispatch_cache_ { };
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
         callable_aliases_;
@@ -731,7 +766,13 @@ private:
     };
     // Each index entry aliases a row in an immutable per-mapping table.
     // A fork shares the entire ordered index until the next publication.
-    using SymbolIndex = std::vector<std::shared_ptr<const InstalledSymbol>>;
+    struct SymbolIndex : std::vector<std::shared_ptr<const InstalledSymbol>> {
+        // Open addressing with one-based row numbers. Rows and slots are
+        // published together and shared by forks.
+        std::vector<std::uint32_t> slots;
+        void rebuild();
+    };
+    std::uint64_t symbol_generation_ {};
     std::shared_ptr<SymbolIndex> installed_symbols_;
     [[nodiscard]] const SymbolBinding* binding(std::string_view name) const;
     struct SymbolBatch {

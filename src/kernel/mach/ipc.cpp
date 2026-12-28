@@ -104,28 +104,36 @@ bool CompatibilityKernel::deliver_pending_mach(Cpu& cpu)
 std::optional<std::uint32_t>
 CompatibilityKernel::next_display_vsync_process() const
 {
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
-    const KernelSharedState::IOKitDisplayVSync* pending = nullptr;
-    for (const auto& [connection, registration] :
-        shared_state_->iokit_display_vsync) {
-        if (registration.enabled &&
-            registration.callback_sequence < registration.sequence &&
-            (!pending || registration.notification_queued_at <
-                             pending->notification_queued_at))
+    const auto owner = shared_state_->next_display_vsync_owner_pid.load(std::memory_order_acquire);
+    return owner ? std::optional { owner } : std::nullopt;
+}
+
+void KernelSharedState::publish_display_schedule_locked()
+{
+    std::uint64_t enabled = 0;
+    const IOKitDisplayVSync* pending = nullptr;
+    for (const auto& [connection, registration] : iokit_display_vsync) {
+        if (!registration.enabled)
+            continue;
+        enabled |= display_owner_bit(registration.owner_pid);
+        if (registration.callback_sequence < registration.sequence &&
+            (!pending || registration.notification_queued_at < pending->notification_queued_at))
             pending = &registration;
     }
-    // Follow work already queued before choosing the next future pulse. The
-    // dispatch policy bounds service turns independently of message lifetime.
-    if (pending)
-        return pending->owner_pid;
-    if (shared_state_->iokit_display_vsync_deadlines.empty())
-        return std::nullopt;
-    const auto connection =
-        shared_state_->iokit_display_vsync_deadlines.begin()->second;
-    const auto registration = shared_state_->iokit_display_vsync.find(connection);
-    if (registration == shared_state_->iokit_display_vsync.end())
-        return std::nullopt;
-    return registration->second.owner_pid;
+    auto deadline = UINT64_MAX;
+    if (!iokit_display_vsync_deadlines.empty()) {
+        const auto& first = *iokit_display_vsync_deadlines.begin();
+        deadline = first.first;
+        if (!pending) {
+            const auto it = iokit_display_vsync.find(first.second);
+            if (it != iokit_display_vsync.end())
+                pending = &it->second;
+        }
+    }
+    display_vsync_enabled_mask.store(enabled, std::memory_order_release);
+    next_display_vsync_owner_pid.store(pending ? pending->owner_pid : 0, std::memory_order_release);
+    next_display_vsync_deadline_ns.store(deadline, std::memory_order_release);
+    display_vsync_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::optional<std::size_t>
@@ -180,6 +188,9 @@ CompatibilityKernel::display_vsync_callback_processor()
 CompatibilityKernel::DisplayVSyncSchedulingSnapshot
 CompatibilityKernel::display_vsync_scheduling_snapshot()
 {
+    if (!(shared_state_->display_vsync_enabled_mask.load(std::memory_order_acquire) &
+            KernelSharedState::display_owner_bit(process_.pid)))
+        return {};
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     DisplayVSyncSchedulingSnapshot snapshot;
@@ -278,9 +289,8 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
 std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
     std::uint32_t object)
 {
-    std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return preferred_pending_mach_receiver_locked(object);
+    return shared_state_->preferred_pending_mach_receiver_locked(process_.pid, object);
 }
 
 std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
@@ -433,6 +443,7 @@ bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
 void CompatibilityKernel::PendingMachReceives::insert_or_assign(
     const PendingMachReceive& receive)
 {
+    kernel_.note_timer_deadline_transition(false);
     const auto slot = receive.processor;
     const auto object = receive.receive_object.value();
     const auto [it, inserted] = receives_.try_emplace(slot, receive);
@@ -457,6 +468,7 @@ void CompatibilityKernel::PendingMachReceives::erase(Receives::iterator it)
         return;
     by_object_.erase({ *it->second.receive_object, it->first });
     receives_.erase(it);
+    kernel_.note_timer_deadline_transition(false);
 }
 
 std::optional<std::size_t>
@@ -550,7 +562,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
 {
     MachReceiveResult outcome;
     using ReceiveState = KernelSharedState::MachReceiveWaiters::State;
-    auto* delivery = shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
+    auto* delivery = receive.wait_queue_sequence
+        ? shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence) : nullptr;
     if (delivery && delivery->state == ReceiveState::Waiting)
         delivery = nullptr;
     if (delivery && delivery->state != ReceiveState::MessageReady) {
@@ -631,14 +644,14 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         return std::nullopt;
     }
 
-    if (!delivery)
+    if (!delivery && receive.wait_queue_sequence)
         shared_state_->mach_receive_waiters.retire(receive.wait_queue_sequence);
     auto& pending_message = delivery ? *delivery->message : queue->second.front();
     const auto remove_selected = [&] {
         if (delivery)
             delivery->message.reset();
         else {
-            queue->second.pop_front();
+            shared_state_->mach_queues.at(queued_port).pop_front();
             shared_state_->note_mach_message_dequeued_locked(queued_port);
         }
     };
@@ -656,13 +669,16 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                 const auto selected_member = *member;
                 preposts->second.erase(member);
                 preposts->second.push_back(selected_member);
+                // MACH_RCV_LARGE can leave the selected message queued.
+                shared_state_->mach_queue_generation.note_enqueue(*selected_port_set);
             }
         }
     }
     const auto sequence_number = delivery ? delivery->sequence_number :
         shared_state_->mach_port_objects.sequence_number(queued_port)
             .value_or(0);
-    const auto context = shared_state_->mach_port_contexts.find(queued_port);
+    const auto context = shared_state_->mach_port_contexts.empty()
+        ? shared_state_->mach_port_contexts.end() : shared_state_->mach_port_contexts.find(queued_port);
     // Keep the queued representation intact for LARGE retries, descriptor
     // translation and input observers. Only the copyout scratch is transient.
     std::array<std::byte, 256> local;
@@ -805,14 +821,14 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     // A committed receive survives destruction or transfer of its port.
     // Destination copyout reports DEAD or NULL; it must never recreate a
     // receive capability in a task that no longer owns the port.
-    const auto destination_name = delivery &&
-            !shared_state_->mach_port_objects.contains(queued_port)
-        ? std::optional { xnu::ipc::dead_name }
-        : delivery && !shared_state_->mach_namespaces.owns_right(
-              process_.pid, queued_port, xnu::ipc::Right::Receive)
-        ? std::optional { xnu::ipc::null_name }
-        : shared_state_->mach_namespaces.copyout(process_.pid, queued_port,
-              xnu::ipc::type_mask(xnu::ipc::Right::Receive));
+    auto destination_name = shared_state_->mach_namespaces.receive_name_for(process_.pid, queued_port);
+    if (delivery && !shared_state_->mach_port_objects.contains(queued_port))
+        destination_name = xnu::ipc::dead_name;
+    else if (!destination_name && delivery)
+        destination_name = xnu::ipc::null_name;
+    else if (!destination_name)
+        destination_name = shared_state_->mach_namespaces.copyout(process_.pid, queued_port,
+            xnu::ipc::type_mask(xnu::ipc::Right::Receive));
     if (!destination_name) {
         outcome.status = 0x10004008U;
         return outcome;
@@ -876,7 +892,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     // Retain bootstrap metadata until the receiver owns those rights and the
     // reply has reached its guest buffer.
     const auto bootstrap_reply_object = pending_message.destination;
-    const auto bootstrap_transfers = pending_message.sender_pid == 1U
+    const auto bootstrap_transfers = pending_message.sender_pid == 1U && !pending_message.port_transfers.empty()
         ? pending_message.port_transfers
         : std::vector<KernelSharedState::MachMessage::PortTransfer> { };
 

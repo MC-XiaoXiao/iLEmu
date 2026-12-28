@@ -30,7 +30,8 @@ struct Arm64WaitIndex {
     };
     std::size_t host_count {};
     std::vector<std::uint32_t> host_pids_, io_pids_, notes_pids_, vnode_pids_, mach_send_pids_, mach_port_pids_;
-    std::array<std::vector<std::uint32_t>, 1024> mach_bucket_pids_;
+    std::array<std::vector<std::uint32_t>,
+        Arm64WaitSources::Generation::bucket_count> mach_bucket_pids_;
     std::vector<Wake> wake_scratch_;
     std::unordered_map<std::uint32_t, std::size_t> port_positions_;
     // A source installed after a snapshot cannot use that snapshot as
@@ -121,7 +122,7 @@ struct Arm64WaitIndex {
         std::optional<std::uint64_t> deadline, Update origin = Update::Guest)
     {
         const auto found = sources.find(pid);
-        static constexpr Arm64WaitSources empty {};
+        static const Arm64WaitSources empty {};
         const auto& old = found == sources.end() ? empty : found->second.interests;
         if (old != current) {
             const auto change = [pid](auto& list, bool before, bool after) {
@@ -138,8 +139,9 @@ struct Arm64WaitIndex {
             change(vnode_pids_, old.vnode, current.vnode);
             change(mach_send_pids_, old.mach_send, current.mach_send);
             host_count = host_pids_.size();
-            for (std::size_t w = 0; w < old.ports.words.size(); ++w) {
-                auto delta = old.ports.words[w] ^ current.ports.words[w];
+            for (auto active = old.ports.summary | current.ports.summary; active; active &= active - 1) {
+                const auto w = static_cast<std::size_t>(std::countr_zero(active));
+                auto delta = old.ports.word(w) ^ current.ports.word(w);
                 for (; delta; delta &= delta - 1) {
                     const auto bucket = w * 64 + static_cast<std::size_t>(std::countr_zero(delta));
                     change(mach_bucket_pids_[bucket], old.ports.test(bucket), current.ports.test(bucket));

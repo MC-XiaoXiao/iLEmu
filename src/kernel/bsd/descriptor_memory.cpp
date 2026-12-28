@@ -59,11 +59,12 @@ namespace {
 } // namespace
 
 void CompatibilityKernel::dispatch_bsd_descriptor_memory(
-    Cpu& cpu, std::uint32_t number)
+    Cpu& cpu, std::uint32_t number, bool thread_only)
 {
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
-    service_completed_file_renames();
-    if (!shared_state_->file_io.empty()) {
+    if (!thread_only)
+        service_completed_file_renames();
+    if (!thread_only && !shared_state_->file_io.empty()) {
         switch (number) {
         case darwin::syscall::read:
         case darwin::syscall::read_vector:
@@ -79,7 +80,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
     }
-    if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
+    if (!thread_only && shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
         const auto needs_namespace = [&] {
             switch (number) {
             case 41: // dup retains an already-open vnode
@@ -813,6 +814,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
                 host_sockets_[allocated] = host->second;
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
@@ -1062,6 +1064,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (const auto host = host_sockets_.find(source);
                 host != host_sockets_.end()) {
                 host_sockets_[destination] = host->second;
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
@@ -1160,7 +1163,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
-        if (dispatch_bsd_record_locking(cpu, registers[1]))
+        if (!thread_only && dispatch_bsd_record_locking(cpu, registers[1]))
             return;
         switch (registers[1]) {
         case darwin::fcntl_command::duplicate_descriptor:
@@ -1328,7 +1331,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                     bsd_error(cpu, darwin::error::bad_file_descriptor);
                     return;
                 }
-                const std::lock_guard filesystem_lock {
+                std::unique_lock filesystem_lock {
                     shared_state_->filesystem_mutex
                 };
                 auto& update =
@@ -1337,8 +1340,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 update.data_protection_class =
                     requested == UINT32_MAX ? 0U : requested;
                 persist_hfs_metadata(*metadata, update);
-                publish_fsevent(FseventType::StatChanged, file->second, {},
-                    make_fsevent_file_info(*metadata, &update));
+                const auto event_info = make_fsevent_file_info(*metadata, &update);
+                filesystem_lock.unlock();
+                publish_fsevent(FseventType::StatChanged, file->second, {}, event_info);
                 bsd_success(cpu, 0);
                 return;
             }

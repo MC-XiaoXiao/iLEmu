@@ -59,32 +59,36 @@ void SurfacePlaneReader::read(UserlandHleCall& call, std::uint32_t dictionary,
         completion(call, { });
         return;
     }
+    call.cpu().registers()[0] = dictionary;
+    call.cpu().registers()[1] = plane_key;
+    if (!call.call_guest_function("_CFDictionaryGetValue",
+            [number_output, done = std::move(completion)](UserlandHleCall& value) {
+                read_array(value, value.argument(0), number_output, done);
+            }))
+        call.set_return(0);
+}
+
+void SurfacePlaneReader::read_array(UserlandHleCall& call, std::uint32_t array,
+    std::uint32_t number_output, Completion completion)
+{
+    if (!array) {
+        completion(call, {});
+        return;
+    }
     auto reader = std::make_shared<SurfacePlaneReader>();
     reader->number_output_ = number_output;
     reader->completion_ = std::move(completion);
-    call.cpu().registers()[0] = dictionary;
-    call.cpu().registers()[1] = plane_key;
-    if (!call.call_guest_function(
-            "_CFDictionaryGetValue", [reader](UserlandHleCall& value) {
-                reader->array_ = value.argument(0);
-                if (!reader->array_) {
-                    reader->completion_(value, { });
-                    return;
-                }
-                value.cpu().registers()[0] = reader->array_;
-                if (!value.call_guest_function(
-                        "_CFArrayGetCount", [reader](UserlandHleCall& count) {
-                            reader->count_ = count.argument(0);
-                            // Bound memory use and reject malformed signed
-                            // CFIndex values.
-                            if (reader->count_ > 16) {
-                                count.set_return(0);
-                                return;
-                            }
-                            reader->next_plane(count);
-                        }))
-                    value.set_return(0);
-            }))
+    reader->array_ = array;
+    call.cpu().registers()[0] = array;
+    if (!call.call_guest_function("_CFArrayGetCount", [reader](UserlandHleCall& count) {
+            reader->count_ = count.argument(0);
+            // Bound memory use and reject malformed signed CFIndex values.
+            if (reader->count_ > 16) {
+                count.set_return(0);
+                return;
+            }
+            reader->next_plane(count);
+        }))
         call.set_return(0);
 }
 

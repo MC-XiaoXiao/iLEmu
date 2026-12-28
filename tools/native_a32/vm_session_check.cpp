@@ -28,7 +28,7 @@ using namespace ilemu;
 using namespace ilemu::execution;
 
 namespace ilemu::execution::native_a32 {
-static unsigned unmaps, finds, maps, retries, retirements;
+static unsigned unmaps, finds, maps, retries, retirements, pushes, protects;
 static std::vector<unsigned> unmapped;
 enum class Reply { Success, Reject, AppliedError, Lost };
 static Reply reply;
@@ -44,7 +44,7 @@ RunnerClient::RunnerClient(const std::filesystem::path&, const std::atomic_bool*
 RunnerClient::~RunnerClient() = default;
 void RunnerClient::stop() noexcept { ++retirements; }
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState&, std::uint32_t,
-    const std::optional<InlineRequest>&, Repair* repair, SvcBatch*, RegisterCallBatch*)
+    const std::optional<InlineRequest>&, Repair* repair, SvcBatch*, RegisterCallBatch*, Clock::time_point)
 {
     if (!repair) {
         ++retries;
@@ -111,9 +111,9 @@ void RunnerClient::map_canonical_page(unsigned, int, std::size_t, CanonicalTarge
     assert(count == 4);
     ++maps;
 }
-void RunnerClient::protect(unsigned, unsigned) {}
+void RunnerClient::protect(unsigned, unsigned) { ++protects; }
 NativePageBytes RunnerClient::pull(unsigned) { std::abort(); }
-void RunnerClient::push(unsigned, const NativePageBytes&) {}
+void RunnerClient::push(unsigned, const NativePageBytes&) { ++pushes; }
 std::exception_ptr RunnerClient::pull_and_protect_pages(std::span<const PageRearm>, const PageCommit&)
 {
     std::abort();
@@ -128,7 +128,7 @@ int main()
     tls_alignment = 1;
 #endif
     // Fill the complete canonical arena budget with interleaved keys. Exercise
-    // relocation, wrapped probe chains, pin lifetime and ordered resume keys.
+    // relocation, wrapped probe chains, pin lifetime and dense resume positions.
     {
         RunnerSession::CanonicalPages table;
         constexpr auto limit = RunnerSession::canonical_page_limit;
@@ -144,7 +144,7 @@ int main()
         };
         for (std::size_t i = 0; i < limit; ++i)
             fill(i);
-        assert(table.size() == limit && std::ranges::is_sorted(table.bases()));
+        assert(table.size() == limit && table.dense().size() == limit);
         assert(!table.find(address(limit)));
         for (std::size_t i = 0; i < limit; i += 3) {
             const std::weak_ptr<void> owner = table.at(address(i)).pin;
@@ -160,12 +160,12 @@ int main()
         RunnerSession::CanonicalPages retained;
         table.swap(retained);
         assert(table.empty() && retained.size() == limit);
-        assert(std::ranges::is_sorted(retained.bases()));
+        assert(retained.dense().size() == limit);
         for (std::size_t i = limit; i-- > 0;) {
             assert(retained.at(address(i)).storage == i + 1);
             retained.erase(address(i));
         }
-        assert(retained.bases().empty() && retained.empty());
+        assert(retained.dense().empty() && retained.empty());
     }
     // Different task gates may overlap only for two private leases. Release
     // on the acquiring thread, including the software-assist path.
@@ -303,7 +303,7 @@ int main()
         constexpr auto count = ILEMU_A32_MAX_RANGE / page + 2;
         for (unsigned i = 0; i < count; ++i) {
             const auto address = start + i * page;
-            auto& extent = test.extents_[address];
+            auto& extent = test.extents_.emplace_back();
             extent.base = address;
             extent.size = page;
         }
@@ -314,7 +314,7 @@ int main()
         assert(unmaps == 1 && unmapped.size() == 2);
         assert(test.refresh(*lease, proceed) == StopReason::None);
         assert(unmaps == 2 && unmapped.back() == start + 3 * page);
-        assert(test.extents_.contains(start + 2 * page));
+        assert(test.extent_at(start + 2 * page));
         for (unsigned i = 4; i < count; ++i)
             test.record_changed_page(start + i * page);
         assert(test.refresh(*lease, proceed) == StopReason::None);
@@ -323,6 +323,67 @@ int main()
         assert(test.refresh(*lease, proceed) == StopReason::None);
         assert(unmaps == 4 && test.extents_.empty() && unmapped.size() == count);
         unmapped.clear();
+    }
+    {
+        // Dense order differs from VA order. Revoke a mix of pages from
+        // three chunks and yield after each one, including after swaps.
+        constexpr unsigned count = 43;
+        const auto start = base + 256 * page;
+        RunnerSession test("chunked");
+        assert(vm->map_anonymous(start, count * page, rw, anywhere));
+        for (unsigned i = 0; i < count; ++i)
+            assert(vm->write8(start + i * page, 42));
+        {
+            auto lease = bridge.acquire_native_memory();
+            assert(test.refresh(*lease, proceed) == StopReason::None);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto address = start + (i * 13 % count) * page;
+                assert(lease->snapshot_page(address, NativeAccess::Write).page);
+                auto offer = lease->offer_unobserved_canonical_page(address);
+                assert(offer);
+                test.canonical_pages_.insert(std::move(*offer));
+            }
+        }
+        for (unsigned i = 0; i < count; i += 2)
+            assert(vm->unmap(start + i * page, page));
+        unsigned turns = 0;
+        unmapped.clear();
+        for (;;) {
+            auto lease = bridge.acquire_native_memory();
+            assert(++turns <= 4);
+            if (test.refresh(*lease, [] { return StopReason::HostDeadline; }) == StopReason::None)
+                break;
+        }
+        assert(turns == 3 && unmapped.size() == 22 && test.canonical_pages_.size() == 21);
+        for (unsigned i = 0; i < count; ++i)
+            assert(test.has_canonical_page(start + i * page) == bool(i % 2));
+        assert(vm->unmap(start, count * page));
+        unmapped.clear();
+    }
+    {
+        const auto address = base + 512 * page;
+        assert(vm->map_anonymous(address, page, rw, anywhere) && vm->write8(address, 17));
+        auto child = vm->clone();
+        RunnerSession test("cow");
+        test.runner.write_guards_ = true;
+        {
+            auto lease = bridge.acquire_native_memory();
+            assert(!test.load(*lease, address, NativeAccess::Read));
+            auto& mirror = test.pages_.at(address);
+            assert(mirror.permissions == ILEMU_A32_READ);
+            RunnerSession::FaultRepair repair;
+            protects = pushes = 0;
+            assert(!test.load(*lease, address, NativeAccess::Write, &repair));
+            assert(protects == 1 && !pushes && mirror.dirty && mirror.private_write_safe);
+            mirror.exclusive_store = true;
+            RunnerClient::InlinePage update { address, 0, {} };
+            update.bytes[0] = std::byte { 51 };
+            test.publish_inline_pages(*lease, { &update, 1 });
+            assert(!pushes && !mirror.dirty && !mirror.exclusive_store);
+            assert(lease->is_page_current(address, mirror));
+        }
+        assert(vm->read8(address) == 51 && child->read8(address) == 17);
+        assert(vm->unmap(address, page));
     }
     assert(vm->map_anonymous(base, 6 * page, rw, anywhere));
     session.anonymous_allocation(base + page, base + 5 * page);
@@ -508,7 +569,7 @@ int main()
         {
             const auto identity = sha256(data);
             auto view = ImmutableFileView::snapshot(*generation, identity, data);
-            assert(view && view->read_only_descriptor() < 0);
+            assert(view && !view->acquire_read_only_descriptor());
             assert(ImmutableFileView::snapshot(*generation, identity) == view);
             AddressSpace mapped;
             assert(mapped.map_file(code, file_size, rw, file, 0, *generation, identity, {}, view));
@@ -827,7 +888,17 @@ int main()
         const auto original = first.page->bytes;
         auto concurrent = original;
         concurrent[1] = std::byte { 74 };
-        assert(lease->commit_dirty_page(alias + page, original, concurrent));
+        std::optional<std::uint64_t> published;
+        assert(lease->commit_dirty_page(alias + page, original, concurrent,
+            second.page->shared_write_generation, &published));
+        assert(published && *published != first.page->shared_write_generation);
+        auto stale = original;
+        stale[2] = std::byte { 23 };
+        assert(lease->commit_dirty_page(alias, original, stale,
+            first.page->shared_write_generation, &published));
+        assert(!published);
+        const auto merged = lease->refresh_page(alias);
+        assert(merged && merged->bytes[1] == std::byte { 74 } && merged->bytes[2] == std::byte { 23 });
         auto incoming = original;
         incoming.front() = std::byte { 57 };
         assert(lease->commit_dirty_aliases(std::array { alias, alias + page }, original, incoming));

@@ -6,6 +6,7 @@
 #include "foundation/arm64_perf_events.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/shared_file_writeback.hpp"
+#include "foundation/shared_page_group.hpp"
 #include "foundation/vm_purgable.hpp"
 
 #include <algorithm>
@@ -804,8 +805,10 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
     mappings_->invalidate_write_pte_range(address, *end);
     revoke_immutable_code_locked(address, *end);
     auto base = address;
+    SharedPageGroup group;
     for (std::size_t index = 0; index < result.size(); ++index) {
         auto& backing = result[index];
+        group.attach(*backing);
         const auto* shared = shared_pages_locked(base);
         const bool executable = mappings_->map.overlaps(
             base, base + page_size, MemoryPermission::Execute);
@@ -891,6 +894,7 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
     PageMap pages;
     auto base = *address;
     SurfaceCpuAccessSet surface_access;
+    SharedPageGroup group;
     for (const auto& backing : backings) {
         if (!surface_access.acquire(backing->surface_publication_gate()))
             return std::nullopt;
@@ -900,6 +904,7 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
             pages.emplace_hint(pages.end(), base,
                 Page { std::make_shared<GuestPageBacking>(*backing) });
         } else {
+            group.attach(*backing);
             pages.emplace_hint(pages.end(), base, Page { backing, false, true });
         }
         base += page_size;
@@ -1038,7 +1043,7 @@ std::size_t AddressSpace64::peak_resident_page_count() const
 AddressSpace64::MemoryUsage AddressSpace64::memory_usage() const
 {
     const auto lock = lock_mappings();
-    return { mappings_->map.page_count(page_size) * page_size,
+    return { mappings_->map.mapped_bytes(),
         resident_page_count_locked() * page_size };
 }
 

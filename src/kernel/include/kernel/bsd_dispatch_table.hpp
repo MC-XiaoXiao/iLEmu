@@ -19,8 +19,12 @@ public:
 
     [[nodiscard]] bool has_direct_handler(std::uint32_t number) const
     {
+        return has_direct_handler(number, number);
+    }
+    [[nodiscard]] bool has_direct_handler(std::uint32_t number, std::uint32_t canonical) const
+    {
         return number < bindings_.size() && bindings_[number].adapter &&
-            bindings_[number].canonical == number;
+            bindings_[number].canonical == canonical;
     }
 private:
     using Adapter = void (*)(CompatibilityKernel&, Cpu&, std::uint32_t);

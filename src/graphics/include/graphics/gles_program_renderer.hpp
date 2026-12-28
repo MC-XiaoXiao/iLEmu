@@ -11,6 +11,7 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_resources.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -89,8 +90,53 @@ struct GlesProgramDraw : GlesFragmentState {
         // Preparation-only view. The command publisher snapshots buffer storage
         // before returning; host code never dereferences guest memory.
         std::span<const std::byte> buffer;
-        std::vector<std::byte> client;
+        std::size_t offset {}, byte_count {};
     };
+
+    // Offsets survive moving inline storage and growing the spill buffer.
+    std::array<std::byte, 512> inline_bytes {};
+    std::vector<std::byte> spill;
+    std::size_t packed_size {};
+    std::span<const std::byte> packed_attributes() const
+    {
+        return spill.empty() ? std::span { inline_bytes }.first(packed_size)
+                             : std::span<const std::byte> { spill };
+    }
+    std::span<const std::byte> bytes_for(const Attribute& attribute) const
+    {
+        return attribute.buffer.empty()
+            ? packed_attributes().subspan(attribute.offset, attribute.byte_count)
+            : attribute.buffer;
+    }
+    std::span<std::byte> append_attribute(Attribute& attribute, std::size_t size)
+    {
+        attribute.offset = packed_size;
+        attribute.byte_count = size;
+        const auto end = (packed_size + size + 3U) & ~std::size_t { 3U };
+        if (end > inline_bytes.size()) {
+            if (spill.empty())
+                spill.assign(inline_bytes.begin(), inline_bytes.begin() + static_cast<std::ptrdiff_t>(packed_size));
+            spill.resize(end);
+        }
+        packed_size = end;
+        auto data = spill.empty() ? std::span<std::byte> { inline_bytes } : std::span { spill };
+        return data.subspan(attribute.offset, size);
+    }
+    void freeze_attributes()
+    {
+        std::size_t total = packed_size;
+        for (const auto& attribute : attributes)
+            total += (attribute.buffer.size() + 3U) & ~std::size_t { 3U };
+        if (total > inline_bytes.size())
+            spill.reserve(total);
+        for (auto& attribute : attributes) {
+            if (attribute.buffer.empty())
+                continue;
+            auto destination = append_attribute(attribute, attribute.buffer.size());
+            std::ranges::copy(attribute.buffer, destination.begin());
+            attribute.buffer = {};
+        }
+    }
     // Additional fragment outputs are captured on the render FIFO and
     // consumed on the core only after the draw ticket has completed.
     struct ColorOutput {
@@ -113,15 +159,16 @@ struct GlesProgramDraw : GlesFragmentState {
     std::array<std::optional<GlesResourceStore::Sampler>,
         gles_abi::programmable_texture_unit_count>
         samplers;
+    std::array<GlesRenderTargetKey, gles_abi::programmable_texture_unit_count>
+        resident_sample_targets { };
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
-#if defined(__ANDROID__)
     // Ordered, immutable copies for the 2D bank only. A texture name may
     // occur on several units, all of which share the same captured image.
     std::array<std::shared_ptr<GlesProgramTarget>,
         gles_abi::programmable_texture_unit_count> sampled_images { };
-#endif
+    std::array<bool, gles_abi::programmable_texture_unit_count> flip_sample_rows {};
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
     std::vector<std::uint32_t> indices_u32;
@@ -203,6 +250,9 @@ public:
     [[nodiscard]] virtual bool draw(const DisplayFrame& frame,
         GlesRenderTargetKey target, const GlesProgramDraw& program,
         std::uint32_t mode, const GlesRasterState& state) = 0;
+    virtual bool clear(GlesRenderTargetKey, std::array<float, 4>,
+        std::array<bool, 4>, bool, std::array<std::int32_t, 4>) { return false; }
+    virtual void discard_target(GlesRenderTargetKey) { }
     // Publish queued GPU contents at a guest-visible synchronization boundary.
     // Shared targets return their HostSurface; other targets return CPU pixels.
     [[nodiscard]] virtual bool readback(
@@ -452,6 +502,13 @@ public:
     // retained; the backend control block and issuer epoch identify admission.
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw(
         const DisplayFrame& frame, GlesRenderTargetKey target,
+        GlesProgramDraw&& program, std::uint32_t mode,
+        const GlesRasterState& state, std::size_t issuer,
+        std::size_t& payload_bytes, bool read_target, bool native_target,
+        const SurfaceStore& surfaces, TargetCapture capture = TargetCapture::Retained);
+    // Retain the caller's packet for retry, sample tracking or CPU fallback.
+    [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw(
+        const DisplayFrame& frame, GlesRenderTargetKey target,
         const GlesProgramDraw& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
@@ -550,6 +607,7 @@ public:
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] bool has_pending_work() const noexcept;
+    [[nodiscard]] bool errors_ready() const noexcept;
     [[nodiscard]] std::vector<std::size_t> collect_errors();
     // Guest thread-slot reuse must not inherit a retired issuer's errors.
     // Accepted commands still execute; only their now-absent observer retires.
@@ -557,6 +615,11 @@ public:
     [[nodiscard]] std::uint64_t issuer_boundary(std::size_t issuer) const;
     [[nodiscard]] bool issuer_ready(
         std::size_t issuer, std::uint64_t through = ~std::uint64_t { 0 }) const;
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_clear(
+        GlesRenderTargetKey key, std::array<float, 4> color,
+        std::array<bool, 4> mask, bool scissor_enabled,
+        std::array<std::int32_t, 4> box, std::size_t issuer);
+    [[nodiscard]] bool enqueue_discard(GlesRenderTargetKey key);
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_readback(
         GlesRenderTargetKey target, std::size_t result_bytes,
         std::shared_ptr<GlesRenderer> invalidate_renderer = { },

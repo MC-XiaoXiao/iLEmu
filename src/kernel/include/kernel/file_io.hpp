@@ -9,6 +9,7 @@
 #include "kernel/guest_read_buffer.hpp"
 #include "kernel/open_file_offset.hpp"
 #include <deque>
+#include <mutex>
 #include <filesystem>
 #include <functional>
 
@@ -52,24 +53,29 @@ struct FileIoOperation {
     [[nodiscard]] bool ready() const;
 };
 
-// Accessed only during serialized kernel dispatch/completion. Slots include
+// Lock only queue operations. The control owner performs guest copies and
+// completion callbacks after releasing the queue lock. Slots include
 // host execution AND kernel commit, bounding all in-flight payload storage.
 // FIFO commit also orders append EOF selection and shared dup/fork cursors.
 class FileIoQueue {
 public:
+    explicit FileIoQueue(std::recursive_mutex& mutex) : mutex_(mutex) {}
     // Bind before the first submission. Worker callbacks publish readiness and
     // a host wake; the serial owner still performs every FIFO commit.
     void set_completion_wake(std::function<void()> wake, bool reliable)
     {
+        const std::lock_guard lock { mutex_ };
         reliable_completion_wake_ = reliable && static_cast<bool>(wake);
         completion_wake_ = std::move(wake);
     }
-    [[nodiscard]] const std::function<void()>& completion_wake() const
+    [[nodiscard]] std::function<void()> completion_wake() const
     {
+        const std::lock_guard lock { mutex_ };
         return completion_wake_;
     }
     [[nodiscard]] bool requires_host_poll() const
     {
+        const std::lock_guard lock { mutex_ };
         return !reliable_completion_wake_ ||
                (shared_file_writer_ && shared_file_writer_->pending());
     }
@@ -83,10 +89,12 @@ public:
         std::uint32_t owner) const;
     [[nodiscard]] bool empty() const
     {
+        const std::lock_guard lock { mutex_ };
         return operations_.empty() && admissions_.empty();
     }
     [[nodiscard]] bool abandoned_head() const
     {
+        const std::lock_guard lock { mutex_ };
         return (!operations_.empty() && operations_.front()->abandoned) ||
                (!admissions_.empty() && admissions_.front()->abandoned);
     }
@@ -94,6 +102,7 @@ public:
     // no worker wake left. Do not sleep behind a negative poll in that case.
     [[nodiscard]] bool needs_service(std::uint32_t owner) const
     {
+        const std::lock_guard lock { mutex_ };
         if (admissible(owner))
             return true;
         if (operations_.empty())
@@ -104,19 +113,26 @@ public:
     }
     [[nodiscard]] bool can_submit(std::size_t size) const
     {
+        const std::lock_guard lock { mutex_ };
         return admissions_.empty() && admits(size);
     }
     void wait(std::shared_ptr<FileIoOperation> operation)
     {
+        const std::lock_guard lock { mutex_ };
         admissions_.push_back(std::move(operation));
     }
     [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
     [[nodiscard]] std::shared_ptr<FileIoOperation> admissible(
         std::uint32_t owner) const;
-    void retire_admission() { admissions_.pop_front(); }
+    void retire_admission()
+    {
+        const std::lock_guard lock { mutex_ };
+        admissions_.pop_front();
+    }
     // Admissions carry no issued host work and can be freed on image exit.
     void prune_abandoned_admissions()
     {
+        const std::lock_guard lock { mutex_ };
         std::erase_if(admissions_,
             [](const auto& operation) { return operation->abandoned; });
     }
@@ -125,6 +141,7 @@ public:
     void abandon(std::uint32_t owner,
         const std::function<bool(const FileIoOperation&)>& matches)
     {
+        const std::lock_guard lock { mutex_ };
         for (const auto* list : { &operations_, &admissions_ }) {
             for (const auto& operation : *list) {
                 if (operation->owner != owner || !matches(*operation))
@@ -141,11 +158,13 @@ public:
     [[nodiscard]] bool owns(std::uint32_t owner) const;
     void set_shared_file_writer(std::shared_ptr<HostSharedFileWriter> writer)
     {
+        const std::lock_guard lock { mutex_ };
         shared_file_writer_ = std::move(writer);
     }
     void start_ready();
 
 private:
+    std::recursive_mutex& mutex_;
     void start();
     std::function<void()> completion_wake_;
     bool reliable_completion_wake_ { };

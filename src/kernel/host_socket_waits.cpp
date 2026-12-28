@@ -136,6 +136,20 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
     if (pending_host_readiness_.contains(processor) ||
         (host_sockets_.empty() && !host_socket_watches_.contains(processor)))
         return;
+    const auto kevent = pending_kevents_.find(processor);
+    if (kevent != pending_kevents_.end()) {
+        const SocketWatchStamp stamp { host_poll_descriptor_generation_, host_sockets_generation_,
+            kevent->second.queue_fd };
+        const auto cached = socket_watch_stamps_.find(processor);
+        if (cached != socket_watch_stamps_.end() && cached->second == stamp)
+            return;
+    } else if (!host_socket_watches_.contains(processor) &&
+        (!non_empty_wait_maps_ || (!pending_host_connects_.contains(processor) &&
+            !pending_host_accepts_.contains(processor) && !pending_host_writes_.contains(processor) &&
+            !pending_socket_reads_.contains(processor) && !pending_recvmsgs_.contains(processor) &&
+            !pending_polls_.contains(processor) && !pending_selects_.contains(processor)))) {
+        return;
+    }
     HostSocketRequests requests;
     VisitedDescriptors visited;
     const auto add = [&](std::uint32_t fd, std::uint8_t events) {
@@ -175,6 +189,11 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         }
     }
     update_host_socket_watches(processor, requests);
+    if (kevent != pending_kevents_.end())
+        socket_watch_stamps_[processor] = { host_poll_descriptor_generation_, host_sockets_generation_,
+            kevent->second.queue_fd };
+    else
+        socket_watch_stamps_.erase(processor);
 }
 
 bool CompatibilityKernel::defer_host_readiness(Cpu& cpu, std::uint32_t number)
@@ -198,6 +217,7 @@ bool CompatibilityKernel::defer_host_readiness(Cpu& cpu, std::uint32_t number)
         }))
         return false;
     const auto processor = cpu.processor_id();
+    socket_watch_stamps_.erase(processor);
     update_host_socket_watches(processor, requests, true);
     pending_host_readiness_[processor] = { number, cpu.registers(), shared_state_->clock.now() };
     process_.waiting_for_events = true;

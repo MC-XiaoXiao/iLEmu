@@ -204,6 +204,10 @@ bool OpenGlesHle::prepare_texture_target(
         return true;
     if (!image.host_surface || (!image.native_lifetime && !image.surface_id))
         return false;
+    // A resident single-output clear uses EGL, including masked clears.
+    // The boundary selector already drained incompatible targets.
+    if (symbol == "_glClear" && pending_program_targets_.contains(image.host_surface->key()))
+        return false;
     const auto cpu_clear =
         symbol == "_glClear" &&
         (!renderer_->accelerated() || !command_encoder_ ||

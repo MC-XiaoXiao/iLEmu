@@ -97,6 +97,7 @@ void BasicVmMap<Address>::map_or(
                 Region { gap_end, permissions, attributes.inheritance,
                     attributes.maximum_permissions, purgable });
             purgable_regions_ += bool(purgable);
+            mapped_bytes_ += gap_end - cursor;
             cursor = gap_end;
             continue;
         }
@@ -119,6 +120,7 @@ void BasicVmMap<Address>::unmap(Address start, std::uint64_t end)
     auto region = regions_.lower_bound(start);
     while (region != regions_.end() && region->first < end) {
         purgable_regions_ -= bool(region->second.purgable);
+        mapped_bytes_ -= region->second.end - region->first;
         region = regions_.erase(region);
     }
 }

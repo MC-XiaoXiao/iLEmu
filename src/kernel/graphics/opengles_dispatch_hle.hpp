@@ -13,6 +13,8 @@
 #include <map>
 #include <optional>
 #include <vector>
+#include <span>
+#include <string>
 
 namespace ilemu {
 
@@ -36,7 +38,11 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> context_for_object(
         UserlandHleCall& call, std::uint32_t object) const;
 
+    bool replay_setter(UserlandHleCall& call, std::uint16_t id) const;
+
 private:
+    void install_frontend(UserlandHleCall& call, std::span<const std::uint8_t> image,
+        std::span<const std::string> symbols, std::span<std::uint32_t> table);
     struct Context {
         std::uint32_t host_context { };
         std::uint32_t shared { };

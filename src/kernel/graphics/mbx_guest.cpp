@@ -209,13 +209,13 @@ bool Mbx2dHle::GuestFrontend::snapshot(
     }
     bind_destination();
     if (guest.blend_feature == 2)
-        state.enabled_features.insert(mbx2d_abi::feature_blend);
+        state.set_feature(mbx2d_abi::feature_blend, true);
     else if (guest.blend_feature == 1)
-        state.enabled_features.erase(mbx2d_abi::feature_blend);
+        state.set_feature(mbx2d_abi::feature_blend, false);
     if (guest.rotation_feature == 2)
-        state.enabled_features.insert(mbx2d_abi::feature_rotation);
+        state.set_feature(mbx2d_abi::feature_rotation, true);
     else if (guest.rotation_feature == 1)
-        state.enabled_features.erase(mbx2d_abi::feature_rotation);
+        state.set_feature(mbx2d_abi::feature_rotation, false);
     if (guest.active_scissor == 3) {
         state.scissor.enabled = false;
     } else if (guest.active_scissor) {

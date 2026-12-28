@@ -24,7 +24,7 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     if (page.file_cached)
         immutable_change_locked(address & ~(page_size - 1U), std::uint64_t{address} + size, true);
     bool changed = false;
-    auto& backing = writable_backing_locked(page, &changed);
+    auto& backing = writable_backing_locked(address, page, &changed);
     if (changed) {
         refresh_jit_page_locked(address);
         note_native_page_change_locked(address & ~(page_size - 1U));

@@ -17,7 +17,7 @@
     mov r8, r2
 .Lnext:
     cmp r4, r5
-    popeq {r4-r8, pc}
+    beq .Lraw
     ldr r1, [r4]
     cmp r1, #0
     beq .Lzero
@@ -38,3 +38,17 @@
 .Ladvance:
     add r4, r4, #4
     b .Lnext
+
+/* The final two slots are raw CFBoolean and CFArray pointers. */
+.Lraw:
+    add r5, r5, #8
+.Lpointer:
+    ldr r1, [r4]
+    cmp r1, #0
+    moveq r0, #0
+    movne r0, r6
+    blxne r7
+    str r0, [r4], #4
+    cmp r4, r5
+    blo .Lpointer
+    pop {r4-r8, pc}

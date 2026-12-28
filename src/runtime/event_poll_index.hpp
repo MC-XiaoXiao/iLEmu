@@ -6,6 +6,7 @@
 #include "kernel/event_poll_gate.hpp"
 #include "foundation/event_delivery.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -64,6 +65,7 @@ public:
         before_deadlines_ = ready_;
         if (full) {
             armed_.fill(0);
+            earliest_ = {};
             graphics_.fill(0);
             mach_.fill(0);
             rearm_.fill(0);
@@ -76,17 +78,27 @@ public:
         }
     }
 
-    template <class Due>
-    void include_deadlines(Due due)
+    void include_deadlines(std::uint64_t now, std::int64_t host)
     {
+        // Replacing an earlier deadline can leave a conservative minimum
+        // until it expires. Every ready slot is recorded again after delivery.
+        if (now < earliest_.guest && host < earliest_.host)
+            return;
+        earliest_ = {};
         for (std::size_t w = 0; w < armed_.size(); ++w) {
             for (auto bits = armed_[w] & ~ready_[w]; bits; bits &= bits - 1U) {
                 const auto slot = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
-                if (due(slot))
+                const auto& deadline = deadlines_[slot];
+                if (deadline.guest <= now || deadline.host <= host)
                     set(ready_, slot, true);
+                else
+                    earliest_.include(deadline);
             }
         }
     }
+
+    [[nodiscard]] std::uint64_t next_guest_deadline() const { return earliest_.guest; }
+    [[nodiscard]] std::int64_t next_host_deadline() const { return earliest_.host; }
 
     [[nodiscard]] std::size_t next()
     {
@@ -124,7 +136,13 @@ public:
     {
         if (slot >= DirtySet::capacity)
             return;
-        set(armed_, slot, gate.armed());
+        auto& deadline = deadlines_[slot];
+        deadline = { gate.guest_deadline(), EventPollGate::host_ns(gate.host_deadline()) };
+        const bool armed = deadline.guest && (deadline.guest != EventPollGate::never ||
+            deadline.host != EventPollGate::no_probe);
+        set(armed_, slot, armed);
+        if (armed)
+            earliest_.include(deadline);
         set(rearm_, slot, publication.retry.has_value());
         if (publication.retry)
             reason_[slot] = *publication.retry;
@@ -139,6 +157,17 @@ public:
     }
 
 private:
+    struct Deadline {
+        std::uint64_t guest = EventPollGate::never;
+        std::int64_t host = EventPollGate::no_probe;
+        void include(const Deadline& other)
+        {
+            guest = std::min(guest, other.guest);
+            host = std::min(host, other.host);
+        }
+    };
+    Deadline earliest_;
+    std::array<Deadline, DirtySet::capacity> deadlines_;
     Mask ready_ { }, armed_ { }, io_ { }, hid_ { }, file_ { };
     Mask vnode_ { }, process_ { }, fsevents_ { }, graphics_ { }, mach_ { };
     Mask dirty_ { }, before_deadlines_ { }, rearm_ { };

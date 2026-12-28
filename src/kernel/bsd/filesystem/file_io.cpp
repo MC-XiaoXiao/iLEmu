@@ -47,7 +47,7 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         }
         const auto cursor_lock = file_offsets_[fd].lock();
         const auto offset = position.value_or(file_offsets_[fd]);
-        const auto& volume = hfs_volumes_.for_guest_path(
+        const auto& volume = hfs_volumes_.volume_for_path(
             file->second.lexically_relative(rootfs_).generic_string());
         const auto bytes = hfs::VolumeLayout::read_device(volume, offset, size);
         if (!bytes) {

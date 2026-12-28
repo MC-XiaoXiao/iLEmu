@@ -24,6 +24,7 @@ namespace {
             "[control]",
             "[execution] backend=",
             "[native-a32]",
+            "[perf-native]",
             "[native-audio-trace]",
             "[device-state]",
             "[loader]",

@@ -166,7 +166,10 @@ Lifecycle::Result Lifecycle::evaluate_locked(KernelSharedState& state,
         auto notification =
             state.mach_dead_name_notifications.extract({ task, name });
         if (!notification.empty()) {
+            auto& keys = state.notifications_by_target[notification.mapped().target_object];
+            keys.erase(notification.key());
             notification.key().second = value;
+            keys.insert(notification.key());
             state.mach_dead_name_notifications.insert(std::move(notification));
         }
         return { };

@@ -184,14 +184,14 @@ private:
     std::function<std::vector<std::uint32_t>()> surface_reader_;
     std::function<std::uint64_t()> surface_content_revision_reader_;
     std::uint64_t surface_content_generation_ { };
-    std::uint32_t content_owner_process_id_ { };
+    std::atomic<std::uint32_t> content_owner_process_id_ { };
     Presenter presenter_;
     std::function<void()> headless_observer_;
     OrientationResolver orientation_resolver_;
-    std::uint64_t sequence_ { };
-    std::uint64_t content_revision_ { };
+    std::atomic<std::uint64_t> sequence_ { };
+    std::atomic<std::uint64_t> content_revision_ { };
     bool showing_boot_logo_ { };
-    bool powered_on_ { true };
+    std::atomic<bool> powered_on_ { true };
     std::uint8_t backlight_level_ { 255 };
     std::atomic<std::uint8_t> submitted_backlight_level_ { 255 };
     DisplayOrientation content_orientation_ { DisplayOrientation::Portrait };

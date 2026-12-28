@@ -124,7 +124,7 @@ public:
     [[nodiscard]] std::optional<DarwinWorkqueueItem> take_workitem(
         const ActiveWorkers& active_workers,
         std::optional<std::uint32_t> returning_processor = std::nullopt,
-        bool requires_new_worker = false);
+        bool requires_new_worker = false, bool peek = false);
     [[nodiscard]] bool remove_workitem(
         std::uint32_t address, std::uint32_t priority);
     [[nodiscard]] bool should_create_worker(
@@ -149,6 +149,10 @@ public:
         bool overcommit, std::uint32_t thread_class = 0U);
     void park_worker(std::uint32_t processor);
     void remove_worker(std::uint32_t processor);
+    [[nodiscard]] std::uint32_t target_concurrency(std::uint32_t priority) const
+    {
+        return target_concurrency_.at(priority);
+    }
     [[nodiscard]] bool set_target_concurrency(
         std::uint32_t priority, std::uint32_t concurrency);
     [[nodiscard]] DarwinPthreadQosOverride qos_override(

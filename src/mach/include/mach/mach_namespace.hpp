@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ilemu::xnu::ipc {
@@ -93,6 +94,7 @@ public:
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
         TaskId task, MachName name) const;
+    [[nodiscard]] std::optional<MachName> receive_name_for(TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
         TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
@@ -102,6 +104,11 @@ public:
     [[nodiscard]] bool owns_right(
         TaskId task, MachObject object, Right right) const;
     [[nodiscard]] std::vector<NamedEntry> entries(TaskId task) const;
+    [[nodiscard]] std::uint64_t generation(TaskId task) const
+    {
+        const auto* space = find_space(task);
+        return space ? space->generation : 0;
+    }
     [[nodiscard]] bool contains_task(TaskId task) const;
     [[nodiscard]] bool contains(TaskId task, MachName name) const;
     [[nodiscard]] bool has_send_rights(MachObject object) const
@@ -141,7 +148,22 @@ private:
     };
 
     struct Space {
-        TaskId task {};
+        TaskId task { };
+        std::uint64_t generation { 1 };
+        // The public generation tracks topology only. Cached values also
+        // depend on reference counts, including coalesced send rights.
+        std::uint64_t value_generation { 1 };
+        void note_topology_change()
+        {
+            ++generation;
+            ++value_generation;
+        }
+        struct LookupCacheSlot {
+            std::uint64_t generation {};
+            MachName name {};
+            NameEntry entry {};
+        };
+        mutable std::array<LookupCacheSlot, 64> lookup_cache {};
         MachName next_name { first_dynamic_name };
         std::unordered_map<MachName, NameEntry> entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -158,21 +180,23 @@ private:
     [[nodiscard]] static std::span<const MachName> indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
-    void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
+    void add_indexed_rights(TaskId task, ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
-    // Serialized by mach_mutex. Rehash preserves element addresses. Never
-    // cache an entry or strip generation bits from a task-local name.
+    // Serialized by mach_mutex. Rehash preserves element addresses. Entry values
+    // are cached inside their owning space with the full task-local name.
     struct SpaceHint {
         TaskId task {};
         const Space* space {};
     };
-    mutable std::array<SpaceHint, 64> hints_ {};
+    mutable std::array<SpaceHint, 256> hints_ {};
     Space& ensure_space(TaskId task);
     const Space* find_space(TaskId task) const;
     void unindex_task(MachObject object, TaskId task);
     std::unordered_map<TaskId, Space> spaces_;
     std::vector<Space*> fast_spaces_;
     std::unordered_map<MachObject, Ids> object_tasks_;
+    void remove_sender(TaskId task, MachObject object);
+    std::unordered_map<MachObject, std::unordered_set<TaskId>> send_or_send_once_spaces_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;
 };

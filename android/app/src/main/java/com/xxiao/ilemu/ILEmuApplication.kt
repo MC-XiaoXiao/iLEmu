@@ -6,6 +6,13 @@ import android.system.Os
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.DynamicColorsOptions
 
+// Keep immutable files in the active app/container cache independently of
+// the temporary directory chosen by libc++.
+internal fun setNativeCacheDirectory(path: String) {
+    Os.setenv("ILEMU_SHARED_CACHE_DIR", path, true)
+    Os.setenv("TMPDIR", path, true)
+}
+
 class ILEmuApplication : Application() {
     companion object {
         // Reading NativeBridge itself initializes it and loads both libraries.
@@ -17,7 +24,7 @@ class ILEmuApplication : Application() {
         super.onCreate()
         // libc++ defaults to /data/local/tmp, which app UIDs cannot write.
         // The dyld shared cache needs a writable directory for immutable views.
-        Os.setenv("TMPDIR", cacheDir.absolutePath, true)
+        setNativeCacheDirectory(cacheDir.absolutePath)
 
         // Initialize the process cache once before any Activity chooses its theme.
         val settings = AppSettings(this).apply { applyAppearance() }

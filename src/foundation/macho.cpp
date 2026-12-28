@@ -550,8 +550,19 @@ namespace {
             *cached_container = cached_file_identity(path, *generation);
             known_identity = *cached_container;
         }
-        if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold)
-            *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
+        if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold) {
+            // A FAT identity covers the container, never the selected slice.
+            std::array<std::byte, 4> header {};
+            if (::pread(input.value, header.data(), header.size(), 0) == 4) {
+                const auto magic = read_be_u32(header, 0U);
+                if (magic != fat_magic && magic != fat_magic_64) {
+                    *mapped_view = ImmutableFileView::open(path, *generation,
+                        *known_identity, generation->file_size);
+                    if (!*mapped_view)
+                        *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
+                }
+            }
+        }
         if (known_identity && !(mapped_view && *mapped_view)) {
             image_bytes = find_immutable_snapshot(*generation,
                 *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
@@ -1089,8 +1100,11 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     if (image.file_generation_ && image.bytes_) {
         if (!image.fat_container_ && map_snapshot &&
             image.bytes_->size() >= mapped_snapshot_threshold) {
-            image.immutable_file_view_ = ImmutableFileView::snapshot(
-                *image.file_generation_, image.content_identity_, *image.bytes_);
+            image.immutable_file_view_ = ImmutableFileView::open(path,
+                *image.file_generation_, image.content_identity_, image.bytes_->size());
+            if (!image.immutable_file_view_)
+                image.immutable_file_view_ = ImmutableFileView::snapshot(
+                    *image.file_generation_, image.content_identity_, *image.bytes_);
             if (image.immutable_file_view_)
                 image.bytes_.reset();
         }
@@ -1470,9 +1484,9 @@ std::optional<CodeSignature> MachOImage::code_signature() const
     auto signature = CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
 #if defined(__linux__) && !defined(__x86_64__)
     // Verification walks every code page. Drop the resulting translations
-    // only for our read-only, unlinked snapshot. Its contents remain in the
+    // for both kinds of immutable views. Their contents remain in the
     // file cache and subsequent guest accesses fault them back on demand.
-    if (immutable_file_view_ && immutable_file_view_->read_only_descriptor() < 0)
+    if (immutable_file_view_)
         ::madvise(const_cast<std::byte*>(bytes.data()), bytes.size(), MADV_DONTNEED);
 #endif
     return signature;
@@ -1583,21 +1597,24 @@ std::optional<std::uint16_t> MachOImage::read_vm_u16(
 
 std::optional<std::uint32_t> MachOImage::find_objc_instance_method(
     std::string_view class_name, std::string_view selector,
-    VmStringResolver external_string) const
+    VmStringResolver external_string, VmWordResolver external_word) const
 {
-    return find_objc_method(class_name, selector, false, external_string);
+    return find_objc_method(
+        class_name, selector, false, external_string, external_word);
 }
 
 std::optional<std::uint32_t> MachOImage::find_objc_class_method(
     std::string_view class_name, std::string_view selector,
-    VmStringResolver external_string) const
+    VmStringResolver external_string, VmWordResolver external_word) const
 {
-    return find_objc_method(class_name, selector, true, external_string);
+    return find_objc_method(
+        class_name, selector, true, external_string, external_word);
 }
 
 std::optional<std::uint32_t> MachOImage::find_objc_method(
     std::string_view class_name, std::string_view selector, bool class_method,
-    const VmStringResolver& external_string) const
+    const VmStringResolver& external_string,
+    const VmWordResolver& external_word) const
 {
     constexpr std::uint32_t objc1_class_name_offset = 8U;
     constexpr std::uint32_t objc1_class_method_lists_offset = 28U;
@@ -1619,6 +1636,10 @@ std::optional<std::uint32_t> MachOImage::find_objc_method(
     // the returned IMP. Shared-cache strings keep their original addresses.
     const auto read_word = [&](std::uint32_t address)
         -> std::optional<std::uint32_t> {
+        if (external_word) {
+            if (const auto resolved = external_word(address))
+                return resolved;
+        }
         if (address > std::numeric_limits<std::uint32_t>::max() - load_slide_)
             return std::nullopt;
         return read_vm_u32(address + load_slide_);
@@ -1974,7 +1995,7 @@ void MachOImage::map_into(
 
         const bool immutable_file_segment =
             !fat_container_ && segment.file_size != 0 &&
-            !has_permission(permissions, MemoryPermission::Write) &&
+            (immutable_file_view_ || !has_permission(permissions, MemoryPermission::Write)) &&
             segment.file_offset % AddressSpace::page_size ==
                 segment.vm_address % AddressSpace::page_size;
         const auto mapping_end = base + mapping_size;

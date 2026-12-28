@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -17,6 +18,11 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace ilemu {
 
@@ -33,17 +39,31 @@ struct GuestExecutionCoordinator::Impl {
     enum class State { Idle, Submitted, Running, Completed };
     struct Channel {
         std::condition_variable work_available;
+        execution::GuestCooperationSignal cooperation_signal;
         std::thread worker;
         // Indexed by scheduled processor, independent of the worker carrying it.
         std::uint64_t last_owner { };
         GuestExecutionRequest* request { };
+#if defined(__ANDROID__)
+        bool affinity_initialized {};
+#endif
+        bool async {};
         State state { State::Idle };
     };
     Impl(std::size_t worker_count, CpuTimeSource source)
         : channels(worker_count), cpu_time_source(std::move(source))
     {
+#if defined(__ANDROID__)
+        // Capture the session mask before the control owner selects a prime CPU.
+        have_affinity = sched_getaffinity(0, sizeof(affinity), &affinity) == 0;
+#endif
     }
 
+#if defined(__ANDROID__)
+    cpu_set_t affinity {};
+    bool peer_affinity_selected {};
+    bool have_affinity {};
+#endif
     std::mutex mutex;
     std::condition_variable completion_available;
     // Parked workers retain references across additions at the back.
@@ -114,7 +134,18 @@ void GuestExecutionCoordinator::stop() noexcept
 void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
 {
     std::lock_guard lock { impl_->mutex };
-    const auto channel_index = request.channel();
+    submit_locked(request.channel(), request, false);
+}
+
+void GuestExecutionCoordinator::submit_async(std::size_t channel, GuestExecutionRequest& request)
+{
+    std::lock_guard lock { impl_->mutex };
+    submit_locked(channel, request, true);
+}
+
+void GuestExecutionCoordinator::submit_locked(std::size_t channel_index,
+    GuestExecutionRequest& request, bool async)
+{
     if (!request.cpu || channel_index >= impl_->channels.size() ||
         request.scheduled_processor.value_or(0) >= impl_->channels.size())
         throw std::invalid_argument { "guest request requires a CPU and valid channel" };
@@ -130,19 +161,42 @@ void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
                 (request.scheduled_processor &&
                     request.scheduled_processor == other.request->scheduled_processor)))
             throw std::logic_error { "guest CPU already has an outstanding request" };
-    publish_locked(request);
+    if (async) {
+#if defined(__ANDROID__)
+        // The control scope selects the prime after worker creation. Reserve
+        // it only when the owner actually obtained a dedicated CPU.
+        if (!impl_->peer_affinity_selected) {
+            impl_->peer_affinity_selected = true;
+            cpu_set_t owner {};
+            if (impl_->have_affinity && CPU_COUNT(&impl_->affinity) > 1 &&
+                sched_getaffinity(0, sizeof(owner), &owner) == 0 && CPU_COUNT(&owner) == 1) {
+                cpu_set_t common {};
+                CPU_AND(&common, &impl_->affinity, &owner);
+                CPU_XOR(&impl_->affinity, &impl_->affinity, &common);
+            }
+        }
+#endif
+        request.host_channel = channel_index;
+        request.continuation = nullptr;
+    }
+    publish_locked(request, nullptr, 0, false, async);
 }
 
 void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     execution::GuestCooperationSignal* commit_signal,
-    std::uint64_t commit_generation, bool control_owner)
+    std::uint64_t commit_generation, bool control_owner, bool async)
 {
     auto& channel = impl_->channels[request.channel()];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
+    if (async) {
+        request.cooperation_signal = &channel.cooperation_signal;
+        request.completion_generation = channel.cooperation_signal.generation();
+    }
     request.commit_signal = commit_signal;
     request.commit_generation = commit_generation;
     channel.request = &request;
+    channel.async = async;
     channel.state = control_owner ? Impl::State::Running : Impl::State::Submitted;
     ++impl_->outstanding;
     if (!control_owner)
@@ -165,6 +219,8 @@ GuestExecutionRequest* GuestExecutionCoordinator::wait()
             continue;
         auto* request = channel.request;
         channel.request = nullptr;
+        if (channel.async)
+            completed_count_.fetch_sub(1, std::memory_order_release);
         channel.state = Impl::State::Idle;
         --impl_->outstanding;
         return request;
@@ -184,7 +240,86 @@ void GuestExecutionCoordinator::arm_host_completions(bool pending)
 
 void GuestExecutionCoordinator::notify_host_completion() noexcept
 {
-    host_completions_.notify();
+    {
+        std::lock_guard lock { impl_->mutex };
+        host_completions_.notify();
+    }
+    impl_->completion_available.notify_one();
+}
+
+void GuestExecutionCoordinator::interrupt_channel(std::size_t index)
+{
+    std::lock_guard lock { impl_->mutex };
+    auto& channel = impl_->channels.at(index);
+    channel.cooperation_signal.notify();
+    if (channel.request && channel.request->native_dispatch)
+        if (const auto& callback = channel.request->native_dispatch->interrupt_callback)
+            callback->interrupt();
+}
+
+void GuestExecutionCoordinator::collect_locked(std::vector<std::size_t>& completed)
+{
+    completed.clear();
+    completed.reserve(impl_->outstanding);
+    for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
+        auto& channel = impl_->channels[i];
+        if (channel.state != Impl::State::Completed)
+            continue;
+        completed.push_back(i);
+        if (channel.async)
+            completed_count_.fetch_sub(1, std::memory_order_release);
+        channel.request = nullptr;
+        channel.state = Impl::State::Idle;
+        --impl_->outstanding;
+    }
+}
+
+void GuestExecutionCoordinator::try_collect_completed(std::vector<std::size_t>& completed)
+{
+    completed.clear();
+    if (!has_completed_async())
+        return;
+    std::unique_lock lock { impl_->mutex, std::try_to_lock };
+    if (lock.owns_lock())
+        collect_locked(completed);
+}
+
+void GuestExecutionCoordinator::wait_any(std::chrono::steady_clock::time_point deadline,
+    std::vector<std::size_t>& completed)
+{
+    std::unique_lock lock { impl_->mutex };
+    impl_->completion_available.wait_until(lock, deadline, [&] {
+        return host_completions_.generation() != polled_completion_generation_ ||
+            std::ranges::any_of(impl_->channels, [](const auto& channel) {
+                return channel.state == Impl::State::Completed;
+            });
+    });
+    collect_locked(completed);
+}
+
+void GuestExecutionCoordinator::wait_channel(std::size_t index)
+{
+    std::unique_lock lock { impl_->mutex };
+    auto& channel = impl_->channels.at(index);
+    if (channel.state == Impl::State::Idle)
+        return;
+    impl_->completion_available.wait(lock, [&] { return channel.state == Impl::State::Completed; });
+    if (channel.async)
+        completed_count_.fetch_sub(1, std::memory_order_release);
+    channel.request = nullptr;
+    channel.state = Impl::State::Idle;
+    --impl_->outstanding;
+}
+
+void GuestExecutionCoordinator::drain_all(std::vector<std::size_t>& completed)
+{
+    std::unique_lock lock { impl_->mutex };
+    impl_->completion_available.wait(lock, [&] {
+        return std::ranges::none_of(impl_->channels, [](const auto& channel) {
+            return channel.state == Impl::State::Submitted || channel.state == Impl::State::Running;
+        });
+    });
+    collect_locked(completed);
 }
 
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
@@ -334,6 +469,21 @@ void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& requ
         service_host();
 }
 
+void GuestExecutionCoordinator::execute_direct_on_control_owner(GuestExecutionRequest& request,
+    const std::function<void()>& service_host)
+{
+    if (!request.cpu || request.scheduled_processor)
+        throw std::logic_error { "direct execution requires an independent CPU" };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
+    request.completion_generation = polled_completion_generation_;
+    request.commit_signal = nullptr;
+    request.commit_generation = 0;
+    execute_on_channel(request);
+    if (service_host && std::chrono::steady_clock::now() >= deadline)
+        service_host();
+}
+
 void GuestExecutionCoordinator::execute_on_channel(GuestExecutionRequest& request)
 {
     struct ChannelScope {
@@ -454,7 +604,9 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             const auto backend_switch = part.backend_switch;
             accumulate_cpu_run(request.result, std::move(part));
             request.result.backend_switch = backend_switch;
-            if (!request.continuation || request.cooperation_signal ||
+            if (!request.continuation ||
+                (request.cooperation_signal && (!request.native_dispatch ||
+                    execution::GuestCooperationScope::requested())) ||
                 request.commit_signal ||
                 (request.result.file_page_fault && !request.exclusive_memory) ||
                 request.result.reason != Dynarmic::HaltReason::UserDefined5 ||
@@ -482,8 +634,11 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
 
 void GuestExecutionCoordinator::worker_loop(std::size_t index)
 {
-    // Each slot has a stable host worker and memory view; host affinity remains
-    // the OS scheduler's responsibility and is not part of Guest CPU identity.
+#if defined(__linux__) || defined(__ANDROID__)
+    char name[32];
+    std::snprintf(name, sizeof(name), "ilemu-lane-%zu", index + 1);
+    pthread_setname_np(pthread_self(), name);
+#endif
     std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels[index];
     for (;;) {
@@ -492,6 +647,12 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         });
         if (channel.state != Impl::State::Submitted)
             return;
+#if defined(__ANDROID__)
+        if (!channel.affinity_initialized && impl_->have_affinity) {
+            sched_setaffinity(0, sizeof(impl_->affinity), &impl_->affinity);
+            channel.affinity_initialized = true;
+        }
+#endif
         channel.state = Impl::State::Running;
         auto* request = channel.request;
         lock.unlock();
@@ -500,6 +661,8 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         execute_on_channel(*request);
         lock.lock();
         channel.state = Impl::State::Completed;
+        if (channel.async)
+            completed_count_.fetch_add(1, std::memory_order_release);
         impl_->completion_available.notify_one();
     }
 }

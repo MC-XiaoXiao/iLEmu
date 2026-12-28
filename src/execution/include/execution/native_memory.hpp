@@ -16,7 +16,8 @@ namespace ilemu::execution {
 constexpr std::size_t native_page_size = 4096;
 // Leave room for long-lived compositors as applications come and go.
 // This is a per-VM ceiling. Storage is allocated one arena at a time.
-constexpr std::size_t native_canonical_arena_count = 48;
+constexpr std::size_t native_canonical_arena_count = 64;
+constexpr std::size_t native_max_canonical_range = 32;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -56,10 +57,22 @@ struct NativeHostLoad {
     std::uint64_t end;
 };
 
+namespace native_a32 { class RunnerSession; }
+
 class NativeMemorySession {
 public:
+    struct Pool {
+        virtual ~Pool() = default;
+        virtual void recycle(std::unique_ptr<NativeMemorySession>) = 0;
+        virtual void trim_idle() = 0;
+    };
+    std::weak_ptr<Pool> pool;
+    bool reused = false;
+
     static constexpr std::size_t change_capacity = 256;
+    virtual native_a32::RunnerSession* a32_session() noexcept { return nullptr; }
     virtual ~NativeMemorySession() = default;
+    virtual void trim_idle() {}
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
     // Check only a proposed ordinary anywhere allocation. No guest bytes or
@@ -155,6 +168,11 @@ public:
     };
 
     virtual ~NativeMemoryLease() = default;
+    // Release only metadata ownership. The native admission and VM pins
+    // survive until the reply journal has been consumed under metadata.
+    virtual void begin_carrier(void (*)(void*) noexcept, void*) {}
+    virtual void end_carrier() {}
+    virtual bool has_running_peer() const noexcept { return false; }
     virtual std::unique_ptr<NativeMemorySession>& session() noexcept = 0;
     // Preflight the executable image's fixed address without faulting it in.
     virtual std::optional<std::uint32_t> image_probe_address() const noexcept
@@ -173,17 +191,23 @@ public:
         std::uint32_t address, NativeAccess access) = 0;
     // Refresh a cached mapping without preparing a speculative access.
     // Empty tells the runner to discard the mapping.
-    // A pinned, untransformed private file interval. The descriptor is
-    // borrowed from bytes and remains valid until the last pin is dropped.
+    // The descriptor is pinned by descriptor_pin or by the transformed bytes.
     struct ImmutableExtent {
         std::shared_ptr<const std::byte> bytes;
         int descriptor;
         std::uint32_t base, size, permissions, offset_pages;
+        std::shared_ptr<const int> descriptor_pin {};
     };
+    virtual bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
+        std::uint8_t permissions, const std::byte* bytes) = 0;
     virtual std::optional<ImmutableExtent> immutable_extent(
         std::uint32_t, NativeAccess, std::uint32_t) { return {}; }
 
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
+    virtual std::optional<NativePageState> refresh_page_state(std::uint32_t base)
+    {
+        return refresh_page(base);
+    }
     // Offer a clean neighbor from resident storage. A lease may install a
     // read or RX translation, but must never page in a file or charge a guest fault.
     virtual std::optional<NativePage> read_ahead_page(
@@ -232,6 +256,14 @@ public:
     {
         return {};
     }
+    struct RefreshStamps {
+        std::optional<CanonicalObserverStamp> canonical;
+        std::optional<std::uint64_t> descriptor, tracked;
+    };
+    virtual RefreshStamps refresh_stamps() const noexcept
+    {
+        return { canonical_observer_stamp(), descriptor_write_generation(), tracked_write_generation() };
+    }
     // When available, report one NativePage::storage identity per token
     // publication in (from, to]. An incomplete history requires a full scan.
     virtual bool tracked_writes(std::uint64_t, std::uint64_t,
@@ -242,7 +274,9 @@ public:
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,
-        const NativePageBytes& original, const NativePageBytes& incoming) = 0;
+        const NativePageBytes& original, const NativePageBytes& incoming,
+        std::optional<std::uint64_t> expected_shared_write_generation = {},
+        std::optional<std::uint64_t>* incoming_generation = nullptr) = 0;
     // Publish the bytes of one shared physical page, recording the writes of
     // each distinct, sorted guest VA that actually hit its write guard.
     virtual bool commit_dirty_aliases(std::span<const std::uint32_t> writers,
@@ -261,6 +295,12 @@ public:
 
 class NativeMemory {
 public:
+    using LeaseCallback = void (*)(void*, NativeMemoryLease&);
+    virtual void with_native_memory(void* context, LeaseCallback callback)
+    {
+        if (auto lease = acquire_native_memory())
+            callback(context, *lease);
+    }
     virtual ~NativeMemory() = default;
     virtual std::unique_ptr<NativeMemoryLease> acquire_native_memory() = 0;
     virtual std::unique_ptr<NativeSoftwareAssistLease> acquire_native_software_assist()

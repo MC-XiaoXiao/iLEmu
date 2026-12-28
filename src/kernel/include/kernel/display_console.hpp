@@ -24,6 +24,7 @@ public:
     void configure(DarwinVersion version);
     void open(std::uint32_t connection);
     void frame_presented();
+    bool contains(std::uint32_t connection) const { return clients_.contains(connection); }
     void close(std::uint32_t connection, std::uint64_t now);
     [[nodiscard]] std::optional<std::uint64_t> next_deadline() const;
     [[nodiscard]] std::optional<std::vector<std::uint32_t>> take_frame(

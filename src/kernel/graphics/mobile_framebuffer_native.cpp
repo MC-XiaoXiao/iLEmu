@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/mobile_framebuffer_hle.hpp"
+#include "mobile_framebuffer_composition.hpp"
 
 #include "foundation/cpu.hpp"
 #include "foundation/output.hpp"
@@ -10,6 +11,7 @@
 #include "graphics/camera_scanout.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_program_renderer.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/graphics_call_lease.hpp"
 
@@ -42,25 +44,12 @@ struct MobileFramebufferHle::NativeSubmission {
 
         bool opaque_panel(const HostRectangle& full) const
         {
-            if (!single_panel_layer || copies.empty())
+            if (copies.empty())
                 return false;
             const auto& layer = copies.front();
-            if (layer.destination_rectangle != full ||
-                layer.source_rectangle != full)
-                return false;
-            // BGRA and ARGB1555 may be translucent. Even RGB555 can have
-            // newer native writes. Inspect only an authoritative CPU shadow
-            // on the ordered worker, never force a GPU readback or snapshot.
-            const auto mapping = layer.source->try_map_current_cpu(false);
-            if (!mapping)
-                return false;
-            const auto& frame = mapping->frame();
-            return frame.width == full.width && frame.height == full.height &&
-                   frame.pixels.size() ==
-                       static_cast<std::size_t>(full.width) * full.height &&
-                   std::ranges::all_of(frame.pixels, [](std::uint32_t pixel) {
-                       return (pixel >> 24U) == 255U;
-                   });
+            return panel_layer_mode(*layer.source, full, layer.source_rectangle,
+                layer.destination_rectangle, layer.rotation, background, single_panel_layer,
+                target_lease->camera != nullptr) == HostCompositeMode::Copy;
         }
 
         bool execute() const
@@ -73,7 +62,7 @@ struct MobileFramebufferHle::NativeSubmission {
                 descriptor.height };
             // Partial damage clips every ordinary draw. Replace preservation,
             // clears and clipped blending together with one complete overwrite.
-            if (previous && opaque_panel(full)) {
+            if (opaque_panel(full)) {
                 return encoder->copy(copies.front().source, target, full, full,
                            HostCompositeMode::Copy, 0xffU, HostFilter::Nearest,
                            HostRotation::Identity) &&
@@ -600,8 +589,18 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                         layer.destination_rectangle, *clip, layer.rotation });
         }
     }
+    std::function<bool()> can_assist;
+    if (GlesCopyAssist::available() && work->single_panel_layer && !work->target_lease->camera) {
+        can_assist = [work, full_display] {
+            if (!work->opaque_panel(full_display))
+                return false;
+            const auto encoder = work->renderer->create_command_encoder();
+            return encoder && encoder->can_assist_draw(work->copies.front().source.get(),
+                *work->target, HostCompositeMode::Copy, false);
+        };
+    }
     pending->result = enqueue_gles_surface_write(work->target,
-        [work](DisplayFrame&) { return work->execute(); });
+        [work](DisplayFrame&) { return work->execute(); }, {}, std::move(can_assist));
     if (!pending->result) {
         // Nothing was accepted. Rebuild live input preparation after capacity
         // returns, rather than retaining a mutable source across admission.

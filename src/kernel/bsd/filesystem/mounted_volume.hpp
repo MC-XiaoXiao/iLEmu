@@ -53,7 +53,7 @@ inline const KernelSharedState::MountEntry* mounted_entry_for_host_path(
     return selected;
 }
 
-inline const hfs::VolumeMetadata& mounted_volume_for_host_path(
+inline hfs::VolumeMetadata mounted_volume_for_host_path(
     const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
     std::span<const KernelSharedState::MountEntry> mounts,
     const std::filesystem::path& path)
@@ -63,7 +63,7 @@ inline const hfs::VolumeMetadata& mounted_volume_for_host_path(
         if (const auto* device = volumes.find_device(selected->source))
             return *device;
     }
-    return volumes.for_guest_path(selected ? selected->path : "/");
+    return volumes.volume_for_path(selected ? selected->path : "/");
 }
 
 inline void set_volume_identity(
@@ -79,18 +79,18 @@ inline bool matches_filesystem_id(
     return volume.device_number == device && volume.filesystem_type == type;
 }
 
-inline const hfs::VolumeMetadata* mounted_volume_for_filesystem_id(
+inline bool mounted_volume_for_filesystem_id(
     const hfs::VolumeLayout& volumes,
     std::span<const KernelSharedState::MountEntry> mounts,
     std::uint32_t device, std::uint32_t type)
 {
     for (const auto& mount : mounts) {
         const auto* source = volumes.find_device(mount.source);
-        const auto& volume = source ? *source : volumes.for_guest_path(mount.path);
+        const auto& volume = source ? *source : volumes.volume_for_path(mount.path);
         if (matches_filesystem_id(volume, device, type))
-            return &volume;
+            return true;
     }
-    return nullptr;
+    return false;
 }
 
 } // namespace ilemu::kernel_bsd

@@ -47,6 +47,7 @@ struct LegacySharedRegionPlan {
     };
 
     std::shared_ptr<const DyldSharedCache> generation;
+    ArmArchitectureVersion architecture {};
     std::vector<Mapping> mappings;
     std::uint32_t data_address { };
     std::shared_ptr<const FilePageTransform> transform;
@@ -860,13 +861,9 @@ namespace {
     {
         const auto file = plan.generation->files()[0];
         const auto view = plan.generation->immutable_file_view_at(0);
-        DyldSharedCacheOptions options;
-        options.architecture = architecture == ArmArchitectureVersion::Armv7
-                                   ? "armv7" : "armv6k";
-        // A retained immutable view may outlive its pathname. Revalidate the
-        // generation before installing it into a newly exec'd address space.
-        if (!view || DyldSharedCache::parse(file.path, options).shared() !=
-                         plan.generation ||
+        // The plan pins the parsed single-file generation. Revalidate its
+        // pathname and content without looking it up in the parser cache.
+        if (!view || architecture != plan.architecture || !plan.generation->files_are_current() ||
             !choose_slide(memory, plan.mappings, false, bounds))
             return false;
 
@@ -996,11 +993,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         return true;
     }
-    const auto publish_region = [&](std::shared_ptr<const LegacySharedRegionPlan> plan) {
+    const auto publish_region = [&](std::shared_ptr<LegacySharedRegionPlan> plan) {
+        plan->architecture = arm_architecture_for_model(device_model_.processor.model);
         std::lock_guard lock { shared_state_->mach_mutex };
         auto& published = shared_state_->legacy_shared_region;
         if (!published || published->generation != plan->generation)
-            published.swap(plan);
+            published = std::move(plan);
     };
     if (number == 437) { // shared_region_slide_np
         // Legacy ARM dyld maps the cache at its chosen addresses with 295,

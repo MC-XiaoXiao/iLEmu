@@ -50,13 +50,14 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
     std::uint32_t highest = 0;
     // A literal jump consumes the following word as well as the SVC.
     // Check the image extent and the live bindings, including data symbols.
-    const auto can_extend = [&](const auto& found) {
-        const auto address = found->first;
-        const auto next = std::next(found);
-        if (!found->second.thumb_patchable_8 ||
-            !memory_.accessible(address, 8, MemoryPermission::Read | MemoryPermission::Execute) ||
-            (next != registry_.installed_calls_.end() && next->first - address < 8))
+    const auto can_extend = [&](std::uint32_t address) {
+        const auto found = registry_.installed_call(address);
+        if (!found || !found->thumb_patchable_8 ||
+            !memory_.accessible(address, 8, MemoryPermission::Read | MemoryPermission::Execute))
             return false;
+        for (unsigned delta = 1; delta < 8; ++delta)
+            if (registry_.has_call(address + delta))
+                return false;
         return !registry_.installed_symbols_ ||
             std::ranges::none_of(*registry_.installed_symbols_, [&](const auto& item) {
                 const auto other = item->binding.address;
@@ -69,24 +70,24 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
         if (!binding)
             return false;
         const auto address = binding->address;
-        const auto found = registry_.installed_calls_.find(address);
-        if (found == registry_.installed_calls_.end() ||
-            found->second.symbol != symbol || found->second.prefix_arguments ||
-            found->second.original_entry || (address & 3U))
+        const auto found = registry_.installed_call(address);
+        if (!found ||
+            found->symbol != symbol || found->prefix_arguments ||
+            found->original_entry || (address & 3U))
             return false;
-        const auto* rule = registry_.find_registration(found->second.id);
+        const auto* rule = registry_.find_registration(found->id);
         if (!rule || rule->prefix || rule->symbol != symbol ||
             rule->patch != UserlandHleRegistry::EntryPatch::Memory ||
             rule->kind != UserlandHleRegistry::RoutineKind::Bridge)
             return false;
         const auto instruction = svc | userland_hle_svc_namespace | rule->id;
-        const bool thumb = found->second.thumb;
+        const bool thumb = found->thumb;
         if (thumb) {
             constexpr auto execute = MemoryPermission::Execute;
-            if (!can_extend(found) ||
+            if (!can_extend(address) ||
                 cpu_.architecture() < ArmArchitectureVersion::Armv7 ||
                 memory_.read16(address, execute) != (0xdf00U | userland_hle_thumb_svc) ||
-                (found->second.original.size() == 4 &&
+                (found->original.size() == 4 &&
                     memory_.read16(address + 2, execute) != 0xbf00U))
                 return false;
         } else if (memory_.read32(address, MemoryPermission::Execute) != instruction) {
@@ -146,7 +147,7 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
             if (delta >= -std::int64_t { reach } && delta < reach) {
                 entry.patch[0] = 0xea000000U | (static_cast<std::uint32_t>(delta / 4) & 0xffffffU);
                 size = 4;
-            } else if (can_extend(registry_.installed_calls_.find(entry.address))) {
+            } else if (can_extend(entry.address)) {
                 // ARM LDR pc, [pc, #-4]. The shared cache may occupy the
                 // entire +/-32 MiB branch window around this wrapper.
                 entry.patch = { 0xe51ff004U, *base + entry.offset };
@@ -169,7 +170,7 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
         for (const auto& patch : patches) {
             auto& item = saved.emplace_back();
             item.address = patch.address;
-            item.registration = registry_.installed_calls_.at(patch.address).id;
+            item.registration = registry_.installed_call(patch.address)->id;
             item.size = static_cast<std::uint8_t>(patch.data.size());
             std::ranges::copy(patch.data, item.replacement.begin());
             if (!memory_.copy_out(item.address, std::span { item.original }.first(item.size)))
@@ -193,9 +194,13 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
 }
 
 UserlandHleCall UserlandHleCall::frontend_command(std::string_view symbol,
-    std::span<const std::uint32_t> arguments) const
+    std::span<const std::uint32_t> arguments, std::uint32_t context) const
 {
     UserlandHleCall command { registry_, cpu_, memory_, output_, process_id_, symbol };
+    if (context) {
+        command.prefix_argument_count_ = 1;
+        command.prefix_arguments_[0] = context;
+    }
     auto& saved = command.saved_arguments_.emplace();
     if (arguments.size() > saved.size())
         throw std::invalid_argument { "too many frontend arguments" };
@@ -220,13 +225,13 @@ bool UserlandHleCall::restore_arm_frontend(std::span<const ArmFrontendPatch> pat
     std::vector<AddressSpace::CopyInOperation> writes;
     writes.reserve(patches.size());
     for (const auto& patch : patches) {
-        const auto found = registry_.installed_calls_.find(patch.address);
+        const auto found = registry_.installed_call(patch.address);
         std::array<std::byte, 8> current {};
-        if (found == registry_.installed_calls_.end() ||
-            found->second.id != patch.registration ||
+        if (!found ||
+            found->id != patch.registration ||
             (patch.size != 4U && patch.size != 8U) ||
-            (found->second.thumb && patch.size != 8U) ||
-            (patch.size == 8U && !found->second.thumb_patchable_8) ||
+            (found->thumb && patch.size != 8U) ||
+            (patch.size == 8U && !found->thumb_patchable_8) ||
             !memory_.copy_out(patch.address, std::span { current }.first(patch.size)) ||
             current != patch.replacement)
             return false;
@@ -245,7 +250,7 @@ std::optional<std::uint32_t> UserlandHleCall::guest_function_pointer(
 {
     const auto* target = registry_.binding(symbol);
     if (!target || !target->address || !target->thumb ||
-        registry_.installed_calls_.contains(target->address))
+        registry_.has_call(target->address))
         return {};
     const auto width = *target->thumb ? 2U : 4U;
     if (target->address % width ||

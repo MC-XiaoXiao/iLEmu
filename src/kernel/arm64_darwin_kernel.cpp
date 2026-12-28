@@ -1670,7 +1670,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             const std::string_view name = *type == hfs_type ? "hfs" : "devfs";
             std::memcpy(numeric.data() + 4, name.data(), name.size());
             encode(numeric, 20, *type);
-            const std::lock_guard lock { shared_state_->mach_mutex };
+            const std::lock_guard lock { shared_state_->filesystem_mutex };
             const auto count = std::ranges::count(
                 shared_state_->mounts, name, &KernelSharedState::MountEntry::type);
             encode(numeric, 24, static_cast<std::uint32_t>(count));

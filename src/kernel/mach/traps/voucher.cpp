@@ -21,7 +21,7 @@
 namespace ilemu {
 
 void CompatibilityKernel::dispatch_mach_voucher_trap(
-    Cpu& cpu, std::uint32_t trap)
+    Cpu& cpu, std::uint32_t trap, std::optional<std::uint32_t> lane_capacity)
 {
     auto& registers = cpu.registers();
     if (trap == 43U) {
@@ -50,7 +50,7 @@ void CompatibilityKernel::dispatch_mach_voucher_trap(
         constexpr std::uint32_t maximum_recipe_size = 5120U;
         constexpr std::uint32_t mig_array_too_large =
             static_cast<std::uint32_t>(-307);
-        const auto capacity = memory_.read32(registers[3]);
+        const auto capacity = lane_capacity ? lane_capacity : memory_.read32(registers[3]);
         if (!capacity) {
             registers[0] = darwin::mach::memory_error;
             return;

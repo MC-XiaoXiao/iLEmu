@@ -36,7 +36,8 @@ private:
     struct Operation;
     void start_front();
     std::shared_ptr<Publication> publication_;
-    FileIoQueue queue_;
+    std::recursive_mutex queue_mutex_;
+    FileIoQueue queue_ { queue_mutex_ };
 };
 
 } // namespace ilemu

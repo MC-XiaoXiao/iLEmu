@@ -123,6 +123,10 @@ public:
         {
             return surface_->gpu_generation_;
         }
+        [[nodiscard]] bool needs_full_readback() const
+        {
+            return surface_->cpu_shadow_released_;
+        }
         // Narrows a write mapping to the pixels actually modified. Omitting
         // this keeps the conservative full-surface damage used by callers
         // that expose the raw mapping to arbitrary software.
@@ -202,6 +206,7 @@ public:
     struct CpuSnapshot {
         DisplayFrame frame;
         std::uint64_t cpu_generation, gpu_generation;
+        bool needs_full_readback {};
     };
     // Copies host-owned pixels while locked; callers must release the lock
     // before driver/GPU work. A stale snapshot never overwrites newer pixels.
@@ -236,6 +241,7 @@ public:
     [[nodiscard]] std::uint64_t mark_gpu_write(HostRectangle damage);
     [[nodiscard]] std::uint64_t mark_gpu_write(
         std::span<const HostRectangle> damage);
+    [[nodiscard]] bool opaque_alpha() const;
     void mark_cpu_synchronized(std::uint64_t gpu_generation);
     void mark_gpu_synchronized(std::uint64_t cpu_generation);
 
@@ -267,9 +273,12 @@ private:
     DisplayFrame cpu_frame_;
     struct RetainedCpuPublication;
     std::shared_ptr<RetainedCpuPublication> retained_cpu_frame_;
+    bool cpu_shadow_released_ {};
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
     std::shared_ptr<const CameraScanout> camera_scanout_;
+    mutable std::uint64_t opaque_alpha_generation_ { 0 };
+    mutable bool opaque_alpha_ { false };
     std::uint64_t next_generation_ { 1 };
     std::uint64_t cpu_generation_ { 1 };
     std::uint64_t gpu_generation_ { };

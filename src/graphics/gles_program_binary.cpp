@@ -192,12 +192,15 @@ void GlesProgramState::Program::restore_values(const BinaryState& saved)
         if (it != saved.bindings.end())
             block.binding = it->second;
     }
-    for (auto& [location, value] : uniforms) {
+    auto& entries = uniforms.write();
+    ++entries.revision;
+    for (auto& [location, value] : entries.values) {
         static_cast<void>(location);
         const auto it = saved.values.find(value.name);
         if (it == saved.values.end() || it->second.type != value.type ||
             it->second.words.size() != value.components() * value.count)
             continue;
+        value.revision = entries.revision;
         const auto& words = it->second.words;
         if (!value.values.empty())
             std::ranges::transform(words, value.values.begin(),
@@ -208,5 +211,6 @@ void GlesProgramState::Program::restore_values(const BinaryState& saved)
         else
             value.unsigned_values = words;
     }
+    refresh_sampled_units();
 }
 } // namespace ilemu

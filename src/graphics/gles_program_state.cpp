@@ -20,6 +20,7 @@ void GlesProgramState::reset()
 {
     shaders_.clear();
     programs_.clear();
+    linked_mask_.fill(0);
     next_object_name_ = 1U;
 }
 
@@ -91,8 +92,23 @@ const GlesProgramState::Program* GlesProgramState::program(
     return found == programs_.end() ? nullptr : &found->second;
 }
 
+void GlesProgramState::refresh_linked_mask(std::uint32_t name)
+{
+    if (name >= linked_mask_.size() * 32)
+        return;
+    const auto* object = program(name);
+    auto& word = linked_mask_[name / 32];
+    const auto bit = 1U << (name % 32);
+    if (object && object->linked && !object->delete_pending)
+        word |= bit;
+    else
+        word &= ~bit;
+}
+
 void GlesProgramState::delete_program(std::uint32_t name)
 {
+    if (name < linked_mask_.size() * 32)
+        linked_mask_[name / 32] &= ~(1U << (name % 32));
     if (auto* object = program(name); object && object->bindings) {
         object->delete_pending = true;
         return;
@@ -165,6 +181,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->feedback_varyings.clear();
     program_value->reflected_locations.clear();
     program_value->uniforms.clear();
+    program_value->sampled_units_ = {};
     program_value->uniform_locations.clear();
     program_value->draw_uniforms = { };
     const auto has_compiled = [&](std::uint32_t type) {
@@ -189,6 +206,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
         reflect_sources(program_name);
     } else
         refresh_draw_attributes(program_name);
+    refresh_linked_mask(program_name);
     return program_value->linked;
 }
 
@@ -309,24 +327,23 @@ std::optional<std::uint32_t> GlesProgramState::attribute(
                : std::optional<std::uint32_t> { found->second };
 }
 
-GlesProgramState::Program::SampledUnits
-GlesProgramState::Program::sampled_units() const
+void GlesProgramState::Program::refresh_sampled_units()
 {
     // Only active sampler values consume bindings. A stale binding on another
     // unit must not force a CPU readback of an unrelated framebuffer.
-    SampledUnits sampled { };
+    auto& sampled = sampled_units_;
+    sampled.fill(false);
     for (const auto& [location, uniform] : uniforms) {
         if (!uniform.sampler)
             continue;
         for (const auto index : uniform.integers) {
             if (static_cast<std::size_t>(index) >= sampled.size()) {
                 sampled.fill(true);
-                return sampled;
+                return;
             }
             sampled[static_cast<std::size_t>(index)] = true;
         }
     }
-    return sampled;
 }
 
 void GlesProgramState::initialize_uniforms(Program& object)
@@ -398,9 +415,10 @@ void GlesProgramState::initialize_uniforms(Program& object)
                     value.name + "[" + std::to_string(index) + "]",
                     location + static_cast<std::int32_t>(index));
         }
-        object.uniforms.emplace(location, std::move(value));
+        object.uniforms[location] = std::move(value);
         location += static_cast<std::int32_t>(active.size);
     }
+    object.refresh_sampled_units();
     const auto lookup = [&](std::string_view name) -> Program::DrawUniforms::Location {
         const auto it = object.uniform_locations.find(name);
         if (it == object.uniform_locations.end())
@@ -525,60 +543,89 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
     if (it == object->uniforms.begin())
         return false;
     --it;
-    auto& value = it->second;
     const auto first = static_cast<std::uint32_t>(location - it->first);
+    const auto& current = it->second;
+    const auto components = columns * rows;
+    if (!columns || columns > 4 || !rows || rows > 4 || words.size() % components)
+        return false;
+    if (current.type && first >= current.count)
+        return false;
+    auto count = words.size() / components;
+    if (current.type)
+        count = std::min(count, static_cast<std::size_t>(current.count - first));
+    const auto incoming = [&, boolean = current.boolean](std::size_t i) {
+        const auto component = i % components;
+        const auto word = words[transpose
+                ? i - component + (component % rows) * columns + component / rows
+                : i];
+        if (!boolean)
+            return word;
+        return static_cast<std::uint32_t>(scalar == Scalar::Float
+                ? std::bit_cast<float>(word) != 0 : word != 0);
+    };
+    if (current.type) {
+        if (columns != current.columns || rows != current.rows ||
+            (!current.array && words.size() > components) ||
+            (!current.boolean &&
+                ((scalar == Scalar::Float && current.values.empty()) ||
+                    (scalar == Scalar::Int && current.integers.empty()) ||
+                    (scalar == Scalar::UInt && current.unsigned_values.empty()))))
+            return false;
+        // Compare the actual stored bits, including signed zero and NaN payloads,
+        // before detaching a snapshot still owned by the render worker.
+        std::size_t i = 0;
+        for (; i < count * components; ++i) {
+            const auto index = first * components + i;
+            const auto stored = !current.values.empty()
+                ? std::bit_cast<std::uint32_t>(current.values[index])
+                : !current.integers.empty()
+                    ? std::bit_cast<std::uint32_t>(current.integers[index])
+                    : current.unsigned_values[index];
+            if (stored != incoming(i))
+                break;
+        }
+        if (i == count * components)
+            return true;
+    } else if (first || words.empty() || words.size() > maximum_uniform_components ||
+               (scalar != Scalar::Float && !(scalar == Scalar::Int && words.size() == 1)))
+        return false;
+
+    const auto slot = static_cast<std::size_t>(it - object->uniforms.begin());
+    auto& entries = object->uniforms.write();
+    auto& value = entries.values[slot].second;
     // A legacy location has no reflected shape. Size its storage from
     // the upload, then use the same typed writes as a linked declaration.
     if (!value.type) {
-        if (first || words.empty() ||
-            words.size() > maximum_uniform_components || !columns ||
-            columns > 4 || !rows || rows > 4 || words.size() % (columns * rows))
-            return false;
         auto size = words.size();
         if (scalar == Scalar::Float) {
             if (value.columns == columns && value.rows == rows)
                 size = std::max(size, value.values.size());
             value.values.resize(size);
             value.integers.clear();
-        } else if (scalar == Scalar::Int && size == 1) {
+        } else {
             value.integers.resize(1);
             value.values.clear();
-        } else {
-            return false;
         }
         value.columns = columns;
         value.rows = rows;
         value.count = static_cast<std::uint32_t>(size / value.components());
         value.array = value.count > 1;
     }
-    if (first >= value.count || columns != value.columns ||
-        rows != value.rows || words.size() % value.components() ||
-        (!value.array && words.size() > value.components()) ||
-        (!value.boolean &&
-            ((scalar == Scalar::Float && value.values.empty()) ||
-                (scalar == Scalar::Int && value.integers.empty()) ||
-                (scalar == Scalar::UInt && value.unsigned_values.empty()))))
-        return false;
-    const auto count = std::min(words.size() / value.components(),
-        static_cast<std::size_t>(value.count - first));
-    for (std::size_t element = 0; element < count; ++element) {
-        const auto base = element * value.components();
-        for (std::size_t i = 0; i < value.components(); ++i) {
-            const auto word =
-                words[base + (transpose ? (i % rows) * columns + i / rows : i)];
-            const auto index = first * value.components() + base + i;
-            if (value.boolean)
-                value.integers[index] = scalar == Scalar::Float
-                                            ? std::bit_cast<float>(word) != 0
-                                            : word != 0;
-            else if (scalar == Scalar::Float)
-                value.values[index] = std::bit_cast<float>(word);
-            else if (scalar == Scalar::Int)
-                value.integers[index] = std::bit_cast<std::int32_t>(word);
-            else
-                value.unsigned_values[index] = word;
-        }
+    for (std::size_t i = 0; i < count * components; ++i) {
+        const auto word = incoming(i);
+        const auto index = first * components + i;
+        if (!value.values.empty())
+            value.values[index] = std::bit_cast<float>(word);
+        else if (!value.integers.empty())
+            value.integers[index] = std::bit_cast<std::int32_t>(word);
+        else
+            value.unsigned_values[index] = word;
     }
+    if (value.sampler)
+        object->refresh_sampled_units();
+    // Binary restoration can advance the program independently of this store.
+    uniform_revision_ = std::max(uniform_revision_, entries.revision);
+    value.revision = entries.revision = ++uniform_revision_;
     if (!value.type) {
         value.value_count = value.values.size();
         value.integer = value.integers.empty()

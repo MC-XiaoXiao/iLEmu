@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "foundation/cpu.hpp"
+#include "hle_measurement.hpp"
 #include "foundation/userland_hle.hpp"
 
 #include <algorithm>
@@ -87,6 +88,8 @@ void UserlandHleRegistry::park_call(UserlandHleCall& call)
                       call.return_boundary_ == UserlandHleCall::ReturnBoundary::LinkRegister,
                   call.pending_host_continuation_, std::move(call.pending_ready_),
                   std::move(call.pending_completion_), call.return_boundary_ });
+    if (pending_call_observer_)
+        pending_call_observer_(slot, true);
     // The serial completion owner installs a replacement wait directly.
     if (pending_call_wake_ && !call.reparking_)
         pending_call_wake_(slot);
@@ -150,6 +153,8 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
         return EventDelivery::NegativeCached;
     auto pending = std::move(found->second);
     pending_host_calls_.erase(found); // one consumer, before any continuation
+    if (pending_call_observer_)
+        pending_call_observer_(slot, false);
     if (pending.process_id != process_id ||
         pending.incarnation != process_incarnation_ ||
         pending.mapping_generation != mapping_generation_ ||
@@ -165,8 +170,12 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
     call.registration_id_ = pending.registration_id;
     call.return_boundary_ = pending.return_boundary;
     call.reparking_ = defer_siblings;
+    const HleMeasurement measurement;
     pending.completion(call);
     const bool completed = !call.pending_ready_;
+    if (completed && pending.registration_id && measurement.enabled)
+        if (const auto* registration = find_registration(pending.registration_id))
+            measurement.record(registration->image_suffix, pending.symbol);
     if (!finish_call(call))
         throw std::runtime_error { "cannot resume pending HLE return path" };
     // A completion may release another parked call without a new host edge.
@@ -180,17 +189,24 @@ EventDelivery UserlandHleRegistry::complete_pending_call(
 void UserlandHleRegistry::register_call_gate(
     std::string suffix, std::function<void(UserlandHleCall&, const Handler&)> gate)
 {
-    call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
+    const auto entry = call_gates_.insert_or_assign(std::move(suffix), std::move(gate)).first;
+    for (auto& registration : registrations_)
+        if (registration.image_suffix == entry->first)
+            registration.gate = &entry->second;
 }
 
 void UserlandHleRegistry::cancel_pending_call(std::size_t processor)
 {
-    pending_host_calls_.erase(processor);
+    if (pending_host_calls_.erase(processor) && pending_call_observer_)
+        pending_call_observer_(processor, false);
     ++host_call_thread_generations_[processor];
 }
 
 void UserlandHleRegistry::cancel_pending_calls()
 {
+    if (pending_call_observer_)
+        for (const auto& item : pending_host_calls_)
+            pending_call_observer_(item.first, false);
     pending_host_calls_.clear();
     host_call_thread_generations_.clear();
     ++mapping_generation_;

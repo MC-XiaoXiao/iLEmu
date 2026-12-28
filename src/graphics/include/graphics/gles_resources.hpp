@@ -51,13 +51,32 @@ public:
         {
             if (immutable_)
                 return *immutable_;
-            return argb_ ? std::span<const std::uint32_t> { *argb_ }
-                         : std::span<const std::uint32_t> { };
+            if (argb_)
+                return *argb_;
+            return etc2_ ? decoded_pixels() : std::span<const std::uint32_t> {};
         }
+        // Renderers own transient decoded storage. Never evict a span
+        // borrowed by another immutable draw or a software reader.
+        [[nodiscard]] std::span<const std::uint32_t> upload_pixels(
+            std::vector<std::uint32_t>& scratch) const;
+        [[nodiscard]] std::size_t pixel_count() const
+        {
+            if (immutable_)
+                return immutable_->size();
+            return etc2_ ? static_cast<std::size_t>(width) * height : argb_ ? argb_->size() : 0;
+        }
+        void set_etc2(std::vector<std::byte> bytes);
         [[nodiscard]] std::uint32_t base_format() const;
+        void drop_pixel_cache()
+        {
+            immutable_.reset();
+            argb_.reset();
+            argb_generation = 0;
+        }
         void set_pixels(std::vector<std::uint32_t> pixels)
         {
             immutable_.reset();
+            etc2_.reset();
             texels.reset();
             argb_ = pixels.empty() ? nullptr
                 : std::make_shared<std::vector<std::uint32_t>>(std::move(pixels));
@@ -66,10 +85,12 @@ public:
         {
             texels.reset();
             argb_.reset();
+            etc2_.reset();
             immutable_ = std::move(pixels);
         }
         void assign_pixels(std::span<const std::uint32_t> pixels)
         {
+            etc2_.reset();
             texels.reset();
             if (immutable_) {
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(pixels.begin(), pixels.end());
@@ -86,7 +107,13 @@ public:
             if (immutable_) {
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(*immutable_);
                 immutable_.reset();
-            } else if (!argb_)
+            }
+            if (etc2_) {
+                const auto decoded = decoded_pixels();
+                argb_ = std::make_shared<std::vector<std::uint32_t>>(decoded.begin(), decoded.end());
+                etc2_.reset();
+            }
+            if (!argb_)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>();
             else if (argb_.use_count() != 1)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>(*argb_);
@@ -118,6 +145,9 @@ public:
         // separates shared storage; snapshots never copy the image payload.
         std::shared_ptr<std::vector<std::uint32_t>> argb_;
         std::shared_ptr<const std::vector<std::uint32_t>> immutable_;
+        struct Etc2;
+        std::shared_ptr<Etc2> etc2_;
+        [[nodiscard]] std::span<const std::uint32_t> decoded_pixels() const;
     };
     struct Sampler {
         bool operator==(const Sampler&) const = default;
@@ -277,11 +307,29 @@ public:
 
 private:
     friend class GlesPreparedTextures;
+    friend class GlesFrameDraw;
+    struct TextureCache {
+        std::uint64_t generation {};
+        std::size_t count {}, bytes {};
+        std::array<std::uint32_t, 8> names {};
+        std::shared_ptr<const GlesResourceStore> snapshot;
+    };
+    mutable TextureCache texture_cache_;
+    std::uint64_t texture_generation_ {};
+    void invalidate_textures()
+    {
+        ++texture_generation_;
+        texture_cache_.snapshot.reset();
+    }
     [[nodiscard]] std::uint64_t allocate_texture_revision();
 
     std::map<std::uint32_t, Sampler> samplers_;
     std::uint32_t next_sampler_ { 1 };
-    std::map<std::uint32_t, Texture> textures_;
+    std::map<std::uint32_t, std::shared_ptr<Texture>> textures_;
+    // Four binding banks, deduplicated by object name. Only a readback
+    // completing into a frozen image needs a private mutable copy.
+    std::array<std::shared_ptr<const Texture>, 4 * gles_abi::programmable_texture_unit_count> frozen_ {};
+    std::size_t frozen_count_ {};
     // Mapping tokens are local to the owning task's VM.
     AddressSpace* mapping_memory_ { };
     std::map<std::uint32_t, Buffer> buffers_;

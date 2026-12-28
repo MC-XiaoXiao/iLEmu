@@ -31,7 +31,7 @@ enum class CallResult {
 };
 
 [[nodiscard]] CallResult dispatch(AddressSpace& memory, DarwinVersion version,
-    std::uint32_t operation, std::uint32_t argument);
+    std::uint32_t operation, std::uint32_t argument, bool lane = false);
 
 inline constexpr std::uint32_t check_operation = 2U;
 inline constexpr std::size_t ios7_daemon_profile_size = 1482;

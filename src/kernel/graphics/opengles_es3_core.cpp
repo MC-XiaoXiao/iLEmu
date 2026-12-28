@@ -91,7 +91,7 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
                          std::initializer_list<const char*> symbols,
                          UserlandHleRegistry::Handler handler) {
         for (const auto* symbol : symbols)
-            registry.register_function("/OpenGLES.framework/OpenGLES", symbol,
+            registry.register_state_function("/OpenGLES.framework/OpenGLES", symbol,
                 [this, handler](UserlandHleCall& call) {
                     if (!current_context(call)) {
                         if (call.symbol().starts_with("_glMapBufferRange") ||
@@ -104,7 +104,8 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
                     } catch (const std::bad_alloc&) {
                         set_gl_error(call, gl::out_of_memory);
                     }
-                });
+                }, std::string_view { symbol } == "_glBindBufferBase" ?
+                    UserlandHleRegistry::StateAbi::ContextFirst : UserlandHleRegistry::StateAbi::None);
     };
     add({ "_glUnmapBuffer", "_glUnmapBufferOES" },
         [this](UserlandHleCall& call) {
@@ -481,10 +482,7 @@ bool OpenGlesHle::es3_framebuffer_access(std::string_view symbol)
 {
     return symbol == "_glBlitFramebuffer" || symbol == "_glClearBufferiv" ||
            symbol == "_glClearBufferuiv" || symbol == "_glClearBufferfv" ||
-           symbol == "_glClearBufferfi" ||
-           symbol == "_glInvalidateFramebuffer" ||
-           symbol == "_glInvalidateSubFramebuffer" ||
-           symbol == "_glDiscardFramebufferEXT";
+           symbol == "_glClearBufferfi";
 }
 
 void OpenGlesHle::record_stencil_clear(StencilBufferState& stencil,

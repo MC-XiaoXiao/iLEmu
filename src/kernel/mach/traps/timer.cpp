@@ -46,6 +46,7 @@ std::uint32_t mach_timer::create_locked(
         mach_support::remove_port_object_locked(state, object);
         return ipc::null_name;
     }
+    state.note_kernel_event_transition();
     output.write("[timer] create pid=" + std::to_string(pid) +
                  " name=" + std::to_string(*name) +
                  " object=" + std::to_string(object) + "\n");

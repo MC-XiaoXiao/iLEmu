@@ -8,6 +8,7 @@
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 namespace ilemu {
 namespace {
@@ -128,39 +129,80 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     std::shared_ptr<void> display_owner,
     std::shared_ptr<GlesProgramTarget> input)
     : display_ { display }
-    , input_ { std::move(input) }
 {
-    auto& native = static_cast<AndroidProgramTarget&>(*input_);
-    image_ = std::static_pointer_cast<Image>(native.retained_import());
-    if (!image_ || !image_->matches(display_, display_owner))
-        image_ = std::make_shared<Image>(
-            display_, std::move(display_owner), native.buffer());
+    reacquire(std::move(display_owner), std::move(input));
+}
+
+bool EglAndroidProgramTarget::reacquire(std::shared_ptr<void> display_owner,
+    std::shared_ptr<GlesProgramTarget> input)
+{
+    std::shared_ptr<void> owner;
+    const auto image = import_image(display_, std::move(display_owner),
+        static_cast<AndroidProgramTarget&>(*input), owner);
+    const bool changed = image_.lock() != owner;
+    if (changed) {
+        image_.reset();
+        if (!bind_image(image))
+            throw std::runtime_error { "bind shader input image" };
+        image_ = owner;
+    }
+    input_ = std::move(input);
+    return changed;
+}
+
+EGLImageKHR EglAndroidProgramTarget::import_image(EGLDisplay display,
+    std::shared_ptr<void> display_owner, AndroidProgramTarget& native,
+    std::shared_ptr<void>& owner)
+{
+    auto image = std::static_pointer_cast<Image>(native.retained_import());
+    if (!image || !image->matches(display, display_owner)) {
+        image = std::make_shared<Image>(display, std::move(display_owner), native.buffer());
+        native.retain_import(image);
+    }
     ProgramTargetFence fence { native.take_ready_fd() };
-    if (fence.get() >= 0 && !queue_wait(display_, fence))
+    if (fence.get() >= 0 && !queue_wait(display, fence))
         throw std::runtime_error { "queue shader input GPU wait" };
-    procs().image_target_2d(GL_TEXTURE_2D, image_->get());
-    if (glGetError() != GL_NO_ERROR)
-        throw std::runtime_error { "bind shader input image" };
-    native.retain_import(image_);
+    owner = image;
+    return image->get();
+}
+
+bool EglAndroidProgramTarget::bind_image(EGLImageKHR image)
+{
+    procs().image_target_2d(GL_TEXTURE_2D, image);
+    return glGetError() == GL_NO_ERROR;
 }
 
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 
-bool EglAndroidProgramTarget::publish(DisplayFrame& frame,
-    std::span<const std::shared_ptr<AndroidProgramTarget>> samples)
+void EglAndroidProgramTarget::retire_samples(EGLDisplay display, Samples& samples)
+{
+    if (samples.empty())
+        return;
+    ProgramTargetFence fence { export_fence(display) };
+    if (fence.get() >= 0) {
+        auto completion = std::make_shared<ProgramTargetFence>(fence.get());
+        static_cast<void>(fence.take());
+        samples.retire(completion);
+    } else {
+        // Only a broken fence export needs a blocking retirement.
+        glFinish();
+        samples = {};
+    }
+}
+
+bool EglAndroidProgramTarget::publish(DisplayFrame& frame, Samples& samples)
 {
     ProgramTargetFence fence { export_fence(display_) };
     if (fence.get() < 0)
         return false;
     // This fence follows every earlier sample in the same EGL context.
-    // Leave those allocations ineligible if duplication fails.
+    // Retain all strong references for the next fence if duplication fails.
     if (!samples.empty()) {
         ProgramTargetFence copy { dup(fence.get()) };
         if (copy.get() >= 0) {
             auto completion = std::make_shared<ProgramTargetFence>(copy.get());
             static_cast<void>(copy.take());
-            for (const auto& sample : samples)
-                sample->sampled_until(completion);
+            samples.retire(completion);
         }
     }
     auto& target = static_cast<AndroidProgramTarget&>(*input_);
@@ -168,6 +210,7 @@ bool EglAndroidProgramTarget::publish(DisplayFrame& frame,
         return false;
     frame.pixels.clear();
     frame.host_surface = target.surface();
+    input_.reset();
     return true;
 }
 }

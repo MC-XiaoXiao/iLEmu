@@ -377,6 +377,12 @@ std::optional<std::uint64_t> HidEventSystemHle::next_sample_deadline() const
     return deadline;
 }
 
+bool HidEventSystemHle::has_pending_or_consumer(std::uint32_t process, std::size_t processor) const
+{
+    return state_ && (state_->hid_event_queue.has_pending_events() ||
+        (consumer_process_ == process && consumer_processor_ == processor));
+}
+
 bool HidEventSystemHle::pending_event_ready(
     std::uint32_t process, std::size_t processor, std::uint64_t now) const
 {

@@ -164,6 +164,11 @@ public:
             std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds { ns }) };
     }
 
+    [[nodiscard]] std::uint64_t guest_deadline() const noexcept
+    {
+        return poll_after_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool armed() const noexcept
     {
         const auto guest = poll_after_.load(std::memory_order_acquire);

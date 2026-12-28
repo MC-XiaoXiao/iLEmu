@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+// No stream fallback on these channels. The next request acknowledges the
+// previous reply. All copies below must be safe with guest TLS installed.
+static void async_reply(struct AsyncState *state, int error)
+{
+    IlemuA32AsyncChannel *frames = state->frames;
+    const uint32_t size = error ? 0 : sizeof(state->result) + state->count * sizeof(uint32_t);
+    const IlemuA32Header header = { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
+        error ? ILEMU_A32_RUN_AFTER_REPAIR : ILEMU_A32_RUN_GUARDED, size, (uint32_t)error };
+    __builtin_memcpy_inline(frames->reply_bytes, &header, sizeof(header));
+    if (!error) {
+        uint8_t *out = frames->reply_bytes + sizeof(header);
+        __builtin_memcpy_inline(out, &state->result, sizeof(state->result));
+        for (unsigned i = 0; i < state->count; ++i)
+            __builtin_memcpy_inline(out + sizeof(state->result) + i * 4, &state->dirty[i], 4);
+    }
+    __atomic_store_n(&frames->active, 0, __ATOMIC_RELEASE);
+    offer_frame(&frames->request);
+    if (!publish_reply_frame(&frames->reply, sizeof(header) + size))
+        finish(1);
+}
+
+static bool next_async_run(struct Carrier *carrier)
+{
+    struct AsyncState *state = carrier->async;
+    IlemuA32AsyncChannel *frames = state->frames;
+    if (carrier->result)
+        async_reply(state, 0);
+    for (;;) {
+        while (frame_state(&frames->request) <= ILEMU_A32_WAITING) {
+            if (frame_state(&frames->request) == ILEMU_A32_WAITING)
+                runner_syscall(__NR_futex, (uintptr_t)&frames->request.state, FUTEX_WAIT,
+                               ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
+            else
+                wait_for_request(&frames->request, &frames->reply);
+        }
+        const uint32_t length = take_frame(&frames->request);
+        IlemuA32Header header;
+        if (length < sizeof(header) + sizeof(state->request) || length > sizeof(frames->request_bytes))
+            finish(1);
+        __builtin_memcpy_inline(&header, frames->request_bytes, sizeof(header));
+        if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
+            header.status || header.payload_size != length - sizeof(header))
+            finish(1);
+        const uint8_t *input = frames->request_bytes + sizeof(header);
+        IlemuA32RunRepair repair = {0};
+        uint32_t bytes = 0;
+        if (header.opcode == ILEMU_A32_RUN_AFTER_REPAIR) {
+            __builtin_memcpy_inline(&repair, input, sizeof(repair));
+            input += sizeof(repair);
+            if (repair.run_opcode != ILEMU_A32_RUN_GUARDED ||
+                repair.operation < ILEMU_A32_REPAIR_MAP_ZERO || repair.operation > ILEMU_A32_REPAIR_MAP_RANGE)
+                finish(1);
+            if (repair.operation == ILEMU_A32_REPAIR_MAP_RANGE) {
+                uint32_t count;
+                __builtin_memcpy_inline(&count, input, sizeof(count));
+                input += sizeof(count);
+                if (count < 2 || count > ILEMU_A32_MAX_READ_AHEAD)
+                    finish(1);
+                bytes = count * ILEMU_A32_PAGE_SIZE;
+            } else if (repair.operation == ILEMU_A32_REPAIR_MAP_DATA)
+                bytes = ILEMU_A32_PAGE_SIZE;
+        } else if (header.opcode != ILEMU_A32_RUN_GUARDED)
+            finish(1);
+        if (input - frames->request_bytes + sizeof(state->request) + bytes != length)
+            finish(1);
+        __builtin_memcpy_inline(&state->request, input, sizeof(state->request));
+        if (!valid_run_state(&state->request))
+            finish(1);
+        state->generation = __atomic_load_n(&frames->run_gen, __ATOMIC_ACQUIRE);
+        state->count = 0;
+        __builtin_memset_inline(&state->result, 0, sizeof(state->result));
+        vm_op_lock();
+        const int error = repair.operation ?
+            repair_run_page(&repair, input + sizeof(state->request), bytes, true) : 0;
+        __builtin_memcpy_inline(&state->view, &kernel_views[__atomic_load_n(&kernel_view_idx,
+                                __ATOMIC_ACQUIRE)], sizeof(state->view));
+        vm_op_unlock();
+        if (error) {
+            async_reply(state, error);
+            continue;
+        }
+        carrier->request = &state->request;
+        carrier->result = &state->result;
+        apply_policy(carrier, state->request.reserved & 1);
+        enter_vm();
+        __atomic_store_n(&frames->active, state->generation, __ATOMIC_RELEASE);
+        state->result.concurrent_slots = __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_ACQUIRE);
+        return true;
+    }
+}
+
+static _Noreturn void async_worker_loop(struct Carrier *carrier, uint32_t *mailbox)
+{
+    IlemuA32AsyncChannel *frames = carrier->async->frames;
+    __atomic_store_n(&frames->carrier_tid, carrier->tid, __ATOMIC_RELEASE);
+    offer_frame(&frames->request);
+    publish_state(mailbox, PARKED);
+    next_async_run(carrier);
+    execute_thread(carrier);
+    finish(1);
+}

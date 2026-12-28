@@ -51,6 +51,7 @@ public:
         if (this != &other) {
             clear();
             regions_.swap(other.regions_);
+            mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
             purgable_regions_ = std::exchange(other.purgable_regions_, 0);
             other.invalidate_cache();
         }
@@ -103,8 +104,15 @@ public:
     }
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
+    [[nodiscard]] std::uint64_t mapped_bytes() const { return mapped_bytes_; }
     bool has_purgable_regions() const { return purgable_regions_ != 0; }
-    void clear() { regions_.clear(); purgable_regions_ = 0; invalidate_cache(); }
+    void clear()
+    {
+        regions_.clear();
+        purgable_regions_ = 0;
+        mapped_bytes_ = 0;
+        invalidate_cache();
+    }
 
 private:
     struct Region {
@@ -139,6 +147,7 @@ private:
         recent_regions_[recent_next_++ % recent_regions_.size()] = summary;
     }
 
+    std::uint64_t mapped_bytes_ {};
     std::map<Address, Region> regions_;
     std::size_t purgable_regions_ {};
     [[nodiscard]] const RegionSummary* cached_summary(Address address) const noexcept

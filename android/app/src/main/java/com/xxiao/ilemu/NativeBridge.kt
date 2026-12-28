@@ -39,15 +39,15 @@ internal object NativeBridge {
 
     // SDL sessions are exclusive. Keep dyld snapshots with their owner and
     // restore the application directory before another session can start.
-    private val appTemp = Os.getenv("TMPDIR")
+    private val appTemp = Os.getenv("ILEMU_SHARED_CACHE_DIR")
 
     fun useContainerCache(context: Context, directory: File) {
         check(directory.isDirectory || directory.mkdirs()) { context.getString(R.string.error_container_cache_dir_create) }
-        Os.setenv("TMPDIR", directory.absolutePath, true)
+        setNativeCacheDirectory(directory.absolutePath)
     }
 
     @Synchronized fun releaseActivity() {
-        if (session.value?.owner != null && appTemp != null) Os.setenv("TMPDIR", appTemp, true)
+        if (session.value?.owner != null && appTemp != null) setNativeCacheDirectory(appTemp)
         session.value = null
     }
 

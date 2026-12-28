@@ -442,6 +442,7 @@ std::optional<MethodResult> dispatch_connect_method_locked(
             // registration semantics.
             vsync.callback_sequence = vsync.sequence;
             vsync.swap_sequence = vsync.sequence;
+            state.publish_display_schedule_locked();
         }
         state.mark_foreground_transition_locked(
             vsync.enabled
@@ -478,13 +479,16 @@ std::optional<MethodResult> dispatch_connect_method_locked(
         state.iokit_display_connections[connection_object]
             .requested_power_state = requested_power_state;
         state.requested_display_power_state = requested_power_state;
-        if (state.arm64_display &&
+        const bool arm64_power_change = state.arm64_display &&
             selector == static_cast<std::uint32_t>(
-                            iokit_abi::MobileFramebufferSelector::RequestPowerChangeV2)) {
-            state.arm64_display->set_powered_on(requested_power_state != 0 &&
-                requested_power_state != std::numeric_limits<std::uint32_t>::max());
+                            iokit_abi::MobileFramebufferSelector::RequestPowerChangeV2);
+        const bool powered_on = requested_power_state != 0 &&
+            (!arm64_power_change || requested_power_state != std::numeric_limits<std::uint32_t>::max());
+        if (arm64_power_change) {
+            state.arm64_display->set_powered_on(powered_on);
             complete_arm64_swap_waits_locked(state);
         }
+        state.display_powered_on_atomic.store(powered_on, std::memory_order_release);
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -614,6 +618,7 @@ bool register_notification_port_locked(KernelSharedState& state,
         ++state.iokit_display_vsync_registration_generation;
     registration.wide_notification = wide_notification;
     state.iokit_display_vsync[connection_object] = registration;
+    state.publish_display_schedule_locked();
     return true;
 }
 
@@ -649,6 +654,8 @@ void remove_vsync_deadline_index_locked(
     }
     state.iokit_display_vsync_deadlines.erase(
         { *registration->second.next_deadline, connection_object });
+    state.publish_display_schedule_locked();
+    state.note_kernel_event_transition();
 }
 
 void index_vsync_deadline_locked(
@@ -661,6 +668,8 @@ void index_vsync_deadline_locked(
     }
     state.iokit_display_vsync_deadlines.emplace(
         *registration->second.next_deadline, connection_object);
+    state.publish_display_schedule_locked();
+    state.note_kernel_event_transition();
 }
 
 void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
@@ -760,6 +769,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
         }
         index_vsync_deadline_locked(state, connection_object);
     }
+    state.publish_display_schedule_locked();
     state.note_kernel_event_transition();
 }
 
@@ -779,7 +789,8 @@ void close_connection_locked(
     KernelSharedState& state, std::uint32_t connection_object)
 {
     const auto console_deadline = state.display_console.next_deadline();
-    state.display_console.close(connection_object, state.clock.now());
+    if (state.display_console.contains(connection_object))
+        state.display_console.close(connection_object, state.clock.now());
     if (console_deadline != state.display_console.next_deadline())
         state.note_kernel_event_transition();
     const auto registration = state.iokit_display_vsync.find(connection_object);
@@ -789,7 +800,8 @@ void close_connection_locked(
             registration->second.notification_port, connection_object,
             registration->second.registration_generation);
     }
-    state.iokit_display_vsync.erase(connection_object);
+    if (state.iokit_display_vsync.erase(connection_object))
+        state.publish_display_schedule_locked();
     state.iokit_display_connections.erase(connection_object);
     cancel_arm64_swap_waits_locked(state, connection_object);
     if (state.arm64_display) {

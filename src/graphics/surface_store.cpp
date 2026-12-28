@@ -400,6 +400,8 @@ public:
                 --object->second.store_references;
                 return;
             }
+            if (object->first == SurfaceStore::default_scanout_id)
+                registry_->default_scanout_producer_pid_ = 0;
             registry_->objects.erase(object);
         }
     }
@@ -439,6 +441,8 @@ void SurfaceStore::reset()
             if (object->second.store_references > 1) {
                 --object->second.store_references;
             } else {
+                if (object->first == SurfaceStore::default_scanout_id)
+                    registry->default_scanout_producer_pid_ = 0;
                 registry->objects.erase(object);
             }
         }
@@ -465,8 +469,10 @@ void SurfaceStore::inherit_state(const SurfaceStore& parent)
         for (const auto& [id, backing] : inherited) {
             static_cast<void>(backing);
             const auto object = inherited_registry->objects.find(id);
-            if (object != inherited_registry->objects.end())
+            if (object != inherited_registry->objects.end()) {
+                object->second.flush_shared = true;
                 ++object->second.store_references;
+            }
         }
     }
     {
@@ -572,7 +578,11 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         }
         object.sync_state = std::make_shared<SyncState>();
         object.store_references = 1;
+        object.flush_shared = !backing.provenance.non_global ||
+                              backing.provenance.client_memory;
         registry->objects.emplace(backing.id, std::move(object));
+        if (backing.id == default_scanout_id && !backing.provenance.non_global)
+            registry->default_scanout_producer_pid_ = backing.provenance.producer_process_id;
         if (registry->next_identifier <= backing.id)
             registry->next_identifier = backing.id + 1U;
         backings_.insert_or_assign(backing.id, std::move(backing));
@@ -627,15 +637,18 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
     object.pages = std::move(pages);
     object.sync_state = std::make_shared<SyncState>();
     object.store_references = 1;
+    object.flush_shared = true;
+    if (id == default_scanout_id && !object.metadata.provenance.non_global)
+        registry->default_scanout_producer_pid_ = object.metadata.provenance.producer_process_id;
     registry->objects.emplace(id, std::move(object));
     registry->publication_watermark = std::max(registry->publication_watermark, sequence);
     return lease;
 }
 
 std::optional<SurfaceStore::SharedPages> SurfaceStore::shared_pages(
-    std::uint32_t id) const
+    std::uint32_t id, Lookup lookup) const
 {
-    auto lease = acquire_transport_lease(id);
+    auto lease = acquire_transport_lease(id, nullptr, lookup);
     if (!lease)
         return std::nullopt;
     const auto registry = registry_;
@@ -1161,24 +1174,52 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
     return true;
 }
 
+// A local mapping is proof of creation, inheritance or authorized import.
+// GPU flush policy is independent of this numeric-ID access check.
+static bool can_lookup_surface(const SurfaceStore::Backing& metadata,
+    const std::map<std::uint32_t, SurfaceStore::Backing>& local,
+    SurfaceStore::Lookup lookup = SurfaceStore::Lookup::NumericId)
+{
+    return !metadata.provenance.non_global || local.contains(metadata.id) ||
+           lookup == SurfaceStore::Lookup::ResolvedMachPort;
+}
+
+bool SurfaceStore::process_private(std::uint32_t id) const
+{
+    std::scoped_lock lock { mutex_, registry_->mutex };
+    const auto it = registry_->objects.find(id);
+    return it != registry_->objects.end() && !it->second.flush_shared &&
+           backings_.contains(id);
+}
+
+void SurfaceStore::mark_externally_shared(std::uint32_t id)
+{
+    std::scoped_lock lock { mutex_, registry_->mutex };
+    const auto it = registry_->objects.find(id);
+    if (it != registry_->objects.end() && backings_.contains(id))
+        it->second.flush_shared = true;
+}
+
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
-    std::uint32_t id) const
+    std::uint32_t id, Lookup lookup) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_, lookup))
         return std::nullopt;
     return SharedMapping { found->second.metadata, found->second.mapping_size };
 }
 
 std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
-    std::uint32_t id, const HostSurface* expected) const
+    std::uint32_t id, const HostSurface* expected, Lookup lookup) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_, lookup))
         return { };
     auto& object = found->second;
     if (expected && object.host_surface.get() != expected)
@@ -1215,7 +1256,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(
 
 std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     const SharedMapping& expected, std::uint32_t mapping_address,
-    std::uint64_t* mapping_lease_token)
+    std::uint64_t* mapping_lease_token, Lookup lookup)
 {
     if (mapping_lease_token)
         *mapping_lease_token = 0;
@@ -1231,7 +1272,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     // An earlier FIFO command can retire a transport lease before the
     // readback runs. Keep the pins across the later mapping without waiting
     // under either SurfaceStore mutex.
-    const auto retained = shared_pages(id);
+    const auto retained = shared_pages(id, lookup);
     SurfaceCpuAccessSet surface_access;
     if (!retained || retained->mapping.metadata.provenance.publication_sequence !=
             expected.metadata.provenance.publication_sequence ||
@@ -1247,7 +1288,8 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
         return local->second;
     }
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_, lookup))
         return std::nullopt;
     const auto& object = found->second;
     if (object.metadata.provenance.publication_sequence !=
@@ -1302,6 +1344,8 @@ void SurfaceStore::release(std::uint32_t id)
         if (object->second.store_references > 1) {
             --object->second.store_references;
         } else {
+            if (object->first == SurfaceStore::default_scanout_id)
+                registry->default_scanout_producer_pid_ = 0;
             registry->objects.erase(object);
         }
     }
@@ -1318,18 +1362,21 @@ std::optional<SurfaceStore::Backing> SurfaceStore::find(std::uint32_t id) const
 std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ? nullptr
-                                            : found->second.host_surface;
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_))
+        return nullptr;
+    return found->second.host_surface;
 }
 
 SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    if (found == registry->objects.end())
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_))
         return { };
     const auto& object = found->second;
     if (!object.metadata.provenance.client_memory)
@@ -1356,10 +1403,12 @@ std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     std::uint32_t id) const
 {
     const auto registry = registry_;
-    std::lock_guard lock { registry->mutex };
+    std::scoped_lock lock { mutex_, registry->mutex };
     const auto found = registry->objects.find(id);
-    return found == registry->objects.end() ? nullptr
-                                            : found->second.sync_state;
+    if (found == registry->objects.end() ||
+        !can_lookup_surface(found->second.metadata, backings_))
+        return nullptr;
+    return found->second.sync_state;
 }
 
 void SurfaceStore::set_camera_preview(
@@ -1464,6 +1513,29 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_argb(
     return mapping.frame().pixels;
 }
 
+void SurfaceStore::SyncState::compact_snapshot()
+{
+    if (guest_pixel_snapshot.size() < 4096)
+        return;
+    const auto pixel = guest_pixel_snapshot.front();
+    if (guest_pixel_snapshot.back() != pixel ||
+        guest_pixel_snapshot[guest_pixel_snapshot.size() / 2] != pixel ||
+        !std::ranges::all_of(guest_pixel_snapshot, [pixel](auto value) { return value == pixel; }))
+        return;
+    uniform_count = guest_pixel_snapshot.size();
+    uniform_pixel = pixel;
+    std::vector<std::uint32_t>().swap(guest_pixel_snapshot);
+}
+
+std::vector<std::uint32_t>& SurfaceStore::SyncState::snapshot()
+{
+    if (uniform_count) {
+        guest_pixel_snapshot.assign(uniform_count, uniform_pixel);
+        uniform_count = 0;
+    }
+    return guest_pixel_snapshot;
+}
+
 SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     AddressSpace& memory, std::uint32_t id) const
 {
@@ -1499,7 +1571,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         return { };
     std::uint64_t gpu_generation = 0;
     if (surface) {
-        auto& baseline = sync->guest_pixel_snapshot;
+        auto& baseline = sync->snapshot();
         const auto guest_changed =
             baseline.size() != pixels->size() || baseline != *pixels;
         // Reading an unchanged guest allocation must not issue a new CPU-write
@@ -1546,7 +1618,8 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         // Committing a CPU write does not advance the GPU generation.
         gpu_generation = mapping->gpu_generation();
     } else {
-        sync->guest_pixel_snapshot = *pixels;
+        sync->snapshot() = *pixels;
+        sync->compact_snapshot();
     }
     if (generations)
         sync->shared_page_generations = std::move(generations->page_generations);
@@ -1932,7 +2005,7 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
     std::unique_lock sync_lock { sync_state->mutex };
     if (sync_state->guest_gpu_generation >= captured.gpu_generation)
         return true;
-    auto& baseline = sync_state->guest_pixel_snapshot;
+    auto& baseline = sync_state->snapshot();
     if (baseline.size() != pixel_count)
         return false;
     auto pixels = read_guest_argb(memory, *backing);
@@ -1988,6 +2061,7 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
         if (generation)
             sync_state->shared_page_generations = generation->page_generations;
     }
+    sync_state->compact_snapshot();
     sync_state->guest_gpu_generation = captured.gpu_generation;
     if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
@@ -2016,11 +2090,26 @@ bool SurfaceStore::synchronize_from_guest(
 SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     AddressSpace& memory, std::uint32_t id) const
 {
-    const auto backing = find(id);
+    std::optional<Backing> backing;
+    std::shared_ptr<HostSurface> surface;
+    std::shared_ptr<SyncState> sync_state;
+    {
+        std::scoped_lock lock { mutex_, registry_->mutex };
+        const auto local = backings_.find(id);
+        if (local == backings_.end())
+            return CpuImportResult::Failed;
+        backing = local->second;
+        const auto object = registry_->objects.find(id);
+        if (object != registry_->objects.end() &&
+            can_lookup_surface(object->second.metadata, backings_)) {
+            surface = object->second.host_surface;
+            sync_state = object->second.sync_state;
+        }
+    }
     if (!backing || (!surface_is_32bit(backing->pixel_format) &&
                         !surface_is_packed_555(backing->pixel_format)))
         return backing ? CpuImportResult::Completed : CpuImportResult::Failed;
-    if (const auto surface = host_surface(id)) {
+    if (surface) {
         const auto reader = surface->reader();
         if (reader && !reader->ready())
             return CpuImportResult::PendingGpu;
@@ -2029,7 +2118,6 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             return writer->ready() ? CpuImportResult::Failed
                                    : CpuImportResult::PendingGpu;
     }
-    const auto sync_state = shared_sync_state(id);
     if (!sync_state)
         return CpuImportResult::Failed;
     std::unique_lock sync_lock { sync_state->mutex };
@@ -2040,15 +2128,15 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             backing->base, backing->allocation_size)) {
         return CpuImportResult::Failed;
     }
-    const auto shared_changes =
+    auto shared_changes =
         memory.shared_write_generation_changes(backing->base,
             backing->allocation_size, sync_state->shared_page_generations);
     if (!shared_changes)
         return CpuImportResult::Failed;
-    auto written_ranges = shared_changes->ranges;
+    auto& written_ranges = shared_changes->ranges;
     normalize_written_ranges(written_ranges);
     if (written_ranges.empty()) {
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
 
@@ -2063,7 +2151,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         // A firmware publish can cover an unchanged surface. Compare its
         // actual packed pixels against the last guest image in place. The
         // GPU may have newer contents which must remain untouched.
-        const auto snapshot = std::as_bytes(std::span { sync_state->guest_pixel_snapshot });
+        const auto snapshot = std::as_bytes(std::span { sync_state->snapshot() });
         // Raw JIT publication marks every page, even on an unchanged unlock.
         // Keep the packed no-op shortcut for guest-owned frames so these
         // unlocks do not cause full uploads or advance the CPU generation.
@@ -2075,7 +2163,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             written_ranges.front().size >= snapshot.size() &&
             snapshot.size() <= std::numeric_limits<std::uint32_t>::max() - backing->base &&
             memory.matches_resident_bytes(backing->base, snapshot)) {
-            sync_state->shared_page_generations = shared_changes->page_generations;
+            sync_state->shared_page_generations = std::move(shared_changes->page_generations);
             return CpuImportResult::Completed;
         }
     }
@@ -2142,8 +2230,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     std::vector<ChangedRun> changed_runs;
     const auto expected_pixels =
         static_cast<std::size_t>(backing->width) * backing->height;
-    if (sync_state->guest_pixel_snapshot.size() != expected_pixels) {
-        const auto surface = host_surface(id);
+    if (sync_state->snapshot().size() != expected_pixels) {
         const auto pixels = read_guest_argb(memory, *backing);
         if (!pixels)
             return CpuImportResult::Failed;
@@ -2158,11 +2245,11 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->compact_snapshot();
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
     if (incremental_imports_) {
-        const auto surface = host_surface(id);
         if (!surface)
             return CpuImportResult::Failed;
         auto mapping = surface->try_map_current_cpu(true, PerfCpuMapReason::CoreSurface);
@@ -2221,7 +2308,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         } else if (mapping) {
             mapping->cancel_unmodified_write();
         }
-        sync_state->shared_page_generations = shared_changes->page_generations;
+        sync_state->shared_page_generations = std::move(shared_changes->page_generations);
         return CpuImportResult::Completed;
     }
     for (const auto& region : guest_regions) {
@@ -2269,7 +2356,6 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         }
     }
 
-    const auto surface = host_surface(id);
     if (!changed_runs.empty()) {
         if (!surface)
             return CpuImportResult::Failed;
@@ -2318,7 +2404,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
             sync_state->guest_pixel_snapshot.begin() +
                 static_cast<std::ptrdiff_t>(destination));
     }
-    sync_state->shared_page_generations = shared_changes->page_generations;
+    sync_state->shared_page_generations = std::move(shared_changes->page_generations);
     return CpuImportResult::Completed;
 }
 
@@ -3070,11 +3156,12 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
     std::lock_guard sync_lock { sync_state->mutex };
     if (incremental_imports_)
         sync_state->matching_cpu_generation = 0;
-    auto& snapshot = sync_state->guest_pixel_snapshot;
+    auto& snapshot = sync_state->snapshot();
     const bool packed =
         encode_pixels && surface_is_packed_555(backing.pixel_format);
     if (!packed && pixels.size() == pixel_count) {
         snapshot.assign(pixels.begin(), pixels.end());
+        sync_state->compact_snapshot();
         return true;
     }
     if (snapshot.size() != pixel_count) {

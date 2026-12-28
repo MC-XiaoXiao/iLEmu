@@ -107,7 +107,10 @@ std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
         GL_DEVICE_UUID_EXT, 0, device.uuid.data());
     functions().glGetUnsignedBytevEXT(
         GL_DRIVER_UUID_EXT, device.driver.data());
-    check("query program device UUID");
+    // Some ES2 drivers advertise FD import but reject the UUID queries.
+    // Without a verified device match only ordinary EGL draws are safe.
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
     return device;
 }
 EglFdProgramTarget::EglFdProgramTarget(
@@ -146,8 +149,21 @@ EglFdProgramTarget::EglFdProgramTarget(
 EglFdProgramTarget::~EglFdProgramTarget()
 {
     // Snapshot teardown may follow a failed consumer context restore.
-    if (eglGetCurrentContext() == context_)
-        functions().glDeleteMemoryObjectsEXT(1, &memory_);
+    if (eglGetCurrentContext() != context_)
+        return;
+    // Signal after the last sample before returning an allocation to the pool.
+    try {
+        const auto semaphore = import_semaphore(input_->begin_publication());
+        const GLenum layout = GL_LAYOUT_GENERAL_EXT;
+        functions().glSignalSemaphoreEXT(semaphore, 0, nullptr, 1, &texture_, &layout);
+        glFlush();
+        functions().glDeleteSemaphoresEXT(1, &semaphore);
+        if (glGetError() == GL_NO_ERROR)
+            input_->released();
+    } catch (...) {
+        // Leave the allocation unpooled on device loss.
+    }
+    functions().glDeleteMemoryObjectsEXT(1, &memory_);
 }
 std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
     const GlesRenderer& renderer, const HostSurface& surface)

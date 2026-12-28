@@ -354,6 +354,7 @@ bool AddressSpace::overlay_instructions(
     for (auto& [base, bytes] : prepared) {
         // mark_written_batch_locked passes exclude=true for this entire page.
         mark_written_locked(base, page_size);
+        atlas_pages_.erase(base);
         find_page_locked(base)->instructions = std::move(bytes);
         refresh_jit_page_locked(base);
     }

@@ -233,6 +233,11 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         }
     }
     auto preferred = decision.preferred_thread;
+    // IPC hints identify a provider task by its oldest runnable member.
+    // Honor the task's run queue so a low-QoS sibling cannot take the
+    // donated turn ahead of a boosted receiver.
+    if (decision.reason == GuestDispatchReason::IpcDependency && preferred)
+        preferred = scheduler.highest_priority_runnable_thread(preferred->process, yielded);
     const auto ordinary_dependency = preferred &&
         ((decision.reason == GuestDispatchReason::RealtimeDependency &&
              preferred->process != observation.realtime_process) ||

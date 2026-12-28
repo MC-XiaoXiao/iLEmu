@@ -33,6 +33,9 @@ public:
     [[nodiscard]] VkDevice device() const { return device_; }
     [[nodiscard]] std::uint64_t size() const { return size_; }
     [[nodiscard]] int export_fd() const;
+    std::shared_ptr<VulkanFdSemaphore> ready, written;
+    std::optional<std::uint32_t> initial_color;
+    bool released {};
     void encode(VkCommandBuffer command, VkImage canonical,
         std::uint32_t queue_family, bool inverted_vertical,
         bool publishing) const;

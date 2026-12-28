@@ -4,6 +4,7 @@
 #include "fd_program_target.hpp"
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <EGL/egl.h>
 #include <optional>
 namespace ilemu {
 class EglFdProgramTarget final : public EglProgramTarget {

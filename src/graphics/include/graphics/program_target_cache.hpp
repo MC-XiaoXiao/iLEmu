@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
+#include "graphics/gles_program_target.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -11,14 +13,14 @@ namespace ilemu {
 // A Vulkan command slot retains its allocation until its fence retires.
 // Sampled inputs additionally require a completed EGL read fence. A live
 // import or immutable sample reference always prevents reuse.
-template<class Allocation>
+template<class Allocation, std::uint64_t PixelBudget = 6ULL * 1024U * 1024U>
 class ProgramTargetPool {
     struct Entry {
         std::shared_ptr<Allocation> allocation;
         std::uint32_t width {}, height {};
         std::uint64_t stamp {};
     };
-    static constexpr std::uint64_t max_pooled_pixels = 6ULL * 1024U * 1024U;
+    static constexpr std::uint64_t max_pooled_pixels = PixelBudget;
     std::array<Entry, 16> entries_ {};
     std::uint64_t clock_ {};
     std::uint64_t total_pixels_ {};
@@ -37,7 +39,7 @@ public:
         std::uint32_t width, std::uint32_t height)
     {
         const auto pixels = std::uint64_t(width) * height;
-        if (!allocation || !pixels || pixels > 1024U * 1024U)
+        if (!allocation || !pixels || pixels > max_pooled_pixels)
             return;
         for (auto& item : entries_) {
             if (item.allocation == allocation) {
@@ -101,6 +103,7 @@ public:
 struct ProgramSample {
     std::shared_ptr<class GlesProgramTarget> image;
     std::uint64_t cpu {}, gpu {};
+    bool inverted_vertical { true };
     bool current(const class HostSurface* surface, std::uint64_t cpu_now,
         std::uint64_t gpu_now) const;
 };
@@ -118,19 +121,25 @@ class ProgramSampleCache {
 public:
     std::shared_ptr<class GlesProgramTarget> find(
         const class HostSurface* surface, std::uint64_t cpu_now,
-        std::uint64_t gpu_now)
+        std::uint64_t gpu_now, bool* inverted = nullptr)
     {
         for (auto& slot : slots_) {
             if (slot.sample.current(surface, cpu_now, gpu_now)) {
                 slot.stamp = ++clock_;
+                if (inverted)
+                    *inverted = slot.sample.inverted_vertical;
                 return slot.sample.image;
             }
+            // Drop obsolete ownership before the replacement capture tries
+            // to take its allocation. Pending draws still hold their own refs.
+            if (slot.sample.image && slot.sample.image->surface().get() == surface)
+                slot = {};
         }
         return {};
     }
 
     void put(std::shared_ptr<class GlesProgramTarget> image,
-        std::uint64_t cpu_now, std::uint64_t gpu_now);
+        std::uint64_t cpu_now, std::uint64_t gpu_now, bool inverted = true);
 
     void erase(const class HostSurface* surface);
 

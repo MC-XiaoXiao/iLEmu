@@ -256,7 +256,12 @@ int main(int argc, char** argv)
         const auto first = runner.run(caller, 100, publish, nullptr, &batch);
         assert(first.result.exception_pc == base + 12 && first.result.state.regs[0] == 42);
         assert(batch.completed == 1 && first.dirty_count == 1 && first.inline_pages.size() == 1);
-        assert(runner.inline_capacity_ == 1 && first.inline_pages.data() == runner.inline_pages_.get());
+        if (runner.exchange_active_ && runner.reply_futex_) {
+            assert(&first.result != &runner.stream_result_);
+            assert(first.inline_pages.data() != runner.inline_pages_.get());
+        } else if (&first.result == &runner.stream_result_) {
+            assert(first.inline_pages.data() == runner.inline_pages_.get());
+        }
         assert(first.inline_pages[0].bytes[0] == std::byte{0xab});
         RegisterCallBatch calls;
         calls.entries[2] = { base + 4, svc };
@@ -371,8 +376,16 @@ int main(int argc, char** argv)
     const unsigned loop = 0xeafffffe;
     std::memcpy(code.data(), &loop, sizeof(loop));
     runner.push(base, code);
-    for (unsigned i = 0; i < 10; ++i)
-        assert(runner.run(state, 1).result.reason == ILEMU_A32_TIMEOUT);
+    bool parked = false;
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto timeout = runner.run(state, 1);
+        assert(timeout.result.reason == ILEMU_A32_TIMEOUT);
+        if (runner.exchange_active_ && runner.reply_futex_) {
+            assert(&timeout.result != &runner.stream_result_);
+            parked |= runner.last_reply_parked_;
+        }
+    }
+    assert(!runner.exchange_active_ || !runner.reply_futex_ || parked);
     std::puts("PASS ten 1-ms watchdog stops");
     std::memcpy(code.data(), &svc, sizeof(svc));
     runner.push(base, code);

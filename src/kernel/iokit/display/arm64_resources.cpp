@@ -269,7 +269,9 @@ std::shared_ptr<SurfaceTransportLease> Arm64DisplayResources::export_surface(
 {
     if (!may_access_surface(pid, id))
         return { };
-    auto lease = surfaces_.acquire_transport_lease(id);
+    // LP64 keeps process-local rights in clients_, separate from the shared
+    // store. Only use a privileged lookup after resolving a client or port.
+    auto lease = surfaces_.acquire_transport_lease(id, nullptr, SurfaceStore::Lookup::ResolvedMachPort);
     if (!lease)
         return { };
     auto state = surface_states_.at(id).lock();
@@ -287,7 +289,7 @@ Arm64DisplayResources::retain_surface_pages(
     auto retained = export_surface(pid, id);
     if (!retained)
         return std::nullopt;
-    auto pages = surfaces_.shared_pages(id);
+    auto pages = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
     if (pages)
         pages->lease = std::move(retained);
     return pages;
@@ -306,7 +308,7 @@ bool Arm64DisplayResources::uses_tiled_gpu_view(
 bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
     std::uint32_t pid, std::uint32_t id, std::span<const std::uint32_t> pixels)
 {
-    const auto surface = surfaces_.shared_pages(id);
+    const auto surface = retain_surface_pages(pid, id);
     if (!surface)
         return false;
     SurfaceCpuAccessSet access;
@@ -452,6 +454,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
 
     surface.id = surfaces_.allocate_identifier();
     surface.provenance.producer_process_id = client.first;
+    surface.provenance.non_global = !spec->globally_visible;
     auto pages = memory.share_pages(*address, mapped_size);
     auto lease = pages ? surfaces_.publish_shared_pages(surface, spec->data_offset,
                              std::move(*pages), SurfaceStore::SharedPageOwnership::NewlyAllocated)
@@ -522,16 +525,17 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
 
         backing.id = surfaces_.allocate_identifier();
         backing.provenance.producer_process_id = client.first;
+        backing.provenance.non_global = true;
         auto lease = surfaces_.publish_shared_pages(backing, data_offset, std::move(*pages));
         if (lease) {
-            auto metadata = client_metadata(backing, *alias, data_offset, 0, true);
+            auto reply = client_metadata(backing, *alias, data_offset, 0, true);
             const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
             auto state = std::make_shared<SurfaceState>(false,
                 whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages);
             surface_states_.emplace(backing.id, state);
             clients_[client].emplace(backing.id, Mapping { *alias, mapping_size, 1,
                 std::move(lease), std::move(state) });
-            return metadata;
+            return reply;
         }
     } catch (const std::bad_alloc&) {
         surface_states_.erase(backing.id);
@@ -549,7 +553,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
 {
     if (!transferred && !may_access_surface(client.first, id))
         return status(abi::not_found);
-    const auto surface = surfaces_.shared_pages(id);
+    const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
     if (!surface)
         return status(abi::not_found);
     SurfaceCpuAccessSet access;
@@ -589,10 +593,10 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
         AddressSpace64::user_page_size, attributes, std::nullopt, false);
     if (!address)
         return status(abi::no_memory);
-    auto metadata = result(*address);
+    auto reply = result(*address);
     mappings.emplace(id, Mapping { *address, mapping.mapping_size, 1,
                              surface->lease, std::move(state) });
-    return metadata;
+    return reply;
 }
 
 bool Arm64DisplayResources::may_access_surface(
@@ -689,7 +693,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         if (mapping == owner->second.end())
             return status(abi::not_found);
         if (--mapping->second.references == 0) {
-            const auto surface = surfaces_.shared_pages(id);
+            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
             SurfaceCpuAccessSet access;
             if (surface)
                 static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));
@@ -713,7 +717,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         const auto mapping = owner->second.find(id);
         if (mapping == owner->second.end())
             return status(abi::not_found);
-        const auto surface = surfaces_.shared_pages(id);
+        const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
         if (!surface)
             return status(abi::not_found);
         SurfaceCpuAccessSet access;
@@ -740,7 +744,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         const auto id = static_cast<std::uint32_t>(scalars.front());
         if (owner == clients_.end() || !owner->second.contains(id))
             return status(abi::not_found);
-        const auto surface = surfaces_.shared_mapping(id);
+        const auto surface = surfaces_.shared_mapping(id, SurfaceStore::Lookup::ResolvedMachPort);
         if (!surface)
             return status(abi::not_found);
         if (!surface_is_32bit(surface->metadata.pixel_format))
@@ -781,7 +785,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         const auto mapping = owner->second.find(id);
         if (mapping == owner->second.end())
             return status(abi::not_found);
-        const auto surface = surfaces_.shared_pages(id);
+        const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
         SurfaceCpuAccessSet access;
         if (surface && !SurfaceStore::pin_shared_argb_access(*surface, access))
             return status(abi::ipc_error);
@@ -1020,7 +1024,7 @@ void Arm64DisplayResources::close_surface_client(
     const Client client { pid, connection };
     if (const auto mappings = clients_.find(client); mappings != clients_.end()) {
         for (const auto& [id, mapping] : mappings->second) {
-            const auto surface = surfaces_.shared_pages(id);
+            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
             SurfaceCpuAccessSet access;
             if (surface)
                 static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));

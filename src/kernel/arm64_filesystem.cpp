@@ -92,7 +92,7 @@ namespace {
     std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
         KernelSharedState& state, std::string_view path)
     {
-        const std::scoped_lock lock { state.mach_mutex };
+        const std::scoped_lock lock { state.filesystem_mutex };
         const KernelSharedState::MountEntry* selected = nullptr;
         for (const auto& mount : state.mounts) {
             if (on_mount(path, mount.path) &&
@@ -130,7 +130,7 @@ namespace {
     hfs::VolumeMetadata active_volume(const hfs::VolumeLayout& layout,
         const KernelSharedState::MountEntry& mount)
     {
-        auto volume = layout.for_guest_path(mount.path);
+        auto volume = layout.volume_for_path(mount.path);
         volume.mount_flags = mount.flags | (volume.mount_flags & mount_quota);
         volume.mounted_device = mount.source;
         return volume;
@@ -519,7 +519,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
     if (number == 347) { // getfsstat64
         std::vector<KernelSharedState::MountEntry> mounts;
         {
-            const std::scoped_lock lock { shared_state_->mach_mutex };
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
             if (args[0] == 0)
                 return { .first = shared_state_->mounts.size() };
             mounts = shared_state_->mounts;
@@ -661,7 +661,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
                            (target == "/" ? mount_root : 0U);
     const auto update = (flags & mount_update) != 0 || target == "/";
     {
-        const std::scoped_lock lock { shared_state_->mach_mutex };
+        std::unique_lock mount_lock { shared_state_->filesystem_mutex };
         auto& mounts = shared_state_->mounts;
         const auto current = std::ranges::find(
             mounts, target, &KernelSharedState::MountEntry::path);
@@ -682,6 +682,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
             current->flags = new_flags;
             event = filesystem_note_update;
         }
+        mount_lock.unlock();
+        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (const auto& notes = shared_state_->kevent_notifications)
             notes->post_filesystem(event);
         shared_state_->note_io_event_transition();
@@ -714,7 +716,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
     const auto flags = static_cast<std::uint32_t>(args[1]);
     std::string source;
     {
-        const std::scoped_lock lock { shared_state_->mach_mutex };
+        std::unique_lock mount_lock { shared_state_->filesystem_mutex };
         auto& mounts = shared_state_->mounts;
         const auto current = std::ranges::find(
             mounts, target, &KernelSharedState::MountEntry::path);
@@ -734,6 +736,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
         }
         source = std::move(current->source);
         mounts.erase(current);
+        mount_lock.unlock();
+        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (const auto& notes = shared_state_->kevent_notifications)
             notes->post_filesystem(darwin::kqueue::filesystem_note_unmount);
         shared_state_->note_io_event_transition();

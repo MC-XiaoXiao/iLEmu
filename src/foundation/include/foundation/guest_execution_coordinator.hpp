@@ -6,6 +6,7 @@
 // execution lanes.
 
 #pragma once
+#include <atomic>
 
 #include <chrono>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "foundation/cpu.hpp"
 #include "execution/cooperation.hpp"
@@ -103,6 +105,21 @@ public:
     // thread submits/collects. A serial window may own immediate Guest kernel
     // dispatch; concurrent windows defer dispatch until every lane completes.
     void submit(GuestExecutionRequest& request);
+    // Single control owner. Request storage must remain stable through collection.
+    void submit_async(std::size_t channel, GuestExecutionRequest& request);
+    // Caller owns an independent VM. No worker slot or processor is borrowed.
+    void execute_direct_on_control_owner(GuestExecutionRequest& request,
+        const std::function<void()>& service_host = {});
+    [[nodiscard]] bool has_completed_async() const noexcept
+    {
+        return completed_count_.load(std::memory_order_acquire) != 0;
+    }
+    void try_collect_completed(std::vector<std::size_t>& completed);
+    void interrupt_channel(std::size_t channel);
+    void wait_any(std::chrono::steady_clock::time_point deadline,
+        std::vector<std::size_t>& completed_channels);
+    void wait_channel(std::size_t channel);
+    void drain_all(std::vector<std::size_t>& completed_channels);
     // Sample before serial readiness polling; do not rebase at submission or
     // worker entry, since a completion in that gap must still interrupt CPU.
     void poll_host_completions();
@@ -130,9 +147,11 @@ public:
 
 private:
     static void execute_bound(GuestExecutionRequest& request, std::uint64_t* processor_owner) noexcept;
+    void submit_locked(std::size_t index, GuestExecutionRequest& request, bool async);
+    void collect_locked(std::vector<std::size_t>& completed);
     void publish_locked(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
-        std::uint64_t commit_generation = 0, bool control_owner = false);
+        std::uint64_t commit_generation = 0, bool control_owner = false, bool async = false);
     void run_window(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host, bool use_control_lane);
     void execute_on_channel(GuestExecutionRequest& request);
@@ -141,6 +160,7 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::atomic<std::size_t> completed_count_ { 0 };
     execution::GuestCooperationSignal host_completions_;
     std::uint64_t polled_completion_generation_ { };
     bool host_completion_pending_ { };

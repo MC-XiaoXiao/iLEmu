@@ -124,7 +124,19 @@ public:
         DarwinPsynchThread thread, bool retiring = false);
     [[nodiscard]] MutexQosUpdates clear_process(std::uint32_t process_id);
 
+    // Check and commit the prepost under one queue lock.
+    [[nodiscard]] std::optional<std::uint32_t> try_uncontended_wake(
+        std::uint32_t process_id, std::uint32_t number, std::uint32_t address,
+        std::uint32_t low, std::uint32_t high, std::uint32_t sequence, std::uint32_t flags);
+
 private:
+    [[nodiscard]] WakeOutcome signal_condition_locked(std::uint32_t process_id,
+        DarwinPsynchObject object, std::uint64_t lock_and_signal_generation,
+        std::uint32_t unlock_generation, std::uint32_t flags,
+        std::optional<DarwinPsynchThread> target);
+    [[nodiscard]] WakeOutcome unlock_rwlock_locked(std::uint32_t process_id,
+        DarwinPsynchObject object, std::uint32_t lock_generation,
+        std::uint32_t unlock_generation, std::uint32_t sequence_word, std::uint32_t flags);
     enum class QueueFamily : std::uint8_t { Mutex, Condition, RwLock };
 
     struct QueueKey {

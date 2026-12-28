@@ -64,6 +64,7 @@ void SceneCoordinator::activate_client_scene(std::uint32_t client_process_id)
         }
     }
     found->second.state = ClientSceneState::Active;
+    active_client_pid_ = client_process_id;
 }
 
 void SceneCoordinator::suspend_client_scene(std::uint32_t client_process_id)
@@ -72,6 +73,8 @@ void SceneCoordinator::suspend_client_scene(std::uint32_t client_process_id)
     const auto found = client_scenes_.find(client_process_id);
     if (found != client_scenes_.end())
         found->second.state = ClientSceneState::Suspended;
+    if (active_client_pid_ == client_process_id)
+        active_client_pid_ = 0;
 }
 
 void SceneCoordinator::begin_client_scene_exit(std::uint32_t client_process_id)
@@ -80,16 +83,15 @@ void SceneCoordinator::begin_client_scene_exit(std::uint32_t client_process_id)
     const auto found = client_scenes_.find(client_process_id);
     if (found != client_scenes_.end()) {
         found->second.state = ClientSceneState::Exiting;
+        if (active_client_pid_ == client_process_id)
+            active_client_pid_ = 0;
     }
 }
 
 bool SceneCoordinator::client_scene_active(
     std::uint32_t client_process_id) const
 {
-    std::lock_guard lock { mutex_ };
-    const auto found = client_scenes_.find(client_process_id);
-    return found != client_scenes_.end() &&
-           found->second.state == ClientSceneState::Active;
+    return client_process_id && active_client_pid() == client_process_id;
 }
 
 bool SceneCoordinator::client_scene_presentable(
@@ -143,6 +145,8 @@ void SceneCoordinator::retire_process(std::uint32_t process_id)
         return;
     std::lock_guard lock { mutex_ };
     client_scenes_.erase(process_id);
+    if (active_client_pid_ == process_id)
+        active_client_pid_ = 0;
 }
 
 } // namespace ilemu

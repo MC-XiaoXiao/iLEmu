@@ -272,18 +272,15 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread(
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
     for (const auto process : processes) {
-        const auto process_iterator = process_threads_.find(process);
-        if (process_iterator == process_threads_.end())
+        if (!process_runnable_count(process))
             continue;
-        for (const auto thread : process_iterator->second) {
-            if (excluded && thread == *excluded)
+        // The per-task priority list contains only queued records.
+        for (auto* item = task_orders_.at(process).first; item; item = item->rank.next) {
+            if (excluded == item->id)
                 continue;
-            const auto iterator = threads_.find(thread);
-            if (iterator == threads_.end() || !iterator->second.queued)
-                continue;
-            if (!oldest || iterator->second.runnable_enqueue_sequence < oldest_enqueue_sequence) {
-                oldest = thread;
-                oldest_enqueue_sequence = iterator->second.runnable_enqueue_sequence;
+            if (!oldest || item->runnable_enqueue_sequence < oldest_enqueue_sequence) {
+                oldest = item->id;
+                oldest_enqueue_sequence = item->runnable_enqueue_sequence;
             }
         }
     }

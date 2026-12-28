@@ -68,7 +68,7 @@ namespace {
 } // namespace
 
 CallResult dispatch(AddressSpace& memory, DarwinVersion version,
-    std::uint32_t operation, std::uint32_t argument)
+    std::uint32_t operation, std::uint32_t argument, bool lane)
 {
     const auto policy_update = operation == submit_policy_update;
     if (operation != check_operation && operation != initialize_named_profile &&
@@ -88,6 +88,12 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
         return CallResult::BadAddress;
     }
 
+    if (lane && (!memory.private_anonymous_range(argument, request_size) ||
+            !memory.accessible(argument, request_size, MemoryPermission::Read)))
+        return CallResult::BadAddress;
+    const auto read_string = [&](std::uint32_t address, std::size_t limit) {
+        return lane ? memory.read_resident_c_string(address, limit) : memory.read_c_string(address, limit);
+    };
     std::array<std::uint64_t, request_word_count> request { };
     for (std::size_t index = 0; index < slot_count; ++index) {
         const auto address = argument + static_cast<std::uint32_t>(index) * slot_size;
@@ -121,7 +127,7 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     if (operation == initialize_named_profile) {
         if (request[0] == 0U || request[0] > UINT32_MAX)
             return CallResult::BadAddress;
-        const auto name = memory.read_c_string(
+        const auto name = read_string(
             static_cast<std::uint32_t>(request[0]), maximum_path_size);
         if (!name)
             return CallResult::BadAddress;
@@ -147,7 +153,7 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
                 static_cast<std::size_t>(payload_size), MemoryPermission::Read) ||
             identifier_address == 0U)
             return CallResult::BadAddress;
-        const auto identifier = memory.read_c_string(
+        const auto identifier = read_string(
             identifier_address, maximum_path_size);
         if (!identifier)
             return CallResult::BadAddress;
@@ -165,10 +171,10 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     const auto operation_name_address = static_cast<std::uint32_t>(request[2]);
     const auto filter_kind = request[3];
     const auto filter_address = static_cast<std::uint32_t>(request[4]);
-    if (!memory.read_c_string(operation_name_address, maximum_operation_size))
+    if (!read_string(operation_name_address, maximum_operation_size))
         return CallResult::BadAddress;
     if (filter_kind == path_filter &&
-        !memory.read_c_string(filter_address, maximum_path_size)) {
+        !read_string(filter_address, maximum_path_size)) {
         return CallResult::BadAddress;
     }
 
@@ -176,6 +182,9 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     // policy. A check therefore has no policy denial to report. Returning
     // ENOSYS here makes libsandbox treat that absence as a denied operation.
     constexpr std::array<std::uint32_t, 2> allowed { 0U, 0U };
+    if (lane && (!memory.private_anonymous_range(decision_address, sizeof(allowed)) ||
+            !memory.accessible(decision_address, sizeof(allowed), MemoryPermission::Write)))
+        return CallResult::BadAddress;
     if (!memory.copy_in(decision_address, std::as_bytes(std::span { allowed })))
         return CallResult::BadAddress;
     return CallResult::Success;

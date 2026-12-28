@@ -6,6 +6,7 @@
 // diagnostics.
 
 #pragma once
+#include <functional>
 
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +34,8 @@ public:
 
     void status() const;
     void processes(std::string_view filter) const;
-    void threads(std::string_view filter) const;
+    void threads(std::string_view filter,
+        const std::function<void(std::uint32_t)>& quiesce = {}) const;
     void stopped(std::uint32_t pid, std::size_t cpu,
         std::uint64_t consumed_ticks, const CpuRunResult& result) const;
 
