@@ -204,6 +204,7 @@ class IndependentCpuExecutor;
 class Cpu {
 public:
     using SvcHandler = std::function<void(Cpu&, std::uint32_t)>;
+    using ParallelSvcHandler = std::function<bool(Cpu&, std::uint32_t)>;
     using MemoryWriteHandler =
         std::function<void(Cpu&, std::uint32_t, std::size_t, std::uint64_t)>;
 
@@ -276,6 +277,8 @@ public:
     [[nodiscard]] CpuThreadState capture_thread_state() const;
     void restore_thread_state(CpuThreadState state);
     void set_svc_handler(SvcHandler handler);
+    // Called inside a deferred JIT lane. A miss must leave the guest untouched.
+    void set_parallel_svc_handler(ParallelSvcHandler handler);
     void set_svc_dispatch_mode(SvcDispatchMode mode);
     // Valid only inside the immediate SVC callback. Charge completions
     // before the next kernel entry, including on a fault or preemption.
@@ -323,6 +326,7 @@ private:
     struct SvcOffer;
     SvcOffer* svc_offer_ { };
     SvcHandler svc_handler_;
+    ParallelSvcHandler parallel_svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };
     std::optional<std::uint32_t> memory_write_watch_address_;

@@ -69,7 +69,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -917,10 +916,17 @@ namespace {
             if (control)
                 control->wake_event_wait();
         };
-        if (uses_host_sockets(options_.network))
-            HostSocketEvents::instance().set_wake(wake_frontend);
-        if (display_presenter_ || control_)
-            file_sync_.set_wake(wake_frontend);
+        // Initialize the shared publication before exposing it to the socket
+        // worker, even if this session has never submitted a file operation.
+        file_sync_.set_wake(wake_frontend);
+        if (uses_host_sockets(options_.network)) {
+            HostSocketEvents::instance().set_wake(
+                [wake_frontend, files = &file_sync_, interactive = !options_.ticks] {
+                    if (interactive)
+                        files->notify_host_activity();
+                    wake_frontend();
+                });
+        }
     }
 
     void Arm64Session::present_frame()
@@ -1135,8 +1141,14 @@ namespace {
         const bool graphics_wait = scheduler_.host_await_count() != 0;
         const auto file_epoch = file_sync_.generation();
         const auto now = std::chrono::steady_clock::now();
-        const bool probe = graphics_wait || file_sync_.pending();
+        const bool socket_wait = !options_.ticks && !control_open && !display_presenter_ &&
+            uses_host_sockets(options_.network);
+        // Sample the generation before probing so arrivals on either side
+        // of the readiness scan cannot be lost before the headless wait.
+        const bool probe = graphics_wait || file_sync_.pending() || socket_wait;
         if (probe) {
+            if (socket_wait && next_wait_poll_)
+                *next_wait_poll_ = now;
             wake_threads(now);
             if (scheduler_.runnable_count() || has_pending_task_wakes())
                 return true;
@@ -1203,7 +1215,7 @@ namespace {
                         control_quit_ = true;
                 }
                 set_gles_completion_wake({ });
-            } else if (file_wait) {
+            } else if (file_wait || socket_wait) {
                 if (graphics_wait) {
                     set_gles_completion_wake([files = &file_sync_] {
                         files->notify_host_activity();
@@ -1216,10 +1228,12 @@ namespace {
             } else if (graphics_wait) {
                 wait_gles_host_activity(graphics_epoch, duration);
             } else {
-                std::this_thread::sleep_for(duration);
+                file_sync_.wait(file_epoch, duration);
             }
         }
         const auto now_after_wait = std::chrono::steady_clock::now();
+        if (socket_wait && next_wait_poll_ && file_sync_.generation() != file_epoch)
+            *next_wait_poll_ = now_after_wait;
         if (!realtime_pacer_) {
             const auto elapsed =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(

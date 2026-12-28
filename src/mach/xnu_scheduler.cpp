@@ -18,6 +18,7 @@
 #include <cassert>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace ilemu {
 
@@ -873,10 +874,19 @@ XnuScheduler::ThreadRecord* XnuScheduler::reserved_record(const XnuScheduledSlic
 {
     const auto found = threads_.find(slice.thread);
     if (!slice.reservation_token || found == threads_.end() ||
-        found->second.execution_pending || found->second.execution_token != slice.reservation_token ||
-        found->second.info.state != XnuThreadState::Running)
+        found->second.execution_token != slice.reservation_token ||
+        (!found->second.execution_pending && found->second.info.state != XnuThreadState::Running))
         return nullptr;
     return &found->second;
+}
+
+bool XnuScheduler::publish_reserved_slice(const XnuScheduledSlice& slice)
+{
+    auto* record = reserved_record(slice);
+    if (!record || record->execution_pending)
+        return false;
+    record->execution_pending = true;
+    return true;
 }
 
 bool XnuScheduler::activate_reserved_slice(const XnuScheduledSlice& slice)
@@ -896,6 +906,17 @@ bool XnuScheduler::cancel_reserved_slice(const XnuScheduledSlice& slice)
     if (!record)
         return false;
     record->execution_token = 0;
+    record->execution_pending = false;
+    const bool wake = std::exchange(record->wake_pending, false);
+    // A peer may have suspended or resumed this reservation. Keep its hold
+    // or existing queue position, folding a latched wake into that state.
+    if (record->info.state != XnuThreadState::Running) {
+        if (wake)
+            make_runnable(slice.thread);
+        if (record->info.state == XnuThreadState::Waiting)
+            release_processor_context(*record);
+        return true;
+    }
     record->front_continuation = slice.front_continuation;
     transition_state(slice.thread, *record, XnuThreadState::Runnable);
     enqueue(*record, QueuePosition::Restore);
@@ -1311,6 +1332,8 @@ std::optional<XnuThreadSchedulingInfo> XnuScheduler::info(
         return std::nullopt;
     auto result = iterator->second.info;
     result.scheduler_stamp = scheduler_tick_;
+    result.suspend_count = iterator->second.suspend_count;
+    result.execution_pending = iterator->second.execution_pending;
     return result;
 }
 
@@ -1328,6 +1351,8 @@ std::optional<XnuThreadStatistics> XnuScheduler::statistics(
             record.suspension_counts[static_cast<std::size_t>(XnuThreadSuspension::CpuLimit)],
         record.suspension_counts[static_cast<std::size_t>(XnuThreadSuspension::User)] };
     result.scheduling.scheduler_stamp = scheduler_tick_;
+    result.scheduling.suspend_count = record.suspend_count;
+    result.scheduling.execution_pending = record.execution_pending;
     result.policy = { record.importance, record.realtime_policy,
         record.info.failsafe ? record.failsafe_saved_timeshare : record.info.timeshare,
         record.info.failsafe ? record.failsafe_saved_realtime : record.info.realtime };

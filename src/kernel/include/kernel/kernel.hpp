@@ -197,7 +197,7 @@ public:
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
-    enum class ChildTopology { Initialize, Inherit };
+    enum class ChildTopology { Fresh, Inherit };
     CompatibilityKernel(AddressSpace& memory, const CompatibilityKernel& parent,
         std::optional<bool> activated = std::nullopt,
         LockdownCapabilities lockdown_capabilities = { },
@@ -220,6 +220,8 @@ public:
     void prepare_thread_entry(const Cpu&, execution::KernelEntry&);
     void charge_thread_entry(execution::KernelEntry&);
     [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate,
+        std::optional<XnuThreadQosPolicy> requested_qos = {}, bool allow_vm_mutations = true);
+    [[nodiscard]] bool try_parallel_jit_svc(Cpu&, std::uint32_t immediate,
         std::optional<XnuThreadQosPolicy> requested_qos = {});
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked
@@ -654,6 +656,7 @@ public:
     }
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
+    [[nodiscard]] bool has_pending_event(std::size_t processor) const;
     [[nodiscard]] EventDelivery deliver_pending_event_outcome(Cpu& cpu);
     [[nodiscard]] bool deliver_pending_event(Cpu& cpu)
     {
@@ -822,7 +825,7 @@ private:
         std::shared_ptr<DisplayState> display,
         const CompatibilityKernel* parent,
         UserlandHleRegistry::RoutinePolicy routine_policy,
-        ChildTopology topology = ChildTopology::Initialize);
+        ChildTopology topology = ChildTopology::Fresh);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;
@@ -863,6 +866,7 @@ private:
     static bool is_credential_setter(std::uint32_t number);
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
+    [[nodiscard]] bool can_dispatch_parallel(const Cpu&) const;
     [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
@@ -2009,7 +2013,7 @@ private:
     std::optional<std::uint64_t> next_display_scanout_deadline_;
     std::uint32_t virtual_processor_count_ { 1 };
     HostNetworkPolicy host_network_policy_ { HostNetworkPolicy::Isolated };
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 };
 
 } // namespace ilemu

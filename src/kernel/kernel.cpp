@@ -11,6 +11,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/kern/syscall_sw.c
 
 #include "execution/native_dispatch.hpp"
+#include "foundation/file_page_fault.hpp"
 #include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/kevent_notifications.hpp"
@@ -834,7 +835,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     }
     memory_.set_task_vm_events(task_vm_events_);
     const bool inherited = parent && topology == ChildTopology::Inherit;
-    if (inherited)
+    if (parent)
         virtual_processor_count_ = parent->virtual_processor_count_;
     install_commpage(inherited);
 }
@@ -3248,6 +3249,12 @@ CompatibilityKernel::next_host_event_poll_deadline(bool use_poll_interest)
     return probe;
 }
 
+bool CompatibilityKernel::has_pending_event(std::size_t processor) const
+{
+    const TaskEntryLock lock { mutex_ };
+    return has_pending_event_locked(processor) || caught_signal_ready(processor);
+}
+
 bool CompatibilityKernel::has_pending_event_locked(
     std::size_t processor) const
 {
@@ -5566,24 +5573,87 @@ void CompatibilityKernel::charge_thread_entry(execution::KernelEntry& entry)
     }
 }
 
+bool CompatibilityKernel::can_dispatch_parallel(const Cpu& cpu) const
+{
+    return !process_.exited && can_continue_thread(cpu) &&
+        !hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id());
+}
+
+bool CompatibilityKernel::try_parallel_jit_svc(Cpu& cpu, std::uint32_t immediate,
+    std::optional<XnuThreadQosPolicy> requested_qos)
+{
+    if (FilePageFaultScope::suspended())
+        return false;
+    // Pure HLE has its own ARM/Thumb immediates. A deferred guest call on
+    // 0x80 must reach serial dispatch before any ordinary syscall.
+    if (immediate != 0x80U) {
+        const TaskEntryLock task_lock { mutex_, std::try_to_lock };
+        if (!task_lock.owns_lock() || !can_dispatch_parallel(cpu) ||
+            !userland_hle_.try_dispatch_parallel(cpu, process_.pid, immediate))
+            return false;
+    } else if (!try_thread_dispatch(cpu, immediate, requested_qos, false)) {
+        return false;
+    }
+    if (FilePageFaultScope::suspended())
+        return false;
+    performance_counters().record_parallel_fast_svc();
+    return true;
+}
+
 // Inline handlers must never lease a VM, fault in pages, wait for a guest object,
 // or invoke a scheduler or lifetime callback. The coordinator
 // pins the task and Cpu until the channel returns. Lock order is task, then
 // mach_mutex or filesystem_mutex. No lock is held while running guest code.
 bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
-    std::optional<XnuThreadQosPolicy> requested_qos)
+    std::optional<XnuThreadQosPolicy> requested_qos, bool allow_vm_mutations)
 {
     if (immediate != 0x80U)
         return false;
+    // Preserve cheap rejection of unsupported native entries. The JIT must
+    // validate continuation under the same lock as the successful operation.
+    std::optional<TaskEntryLock> task_lock;
+    const auto enter_task = [&] {
+        task_lock.emplace(mutex_, std::try_to_lock);
+        return task_lock->owns_lock() && (allow_vm_mutations || can_dispatch_parallel(cpu));
+    };
+    const auto writable = [&](std::uint32_t address, std::uint32_t size) {
+        return memory_.private_anonymous_range(address, size) &&
+            memory_.accessible(address, size, MemoryPermission::Write);
+    };
     const auto number = cpu.registers()[12];
+    if (!allow_vm_mutations && number == darwin::arm_fast_trap::syscall_number) {
+        // Only the thread-pointer operations are local to the live CPU.
+        // Cache maintenance must wait until Dynarmic returns.
+        const auto operation = cpu.registers()[3];
+        if ((operation != darwin::arm_fast_trap::thread_set_cthread_self &&
+                operation != darwin::arm_fast_trap::thread_get_cthread_self) || !enter_task())
+            return false;
+        dispatch_arm_fast_trap(cpu);
+        return true;
+    }
     const auto trap = 0U - number;
     switch (trap) {
+    case 3: { // ARM fast trap bypasses the ordinary Mach entry count.
+        if (!enter_task())
+            return false;
+        const auto now = shared_state_->clock.now();
+        cpu.registers()[0] = static_cast<std::uint32_t>(now);
+        cpu.registers()[1] = static_cast<std::uint32_t>(now >> 32U);
+        return true;
+    }
+    case 89:
+        if (!shared_state_->mach_dispatch_table.has_handler(trap))
+            return false;
+        break;
     case 10: case 12: case 14:
+        // Dynarmic still owns the live fastmem view and code cache.
+        if (!allow_vm_mutations)
+            return false;
+        [[fallthrough]];
     case 16: case 17: case 18: case 19: case 21: case 24: case 25: {
         if (!shared_state_->mach_dispatch_table.has_handler(trap))
             return false;
-        const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-        if (!task_lock.owns_lock())
+        if (!enter_task())
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
         const bool handled = trap < 16
@@ -5599,8 +5669,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
     case 70: case 72: {
         if (!shared_state_->mach_dispatch_table.has_handler(trap))
             return false;
-        const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-        if (!task_lock.owns_lock())
+        if (!enter_task())
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
         const auto& r = cpu.registers();
@@ -5627,8 +5696,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
     case 33: {
         if (!shared_state_->mach_dispatch_table.has_handler(trap))
             return false;
-        const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-        if (!task_lock.owns_lock())
+        if (!enter_task())
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
         auto& name = cpu.registers()[0];
@@ -5659,10 +5727,11 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         constexpr auto optional = option_receive_large | option_receive_voucher | 0xff00'0000U;
         auto& r = cpu.registers();
         if ((r[1] & option_send) && shared_state_->mach_dispatch_table.has_handler(trap)) {
-            const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-            if (!task_lock.owns_lock())
+            if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
+            // The simple path excludes port and port-set waiters under
+            // mach_mutex and only publishes a poll signal to the receiver.
             if (!try_simple_mach_send(cpu))
                 return false;
             if (auto* entry = execution::KernelEntryScope::current())
@@ -5673,8 +5742,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         if (!(r[1] & option_receive) || (r[1] & ~(poll | optional)) ||
             !shared_state_->mach_dispatch_table.has_handler(trap))
             return false;
-        const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-        if (!task_lock.owns_lock())
+        if (!enter_task())
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
         // A pending callback can replace the syscall, and a previously
@@ -5746,7 +5814,10 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 task_syscalls_->record_mach();
                 process_.waiting_for_events = false;
                 r[0] = result->status;
-                cpu.clear_halt();
+                // A live JIT callback has no wait halt to clear. A stop
+                // already pending here belongs to a concurrent interrupt.
+                if (allow_vm_mutations)
+                    cpu.clear_halt();
                 return true;
             }
         }
@@ -5760,7 +5831,8 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         if (pending_event_processors_.empty())
             process_.waiting_for_events = false;
         r[0] = receive_timed_out;
-        cpu.clear_halt();
+        if (allow_vm_mutations)
+            cpu.clear_halt();
         return true;
     }
     case 20: case 22: case 23: // move/insert/extract port set member
@@ -5770,8 +5842,12 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         break;
     default:
         switch (number) {
+        case 73: case 74: case 75: case 197:
+            if (!allow_vm_mutations)
+                return false;
+            [[fallthrough]];
         case 6: case 399: case 338: case 340: case 336: case 381:
-        case 73: case 74: case 75: case 197: case 202: case 339:
+        case 202: case 339:
         case 48: case 329: case 500: case 516: case darwin::syscall::fcntl:
         case 302: case 304: case 308: case 309: {
             // close_nocancel is an alias. Check the actual firmware binding
@@ -5780,8 +5856,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             if (!shared_state_->bsd_dispatch_table.has_direct_handler(canonical) ||
                 (number != canonical && !shared_state_->bsd_dispatch_table.has_direct_handler(number, canonical)))
                 return false;
-            const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-            if (!task_lock.owns_lock())
+            if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
             const auto& r = cpu.registers();
@@ -5912,11 +5987,14 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         case 368: case 374: case 478: {
             if (!shared_state_->bsd_dispatch_table.has_direct_handler(number))
                 return false;
-            const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-            if (!task_lock.owns_lock())
+            if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
             const auto& args = cpu.registers();
+            // Worker return can replace the entire ARM frame or park the
+            // worker. Keep recycling and kevent redrive on the control owner.
+            if (!allow_vm_mutations && number == 368 && (args[0] == 4U || args[0] == 0x40U))
+                return false;
             if (number == 478 && args[0] == 0x10U && !args[3]) {
                 // The control owner snapshots requested QoS at admission. A
                 // worker reclassification still needs workqueue accounting.
@@ -5949,6 +6027,11 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             task_syscalls_->record_unix();
             return true;
         }
+        case 20: case 24: case 25: case 43: case 47: // process and credential IDs
+        case 116: // gettimeofday
+        case darwin::syscall::kdebug_trace:
+        case darwin::syscall::get_resource_limit:
+        case 333: // __pthread_canceled
         case darwin::syscall::get_thread_identity:
         case 39: // getppid
         case darwin::syscall::get_process_group:
@@ -5962,10 +6045,21 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             return false;
         }
     }
-    const TaskEntryLock task_lock { mutex_, std::try_to_lock };
-    if (!task_lock.owns_lock())
+    if (!enter_task())
         return false;
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
+    const auto& args = cpu.registers();
+    if (trap == 89 && !writable(args[0], 8U))
+        return false;
+    if (number == darwin::syscall::get_resource_limit &&
+        !writable(args[1], darwin::resource::arm32_limit_size))
+        return false;
+    // The older ABI returns seconds and microseconds in r0/r1. Validate
+    // all newer copyouts before dispatch can perform its first store.
+    if (number == 116 && shared_state_->darwin_version >= DarwinGeneration::Ios10)
+        for (const auto address : { args[0], args[1], args[2] })
+            if (address && (address > UINT32_MAX - 8U || !writable(address, 8U)))
+                return false;
     if (auto* entry = execution::KernelEntryScope::current())
         charge_thread_entry(*entry);
     if (number > INT32_MAX) {

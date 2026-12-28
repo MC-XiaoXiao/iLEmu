@@ -610,6 +610,10 @@ void PerformanceCounters::reset(bool enabled)
     cpu_executions_.store(0, std::memory_order_relaxed);
     cpu_ticks_.store(0, std::memory_order_relaxed);
     svc_calls_.store(0, std::memory_order_relaxed);
+    parallel_fast_svcs_.store(0, std::memory_order_relaxed);
+    async_dispatches_.store(0, std::memory_order_relaxed);
+    async_refills_.store(0, std::memory_order_relaxed);
+    async_peak_lanes_.store(0, std::memory_order_relaxed);
     page_misses_.store(0, std::memory_order_relaxed);
     page_faults_.store(0, std::memory_order_relaxed);
     draws_.store(0, std::memory_order_relaxed);
@@ -846,6 +850,8 @@ bool PerformanceCounters::begin_display_window()
         cpu_ticks_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.svc_calls =
         svc_calls_.load(std::memory_order_relaxed);
+    diagnostic_work_baseline.parallel_fast_svcs =
+        parallel_fast_svcs_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.draws = draws_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.submits = submits_.load(std::memory_order_relaxed);
     for (std::size_t index = 0;
@@ -1082,6 +1088,9 @@ std::optional<PerformanceSnapshot> PerformanceCounters::end_display_window()
     result.svc_calls =
         diagnostic_delta(svc_calls_.load(std::memory_order_relaxed),
             diagnostic_work_baseline.svc_calls);
+    result.parallel_fast_svcs = diagnostic_delta(
+        parallel_fast_svcs_.load(std::memory_order_relaxed),
+        diagnostic_work_baseline.parallel_fast_svcs);
     result.draws = diagnostic_delta(
         draws_.load(std::memory_order_relaxed), diagnostic_work_baseline.draws);
     result.submits = diagnostic_delta(submits_.load(std::memory_order_relaxed),
@@ -1689,6 +1698,23 @@ void PerformanceCounters::record_cpu_execution(std::uint64_t ticks)
 void PerformanceCounters::record_svc(std::uint32_t count)
 {
     add_if_enabled(svc_calls_, enabled_, count);
+}
+
+void PerformanceCounters::record_parallel_fast_svc()
+{
+    add_if_enabled(parallel_fast_svcs_, enabled_);
+}
+
+void PerformanceCounters::record_async_dispatch(std::size_t lanes, bool refill)
+{
+    if (!enabled())
+        return;
+    async_dispatches_.fetch_add(1, std::memory_order_relaxed);
+    if (refill)
+        async_refills_.fetch_add(1, std::memory_order_relaxed);
+    auto peak = async_peak_lanes_.load(std::memory_order_relaxed);
+    while (lanes > peak && !async_peak_lanes_.compare_exchange_weak(
+               peak, lanes, std::memory_order_relaxed)) { }
 }
 
 void PerformanceCounters::record_page_miss()
@@ -2971,6 +2997,10 @@ PerformanceSnapshot PerformanceCounters::snapshot() const
     result.cpu_executions = cpu_executions_.load(std::memory_order_relaxed);
     result.cpu_ticks = cpu_ticks_.load(std::memory_order_relaxed);
     result.svc_calls = svc_calls_.load(std::memory_order_relaxed);
+    result.parallel_fast_svcs = parallel_fast_svcs_.load(std::memory_order_relaxed);
+    result.async_dispatches = async_dispatches_.load(std::memory_order_relaxed);
+    result.async_refills = async_refills_.load(std::memory_order_relaxed);
+    result.async_peak_lanes = async_peak_lanes_.load(std::memory_order_relaxed);
     result.page_misses = page_misses_.load(std::memory_order_relaxed);
     result.page_faults = page_faults_.load(std::memory_order_relaxed);
     result.draws = draws_.load(std::memory_order_relaxed);
@@ -3502,6 +3532,10 @@ std::string format_performance_summary(const PerformanceSnapshot& snapshot)
          << " translation-blocks=" << snapshot.translation_blocks
          << " cpu-exec=" << snapshot.cpu_executions
          << " cpu-ticks=" << snapshot.cpu_ticks << " svc=" << snapshot.svc_calls
+         << " parallel-fast-svc=" << snapshot.parallel_fast_svcs
+         << " async-dispatches=" << snapshot.async_dispatches
+         << " async-refills=" << snapshot.async_refills
+         << " async-peak-lanes=" << snapshot.async_peak_lanes
          << " page-misses=" << snapshot.page_misses
          << " page-faults=" << snapshot.page_faults
          << " draw=" << snapshot.draws << " submit=" << snapshot.submits << ' ';

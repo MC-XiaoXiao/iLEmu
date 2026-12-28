@@ -332,6 +332,8 @@ struct PerformanceSnapshot {
     std::uint64_t cpu_executions { };
     std::uint64_t cpu_ticks { };
     std::uint64_t svc_calls { };
+    std::uint64_t parallel_fast_svcs { };
+    std::uint64_t async_dispatches { }, async_refills { }, async_peak_lanes { };
     std::uint64_t page_misses { };
     std::uint64_t page_faults { };
     std::uint64_t draws { };
@@ -529,6 +531,8 @@ public:
     void record_translation_block();
     void record_cpu_execution(std::uint64_t ticks);
     void record_svc(std::uint32_t count = 1);
+    void record_parallel_fast_svc();
+    void record_async_dispatch(std::size_t lanes, bool refill);
     void record_page_miss();
     void record_page_fault();
     void record_draw();
@@ -738,6 +742,8 @@ private:
     std::atomic<std::uint64_t> cpu_executions_ { };
     std::atomic<std::uint64_t> cpu_ticks_ { };
     std::atomic<std::uint64_t> svc_calls_ { };
+    std::atomic<std::uint64_t> parallel_fast_svcs_ { };
+    std::atomic<std::uint64_t> async_dispatches_ { }, async_refills_ { }, async_peak_lanes_ { };
     std::atomic<std::uint64_t> page_misses_ { };
     std::atomic<std::uint64_t> page_faults_ { };
     std::atomic<std::uint64_t> draws_ { };

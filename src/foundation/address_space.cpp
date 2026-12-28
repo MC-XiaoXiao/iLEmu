@@ -53,9 +53,28 @@ namespace {
     std::atomic<std::uint64_t> write_touched_pages { };
     std::atomic<std::uint64_t> write_copy_on_write_detaches { };
 
-    std::shared_ptr<GuestPageBacking> copy_page_backing(const auto& page)
+    // Keep the original mutex alive across COW replacement. Checked alias
+    // writes must not slip between validation, comparison and the snapshot.
+    struct AtomicPageLock {
+        std::shared_ptr<GuestPageBacking> original;
+        std::unique_lock<std::shared_mutex> instruction_write;
+        std::shared_lock<std::shared_mutex> backing_read;
+
+        explicit AtomicPageLock(const auto& page)
+            : original { page.backing }
+        {
+            if (!original)
+                return;
+            instruction_write = original->lock_instruction_write(page.shared_writable);
+            backing_read = original->lock_instruction_read(
+                !instruction_write.owns_lock() && page.externally_mutable_backing());
+        }
+    };
+
+    std::shared_ptr<GuestPageBacking> copy_page_backing(const auto& page, bool backing_locked = false)
     {
-        const auto lock = page.backing->lock_instruction_read(page.externally_mutable_backing());
+        const auto lock = page.backing->lock_instruction_read(
+            !backing_locked && page.externally_mutable_backing());
         auto copy = std::make_shared<GuestPageBacking>(*page.backing);
         // Replacing foreign native storage must keep an existing alias in
         // the bucket already charged to the VM's read and write masks.
@@ -2835,7 +2854,7 @@ std::byte AddressSpace::read_byte_locked(const Page* page, std::uint32_t offset)
 
 GuestPageBacking& AddressSpace::writable_backing_locked(
     std::uint32_t address, Page& page, bool* jit_eligibility_changed, bool guest_write,
-    const ExecutionMemoryContext* context)
+    const ExecutionMemoryContext* context, bool backing_locked)
 {
     if (page.copy_may_observe_shared)
         adjust_shared_locked(shared_bucket(page), -1, 0);
@@ -2847,7 +2866,7 @@ GuestPageBacking& AddressSpace::writable_backing_locked(
     } else if (page.needs_private_copy()) {
         if (performance_counters().enabled())
             write_copy_on_write_detaches.fetch_add(1, std::memory_order_relaxed);
-        page.backing = copy_page_backing(page);
+        page.backing = copy_page_backing(page, backing_locked);
         if (guest_write)
             if (auto* actor = access_actor(context))
                 actor->copy_on_write();
@@ -3286,10 +3305,7 @@ bool AddressSpace::compare_exchange_integer(
         auto& page = *initialized;
         if constexpr (Reserved)
             attempt->accessible = true;
-        auto instruction_write = page.backing
-                                     ? page.backing->lock_instruction_write(
-                                           page.shared_writable)
-                                     : std::unique_lock<std::shared_mutex> { };
+        const AtomicPageLock physical { page };
         if constexpr (Reserved) {
             // Validate while holding the same physical lock used by writers.
             // Value comparison alone misses intervening writes that restore it.
@@ -3307,17 +3323,9 @@ bool AddressSpace::compare_exchange_integer(
                 return failed();
         }
         T current_value = 0;
-        {
-            const auto backing_read = page.backing
-                ? page.backing->lock_instruction_read(
-                      !instruction_write.owns_lock() && page.externally_mutable_backing())
-                : std::shared_lock<std::shared_mutex> { };
-            for (std::size_t index = 0; index < sizeof(T); ++index) {
-                current_value |=
-                    static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
-                                       offset + static_cast<std::uint32_t>(index)))
-                                   << (index * 8U));
-            }
+        for (std::size_t index = 0; index < sizeof(T); ++index) {
+            current_value |= static_cast<T>(std::to_integer<T>(read_byte_locked(
+                &page, offset + static_cast<std::uint32_t>(index))) << (index * 8U));
         }
         if (current_value != expected) {
             if constexpr (!Reserved)
@@ -3327,7 +3335,7 @@ bool AddressSpace::compare_exchange_integer(
         account_store();
         bool jit_eligibility_changed = false;
         auto& backing = writable_backing_locked(
-            address, page, &jit_eligibility_changed, true, context);
+            address, page, &jit_eligibility_changed, true, context, /*backing_locked=*/true);
         if (jit_eligibility_changed)
             refresh_jit_page_locked(address);
         for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -3341,45 +3349,12 @@ bool AddressSpace::compare_exchange_integer(
     }
     if constexpr (Reserved)
         return failed();
-    T current_value = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        const auto current = address + static_cast<std::uint32_t>(i);
-        auto* initialized = ensure_page_locked(current);
-        if (!initialized)
-            return failed();
-        auto& page = *initialized;
-        const auto backing_read = page.backing
-            ? page.backing->lock_instruction_read(page.externally_mutable_backing())
-            : std::shared_lock<std::shared_mutex> { };
-        current_value |= static_cast<T>(std::to_integer<T>(read_byte_locked(
-                                            &page, current & (page_size - 1U)))
-                                        << (i * 8U));
-    }
-    if (current_value != expected) {
-        release_exclusive_write_tracking_locked(address, sizeof(T));
+    const auto previous = exchange_split_integer_locked(address, &expected, value, context);
+    if (!previous || *previous != expected) {
+        if (previous)
+            release_exclusive_write_tracking_locked(address, sizeof(T));
         return failed();
     }
-    account_store();
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        const auto current = address + static_cast<std::uint32_t>(i);
-        auto* initialized = ensure_page_locked(current);
-        if (!initialized)
-            return false;
-        auto& page = *initialized;
-        bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(
-            current, page, &jit_eligibility_changed, true, context);
-        auto instruction_write =
-            backing.lock_instruction_write(page.shared_writable);
-        if (jit_eligibility_changed)
-            refresh_jit_page_locked(current);
-        backing.writable_bytes()[current & (page_size - 1U)] =
-            static_cast<std::byte>((value >> (i * 8U)) & static_cast<T>(0xffU));
-        mark_shared_backing_written_locked(
-            page, current & (page_size - 1U), 1U);
-    }
-    mark_written_locked(address, sizeof(T));
-    release_exclusive_write_tracking_locked(address, sizeof(T));
     return true;
 }
 
@@ -3437,26 +3412,15 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
         if (!initialized)
             return std::nullopt;
         auto& page = *initialized;
-        auto instruction_write = page.backing
-                                     ? page.backing->lock_instruction_write(
-                                           page.shared_writable)
-                                     : std::unique_lock<std::shared_mutex> { };
+        const AtomicPageLock physical { page };
         T previous = 0;
-        {
-            const auto backing_read = page.backing
-                ? page.backing->lock_instruction_read(
-                      !instruction_write.owns_lock() && page.externally_mutable_backing())
-                : std::shared_lock<std::shared_mutex> { };
-            for (std::size_t index = 0; index < sizeof(T); ++index) {
-                previous |=
-                    static_cast<T>(std::to_integer<T>(read_byte_locked(&page,
-                                       offset + static_cast<std::uint32_t>(index)))
-                                   << (index * 8U));
-            }
+        for (std::size_t index = 0; index < sizeof(T); ++index) {
+            previous |= static_cast<T>(std::to_integer<T>(read_byte_locked(
+                &page, offset + static_cast<std::uint32_t>(index))) << (index * 8U));
         }
         bool jit_eligibility_changed = false;
         auto& backing = writable_backing_locked(
-            address, page, &jit_eligibility_changed, true, context);
+            address, page, &jit_eligibility_changed, true, context, /*backing_locked=*/true);
         if (jit_eligibility_changed)
             refresh_jit_page_locked(address);
         for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -3468,37 +3432,63 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
         release_exclusive_write_tracking_locked(address, sizeof(T));
         return previous;
     }
+    return exchange_split_integer_locked<T>(address, nullptr, value, context);
+}
+
+template <typename T>
+std::optional<T> AddressSpace::exchange_split_integer_locked(std::uint32_t address,
+    const T* expected, T value, const ExecutionMemoryContext* context)
+{
+    const auto next = page_base(address) + page_size;
+    auto* first = ensure_page_locked(address);
+    auto* second = ensure_page_locked(next);
+    if (!first || !second)
+        return std::nullopt;
+
+    // Opposite virtual orders in two address spaces must take the same
+    // physical lock order. For a repeated backing take its strongest lock once.
+    auto* low = first;
+    auto* high = second;
+    if (std::less<GuestPageBacking*> {}(high->backing.get(), low->backing.get()))
+        std::swap(low, high);
+    if (low->backing == high->backing &&
+        (high->shared_writable || !low->externally_mutable_backing()))
+        std::swap(low, high);
+    const AtomicPageLock low_lock { *low };
+    std::optional<AtomicPageLock> high_lock;
+    if (low->backing != high->backing)
+        high_lock.emplace(*high);
+
     T previous = 0;
-    for (std::size_t index = 0; index < sizeof(T); ++index) {
-        const auto current = address + static_cast<std::uint32_t>(index);
-        auto* initialized = ensure_page_locked(current);
-        if (!initialized)
-            return std::nullopt;
-        auto& page = *initialized;
-        const auto backing_read = page.backing
-            ? page.backing->lock_instruction_read(page.externally_mutable_backing())
-            : std::shared_lock<std::shared_mutex> { };
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        const auto current = address + static_cast<std::uint32_t>(i);
         previous |= static_cast<T>(std::to_integer<T>(read_byte_locked(
-                                       &page, current & (page_size - 1U)))
-                                   << (index * 8U));
+            current < next ? first : second, current & (page_size - 1U))) << (i * 8U));
     }
-    for (std::size_t index = 0; index < sizeof(T); ++index) {
-        const auto current = address + static_cast<std::uint32_t>(index);
-        auto* initialized = ensure_page_locked(current);
-        if (!initialized)
-            return std::nullopt;
-        auto& page = *initialized;
-        bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(
-            current, page, &jit_eligibility_changed, true, context);
-        auto instruction_write =
-            backing.lock_instruction_write(page.shared_writable);
-        if (jit_eligibility_changed)
+    if (expected) {
+        if (previous != *expected)
+            return previous;
+        auto* actor = access_actor(context);
+        account_scalar_access_locked(address, sizeof(T), MemoryPermission::Read, actor);
+        account_scalar_access_locked(address, sizeof(T), MemoryPermission::Write, actor);
+    }
+    // Snapshot both halves before writing either, including when a private
+    // view and a writable alias of the same backing are adjacent.
+    for (auto* page : { first, second }) {
+        const auto current = page == first ? address : next;
+        bool changed = false;
+        static_cast<void>(writable_backing_locked(
+            current, *page, &changed, true, context, /*backing_locked=*/true));
+        if (changed)
             refresh_jit_page_locked(current);
-        backing.writable_bytes()[current & (page_size - 1U)] = static_cast<std::byte>(
-            (value >> (index * 8U)) & static_cast<T>(0xffU));
-        mark_shared_backing_written_locked(
-            page, current & (page_size - 1U), 1U);
+    }
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        const auto current = address + static_cast<std::uint32_t>(i);
+        auto& page = current < next ? *first : *second;
+        const auto offset = current & (page_size - 1U);
+        page.backing->writable_bytes()[offset] =
+            static_cast<std::byte>((value >> (i * 8U)) & static_cast<T>(0xffU));
+        mark_shared_backing_written_locked(page, offset, 1U);
     }
     mark_written_locked(address, sizeof(T));
     release_exclusive_write_tracking_locked(address, sizeof(T));

@@ -168,6 +168,8 @@ struct XnuThreadSchedulingInfo {
     bool realtime_preemptible { };
     bool failsafe { };
     bool depressed { };
+    std::uint32_t suspend_count { };
+    bool execution_pending { };
 };
 
 enum class XnuThreadSuspension : std::uint8_t { User, Process, Preparation, CpuLimit };
@@ -288,10 +290,11 @@ public:
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next(
         std::size_t processor,
         std::optional<XnuThreadId> preferred = std::nullopt);
-    // Speculative JIT selection removes queue eligibility only. Resolve each
-    // reservation once, before any ordered kernel dispatch can change its owner.
+    // Speculative JIT selection removes queue eligibility only. Publish an
+    // async reservation to latch wakes before the carrier reports entry.
     [[nodiscard]] std::optional<XnuScheduledSlice> reserve_slice(
         std::size_t processor, std::optional<XnuThreadId> preferred = std::nullopt);
+    bool publish_reserved_slice(const XnuScheduledSlice&);
     bool activate_reserved_slice(const XnuScheduledSlice&);
     bool cancel_reserved_slice(const XnuScheduledSlice&);
     // Native reservations can share a guest processor while their helpers
@@ -563,8 +566,8 @@ private:
         XnuSchedulerLoad::Bucket load_bucket { XnuSchedulerLoad::Bucket::Fixed };
         XnuRealtimePolicy realtime_policy;
         bool queued { };
-        // A hold can change visible state before the dispatched slice returns.
-        // Its execution must still be accounted exactly once.
+        // Includes published JIT reservations. A hold can change visible
+        // state before the carrier reports whether it entered the CPU.
         bool execution_pending { };
         std::uint64_t execution_token { };
         std::int32_t queued_priority { };

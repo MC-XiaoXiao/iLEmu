@@ -272,6 +272,168 @@ namespace {
         bool host_tick_budget_limited { };
         GuestExecutionPolicy::Budget budget;
         std::optional<GuestHostContinuation> host_continuation;
+        // Only the control owner touches these. Worker results are unreadable
+        // until the coordinator has returned the corresponding channel.
+        bool in_flight {};
+        std::chrono::steady_clock::time_point admitted_at {};
+    };
+
+    // A general-state replacement supersedes the captured boundary, but
+    // the instructions leading up to it still count toward this slice.
+    void supersede_jit_boundaries(std::span<PreparedGuestSlice> pending,
+        const Runtime* target, std::uint32_t slot)
+    {
+        using Reason = Dynarmic::HaltReason;
+        constexpr auto boundary = Reason::MemoryAbort | Reason::UserDefined3 |
+            Reason::UserDefined4 | Reason::UserDefined5 | Reason::UserDefined7;
+        for (auto& entry : pending) {
+            if (entry.runtime != target || entry.thread_index != slot)
+                continue;
+            auto& result = entry.execution.result;
+            if (!result.svc && !result.fault && !result.architectural_exception &&
+                result.exception.empty() && !result.file_page_fault &&
+                !result.debug_breakpoint && !Dynarmic::Has(result.reason, boundary))
+                continue;
+            result.svc.reset();
+            result.fault.reset();
+            result.architectural_exception.reset();
+            result.exception.clear();
+            result.file_page_fault.reset();
+            result.debug_breakpoint.reset();
+            result.reason = Reason::UserDefined2 | (result.reason & Reason::CacheInvalidation);
+            result.host_yielded = true;
+        }
+    }
+
+    // A VM owns one cluster slot and one stable request until commit. Joining
+    // a remote CPU never recursively enters its kernel from the caller's SVC.
+    struct AsyncJitRound {
+        GuestExecutionCoordinator& coordinator;
+        std::vector<PreparedGuestSlice> lanes;
+        std::vector<std::atomic_bool> policy_changed;
+        std::vector<std::size_t> completed;
+        std::vector<XnuThreadId> awaiting_delivery;
+        std::vector<std::uint32_t> pending_suspend_quiesces;
+        std::size_t active {}; // Published, including results awaiting commit.
+        std::size_t in_flight {}; // Still owned by the coordinator.
+        bool draining {};
+
+        AsyncJitRound(GuestExecutionCoordinator& owner, std::size_t count)
+            : coordinator(owner), lanes(count), policy_changed(count)
+        {
+            completed.reserve(count);
+        }
+
+        void invalidate_policy(const Runtime& vm)
+        {
+            for (std::size_t i = 0; i < lanes.size(); ++i)
+                if (lanes[i].runtime == &vm)
+                    policy_changed[i].store(true, std::memory_order_release);
+        }
+
+        XnuThreadWakeResult wake(XnuScheduler& scheduler, XnuThreadId thread)
+        {
+            const auto result = scheduler.wake_thread(thread);
+            // A runnable receiver still needs its reply copied out. Never
+            // refill it at the raw return PC before that delivery completes.
+            if (active && result.handled &&
+                std::ranges::find(awaiting_delivery, thread) == awaiting_delivery.end())
+                awaiting_delivery.push_back(thread);
+            return result;
+        }
+
+        void request_drain()
+        {
+            if (std::exchange(draining, true))
+                return;
+            for (std::size_t i = 0; i < lanes.size(); ++i)
+                if (lanes[i].in_flight)
+                    coordinator.interrupt_channel(i);
+        }
+
+        void submit(std::size_t channel, XnuThreadQosPolicy qos, bool refill)
+        {
+            auto& lane = lanes[channel];
+            auto* changed = &policy_changed[channel];
+            changed->store(false, std::memory_order_relaxed);
+            lane.execution.cpu->set_parallel_svc_handler(
+                [kernel = lane.runtime->kernel.get(), qos, changed](Cpu& cpu, std::uint32_t svc) {
+                    return kernel->try_parallel_jit_svc(cpu, svc,
+                        changed->load(std::memory_order_acquire) ? std::nullopt : std::optional { qos });
+                });
+            coordinator.submit_async(channel, lane.execution);
+            lane.in_flight = true;
+            ++active;
+            ++in_flight;
+            performance_counters().record_async_dispatch(in_flight, refill && in_flight > 1);
+        }
+
+        void collected(std::size_t channel)
+        {
+            --in_flight;
+            auto& lane = lanes[channel];
+            lane.execution.cpu->set_parallel_svc_handler({});
+            lane.in_flight = false;
+        }
+
+        void quiesce_process(std::uint32_t pid, bool wait = true)
+        {
+            if (!active)
+                return;
+            for (std::size_t i = 0; i < lanes.size(); ++i) {
+                auto& lane = lanes[i];
+                if (!lane.in_flight || lane.scheduled.thread.process != pid)
+                    continue;
+                coordinator.interrupt_channel(i);
+                if (wait) {
+                    coordinator.wait_channel(i);
+                    collected(i);
+                }
+            }
+        }
+
+        void interrupt_for_suspend(std::uint32_t pid)
+        {
+            if (!active)
+                return;
+            // A target can be waiting for the caller's mach_mutex.
+            quiesce_process(pid, /*wait=*/false);
+            pending_suspend_quiesces.push_back(pid);
+        }
+
+        void finish_suspend_quiesces()
+        {
+            // Joined lanes stay active and wait_until returns them for
+            // ordinary ordered commit, without reentering a peer kernel.
+            while (!pending_suspend_quiesces.empty()) {
+                const auto pid = pending_suspend_quiesces.back();
+                pending_suspend_quiesces.pop_back();
+                quiesce_process(pid, /*wait=*/true);
+            }
+        }
+
+        void drain()
+        {
+            request_drain();
+            coordinator.drain_all(completed);
+            for (auto channel : completed)
+                collected(channel);
+        }
+
+        PreparedGuestSlice* wait_until(std::chrono::steady_clock::time_point deadline)
+        {
+            for (auto& lane : lanes)
+                if (lane.runtime && !lane.in_flight)
+                    return &lane;
+            if (draining) {
+                drain();
+            } else {
+                coordinator.wait_any(deadline, completed);
+                for (auto channel : completed)
+                    collected(channel);
+            }
+            return completed.empty() ? nullptr : &lanes[completed.front()];
+        }
     };
 
     using PollDirtySet = EventPollGate::DirtySet;
@@ -2146,12 +2308,17 @@ void EmulatorSession::run()
     auto process_image_preparer =
         std::make_shared<HostProcessImagePreparer>(rootfs, guest_architecture,
             session_catalog ? session_catalog->index() : nullptr);
+    const bool async_jit = !native_a32 && !bounded_execution && guest_processor_count > 1 &&
+        !gdb_enabled && !options.executor_factory && !tiered_execution;
+    AsyncJitRound async_jit_round { *guest_execution_coordinator, async_jit ? execution_channel_count : 0 };
+    std::optional<XnuThreadId> async_input_thread;
     // A captured deferred SVC has entered the kernel even before its serial
     // dispatch. Track the uncommitted suffix without per-slice allocation.
     std::span<PreparedGuestSlice> pending_kernel_entries;
     NativeAsyncLanes lanes { *guest_execution_coordinator, native_process_runtime, scheduler,
         async_native ? execution_channel_count : 0, pending_kernel_entries, poll_dirty.get() };
     const auto quiesce_vm = [&](std::uint32_t pid) {
+        async_jit_round.quiesce_process(pid);
         if (async_native)
             if (auto* vm = runtime_index.find(pid))
                 lanes.quiesce_all_lanes(*vm);
@@ -2169,7 +2336,7 @@ void EmulatorSession::run()
             if (active_thread_accounting && active_thread_accounting->first == thread)
                 return active_thread_accounting->second;
             for (const auto& entry : pending_kernel_entries) {
-                if (entry.scheduled.thread == thread &&
+                if (entry.runtime && !entry.in_flight && entry.scheduled.thread == thread &&
                     (!entry.scheduled.native_token ||
                         scheduler.native_slice_pending(entry.scheduled)))
                     return entry.execution.result.ticks_consumed;
@@ -2220,7 +2387,7 @@ void EmulatorSession::run()
         runtime.kernel->set_process_image_preparer(process_image_preparer);
         runtime.kernel->set_host_network_policy(network_policy);
         runtime.kernel->set_native_thread_execution(native_a32);
-        if (async_native)
+        if (async_native || async_jit)
             runtime.kernel->set_device_quiesce_handler(quiesce_vm);
         if (poll_dirty)
             runtime.kernel->attach_event_poll_signal(poll_dirty);
@@ -2246,8 +2413,9 @@ void EmulatorSession::run()
                         runtime_ptr->precompile_phase)] += entry_points.size();
                 });
         }
-        if (!runtime.kernel->set_virtual_processor_count(
-                guest_processor_count)) {
+        // Children install the session topology at construction, reusing
+        // resident commpage bytes only when the address space was cloned.
+        if (&runtime == initial_runtime && !runtime.kernel->set_virtual_processor_count(guest_processor_count)) {
             throw std::runtime_error { "invalid virtual processor topology" };
         }
         const auto configure_cpu = [&, runtime_ptr](std::size_t index) {
@@ -2393,22 +2561,24 @@ void EmulatorSession::run()
                 if (!darwin::arm_thread::write_state(
                         target->cpus->cpu(slot), flavor, state))
                     return false;
-                if (native_a32 && flavor == darwin::arm_thread::general_state_flavor) {
-                    for (auto& entry : pending_kernel_entries) {
-                        if (entry.runtime != target || entry.thread_index != slot ||
-                            !scheduler.native_slice_pending(entry.scheduled))
-                            continue;
-                        auto& result = entry.execution.result;
-                        if (result.svc || result.fault || result.architectural_exception) {
-                            // A Mach state replacement supersedes this
-                            // thread's previously captured execution boundary.
-                            const auto assisted = result.low_address_assisted_instructions;
-                            result = {};
-                            result.host_yielded = true;
-                            result.low_address_assisted_instructions = assisted;
-                        }
-                        break;
+                if (flavor != darwin::arm_thread::general_state_flavor)
+                    return true;
+                if (!native_a32) {
+                    supersede_jit_boundaries(pending_kernel_entries, target, slot);
+                    return true;
+                }
+                for (auto& entry : pending_kernel_entries) {
+                    if (entry.runtime != target || entry.thread_index != slot ||
+                        !scheduler.native_slice_pending(entry.scheduled))
+                        continue;
+                    auto& result = entry.execution.result;
+                    if (result.svc || result.fault || result.architectural_exception) {
+                        const auto assisted = result.low_address_assisted_instructions;
+                        result = {};
+                        result.host_yielded = true;
+                        result.low_address_assisted_instructions = assisted;
                     }
+                    break;
                 }
                 return true;
             });
@@ -2426,7 +2596,7 @@ void EmulatorSession::run()
                 return true;
             });
         runtime.kernel->set_thread_abort_handler(
-            [&quiesce_vm, &runtime_index, &scheduler, &pending_kernel_entries](
+            [&quiesce_vm, &runtime_index, &scheduler, &pending_kernel_entries, &async_jit_round](
                 std::uint32_t pid, std::uint32_t slot, bool safely) {
                 quiesce_vm(pid);
                 auto* target = runtime_index.find(pid);
@@ -2443,22 +2613,27 @@ void EmulatorSession::run()
                     });
                 if (target->kernel->abort_thread(
                         target->cpus->cpu(slot), safely, entry_pending))
-                    static_cast<void>(scheduler.wake_thread({ pid, slot }));
+                    static_cast<void>(async_jit_round.wake(scheduler, { pid, slot }));
                 return true;
             });
         runtime.kernel->set_thread_runnable_handler(
-            [&scheduler](std::uint32_t pid, std::uint32_t slot, bool runnable) {
+            [&scheduler, &async_jit_round](std::uint32_t pid, std::uint32_t slot, bool runnable) {
+                if (!runnable)
+                    async_jit_round.quiesce_process(pid);
                 const XnuThreadId thread { pid, slot };
                 return runnable ? scheduler.resume_thread(thread)
                                 : scheduler.suspend_thread(thread);
             });
         runtime.kernel->set_process_runnable_handler(
-            [&scheduler, &runtime_index, &pending_native_trims, native_a32](std::uint32_t pid, bool runnable) {
+            [&scheduler, &runtime_index, &pending_native_trims, &async_jit_round, native_a32](
+                std::uint32_t pid, bool runnable) {
                 if (auto* target = runtime_index.find(pid)) {
                     // Mach suspension holds mach_mutex. Take the VM gate only
                     // at the next serial boundary, after releasing mach_mutex.
                     if (native_a32 && !runnable && !target->task_suspended)
                         pending_native_trims.push_back(pid);
+                    if (!runnable)
+                        async_jit_round.interrupt_for_suspend(pid);
                     target->task_suspended = !runnable;
                     target->kernel->invalidate_event_poll();
                 }
@@ -2468,8 +2643,8 @@ void EmulatorSession::run()
                     static_cast<void>(scheduler.suspend_process(pid));
             });
         runtime.kernel->set_thread_wake_handler(
-            [&scheduler](std::uint32_t pid, std::uint32_t slot) {
-                return scheduler.wake_thread(XnuThreadId { pid, slot });
+            [&scheduler, &async_jit_round](std::uint32_t pid, std::uint32_t slot) {
+                return async_jit_round.wake(scheduler, { pid, slot });
             });
         runtime.kernel->set_process_sockets_shutdown_handler(
             [&quiesce_vm, &runtime_index](std::uint32_t pid, std::uint32_t level) {
@@ -2500,7 +2675,7 @@ void EmulatorSession::run()
                 return result;
             });
         runtime.kernel->set_mach_message_wake_handler(
-            [&runtime_index, &scheduler](
+            [&runtime_index, &scheduler, &async_jit_round](
                 std::uint32_t pid, std::uint32_t object) {
                 auto* receiver = runtime_index.find(pid);
                 if (receiver == nullptr)
@@ -2509,7 +2684,7 @@ void EmulatorSession::run()
                     receiver->kernel->pending_mach_receiver_processor(object);
                 if (!processor)
                     return XnuThreadWakeResult { };
-                return scheduler.wake_thread(XnuThreadId {
+                return async_jit_round.wake(scheduler, XnuThreadId {
                     pid, static_cast<std::uint32_t>(*processor) });
             });
         const auto create_child_runtime =
@@ -2564,8 +2739,10 @@ void EmulatorSession::run()
                     PerfLatencyKind::ProcessCreateKernel
                 };
                 child->kernel = std::make_unique<CompatibilityKernel>(
-                    *child->memory, *runtime_ptr->kernel, activation_override,
-                    lockdown_capabilities);
+                    *child->memory, *runtime_ptr->kernel, activation_override, lockdown_capabilities,
+                    inheritance == CompatibilityKernel::ProcessInheritance::SpawnExec
+                        ? CompatibilityKernel::ChildTopology::Fresh
+                        : CompatibilityKernel::ChildTopology::Inherit);
             }
             if (inheritance ==
                 CompatibilityKernel::ProcessInheritance::SpawnExec) {
@@ -2645,6 +2822,7 @@ void EmulatorSession::run()
             PreparedProcessImage image, std::vector<std::string> environment,
             bool start_suspended,
             const CompatibilityKernel::SpawnAttributes& spawn_attributes) {
+            quiesce_vm(child_pid);
             const auto path = image.requested_path;
             auto* child_runtime = runtime_index.find(child_pid);
             if (child_runtime == nullptr)
@@ -2885,7 +3063,7 @@ void EmulatorSession::run()
                     action == CompatibilityKernel::LegacyDaemonThreadAction::Background);
             });
         runtime.kernel->set_thread_policy_handler(
-            [runtime_ptr, &runtime_index, &scheduler, &lanes, guest_ticks_per_second,
+            [runtime_ptr, &runtime_index, &scheduler, &lanes, &async_jit_round, guest_ticks_per_second,
                 timeshare_version = darwin_version](std::uint32_t pid,
                 std::uint32_t processor, std::uint32_t flavor,
                 std::span<const std::uint32_t> policy) {
@@ -2894,6 +3072,7 @@ void EmulatorSession::run()
                 if (!target)
                     return false;
                 lanes.invalidate_policy(*target);
+                async_jit_round.invalidate_policy(*target);
                 const XnuThreadId thread { pid, processor };
                 if (flavor == qos_policy && policy.size() >= qos_policy_word_count) {
                     scheduler.set_task_qos_policy(pid,
@@ -3986,12 +4165,14 @@ void EmulatorSession::run()
         std::size_t entered_lanes, bool display_callback_pending, bool display_callback_work_active,
         std::optional<XnuThreadId> display_inflight_callback_thread) {
         std::uint64_t scheduler_round_ticks = 0;
-        pending_kernel_entries = completed;
+        if (!async_jit_round.active)
+            pending_kernel_entries = completed;
         // A remote callback can append a quiesced VM to this suffix. Do not
         // recursively enter its kernel while dispatching the current SVC.
         for (std::size_t i = 0; i < completed.size(); ++i) {
             auto& prepared = completed[i];
-            pending_kernel_entries = pending_kernel_entries.subspan(1);
+            if (!async_jit_round.active)
+                pending_kernel_entries = pending_kernel_entries.subspan(1);
             if (!native_a32 && prepared.execution.error)
                 std::rethrow_exception(prepared.execution.error);
             auto& runtime = *prepared.runtime;
@@ -4157,7 +4338,7 @@ void EmulatorSession::run()
             } else if (Dynarmic::Has(
                            result.reason, Dynarmic::HaltReason::UserDefined6) &&
                        runtime.pending_exec) {
-                lanes.quiesce_all_lanes(runtime);
+                quiesce_vm(runtime.kernel->process().pid);
                 auto pending = std::move(*runtime.pending_exec);
                 runtime.pending_exec.reset();
                 const auto path = pending.image.requested_path;
@@ -4370,7 +4551,7 @@ void EmulatorSession::run()
                     runtime.kernel->notify_thread_blocked(index);
                 if (completion == XnuSliceCompletion::Terminate &&
                     runtime.kernel->process().exited) {
-                    lanes.quiesce_all_lanes(runtime);
+                    quiesce_vm(runtime.kernel->process().pid);
                     scheduler.remove_process(runtime.kernel->process().pid);
                     guest_execution_policy.forget_process(
                         runtime.kernel->process().pid);
@@ -4424,7 +4605,8 @@ void EmulatorSession::run()
             if (hard_stop && !async_native)
                 break;
         }
-        pending_kernel_entries = {};
+        if (!async_jit_round.active)
+            pending_kernel_entries = {};
         return scheduler_round_ticks;
     };
     const auto commit_ready = [&] {
@@ -5434,6 +5616,7 @@ void EmulatorSession::run()
                         ++runtime;
                         continue;
                     }
+                    quiesce_vm((*runtime)->kernel->process().pid);
                     account_runtime_jit_memory(**runtime);
                     guest_deadlines.erase((*runtime)->kernel->process().pid);
                     runtime_index.erase(**runtime);
@@ -5569,6 +5752,14 @@ void EmulatorSession::run()
         const auto callbacks = indexed_polling
             ? poll_dirty->interactive_callbacks.load(std::memory_order_acquire)
             : hid_queue.delivery_generation_snapshot();
+        // Inline delivery happens after this turn's selection. Carry its
+        // physical input preference through the drain to the next selection.
+        if (async_input_thread) {
+            const auto info = scheduler.info(*async_input_thread);
+            if (!input_preferred_thread && info && info->state == XnuThreadState::Runnable)
+                input_preferred_thread = async_input_thread;
+            async_input_thread.reset();
+        }
         std::optional<XnuThreadId> queued_input_thread;
         if (!input_preferred_thread && (hid_pending || callbacks)) {
             input_receivers.clear();
@@ -6076,10 +6267,94 @@ void EmulatorSession::run()
                     return true;
             return false;
         };
+        const auto reserve_guest_slice = [&](std::size_t processor,
+                                             std::optional<XnuThreadId> hint,
+                                             std::optional<XnuThreadId> ordinary_head) {
+            const bool cpu_diagnostics = performance_counters().cpu_source_diagnostics_enabled();
+            const auto ordinary_info = cpu_diagnostics && ordinary_head
+                ? scheduler.info(*ordinary_head) : std::nullopt;
+            auto scheduled = scheduler.reserve_slice(processor, hint);
+            if (!scheduled && hint && !async_jit && !debugger_only && scheduled_batch.empty())
+                scheduled = scheduler.reserve_slice(processor);
+            if (scheduled && cpu_diagnostics) {
+                const auto info = scheduler.info(scheduled->thread);
+                dispatch_contexts[processor] = {
+                    .dispatched_at = std::chrono::steady_clock::now(),
+                    .selected_priority = info ? info->scheduled_priority : -1,
+                    .processor = static_cast<std::uint32_t>(processor),
+                    .ordinary_process = ordinary_head ? ordinary_head->process : 0U,
+                    .ordinary_thread = ordinary_head ? ordinary_head->thread : 0U,
+                    .ordinary_priority = ordinary_info
+                        ? ordinary_info->scheduled_priority : -1,
+                    .reason = static_cast<std::uint32_t>(dispatch.reason),
+                    .preferred = preferred_thread == scheduled->thread,
+                };
+            }
+            return scheduled;
+        };
+        // Visit every free processor, including queues whose head is a
+        // sibling of a running thread. Each selected VM owns slot zero in
+        // its own cluster, independently of the host channel carrying it.
+        const auto reserve_async_lanes = [&] {
+            scheduled_batch.clear();
+            const auto yielded = frame_yield.issuer() ? frame_yield.issuer() : display_yielded_thread;
+            for (std::size_t lane = 0; lane < scheduler.processor_count() &&
+                    scheduler.runnable_count(); ++lane) {
+                const auto processor = lane == 0U ? preferred_processor
+                    : lane <= preferred_processor ? lane - 1U : lane;
+                if (async_jit_round.lanes[processor].runtime)
+                    continue;
+                const bool primary = !async_jit_round.active && scheduled_batch.empty();
+                const auto eligible = [&](XnuThreadId thread) {
+                    if (yielded == thread && (!primary || scheduler.runnable_count() > 1U))
+                        return false;
+                    const auto* runtime = runtime_index.find(thread.process);
+                    if (!runtime || runtime->kernel->process().exited)
+                        return false;
+                    // An exec boundary or recovery instruction can only run
+                    // as the sole immediate control-owner turn.
+                    if (primary)
+                        return true;
+                    if (runtime->pending_exec || guest_execution_policy.needs_progress_step(thread))
+                        return false;
+                    if (std::ranges::find(async_jit_round.awaiting_delivery, thread) !=
+                        async_jit_round.awaiting_delivery.end())
+                        return false;
+                    const auto conflicts = [runtime](const Runtime* owner) {
+                        return owner && (owner->memory == runtime->memory || owner->cpus == runtime->cpus);
+                    };
+                    for (const auto& peer : async_jit_round.lanes)
+                        if (conflicts(peer.runtime))
+                            return false;
+                    for (const auto& peer : scheduled_batch)
+                        if (conflicts(runtime_index.find(peer.thread.process)))
+                            return false;
+                    return true;
+                };
+                const auto hint = primary && processor == preferred_processor &&
+                        preferred_thread && preferred_info &&
+                        preferred_info->state == XnuThreadState::Runnable && eligible(*preferred_thread)
+                    ? preferred_thread : scheduler.peek_matching_for_processor(processor, eligible);
+                if (!hint)
+                    continue;
+                const auto ordinary = performance_counters().cpu_source_diagnostics_enabled()
+                    ? scheduler.peek_next_for_processor(processor) : std::nullopt;
+                if (auto selected = reserve_guest_slice(processor, hint, ordinary)) {
+                    scheduled_batch.push_back(*selected);
+                    const auto* chosen_runtime = runtime_index.find(hint->process);
+                    if (primary && (chosen_runtime->pending_exec ||
+                            guest_execution_policy.needs_progress_step(*hint)))
+                        break;
+                }
+            }
+        };
+        if (async_jit)
+            reserve_async_lanes();
+        const bool async_batch = async_jit && scheduled_batch.size() > 1U;
         auto reservable_ticks = remaining_ticks;
         std::optional<XnuThreadId> skipped_same_vm;
         for (std::size_t lane = 0;
-            !native_a32 && lane < guest_processor_count; ++lane) {
+            !native_a32 && !async_jit && lane < guest_processor_count; ++lane) {
             if (bounded_execution && reservable_ticks == 0)
                 break;
             // Admit a bound preference first so a serial cut cannot skip
@@ -6121,26 +6396,8 @@ void EmulatorSession::run()
                 if (!hint)
                     continue;
             }
-            const auto ordinary_info = cpu_diagnostics && ordinary_head
-                ? scheduler.info(*ordinary_head) : std::nullopt;
-            auto scheduled = scheduler.reserve_slice(processor, hint);
-            if (!scheduled && hint && !debugger_only && scheduled_batch.empty())
-                scheduled = scheduler.reserve_slice(processor);
+            const auto scheduled = reserve_guest_slice(processor, hint, ordinary_head);
             if (scheduled) {
-                if (cpu_diagnostics) {
-                    const auto info = scheduler.info(scheduled->thread);
-                    dispatch_contexts[processor] = {
-                        .dispatched_at = std::chrono::steady_clock::now(),
-                        .selected_priority = info ? info->scheduled_priority : -1,
-                        .processor = static_cast<std::uint32_t>(processor),
-                        .ordinary_process = ordinary_head ? ordinary_head->process : 0U,
-                        .ordinary_thread = ordinary_head ? ordinary_head->thread : 0U,
-                        .ordinary_priority = ordinary_info
-                            ? ordinary_info->scheduled_priority : -1,
-                        .reason = static_cast<std::uint32_t>(dispatch.reason),
-                        .preferred = preferred_thread == scheduled->thread,
-                    };
-                }
                 scheduled_batch.push_back(*scheduled);
                 if (bounded_execution) {
                     reservable_ticks -=
@@ -6164,7 +6421,7 @@ void EmulatorSession::run()
             if (debugger_only)
                 break;
         }
-        if (!native_a32) {
+        if (!native_a32 && !async_jit) {
             // A singleton input turn cannot consume a deferred grant.
             if (deferred_same_vm_thread && !scheduled_batch.empty() &&
                 scheduled_batch.front().thread != deferred_same_vm_thread &&
@@ -6208,27 +6465,9 @@ void EmulatorSession::run()
             static_cast<std::chrono::nanoseconds::rep>(
                 performance_counters().jit_block_compile_p99_nanoseconds())
         };
-        for (const auto& scheduled_value : scheduled_batch) {
-            if (!scheduler.contains(scheduled_value.thread))
-                continue;
-            auto* selected_runtime =
-                runtime_index.find(scheduled_value.thread.process);
-            if (selected_runtime == nullptr ||
-                scheduled_value.thread.thread >=
-                    selected_runtime->cpus->size()) {
-                throw std::runtime_error {
-                    "scheduler selected an unknown guest thread"
-                };
-            }
-            if (selected_runtime->kernel->process().exited) {
-                scheduler.remove_process(
-                    selected_runtime->kernel->process().pid);
-                guest_execution_policy.forget_process(
-                    selected_runtime->kernel->process().pid);
-                guest_parallelism_policy.forget_process(
-                    selected_runtime->kernel->process().pid);
-                continue;
-            }
+        const auto prepare_guest_slice = [&](PreparedGuestSlice& prepared,
+                                             const XnuScheduledSlice& scheduled_value,
+                                             Runtime* selected_runtime) {
             const auto index =
                 static_cast<std::size_t>(scheduled_value.thread.thread);
             auto& cpu = selected_runtime->cpus->cpu(index);
@@ -6282,25 +6521,51 @@ void EmulatorSession::run()
             }
             if (bounded_execution)
                 batch_ticks -= slice;
-            prepared_slices.push_back(PreparedGuestSlice {
-                .scheduled = scheduled_value,
-                .runtime = selected_runtime,
-                .thread_index = index,
-                .execution = GuestExecutionRequest {
-                    .cpu = &cpu,
-                    .execution_slot = scheduled_value.processor,
-                    .tick_budget = slice,
-                    .host_slice_budget = budget.duration,
-                    .single_step = debug_request && debug_request->kind == GdbResumeKind::Step,
-                    .result = { },
-                    .error = { },
-                    .new_host_turn = budget.new_turn,
-                    .progress_step = !native_a32 &&
-                        guest_execution_policy.needs_progress_step(scheduled_value.thread),
-                },
-                .budget = budget,
-                .host_continuation = std::nullopt,
-            });
+            prepared.scheduled = scheduled_value;
+            prepared.runtime = selected_runtime;
+            prepared.thread_index = index;
+            prepared.deferred_svc = false;
+            prepared.host_tick_budget_limited = false;
+            prepared.budget = budget;
+            prepared.host_continuation.reset();
+            prepared.admitted_at = budget_now;
+            prepared.execution = GuestExecutionRequest {
+                .cpu = &cpu,
+                .execution_slot = scheduled_value.processor,
+                .tick_budget = slice,
+                .host_slice_budget = budget.duration,
+                .single_step = debug_request && debug_request->kind == GdbResumeKind::Step,
+                .result = { },
+                .error = { },
+                .new_host_turn = budget.new_turn,
+                .progress_step = !native_a32 &&
+                    guest_execution_policy.needs_progress_step(scheduled_value.thread),
+            };
+        };
+        for (const auto& scheduled_value : scheduled_batch) {
+            if (async_batch)
+                break;
+            if (!scheduler.contains(scheduled_value.thread))
+                continue;
+            auto* selected_runtime =
+                runtime_index.find(scheduled_value.thread.process);
+            if (selected_runtime == nullptr ||
+                scheduled_value.thread.thread >=
+                    selected_runtime->cpus->size()) {
+                throw std::runtime_error {
+                    "scheduler selected an unknown guest thread"
+                };
+            }
+            if (selected_runtime->kernel->process().exited) {
+                scheduler.remove_process(
+                    selected_runtime->kernel->process().pid);
+                guest_execution_policy.forget_process(
+                    selected_runtime->kernel->process().pid);
+                guest_parallelism_policy.forget_process(
+                    selected_runtime->kernel->process().pid);
+                continue;
+            }
+            prepare_guest_slice(prepared_slices.emplace_back(), scheduled_value, selected_runtime);
         }
 
         // Serial selection can stop after its first lane. Bound that lane too,
@@ -6308,7 +6573,7 @@ void EmulatorSession::run()
         // finish before the policy can reconsider parallel execution. When
         // probing a batch, bound stable peers as well.
         std::optional<std::uint64_t> measurement_tick_limit;
-        if (!native_a32 && guest_processor_count > 1U) {
+        if (!native_a32 && !async_jit && guest_processor_count > 1U) {
             for (const auto& prepared : prepared_slices) {
                 if (prepared_slices.size() == 1U &&
                     !guest_parallelism_policy.should_serialize(
@@ -6361,7 +6626,7 @@ void EmulatorSession::run()
         const bool async_turn = async_native && !direct;
         const auto parallel_guest_batch = async_turn || (!direct && prepared_slices.size() > 1U);
         const bool interactive_pair = lane_policy.host_mapped && interactive_window && parallel_guest_batch;
-        if (physical_input && parallel_guest_batch)
+        if (physical_input && (parallel_guest_batch || async_batch))
             guest_execution_coordinator->arm_host_completions(true);
         if (!native_a32 && parallel_guest_batch) {
             // A nearly exhausted Guest quantum must not leave its lane idle
@@ -6384,6 +6649,10 @@ void EmulatorSession::run()
         bool panel_deferred = false;
         for (auto& prepared : prepared_slices) {
             auto& cpu = *prepared.execution.cpu;
+            if (!native_a32) {
+                prepared.admitted_at = admission_time;
+                cpu.set_parallel_svc_handler({});
+            }
             cpu.clear_halt();
             // A completed image preparation resumes at the lifecycle commit,
             // before any further instruction from the old address space.
@@ -6627,20 +6896,10 @@ void EmulatorSession::run()
         if (interactive_pair)
             lane_policy.observe(prepared_slices.front().execution.completed_at,
                 std::chrono::steady_clock::now());
-        serial_phase.checkpoint(PerfLatencyKind::RuntimeKernelCommit);
-        // Guest dyld can publish its fixed shared-cache mappings from an SVC.
-        // Observe that publication only after every Cpu::run has returned: the
-        // profile queue has its own lock, while executing JIT callbacks must
-        // remain free of cross-executor lock acquisition. Repeated slices for
-        // one process collapse through the monotonic generation comparison.
-        std::size_t entered_lanes = 0;
-        for (auto& prepared : prepared_slices) {
-            if (native_a32)
-                break;
-            jit_accounting.resolve(prepared.scheduled, prepared.execution, parallel_guest_batch);
-            if (prepared.execution.skipped_before_entry)
-                continue;
-            ++entered_lanes;
+        if (!async_batch)
+            serial_phase.checkpoint(PerfLatencyKind::RuntimeKernelCommit);
+        // A VM's profile publication is safe once its sole worker returns.
+        const auto observe_jit_entry = [&](const PreparedGuestSlice& prepared) {
             if (scheduler_handoff_thread == prepared.scheduled.thread)
                 scheduler_handoff_thread.reset();
             if (performance_counters().cpu_source_diagnostics_enabled() &&
@@ -6730,7 +6989,7 @@ void EmulatorSession::run()
                 slice_result.ticks_consumed != 0)
                 display_yielded_thread.reset();
             performance_counters().record_diagnostic_input_execute(
-                thread.process, thread.thread, admission_time);
+                thread.process, thread.thread, prepared.admitted_at);
             // Immediate and deferred dispatch publish wait changes at the
             // mutation itself. Faults can install a new exception continuation.
             if (lane_policy.host_mapped && slice_result.translated_code && slice_result.host_execution_ns >
@@ -6753,14 +7012,189 @@ void EmulatorSession::run()
                 if (runtime.jit_work_signal)
                     runtime.jit_work_signal->notify_work();
             }
+        };
+        std::uint64_t async_round_ticks = 0;
+        if (async_batch) {
+            using Clock = JitLanePolicy::Clock;
+            const auto round_deadline = std::min(lane_deadline,
+                Clock::now() + JitLanePolicy::async_round_limit);
+            const auto processes_at_entry = next_pid;
+            auto next_host_service = Clock::now() + std::chrono::milliseconds { 1 };
+            async_jit_round.draining = false;
+            pending_kernel_entries = async_jit_round.lanes;
+            const auto admit_async_lanes = [&](bool refill) {
+                for (const auto& scheduled : scheduled_batch) {
+                    const auto channel = scheduled.processor;
+                    auto& lane = async_jit_round.lanes[channel];
+                    auto* runtime = runtime_index.find(scheduled.thread.process);
+                    prepare_guest_slice(lane, scheduled, runtime);
+                    lane.deferred_svc = true;
+                    auto& execution = lane.execution;
+                    execution.host_channel = channel;
+                    execution.scheduled_processor = scheduled.processor;
+                    execution.execution_slot = 0;
+                    execution.exclusive_memory = runtime->precompile_tasks.empty()
+                        ? runtime->memory.get() : nullptr;
+                    execution.host_deadline = execution.new_host_turn ? round_deadline
+                        : std::min(round_deadline, lane.budget.deadline);
+                    execution.absolute_deadline = round_deadline;
+                    execution.cpu->clear_halt();
+                    execution.cpu->set_parallel_memory_allowed(false);
+                    execution.cpu->set_svc_dispatch_mode(SvcDispatchMode::Deferred);
+                    // IPC wakes must latch on execution_pending even if this
+                    // carrier has not entered Cpu::run yet.
+                    if (!scheduler.publish_reserved_slice(scheduled))
+                        throw std::logic_error { "JIT reservation is no longer pending" };
+                    async_jit_round.submit(channel, scheduler.info(scheduled.thread)->requested_qos, refill);
+                }
+            };
+            const auto deliver_async_wakes = [&] {
+                auto& pending = async_jit_round.awaiting_delivery;
+                if (async_jit_round.draining || !async_jit_round.active || pending.empty())
+                    return;
+
+                // Delivery may append wakes or synchronously quiesce peers.
+                // Visit only the original prefix and retain no iterators.
+                const auto ready_to_remove = [&](XnuThreadId thread) {
+                    if (std::ranges::any_of(async_jit_round.lanes, [thread](const auto& peer) {
+                            return peer.runtime && peer.scheduled.thread.process == thread.process;
+                        }))
+                        return false;
+                    auto* runtime = runtime_index.find(thread.process);
+                    if (!runtime || runtime->kernel->process().exited ||
+                        thread.thread >= runtime->cpus->size() ||
+                        thread.thread >= runtime->allocated.size() || !runtime->allocated[thread.thread])
+                        return true;
+                    const auto info = scheduler.info(thread);
+                    if (!info)
+                        return true;
+                    if (info->suspend_count || info->execution_pending)
+                        return false;
+                    if (runtime->frame_continuation.waiting(thread.thread) ||
+                        display_urgent_process == thread.process) {
+                        async_jit_round.request_drain();
+                        return false;
+                    }
+                    auto& kernel = *runtime->kernel;
+                    if (!kernel.has_pending_event(thread.thread))
+                        return true;
+                    const auto delivery = kernel.deliver_pending_event_outcome(
+                        runtime->cpus->cpu(thread.thread));
+                    if (delivery != EventDelivery::CompletedRunnable)
+                        return !async_jit_round.draining && !kernel.has_pending_event(thread.thread);
+                    if (kernel.process().exited) {
+                        scheduler.remove_process(thread.process);
+                        guest_execution_policy.forget_process(thread.process);
+                        guest_parallelism_policy.forget_process(thread.process);
+                        async_jit_round.request_drain();
+                        return true;
+                    }
+                    const auto delivered_input = kernel.take_last_delivered_graphics_input(thread.thread);
+                    const auto made_runnable = scheduler.make_runnable(thread);
+                    if (made_runnable && scheduler.host_continuation_allowed(thread))
+                        guest_execution_policy.host_completed(thread);
+                    if (made_runnable && delivered_input && delivered_input->physical_sequence) {
+                        performance_counters().record_diagnostic_input_runnable(
+                            *delivered_input->physical_sequence, thread.process, thread.thread);
+                        input_preferred_thread = thread;
+                        async_input_thread = thread;
+                        async_jit_round.request_drain();
+                    }
+                    return true;
+                };
+                for (unsigned pass = 0; pass < 4U && !pending.empty(); ++pass) {
+                    bool progress = false;
+                    std::size_t index = 0;
+                    for (auto remaining = pending.size(); remaining; --remaining) {
+                        if (ready_to_remove(pending[index])) {
+                            pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
+                            progress = true;
+                        } else {
+                            ++index;
+                        }
+                        if (async_jit_round.draining)
+                            return;
+                    }
+                    if (!progress)
+                        break;
+                }
+            };
+            const auto drain_due = [&] {
+                return hard_stop || host.stop_requested() || !pending_control_commands.empty() ||
+                    initial_runtime->kernel->process().exited || next_pid != processes_at_entry ||
+                    Clock::now() >= round_deadline ||
+                    host_activity_generation.load(std::memory_order_acquire) != polled_host_activity_generation ||
+                    (physical_input && physical_input->generation.generation() != input_observed) ||
+                    initial_runtime->kernel->display_submitted_frames() != observed_display_submissions;
+            };
+            try {
+                admit_async_lanes(false);
+                while (async_jit_round.active) {
+                    if (!async_jit_round.draining && drain_due())
+                        async_jit_round.request_drain();
+                    auto* lane = async_jit_round.wait_until(async_jit_round.draining ? next_host_service
+                        : std::min(next_host_service, round_deadline));
+                    if (Clock::now() >= next_host_service) {
+                        service_host();
+                        next_host_service = Clock::now() + std::chrono::milliseconds { 1 };
+                    }
+                    if (!lane)
+                        continue;
+
+                    auto& prepared = prepared_slices.emplace_back(std::move(*lane));
+                    lane->runtime = nullptr;
+                    serial_phase.checkpoint(PerfLatencyKind::RuntimeKernelCommit);
+                    if (jit_accounting.resolve_async(prepared.scheduled, prepared.execution)) {
+                        observe_jit_entry(prepared);
+                        async_round_ticks = std::max(async_round_ticks,
+                            commit_slices(prepared_slices, async_jit_round.active, display_callback_pending,
+                                display_callback_work_active, display_inflight_callback_thread));
+                        async_jit_round.finish_suspend_quiesces();
+                        prepared.runtime->jit_cache_activity.note_execution(Clock::now());
+                    }
+                    if (prepared.runtime->pending_exec || prepared.runtime->kernel->process().exited ||
+                        scheduler_handoff_thread || drain_due())
+                        async_jit_round.request_drain();
+                    prepared_slices.clear();
+                    deliver_async_wakes();
+                    async_jit_round.finish_suspend_quiesces();
+                    --async_jit_round.active;
+                    serial_phase.checkpoint(PerfLatencyKind::RuntimeGuestExecution);
+                    if (!async_jit_round.draining && async_jit_round.active && scheduler.runnable_count()) {
+                        // Host-mapped clock reads are live. Device callbacks
+                        // and full Mach polling stay on the quiescent owner.
+                        synchronize_scheduler_time(initial_runtime->kernel->current_absolute_time());
+                        reserve_async_lanes();
+                        admit_async_lanes(true);
+                    }
+                }
+            } catch (...) {
+                async_jit_round.drain();
+                throw;
+            }
+            pending_kernel_entries = {};
+            async_jit_round.awaiting_delivery.clear();
+            async_jit_round.coordinator.poll_host_completions();
+        }
+
+        std::size_t entered_lanes = 0;
+        for (auto& prepared : prepared_slices) {
+            if (native_a32)
+                break;
+            jit_accounting.resolve(prepared.scheduled, prepared.execution, parallel_guest_batch);
+            if (prepared.execution.skipped_before_entry)
+                continue;
+            ++entered_lanes;
+            observe_jit_entry(prepared);
         }
 
         if (direct)
             lanes.try_collect();
         auto& completed_slices = async_native ? lanes.ready : prepared_slices;
-        const bool ran_thread = !completed_slices.empty();
-        const auto scheduler_round_ticks = commit_slices(completed_slices, entered_lanes,
-            display_callback_pending, display_callback_work_active, display_inflight_callback_thread);
+        const bool ran_thread = async_batch || !completed_slices.empty();
+        const auto scheduler_round_ticks = async_batch ? async_round_ticks
+            : commit_slices(completed_slices, entered_lanes, display_callback_pending,
+                  display_callback_work_active, display_inflight_callback_thread);
         lanes.ready.clear();
         serial_phase.checkpoint(PerfLatencyKind::RuntimeDisplayRefresh);
         if (device_time_policy == DeviceTimePolicy::DeterministicExecution) {

@@ -1793,7 +1793,36 @@ public:
         performance_counters().record_svc();
         ++svc_calls_;
         svc_ = immediate;
+        struct MemoryPause {
+            AddressSpace& memory;
+            explicit MemoryPause(AddressSpace& value) : memory(value)
+            { memory.suspend_parallel_access(); }
+            ~MemoryPause() { memory.resume_parallel_access(); }
+        };
         if (owner_->svc_dispatch_mode_ == SvcDispatchMode::Deferred) {
+            if (owner_->parallel_svc_handler_ && !FilePageFaultScope::suspended()) {
+                // While bound, Cpu::registers()/cpsr() alias the live JIT state
+                // in both directions. Save the post-SVC frame for serial retry.
+                const auto registers = jit_->Regs();
+                const auto cpsr = jit_->Cpsr();
+                const auto try_fast = [&] {
+                    // A speculative copyin miss belongs to serial dispatch,
+                    // not the enclosing instruction's page-fault retry.
+                    FilePageFaultScope faults;
+                    std::optional<MemoryPause> pause;
+                    if (GuestExecutionCoordinator::in_execution_channel())
+                        pause.emplace(memory_);
+                    return owner_->parallel_svc_handler_(*owner_, immediate) &&
+                        !FilePageFaultScope::suspended();
+                };
+                if (try_fast()) {
+                    svc_.reset();
+                    maybe_check_host_yield(0, true);
+                    return;
+                }
+                jit_->Regs() = registers;
+                jit_->SetCpsr(cpsr);
+            }
             jit_->HaltExecution(Dynarmic::HaltReason::UserDefined2);
             return;
         }
@@ -1802,12 +1831,7 @@ public:
             const auto before = ObserveState();
 #endif
             if (GuestExecutionCoordinator::in_execution_channel()) {
-                struct MemoryPause {
-                    AddressSpace& memory;
-                    explicit MemoryPause(AddressSpace& value) : memory(value)
-                    { memory.suspend_parallel_access(); }
-                    ~MemoryPause() { memory.resume_parallel_access(); }
-                } pause { memory_ };
+                const MemoryPause pause { memory_ };
                 owner_->svc_handler_(*owner_, immediate);
             } else {
                 owner_->svc_handler_(*owner_, immediate);
@@ -6547,6 +6571,10 @@ void Cpu::restore_thread_state(CpuThreadState state)
 void Cpu::set_svc_handler(SvcHandler handler)
 {
     svc_handler_ = std::move(handler);
+}
+void Cpu::set_parallel_svc_handler(ParallelSvcHandler handler)
+{
+    parallel_svc_handler_ = std::move(handler);
 }
 void Cpu::set_svc_dispatch_mode(SvcDispatchMode mode)
 {

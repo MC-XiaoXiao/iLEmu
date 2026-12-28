@@ -810,6 +810,10 @@ private:
     [[nodiscard]] std::optional<T> exchange_integer(
         std::uint32_t address, T value, const ExecutionMemoryContext* context);
 
+    template <typename T>
+    [[nodiscard]] std::optional<T> exchange_split_integer_locked(std::uint32_t address,
+        const T* expected, T value, const ExecutionMemoryContext* context);
+
     [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
     [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
@@ -878,7 +882,8 @@ private:
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
         std::uint32_t address, Page& page, bool* jit_eligibility_changed = nullptr,
-        bool guest_write = false, const ExecutionMemoryContext* context = nullptr);
+        bool guest_write = false, const ExecutionMemoryContext* context = nullptr,
+        bool backing_locked = false);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
