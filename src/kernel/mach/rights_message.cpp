@@ -438,19 +438,20 @@ namespace ilemu::port_mig {
 std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state, const ProcessContext& process,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address)
+    std::uint32_t reply_name, std::uint32_t receive_address,
+    std::span<const std::byte> captured)
 {
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
+    std::array<std::byte, 52> storage;
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
+        return std::nullopt;
+    const auto identifier = read_little_word(bytes, 20U);
     const auto inserting = identifier == id(Routine::mach_port_insert_right);
     const auto size = inserting ? 52U : 40U;
     const auto capacity = inserting ? 44U : 48U;
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity, inserting);
+        process, registers, bits, reply_name, size, capacity, inserting, bytes);
     if (!destination)
-        return std::nullopt;
-    std::array<std::byte, 52> storage;
-    const auto bytes = std::span { storage }.first(size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
         return std::nullopt;
     const auto task = state.task_port_pids.at(destination->task_object);
     const auto target = state.processes.find(task);

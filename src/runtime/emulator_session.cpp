@@ -7086,10 +7086,16 @@ void EmulatorSession::run()
             const auto round_start = Clock::now();
             auto round_deadline = std::min(lane_deadline,
                 round_start + JitLanePolicy::async_round_limit(interactive_window));
-            // Shared devices require a serial clock sync. Indexed task-local
-            // timers only bound the next wait and are polled inline below.
+            // Read process-local timer state before admitting any lanes. A
+            // later rearm in any task requires a fresh serial device pass.
+            const auto local_timer_generation =
+                initial_runtime->kernel->local_device_timer_generation_snapshot();
+            const auto initial_device_deadline =
+                initial_runtime->kernel->next_local_device_timer_deadline();
             const auto clamp_timers = [&](const CompatibilityKernel& kernel) {
                 auto guest = next_sibling_local_timer_deadline.value_or(EventPollGate::never);
+                if (initial_device_deadline)
+                    guest = std::min(guest, *initial_device_deadline);
                 if (const auto timer = kernel.shared_timer_deadline_snapshot().deadline)
                     guest = std::min(guest, *timer);
                 if (guest != EventPollGate::never)
@@ -7198,6 +7204,7 @@ void EmulatorSession::run()
             };
             const auto drain_due = [&] {
                 return hard_stop || host.stop_requested() || !pending_control_commands.empty() ||
+                    initial_runtime->kernel->local_device_timer_generation_snapshot() != local_timer_generation ||
                     next_pid != processes_at_entry ||
                     urgent_host_generation.load(std::memory_order_acquire) != urgent_observed ||
                     (physical_input && physical_input->generation.generation() != input_observed) ||

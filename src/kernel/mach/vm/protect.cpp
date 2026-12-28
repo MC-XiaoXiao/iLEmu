@@ -14,7 +14,7 @@ using namespace mach_support;
 
 std::uint32_t Protection::execute(AddressSpace& memory, Cpu& cpu,
     std::uint64_t address, std::uint64_t size, bool wide,
-    bool set_maximum, std::uint32_t protection)
+    bool set_maximum, std::uint32_t protection, bool thread_only)
 {
     // vm_user.c validates in the endpoint's integer width before zero-size.
     constexpr std::uint32_t copy = 0x10U;
@@ -27,6 +27,9 @@ std::uint32_t Protection::execute(AddressSpace& memory, Cpu& cpu,
     constexpr auto limit = std::uint64_t { 1 } << 32U;
     if (address >= limit || size > limit - address)
         return darwin::mach::invalid_address;
+    const bool had_executable_pages = memory.has_executable_pages(
+        static_cast<std::uint32_t>(address),
+        static_cast<std::uint32_t>(std::min(size, std::uint64_t { UINT32_MAX })));
     const auto result = memory.protect_with_result(
         static_cast<std::uint32_t>(address),
         static_cast<std::uint32_t>(std::min(size, std::uint64_t { UINT32_MAX })),
@@ -34,7 +37,8 @@ std::uint32_t Protection::execute(AddressSpace& memory, Cpu& cpu,
         (protection & copy) != 0U);
     if (!result.succeeded)
         return result.protection_failure ? 2U : darwin::mach::invalid_address;
-    if (result.executable_permissions_changed) {
+    if (result.executable_permissions_changed &&
+        (!thread_only || had_executable_pages)) {
         constexpr auto mask = std::uint64_t { AddressSpace::page_size - 1U };
         const auto first = address & ~mask;
         const auto end = (address + size + mask) & ~mask;
@@ -46,7 +50,7 @@ std::uint32_t Protection::execute(AddressSpace& memory, Cpu& cpu,
 
 std::uint32_t Protection::evaluate_locked(AddressSpace& memory, Cpu& cpu,
     const KernelSharedState& state, std::uint32_t caller,
-    std::uint32_t object, std::span<const std::byte> bytes)
+    std::uint32_t object, std::span<const std::byte> bytes, bool thread_only)
 {
     const auto width = mach_vm_support::MachVmWireFormat::for_interface(
         read_little_word(bytes, 20U) == 4802U, state.darwin_version)
@@ -64,7 +68,7 @@ std::uint32_t Protection::evaluate_locked(AddressSpace& memory, Cpu& cpu,
     return execute(memory, cpu, read_address(32U),
         read_address(32U + width), width == 8U,
         read_little_word(bytes, 32U + 2U * width) != 0U,
-        read_little_word(bytes, 36U + 2U * width));
+        read_little_word(bytes, 36U + 2U * width), thread_only);
 }
 
 std::optional<std::uint32_t> Protection::dispatch_locked(AddressSpace& memory,
@@ -80,7 +84,8 @@ std::optional<std::uint32_t> Protection::dispatch_locked(AddressSpace& memory,
 std::optional<std::uint32_t> Protection::try_synchronous_locked(AddressSpace& memory,
     Cpu& cpu, KernelSharedState& state, const ProcessContext& process,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
+    std::uint32_t reply_name, std::uint32_t receive_address,
+    std::uint32_t identifier, bool thread_only)
 {
     const auto width = mach_vm_support::MachVmWireFormat::for_interface(
         identifier == 4802U, state.darwin_version)
@@ -101,7 +106,8 @@ std::optional<std::uint32_t> Protection::try_synchronous_locked(AddressSpace& me
     // Protection can make the reply buffer unwritable. Once it executes,
     // return copyout's error without dispatching the operation a second time.
     const auto result = evaluate_locked(
-        memory, cpu, state, process.pid, destination->task_object, bytes);
+        memory, cpu, state, process.pid, destination->task_object, bytes,
+        thread_only);
     state.mach_port_objects.make_send_once(destination->reply_object);
     return mach_ipc::copyout_kernel_reply_locked<3>(memory, state, receive_address,
         reply_name, destination->reply_object, identifier, std::array { 0U, 1U, result });

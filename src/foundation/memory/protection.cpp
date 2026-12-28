@@ -57,6 +57,7 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     if (result.executable_permissions_changed) {
         stamp_instruction_pages_locked(first, end);
         bump_executable_content_generation_locked();
+        bump_executable_code_generation_locked();
     }
     return { .succeeded = true,
         .executable_permissions_changed = result.executable_permissions_changed };

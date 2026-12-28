@@ -72,9 +72,14 @@ std::optional<std::uint32_t> Context::dispatch_locked(
 std::optional<std::uint32_t> Context::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& process, std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
+    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address,
+    std::span<const std::byte> captured)
 {
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
+    std::array<std::byte, 44> storage;
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
+        return std::nullopt;
+    const auto identifier = read_little_word(bytes, 20U);
     const bool get = identifier == get_identifier;
     const auto width = mach_vm_support::MachVmWireFormat::for_port_context(
         state.darwin_version)
@@ -82,13 +87,9 @@ std::optional<std::uint32_t> Context::try_synchronous_locked(
     const auto request_size = get ? 36U : 36U + width;
     const auto reply_capacity = get ? 44U + width : 44U;
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, request_size, reply_capacity);
+        process, registers, bits, reply_name, request_size, reply_capacity, false, bytes);
     if (!destination ||
         !memory.accessible(receive_address, reply_capacity, MemoryPermission::Write))
-        return std::nullopt;
-    std::array<std::byte, 44> storage;
-    const auto bytes = std::span { storage }.first(request_size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
         return std::nullopt;
     // No state changes precede the last fallback check. Non-default headers,
     // trailers, small/read-only output or queued replies use normal IPC.

@@ -790,6 +790,13 @@ public:
     {
         return shared_state_->local_device_timer_generation_snapshot();
     }
+    [[nodiscard]] std::optional<std::uint64_t> next_local_device_timer_deadline() const
+    {
+        const auto local = local_device_timer_deadlines();
+        if (local.interval && local.audio)
+            return std::min(*local.interval, *local.audio);
+        return local.interval ? local.interval : local.audio;
+    }
     // The control owner shares one snapshot across siblings. A local
     // timer mutation or a shared publication still takes the full path.
     // Returns this sibling's earliest next local device deadline (interval/audio).
@@ -798,22 +805,12 @@ public:
     {
         if (shared.generation != shared_state_->kernel_event_generation_snapshot())
             shared = shared_timer_deadline_snapshot();
-        const bool stale =
-            local_device_timer_generation_ != local_device_timer_state_generation_;
-        const auto& local = stale ? local_device_timer_deadlines()
-                                  : local_device_timer_deadlines_;
-        if ((shared.deadline && *shared.deadline <= now) ||
-            (local.interval && *local.interval <= now) ||
-            (local.audio && *local.audio <= now)) {
+        const auto local = next_local_device_timer_deadline();
+        if ((shared.deadline && *shared.deadline <= now) || (local && *local <= now)) {
             service_time_dependent_devices(now);
-            const auto& updated = local_device_timer_deadlines();
-            if (updated.interval && updated.audio)
-                return std::min(*updated.interval, *updated.audio);
-            return updated.interval ? updated.interval : updated.audio;
+            return next_local_device_timer_deadline();
         }
-        if (local.interval && local.audio)
-            return std::min(*local.interval, *local.audio);
-        return local.interval ? local.interval : local.audio;
+        return local;
     }
     [[nodiscard]] std::string wait_reason(std::size_t processor) const;
 
@@ -967,8 +964,10 @@ private:
     [[nodiscard]] bool dispatch_bsd_filesystem_timestamps(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number, bool thread_only = false);
-    void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number,
+        bool filesystem_locked = false);
     bool try_simple_mach_send(Cpu& cpu);
+    bool try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap);
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
@@ -990,7 +989,7 @@ private:
     void dispatch_bsd_socket(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
         std::optional<std::uint32_t> lane_flags = {}, std::span<const KeventValue> changes = {});
-    bool try_lane_kevent(Cpu& cpu);
+    bool try_lane_kevent(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number);
@@ -1087,7 +1086,8 @@ private:
     void bsd_socket_write_error(Cpu& cpu, std::uint32_t fd, std::uint32_t error);
     void signal_socket_write_error(std::uint32_t error, const SocketOptions* options);
     [[nodiscard]] bool unmap_memory(
-        Cpu& cpu, std::uint32_t address, std::uint32_t size);
+        Cpu& cpu, std::uint32_t address, std::uint32_t size,
+        bool thread_only = false);
     void trace_unknown(Cpu& cpu, std::string kind, std::uint32_t number);
     [[nodiscard]] std::filesystem::path resolve_guest_path(
         const std::string& path, bool follow_final_symlink = true,

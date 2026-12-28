@@ -1247,7 +1247,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
         std::optional<darwin::sysctl::ObjectIdentifier> named_identifier;
         std::array<std::byte, darwin::sysctl::maximum_name_components *
                                   sizeof(std::uint32_t)> numeric_name;
-        if (validated) {
+        if (validated && registers[1] == 2U) {
             named_identifier = darwin::sysctl::ObjectIdentifier {
                 { validated->node, validated->leaf }, 2 };
         } else if (number == darwin::syscall::posix_semaphore_get_value) {
@@ -1301,6 +1301,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                 return std::nullopt;
             if (named_identifier)
                 return named_identifier->components[index];
+            if (validated && index < 2U)
+                return index == 0U ? validated->node : validated->leaf;
             const auto offset = index * sizeof(std::uint32_t);
             return std::to_integer<std::uint32_t>(numeric_name[offset]) |
                    (std::to_integer<std::uint32_t>(numeric_name[offset + 1U]) << 8U) |
@@ -1757,7 +1759,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
 
             const auto record_size =
                 darwin::sysctl::arm32_kernel_process_info_size;
-            const auto bytes_for_records = [record_size](std::size_t count)
+            const auto bytes_for_records = [](std::size_t count)
                 -> std::optional<std::uint32_t> {
                 if (count > std::numeric_limits<std::uint32_t>::max() /
                                 record_size)

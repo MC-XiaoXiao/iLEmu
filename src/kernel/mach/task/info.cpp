@@ -209,14 +209,16 @@ std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& m
     KernelSharedState& state, const ProcessContext& process,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address,
-    const TaskMemoryStatisticsQuery& query, const TaskStatisticsQuery& time_query)
+    const TaskMemoryStatisticsQuery& query, const TaskStatisticsQuery& time_query,
+    std::span<const std::byte> captured)
 {
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, 40U, 44U);
-    if (!destination)
+    std::array<std::byte, 40> storage;
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
         return std::nullopt;
-    std::array<std::byte, 40> bytes;
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
+    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
+        process, registers, bits, reply_name, 40U, 44U, false, bytes);
+    if (!destination)
         return std::nullopt;
     const auto capacity = read_little_word(bytes, 36U);
     const auto count = word_count(

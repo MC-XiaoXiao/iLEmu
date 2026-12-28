@@ -517,6 +517,10 @@ public:
     [[nodiscard]] bool needs_file_fault(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool accessible(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
+    // Conservative on overflow; callers use this to reject inline VM changes
+    // that could invalidate live JIT translations.
+    [[nodiscard]] bool has_executable_pages(
+        std::uint32_t address, std::uint32_t size) const;
     // Returns true only for executable, non-writable file-backed pages whose
     // resident backing has not entered shared-write or copy-on-write state.
     // Anonymous and dynamically shared code remains conservative and mutable.
@@ -546,6 +550,10 @@ public:
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
     [[nodiscard]] std::uint64_t executable_content_generation() const noexcept;
+    // Monotonic stamp for changes that can invalidate executable translations.
+    // Unlike executable_content_generation(), ordinary mapping bookkeeping does
+    // not advance this value.
+    [[nodiscard]] std::uint64_t executable_code_generation() const noexcept;
     // Monotonic notification stamp for executable ranges that have become
     // eligible for persistent translation-profile reuse. Unlike the broader
     // executable content generation, this advances only when a newly stable
@@ -908,6 +916,7 @@ private:
     void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
     void invalidate_native_mirrors_locked() const noexcept;
     void bump_executable_content_generation_locked() noexcept;
+    void bump_executable_code_generation_locked() noexcept;
     void stamp_instruction_pages_locked(std::uint32_t, std::uint64_t end);
     void add_page_permissions_locked(
         std::uint32_t address, std::uint64_t end, MemoryPermission permissions);
@@ -1033,6 +1042,7 @@ private:
     std::unordered_set<std::uint32_t> write_tracked_pages_;
     std::uint64_t write_generation_ { };
     std::atomic<std::uint64_t> executable_content_generation_ { 1U };
+    std::atomic<std::uint64_t> executable_code_generation_ { 1U };
     std::atomic<std::uint64_t> translation_profile_mapping_generation_ { 1U };
     std::map<std::uint64_t, MappingLease> mapping_leases_;
     std::uint64_t next_mapping_lease_token_ { 1 };

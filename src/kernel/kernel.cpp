@@ -5612,13 +5612,15 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
     // Preserve cheap rejection of unsupported native entries. The JIT must
     // validate continuation under the same lock as the successful operation.
     std::optional<TaskEntryLock> task_lock;
+    const bool exclusive_jit_vm = !allow_vm_mutations && memory_.owns_exclusive_access();
     const auto enter_task = [&] {
         task_lock.emplace(mutex_, std::try_to_lock);
         return task_lock->owns_lock() && (allow_vm_mutations || can_dispatch_parallel(cpu));
     };
     const auto writable = [&](std::uint32_t address, std::uint32_t size) {
         return memory_.private_anonymous_range(address, size) &&
-            memory_.accessible(address, size, MemoryPermission::Write);
+            memory_.accessible(address, size, MemoryPermission::Write) &&
+            (allow_vm_mutations || !memory_.has_executable_pages(address, size));
     };
     const auto number = cpu.registers()[12];
     if (!allow_vm_mutations && number == darwin::arm_fast_trap::syscall_number) {
@@ -5646,8 +5648,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             return false;
         break;
     case 10: case 12: case 14:
-        // Dynarmic still owns the live fastmem view and code cache.
-        if (!allow_vm_mutations)
+        if (!allow_vm_mutations && !exclusive_jit_vm)
             return false;
         [[fallthrough]];
     case 16: case 17: case 18: case 19: case 21: case 24: case 25: {
@@ -5656,6 +5657,21 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         if (!enter_task())
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
+        if (!allow_vm_mutations) {
+            const auto& r = cpu.registers();
+            if ((trap == 10U && !writable(r[1], 8U)) ||
+                (trap == 16U && !writable(r[2], 4U)) ||
+                (trap == 24U && !writable(r[4], 4U)))
+                return false;
+            if (trap == 12U && (r[2] || r[4] ||
+                    !memory_.private_anonymous_range(r[1], r[3]) ||
+                    memory_.has_executable_pages(r[1], r[3])))
+                return false;
+            if (trap == 14U && (r[2] || r[4] || (r[6] & 4U) ||
+                    !memory_.private_anonymous_range(r[1], r[3]) ||
+                    memory_.has_executable_pages(r[1], r[3])))
+                return false;
+        }
         const bool handled = trap < 16
             ? dispatch_mach_vm_kernel_rpc_trap(cpu, trap, true)
             : dispatch_mach_port_kernel_rpc_trap(cpu, trap, true);
@@ -5673,15 +5689,12 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             return false;
         const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
         const auto& r = cpu.registers();
-        if (!memory_.private_anonymous_range(r[3], 4) ||
-            !memory_.accessible(r[3], 4, MemoryPermission::Write))
+        if (!writable(r[3], 4))
             return false;
         std::optional<std::uint32_t> capacity;
         if (trap == 72) {
             capacity = memory_.read_resident_u32(r[3]);
-            if (!capacity || *capacity > 5120U || (*capacity &&
-                    (!memory_.private_anonymous_range(r[2], *capacity) ||
-                        !memory_.accessible(r[2], *capacity, MemoryPermission::Write))))
+            if (!capacity || *capacity > 5120U || (*capacity && !writable(r[2], *capacity)))
                 return false;
         } else if (r[2] && !memory_.private_anonymous_range(r[1], r[2])) {
             return false;
@@ -5730,6 +5743,12 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
+            if (try_synchronous_mach_rpc(cpu, trap)) {
+                if (auto* entry = execution::KernelEntryScope::current())
+                    charge_thread_entry(*entry);
+                task_syscalls_->record_mach();
+                return true;
+            }
             // The simple path excludes port and port-set waiters under
             // mach_mutex and only publishes a poll signal to the receiver.
             if (!try_simple_mach_send(cpu))
@@ -5775,16 +5794,27 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 } else if (state.mach_port_set_links_by_member.contains(member)) {
                     return false;
                 }
-                if (!pending_mach_receives_.empty() || !state.mach_send_waiters.empty() ||
+                if (pending_mach_receives_.contains(cpu.processor_id()) ||
+                    state.mach_receive_waiters.first(member) ||
+                    state.mach_receive_waiters.first(*object) ||
                     state.preferred_mach_receive_waiter_locked(member) ||
+                    state.preferred_mach_receive_waiter_locked(*object) ||
+                    !state.mach_send_waiters.empty() ||
                     state.mach_send_possible_armed_destinations.contains(member))
                     return false;
                 const auto& message = state.mach_queues.at(member).front();
                 if (message.bytes.size() < darwin::mig_wire::message_header_size ||
                     message.bytes.size() > AddressSpace::page_size ||
                     (mach_support::read_little_word(message.bytes, 0) & darwin::mig_wire::message_complex_bit) ||
-                    mach_support::read_little_word(message.bytes, 12) ||
-                    message.reply_object || message.reply_right || message.voucher_object ||
+                    (mach_support::read_little_word(message.bytes, 12) &&
+                        !message.reply_object) ||
+                    (message.reply_object &&
+                        (message.reply_right != xnu::ipc::Right::SendOnce ||
+                            !state.mach_port_objects.contains(*message.reply_object) ||
+                            state.task_resume_port_pids.contains(*message.reply_object) ||
+                            !mach_support::read_little_word(message.bytes, 12))) ||
+                    (!message.reply_object && message.reply_right) ||
+                    message.voucher_object ||
                     message.voucher_right || message.importance ||
                     (message.destination_send_object &&
                         (*message.destination_send_object != member ||
@@ -5792,7 +5822,13 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                             state.task_resume_port_pids.contains(member) ||
                             state.mach_fileports.contains(member) || state.mach_vouchers.contains(member) ||
                             state.mach_memory_entries.contains(member))) ||
-                    message.destination_send_once_object || !message.port_transfers.empty() ||
+                    (message.destination_send_once_object &&
+                        (*message.destination_send_once_object != member ||
+                            state.task_resume_port_pids.contains(member) ||
+                            state.mach_fileports.contains(member) ||
+                            state.mach_vouchers.contains(member) ||
+                            state.mach_memory_entries.contains(member))) ||
+                    !message.port_transfers.empty() ||
                     !message.ool_payloads.empty() || !message.ool_port_arrays.empty() ||
                     !message.receive_pointer_fixups.empty() || message.sender_pid == 1 ||
                     message.graphics_input_sequence || message.display_vsync_connection_object ||
@@ -5800,8 +5836,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     return false;
                 const auto address = trap == 32 && r[8] ? r[8] : r[0];
                 const auto size = mach_ipc::receive_buffer_size(message.bytes.size(), r[1], state.darwin_version);
-                if (size > r[3] || !memory_.private_anonymous_range(address, static_cast<std::uint32_t>(size)) ||
-                    !memory_.accessible(address, size, MemoryPermission::Write))
+                if (size > r[3] || !writable(address, static_cast<std::uint32_t>(size)))
                     return false;
                 PendingMachReceive receive { address, r[3], r[4], r[1], cpu.processor_id(),
                     0, object, is_set, HidEventSystemHle::can_retry_receive(cpu), 0,
@@ -5812,7 +5847,8 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 if (auto* entry = execution::KernelEntryScope::current())
                     charge_thread_entry(*entry);
                 task_syscalls_->record_mach();
-                process_.waiting_for_events = false;
+                if (pending_event_processors_.empty())
+                    process_.waiting_for_events = false;
                 r[0] = result->status;
                 // A live JIT callback has no wait halt to clear. A stop
                 // already pending here belongs to a concurrent interrupt.
@@ -5843,16 +5879,18 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
     default:
         switch (number) {
         case 73: case 74: case 75: case 197:
-            if (!allow_vm_mutations)
+            if (!allow_vm_mutations && !exclusive_jit_vm)
                 return false;
             [[fallthrough]];
-        case 6: case 399: case 338: case 340: case 336: case 381:
+        case 6: case 399: case 33: case 338: case 340: case 336: case 381:
         case 202: case 339:
-        case 48: case 329: case 500: case 516: case darwin::syscall::fcntl:
+        case 46: case 48: case 329: case 500: case 516:
+        case darwin::syscall::fcntl: case 406:
         case 302: case 304: case 308: case 309: {
             // close_nocancel is an alias. Check the actual firmware binding
             // as well as the canonical close handler before sharing its path.
-            const auto canonical = number == 399 ? 6U : number;
+            const auto canonical = number == 399 ? 6U
+                : number == 406 ? darwin::syscall::fcntl : number;
             if (!shared_state_->bsd_dispatch_table.has_direct_handler(canonical) ||
                 (number != canonical && !shared_state_->bsd_dispatch_table.has_direct_handler(number, canonical)))
                 return false;
@@ -5861,7 +5899,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
             const auto& r = cpu.registers();
             switch (number) {
-            case 6: case 399: case 338: case 340:
+            case 6: case 399: case 33: case 338: case 340:
                 if (!try_lane_filesystem(cpu, number))
                     return false;
                 break;
@@ -5872,8 +5910,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                         r[2] == flavor_pid_bsd_info_with_identity || r[2] == flavor_pid_unique_identifier_info ||
                         r[2] == flavor_pid_path_info);
                 if ((!pid_info && !(r[0] == call_dirty_control && r[2] == dirty_control_get)) ||
-                    (r[6] && (r[6] > 65536U || !memory_.private_anonymous_range(r[5], r[6]) ||
-                        !memory_.accessible(r[5], r[6], MemoryPermission::Write))) ||
+                    (r[6] && (r[6] > 65536U || !writable(r[5], r[6]))) ||
                     !dispatch_bsd_process_information(cpu, number))
                     return false;
                 break;
@@ -5885,11 +5922,15 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             case 73: case 74: case 75:
                 if (number != 75 && r[1] && !memory_.private_anonymous_range(r[0], r[1]))
                     return false;
+                if (!allow_vm_mutations && number != 75 &&
+                    (memory_.has_executable_pages(r[0], r[1]) ||
+                        (number == 74 && (r[2] & 4U))))
+                    return false;
                 dispatch_bsd_descriptor_memory(cpu, number, true);
                 break;
             case 197: {
                 if (r[3] != (darwin::map_flag::anonymous | darwin::map_flag::private_copy) ||
-                    r[4] != UINT32_MAX)
+                    r[4] != UINT32_MAX || (!allow_vm_mutations && (r[2] & 4U)))
                     return false;
                 PendingFileMapping mapping;
                 std::copy_n(r.begin(), mapping.arguments.size(), mapping.arguments.begin());
@@ -5898,51 +5939,98 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             }
             case 202: {
                 using namespace darwin::sysctl;
-                if (r[1] != 2 || r[4] || r[5] || !memory_.private_anonymous_range(r[0], 8) ||
-                    !memory_.private_anonymous_range(r[3], 4))
+                if (r[1] < 2U || r[1] > 4U ||
+                    !memory_.private_anonymous_range(r[0], r[1] * 4U) ||
+                    !memory_.accessible(r[0], r[1] * 4U, MemoryPermission::Read) ||
+                    !writable(r[3], 4))
                     return false;
                 const auto node = memory_.read32(r[0]);
                 const auto leaf = memory_.read32(r[0] + 4);
                 const auto size = memory_.read32(r[3]);
-                if (!node || !leaf || !size || (r[2] && *size &&
-                        !memory_.private_anonymous_range(r[2], *size)))
+                if (!node || !leaf || !size || *size > 65536U ||
+                    (r[2] && *size && !writable(r[2], *size)))
+                    return false;
+                const bool name_to_oid = *node == control_unspecified &&
+                    *leaf == operation_name_to_oid && r[1] == 2U &&
+                    r[4] && r[5] && r[5] < 1024U &&
+                    memory_.private_anonymous_range(r[4], r[5]) &&
+                    memory_.accessible(r[4], r[5], MemoryPermission::Read);
+                const bool oid_metadata = *node == control_unspecified &&
+                    (*leaf == operation_oid_to_name || *leaf == operation_oid_format) &&
+                    r[1] == 4U && !r[4] && !r[5];
+                const bool vfs = *node == control_vfs && *leaf == vfs_generic &&
+                    r[1] == 3U && !r[4] && !r[5] &&
+                    memory_.read32(r[0] + 8U) == vfs_max_type_number;
+                if ((r[4] || r[5]) && !name_to_oid)
                     return false;
                 const bool hardware = *node == control_hardware &&
+                    r[1] == 2U &&
                     ((*leaf >= 1 && *leaf <= 7) || *leaf == 11 || *leaf == 13 ||
                         (*leaf >= hardware_cache_line && *leaf <= hardware_l3_cache_size) ||
                         *leaf == hardware_memory_size || is_hardware_cpu_count_selector(*leaf) ||
                         *leaf == hardware_target_type);
                 const bool kernel = *node == control_kernel &&
+                    r[1] == 2U &&
                     ((*leaf >= kernel_operating_system_type && *leaf <= kernel_version) ||
                         (*leaf >= 6 && *leaf <= 8) || *leaf == kernel_clock_rate ||
-                        *leaf == kernel_build_version || *leaf == kernel_maximum_files_per_process);
-                if (!hardware && !kernel)
+                        *leaf == kernel_build_version || *leaf == kernel_maximum_files_per_process ||
+                        *leaf == kernel_boot_arguments || *leaf == kernel_boot_session_uuid ||
+                        *leaf == kernel_monotonic_clock_usecs || *leaf == kernel_boot_time);
+                if (!hardware && !kernel && !name_to_oid && !oid_metadata && !vfs)
                     return false;
+                // A sibling may rewrite oldlenp between validation and copyout.
                 dispatch_bsd_events(cpu, number, LaneSysctl { *node, *leaf, *size });
                 break;
             }
             case 339: {
                 const auto fd = r[0];
-                if (duplicated_descriptors_.contains(fd) ||
-                    (!kqueues_.contains(fd) && !virtual_descriptors_.contains(fd) &&
-                        !virtual_block_descriptors_.contains(fd)) ||
-                    !memory_.private_anonymous_range(r[1], 108))
+                if (!writable(r[1], 108))
                     return false;
-                dispatch_bsd_fstat64(cpu, number);
+                const auto duplicate = duplicated_descriptors_.find(fd);
+                const auto target = duplicate == duplicated_descriptors_.end()
+                    ? fd : duplicate->second;
+                const bool virtual_fd = kqueues_.contains(target) ||
+                    virtual_descriptors_.contains(target) ||
+                    virtual_block_descriptors_.contains(target);
+                if (!virtual_fd && (!file_descriptors_.contains(target) ||
+                        !regular_file_open_descriptions_.contains(target) ||
+                        !regular_file_open_descriptions_.at(target)->is_regular_file() ||
+                        regular_file_open_descriptions_.at(target)->posix_shared_memory ||
+                        fsevent_descriptors_.contains(fd)))
+                    return false;
+                if (!virtual_fd) {
+                    const std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
+                    if (shared_state_->shared_file_writer->pending() ||
+                        !shared_state_->file_io.empty() ||
+                        shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
+                        return false;
+                    dispatch_bsd_fstat64(cpu, number, true);
+                } else {
+                    dispatch_bsd_fstat64(cpu, number, false);
+                }
                 break;
             }
-            case 48: case 329:
-                if (number == 48 && r[1])
+            case 46:
+                if ((r[2] && !writable(r[2], 12)) ||
+                    (r[1] && (!memory_.private_anonymous_range(r[1], 16) ||
+                        !memory_.accessible(r[1], 16, MemoryPermission::Read))))
                     return false;
-                if ((r[1] && (signal_state_.has_pending() || !memory_.private_anonymous_range(r[1], 4))) ||
-                    (r[2] && !memory_.private_anonymous_range(r[2], 4)))
+                dispatch_bsd_process(cpu, number);
+                break;
+            case 48: case 329:
+                if (number == 48 && r[1] && !memory_.owns_exclusive_access())
+                    return false;
+                if ((r[1] && (signal_state_.has_pending() ||
+                        !memory_.private_anonymous_range(r[1], 4) ||
+                        !memory_.accessible(r[1], 4, MemoryPermission::Read))) ||
+                    (r[2] && !writable(r[2], 4)))
                     return false;
                 dispatch_bsd_signal_mask(cpu, number);
                 if (auto* entry = execution::KernelEntryScope::current(); entry && entry->view)
                     entry->view->signal_mask = signal_state_.mask(cpu.processor_id());
                 break;
             case 500:
-                if (r[1] && r[1] <= 256 && !memory_.private_anonymous_range(r[0], r[1]))
+                if (r[1] && r[1] <= 256 && !writable(r[0], r[1]))
                     return false;
                 dispatch_bsd_getentropy(cpu);
                 break;
@@ -5951,13 +6039,23 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     return false;
                 dispatch_bsd_ulock(cpu, number);
                 break;
-            case darwin::syscall::fcntl:
+            case darwin::syscall::fcntl: case 406:
                 if ((r[1] != darwin::fcntl_command::get_descriptor_flags &&
                         r[1] != darwin::fcntl_command::set_descriptor_flags &&
-                        r[1] != darwin::fcntl_command::get_status_flags) ||
+                        r[1] != darwin::fcntl_command::get_status_flags &&
+                        r[1] != darwin::fcntl_command::set_status_flags) ||
                     descriptor_guards_.contains(r[0]))
                     return false;
-                dispatch_bsd_descriptor_memory(cpu, number, true);
+                if (r[1] == darwin::fcntl_command::set_status_flags &&
+                    (!file_descriptors_.contains(r[0]) ||
+                        !regular_file_open_descriptions_.contains(r[0]) ||
+                        !regular_file_open_descriptions_.at(r[0])->is_regular_file() ||
+                        regular_file_open_descriptions_.at(r[0]).use_count() != 1U ||
+                        duplicated_descriptors_.contains(r[0]) ||
+                        fsevent_descriptors_.contains(r[0]) ||
+                        host_sockets_.contains(r[0]) || kqueues_.contains(r[0])))
+                    return false;
+                dispatch_bsd_descriptor_memory(cpu, canonical, true);
                 break;
             default: {
                 // ARM32 301, 305 and 306 are waits. Only the matching wake
@@ -5984,16 +6082,16 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             task_syscalls_->record_unix();
             return true;
         }
-        case 368: case 374: case 478: {
+        case 363: case 368: case 369: case 374: case 478: {
             if (!shared_state_->bsd_dispatch_table.has_direct_handler(number))
                 return false;
             if (!enter_task())
                 return false;
             const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
             const auto& args = cpu.registers();
-            // Worker return can replace the entire ARM frame or park the
-            // worker. Keep recycling and kevent redrive on the control owner.
-            if (!allow_vm_mutations && number == 368 && (args[0] == 4U || args[0] == 0x40U))
+            // Ordinary worker reuse replaces the live JIT frame in place;
+            // thread_only rejects parking, kevent redrive and scheduler work.
+            if (!allow_vm_mutations && number == 368 && args[0] == 0x40U)
                 return false;
             if (number == 478 && args[0] == 0x10U && !args[3]) {
                 // The control owner snapshots requested QoS at admission. A
@@ -6019,7 +6117,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     return false;
                 if (auto* entry = execution::KernelEntryScope::current(); number == 368 && entry && entry->view)
                     entry->view->signal_mask = signal_state_.mask(cpu.processor_id());
-            } else if (!try_lane_kevent(cpu)) {
+            } else if (!try_lane_kevent(cpu, number)) {
                 return false;
             }
             if (auto* entry = execution::KernelEntryScope::current())
@@ -6028,6 +6126,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             return true;
         }
         case 20: case 24: case 25: case 43: case 47: // process and credential IDs
+        case 327: // issetugid
         case 116: // gettimeofday
         case darwin::syscall::kdebug_trace:
         case darwin::syscall::get_resource_limit:

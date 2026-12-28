@@ -189,7 +189,8 @@ bool bsd_support::is_virtual_character_device(std::string_view descriptor_kind)
     return virtual_character_device_minor(descriptor_kind).has_value();
 }
 
-void CompatibilityKernel::dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number)
+void CompatibilityKernel::dispatch_bsd_fstat64(
+    Cpu& cpu, std::uint32_t number, bool filesystem_locked)
 {
     auto& registers = cpu.registers();
     auto descriptor = registers[0];
@@ -268,9 +269,15 @@ void CompatibilityKernel::dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, 0);
         return;
     }
-    auto metadata = query_hfs_metadata(found->second, true, false,
-        description ? description->host_descriptor() : -1,
-        hfs::MetadataQueryFields::Stat);
+    auto metadata = filesystem_locked
+        ? hfs_metadata_.query(found->second, true, false,
+            description ? description->host_descriptor() : -1,
+            hfs::MetadataQueryFields::Stat)
+        : query_hfs_metadata(found->second, true, false,
+            description ? description->host_descriptor() : -1,
+            hfs::MetadataQueryFields::Stat);
+    if (metadata && filesystem_locked)
+        apply_volume_metadata_locked(*metadata);
     if (metadata && description && description->device_number() != 0U) {
         metadata->device_number = description->device_number();
         metadata->filesystem_type = description->filesystem_type();
@@ -326,8 +333,18 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
     if (number == 6 || number == 399) {
         const auto fd = r[0];
         const auto file = regular_file_open_descriptions_.find(fd);
+        std::error_code directory_error;
+        const bool read_only_directory = file != regular_file_open_descriptions_.end() &&
+            !file->second->is_regular_file() && file_descriptors_.contains(fd) &&
+            std::filesystem::is_directory(file_descriptors_.at(fd), directory_error) &&
+            !directory_error && file_status_flags_.contains(fd) &&
+            (static_cast<std::uint32_t>(file_status_flags_.at(fd)) &
+                darwin::open_flag::access_mode) ==
+                darwin::open_flag::read_only;
         if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
-            file->second.use_count() != 1 || !file->second->is_regular_file() || file->second->written() ||
+            file->second.use_count() != 1 ||
+            (!file->second->is_regular_file() && !read_only_directory) ||
+            file->second->written() ||
             descriptor_guards_.contains(fd) || duplicated_descriptors_.contains(fd) ||
             virtual_descriptors_.contains(fd) || virtual_block_descriptors_.contains(fd) ||
             host_sockets_.contains(fd) || socket_pair_endpoints_.contains(fd) ||
@@ -348,9 +365,30 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return true;
     }
 
+    if (number == 33) {
+        if (r[1] & 2U) // The writable path uses the process overlay.
+            return false;
+        const auto access_path = memory_.read_resident_c_string(r[0]);
+        if (!access_path || !memory_.private_anonymous_range(
+                r[0], static_cast<std::uint32_t>(access_path->size() + 1U)) ||
+            access_path->starts_with("/dev/") ||
+            *access_path == CompassDevice::path ||
+            bsd::baseband_device::is_path(*access_path) ||
+            bsd::baseband_device::is_mux_channel_path(*access_path))
+            return false;
+        output_.write("[vfs] access " + *access_path + "\n");
+        std::error_code error;
+        if (std::filesystem::exists(resolve_read_path(cpu, *access_path, true), error))
+            bsd_success(cpu, 0);
+        else
+            bsd_error(cpu, 2);
+        return true;
+    }
+
     const auto path = memory_.read_resident_c_string(r[0]);
     if (!path || !memory_.private_anonymous_range(r[1], 108) ||
         !memory_.accessible(r[1], 108, MemoryPermission::Write) ||
+        memory_.has_executable_pages(r[1], 108) ||
         *path == CompassDevice::path || bsd::baseband_device::is_path(*path) ||
         bsd::baseband_device::is_mux_channel_path(*path))
         return false;

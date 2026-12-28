@@ -67,6 +67,7 @@ public:
         return found == queues_.end() ? 0 : found->second.reserved;
     }
     bool empty() const { return queues_.empty(); }
+    bool contains(std::uint32_t object) const { return queues_.contains(object); }
     bool grant(std::uint32_t object, std::size_t count, std::uint64_t now)
     {
         const auto found = queues_.find(object);

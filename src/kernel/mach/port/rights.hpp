@@ -15,7 +15,7 @@ public:
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
+        std::uint32_t receive_address, std::span<const std::byte> captured = {});
     static bool handles(std::uint32_t identifier);
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,

@@ -382,6 +382,9 @@ std::optional<SharedMemoryIdentity> AddressSpace::shared_memory_identity(
             refresh_jit_page_locked(page_base(address));
             note_native_page_change_locked(page_base(address));
             bump_executable_content_generation_locked();
+            if (vm_map_.accessible(address, std::uint64_t { address } + 1U,
+                    MemoryPermission::Execute))
+                bump_executable_code_generation_locked();
         }
     }
     const auto offset = address & (page_size - 1U);
@@ -883,6 +886,9 @@ bool AddressSpace::admit_native_mapping_locked(
 void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     MemoryPermission permissions, VmMappingAttributes attributes)
 {
+    const bool executable_mapping_changed =
+        has_permission(permissions, MemoryPermission::Execute) ||
+        vm_map_.overlaps(first, end, MemoryPermission::Execute);
     invalidate_mapping_leases_locked(first, end);
     immutable_change_locked(first, end);
     vm_map_.map_or(first, end, permissions, attributes);
@@ -902,6 +908,8 @@ void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     }
     note_native_range_change_locked(first, end);
     bump_executable_content_generation_locked();
+    if (executable_mapping_changed)
+        bump_executable_code_generation_locked();
 }
 
 bool AddressSpace::supports_native_anywhere_probe() const
@@ -999,6 +1007,8 @@ bool AddressSpace::unmap(std::uint32_t address, std::uint32_t size)
 void AddressSpace::unmap_range_locked(
     std::uint32_t address, std::uint64_t end, bool flush_shared_files)
 {
+    const bool had_executable_pages =
+        vm_map_.overlaps(address, end, MemoryPermission::Execute);
     if (private_reservation_.token && private_reservation_.address >= address &&
         private_reservation_.address < end)
         private_reservation_ = {};
@@ -1047,6 +1057,8 @@ void AddressSpace::unmap_range_locked(
             false, std::memory_order_release);
     }
     bump_executable_content_generation_locked();
+    if (had_executable_pages)
+        bump_executable_code_generation_locked();
 }
 
 AddressSpace::FileSyncResult AddressSpace::synchronize_file_mappings(
@@ -1203,6 +1215,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     write_tracked_pages_.clear();
     invalidate_mapping_leases_locked(0, std::uint64_t { 1 } << 32U);
     bump_executable_content_generation_locked();
+    bump_executable_code_generation_locked();
     if (guard_storage_) {
         immutable_guard_.store(nullptr, std::memory_order_release);
         mutex_.interrupt_all_leases();
@@ -1893,6 +1906,8 @@ bool AddressSpace::map_file_backing(std::uint32_t address, std::uint32_t size,
     else
         invalidate_native_mirrors_locked();
     bump_executable_content_generation_locked();
+    if (has_permission(permissions, MemoryPermission::Execute))
+        bump_executable_code_generation_locked();
     return true;
 }
 
@@ -2003,6 +2018,8 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
         note_native_range_change_locked(address, end);
     }
     bump_executable_content_generation_locked();
+    if (vm_map_.overlaps(address, end, MemoryPermission::Execute))
+        bump_executable_code_generation_locked();
     return true;
 }
 
@@ -2142,6 +2159,8 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
         note_native_range_change_locked(address, end);
     }
     bump_executable_content_generation_locked();
+    if (vm_map_.overlaps(address, end, MemoryPermission::Execute))
+        bump_executable_code_generation_locked();
     if (mapping_lease_token)
         *mapping_lease_token = create_mapping_lease_locked(address, end);
     return true;
@@ -3011,8 +3030,10 @@ void AddressSpace::mark_written_batch_locked(
             }
         }
     }
-    if (executable_write)
+    if (executable_write) {
         bump_executable_content_generation_locked();
+        bump_executable_code_generation_locked();
+    }
 }
 
 void AddressSpace::advance_canonical_epoch_locked() const noexcept
@@ -3107,6 +3128,14 @@ void AddressSpace::bump_executable_content_generation_locked() noexcept
     if (previous == std::numeric_limits<std::uint64_t>::max()) {
         executable_content_generation_.store(1U, std::memory_order_release);
     }
+}
+
+void AddressSpace::bump_executable_code_generation_locked() noexcept
+{
+    const auto previous =
+        executable_code_generation_.fetch_add(1U, std::memory_order_release);
+    if (previous == std::numeric_limits<std::uint64_t>::max())
+        executable_code_generation_.store(1U, std::memory_order_release);
 }
 void AddressSpace::stamp_instruction_pages_locked(
     std::uint32_t address, std::uint64_t end)
@@ -3554,6 +3583,18 @@ bool AddressSpace::accessible(
     return range_accessible_locked(address, size, access);
 }
 
+bool AddressSpace::has_executable_pages(
+    std::uint32_t address, std::uint32_t size) const
+{
+    if (range_overflows(address, size))
+        return true;
+    if (!size)
+        return false;
+    const auto end = page_range_end(address, size);
+    auto lock = metadata_lock();
+    return vm_map_.overlaps(page_base(address), end, MemoryPermission::Execute);
+}
+
 bool AddressSpace::is_read_only_executable(
     std::uint32_t address, std::size_t size) const
 {
@@ -3736,6 +3777,11 @@ std::uint64_t AddressSpace::executable_content_generation() const noexcept
     return executable_content_generation_.load(std::memory_order_acquire);
 }
 
+std::uint64_t AddressSpace::executable_code_generation() const noexcept
+{
+    return executable_code_generation_.load(std::memory_order_acquire);
+}
+
 std::uint64_t
 AddressSpace::translation_profile_mapping_generation() const noexcept
 {
@@ -3883,8 +3929,10 @@ bool AddressSpace::publish_write_generation(
         page->backing->publish_shared_write();
         note_native_page_change_locked(current);
     }
-    if (vm_map_.accessible(address, end, MemoryPermission::Execute))
+    if (vm_map_.overlaps(address, end, MemoryPermission::Execute)) {
         bump_executable_content_generation_locked();
+        bump_executable_code_generation_locked();
+    }
     return true;
 }
 

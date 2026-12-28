@@ -117,22 +117,25 @@ std::optional<std::uint32_t> Attributes::dispatch_locked(
 std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& process, std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
+    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address,
+    std::span<const std::byte> captured)
 {
-    // The largest native inline input is17 words; most calls need only44/48
-    // bytes. Keep uncontended requests and replies on the stack.
+    // The largest native inline input is 17 words. Most calls need 44 or 48 bytes.
     constexpr std::uint32_t maximum_request_size = 44U + 17U * 4U;
     const auto size = registers[2];
     if (size < 44U || size > maximum_request_size)
         return std::nullopt;
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
-    const auto flavor = memory.read32(registers[0] + 36U).value_or(0U);
+    std::array<std::byte, maximum_request_size> storage;
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
+        return std::nullopt;
+    const auto identifier = read_little_word(bytes, 20U);
+    const auto flavor = read_little_word(bytes, 36U);
     const auto capacity =
         identifier == id(Routine::mach_port_get_attributes)
             ? (flavor == 2U ? 88U
                   : flavor == 3U
-                      ? 48U + 4U * std::min(memory.read32(registers[0] + 40U)
-                                                .value_or(0U),
+                      ? 48U + 4U * std::min(read_little_word(bytes, 40U),
                                        (state.darwin_version >=
                                            DarwinGeneration::Ios7)
                                            ? 17U
@@ -140,12 +143,8 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
                       : 52U)
             : 44U;
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity);
+        process, registers, bits, reply_name, size, capacity, false, bytes);
     if (!destination)
-        return std::nullopt;
-    std::array<std::byte, maximum_request_size> storage;
-    const auto bytes = std::span { storage }.first(size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
         return std::nullopt;
     state.mach_port_objects.make_send_once(destination->reply_object);
     const auto result = evaluate_locked(state, destination->task_object, bytes);

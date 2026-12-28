@@ -599,15 +599,11 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         has_visible_message = true;
         // A sole direct waiter has already passed the ownership and ticket
         // checks above. Competing waiters still require compound FIFO order.
-        if (!pending_mach_receives_.empty() &&
-            !(queued_receiver && !receive.receive_is_port_set &&
-                candidate_port == receive.receive_object && pending_mach_receives_.size() == 1U)) {
-            const auto receiver =
-                preferred_pending_mach_receiver_locked(candidate_port, false);
-            if (queued_receiver ? (!receiver || *receiver != receive.processor)
-                                : receiver.has_value())
-                return false;
-        }
+        const auto receiver =
+            preferred_pending_mach_receiver_locked(candidate_port, false);
+        if (queued_receiver ? (receiver && *receiver != receive.processor)
+                            : receiver.has_value())
+            return false;
         queued_port = candidate_port;
         queue = candidate;
         return true;

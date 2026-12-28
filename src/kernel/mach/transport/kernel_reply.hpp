@@ -24,6 +24,23 @@ struct TaskRpcDestination {
     std::uint32_t reply_object;
 };
 
+// Lane admission checks fields in a captured request. Never fetch a second
+// version of those fields from a buffer writable by a sibling guest thread.
+inline std::span<const std::byte> task_rpc_bytes(AddressSpace& memory,
+    std::span<const std::uint32_t> registers, std::span<std::byte> storage,
+    std::span<const std::byte> captured)
+{
+    const auto size = registers[2];
+    if (size < darwin::mig_wire::message_header_size || size > storage.size())
+        return {};
+    if (!captured.empty())
+        return captured.size() == size ? captured : std::span<const std::byte> {};
+    const auto bytes = storage.first(size);
+    if (!memory.copy_out(registers[0], bytes))
+        return {};
+    return bytes;
+}
+
 // Keep the capability checks independent of request storage. Fixed scalar
 // services can copy in on the stack and allocate only if a reply must queue.
 // The caller holds mach_mutex through copyin, dispatch and reply delivery.
@@ -32,7 +49,8 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
     AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& process, std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
-    std::uint32_t minimum_reply_size, bool complex, TargetValidator&& validates_target)
+    std::uint32_t minimum_reply_size, bool complex, TargetValidator&& validates_target,
+    std::span<const std::byte> captured = {})
 {
     using namespace mach_support;
     constexpr auto send_receive = darwin::mach_message::option_send |
@@ -48,7 +66,8 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
         (registers[1] & ~options) != 0U || registers[2] != request_size ||
         registers[3] < minimum_reply_size || registers[4] != reply_name)
         return std::nullopt;
-    const auto target = memory.read32(registers[0] + 8U);
+    const auto target = captured.empty() ? memory.read32(registers[0] + 8U)
+                                         : std::optional { read_little_word(captured, 8U) };
     const auto object = target ? resolve_name_with_right(state, process.pid,
                                      *target, xnu::ipc::Right::Send)
                                : std::nullopt;
@@ -73,11 +92,12 @@ inline std::optional<TaskRpcDestination> validate_task_rpc_locked(
     AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& process, std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
-    std::uint32_t minimum_reply_size, bool complex = false)
+    std::uint32_t minimum_reply_size, bool complex = false,
+    std::span<const std::byte> captured = {})
 {
     return validate_kernel_rpc_locked(memory, state, process, registers, bits,
         reply_name, request_size, minimum_reply_size, complex,
-        [&](std::uint32_t object) { return state.task_port_pids.contains(object); });
+        [&](std::uint32_t object) { return state.task_port_pids.contains(object); }, captured);
 }
 
 // Validate an uncontended fixed task RPC before dispatching in-kernel.

@@ -29,6 +29,9 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
         refresh_jit_page_locked(address);
         note_native_page_change_locked(address & ~(page_size - 1U));
         bump_executable_content_generation_locked();
+        if (vm_map_.accessible(address, std::uint64_t { address } + 1U,
+                MemoryPermission::Execute))
+            bump_executable_code_generation_locked();
     }
     if (page.shared_writable && !backing.shared_write_tracking_enabled()) {
         const auto epoch = GuestPageBacking::shared_write_tracking_epoch();

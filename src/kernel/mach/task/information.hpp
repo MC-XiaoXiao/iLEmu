@@ -31,7 +31,7 @@ public:
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address,
         const TaskMemoryStatisticsQuery& query,
-        const TaskStatisticsQuery& time_query);
+        const TaskStatisticsQuery& time_query, std::span<const std::byte> captured = {});
 private:
     struct Result {
         std::array<std::uint32_t, 16> words { 0U, 1U };

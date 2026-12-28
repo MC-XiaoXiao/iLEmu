@@ -794,9 +794,10 @@ public:
     };
 
     JitCallbacks(AddressSpace& memory, const ArmCpuModel& cpu_model,
-        std::shared_ptr<JitArtifactStore> artifact_store,
+        ExecutionContext* execution_context, std::shared_ptr<JitArtifactStore> artifact_store,
         std::shared_ptr<JitNativePreimportTracker> native_preimport_tracker)
         : memory_ { memory }
+        , execution_context_ { execution_context }
         , cpu_model_ { cpu_model }
         , artifact_store_ { std::move(artifact_store) }
         , native_preimport_tracker_ { std::move(native_preimport_tracker) }
@@ -1805,6 +1806,9 @@ public:
                 // in both directions. Save the post-SVC frame for serial retry.
                 const auto registers = jit_->Regs();
                 const auto cpsr = jit_->Cpsr();
+                const auto number = registers[12];
+                const bool filesystem = number == 6U || number == 33U || number == 338U ||
+                    number == 339U || number == 340U || number == 399U;
                 const auto try_fast = [&] {
                     // A speculative copyin miss belongs to serial dispatch,
                     // not the enclosing instruction's page-fault retry.
@@ -1815,14 +1819,30 @@ public:
                     return callback.fn(callback.ctx, *owner_, immediate) &&
                         !FilePageFaultScope::suspended();
                 };
-                const auto exec_gen = memory_.executable_content_generation();
-                if (try_fast()) {
+                const auto exec_gen = memory_.executable_code_generation();
+#if defined(__aarch64__) || defined(_M_ARM64)
+                const auto before = ObserveState();
+#endif
+                const bool handled = try_fast();
+                const bool code_changed = memory_.executable_code_generation() != exec_gen;
+                if (code_changed) {
+                    // Publish the clear to all executors, but never re-enter
+                    // Jit::ClearCache while a translated block is on the stack.
+                    static_cast<void>(execution_context_->request_cache_clear());
+                    jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                }
+                if (handled) {
                     svc_.reset();
-                    if (memory_.executable_content_generation() != exec_gen)
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    const auto after = ObserveState();
+                    if (before.enabled != after.enabled || before.domain_id != after.domain_id ||
+                        before.process_epoch != after.process_epoch)
                         jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+#endif
                     // Cancellation is cheap to sample on every trap. Bound the
                     // clock probes for short syscalls, but always time long HLEs.
-                    if (immediate != 0x80U || execution::GuestCooperationScope::requested(std::memory_order_relaxed) ||
+                    if (immediate != 0x80U || filesystem ||
+                        execution::GuestCooperationScope::requested(std::memory_order_relaxed) ||
                         (++fast_syscalls_ & 15U) == 0U)
                         maybe_check_host_yield(0, true);
                     return;
@@ -2544,6 +2564,7 @@ private:
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     AddressSpace& memory_;
+    ExecutionContext* const execution_context_;
     const AddressSpace::ExecutionMemoryContext* memory_context_ { };
     mutable std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
     const ArmCpuModel& cpu_model_;
@@ -2734,7 +2755,7 @@ public:
         , memory_ { memory }
         , monitor_ { monitor }
         , callbacks_ { std::make_unique<JitCallbacks>(memory, cpu_model,
-              std::move(artifact_store), native_preimport_tracker) }
+              execution_context.get(), std::move(artifact_store), native_preimport_tracker) }
         , cp15_ { std::make_unique<ArmSystemControlCoprocessor>(*callbacks_) }
         , execution_context_ { std::move(execution_context) }
         , native_preimport_tracker_ { std::move(native_preimport_tracker) }
@@ -2858,6 +2879,7 @@ public:
             demand_artifact_enabled_ = true;
         }
         diagnostics.checkpoint(PerfLatencyKind::CpuRunEnsureJit);
+        service_pending_local_clear();
         service_pending_shared_invalidation();
         observe_shared_invalidation_epoch();
         diagnostics.checkpoint(PerfLatencyKind::CpuRunInvalidation);
@@ -2916,6 +2938,7 @@ public:
             for (JitCallbacks::MemoryScope memory_scope { *callbacks_ };;) {
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
+                service_pending_local_clear();
                 if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
                     reason != Dynarmic::HaltReason::UserDefined2 ||
                     !callbacks_->can_resume_after_memory_pause(native_ticks) ||
@@ -3131,8 +3154,19 @@ public:
 
     void request_local_cache_clear()
     {
+        observed_clear_epoch_ = execution_context_->cache_clear_epoch();
         if (jit_)
             jit_->ClearCache();
+    }
+
+    void service_pending_local_clear()
+    {
+        // The full-clear epoch is a pending flag for each local cache,
+        // including peers that were idle when the syscall changed code.
+        if constexpr (!JitBackendCapabilities::shared_native_cache) {
+            if (observed_clear_epoch_ != execution_context_->cache_clear_epoch())
+                request_local_cache_clear();
+        }
     }
 
     void request_local_cache_range(std::uint32_t address, std::size_t length)
@@ -4181,6 +4215,7 @@ private:
     std::uint64_t recorded_executor_local_bytes_ { };
     Dynarmic::A32::DispatchCounters recorded_dispatch_counters_ { };
     std::uint64_t observed_invalidation_epoch_ { };
+    std::uint64_t observed_clear_epoch_ { };
     std::uint64_t observed_slab_generation_ { };
     std::unordered_map<std::uint64_t, ArtifactProbe> artifact_probes_;
     std::unordered_map<std::uint64_t, DemandArtifactProbe>

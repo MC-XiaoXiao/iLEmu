@@ -16,18 +16,45 @@ namespace {
     constexpr std::uint32_t kevent_flag_workqueue = 0x20U;
 }
 
-bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
+bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
 {
     using namespace darwin::kqueue;
     const auto& r = cpu.registers();
     const auto queue = kqueues_.find(r[0]);
-    if (r[6] || r[2] > 64 || r[4] > 4096 || r[13] > UINT32_MAX - 31U ||
+    if (r[2] > 64 || r[4] > 4096 ||
         r[0] == workqueue_descriptor || queue == kqueues_.end())
         return false;
-    const auto flags = memory_.read_resident_u32(r[13] + 28U);
-    if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)) || !(*flags & 3U))
+    std::optional<std::uint32_t> flags;
+    if (number == 374U) {
+        if (r[6] || r[13] > UINT32_MAX - 31U ||
+            !memory_.private_anonymous_range(r[13] + 28U, 4))
+            return false;
+        flags = memory_.read_resident_u32(r[13] + 28U);
+        if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)))
+            return false;
+    } else {
+        flags = number == 369U ? r[5] : 0U;
+        if (number == 369U && (*flags & ~3U))
+            return false;
+    }
+    const auto timeout = number == 374U ? 0U : r[number == 369U ? 6U : 5U];
+    bool zero_timeout = false;
+    if (timeout && !(*flags & 3U)) {
+        if (!memory_.private_anonymous_range(timeout, 8) ||
+            !memory_.accessible(timeout, 8, MemoryPermission::Read))
+            return false;
+        const auto seconds = memory_.read_resident_u32(timeout);
+        const auto nanoseconds = memory_.read_resident_u32(timeout + 4U);
+        if (!seconds || !nanoseconds ||
+            static_cast<std::int32_t>(*seconds) < 0 ||
+            *nanoseconds >= nanoseconds_per_second)
+            return false;
+        zero_timeout = !*seconds && !*nanoseconds;
+    }
+    if (r[4] && !(*flags & 3U) && !zero_timeout)
         return false;
-    constexpr KeventWireFormat wire { WireFormat::QualityOfService };
+    const KeventWireFormat wire { number == 374U ? WireFormat::QualityOfService
+        : number == 369U ? WireFormat::Extended64 : WireFormat::Legacy32 };
     // Serial receipt copyout may overwrite a later change before it is read.
     if (r[2] && r[4] && r[1] < std::uint64_t { r[3] } + r[4] * wire.size() &&
         r[3] < std::uint64_t { r[1] } + r[2] * wire.size())
@@ -35,7 +62,8 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
     const auto valid = [&](auto address, auto count, MemoryPermission permission) {
         const auto bytes = count * wire.size();
         return !bytes || (address && memory_.private_anonymous_range(address, bytes) &&
-            memory_.accessible(address, bytes, permission));
+            memory_.accessible(address, bytes, permission) &&
+            (permission != MemoryPermission::Write || !memory_.has_executable_pages(address, bytes)));
     };
     if (!valid(r[1], r[2], MemoryPermission::Read) || !valid(r[3], r[4], MemoryPermission::Write))
         return false;
@@ -69,7 +97,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
             return false;
         changes.push_back(*change);
     }
-    dispatch_bsd_kqueue(cpu, 374, *flags, changes);
+    dispatch_bsd_kqueue(cpu, number, *flags, changes);
     return true;
 }
 

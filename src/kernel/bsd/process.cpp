@@ -286,6 +286,9 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 
     auto& registers = cpu.registers();
     switch (number) {
+    case 327: // issetugid
+        bsd_success(cpu, process_.credentials_changed ? 1U : 0U);
+        return;
     case kernel_bsd::uuid_policy::syscall_number: {
         const auto error = kernel_bsd::uuid_policy::control(memory_, process_,
             registers[0], registers[1], registers[2]);
