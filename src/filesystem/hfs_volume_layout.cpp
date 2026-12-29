@@ -145,15 +145,15 @@ namespace {
                                           path[mount_point.size()] == '/');
     }
 
-    std::string normalize_guest_path(std::string_view path)
+    std::string_view normalize_guest_path(std::string_view path, std::string& storage)
     {
         if (path == "/var")
             return "/private/var";
         if (path.starts_with("/var/"))
-            return "/private" + std::string { path };
-        if (path.empty() || path.front() != '/')
-            return "/" + std::string { path };
-        return std::string { path };
+            return storage.assign("/private").append(path);
+        if (!path.starts_with('/'))
+            return storage.assign("/").append(path);
+        return path;
     }
 
     VolumeMetadata data_volume(std::string source, std::string mount_point,
@@ -392,12 +392,13 @@ std::optional<std::vector<std::byte>> VolumeLayout::read_device(
 VolumeMetadata VolumeLayout::for_host_path(
     const std::filesystem::path& path) const
 {
-    return volume_for_path(path.lexically_relative(rootfs_).generic_string());
+    return volume_for_path(path.lexically_relative(rootfs_).native());
 }
 
 std::optional<VolumeMetadata> VolumeLayout::for_guest_path(std::string_view path) const
 {
-    const auto normalized = normalize_guest_path(path);
+    std::string storage;
+    const auto normalized = normalize_guest_path(path, storage);
     const VolumeMetadata* result = nullptr;
     for (auto& volume : *volumes_) {
         if (contains_path(volume.mount_point, normalized) &&
@@ -444,9 +445,10 @@ const VolumeMetadata* VolumeLayout::find_filesystem(
 
 bool VolumeLayout::is_mount_root(std::string_view path) const
 {
+    std::string storage;
     const auto normalized =
-        std::filesystem::path { normalize_guest_path(path) }.lexically_normal();
-    return normalized.generic_string() == volume_for_path(path).mount_point;
+        std::filesystem::path { normalize_guest_path(path, storage) }.lexically_normal();
+    return normalized.native() == volume_for_path(path).mount_point;
 }
 
 } // namespace ilemu::hfs

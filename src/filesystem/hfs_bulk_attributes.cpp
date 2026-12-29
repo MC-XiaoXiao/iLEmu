@@ -5,6 +5,7 @@
 #include "filesystem/hfs_metadata.hpp"
 #include <algorithm>
 #include <array>
+#include <span>
 
 namespace ilemu::hfs {
 namespace {
@@ -37,14 +38,14 @@ namespace {
         for (unsigned i = 0; i != 4; ++i)
             bytes[offset + i] = static_cast<std::byte>(value >> (8 * i));
     }
-    std::vector<Field> fields(
+    std::span<const Field> fields(std::array<Field, 31 + 14>& storage,
         const Masks& masks, bool directory, AttributeTimeLayout time_layout)
     {
-        std::vector<Field> result;
+        std::size_t count = 0;
         const auto add = [&](std::size_t group, std::uint32_t bit,
                              std::size_t size) {
             if (masks[group] & bit)
-                result.push_back({ group, bit, size });
+                storage[count++] = { group, bit, size };
         };
         add(0, error_attribute, 4);
         for (unsigned i = 0; i != 31; ++i) {
@@ -65,7 +66,7 @@ namespace {
                     add(3, bit, (bit & 0x29U) ? 4 : 8);
             }
         }
-        return result;
+        return std::span { storage }.first(count);
     }
 } // namespace
 
@@ -94,6 +95,11 @@ std::vector<std::byte> MetadataProvider::pack_returned_attributes(
         base.common = common_name | common_returned_attributes;
         base.directory = base.file = 0;
     }
+    // The ordinary encoder already writes the returned masks, references
+    // and padded strings in Darwin order when no extra slots are needed.
+    if (!(request.common & error_attribute) &&
+        (!pack_invalid || (!error && request.common == base.common)))
+        return pack_attributes(metadata, base, guest_path);
     const auto source = pack_attributes(metadata, base, guest_path);
     const Masks source_masks { base.common, 0, base.directory, base.file, 0 };
     auto actual = source_masks;
@@ -102,7 +108,8 @@ std::vector<std::byte> MetadataProvider::pack_returned_attributes(
         metadata.directory ? request.directory : 0,
         metadata.directory ? 0 : request.file, 0 }
                                       : actual;
-    const auto layout_fields = fields(layout, metadata.directory, request.time_layout);
+    std::array<Field, 31 + 14> storage;
+    const auto layout_fields = fields(storage, layout, metadata.directory, request.time_layout);
     std::size_t fixed_size = 24;
     for (const auto& field : layout_fields)
         fixed_size += field.size;
