@@ -407,12 +407,13 @@ GuestExit run_guest(CpuThreadState& thread,
     });
     if (refreshed != StopReason::None)
         return stopped(refreshed, entry);
-    if (!session.permits(entry, NativeAccess::Execute)) {
+    if (const auto entry_page = session.lookup_page(entry, NativeAccess::Execute);
+        !entry_page.permits(NativeAccess::Execute)) {
         if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
             return stopped(reason, entry);
         ++session.mapping_epoch;
         const auto fault = measure(timing, &NativeTurnTiming::refresh,
-            [&] { return session.load(memory, entry, NativeAccess::Execute); });
+            [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page); });
         if (fault)
             return memory_fault(entry, NativeAccess::Execute, *fault);
         if (session.requires_assist(entry))
@@ -420,6 +421,7 @@ GuestExit run_guest(CpuThreadState& thread,
     }
     auto& repair = session.scratch().repair;
     auto* pending_repair = turn.channel ? nullptr : &repair;
+    auto* const dispatch = turn.dispatch;
     if (turn.channel) {
         svc_batch = nullptr;
         calls = nullptr;
@@ -442,17 +444,16 @@ GuestExit run_guest(CpuThreadState& thread,
         const auto* journal = calls;
         const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
-            auto* dispatch = NativeDispatchScope::current();
             if (turn.channel)
                 return turn.run(thread, timeout_ms);
-            if (attempts == 1 && dispatch && !svc_batch && !calls) {
+            if (attempts == 1 && dispatch && !dispatch->peers.empty() && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
             }
             return session.run(thread, timeout_ms, repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checked_at);
         });
-        if (auto* dispatch = NativeDispatchScope::current()) {
+        if (dispatch) {
             ++dispatch->runs;
             if (journal)
                 dispatch->register_calls += journal->completed;
@@ -468,7 +469,7 @@ GuestExit run_guest(CpuThreadState& thread,
             measure(timing, &NativeTurnTiming::publish,
                 [&] { session.publish_inline_pages(memory, outcome.inline_pages); });
         if (result.reason == ILEMU_A32_SVC) {
-            if (auto* dispatch = NativeDispatchScope::current()) {
+            if (dispatch) {
                 ++dispatch->svc_exits;
                 native_traps.record(result.svc_immediate, thread.registers[12]);
             }
@@ -477,7 +478,7 @@ GuestExit run_guest(CpuThreadState& thread,
             return boundary;
         }
         if (result.reason == ILEMU_A32_TIMEOUT) {
-            if (auto* dispatch = NativeDispatchScope::current())
+            if (dispatch)
                 dispatch->watchdog_expired = true;
             const auto reason = checkpoint();
             return stopped(reason == StopReason::None
@@ -561,17 +562,18 @@ GuestExit run_guest(CpuThreadState& thread,
         }
         const bool check_exclusive = access == NativeAccess::Write && result.signal_number == SIGSEGV &&
             thread.registers[15] == result.exception_pc && session.may_store_exclusive(result.exception_pc, thumb);
-        const auto permit_write = [&] {
+        const auto permit_write = [&](auto page) {
             if (check_exclusive)
                 session.observe_guarded_exclusive(memory, result.fault_address,
                     result.exception_pc, thread_incarnation, thumb);
-            return session.permit_write(result.fault_address, WriteGuard::Writable, pending_repair);
+            return session.permit_write(page, WriteGuard::Writable, pending_repair);
         };
+        const auto lookup = session.lookup_page(result.fault_address, access);
         if (access == NativeAccess::Write && result.signal_number == SIGSEGV) {
-            if (turn.channel && session.is_write_granted(result.fault_address) &&
-                (check_exclusive || mapping_epoch != session.mapping_epoch))
+            if (turn.channel && (check_exclusive || mapping_epoch != session.mapping_epoch) &&
+                lookup.write_granted())
                 continue;
-            if (permit_write())
+            if (permit_write(lookup.mirror))
                 continue;
             // A guarded STREX exits without granting the page. A peer can
             // still promote that same page before the group has parked. The
@@ -581,14 +583,15 @@ GuestExit run_guest(CpuThreadState& thread,
             if (std::ranges::find(promoted, page_base(result.fault_address)) != promoted.end())
                 continue;
         }
+        const bool permitted = lookup.permits(access);
         if (turn.channel && mapping_epoch != session.mapping_epoch &&
-            session.permits(result.fault_address, access) && result.signal_number == SIGSEGV)
+            permitted && result.signal_number == SIGSEGV)
             continue;
-        if (!session.permits(result.fault_address, access)) {
+        if (!permitted) {
             ++session.mapping_epoch;
             // A guarded exclusive retry needs its data mirror immediately
             // for observe_guarded_exclusive, even before the next RUN.
-            if (const auto fault = session.load(memory, result.fault_address, access,
+            if (const auto fault = session.load(memory, result.fault_address, access, lookup,
                     check_exclusive ? nullptr : pending_repair))
                 return memory_fault(result.exception_pc, access, *fault);
             if (session.requires_assist(result.fault_address)) {
@@ -597,8 +600,8 @@ GuestExit run_guest(CpuThreadState& thread,
                 return low_trap();
             }
             // A COW read translation may only now have guest write access.
-            if (access == NativeAccess::Write)
-                permit_write();
+            if (access == NativeAccess::Write && !repair.command.operation)
+                permit_write(result.fault_address);
             continue;
         }
         const auto status = result.signal_number == SIGBUS ? 1U : 0xDU;
@@ -746,6 +749,10 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         if (GuestCooperationScope::requested())
             return StopReason::HostDeadline;
         const auto deadline = std::min(request.deadline, assist_deadline);
+        if (!checked_at && deadline == Clock::time_point::max()) {
+            entry_sample = {};
+            return StopReason::None;
+        }
         const auto now = entry_sample == Clock::time_point {} ? Clock::now() : std::exchange(entry_sample, {});
         if (checked_at)
             *checked_at = now;
@@ -814,10 +821,12 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             auto* dispatch = NativeDispatchScope::current();
             CarrierTurn turn(*active, *memory, dispatch);
             const auto publish = [&] {
-                if (memory->has_running_peer() || active->retired)
+                if (active->retired || memory->has_running_peer())
                     return;
-                std::unique_lock stopped(active->vm_quiesce_mutex_);
-                measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
+                if (active->has_dirty_pages()) {
+                    std::unique_lock stopped(active->vm_quiesce_mutex_);
+                    measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
+                }
                 if constexpr (timed)
                     timing->mirrors = active->mirror_count();
             };
@@ -829,7 +838,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
                 dispatch && dispatch->wide_placement);
             active->probe_image(memory->image_probe_address());
-            if (!memory->has_running_peer() && active->has_dirty_pages())
+            if (active->has_dirty_pages())
                 publish();
             if (const auto window = memory->has_running_peer() ? std::nullopt :
                     active->take_guarded_exclusive_window(
@@ -924,7 +933,8 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                 return finish(stopped(reason, thread.registers[15]));
             const auto software_lease = native->acquire_native_software_assist();
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+            Clock::time_point before_step;
+            if (const auto reason = checkpoint(allow_setup_overrun, &before_step); reason != StopReason::None)
                 return finish(stopped(reason, thread.registers[15]));
             if (const auto* trap = std::get_if<ArmInstructionTrap>(&outcome)) {
                 auto boundary = assist_arm_instruction(thread, source, *trap);
@@ -935,7 +945,6 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 continue;
             }
             auto step_deadline = std::min(request.deadline, assist_deadline);
-            const auto before_step = Clock::now();
             const bool single_step_overrun =
                 allow_setup_overrun && before_step >= step_deadline;
             if (single_step_overrun)

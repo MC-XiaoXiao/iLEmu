@@ -98,10 +98,9 @@ static bool park_guest(struct Carrier *carrier, uint32_t pc)
     if (interrupted(carrier) || !(page_flags(pc) & ILEMU_A32_EXEC) ||
         !read_monotonic(carrier, &now) || now >= carrier->watchdog_deadline_ns)
         return false;
-    const uint64_t remaining = carrier->watchdog_deadline_ns - now;
+    const struct ClockParts remaining = split_nanoseconds(carrier->watchdog_deadline_ns - now);
     const struct itimerspec timer = { .it_value = {
-        .tv_sec = (time_t)(remaining / UINT64_C(1000000000)),
-        .tv_nsec = (long)(remaining % UINT64_C(1000000000)) } };
+        .tv_sec = (time_t)remaining.seconds, .tv_nsec = (long)remaining.nanoseconds } };
     if (CALL(__NR_timer_settime, carrier->timer_id, 0, &timer) < 0)
         return false;
     if (quiescing() || interrupted(carrier))

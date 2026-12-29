@@ -10,6 +10,22 @@
 #include <bit>
 
 namespace ilemu {
+namespace {
+    template<typename Add>
+    void add_select_word(std::uint32_t base, std::uint32_t count,
+        std::uint32_t reads, std::uint32_t writes, const Add& add)
+    {
+        for (auto bits = reads | writes; bits; bits &= bits - 1U) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
+            if (base + bit >= count)
+                break;
+            std::uint8_t events = 0;
+            if (reads & (1U << bit)) events |= SocketReadable;
+            if (writes & (1U << bit)) events |= SocketWritable;
+            add(base + bit, events);
+        }
+    }
+}
 
 void CompatibilityKernel::collect_host_socket_requests(std::uint32_t fd,
     std::uint8_t events, HostSocketRequests& requests,
@@ -64,19 +80,17 @@ CompatibilityKernel::HostSocketRequests CompatibilityKernel::host_readiness_requ
             add(*fd, mask);
         }
     } else if (number == 93U && registers[0] <= 1024U) {
-        for (std::uint32_t fd = 0; fd < registers[0]; ++fd) {
-            std::uint8_t events = 0;
-            for (const auto index : { 1U, 2U }) {
-                if (registers[index] == 0)
-                    continue;
-                const auto bits = memory_.read32(registers[index] + fd / 32U * 4U);
-                if (!bits)
-                    return {};
-                if (*bits & (1U << (fd % 32U)))
-                    events |= index == 1 ? SocketReadable : SocketWritable;
-            }
-            if (events)
-                add(fd, events);
+        for (std::uint32_t base = 0; base < registers[0]; base += 32U) {
+            const auto word = [&](std::uint32_t address) {
+                return address ? memory_.read32(address + base / 8U) : std::optional { 0U };
+            };
+            const auto reads = word(registers[1]);
+            if (!reads)
+                return {};
+            const auto writes = word(registers[2]);
+            if (!writes)
+                return {};
+            add_select_word(base, registers[0], *reads, *writes, add);
         }
     } else if ((number == 363U || number == 369U || number == 374U) &&
                registers[2] <= 4096U && registers[4] != 0) {
@@ -118,10 +132,12 @@ void CompatibilityKernel::update_host_socket_watches(std::size_t processor,
             }))
         return;
     if (requests.empty()) {
-        host_socket_watches_.erase(processor);
+        if (found != host_socket_watches_.end())
+            host_socket_watches_.erase(found);
         return;
     }
     std::vector<HostSocketWatch> watches;
+    watches.reserve(requests.size());
     for (const auto& [fd, request] : requests) {
         auto subscription = request.first->observe(request.second);
         if (auto signal = poll_gate_.signal())
@@ -165,8 +181,8 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         add(wait->second.fd, SocketReadable);
     if (const auto wait = pending_recvmsgs_.find(processor); wait != pending_recvmsgs_.end())
         add(wait->second.fd, SocketReadable);
-    if (const auto wait = pending_kevents_.find(processor); wait != pending_kevents_.end())
-        add(wait->second.queue_fd, SocketReadable);
+    if (kevent != pending_kevents_.end())
+        add(kevent->second.queue_fd, SocketReadable);
     if (const auto wait = pending_polls_.find(processor); wait != pending_polls_.end()) {
         for (const auto& entry : wait->second.entries) {
             if (entry.fd < 0)
@@ -180,13 +196,10 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         }
     }
     if (const auto wait = pending_selects_.find(processor); wait != pending_selects_.end()) {
-        for (std::uint32_t fd = 0; fd < wait->second.descriptor_count; ++fd) {
-            const auto bit = 1U << (fd % 32U);
-            std::uint8_t events = 0;
-            if (wait->second.read_words[fd / 32U] & bit) events |= SocketReadable;
-            if (wait->second.write_words[fd / 32U] & bit) events |= SocketWritable;
-            if (events) add(fd, events);
-        }
+        const auto& select = wait->second;
+        for (std::uint32_t base = 0; base < select.descriptor_count; base += 32U)
+            add_select_word(base, select.descriptor_count, select.read_words[base / 32U],
+                select.write_words[base / 32U], add);
     }
     update_host_socket_watches(processor, requests);
     if (kevent != pending_kevents_.end())

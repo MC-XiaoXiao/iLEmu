@@ -21,9 +21,6 @@ bool GuestHostContinuation::eligible(bool resume_guest)
 {
     if (input_pending())
         return false;
-    const auto info = scheduler_.info(thread_);
-    if (!info || info->state != XnuThreadState::Running || !info->last_processor)
-        return false;
     // A control-owner SVC may have dropped the framebuffer or disabled
     // the final VSync registration since this window was admitted.
     if (serial_scanout_ && (!kernel_.owns_display_scanout() ||
@@ -32,8 +29,8 @@ bool GuestHostContinuation::eligible(bool resume_guest)
     // A host graphics ticket can split a single guest draw many times.
     // Keep the native turn across ordinary competition but honor urgent
     // work at each ticket, including the one that finishes the frame.
-    const auto preemption = scheduler_.preemption_for(thread_, *info->last_processor);
-    if (preemption == XnuPreemption::Urgent)
+    const auto preemption = scheduler_.running_preemption(thread_);
+    if (!preemption || preemption == XnuPreemption::Urgent)
         return false;
     // A scanout keeps its existing ordinary-preemption allowance unless
     // there is a specific ready peer to bound the turn.
@@ -54,8 +51,10 @@ bool GuestHostContinuation::eligible(bool resume_guest)
 bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
     std::chrono::steady_clock::time_point deadline)
 {
-    while ((result.file_page_fault || kernel_.thread_awaits_host(thread_.thread)) && eligible() &&
-           std::chrono::steady_clock::now() < deadline) {
+    while ((result.file_page_fault || kernel_.thread_awaits_host(thread_.thread)) && eligible()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            break;
         // Sample before checking the retained ticket, covering publication
         // between readiness inspection and entry into the completion wait.
         const auto observed = gles_completion_generation();
@@ -63,8 +62,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
         // ownership. Input stays detached until this serial CPU turn commits
         // it; an unfinished ticket retains the ordinary kernel wait path.
         auto checkpoint = Cpu::serial_input
-            ? std::min(deadline, std::chrono::steady_clock::now() +
-                  std::chrono::microseconds { 500 })
+            ? std::min(deadline, now + std::chrono::microseconds { 500 })
             : deadline;
         if (result.file_page_fault) {
             const auto& read = result.file_page_fault->read;
@@ -95,11 +93,12 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             result.reason = cpu.consume_requested_halt_reason();
             if (result.reason != Dynarmic::HaltReason {})
                 return false;
-            if (eligible(/* resume_guest */ true) && std::chrono::steady_clock::now() < deadline)
+            const bool can_resume = eligible(/* resume_guest */ true);
+            const bool expired = std::chrono::steady_clock::now() >= deadline;
+            if (can_resume && !expired)
                 return true;
             result.reason = Dynarmic::HaltReason::UserDefined2;
-            result.host_yielded = std::chrono::steady_clock::now() >= deadline ||
-                input_pending();
+            result.host_yielded = expired || input_pending();
             return false;
         }
         // A follow-up import can already be ready without producing another

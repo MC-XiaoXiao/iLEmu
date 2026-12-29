@@ -35,6 +35,7 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <dynarmic/backend/arm64/a32_jitstate.h>
@@ -984,7 +985,7 @@ public:
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - native_template_import_started_).count();
             performance_counters().record_latency(
-                PerfLatencyKind::JitNativeTemplateImport, elapsed);
+                PerfLatencyKind::JitNativeTemplateImport, static_cast<std::uint64_t>(elapsed));
             native_template_import_started_ = {};
         }
         if (imported && newly_emitted) {
@@ -2533,6 +2534,10 @@ private:
     bool prepare_file_access(std::uint32_t address, std::size_t size,
         MemoryPermission access)
     {
+        // The execution scope has already sampled the fault policy. Outside
+        // a run, preparation must still consult the current thread's scope.
+        if (memory_context_ && !memory_context_->file_faults_enabled())
+            return true;
         if (memory_.prepare_file_access(address, size, access, memory_context_))
             return true;
         // Dynarmic's checked-memory abort preserves the faulting PC and

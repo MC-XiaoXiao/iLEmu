@@ -323,5 +323,8 @@ public:
     Lease* active_ = nullptr;
     WriteObserver write_observer_;
     std::optional<ilemu::MemoryFault> last_fault_;
+    // Map nodes are stable until the bounded view set is cleared. Only
+    // identity metadata is cached here, never a backing or a translation.
+    decltype(views_)::value_type* recent_view_ = nullptr;
 };
 }

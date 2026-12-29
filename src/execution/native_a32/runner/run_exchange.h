@@ -19,21 +19,26 @@ enum {
     ILEMU_A32_WAITING = 2,
 };
 
-/* Old clients use "1". Old runners only check that the variable exists. */
 #define ILEMU_A32_EXCHANGE_WAIT_MODE "futex"
 
 typedef struct {
     uint32_t state;
 } IlemuA32FrameSlot;
 
-/* Requests end at the request state. Replies start after the reply state.
- * The fast RUN handoff needs only the middle page, including both atomics.
- * The command loop can still use each slot's full independent capacity. */
+/* The mapping starts on a page boundary. Give each monitored word its
+ * own line so copying a frame cannot wake the peer before publication.
+ * Keep the 20-byte reply header at 4 mod 8 for the following RUN result. */
+enum { ILEMU_A32_FRAME_LINE = 64, ILEMU_A32_FRAME_CAPACITY =
+    ILEMU_A32_SLOT_BYTES - ILEMU_A32_FRAME_LINE - sizeof(uint32_t) };
 typedef struct {
-    uint8_t request_bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
+    uint8_t request_bytes[ILEMU_A32_FRAME_CAPACITY];
+    uint32_t request_gap;
     IlemuA32FrameSlot request;
+    uint8_t request_padding[ILEMU_A32_FRAME_LINE - sizeof(IlemuA32FrameSlot)];
     IlemuA32FrameSlot reply;
-    uint8_t reply_bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
+    uint8_t reply_padding[ILEMU_A32_FRAME_LINE - sizeof(IlemuA32FrameSlot)];
+    uint32_t reply_gap;
+    uint8_t reply_bytes[ILEMU_A32_FRAME_CAPACITY];
 } IlemuA32RunExchange;
 
 /* The mapping starts on a page boundary. Each producer owns its cache line. */
@@ -58,6 +63,16 @@ typedef struct {
 #else
 #define FRAME_ASSERT _Static_assert
 #endif
+FRAME_ASSERT(offsetof(IlemuA32RunExchange, request) == ILEMU_A32_SLOT_BYTES - ILEMU_A32_FRAME_LINE &&
+    ILEMU_A32_SLOT_BYTES % ILEMU_A32_FRAME_LINE == 0, "isolated request line");
+FRAME_ASSERT(offsetof(IlemuA32RunExchange, request_bytes) == 0 &&
+    ILEMU_A32_FRAME_CAPACITY % 8 == 4, "right-aligned request and sample offsets");
+FRAME_ASSERT(offsetof(IlemuA32RunExchange, reply) == ILEMU_A32_SLOT_BYTES &&
+    offsetof(IlemuA32RunExchange, reply_bytes) >= ILEMU_A32_SLOT_BYTES + ILEMU_A32_FRAME_LINE,
+    "isolated reply line");
+FRAME_ASSERT((offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Header)) % 8 == 0,
+    "aligned RUN result");
+FRAME_ASSERT(sizeof(IlemuA32RunExchange) == 2U * ILEMU_A32_SLOT_BYTES, "control size");
 FRAME_ASSERT(offsetof(IlemuA32AsyncChannel, reply) == 64, "separate producers");
 FRAME_ASSERT(sizeof(IlemuA32AsyncChannel) == 10 * 4096, "channel size");
 FRAME_ASSERT(sizeof(IlemuA32ExchangeV4) == 97 * 4096, "V4 size");

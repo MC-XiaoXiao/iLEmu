@@ -201,10 +201,12 @@ CompatibilityKernel::workqueue_kevent_deadline() const
     if (pthread_runtime_.workqueue_open() && !workqueue_kevent_queued_ &&
         queue != kqueues_.end()) {
         for (const auto& event : queue->second) {
+            if (!event.enabled || event.deferred_delete)
+                continue;
             const bool nested = poll_gate_.attached() &&
                 event.filter == darwin::kqueue::filter_read &&
                 kqueues_.contains(static_cast<std::uint32_t>(event.ident));
-            if (!event.enabled || event.deferred_delete || (!event.timer && !nested) ||
+            if ((!event.timer && !nested) ||
                 workqueue_kevent_bucket_active(
                     workqueue_kevent_qos(event, { }).bucket))
                 continue;
@@ -336,12 +338,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             const auto fd = static_cast<std::uint32_t>(registration.ident);
             // A nested readable queue can also be woken by a Mach message.
             // Do not publish its negative result without those reverse links.
-            if (poll_gate_.attached() &&
-                (kqueues_.contains(fd) || duplicated_descriptors_.contains(fd)))
-                return !kevent_mach_poll_required(fd, &nested_mach);
-            return !kqueues_.contains(fd) &&
-                   !duplicated_descriptors_.contains(fd) &&
-                   (poll_gate_.attached() || !descriptor_requires_host_poll(fd));
+            if (kqueues_.contains(fd) || duplicated_descriptors_.contains(fd))
+                return poll_gate_.attached() && !kevent_mach_poll_required(fd, &nested_mach);
+            return poll_gate_.attached() || !descriptor_requires_host_poll(fd);
         }
         return true;
     };
@@ -548,12 +547,12 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         requests.clear(); // Retain capacity without keeping sockets alive.
         workqueue_socket_watch_stamp_ = stamp;
     }
-    if (!pthread_runtime_.workqueue_open() ||
-        !kqueues_.contains(darwin::kqueue::workqueue_descriptor)) {
+    if (!pthread_runtime_.workqueue_open())
         return true;
-    }
-    const auto& registrations =
-        kqueues_.at(darwin::kqueue::workqueue_descriptor);
+    const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    if (queue == kqueues_.end())
+        return true;
+    const auto& registrations = queue->second;
     const auto& cached = workqueue_mach_poll_cache_;
     // Reuse the poll's all-empty Mach observation, without advancing its
     // generation: an enqueue racing this request must still redrive the next
@@ -658,7 +657,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     }
     const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
     const auto ready = qos_probe.empty() ? std::optional { 0U } : collect_ready_kevents(0U,
-        darwin::kqueue::workqueue_descriptor, 0U, 0U,
+        queue, 0U, 0U,
         darwin::kqueue::WireFormat::QualityOfService, false, &qos_probe);
     if (!ready)
         return false;
@@ -728,7 +727,7 @@ bool CompatibilityKernel::prepare_workqueue_kevent_upcall(
     const auto data_address = list_address - upcall_data_capacity;
     KeventDataBuffer data_buffer { data_address, upcall_data_capacity };
     const auto events = collect_ready_kevents(worker.processor,
-        darwin::kqueue::workqueue_descriptor, list_address,
+        kqueues_.find(darwin::kqueue::workqueue_descriptor), list_address,
         upcall_event_capacity, darwin::kqueue::WireFormat::QualityOfService,
         false, nullptr, &data_buffer, item.kevent_qos_bucket);
     if (!events)

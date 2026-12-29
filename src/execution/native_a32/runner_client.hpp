@@ -140,7 +140,8 @@ public:
             command(ILEMU_A32_QUIESCE, {}, {}, {});
     }
     RunOutcome run_async(AsyncChannel&, const CpuThreadState&, std::uint32_t timeout,
-        bool background, const IlemuKernelView* view, Repair* repair = nullptr);
+        bool background, const IlemuKernelView* view, Repair* repair = nullptr,
+        std::chrono::steady_clock::time_point sampled_at = {});
 
     explicit RunnerClient(const std::filesystem::path&,
         const std::atomic_bool* start_cancelled = nullptr,

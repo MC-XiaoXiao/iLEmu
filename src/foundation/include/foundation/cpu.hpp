@@ -473,7 +473,7 @@ private:
     AddressSpace* memory_ { };
     std::size_t maximum_processor_count_ { };
     bool serialized_execution_ { };
-    const ArmCpuModel* cpu_model_ { };
+    [[maybe_unused]] const ArmCpuModel* cpu_model_ { };
     Dynarmic::ExclusiveMonitor monitor_;
     Dynarmic::ExclusiveMonitor* execution_monitor_ { };
     std::size_t monitor_processor_base_ { };

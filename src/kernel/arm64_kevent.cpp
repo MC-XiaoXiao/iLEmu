@@ -1331,6 +1331,8 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::collect_select(
     decltype(wait.requested) results { };
     std::uint32_t count = 0;
     for (std::size_t set = 0; set < wait.addresses.size(); ++set) {
+        if (!wait.addresses[set])
+            continue;
         for (std::uint32_t word = 0; word < words; ++word) {
             auto pending = wait.requested[set][word];
             while (pending != 0) {
@@ -1515,7 +1517,10 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
     for (const auto& [slot, wait] : select_waits_) {
         if (wait.deadline)
             consider(*wait.deadline);
-        const auto& reads = wait.requested[static_cast<std::size_t>(SelectInterest::Read)];
+        constexpr auto read_set = static_cast<std::size_t>(SelectInterest::Read);
+        if (kqueues_.empty() || !wait.addresses[read_set])
+            continue;
+        const auto& reads = wait.requested[read_set];
         for (std::size_t word = 0; word < (wait.descriptors + 31U) / 32U; ++word) {
             for (auto bits = reads[word]; bits; bits &= bits - 1U) {
                 const auto fd = static_cast<int>(word * 32U) + std::countr_zero(bits);

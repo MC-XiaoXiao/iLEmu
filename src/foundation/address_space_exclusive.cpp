@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/address_space.hpp"
+#include <bit>
+#include <cstring>
 
 namespace ilemu {
 std::optional<execution::ExclusiveReservation>
@@ -12,8 +14,7 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     // proves sole ownership when the VM admits concurrent lanes.
     const bool serial = !parallel_access_ || owns_exclusive_access();
     ExclusiveAccess access { *this };
-    account_vm_access_locked(address, size, MemoryPermission::Read);
-    if (!range_accessible_locked(address, size, MemoryPermission::Read))
+    if (!prepare_scalar_access_locked(address, size, MemoryPermission::Read, TaskVmEvents::current()))
         return std::nullopt;
     auto* initialized = ensure_page_locked(address);
     if (!initialized)
@@ -49,10 +50,15 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     result.size = size;
     result.offset = address & (guest_exclusive_granule_size - 1U);
     const auto offset = address & (page_size - 1U);
-    for (unsigned i = 0; i < size; ++i)
-        result.value |= std::uint64_t { std::to_integer<std::uint8_t>(
-                            backing.bytes()[offset + i]) } << (i * 8U);
-    result.key = exclusive_reservation_key(address);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(&result.value, backing.bytes().data() + offset, size);
+    } else {
+        for (unsigned i = 0; i < size; ++i)
+            result.value |= std::uint64_t { std::to_integer<std::uint8_t>(
+                                backing.bytes()[offset + i]) } << (i * 8U);
+    }
+    // Sample the identity of the very same locked backing as the value.
+    result.key = resolved_reservation_key_locked(backing, address);
     // Never accept the legacy virtual fallback as a physical reservation.
     if ((result.key & (std::uint64_t { 1 } << 63U)) == 0)
         result.key = 0;

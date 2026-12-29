@@ -767,7 +767,7 @@ namespace {
     {
         while (const auto wake = file_sync_.take_completion()) {
             const XnuThreadId thread { wake->pid, wake->slot };
-            const auto scheduled = scheduler_.info(thread);
+            const auto scheduled = scheduler_.dispatch_info(thread);
             if (!scheduled || scheduled->state != XnuThreadState::Waiting)
                 continue;
             auto& process = *lookup_process(wake->pid);
@@ -2008,7 +2008,7 @@ namespace {
                 // An earlier slice can suspend, replace or exit a task.
                 // Discard its unused reservation without charging any ticks.
                 if (multicore) {
-                    const auto info = scheduler_.info(slice.thread);
+                    const auto info = scheduler_.dispatch_info(slice.thread);
                     if (!should_run() || !info || info->state != XnuThreadState::Running ||
                         (info->bound_processor && *info->bound_processor != slice.processor)) {
                         scheduler_.complete_slice(slice.thread, 0,

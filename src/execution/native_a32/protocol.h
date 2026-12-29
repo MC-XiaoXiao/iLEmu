@@ -13,11 +13,14 @@
 #define ILEMU_A32_ALIAS_CHANNEL_FD 4
 #define ILEMU_A32_REPLY_PIPE_FD 5
 #define ILEMU_A32_EXCHANGE_FD 6
-/* The slot layout and backing size are versioned together. Older
- * peers must stay on the version-independent stream transport. */
+/* The old names still select the backing size at host launch. Only pass
+ * the new names to the child: the padded layout has the same file sizes
+ * but different byte offsets. Mixed peers stay on the stream. */
 #define ILEMU_A32_EXCHANGE_V4_ENV "ILEMU_A32_FRAME_EXCHANGE_V4"
 #define ILEMU_A32_MAX_ASYNC_CHANNELS 8U
 #define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V3"
+#define ILEMU_A32_EXCHANGE_V5_ENV "ILEMU_A32_FRAME_EXCHANGE_V5"
+#define ILEMU_A32_EXCHANGE_V5_CONTROL_ENV "ILEMU_A32_FRAME_EXCHANGE_V5_CONTROL"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
 /* Only clients accepting both HELLO sizes pass this spawn option. */
 #define ILEMU_A32_HELLO_V2_ENV "ILEMU_A32_HELLO_V2"
@@ -48,8 +51,13 @@ static inline unsigned ilemu_a32_payload_words(unsigned code, uint32_t count)
         return 16;
     if (code == 13 || code == 14)
         return count == 1 ? (code == 13 ? 4U : 9U) : 0U;
-    if (code >= 9)
-        return code <= 12 && count - 1U < 16U / (code - 8U) ? (code - 8U) * count : 0U;
+    if (code >= 9) {
+        // Bound the product before multiplying. No division helper in a trap.
+        if (code > 12 || count > 16U)
+            return 0;
+        const unsigned words = (code - 8U) * count;
+        return words <= 16U ? words : 0U;
+    }
     return code == 8 ? 16 : code >= 4 ? code - 3 : code;
 }
 #define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)

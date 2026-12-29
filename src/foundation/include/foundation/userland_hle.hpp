@@ -850,17 +850,25 @@ private:
         std::size_t name_hash {};
     };
     // Each index entry aliases a row in an immutable per-mapping table.
-    // A fork shares the entire ordered index until the next publication.
+    // A fork shares the entire index until the next publication.
     struct SymbolIndex : std::vector<std::shared_ptr<const InstalledSymbol>> {
+        SymbolIndex() = default;
+        SymbolIndex(const SymbolIndex& other)
+            : vector(other), slots(other.slots), mask(other.mask) { }
+
+        // A published index stays immutable even after the last fork detaches.
+        std::atomic<bool> shared_on_fork { false };
         // Open addressing with one-based row numbers. Rows and slots are
         // published together and shared by forks.
         std::vector<std::uint32_t> slots;
         std::size_t mask {};
         static std::size_t slot_count(std::size_t rows);
-        void rebuild();
+        void rebuild(std::size_t capacity = 0);
+        [[nodiscard]] std::size_t slot_for(std::string_view name, std::size_t hash) const;
     };
     std::uint64_t symbol_generation_ {};
     std::shared_ptr<SymbolIndex> installed_symbols_;
+    SymbolIndex& mutable_installed_symbols();
     [[nodiscard]] const SymbolBinding* binding(std::string_view name) const;
     struct SymbolBatch {
         UserlandHleRegistry& registry;

@@ -86,11 +86,6 @@ struct MirrorPage : NativePageState {
     explicit MirrorPage(NativePage&& page, std::shared_ptr<DataAliasBacking> backing = {})
         : NativePageState(std::move(page)), bytes(std::move(page)), alias(std::move(backing)) {}
 
-    NativePage snapshot(const NativePageBytes& staged) const
-    {
-        return { *this, staged, {} };
-    }
-
     MirrorImage bytes;
     std::shared_ptr<DataAliasBacking> alias = {};
     std::optional<std::uint64_t> incoming_generation;
@@ -155,6 +150,9 @@ class MirrorPageMap {
         }
         auto lower(unsigned i) noexcept
         {
+            // Sequential demand faults and read-ahead usually append.
+            if (sparse.empty() || offset(sparse.back()) < i)
+                return sparse.end();
             return std::ranges::lower_bound(sparse, i, {}, offset);
         }
         Entry* find(unsigned i) noexcept
@@ -173,11 +171,20 @@ class MirrorPageMap {
             auto hit = dense->bitmap.next(i);
             return hit == width ? nullptr : dense->entries[hit].get();
         }
-        void insert(unsigned i, Ptr entry)
+        std::pair<Entry*, bool> emplace(unsigned i, std::uint32_t base, MirrorPage&& page)
         {
+            const auto pos = dense ? sparse.end() : lower(i);
+            if (dense) {
+                if (dense->entries[i])
+                    return { dense->entries[i].get(), false };
+            } else if (pos != sparse.end() && offset(*pos) == i) {
+                return { pos->get(), false };
+            }
+            auto entry = std::make_unique<Entry>(base, std::move(page));
+            auto* inserted = entry.get();
             if (!dense && sparse.size() < threshold) {
-                sparse.insert(lower(i), std::move(entry));
-                return;
+                sparse.insert(pos, std::move(entry));
+                return { inserted, true };
             }
             if (!dense) {
                 dense = std::make_unique<Dense>();
@@ -192,6 +199,7 @@ class MirrorPageMap {
             dense->entries[i] = std::move(entry);
             dense->bitmap.set(i);
             ++dense->count;
+            return { inserted, true };
         }
         bool erase(unsigned i) noexcept
         {
@@ -226,6 +234,7 @@ public:
         using pointer = Entry*;
         using reference = Entry&;
         iterator() = default;
+        explicit operator bool() const noexcept { return entry_ != nullptr; }
         bool operator==(const iterator&) const = default;
         pointer operator->() const { return entry_; }
         reference operator*() const { return *entry_; }
@@ -265,14 +274,12 @@ public:
         auto& leaf = leaves_[number / width];
         if (!leaf)
             leaf = std::make_unique<Leaf>();
-        if (auto* existing = leaf->find(number % width))
-            return { iterator(this, existing), false };
-        auto entry = std::make_unique<Entry>(base, std::move(snapshot));
-        auto* inserted = entry.get();
-        leaf->insert(number % width, std::move(entry));
-        bitmap_.set(number / width);
-        ++size_;
-        return { iterator(this, inserted), true };
+        const auto [entry, inserted] = leaf->emplace(number % width, base, std::move(snapshot));
+        if (inserted) {
+            bitmap_.set(number / width);
+            ++size_;
+        }
+        return { iterator(this, entry), inserted };
     }
     void erase(std::uint32_t base)
     {

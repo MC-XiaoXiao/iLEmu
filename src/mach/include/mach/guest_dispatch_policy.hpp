@@ -110,7 +110,7 @@ private:
     };
     std::vector<std::vector<PreferenceTurn>> preference_turns_;
     [[nodiscard]] GuestDispatchDecision decide_interactive_process(
-        const XnuScheduler& scheduler, std::uint32_t process,
+        const XnuScheduler& scheduler, std::optional<XnuThreadId> candidate,
         GuestDispatchReason reason, bool boost_ui = false);
 
     static constexpr std::size_t preferred_process_burst_limit = 3U;

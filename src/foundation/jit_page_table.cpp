@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "foundation/jit_page_table.hpp"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace ilemu {
 JitPageTableStorage::JitPageTableStorage(std::size_t entries)
@@ -27,6 +29,29 @@ void JitPageTableStorage::clear()
 {
     if (::madvise(mapping_, size_, MADV_DONTNEED) != 0)
         std::memset(mapping_, 0, size_);
+}
+void JitPageTableStorage::clear_range(std::size_t first, std::size_t end) noexcept
+{
+    end = std::min(end, size_ / sizeof(*entries()));
+    if (first >= end)
+        return;
+#if defined(__linux__)
+    // MAP_PRIVATE anonymous mappings fault back as zero after DONTNEED.
+    // Round inward using the host granularity (including 16 KiB Android).
+    static const auto per_page = static_cast<std::size_t>(::getpagesize()) / sizeof(*entries());
+    if (end - first >= 4 * per_page) {
+        const auto begin_page = ((first + per_page - 1) / per_page) * per_page;
+        const auto end_page = end / per_page * per_page;
+        if (::madvise(entries() + begin_page, (end_page - begin_page) * sizeof(*entries()),
+                MADV_DONTNEED) == 0) {
+            for (; first < begin_page; ++first)
+                set_entry(first, nullptr);
+            first = end_page;
+        }
+    }
+#endif
+    for (; first < end; ++first)
+        set_entry(first, nullptr);
 }
 JitPageBitmapStorage::JitPageBitmapStorage()
 {

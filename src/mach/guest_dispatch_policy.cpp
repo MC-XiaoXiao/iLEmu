@@ -16,18 +16,10 @@ namespace {
     [[nodiscard]] bool outranked_by_run_queue(
         const XnuScheduler& scheduler, XnuThreadId thread)
     {
-        const auto info = scheduler.info(thread);
-        const auto head = scheduler.peek_next_for_processor(
+        const auto info = scheduler.dispatch_info(thread);
+        const auto head = scheduler.peek_candidate_for_processor(
             info->bound_processor.value_or(0U));
-        return head && scheduler.info(*head)->scheduled_priority >
-                           info->scheduled_priority;
-    }
-
-    [[nodiscard]] bool runnable(
-        const XnuScheduler& scheduler, XnuThreadId thread)
-    {
-        const auto info = scheduler.info(thread);
-        return info && info->state == XnuThreadState::Runnable;
+        return head && head->priority > info->scheduled_priority;
     }
 
 } // namespace
@@ -76,7 +68,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
         if (ui_dispatches_ < age_interval)
             ++ui_dispatches_;
         if (ui_dispatches_ == age_interval) {
-            if (!age_grant_ || !runnable(scheduler, *age_grant_))
+            if (!age_grant_ || !scheduler.is_runnable(*age_grant_))
                 age_grant_ = scheduler.oldest_runnable_thread_except();
             result.preferred_thread = age_grant_;
             result.reason = GuestDispatchReason::Ordinary;
@@ -104,6 +96,11 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     };
     if (preference_turns_.size() != scheduler.processor_count())
         preference_turns_.resize(scheduler.processor_count());
+    // An ordinary decision cannot incur debt. With no displaced heads
+    // outstanding there is nothing to arbitrate on any processor.
+    if (guest_control || (!result.preferred_thread &&
+            std::ranges::all_of(preference_turns_, [](const auto& turns) { return turns.empty(); })))
+        return finish();
     // A burst break can return an empty hint. Arbitrate on the processor
     // that the input/frame owner was bypassing even on that ordinary turn.
     auto target = result.preferred_thread;
@@ -113,11 +110,9 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
         if (!target)
             target = observation.frame_preference_thread;
     }
-    const auto info = target ? scheduler.info(*target) : std::nullopt;
+    const auto info = target ? scheduler.dispatch_info(*target) : std::nullopt;
     const auto processor = info && info->bound_processor
         ? *info->bound_processor : 0U;
-    if (guest_control)
-        return finish();
 
     // Admission may stop after the primary (serial work, a lane limit or
     // dependent VMs). Charge distinct displaced heads before admission.
@@ -127,35 +122,35 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     std::optional<std::chrono::steady_clock::time_point> earliest;
     for (std::size_t lane = 0; lane < scheduler.processor_count(); ++lane) {
         const auto cpu = lane == 0 ? processor : lane <= processor ? lane - 1 : lane;
-        const auto ordinary_head = scheduler.peek_next_for_processor(cpu);
-        if (!ordinary_head || result.preferred_thread == ordinary_head || ordinary_head == shared_head)
+        const auto head = scheduler.peek_candidate_for_processor(cpu);
+        if (!head || result.preferred_thread == head->thread || head->thread == shared_head)
             continue;
+        const auto ordinary_head = head->thread;
         auto queue = cpu;
         if (scheduler.processor_count() > 1) {
-            const auto head = scheduler.info(*ordinary_head);
-            if (!head->bound_processor) {
+            if (!head->local) {
                 // The global queue can be visible on several CPUs. Keep its
                 // debt on one CPU even when successive hints change lanes.
                 shared_head = ordinary_head;
                 queue = 0;
             }
-            if (cpu != processor && info && head->scheduled_priority < info->scheduled_priority)
+            if (cpu != processor && info && head->priority < info->scheduled_priority)
                 continue;
         }
         auto& turns = preference_turns_[queue];
         auto turn = std::find_if(turns.begin(), turns.end(), [&](const auto& entry) {
-            return entry.ordinary_head == *ordinary_head;
+            return entry.ordinary_head == ordinary_head;
         });
         if (turn == turns.end()) {
             if (!result.preferred_thread)
                 continue;
             std::erase_if(turns, [&](const auto& entry) {
-                const auto state = scheduler.info(entry.ordinary_head);
+                const auto state = scheduler.dispatch_info(entry.ordinary_head);
                 return !state || state->state == XnuThreadState::Waiting;
             });
             if (turns.capacity() == 0U)
                 turns.reserve(8U);
-            turns.push_back(PreferenceTurn { *ordinary_head,
+            turns.push_back(PreferenceTurn { ordinary_head,
                 observation.now + realtime_burst_period_, 0U });
             turn = turns.end() - 1;
         }
@@ -191,7 +186,7 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     // Preserve accumulated FIFO debt when the lease ends or the owner blocks.
     const bool frame = observation.boost_ui && observation.frame_preference_thread &&
         observation.frame_preference_thread != yielded && !observation.debugger_thread &&
-        !observation.explicit_handoff_thread && runnable(scheduler, *observation.frame_preference_thread);
+        !observation.explicit_handoff_thread && scheduler.is_runnable(*observation.frame_preference_thread);
     const auto burst_limit = frame ? 24U : observation.boost_ui
         ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
     const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
@@ -289,11 +284,9 @@ void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,
 }
 
 GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
-    const XnuScheduler& scheduler, std::uint32_t process,
+    const XnuScheduler& scheduler, std::optional<XnuThreadId> candidate,
     GuestDispatchReason reason, bool boost_ui)
 {
-    const auto candidate =
-        scheduler.highest_priority_runnable_thread(process);
     if (!candidate) {
         preferred_process_.reset();
         preferred_process_burst_ = 0U;
@@ -303,8 +296,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
     if (!boost_ui && reason == GuestDispatchReason::ForegroundProcess &&
         outranked_by_run_queue(scheduler, *candidate))
         return { };
-    if (preferred_process_ != process) {
-        preferred_process_ = process;
+    if (preferred_process_ != candidate->process) {
+        preferred_process_ = candidate->process;
         preferred_process_burst_ = 0U;
     }
     if (preferred_process_burst_ >= preferred_process_burst_limit) {
@@ -383,7 +376,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     }
 
     if (observation.explicit_handoff_thread) {
-        if (runnable(scheduler, *observation.explicit_handoff_thread)) {
+        if (scheduler.is_runnable(*observation.explicit_handoff_thread)) {
             return direct(observation.explicit_handoff_thread,
                 GuestDispatchReason::ExplicitHandoff);
         }
@@ -391,7 +384,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     }
 
     if (observation.input_target_thread &&
-        runnable(scheduler, *observation.input_target_thread)) {
+        scheduler.is_runnable(*observation.input_target_thread)) {
         input_process_ = observation.input_target_thread->process;
         interaction_deadline_ = observation.now + interaction_lease_;
         if (++input_target_burst_ < preferred_process_burst_limit)
@@ -424,10 +417,10 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         if (frame != observation.frame_continuation_thread)
             return true;
         return frame != observation.realtime_yielded_thread &&
-            (!observation.ipc_dependency_thread || !runnable(scheduler, *observation.ipc_dependency_thread)) &&
+            (!observation.ipc_dependency_thread || !scheduler.is_runnable(*observation.ipc_dependency_thread)) &&
             !outranked_by_run_queue(scheduler, *frame);
     };
-    if (frame && runnable(scheduler, *frame) && may_continue()) {
+    if (frame && scheduler.is_runnable(*frame) && may_continue()) {
         // A compositor wake must not hide a queued foreground frame callback.
         // Follow the real receiver, including after touch input has ended, but
         // return every fourth decision to the existing realtime/XNU paths.
@@ -443,7 +436,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     frame_dependency_burst_ = 0U;
 
     if (observation.queued_input_thread &&
-        runnable(scheduler, *observation.queued_input_thread)) {
+        scheduler.is_runnable(*observation.queued_input_thread)) {
         // Queued input has not entered a native callback yet. Preserve active
         // input/frame dependencies and bound this receiver with the existing
         // realtime dependency budget rather than renewing an input burst.
@@ -452,7 +445,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     }
 
     if (observation.ipc_dependency_thread &&
-        runnable(scheduler, *observation.ipc_dependency_thread)) {
+        scheduler.is_runnable(*observation.ipc_dependency_thread)) {
         // Native importance already identifies a live queued request from
         // the foreground task. Async workers need no invented wait linkage;
         // share the existing bounded dependency budget with input/display.
@@ -493,7 +486,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     if (observation.realtime_inflight && observation.realtime_inflight_thread &&
         observation.realtime_inflight_thread !=
             observation.realtime_yielded_thread &&
-        runnable(scheduler, *observation.realtime_inflight_thread)) {
+        scheduler.is_runnable(*observation.realtime_inflight_thread)) {
         // Inflight ownership can outlive a callback that submits no frame.
         // It preserves locality, not a Guest priority donation. Let the native
         // queue preempt it without discarding the callback watermark.
@@ -508,7 +501,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         observation.realtime_receiver_thread &&
         observation.realtime_receiver_thread !=
             observation.realtime_yielded_thread &&
-        runnable(scheduler, *observation.realtime_receiver_thread)) {
+        scheduler.is_runnable(*observation.realtime_receiver_thread)) {
         return realtime(observation.realtime_receiver_thread,
             GuestDispatchReason::RealtimeReceiver);
     }
@@ -516,7 +509,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     if (observation.realtime_callback_thread &&
         observation.realtime_callback_thread !=
             observation.realtime_yielded_thread &&
-        runnable(scheduler, *observation.realtime_callback_thread)) {
+        scheduler.is_runnable(*observation.realtime_callback_thread)) {
         return realtime(observation.realtime_callback_thread,
             GuestDispatchReason::RealtimeCallback);
     }
@@ -525,10 +518,10 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         (observation.realtime_notification_pending ||
             observation.realtime_lease_active)) {
         const auto callback_info =
-            scheduler.info(*observation.realtime_callback_thread);
+            scheduler.dispatch_info(*observation.realtime_callback_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (observation.realtime_receiver_thread &&
-                runnable(scheduler, *observation.realtime_receiver_thread)) {
+                scheduler.is_runnable(*observation.realtime_receiver_thread)) {
                 return realtime(observation.realtime_receiver_thread,
                     GuestDispatchReason::RealtimeReceiver);
             }
@@ -545,7 +538,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     if (observation.realtime_inflight && observation.realtime_inflight_thread &&
         observation.realtime_process) {
         const auto callback_info =
-            scheduler.info(*observation.realtime_inflight_thread);
+            scheduler.dispatch_info(*observation.realtime_inflight_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (const auto dependency =
                     scheduler.highest_priority_runnable_thread(
@@ -567,14 +560,14 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     // Soft lane preferences compete with other hints before continuation,
     // age and queue-head arbitration. Never replace a resolved grant.
     if (observation.frame_preference_thread &&
-        runnable(scheduler, *observation.frame_preference_thread))
+        scheduler.is_runnable(*observation.frame_preference_thread))
         return direct(observation.frame_preference_thread, GuestDispatchReason::FramePreference);
-    if (observation.deferred_thread && runnable(scheduler, *observation.deferred_thread))
+    if (observation.deferred_thread && scheduler.is_runnable(*observation.deferred_thread))
         return direct(observation.deferred_thread, GuestDispatchReason::DeferredThread);
 
     if (observation.foreground_transition_process) {
         auto decision = decide_interactive_process(scheduler,
-            *observation.foreground_transition_process,
+            scheduler.highest_priority_runnable_thread(*observation.foreground_transition_process),
             GuestDispatchReason::ForegroundTransition);
         decision.explicit_handoff_stale = result.explicit_handoff_stale;
         return decision;
@@ -587,9 +580,9 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         // fall through to the active process; if it remains runnable, the
         // existing burst limit still yields every fourth selection to XNU's
         // ordinary queue.
-        if (scheduler.highest_priority_runnable_thread(*input_process_)) {
+        if (const auto candidate = scheduler.highest_priority_runnable_thread(*input_process_)) {
             auto decision = decide_interactive_process(scheduler,
-                *input_process_, GuestDispatchReason::InputProcess);
+                candidate, GuestDispatchReason::InputProcess);
             decision.explicit_handoff_stale = result.explicit_handoff_stale;
             return decision;
         }
@@ -606,17 +599,18 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         ? 0U : static_cast<std::size_t>(previous - foreground.begin()) + 1U;
     for (std::size_t offset = 0; offset < foreground.size(); ++offset) {
         const auto process = foreground[(start + offset) % foreground.size()];
-        if (!scheduler.highest_priority_runnable_thread(process))
+        const auto candidate = scheduler.highest_priority_runnable_thread(process);
+        if (!candidate)
             continue;
         auto decision = decide_interactive_process(scheduler,
-            process, GuestDispatchReason::ForegroundProcess, observation.boost_ui);
+            candidate, GuestDispatchReason::ForegroundProcess, observation.boost_ui);
         decision.explicit_handoff_stale = result.explicit_handoff_stale;
         return decision;
     }
     if (observation.active_process &&
         observation.now < interaction_deadline_) {
         auto decision = decide_interactive_process(scheduler,
-            *observation.active_process,
+            scheduler.highest_priority_runnable_thread(*observation.active_process),
             GuestDispatchReason::InteractiveProcess);
         decision.explicit_handoff_stale = result.explicit_handoff_stale;
         return decision;

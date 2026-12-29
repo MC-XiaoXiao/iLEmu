@@ -47,18 +47,15 @@ AddressSpace::ParallelAccess::ParallelAccess(
             memory_.mutex_.quiesce();
             memory_.ensure_jit_page_tables_locked();
         }
-        if (!memory_.parallel_state_ ||
-            !memory_.parallel_state_->views.contains(slot)) {
-            if (!memory_.parallel_state_)
-                memory_.parallel_state_ = std::make_unique<ParallelState>();
-            auto& entry = memory_.parallel_state_->views[slot];
-            if (!entry)
-                entry = std::make_unique<ParallelView>();
-        }
+        if (!memory_.parallel_state_)
+            memory_.parallel_state_ = std::make_unique<ParallelState>();
+        auto& views = memory_.parallel_state_->views;
+        auto destination = views.lower_bound(slot);
+        if (destination == views.end() || destination->first != slot)
+            destination = views.emplace_hint(destination, slot, std::make_unique<ParallelView>());
         // Slot views have stable identities while other channels execute.
         // Never swap another channel's tables during thread migration.
-        auto& destination = memory_.parallel_state_->views.at(slot);
-        view_ = destination.get();
+        view_ = destination->second.get();
         memory_.mutex_.quiesce(
             [](const void* resource, const void* view) noexcept {
                 return resource == view;
@@ -143,7 +140,7 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
         std::uint32_t address;
         std::size_t size;
     } scalar { this, address, size };
-    mutex_.lock_metadata(context ? context->lease_ : mutex_.current_lease(),
+    const bool has_leases = mutex_.lock_metadata(context ? context->lease_ : mutex_.current_lease(),
         [](const void*, const void* operation) noexcept {
             const auto& access = *static_cast<const Scalar*>(operation);
             const auto& vm = *access.memory;
@@ -156,6 +153,10 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
                 vm.native_memory_session_->has_canonical_page(base);
         }, &scalar);
     lock = WriteLock { mutex_, std::adopt_lock };
+    // Later arrivals start blocked by this transaction. With no existing
+    // lease there is no pointer to classify or wait for.
+    if (!has_leases)
+        return lock;
     const auto* page = find_page_locked(address);
     // Only resident, private scalar data has a proven local mutation boundary.
     // Shared aliases, faults, COW and observers retain the full safe point.

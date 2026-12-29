@@ -29,8 +29,9 @@ static bool next_async_run(struct Carrier *carrier)
     if (carrier->result)
         async_reply(state, 0);
     for (;;) {
-        while (frame_state(&frames->request) <= ILEMU_A32_WAITING) {
-            if (frame_state(&frames->request) == ILEMU_A32_WAITING)
+        uint32_t request_state;
+        while ((request_state = __atomic_load_n(&frames->request.state, __ATOMIC_RELAXED)) <= ILEMU_A32_WAITING) {
+            if (request_state == ILEMU_A32_WAITING)
                 runner_syscall(__NR_futex, (uintptr_t)&frames->request.state, FUTEX_WAIT,
                                ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
             else
@@ -71,7 +72,7 @@ static bool next_async_run(struct Carrier *carrier)
             finish(1);
         state->generation = __atomic_load_n(&frames->run_gen, __ATOMIC_ACQUIRE);
         state->count = 0;
-        __builtin_memset_inline(&state->result, 0, sizeof(state->result));
+        reset_run_result(&state->result);
         vm_op_lock();
         const int error = repair.operation ?
             repair_run_page(&repair, input + sizeof(state->request), bytes, true) : 0;

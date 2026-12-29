@@ -295,6 +295,8 @@ public:
     [[nodiscard]] std::optional<XnuScheduledSlice> reserve_slice(
         std::size_t processor, std::optional<XnuThreadId> preferred = std::nullopt);
     bool publish_reserved_slice(const XnuScheduledSlice&);
+    [[nodiscard]] std::optional<XnuThreadQosPolicy> publish_reserved_slice_with_qos(
+        const XnuScheduledSlice&);
     bool activate_reserved_slice(const XnuScheduledSlice&);
     bool cancel_reserved_slice(const XnuScheduledSlice&);
     // Native reservations can share a guest processor while their helpers
@@ -323,54 +325,45 @@ public:
     [[nodiscard]] static bool candidate_is_better(
         const QueueCandidate& left, const QueueCandidate& right);
 
+    [[nodiscard]] std::optional<QueueCandidate> peek_candidate_for_processor(
+        std::size_t processor) const;
+
+    // A continuation needs only evidence of a peer. Check the shared queue
+    // once, even if the same ineligible head is visible on every processor.
+    template<class Eligible>
+    [[nodiscard]] bool any_runnable_matching(Eligible eligible) const
+    {
+        const auto match = [&](const ThreadRecord& record) { return eligible(record.id); };
+        if (scan_queue(processor_set_run_queue_, SIZE_MAX, nullptr, match))
+            return true;
+        for (const auto& queue : processor_run_queues_)
+            if (scan_queue(queue, SIZE_MAX, nullptr, match))
+                return true;
+        return false;
+    }
+
     // Bound only speculative work. The policy pick can be arbitrarily
     // deep in its queue and must be visited exactly once.
     template<class Visit>
     void for_each_runnable_candidate(Visit visit, std::size_t queue_limit = SIZE_MAX,
         std::optional<XnuThreadId> preferred = std::nullopt) const
     {
-        const auto emit = [&](const ThreadRecord& record) {
-            visit(QueueCandidate { record.id, record.info.scheduled_priority,
-                record.info.realtime_deadline, record.enqueue_sequence,
-                record.info.realtime, record.front_continuation,
-                record.info.bound_processor.has_value() }, record.info.bound_processor);
-        };
-        if (preferred) {
-            const auto found = threads_.find(*preferred);
-            if (found != threads_.end() && found->second.queued)
-                emit(found->second);
-        }
-        const auto scan = [&](const RunQueue& queue) {
-            if (!queue.count)
-                return;
-            auto remaining = queue_limit;
-            const auto peer = [&](const ThreadRecord& record) {
-                if (record.id != preferred) {
-                    --remaining;
-                    emit(record);
-                }
-            };
-            for (const auto& key : queue.realtime_order) {
-                if (!remaining)
-                    return;
-                peer(threads_.at(key.thread));
-            }
-            for (auto word = queue.bitmap.size(); word-- > 0;) {
-                for (auto bits = queue.bitmap[word]; bits;) {
-                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
-                    bits &= ~(std::uint32_t { 1 } << bit);
-                    for (const auto& record : queue.queues[word * 32U + bit]) {
-                        if (!remaining)
-                            return;
-                        if (!record.realtime_queue_key)
-                            peer(record);
-                    }
-                }
-            }
-        };
-        for (const auto& queue : processor_run_queues_)
-            scan(queue);
-        scan(processor_set_run_queue_);
+        visit_candidates([&](const ThreadRecord& record) {
+            visit(queue_candidate(record), record.info.bound_processor);
+            return false;
+        }, queue_limit, preferred);
+    }
+
+    // A resumed but uncommitted carrier consumes its queue position, even
+    // though reserve_native_slice cannot take it. Return true to stop early.
+    template<class Visit>
+    void visit_native_candidates(Visit visit, std::size_t queue_limit,
+        std::optional<XnuThreadId> preferred) const
+    {
+        visit_candidates([&](const ThreadRecord& record) {
+            return !record.execution_pending &&
+                visit(queue_candidate(record), record.info.bound_processor);
+        }, queue_limit, preferred);
     }
 
     // Read-only dispatch hint. Search only queued records, preserving local
@@ -379,44 +372,15 @@ public:
     [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
         std::size_t processor, Eligible eligible, std::size_t queue_limit = SIZE_MAX) const
     {
-        if (processor >= processor_run_queues_.size())
+        if (processor >= processor_run_queues_.size() || !queue_limit)
             return std::nullopt;
-        const auto first = [&](const RunQueue& queue, bool local)
-            -> std::optional<QueueCandidate> {
-            const auto candidate = [local](const ThreadRecord& record) {
-                return QueueCandidate { record.id, record.info.scheduled_priority,
-                    record.info.realtime_deadline, record.enqueue_sequence,
-                    record.info.realtime, record.front_continuation, local };
-            };
-            // A speculative peer search can bound each queue independently.
-            // Normal dispatch still considers every runnable thread.
-            auto remaining = queue_limit;
-            for (const auto& key : queue.realtime_order) {
-                if (!remaining)
-                    return std::nullopt;
-                --remaining;
-                if (eligible(key.thread))
-                    return candidate(threads_.at(key.thread));
-            }
-            for (auto word = queue.bitmap.size(); word-- > 0;) {
-                for (auto bits = queue.bitmap[word]; bits;) {
-                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
-                    bits &= ~(std::uint32_t { 1 } << bit);
-                    for (const auto& record : queue.queues[word * 32U + bit]) {
-                        if (!remaining)
-                            return std::nullopt;
-                        if (record.realtime_queue_key)
-                            continue;
-                        --remaining;
-                        if (eligible(record.id))
-                            return candidate(record);
-                    }
-                }
-            }
-            return std::nullopt;
+        const auto first = [&](const RunQueue& queue) -> std::optional<QueueCandidate> {
+            const auto* found = scan_queue(queue, queue_limit, nullptr,
+                [&](const ThreadRecord& record) { return eligible(record.id); });
+            return found ? std::optional { queue_candidate(*found) } : std::nullopt;
         };
-        const auto local = first(processor_run_queues_[processor], true);
-        const auto global = first(processor_set_run_queue_, false);
+        const auto local = first(processor_run_queues_[processor]);
+        const auto global = first(processor_set_run_queue_);
         // On equal ordinary priority keep the unbound candidate available
         // for a later lane. A bound peer has only this opportunity.
         if (local && (!global || candidate_is_better(*local, *global) ||
@@ -429,6 +393,8 @@ public:
         XnuThreadId running_thread, std::size_t processor,
         std::span<const XnuScheduledSlice> completed_lanes = {},
         bool* equal_peer = nullptr) const;
+    // A retained host ticket may have lost its running context.
+    [[nodiscard]] std::optional<XnuPreemption> running_preemption(XnuThreadId thread) const;
     // XNU's scheduler policy owns the yield decision. Resolve the physical
     // processor from the running thread instead of confusing it with the
     // emulator's per-process CPU-context slot.
@@ -450,6 +416,29 @@ public:
     void synchronize_time(std::uint64_t elapsed_ticks);
 
     [[nodiscard]] bool contains(XnuThreadId thread) const;
+    // The dispatch path needs only a small projection of the accounting record.
+    struct DispatchInfo {
+        XnuThreadState state;
+        bool delivery_blocked;
+        std::int32_t scheduled_priority;
+        std::optional<std::size_t> bound_processor;
+        XnuThreadQosPolicy requested_qos;
+    };
+    [[nodiscard]] std::optional<DispatchInfo> dispatch_info(XnuThreadId thread) const
+    {
+        const auto found = threads_.find(thread);
+        if (found == threads_.end())
+            return std::nullopt;
+        const auto& record = found->second;
+        const auto& info = record.info;
+        return DispatchInfo { info.state, record.suspend_count != 0 || record.execution_pending,
+            info.scheduled_priority, info.bound_processor, info.requested_qos };
+    }
+    [[nodiscard]] bool is_runnable(XnuThreadId thread) const
+    {
+        const auto found = threads_.find(thread);
+        return found != threads_.end() && found->second.info.state == XnuThreadState::Runnable;
+    }
     [[nodiscard]] std::optional<XnuThreadSchedulingInfo> info(
         XnuThreadId thread) const;
     [[nodiscard]] std::optional<XnuThreadStatistics> statistics(
@@ -519,9 +508,11 @@ private:
     struct RealtimeQueueKey {
         std::uint64_t deadline;
         std::uint64_t enqueue_sequence;
-        XnuThreadId thread;
+        // Map nodes remain stable across rehash. Dequeue always extracts
+        // the key before the owning thread record can be erased.
+        const ThreadRecord* record;
 
-        auto operator<=>(const RealtimeQueueKey&) const = default;
+        bool operator<(const RealtimeQueueKey& other) const;
     };
 
     using RealtimeQueue = std::set<RealtimeQueueKey>;
@@ -604,10 +595,79 @@ private:
         void refresh_rank();
     };
 
+    static QueueCandidate queue_candidate(const ThreadRecord& record)
+    {
+        return { record.id, record.info.scheduled_priority, record.info.realtime_deadline,
+            record.enqueue_sequence, record.info.realtime, record.front_continuation,
+            record.info.bound_processor.has_value() };
+    }
+
+    template<class Visit>
+    void visit_candidates(Visit visit, std::size_t queue_limit,
+        std::optional<XnuThreadId> preferred) const
+    {
+        const ThreadRecord* pick = nullptr;
+        if (preferred) {
+            const auto found = threads_.find(*preferred);
+            if (found != threads_.end() && found->second.queued) {
+                pick = &found->second;
+                if (visit(*pick))
+                    return;
+            }
+        }
+        if (!queue_limit)
+            return;
+        for (const auto& queue : processor_run_queues_)
+            if (scan_queue(queue, queue_limit, pick, visit))
+                return;
+        scan_queue(processor_set_run_queue_, queue_limit, pick, visit);
+    }
+
+    // The preferred record is extra to each queue's speculative budget.
+    // A true visitor result stops at the first eligible record.
+    template<class Match>
+    static const ThreadRecord* scan_queue(const RunQueue& queue, std::size_t remaining,
+        const ThreadRecord* preferred, Match match)
+    {
+        if (!queue.count)
+            return nullptr;
+        for (const auto& key : queue.realtime_order) {
+            if (key.record == preferred)
+                continue;
+            if (match(*key.record))
+                return key.record;
+            if (!--remaining)
+                return nullptr;
+        }
+        if (queue.count == queue.realtime_order.size())
+            return nullptr;
+        for (auto word = static_cast<std::size_t>(queue.high_queue) / 32U + 1; word-- > 0;) {
+            for (auto bits = queue.bitmap[word]; bits;) {
+                const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
+                bits &= ~(std::uint32_t { 1 } << bit);
+                const auto priority = word * 32U + bit;
+                if (priority == xnu::scheduler::realtime_queue_priority &&
+                    queue.counts[priority] == queue.realtime_order.size())
+                    continue;
+                for (const auto& record : queue.queues[priority]) {
+                    if (&record == preferred || record.realtime_queue_key)
+                        continue;
+                    if (match(record))
+                        return &record;
+                    if (!--remaining)
+                        return nullptr;
+                }
+            }
+        }
+        return nullptr;
+    }
+
     enum class QueuePosition { Front, Back, Restore };
     enum class Selection { Immediate, Native, Reserve };
 
     static std::int32_t clamp_priority(std::int32_t priority);
+    [[nodiscard]] XnuPreemption evaluate_preemption(const XnuThreadSchedulingInfo* current,
+        std::size_t processor, std::span<const XnuScheduledSlice> completed_lanes, bool* equal_peer) const;
     static std::uint32_t priority_usage_shift(
         std::uint64_t scheduler_tick_ticks);
     static void begin_runnable_generation(ThreadRecord& record);

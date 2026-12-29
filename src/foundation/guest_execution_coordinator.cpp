@@ -55,10 +55,20 @@ inline std::uint64_t counter_ticks()
     asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
     return ticks;
 }
+
+std::uint64_t counter_frequency()
+{
+    static const auto frequency = [] {
+        std::uint64_t value;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(value));
+        return value;
+    }();
+    return frequency;
+}
 #endif
 
 template <typename Ready>
-void spin_until(std::chrono::nanoseconds budget, Ready ready,
+bool spin_until(std::chrono::nanoseconds budget, Ready ready,
     Clock::time_point deadline = Clock::time_point::max())
 {
 #if defined(__aarch64__)
@@ -66,12 +76,10 @@ void spin_until(std::chrono::nanoseconds budget, Ready ready,
     if (deadline != Clock::time_point::max()) {
         const auto now = Clock::now();
         if (now >= deadline)
-            return;
+            return false;
         budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
     }
-    std::uint64_t frequency;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    const auto ticks = frequency * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
+    const auto ticks = counter_frequency() * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
     constexpr unsigned max_outer_iters = 65536U;
     unsigned outer_iters = 0;
     const auto spinning = [&] {
@@ -80,17 +88,18 @@ void spin_until(std::chrono::nanoseconds budget, Ready ready,
 #else
     const auto now = Clock::now();
     if (now >= deadline)
-        return;
+        return false;
     const auto until = std::min(now + std::chrono::duration_cast<Clock::duration>(budget), deadline);
     const auto spinning = [until] { return Clock::now() < until; };
 #endif
     do {
-        for (unsigned i = 0; i < 16U; ++i) {
+        for (unsigned i = 0; i < 32U; ++i) {
             if (ready())
-                return;
+                return true;
             spin_pause();
         }
     } while (spinning());
+    return false;
 }
 }
 
@@ -182,7 +191,9 @@ struct GuestExecutionCoordinator::Impl {
     // Parked workers retain references across additions at the back.
     std::deque<Channel> channels;
     std::size_t outstanding { };
-    std::atomic_bool stopping {};
+    // Spinning workers read this concurrently with owner-only updates to
+    // outstanding and with the control owner's park/unpark handshake.
+    alignas(64) std::atomic_bool stopping {};
     alignas(64) std::atomic_bool control_sleeping {};
 
     // Both sides store before loading, in the same SC order. Either the
@@ -206,7 +217,9 @@ struct GuestExecutionCoordinator::Impl {
     {
         if (control_sleeping.load(std::memory_order_seq_cst)) {
             std::lock_guard lock { mutex };
-            completion_available.notify_one();
+            // A peer may have woken the owner while we waited for the lock.
+            if (control_sleeping.load(std::memory_order_seq_cst))
+                completion_available.notify_one();
         }
     }
 
@@ -352,13 +365,18 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     }
 }
 
-GuestExecutionRequest* GuestExecutionCoordinator::release_channel(std::size_t index)
+GuestExecutionRequest* GuestExecutionCoordinator::release_channel(
+    std::size_t index, std::size_t* collected_async)
 {
     auto& channel = impl_->channels[index];
     channel.retire_interrupt();
     auto* request = std::exchange(channel.request, nullptr);
-    if (channel.async)
-        completed_count_.fetch_sub(1, std::memory_order_release);
+    if (channel.async) {
+        if (collected_async)
+            ++*collected_async;
+        else
+            completed_count_.fetch_sub(1, std::memory_order_release);
+    }
     channel.state.store(Impl::State::Idle, std::memory_order_release);
     --impl_->outstanding;
     return request;
@@ -400,12 +418,19 @@ void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
 {
     completed.clear();
     completed.reserve(impl_->outstanding);
+    std::size_t collected_async = 0;
     for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
         if (impl_->channels[i].state.load(std::memory_order_acquire) != Impl::State::Completed)
             continue;
         completed.push_back(i);
-        release_channel(i);
+        release_channel(i, &collected_async);
+        if (!impl_->outstanding)
+            break;
     }
+    // There is only one collector. Ownership still transfers through each
+    // Completed state, so the advisory count can be retired in one RMW.
+    if (collected_async)
+        completed_count_.fetch_sub(collected_async, std::memory_order_release);
 }
 
 void GuestExecutionCoordinator::try_collect_completed(std::vector<std::size_t>& completed)
@@ -425,11 +450,9 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     completed.clear();
     if (!impl_->outstanding)
         return;
-    if (!ready())
-        spin_until(std::chrono::microseconds { 10 }, ready, deadline);
     // The count is an early hint. If the publisher is between increment
     // and Completed, wait for the actual transfer of request ownership.
-    if (ready()) {
+    if (ready() || spin_until(std::chrono::microseconds { 10 }, ready, deadline)) {
         collect(completed);
         if (!completed.empty() || host_completions_.generation() != polled_completion_generation_)
             return;
@@ -504,8 +527,8 @@ void GuestExecutionCoordinator::run_window(
     }
     if (requests.empty())
         return;
-    auto next_host_service =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    auto next_host_service = service_host
+        ? Clock::now() + std::chrono::milliseconds { 1 } : Clock::time_point::max();
     // Capture once before any worker can run. A late-starting lane must
     // still observe an SVC completed by an earlier lane in this window.
     auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
@@ -552,8 +575,8 @@ void GuestExecutionCoordinator::run_window(
 void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& request,
     const std::function<void()>& service_host)
 {
-    const auto host_service_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    const auto host_service_deadline = service_host
+        ? Clock::now() + std::chrono::milliseconds { 1 } : Clock::time_point::max();
     if (impl_->outstanding != 0U || impl_->stopping ||
         !request.cpu || request.channel() >= impl_->channels.size() ||
         request.scheduled_processor.value_or(0) >= impl_->channels.size())
@@ -579,7 +602,8 @@ void GuestExecutionCoordinator::execute_direct_on_control_owner(GuestExecutionRe
 {
     if (!request.cpu || request.scheduled_processor)
         throw std::logic_error { "direct execution requires an independent CPU" };
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    const auto deadline = service_host
+        ? Clock::now() + std::chrono::milliseconds { 1 } : Clock::time_point::max();
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
     request.commit_signal = nullptr;
@@ -646,9 +670,12 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         if (request.exclusive_memory)
             access.emplace(*request.exclusive_memory);
         // Acquiring the VM can itself consume the rest of the peer window.
+        // One post-lease sample starts the turn and bounds its first run.
+        const auto entered = !request.tick_budget_only && (!request.single_step || request.absolute_deadline)
+            ? Clock::now() : Clock::time_point {};
         if (!request.tick_budget_only && request.absolute_deadline) {
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                request.host_deadline - Clock::now());
+                request.host_deadline - entered);
             if (remaining <= std::chrono::nanoseconds::zero() ||
                 execution::GuestCooperationScope::requested()) {
                 request.skipped_before_entry = true;
@@ -678,7 +705,6 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
                 : request.cpu->run(request.tick_budget, request.execution_slot);
             return;
         }
-        const auto entered = std::chrono::steady_clock::now();
         auto deadline = std::min(request.host_deadline, entered + request.host_slice_budget);
         if (request.new_host_turn)
             request.host_deadline = deadline;
@@ -692,22 +718,26 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         bool entered_cpu = false;
         for (;;) {
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                deadline - std::chrono::steady_clock::now());
+                deadline - (entered_cpu ? Clock::now() : entered));
             if (remaining <= std::chrono::nanoseconds::zero() ||
                 (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
                 request.skipped_before_entry = !entered_cpu && !request.native_dispatch;
                 request.result.host_yielded = true;
                 break;
             }
-            if (!entered_cpu)
+            if (!entered_cpu) {
                 enter();
-            entered_cpu = true;
-            auto part = request.cpu->run_cooperatively(
-                request.tick_budget - request.result.ticks_consumed,
-                std::min(remaining, request.host_slice_budget), request.execution_slot);
-            const auto backend_switch = part.backend_switch;
-            accumulate_cpu_run(request.result, std::move(part));
-            request.result.backend_switch = backend_switch;
+                entered_cpu = true;
+                request.result = request.cpu->run_cooperatively(request.tick_budget,
+                    std::min(remaining, request.host_slice_budget), request.execution_slot);
+            } else {
+                auto part = request.cpu->run_cooperatively(
+                    request.tick_budget - request.result.ticks_consumed,
+                    std::min(remaining, request.host_slice_budget), request.execution_slot);
+                const auto backend_switch = part.backend_switch;
+                accumulate_cpu_run(request.result, std::move(part));
+                request.result.backend_switch = backend_switch;
+            }
             if (!request.continuation ||
                 (request.cooperation_signal && (!request.native_dispatch ||
                     execution::GuestCooperationScope::requested())) ||
@@ -752,6 +782,8 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         return channel.state.load(std::memory_order_acquire) == Impl::State::Submitted ||
             impl_->stopping.load(std::memory_order_acquire);
     };
+    using namespace std::chrono_literals;
+    auto refill_spin = 12us;
     for (;;) {
         if (!ready()) {
             lock.lock();
@@ -780,8 +812,17 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
             completed_count_.fetch_add(1, std::memory_order_acq_rel);
         channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
         impl_->wake_control();
-        if (async && !ready())
-            spin_until(std::chrono::microseconds { 12 }, ready);
+        if (async && !ready()) {
+            // A quick refill is evidence for a short burst. Back off when
+            // the owner is still busy with the previous completion. If it
+            // collected us during the spin, keep probing for a nearby refill.
+            if (spin_until(refill_spin, ready))
+                refill_spin = std::min(refill_spin + 2us, 20us);
+            else if (channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
+                refill_spin = std::max(refill_spin / 2, 2us);
+            else
+                refill_spin = std::min(refill_spin + 1us, 12us);
+        }
     }
 }
 

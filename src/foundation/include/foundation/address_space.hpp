@@ -7,8 +7,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -195,6 +197,7 @@ public:
         explicit ExecutionMemoryContext(AddressSpace& memory) noexcept;
         ExecutionMemoryContext(const ExecutionMemoryContext&) = delete;
         ExecutionMemoryContext& operator=(const ExecutionMemoryContext&) = delete;
+        [[nodiscard]] bool file_faults_enabled() const noexcept { return file_faults_; }
     private:
         friend class AddressSpace;
         TaskVmEvents* actor_;
@@ -832,8 +835,58 @@ private:
         const CopyInOperation& store);
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
-    [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const;
-    [[nodiscard]] Page* find_page_locked(std::uint32_t address);
+    static constexpr std::uint8_t mapped_page_flag = 0x80U;
+    static constexpr bool has_read_only_execute_permission(std::uint8_t flags)
+    {
+        constexpr auto executable = mapped_page_flag | static_cast<unsigned>(MemoryPermission::Execute);
+        constexpr auto mask = executable | static_cast<unsigned>(MemoryPermission::Write);
+        return (flags & mask) == executable;
+    }
+    [[nodiscard]] std::uint64_t resolved_reservation_key_locked(
+        const GuestPageBacking& backing, std::uint32_t address) const noexcept;
+    [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const
+    {
+        const auto index = address / page_size;
+        const auto& chunk = page_lookup_[index / page_lookup_chunk_size];
+        return chunk ? chunk->pages[index % page_lookup_chunk_size] : nullptr;
+    }
+    [[nodiscard]] Page* find_page_locked(std::uint32_t address)
+    {
+        return const_cast<Page*>(static_cast<const AddressSpace&>(*this).find_page_locked(address));
+    }
+    // Visit resident slots in address order without probing the owning tree.
+    // The predicate must leave the lookup chunks intact. The exclusive end
+    // can be 2^32, so only narrow an actual resident address.
+    template <typename Predicate>
+    bool all_resident_pages_locked(std::uint32_t first, std::uint64_t end, Predicate check) const
+    {
+        auto index = static_cast<std::size_t>(first / page_size);
+        const auto limit = static_cast<std::size_t>((end + page_size - 1U) / page_size);
+        while (index < limit) {
+            const auto c = index / page_lookup_chunk_size;
+            const auto& chunk = page_lookup_[c];
+            const auto stop = std::min(limit, (c + 1) * page_lookup_chunk_size);
+            if (!chunk) {
+                index = stop;
+                continue;
+            }
+            do {
+                const auto word = index / 64;
+                const auto next = std::min(stop, (word + 1) * 64);
+                auto bits = chunk->occupied[word % chunk->occupied.size()] &
+                    (~std::uint64_t { 0 } << (index % 64)) &
+                    (~std::uint64_t { 0 } >> ((word + 1) * 64 - next));
+                for (; bits; bits &= bits - 1) {
+                    const auto page = word * 64 + static_cast<unsigned>(std::countr_zero(bits));
+                    if (!check(static_cast<std::uint32_t>(page * page_size),
+                            *chunk->pages[page % page_lookup_chunk_size]))
+                        return false;
+                }
+                index = next;
+            } while (index < stop);
+        }
+        return true;
+    }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
     [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
@@ -931,8 +984,11 @@ private:
         std::uint32_t address, std::uint64_t end, MemoryPermission permissions);
     void clear_page_permissions_locked(
         std::uint32_t address, std::uint64_t end);
-    [[nodiscard]] std::uint8_t page_permission_locked(
-        std::size_t page_index) const;
+    [[nodiscard]] std::uint8_t page_permission_locked(std::size_t index) const
+    {
+        const auto& chunk = page_permissions_[index / page_permission_chunk_size];
+        return chunk ? (*chunk)[index % page_permission_chunk_size] : 0U;
+    }
     [[nodiscard]] PagePermissionChunk& writable_page_permission_chunk_locked(
         std::size_t page_index);
     [[nodiscard]] ReadLock read_lock() const;
@@ -961,14 +1017,18 @@ private:
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, bool execution = false,
         TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
-    void account_scalar_access_locked(std::uint32_t address, std::size_t size,
+    bool prepare_scalar_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;
     // The emulated pmap is local to this address space. Fork shares VM
     // permission chunks and physical bytes, never installed translations.
     std::array<std::unique_ptr<PagePermissionChunk>,
         page_permission_chunk_count> vm_translations_ { };
-    [[nodiscard]] std::uint8_t vm_translation_locked(std::size_t index) const;
+    [[nodiscard]] std::uint8_t vm_translation_locked(std::size_t index) const
+    {
+        const auto& chunk = vm_translations_[index / page_permission_chunk_size];
+        return chunk ? (*chunk)[index % page_permission_chunk_size] : 0U;
+    }
     void set_vm_translation_locked(std::size_t index, std::uint8_t permissions);
     void trim_vm_translations_locked(std::uint32_t address, std::uint64_t end,
         std::uint8_t permissions);

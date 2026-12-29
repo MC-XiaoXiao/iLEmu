@@ -11,6 +11,12 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
         size == 0 ||
         size > (std::uint64_t { 1 } << 32U) - address)
         return true;
+    // A serialized execution scope already owns the metadata. The common
+    // resident scalar callback cannot need a pager, even on a file mapping.
+    if (context && context->exclusive_ && size <= page_size - (address & (page_size - 1U))) {
+        if (const auto* page = find_page_locked(address); page && page->backing)
+            return true;
+    }
     // Preparation observes mapping metadata only. The checked access drains
     // conflicting native leases before reading or writing guest bytes.
     auto lock = metadata_lock(context);

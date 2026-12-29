@@ -49,7 +49,7 @@ _Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Heade
                "short RUN response stays in the middle page");
 
 #if defined(__arm__)
-static uint32_t runner_cntfrq;
+static uint32_t request_ticks, unconsumed_ticks;
 static bool runner_wfe_enabled;
 static sigjmp_buf timer_probe_env;
 
@@ -101,10 +101,10 @@ static inline uint32_t runner_ldrex_u32(const volatile uint32_t *address)
 
 static void prepare_exchange(void)
 {
-    const char *mode = getenv(ILEMU_A32_EXCHANGE_V4_ENV);
+    const char *mode = getenv(ILEMU_A32_EXCHANGE_V5_ENV);
     const bool v4 = mode != NULL;
     if (!mode)
-        mode = getenv(ILEMU_A32_EXCHANGE_ENV);
+        mode = getenv(ILEMU_A32_EXCHANGE_V5_CONTROL_ENV);
     if (!mode)
         return;
     exchange_size = v4 ? sizeof(*exchange_v4) : sizeof(*exchange);
@@ -121,8 +121,10 @@ static void prepare_exchange(void)
             exchange_v4 = mapped;
         request_wait_enabled = strcmp(mode, ILEMU_A32_EXCHANGE_WAIT_MODE) == 0;
 #if defined(__arm__)
-        runner_cntfrq = probe_runner_timer();
-        runner_wfe_enabled = runner_cntfrq != 0 && (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
+        const uint32_t frequency = probe_runner_timer();
+        request_ticks = frequency / 12500U;     // 80 us
+        unconsumed_ticks = frequency / 80000U;  // 12.5 us
+        runner_wfe_enabled = request_ticks && (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
 #endif
     }
 }
@@ -169,7 +171,7 @@ static inline bool probe_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlo
         if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
             return true;
         if (i == reply_probes && (!reply_slot ||
-                frame_state(reply_slot) > ILEMU_A32_WAITING))
+                __atomic_load_n(&reply_slot->state, __ATOMIC_RELAXED) > ILEMU_A32_WAITING))
             break;
 #if defined(__arm__) || defined(__aarch64__)
         __asm__ volatile("yield");
@@ -186,19 +188,25 @@ static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *r
     // extend the probe through host work if the client is already running.
     // The final take_frame acquires the payload, so probes need no barrier.
 #if defined(__arm__)
-    if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
-        return;
-    if (runner_cntfrq) {
-        const uint64_t start = runner_cntvct();
-        // Reduce the 12.5 us and 80 us conversions to 32-bit constant divisions.
-        // Guest TLS may be installed, so avoid even a 64-bit division helper.
-        const uint64_t unconsumed_budget = runner_cntfrq / 80000U;
-        const uint64_t budget = runner_cntfrq / 12500U;
-        // Publication wakes the exclusive monitor. Only an event stream
-        // also wakes WFE when no request arrives to end the spin.
+    if (request_ticks) {
         const bool use_wfe = runner_wfe_enabled;
+        const uint32_t initial = use_wfe ? runner_ldrex_u32(&slot->state) :
+            __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
+        if (initial != ILEMU_A32_LISTENING) {
+            if (use_wfe)
+                __asm__ volatile("clrex" ::: "memory");
+            return;
+        }
+        const uint64_t start = runner_cntvct();
+        uint32_t budget = unconsumed_ticks;
+        // Only WFE with a verified event stream. Probe publication before
+        // sampling the timer. YIELD never sleeps, so batch its timer reads.
         const unsigned limit = 4096U;
-        for (unsigned i = 0; i < limit; ++i) {
+        for (unsigned i = 1; i <= limit; ++i) {
+            if (use_wfe)
+                __asm__ volatile("wfe" ::: "memory");
+            else
+                __asm__ volatile("yield");
             const uint32_t state = use_wfe ? runner_ldrex_u32(&slot->state) :
                 __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
             if (state != ILEMU_A32_LISTENING) {
@@ -206,14 +214,17 @@ static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *r
                     __asm__ volatile("clrex" ::: "memory");
                 return;
             }
+            if (!use_wfe && i % 16)
+                continue;
             const uint64_t elapsed = runner_cntvct() - start;
-            if (elapsed >= budget || (elapsed >= unconsumed_budget &&
-                    (!reply_slot || frame_state(reply_slot) > ILEMU_A32_WAITING)))
+            if (elapsed < budget)
+                continue;
+            // Once taken, this reply cannot be republished until a new
+            // request arrives. No need to probe it on every subsequent wake.
+            if (elapsed >= request_ticks || !reply_slot ||
+                __atomic_load_n(&reply_slot->state, __ATOMIC_RELAXED) > ILEMU_A32_WAITING)
                 break;
-            if (use_wfe)
-                __asm__ volatile("wfe" ::: "memory");
-            else
-                __asm__ volatile("yield");
+            budget = request_ticks;
         }
         if (use_wfe)
             __asm__ volatile("clrex" ::: "memory");
@@ -267,6 +278,15 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
 {
     if (!exchange_active)
         return false;
+    // A standalone shared command normally has only a receipt. Publication
+    // itself arbitrates with withdrawal, so no speculative slot read is
+    // needed. A failed CAS leaves the original header for the stream.
+    if (shared_request && request_offset == request_end && request_offer == NO_OFFER &&
+        !header->payload_size && !reply_bytes && !streaming_reply) {
+        offer_next_request();
+        memcpy(exchange->reply_bytes, header, sizeof(*header));
+        return publish_reply(sizeof(*header));
+    }
     const size_t size = sizeof(*header) + header->payload_size;
     const bool fits = size <= sizeof(exchange->reply_bytes) - reply_bytes;
 

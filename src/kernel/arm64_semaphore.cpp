@@ -441,21 +441,25 @@ void Arm64DarwinKernel::collect_ready_threads(
     // Select and nested queues can depend on any indexed source.
     if (mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty()))
         collect_ready_kevents_locked(now, mask, ready);
-    if (intersects(mask, M::Io))
+    if (intersects(mask, M::Io) && !fsevent_read_waits_.empty())
         collect_ready_fsevents(ready);
-    if (intersects(mask, M::Io | M::Host))
+    if (intersects(mask, M::Io | M::Host) && !socket_read_waits_.empty())
         collect_ready_socket_reads(ready);
-    if (intersects(mask, M::Host))
+    if (intersects(mask, M::Host) && !socket_connect_waits_.empty())
         collect_ready_socket_connects(ready);
     if (intersects(mask, M::Io)) {
-        collect_ready_socket_messages(ready);
-        collect_ready_socket_accepts(ready);
-        collect_ready_file_locks(ready);
-        collect_ready_child_waits_locked(ready);
+        if (!socket_message_waits_.empty())
+            collect_ready_socket_messages(ready);
+        if (!socket_accept_waits_.empty())
+            collect_ready_socket_accepts(ready);
+        if (!file_lock_waits_.empty() || !record_lock_waits_.empty())
+            collect_ready_file_locks(ready);
+        if (!child_waits_.empty())
+            collect_ready_child_waits_locked(ready);
     }
     if (direct && !psynch_waits_.empty())
         collect_ready_psynch_waits(now, ready);
-    if (intersects(mask, M::Io))
+    if (intersects(mask, M::Io) && !signal_suspends_.empty())
         collect_ready_signal_suspends(ready);
 }
 

@@ -6,6 +6,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "support.hpp"
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <limits>
 #include <mutex>
@@ -89,7 +90,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
     if (collecting && !std::ranges::all_of(queue->second, safe))
         return false;
     // Validate the entire disjoint changelist before committing any changes.
-    std::vector<KeventValue> changes;
+    boost::container::small_vector<KeventValue, 4> changes;
     changes.reserve(r[2]);
     for (std::uint32_t i = 0; i < r[2]; ++i) {
         const auto change = wire.read(memory_, r[1] + i * wire.size());
@@ -97,7 +98,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
             return false;
         changes.push_back(*change);
     }
-    dispatch_bsd_kqueue(cpu, number, *flags, changes);
+    dispatch_bsd_kqueue(cpu, number, *flags, { changes.data(), changes.size() });
     return true;
 }
 
@@ -230,7 +231,9 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
             return;
         }
         std::optional<std::uint64_t> timeout_deadline;
-        bool poll_only = (call_flags & 1U) != 0U;
+        // The lane validated the timeout before committing its changelist.
+        // A second guest read here could turn a poll into a blocking wait.
+        bool poll_only = lane_flags.has_value() || (call_flags & 1U) != 0U;
         if (timeout_address != 0 && !poll_only) {
             const auto seconds_word =
                 memory_.read32(timeout_address +
@@ -255,15 +258,17 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                                       darwin::kqueue::nanoseconds_per_second +
                                   static_cast<std::uint64_t>(nanoseconds);
             poll_only = duration == 0;
-            const auto now = shared_state_->clock.now();
-            timeout_deadline =
-                duration > std::numeric_limits<std::uint64_t>::max() - now
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : now + duration;
+            if (!poll_only && registers[4]) {
+                const auto now = shared_state_->clock.now();
+                timeout_deadline =
+                    duration > std::numeric_limits<std::uint64_t>::max() - now
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : now + duration;
+            }
         }
         if (registers[4] != 0) {
             const auto ready = collect_ready_kevents(
-                cpu.processor_id(), fd, registers[3], registers[4], format);
+                cpu.processor_id(), queue, registers[3], registers[4], format);
             if (!ready) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;

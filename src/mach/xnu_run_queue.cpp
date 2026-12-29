@@ -18,6 +18,15 @@
 
 namespace ilemu {
 
+bool XnuScheduler::RealtimeQueueKey::operator<(const RealtimeQueueKey& other) const
+{
+    if (deadline != other.deadline)
+        return deadline < other.deadline;
+    if (enqueue_sequence != other.enqueue_sequence)
+        return enqueue_sequence < other.enqueue_sequence;
+    return record->id < other.record->id;
+}
+
 template<XnuScheduler::Links XnuScheduler::ThreadRecord::*links, class Before>
 void XnuScheduler::RunnableOrder::insert(ThreadRecord& record, Before before)
 {
@@ -69,7 +78,6 @@ void XnuScheduler::ThreadRecord::index_rank()
 
 void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
 {
-    const auto thread = record.id;
     if (record.queued)
         return;
     const auto priority = record.info.scheduled_priority;
@@ -89,7 +97,7 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
         priority >= xnu::scheduler::realtime_queue_priority) {
         const auto realtime_key =
             RealtimeQueueKey { record.info.realtime_deadline,
-                record.enqueue_sequence, thread };
+                record.enqueue_sequence, &record };
         if (record.realtime_node.empty()) {
             run_queue.realtime_order.insert(realtime_key);
         } else {
@@ -144,14 +152,11 @@ std::optional<XnuScheduler::QueueCandidate> XnuScheduler::candidate_for_queue(
     if (run_queue.count == 0)
         return std::nullopt;
     const auto& record = peek_highest(run_queue);
-    const auto thread = record.id;
     if (!record.queued || record.queued_priority != run_queue.high_queue ||
         record.queued_processor.has_value() != local) {
         throw std::logic_error { "XNU run queue candidate is inconsistent" };
     }
-    return QueueCandidate { thread, record.info.scheduled_priority,
-        record.info.realtime_deadline, record.enqueue_sequence,
-        record.info.realtime, record.front_continuation, local };
+    return queue_candidate(record);
 }
 
 bool XnuScheduler::candidate_is_better(
@@ -189,11 +194,13 @@ const XnuScheduler::RunQueue* XnuScheduler::selected_run_queue(
     if (processor >= processor_run_queues_.size())
         return nullptr;
     const auto& local_run_queue = processor_run_queues_[processor];
-    const auto local = candidate_for_queue(local_run_queue, true);
-    const auto global = candidate_for_queue(processor_set_run_queue_, false);
-    if (!local)
-        return global ? &processor_set_run_queue_ : nullptr;
-    if (!global || candidate_is_better(*local, *global))
+    if (!local_run_queue.count)
+        return processor_set_run_queue_.count ? &processor_set_run_queue_ : nullptr;
+    if (local_run_queue.high_queue != processor_set_run_queue_.high_queue)
+        return local_run_queue.high_queue > processor_set_run_queue_.high_queue
+            ? &local_run_queue : &processor_set_run_queue_;
+    if (candidate_is_better(*candidate_for_queue(local_run_queue, true),
+            *candidate_for_queue(processor_set_run_queue_, false)))
         return &local_run_queue;
     return &processor_set_run_queue_;
 }
@@ -219,21 +226,26 @@ const XnuScheduler::ThreadRecord& XnuScheduler::peek_highest(
                 "XNU realtime queue index is inconsistent"
             };
         }
-        const auto thread = run_queue.realtime_order.begin()->thread;
-        const auto iterator = threads_.find(thread);
-        if (iterator == threads_.end() || !iterator->second.queued ||
-            iterator->second.queued_priority != priority) {
+        const auto& record = *run_queue.realtime_order.begin()->record;
+        if (!record.queued || record.queued_priority != priority) {
             throw std::logic_error {
                 "XNU realtime queue index is inconsistent"
             };
         }
-        return iterator->second;
+        return record;
     }
     const auto& queue = run_queue.queues[static_cast<std::size_t>(priority)];
     if (queue.empty()) {
         throw std::logic_error { "XNU run queue bitmap is inconsistent" };
     }
     return queue.front();
+}
+
+std::optional<XnuScheduler::QueueCandidate> XnuScheduler::peek_candidate_for_processor(
+    std::size_t processor) const
+{
+    const auto* queue = selected_run_queue(processor);
+    return queue ? std::optional { queue_candidate(peek_highest(*queue)) } : std::nullopt;
 }
 
 std::optional<XnuThreadId> XnuScheduler::peek_next_for_processor(
@@ -249,6 +261,8 @@ std::optional<XnuThreadId> XnuScheduler::peek_next_for_any_processor() const
 {
     auto best = candidate_for_queue(processor_set_run_queue_, false);
     for (const auto& queue : processor_run_queues_) {
+        if (!queue.count || (best && queue.high_queue < best->priority))
+            continue;
         const auto local = candidate_for_queue(queue, true);
         if (local && (!best || candidate_is_better(*local, *best)))
             best = local;

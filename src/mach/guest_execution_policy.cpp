@@ -44,7 +44,7 @@ GuestExecutionPolicy::Budget GuestExecutionPolicy::plan_budget(
 {
     PerformanceLatencyScope latency { PerfLatencyKind::GuestExecutionBudget,
         performance_counters().cpu_source_diagnostics_enabled() };
-    const auto scheduling_info = scheduler.info(request.thread);
+    const auto scheduling_info = scheduler.dispatch_info(request.thread);
     if (!scheduling_info) {
         throw std::invalid_argument {
             "guest execution budget requires a registered XNU thread"
@@ -75,7 +75,7 @@ GuestExecutionPolicy::Budget GuestExecutionPolicy::plan_budget(
                 response_period_ / static_cast<std::chrono::nanoseconds::rep>(
                                        contender_count)));
     }
-    if (scheduler.highest_runnable_priority() >
+    if (equal_or_higher_competitors && scheduler.highest_runnable_priority() >
         scheduling_info->scheduled_priority) {
         // A client preference can temporarily select below the XNU queue head.
         // Return quickly so the higher-priority guest thread can win the next
@@ -162,7 +162,7 @@ std::optional<XnuThreadId> GuestExecutionPolicy::host_continuation(
         return std::nullopt;
     const auto thread = *host_continuation_;
     const auto history = histories_.find(thread);
-    const auto info = scheduler.info(thread);
+    const auto info = scheduler.dispatch_info(thread);
     if (interrupted || history == histories_.end() ||
         history->second.deadline <= now || !info ||
         info->state != XnuThreadState::Runnable ||

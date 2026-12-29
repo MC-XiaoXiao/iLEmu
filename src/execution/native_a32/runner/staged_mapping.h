@@ -19,8 +19,9 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data, bool s
     if (CALL(__NR_mprotect, staging_base, size, PROT_READ | PROT_WRITE) < 0)
         finish(1);
     for (uint32_t i = 0; i < size; i += ILEMU_A32_PAGE_SIZE)
-        __builtin_memcpy_inline((void *)(staging_base + i), data + i, ILEMU_A32_PAGE_SIZE);
-    if (CALL(__NR_mprotect, staging_base, size, prot & ~PROT_EXEC) < 0)
+        copy_page_bytes((void *)(staging_base + i), data + i);
+    if ((prot & ~PROT_EXEC) != (PROT_READ | PROT_WRITE) &&
+        CALL(__NR_mprotect, staging_base, size, prot & ~PROT_EXEC) < 0)
         finish(1);
     result = runner_syscall(__NR_mremap, staging_base, size, size,
                              MREMAP_FIXED | MREMAP_MAYMOVE, base, 0);
@@ -45,7 +46,7 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data, bool s
         }
         if (!error) {
             for (uint32_t i = 0; i < size; i += ILEMU_A32_PAGE_SIZE)
-                __builtin_memcpy_inline((void *)(uintptr_t)(base + i), data + i, ILEMU_A32_PAGE_SIZE);
+                copy_page_bytes((void *)(uintptr_t)(base + i), data + i);
             if (prot & PROT_EXEC)
                 error = syscall_error(CALL(__ARM_NR_cacheflush, base, base + size, 0));
             if (!error)

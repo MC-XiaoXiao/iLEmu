@@ -43,7 +43,11 @@ public:
         for (std::size_t w = 0; w < ready_.size(); ++w) {
             // Never clear a producer bit after polling its kernel. A racing
             // invalidation either joins this pass or survives for the next.
-            dirty_[w] = dirty.words[w].exchange(0, std::memory_order_acq_rel);
+            // Clean words need no ownership transfer. A publication after
+            // this load remains set. Full reindex passes always synchronize.
+            auto& word = dirty.words[w];
+            dirty_[w] = full || word.load(std::memory_order_acquire)
+                ? word.exchange(0, std::memory_order_acq_rel) : 0;
             ready_[w] = dirty_[w];
             if (graphics_changed)
                 ready_[w] |= graphics_[w];

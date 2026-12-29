@@ -174,6 +174,9 @@ struct Runtime {
     bool reported_low_address_assist { };
     bool reported_native_runner { };
     bool event_delivery_pending {};
+    // Control-owner projection of occupied virtual processors. Native peers
+    // release on collection, JIT lanes when removed for ordered commit.
+    std::uint64_t worker_processors {};
     static constexpr std::uint8_t initial_compute_credit = 1;
     std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
         std::array<std::uint8_t, maximum_guest_threads> credits;
@@ -272,15 +275,21 @@ public:
     void insert(Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
-        const auto [entry, inserted] = runtimes_.emplace(pid, &runtime);
-        if (!inserted && entry->second != &runtime) {
+        auto& entry = pid < direct_.size() ? direct_[pid] : runtimes_[pid];
+        if (entry && entry != &runtime) {
             throw std::logic_error { "duplicate Runtime process id" };
         }
+        entry = &runtime;
     }
 
     void erase(const Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
+        if (pid < direct_.size()) {
+            if (direct_[pid] == &runtime)
+                direct_[pid] = nullptr;
+            return;
+        }
         const auto entry = runtimes_.find(pid);
         if (entry != runtimes_.end() && entry->second == &runtime)
             runtimes_.erase(entry);
@@ -288,11 +297,16 @@ public:
 
     [[nodiscard]] Runtime* find(std::uint32_t pid) const
     {
+        if (pid < direct_.size())
+            return direct_[pid];
         const auto entry = runtimes_.find(pid);
         return entry == runtimes_.end() ? nullptr : entry->second;
     }
 
 private:
+    // Session PIDs start at 1. Keep the boot cohort directly indexed and
+    // bound storage for long sessions or sparse externally supplied IDs.
+    std::array<Runtime*, 256> direct_ {};
     std::unordered_map<std::uint32_t, Runtime*> runtimes_;
 };
 

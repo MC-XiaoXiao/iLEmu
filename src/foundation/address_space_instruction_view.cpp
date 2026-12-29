@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/address_space.hpp"
+#include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace ilemu {
@@ -12,8 +14,12 @@ std::optional<std::uint32_t> AddressSpace::ImmutableExecutablePage::read32(
         return std::nullopt;
     const auto offset = address - base;
     std::uint32_t value = 0;
-    for (unsigned byte = 0; byte < sizeof(value); ++byte)
-        value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+    } else {
+        for (unsigned byte = 0; byte < sizeof(value); ++byte)
+            value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    }
     if (memory.executable_content_generation() != generation)
         return std::nullopt;
     return value;
@@ -53,9 +59,9 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
 {
     const auto base = address & ~(page_size - 1U);
     auto lock = metadata_lock();
-    if (!range_accessible_locked(base, page_size,
-            MemoryPermission::Read | MemoryPermission::Execute) ||
-        range_accessible_locked(base, page_size, MemoryPermission::Write))
+    const auto flags = page_permission_locked(base / page_size);
+    if (!has_read_only_execute_permission(flags) ||
+        !(flags & static_cast<unsigned>(MemoryPermission::Read)))
         return std::nullopt;
     const auto* page = find_page_locked(base);
     if (!page || !page->backing || page->shared_writable ||
@@ -68,9 +74,10 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
             std::span<const std::byte> { *page->instructions }, base,
             executable_content_generation(), {} };
     }
+    if (!page->file_cached || !page->backing->has_immutable_bytes())
+        return std::nullopt;
     const auto* mapping = find_file_mapping_locked(base);
-    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
-        !page->file_cached || !page->backing->has_immutable_bytes())
+    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite)
         return std::nullopt;
     // Borrowed snapshot bytes have no writable storage. Shared imports reject
     // them and private writes detach; ordinary vnode pages remain checked.
@@ -85,9 +92,11 @@ AddressSpace::instruction_page_view(std::uint32_t address)
         throw std::logic_error(
             "instruction backing requires an address-space lease");
     const auto base = address & ~(page_size - 1U);
-    if (!range_accessible_locked(base, page_size, MemoryPermission::Execute) ||
-        (vm_translation_locked(base / page_size) &
-            static_cast<std::uint8_t>(MemoryPermission::Execute)) == 0U)
+    constexpr auto execute = static_cast<unsigned>(MemoryPermission::Execute);
+    constexpr auto required = mapped_page_flag | execute;
+    const auto index = base / page_size;
+    if ((page_permission_locked(index) & required) != required ||
+        !(vm_translation_locked(index) & execute))
         return std::nullopt;
     auto* page = find_page_locked(base);
     if (!page || !page->backing)

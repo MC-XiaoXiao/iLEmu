@@ -84,9 +84,12 @@ void append(Bytes& bytes, std::span<const std::byte> data) {
 void append(Bytes& bytes, std::string_view data) {
     append(bytes, std::as_bytes(std::span{data.data(), data.size()}));
 }
-template<class T> void append_object(Bytes& bytes, const T& object) {
+template<class T> void append_objects(Bytes& bytes, std::span<const T> objects) {
     static_assert(std::is_trivially_copyable_v<T> && std::has_unique_object_representations_v<T>);
-    append(bytes, std::as_bytes(std::span{&object, 1}));
+    if (!objects.empty()) append(bytes, std::as_bytes(objects));
+}
+template<class T> void append_object(Bytes& bytes, const T& object) {
+    append_objects(bytes, std::span{&object, 1});
 }
 void append_u64(Bytes& bytes, std::uint64_t value, unsigned count = 8) {
     for (unsigned i = 0; i < count; ++i) bytes.push_back(static_cast<std::byte>(value >> (8U * i)));
@@ -226,18 +229,25 @@ Bytes encode_record(const BlockArtifact& artifact) {
         artifact.data.code_dependency_count() == 0 ||
         artifact.data.native_template->LocationDescriptor() != artifact.key.location_descriptor) return {};
     const auto native = Dynarmic::A32::SerializeNativeCodeTemplate(*artifact.data.native_template);
-    if (native.empty() || native.size() > maximum_record_bytes) return {};
+    // Four 32-bit fields and one 64-bit duration follow the key. Both
+    // dependency counts were bounded before computing the serialized size.
+    const auto overhead = sizeof(JitArtifactKey) + 24U +
+        artifact.data.code_dependencies.size() * sizeof(JitCodeDependency) +
+        artifact.data.constant_dependencies.size() * sizeof(JitConstantDependency);
+    if (native.empty() || overhead > maximum_record_bytes ||
+        native.size() > maximum_record_bytes - overhead) return {};
     Bytes bytes;
+    bytes.reserve(overhead + native.size());
     append_object(bytes, artifact.key);
     append_u64(bytes, artifact.data.implicit_native_page_dependency ? 1U : 0U, 4);
     append_u64(bytes, artifact.data.translation_nanoseconds);
     append_u64(bytes, artifact.data.code_dependencies.size(), 4);
     append_u64(bytes, artifact.data.constant_dependencies.size(), 4);
     append_u64(bytes, native.size(), 4);
-    for (const auto& dependency : artifact.data.code_dependencies) append_object(bytes, dependency);
-    for (const auto& dependency : artifact.data.constant_dependencies) append_object(bytes, dependency);
+    append_objects(bytes, std::span{artifact.data.code_dependencies});
+    append_objects(bytes, std::span{artifact.data.constant_dependencies});
     append(bytes, std::as_bytes(std::span{native}));
-    return bytes.size() <= maximum_record_bytes ? bytes : Bytes{};
+    return bytes;
 }
 } // namespace
 
@@ -1312,14 +1322,17 @@ JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtif
             artifact->data.constant_dependencies.size() * sizeof(JitConstantDependency);
         std::unique_lock lock{impl_->mutex, std::try_to_lock};
         if (!lock.owns_lock()) { ++impl_->dropped_busy; return Admission::Busy; }
-        if (!impl_->writable ||
-            impl_->stopping || impl_->pending_keys.contains(artifact->key) ||
-            impl_->unsupported_keys.contains(artifact->key)) return Admission::Rejected;
-        if (impl_->produced_keys.contains(artifact->key)) return Admission::Rejected;
-        if (charge > impl_->queue_limit || impl_->queue_bytes > impl_->queue_limit - charge) { ++impl_->dropped_queue; return Admission::Rejected; }
-        impl_->pending_keys.insert(artifact->key);
-        try { impl_->queue.push_back({artifact, charge}); }
-        catch (...) { impl_->pending_keys.erase(artifact->key); throw; }
+        if (!impl_->writable || impl_->stopping || impl_->unsupported_keys.contains(artifact->key) ||
+            impl_->produced_keys.contains(artifact->key)) return Admission::Rejected;
+        if (charge > impl_->queue_limit || impl_->queue_bytes > impl_->queue_limit - charge) {
+            // A duplicate is never a pressure drop, even with a full queue.
+            if (!impl_->pending_keys.contains(artifact->key)) ++impl_->dropped_queue;
+            return Admission::Rejected;
+        }
+        const auto [pending, inserted] = impl_->pending_keys.insert(artifact->key);
+        if (!inserted) return Admission::Rejected;
+        try { impl_->queue.emplace_back(std::move(artifact), charge); }
+        catch (...) { impl_->pending_keys.erase(pending); throw; }
         impl_->queue_bytes += charge;
         lock.unlock(); impl_->condition.notify_one();
         return Admission::Accepted;

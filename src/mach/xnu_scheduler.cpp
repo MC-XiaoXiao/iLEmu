@@ -229,6 +229,8 @@ std::size_t XnuScheduler::runnable_count_at_or_above_priority(
     std::int32_t priority) const
 {
     const auto minimum = clamp_priority(priority);
+    if (!minimum || !runnable_count_)
+        return runnable_count_;
     // Queue membership already tracks priority changes, binding and blocking.
     // Count only populated priority buckets instead of visiting sleeping and
     // running threads on every host cooperation budget query.
@@ -236,9 +238,12 @@ std::size_t XnuScheduler::runnable_count_at_or_above_priority(
         std::size_t count = 0;
         if (queue.high_queue < minimum)
             return count;
+        if (queue.high_queue == minimum)
+            return queue.counts[static_cast<std::size_t>(minimum)];
         const auto first_word = static_cast<std::size_t>(minimum) / 32U;
+        const auto last_word = static_cast<std::size_t>(queue.high_queue) / 32U;
         for (auto word_index = first_word;
-             word_index < queue.bitmap.size(); ++word_index) {
+             word_index <= last_word; ++word_index) {
             auto word = queue.bitmap[word_index];
             if (word_index == first_word)
                 word &= ~std::uint32_t { 0 } << (minimum % 32);
@@ -273,10 +278,11 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread(
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
     for (const auto process : processes) {
-        if (!process_runnable_count(process))
+        const auto task = task_orders_.find(process);
+        if (task == task_orders_.end())
             continue;
         // The per-task priority list contains only queued records.
-        for (auto* item = task_orders_.at(process).first; item; item = item->rank.next) {
+        for (auto* item = task->second.first; item; item = item->rank.next) {
             if (excluded == item->id)
                 continue;
             if (!oldest || item->runnable_enqueue_sequence < oldest_enqueue_sequence) {
@@ -357,11 +363,8 @@ std::size_t XnuScheduler::suspend_process(std::uint32_t process)
     if (process_iterator == process_threads_.end())
         return 0;
 
-    const std::vector<XnuThreadId> process_threads {
-        process_iterator->second.begin(), process_iterator->second.end()
-    };
     std::size_t changed = 0;
-    for (const auto thread : process_threads) {
+    for (const auto thread : process_iterator->second) {
         if (suspend_thread(thread, XnuThreadSuspension::Process))
             ++changed;
     }
@@ -374,11 +377,8 @@ std::size_t XnuScheduler::resume_process(std::uint32_t process)
     if (process_iterator == process_threads_.end())
         return 0;
 
-    const std::vector<XnuThreadId> process_threads {
-        process_iterator->second.begin(), process_iterator->second.end()
-    };
     std::size_t changed = 0;
-    for (const auto thread : process_threads) {
+    for (const auto thread : process_iterator->second) {
         if (resume_thread(thread, XnuThreadSuspension::Process))
             ++changed;
     }
@@ -882,11 +882,17 @@ XnuScheduler::ThreadRecord* XnuScheduler::reserved_record(const XnuScheduledSlic
 
 bool XnuScheduler::publish_reserved_slice(const XnuScheduledSlice& slice)
 {
+    return publish_reserved_slice_with_qos(slice).has_value();
+}
+
+std::optional<XnuThreadQosPolicy> XnuScheduler::publish_reserved_slice_with_qos(
+    const XnuScheduledSlice& slice)
+{
     auto* record = reserved_record(slice);
     if (!record || record->execution_pending)
-        return false;
+        return std::nullopt;
     record->execution_pending = true;
-    return true;
+    return record->info.requested_qos;
 }
 
 bool XnuScheduler::activate_reserved_slice(const XnuScheduledSlice& slice)
@@ -939,9 +945,11 @@ bool XnuScheduler::native_slice_pending(const XnuScheduledSlice& slice) const
 
 bool XnuScheduler::activate_native_slice(const XnuScheduledSlice& slice)
 {
-    if (!native_slice_pending(slice))
+    const auto found = threads_.find(slice.thread);
+    if (!slice.native_token || found == threads_.end() || !found->second.execution_pending ||
+        found->second.execution_token != slice.native_token)
         return false;
-    auto& record = threads_.at(slice.thread);
+    auto& record = found->second;
     record.execution_token = 0;
     if (record.info.state == XnuThreadState::Running)
         install_processor_context(record, slice.processor);
@@ -1019,6 +1027,25 @@ XnuPreemption XnuScheduler::preemption_for(
     XnuThreadId running_thread, std::size_t processor,
     std::span<const XnuScheduledSlice> completed_lanes, bool* equal_peer) const
 {
+    const auto current = threads_.find(running_thread);
+    return evaluate_preemption(current == threads_.end() ? nullptr : &current->second.info,
+        processor, completed_lanes, equal_peer);
+}
+
+std::optional<XnuPreemption> XnuScheduler::running_preemption(XnuThreadId thread) const
+{
+    const auto current = threads_.find(thread);
+    if (current == threads_.end())
+        return std::nullopt;
+    const auto& info = current->second.info;
+    if (info.state != XnuThreadState::Running || !info.last_processor)
+        return std::nullopt;
+    return evaluate_preemption(&info, *info.last_processor, {}, nullptr);
+}
+
+XnuPreemption XnuScheduler::evaluate_preemption(const XnuThreadSchedulingInfo* current,
+    std::size_t processor, std::span<const XnuScheduledSlice> completed_lanes, bool* equal_peer) const
+{
     if (equal_peer)
         *equal_peer = false;
     PerformanceLatencyScope latency { PerfLatencyKind::SchedulerPreemptionCheck,
@@ -1038,10 +1065,8 @@ XnuPreemption XnuScheduler::preemption_for(
         performance_counters().record_scheduler_preemption_check(perf_result);
         return result;
     };
-    const auto current = threads_.find(running_thread);
-    if (processor >= processor_run_queues_.size() ||
-        current == threads_.end() ||
-        current->second.info.state != XnuThreadState::Running) {
+    if (processor >= processor_run_queues_.size() || !current ||
+        current->state != XnuThreadState::Running) {
         return observe(XnuPreemption::None);
     }
 
@@ -1069,17 +1094,17 @@ XnuPreemption XnuScheduler::preemption_for(
     }
     const auto& candidate = head->info;
     const auto candidate_priority = candidate.scheduled_priority;
-    const auto current_priority = current->second.info.scheduled_priority;
+    const auto current_priority = current->scheduled_priority;
     if (equal_peer)
         *equal_peer = candidate_priority == current_priority;
-    const auto first_timeslice = current->second.info.remaining_quantum != 0;
+    const auto first_timeslice = current->remaining_quantum != 0;
     bool preempt = first_timeslice ? candidate_priority > current_priority
                                    : candidate_priority >= current_priority;
     if (!preempt &&
         candidate_priority >= xnu::scheduler::realtime_queue_priority &&
-        current->second.info.realtime && candidate.realtime &&
+        current->realtime && candidate.realtime &&
         candidate.realtime_deadline <
-            current->second.info.realtime_deadline) {
+            current->realtime_deadline) {
         preempt = true;
     }
     if (!preempt)

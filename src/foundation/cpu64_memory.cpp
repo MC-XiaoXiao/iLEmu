@@ -83,40 +83,57 @@ void Cpu64Memory::begin_slice()
             return ring[(head + ring.size() - delta + n) % ring.size()];
         };
         constexpr auto page_size = AddressSpace64::page_size;
-        std::size_t affected = 0;
+        auto& retained = read ? tables.retained_reads : tables.retained_writes;
+        auto& table = read ? tables.reads : tables.writes;
+        auto& compact = read ? tables.compact_reads : tables.compact_writes;
         bool incremental = !invalidate_both && delta <= count;
         if (incremental) {
-            for (std::uint64_t n = 0; n < delta; ++n) {
+            // A valid range journal can invalidate even a large unmap in
+            // place. A missing generation or full-change marker below still
+            // discards the entire retained set, including any processed prefix.
+            for (std::size_t n = 0; n < delta; ++n) {
                 const auto& change = change_at(n);
                 if (change.generation != previous + n + 1 || change.end <= change.start) {
                     incremental = false;
                     break;
                 }
-                affected += (change.end - 1) / page_size - change.start / page_size + 1;
-                if (affected > 256) {
-                    incremental = false;
-                    break;
+                const auto first = change.start / page_size;
+                const auto end = (change.end - 1) / page_size + 1;
+                if (first < pages && !retained.empty()) {
+                    const auto begin = static_cast<std::size_t>(first);
+                    const auto stop = static_cast<std::size_t>(std::min<std::uint64_t>(end, pages));
+                    if (stop - begin == 1) {
+                        auto& entry = table.entries()[begin];
+                        if (entry) {
+                            entry = nullptr;
+                            compact = true;
+                        }
+                    } else {
+                        table.clear_range(begin, stop);
+                        compact = true;
+                    }
+                }
+                if (!read)
+                    continue;
+                // Code can live above the data table. Visit at most one
+                // turn of the direct-mapped cache, checking the full tag.
+                if (end - first >= code_pages_.size()) {
+                    for (auto& code : code_pages_)
+                        if (code.base / page_size >= first && code.base / page_size < end)
+                            code = {};
+                } else {
+                    for (auto page = first; page < end; ++page) {
+                        auto& code = code_pages_[page % code_pages_.size()];
+                        if (code.base == page * page_size)
+                            code = {};
+                    }
                 }
             }
         }
-        if (incremental) {
-            for (std::uint64_t n = 0; n < delta; ++n) {
-                const auto& change = change_at(n);
-                for (auto page = change.start / page_size; page <= (change.end - 1) / page_size; ++page) {
-                    if (page < pages) {
-                        (read ? tables.reads : tables.writes).set_entry(page, nullptr);
-                        (read ? tables.compact_reads : tables.compact_writes) = true;
-                    }
-                    auto& code = code_pages_[page % code_pages_.size()];
-                    if (read && code.base == page * page_size)
-                        code = {};
-                }
-            }
-        } else {
-            auto& retained = read ? tables.retained_reads : tables.retained_writes;
-            auto& table = read ? tables.reads : tables.writes;
+        if (!incremental) {
             for (const auto index : retained) table.set_entry(index, nullptr);
             retained.clear();
+            compact = false;
             if (read) code_pages_.fill({});
         }
     };
@@ -405,6 +422,15 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     constexpr auto page_size = AddressSpace64::page_size;
     const auto base = address & ~(page_size - 1);
     const auto index = base / page_size;
+    // The serial slice owns the mapping. A published private write entry
+    // already detached COW and excluded code, shared writers and surface
+    // gates. Leave purgable backing on the checked notification path.
+    if (serial_ && !retained_purgable_ && tables_ && index < pages) {
+        if (auto* entry = tables_->writes.entries()[index]) {
+            std::memcpy(host_address(entry, address), bytes.data(), bytes.size());
+            return true;
+        }
+    }
     const auto region = memory_.mappings_->map.region_summary_at(base);
     if (!region || region->end - base < page_size ||
         !has_permission(region->permissions, MemoryPermission::Write))

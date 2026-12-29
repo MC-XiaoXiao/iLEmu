@@ -2746,8 +2746,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             const auto cache = native_persistent_cache_;
             lock.unlock();
             auto artifact = cache->lookup(key, resident_key.hash());
-            lock.lock();
             if (artifact) {
+                lock.lock();
                 if (const auto resident = promote_retention_locked(resident_key, retention);
                     resident != artifacts_.end()) {
                     memory_hits_.fetch_add(1, std::memory_order_release);
@@ -2967,10 +2967,11 @@ JitArtifactBackgroundPrepareResult JitArtifactStore::request_background_prepare(
         }
         // Native-only entries are consumed directly at a native miss. They
         // have no portable payload for the background deserializer to prepare.
-        const auto resident = artifacts_.find(key);
+        const ResidentKey resident_key { &key };
+        const auto resident = artifacts_.find(resident_key);
         if ((resident == artifacts_.end() ||
                 resident->second.artifact->data.native_only()) &&
-            !pending_writebacks_.contains(key) && !disk_artifacts_.contains(key)) {
+            !pending_writebacks_.contains(resident_key) && !disk_artifacts_.contains(resident_key)) {
             return resident == artifacts_.end()
                 ? JitArtifactBackgroundPrepareResult::ExactMiss
                 : JitArtifactBackgroundPrepareResult::Unavailable;
@@ -3075,7 +3076,7 @@ void JitArtifactStore::note_artifact_consumed_locked(
 {
     if (!lookup.artifact)
         return;
-    const auto& key = lookup.artifact->key;
+    const ResidentKey key { &lookup.artifact->key };
     const auto disk = disk_artifacts_.find(key);
     const auto resident = artifacts_.find(key);
     const auto pending = pending_writebacks_.find(key);
