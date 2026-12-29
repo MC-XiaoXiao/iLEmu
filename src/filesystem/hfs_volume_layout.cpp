@@ -323,7 +323,8 @@ std::array<std::byte, 2168> pack_statfs64(const VolumeMetadata& volume)
     put64(24, volume.free_blocks);
     put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
     put64(40, 0xffff'ffffULL - volume.next_catalog_id);
-    put32(48, 1); // fsid[0]
+    put32(48, volume.device_number); // fsid[0]
+    put32(52, volume.filesystem_type); // fsid[1]
     put32(56, 0); // owner
     put32(60, volume.filesystem_type);
     put32(64, volume.mount_flags);
