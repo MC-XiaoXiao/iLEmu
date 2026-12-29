@@ -7,13 +7,16 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -195,6 +198,7 @@ public:
         explicit ExecutionMemoryContext(AddressSpace& memory) noexcept;
         ExecutionMemoryContext(const ExecutionMemoryContext&) = delete;
         ExecutionMemoryContext& operator=(const ExecutionMemoryContext&) = delete;
+        [[nodiscard]] bool file_faults_enabled() const noexcept { return file_faults_; }
     private:
         friend class AddressSpace;
         TaskVmEvents* actor_;
@@ -252,12 +256,21 @@ public:
         mutable std::optional<ExecutableBackingIdentity> identity;
         [[nodiscard]] std::optional<std::uint32_t> read32(
             const AddressSpace& memory, std::uint32_t address) const noexcept;
+        // The complete page identity is valid only for this pinned RX mapping.
+        [[nodiscard]] bool covers_identity(const AddressSpace& memory,
+            std::uint32_t address, std::size_t size) const noexcept
+        {
+            return !instruction_overlay && size && size <= page_size && address >= base &&
+                address - base <= page_size - size &&
+                memory.executable_content_generation() == generation &&
+                !backing->shared_write_tracking_enabled();
+        }
         [[nodiscard]] std::optional<ExecutableBackingIdentity> backing_identity(
             const AddressSpace& memory, std::uint32_t address,
             std::size_t size) const noexcept;
     };
     [[nodiscard]] std::optional<ImmutableExecutablePage>
-    pin_immutable_executable_page(std::uint32_t address) const;
+    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
     // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
@@ -282,6 +295,11 @@ public:
     // thread switch. Restore direct writes for pages that no longer need the
     // checked exclusive-monitor path; every other write restriction remains.
     void clear_exclusive_access_tracking();
+    [[nodiscard]] bool has_exclusive_access_tracking() const noexcept
+    {
+        return exclusive_write_tracking_active_.load(std::memory_order_acquire) ||
+            private_reservation_.token.load(std::memory_order_acquire) != 0;
+    }
     // A physical page can become write-tracked after another AddressSpace has
     // already cached a direct JIT write pointer to it. The execution boundary
     // calls this safe point before re-entering Dynarmic so those old aliases
@@ -517,6 +535,10 @@ public:
     [[nodiscard]] bool needs_file_fault(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool accessible(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
+    // Conservative on overflow; callers use this to reject inline VM changes
+    // that could invalidate live JIT translations.
+    [[nodiscard]] bool has_executable_pages(
+        std::uint32_t address, std::uint32_t size) const;
     // Returns true only for executable, non-writable file-backed pages whose
     // resident backing has not entered shared-write or copy-on-write state.
     // Anonymous and dynamically shared code remains conservative and mutable.
@@ -546,6 +568,10 @@ public:
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
     [[nodiscard]] std::uint64_t executable_content_generation() const noexcept;
+    // Monotonic stamp for changes that can invalidate executable translations.
+    // Unlike executable_content_generation(), ordinary mapping bookkeeping does
+    // not advance this value.
+    [[nodiscard]] std::uint64_t executable_code_generation() const noexcept;
     // Monotonic notification stamp for executable ranges that have become
     // eligible for persistent translation-profile reuse. Unlike the broader
     // executable content generation, this advances only when a newly stable
@@ -640,6 +666,7 @@ public:
     [[nodiscard]] std::size_t resident_page_count() const;
     // For synchronous kernel entries under the task's execution lease.
     [[nodiscard]] bool private_anonymous_range(std::uint32_t address, std::uint32_t size) const;
+    [[nodiscard]] bool writable_private_data_range(std::uint32_t address, std::uint32_t size) const;
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };
@@ -735,7 +762,7 @@ private:
         // Retain the original object/cache when VM_PROT_COPY shadows a file.
         bool needs_copy { };
         std::shared_ptr<const FilePageTransform> transform { };
-        FileReadAhead read_ahead { };
+        mutable FileReadAhead read_ahead { };
     };
     std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
     std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
@@ -771,6 +798,7 @@ private:
         // that a departing peer has finished reading the map.
         std::atomic<bool> shared { false };
     };
+    AddressSpace(std::shared_ptr<SharedPageMap> pages, std::shared_ptr<FilePageCache> cache);
     struct PageLookupChunk {
         // Walk sparse chunks in guest-address order without chasing tree
         // nodes or examining every empty slot during fork.
@@ -814,6 +842,7 @@ private:
     [[nodiscard]] std::optional<T> exchange_split_integer_locked(std::uint32_t address,
         const T* expected, T value, const ExecutionMemoryContext* context);
 
+    [[nodiscard]] bool private_anonymous_range_locked(std::uint32_t first, std::uint64_t end) const;
     [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
     [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
@@ -824,8 +853,78 @@ private:
         const CopyInOperation& store);
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
-    [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const;
-    [[nodiscard]] Page* find_page_locked(std::uint32_t address);
+    static constexpr std::uint8_t mapped_page_flag = 0x80U;
+    static constexpr bool has_read_only_execute_permission(std::uint8_t flags)
+    {
+        constexpr auto executable = mapped_page_flag | static_cast<unsigned>(MemoryPermission::Execute);
+        constexpr auto mask = executable | static_cast<unsigned>(MemoryPermission::Write);
+        return (flags & mask) == executable;
+    }
+    [[nodiscard]] std::uint64_t resolved_reservation_key_locked(
+        const GuestPageBacking& backing, std::uint32_t address) const noexcept;
+    [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const
+    {
+        const auto index = address / page_size;
+        const auto& chunk = page_lookup_[index / page_lookup_chunk_size];
+        return chunk ? chunk->pages[index % page_lookup_chunk_size] : nullptr;
+    }
+    [[nodiscard]] Page* find_page_locked(std::uint32_t address)
+    {
+        return const_cast<Page*>(static_cast<const AddressSpace&>(*this).find_page_locked(address));
+    }
+    // Visit resident slots in address order without probing the owning tree.
+    // The predicate must leave the lookup chunks intact. The exclusive end
+    // can be 2^32, so only narrow an actual resident address.
+    template <typename Predicate>
+    bool all_resident_pages_locked(std::uint32_t first, std::uint64_t end, Predicate check) const
+    {
+        auto index = static_cast<std::size_t>(first / page_size);
+        const auto limit = static_cast<std::size_t>((end + page_size - 1U) / page_size);
+        while (index < limit) {
+            const auto c = index / page_lookup_chunk_size;
+            const auto& chunk = page_lookup_[c];
+            const auto stop = std::min(limit, (c + 1) * page_lookup_chunk_size);
+            if (!chunk) {
+                index = stop;
+                continue;
+            }
+            do {
+                const auto word = index / 64;
+                const auto next = std::min(stop, (word + 1) * 64);
+                auto bits = chunk->occupied[word % chunk->occupied.size()] &
+                    (~std::uint64_t { 0 } << (index % 64)) &
+                    (~std::uint64_t { 0 } >> ((word + 1) * 64 - next));
+                for (; bits; bits &= bits - 1) {
+                    const auto page = word * 64 + static_cast<unsigned>(std::countr_zero(bits));
+                    if (!check(static_cast<std::uint32_t>(page * page_size),
+                            *chunk->pages[page % page_lookup_chunk_size]))
+                        return false;
+                }
+                index = next;
+            } while (index < stop);
+        }
+        return true;
+    }
+    using FileMappingMap = std::map<std::uint32_t, FileMapping>;
+    [[nodiscard]] FileMappingMap::const_iterator file_mapping_at_or_after_locked(
+        std::uint32_t address) const
+    {
+        const auto hint = file_mapping_hint_;
+        if (hint != file_mappings_.end() && address < hint->second.end) {
+            // The same successor also answers consecutive anonymous probes
+            // in the gap before it. Check the live predecessor after splits.
+            if (address >= hint->first || hint == file_mappings_.begin() ||
+                std::prev(hint)->second.end <= address)
+                return hint;
+        }
+        if (file_mappings_.empty() || address >= file_mappings_.rbegin()->second.end)
+            return file_mappings_.end();
+        auto entry = file_mappings_.upper_bound(address);
+        if (entry != file_mappings_.begin() && address < std::prev(entry)->second.end)
+            --entry;
+        file_mapping_hint_ = entry;
+        return entry;
+    }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
     [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
@@ -833,6 +932,9 @@ private:
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool fault_file_pages(
         std::uint32_t address, std::size_t size);
+    // Caller has validated the range and drained conflicting leases.
+    [[nodiscard]] bool fault_file_pages_locked(std::uint32_t address, std::size_t size);
+    [[nodiscard]] bool install_file_pages_locked(std::uint32_t address, std::size_t size);
     void unmap_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     std::shared_ptr<FileWritebackRequest> flush_shared_file_pages_locked(
         std::uint32_t address, std::uint64_t end, bool synchronous = false);
@@ -859,7 +961,7 @@ private:
         std::vector<std::shared_ptr<GuestPageBacking>>* output);
     bool fault_file_page_locked(std::uint32_t address, Page& page,
         const FileMapping& mapping, std::uint64_t file_offset,
-        std::uint32_t byte_count);
+        std::uint32_t byte_count, std::shared_ptr<GuestPageBacking> backing = {});
     [[nodiscard]] PageLookupChunk& writable_lookup_chunk_locked(std::size_t index);
     void cache_page_locked(std::uint32_t address, Page& page);
     void uncache_page_locked(std::uint32_t address);
@@ -871,7 +973,14 @@ private:
         const Page* page, std::uint8_t permissions, std::uint8_t translation,
         bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
-        JitPageRefresh refresh = JitPageRefresh::All);
+        JitPageRefresh refresh = JitPageRefresh::All)
+    {
+        if (!parallel_state_ && exclusive_write_tracked_pages_.empty() &&
+            !jit_instruction_page_table_ && !jit_read_page_table_ && !jit_write_page_table_)
+            return;
+        refresh_jit_page_tables_locked(address, refresh);
+    }
+    void refresh_jit_page_tables_locked(std::uint32_t address, JitPageRefresh refresh);
     void refresh_jit_page_range_locked(
         std::uint32_t address, std::uint64_t end);
     void finish_shared_write_tracking_locked(std::uint64_t initial_epoch,
@@ -888,7 +997,7 @@ private:
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
     void clear_exclusive_write_backings_locked() noexcept;
-    void guard_exclusive_jit_page_locked(std::uint32_t address);
+    void guard_exclusive_jit_page_locked(std::uint32_t address, bool remove_shared_entry);
     void release_exclusive_write_tracking_locked(
         std::uint32_t address, std::size_t size);
     void mark_shared_backing_written_locked(
@@ -908,6 +1017,7 @@ private:
     void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
     void invalidate_native_mirrors_locked() const noexcept;
     void bump_executable_content_generation_locked() noexcept;
+    void bump_executable_code_generation_locked() noexcept;
     void stamp_instruction_pages_locked(std::uint32_t, std::uint64_t end);
     void add_page_permissions_locked(
         std::uint32_t address, std::uint64_t end, MemoryPermission permissions);
@@ -915,8 +1025,11 @@ private:
         std::uint32_t address, std::uint64_t end, MemoryPermission permissions);
     void clear_page_permissions_locked(
         std::uint32_t address, std::uint64_t end);
-    [[nodiscard]] std::uint8_t page_permission_locked(
-        std::size_t page_index) const;
+    [[nodiscard]] std::uint8_t page_permission_locked(std::size_t index) const
+    {
+        const auto& chunk = page_permissions_[index / page_permission_chunk_size];
+        return chunk ? (*chunk)[index % page_permission_chunk_size] : 0U;
+    }
     [[nodiscard]] PagePermissionChunk& writable_page_permission_chunk_locked(
         std::size_t page_index);
     [[nodiscard]] ReadLock read_lock() const;
@@ -945,18 +1058,22 @@ private:
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, bool execution = false,
         TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
-    void account_scalar_access_locked(std::uint32_t address, std::size_t size,
+    bool prepare_scalar_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;
     // The emulated pmap is local to this address space. Fork shares VM
     // permission chunks and physical bytes, never installed translations.
     std::array<std::unique_ptr<PagePermissionChunk>,
         page_permission_chunk_count> vm_translations_ { };
-    [[nodiscard]] std::uint8_t vm_translation_locked(std::size_t index) const;
+    [[nodiscard]] std::uint8_t vm_translation_locked(std::size_t index) const
+    {
+        const auto& chunk = vm_translations_[index / page_permission_chunk_size];
+        return chunk ? (*chunk)[index % page_permission_chunk_size] : 0U;
+    }
     void set_vm_translation_locked(std::size_t index, std::uint8_t permissions);
     void trim_vm_translations_locked(std::uint32_t address, std::uint64_t end,
         std::uint8_t permissions);
-    std::shared_ptr<SharedPageMap> pages_ { std::make_shared<SharedPageMap>() };
+    std::shared_ptr<SharedPageMap> pages_;
     // File-backed vm_map entries remain range metadata until a guest access
     // faults an individual page into pages_. This mirrors XNU's vnode pager and
     // avoids constructing thousands of page objects during mmap.
@@ -965,7 +1082,10 @@ private:
         std::uint32_t page_index;
     };
     std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
-    std::map<std::uint32_t, FileMapping> file_mappings_;
+    FileMappingMap file_mappings_;
+    // Metadata transactions serialize the hint. Insertions and protection
+    // splits preserve node addresses and we always check the live end.
+    mutable FileMappingMap::const_iterator file_mapping_hint_ { file_mappings_.end() };
     // Sparse two-level lookup for resident pages. Tree ownership preserves
     // efficient range unmap while CPU callbacks avoid a tree search.
     std::array<std::shared_ptr<PageLookupChunk>, page_lookup_chunk_count>
@@ -1009,8 +1129,18 @@ private:
     // Physical keys are granule aligned. Odd tokens identify a single
     // serial monitor, including replacements on the very same granule.
     struct PrivateReservation {
-        std::uint64_t token { }, physical { };
+        // A serial dispatch can test for outstanding VM work without taking
+        // the gate. The payload is still only accessed under the gate.
+        std::atomic<std::uint64_t> token { };
+        std::uint64_t physical { };
         std::uint32_t address { };
+        PrivateReservation& operator=(const PrivateReservation& other) noexcept
+        {
+            physical = other.physical;
+            address = other.address;
+            token.store(other.token.load(std::memory_order_relaxed), std::memory_order_release);
+            return *this;
+        }
     } private_reservation_;
     std::uint64_t private_sequence_ { };
     // Latest independent guard stamp per private granule. Retiring a stale
@@ -1033,6 +1163,7 @@ private:
     std::unordered_set<std::uint32_t> write_tracked_pages_;
     std::uint64_t write_generation_ { };
     std::atomic<std::uint64_t> executable_content_generation_ { 1U };
+    std::atomic<std::uint64_t> executable_code_generation_ { 1U };
     std::atomic<std::uint64_t> translation_profile_mapping_generation_ { 1U };
     std::map<std::uint64_t, MappingLease> mapping_leases_;
     std::uint64_t next_mapping_lease_token_ { 1 };

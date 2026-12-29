@@ -88,8 +88,7 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
         registry, { "_glGenVertexArrays", "_glBindVertexArray",
                       "_glDeleteVertexArrays", "_glIsVertexArray" });
     const auto add = [this, &registry](
-                         std::initializer_list<const char*> symbols,
-                         UserlandHleRegistry::Handler handler) {
+                         std::initializer_list<const char*> symbols, auto handler) {
         for (const auto* symbol : symbols)
             registry.register_state_function("/OpenGLES.framework/OpenGLES", symbol,
                 [this, handler](UserlandHleCall& call) {

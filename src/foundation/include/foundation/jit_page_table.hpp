@@ -28,6 +28,8 @@ public:
             entry = pointer;
     }
     void clear();
+    // Clear [first, end) without committing untouched host pages.
+    void clear_range(std::size_t first, std::size_t end) noexcept;
 private:
     std::size_t size_;
     void* mapping_ { };

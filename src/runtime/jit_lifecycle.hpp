@@ -53,6 +53,7 @@ inline bool apply_jit_class(Runtime& runtime, JitImagePolicy policy,
     std::chrono::steady_clock::time_point, bool eviction = false)
 {
     const bool live = transition == JitClassTransition::Live;
+    const bool fresh = transition == JitClassTransition::FreshImage && runtime.fresh_spawn_address_space;
     auto desired = policy.retention;
     if (live && runtime.jit_cache_class == JitCodeCacheClass::BootCritical)
         desired = JitCodeCacheClass::BootCritical;
@@ -69,18 +70,21 @@ inline bool apply_jit_class(Runtime& runtime, JitImagePolicy policy,
     if (resize) {
         if (live)
             runtime.quiesce_jit_work(resources);
-        // Even zero used bytes can conceal a constructed emitter.
-        auto retired = runtime.cpus->retire_jit_code_cache();
-        if (retired) {
-            const auto bytes = retired->code_cache_used();
-            reaper.retire_jit_code_cache(std::move(retired), bytes);
+        // Only a newly constructed spawn is guaranteed not to have an
+        // emitter yet. Even zero used bytes can conceal one on a live VM.
+        if (!fresh) {
+            auto retired = runtime.cpus->retire_jit_code_cache();
+            if (retired) {
+                const auto bytes = retired->code_cache_used();
+                reaper.retire_jit_code_cache(std::move(retired), bytes);
+            }
         }
         runtime.last_recycled_code_bytes = 0;
         governor.refresh_actual(*reservation, 0);
         const auto capacity = governor.reclassify(*reservation, desired, slab);
         runtime.cpus->set_jit_code_cache_size(*capacity);
     } else {
-        if (!live) {
+        if (!live && !fresh) {
             runtime.cpus->clear_cache();
             // A reused emitter can retain cumulative statistics across exec.
             runtime.last_recycled_code_bytes = runtime.cpus->jit_recycled_code_bytes();

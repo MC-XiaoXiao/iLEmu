@@ -25,7 +25,7 @@ public:
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
+        std::uint32_t receive_address, std::span<const std::byte> captured = {});
 
     // Hold mach_mutex and supply an active IPC space. Shared with direct traps.
     static Result allocate_locked(KernelSharedState& state, std::uint32_t task,

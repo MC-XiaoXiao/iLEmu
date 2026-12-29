@@ -174,6 +174,12 @@ struct Runtime {
     bool reported_low_address_assist { };
     bool reported_native_runner { };
     bool event_delivery_pending {};
+    // Control-owner projection of occupied virtual processors. Native peers
+    // release on collection, JIT lanes when removed for ordered commit.
+    std::uint64_t worker_processors {};
+    // A hint into the control owner's current, unpublished JIT batch.
+    // Always validate the owner at this position before using it.
+    std::size_t jit_reservation_index {};
     static constexpr std::uint8_t initial_compute_credit = 1;
     std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
         std::array<std::uint8_t, maximum_guest_threads> credits;
@@ -202,6 +208,13 @@ struct Runtime {
         HostResourceController& host_resources)
     {
         const auto next_epoch = work_epoch.begin_transition();
+        // Spawn creates and installs the child synchronously. There is no
+        // previous image, compiler work or activation hold to tear down.
+        if (fresh_spawn_address_space && !execution_prepare_task && precompile_tasks.empty()) {
+            if (jit_work_signal)
+                jit_work_signal->notify_work();
+            return next_epoch;
+        }
         frame_continuation = { };
         if (kernel)
             kernel->clear_display_observations();
@@ -246,15 +259,21 @@ struct Runtime {
     ~Runtime()
     {
         PerformanceLatencyScope latency { PerfLatencyKind::RuntimeDestructor };
-        static_cast<void>(work_epoch.begin_transition());
-        for (const auto& precompile : precompile_tasks)
-            precompile.cancel();
-        if (execution_prepare_task)
-            execution_prepare_task->cancel();
-        if (cpus)
-            cpus->quiesce_precompilation();
-        if (execution_prepare_task)
-            execution_prepare_task->wait_finished();
+        // Every JIT runtime installs a work signal before accepting work.
+        // Native-only pools have no compiler lanes. Once preparation is
+        // finished they need only CpuCluster's own destruction barrier.
+        const bool preparing = execution_prepare_task && !execution_prepare_task->finished();
+        if (jit_work_signal || !precompile_tasks.empty() || preparing) {
+            static_cast<void>(work_epoch.begin_transition());
+            for (const auto& precompile : precompile_tasks)
+                precompile.cancel();
+            if (preparing)
+                execution_prepare_task->cancel();
+            if (cpus)
+                cpus->quiesce_precompilation();
+            if (preparing)
+                execution_prepare_task->wait_finished();
+        }
         pending_exec.reset();
         std::vector<bool> { }.swap(allocated);
         kernel.reset();
@@ -272,15 +291,21 @@ public:
     void insert(Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
-        const auto [entry, inserted] = runtimes_.emplace(pid, &runtime);
-        if (!inserted && entry->second != &runtime) {
+        auto& entry = pid < direct_.size() ? direct_[pid] : runtimes_[pid];
+        if (entry && entry != &runtime) {
             throw std::logic_error { "duplicate Runtime process id" };
         }
+        entry = &runtime;
     }
 
     void erase(const Runtime& runtime)
     {
         const auto pid = runtime.kernel->process().pid;
+        if (pid < direct_.size()) {
+            if (direct_[pid] == &runtime)
+                direct_[pid] = nullptr;
+            return;
+        }
         const auto entry = runtimes_.find(pid);
         if (entry != runtimes_.end() && entry->second == &runtime)
             runtimes_.erase(entry);
@@ -288,11 +313,16 @@ public:
 
     [[nodiscard]] Runtime* find(std::uint32_t pid) const
     {
+        if (pid < direct_.size())
+            return direct_[pid];
         const auto entry = runtimes_.find(pid);
         return entry == runtimes_.end() ? nullptr : entry->second;
     }
 
 private:
+    // Session PIDs start at 1. Keep the boot cohort directly indexed and
+    // bound storage for long sessions or sparse externally supplied IDs.
+    std::array<Runtime*, 256> direct_ {};
     std::unordered_map<std::uint32_t, Runtime*> runtimes_;
 };
 

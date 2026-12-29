@@ -183,7 +183,8 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     // ENOSYS here makes libsandbox treat that absence as a denied operation.
     constexpr std::array<std::uint32_t, 2> allowed { 0U, 0U };
     if (lane && (!memory.private_anonymous_range(decision_address, sizeof(allowed)) ||
-            !memory.accessible(decision_address, sizeof(allowed), MemoryPermission::Write)))
+            !memory.accessible(decision_address, sizeof(allowed), MemoryPermission::Write) ||
+            memory.has_executable_pages(decision_address, sizeof(allowed))))
         return CallResult::BadAddress;
     if (!memory.copy_in(decision_address, std::as_bytes(std::span { allowed })))
         return CallResult::BadAddress;

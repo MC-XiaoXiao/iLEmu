@@ -90,7 +90,7 @@ public:
         std::uint32_t owner) const;
     [[nodiscard]] bool empty() const
     {
-        return active_entries_.load(std::memory_order_acquire) == 0U;
+        return ownership_.load(std::memory_order_acquire) == 0U;
     }
     [[nodiscard]] bool abandoned_head() const
     {
@@ -121,7 +121,7 @@ public:
         const std::lock_guard lock { mutex_ };
         const std::lock_guard owners { owners_mutex_ };
         admissions_.push_back(std::move(operation));
-        publish_size_locked();
+        publish_ownership_locked();
     }
     [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
     [[nodiscard]] std::shared_ptr<FileIoOperation> admissible(
@@ -131,7 +131,7 @@ public:
         const std::lock_guard lock { mutex_ };
         const std::lock_guard owners { owners_mutex_ };
         admissions_.pop_front();
-        publish_size_locked();
+        publish_ownership_locked();
     }
     // Admissions carry no issued host work and can be freed on image exit.
     void prune_abandoned_admissions()
@@ -140,7 +140,7 @@ public:
         const std::lock_guard owners { owners_mutex_ };
         std::erase_if(admissions_,
             [](const auto& operation) { return operation->abandoned; });
-        publish_size_locked();
+        publish_ownership_locked();
     }
     void pop();
     void abandon(std::uint32_t owner);
@@ -161,9 +161,17 @@ public:
     }
     void repeat_write(FileIoOperation& operation);
     void cancel(const std::shared_ptr<FileIoOperation>& operation);
-    [[nodiscard]] bool owns(std::uint32_t owner) const;
+    [[nodiscard]] bool owns(std::uint32_t owner) const
+    {
+        const auto snapshot = ownership_.load(std::memory_order_acquire);
+        return snapshot == multiple_entries ? owns_multiple(owner, false) : snapshot == owner_key(owner);
+    }
     // A busy queue can conservatively force a serial retry.
-    [[nodiscard]] bool owns_concurrent(std::uint32_t owner) const;
+    [[nodiscard]] bool owns_concurrent(std::uint32_t owner) const
+    {
+        const auto snapshot = ownership_.load(std::memory_order_acquire);
+        return snapshot == multiple_entries ? owns_multiple(owner, true) : snapshot == owner_key(owner);
+    }
     void set_shared_file_writer(std::shared_ptr<HostSharedFileWriter> writer)
     {
         const std::lock_guard lock { mutex_ };
@@ -176,12 +184,22 @@ private:
     // inspect queue membership and the immutable owner of each entry.
     std::recursive_mutex& mutex_;
     mutable std::mutex owners_mutex_;
-    std::atomic<std::size_t> active_entries_ {};
-    void publish_size_locked()
+    // Publish membership and the sole immutable owner in one observation.
+    // A separate PID load could race a retire followed by a new admission.
+    static constexpr std::uint64_t multiple_entries = UINT64_MAX;
+    static constexpr std::uint64_t owner_key(std::uint32_t owner)
     {
-        active_entries_.store(operations_.size() + admissions_.size(), std::memory_order_release);
+        return std::uint64_t { owner } + 1U;
     }
-    [[nodiscard]] bool owns_locked(std::uint32_t owner) const;
+    std::atomic_uint64_t ownership_ { };
+    void publish_ownership_locked()
+    {
+        const auto size = operations_.size() + admissions_.size();
+        const auto snapshot = !size ? 0U : size > 1U ? multiple_entries :
+            owner_key((operations_.empty() ? admissions_ : operations_).front()->owner);
+        ownership_.store(snapshot, std::memory_order_release);
+    }
+    [[nodiscard]] bool owns_multiple(std::uint32_t owner, bool concurrent) const;
     void start();
     std::function<void()> completion_wake_;
     bool reliable_completion_wake_ { };

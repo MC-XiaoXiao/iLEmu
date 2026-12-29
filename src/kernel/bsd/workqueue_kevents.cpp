@@ -197,14 +197,16 @@ CompatibilityKernel::workqueue_kevent_deadline() const
         workqueue_timer_snapshot_->generation == workqueue_observation_generation_)
         return workqueue_timer_snapshot_->deadline;
     std::optional<std::uint64_t> deadline;
-    const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
     if (pthread_runtime_.workqueue_open() && !workqueue_kevent_queued_ &&
         queue != kqueues_.end()) {
         for (const auto& event : queue->second) {
+            if (!event.enabled || event.deferred_delete)
+                continue;
             const bool nested = poll_gate_.attached() &&
                 event.filter == darwin::kqueue::filter_read &&
                 kqueues_.contains(static_cast<std::uint32_t>(event.ident));
-            if (!event.enabled || event.deferred_delete || (!event.timer && !nested) ||
+            if ((!event.timer && !nested) ||
                 workqueue_kevent_bucket_active(
                     workqueue_kevent_qos(event, { }).bucket))
                 continue;
@@ -229,7 +231,7 @@ CompatibilityKernel::workqueue_kevent_deadline() const
 bool CompatibilityKernel::subscribe_workqueue_sources_locked()
 {
     using namespace darwin::kqueue;
-    const auto queue = kqueues_.find(workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
     if (workqueue_mach_poll_cache_ || workqueue_kevent_redrive_ ||
         queue == kqueues_.end() || !poll_gate_.attached())
         return false;
@@ -298,6 +300,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     // nested kqueue) with no shared I/O edge. Request one descriptor scan.
     // The zero-capacity probe already did that scan before rearming here.
     const bool rebuild_descriptors = poll_gate_.attached() && !same_queue && !probe_start;
+    const bool has_fsevents = !fsevent_descriptors_.empty();
+    const bool has_read_sources = has_fsevents || !network_policy_descriptors_.empty();
+    const bool has_duplicates = !duplicated_descriptors_.empty();
     MachPollDependencies nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
@@ -307,7 +312,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return std::uint64_t { 0 }; // Own generation guard or deadline.
         if (registration.vnode_watch)
             return registration.vnode_watch->revision();
-        if ((registration.filter == filter_read || registration.filter == filter_vnode) &&
+        if (has_fsevents && (registration.filter == filter_read || registration.filter == filter_vnode) &&
             fsevent_descriptors_.contains(static_cast<std::uint32_t>(registration.ident)))
             return shared_state_->fsevents.generation();
         return io_generation;
@@ -319,7 +324,12 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (registration.filter == darwin::kqueue::filter_timer &&
             !sampled_guest_time)
             sampled_guest_time = shared_state_->clock.now();
-        if (const auto source = kevent_source_state(registration, sampled_guest_time)) {
+        // Only FSEvents and NECP provide retained read state. Other
+        // descriptors still need the generation and nested Mach checks below.
+        const auto source = registration.filter == darwin::kqueue::filter_write ||
+                (registration.filter == darwin::kqueue::filter_read && !has_read_sources)
+            ? std::nullopt : kevent_source_state(registration, sampled_guest_time);
+        if (source) {
             if (!source->ready &&
                 registration.filter != darwin::kqueue::filter_timer)
                 registration.inactive_source_io_generation = stamp;
@@ -336,12 +346,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             const auto fd = static_cast<std::uint32_t>(registration.ident);
             // A nested readable queue can also be woken by a Mach message.
             // Do not publish its negative result without those reverse links.
-            if (poll_gate_.attached() &&
-                (kqueues_.contains(fd) || duplicated_descriptors_.contains(fd)))
-                return !kevent_mach_poll_required(fd, &nested_mach);
-            return !kqueues_.contains(fd) &&
-                   !duplicated_descriptors_.contains(fd) &&
-                   (poll_gate_.attached() || !descriptor_requires_host_poll(fd));
+            if (kqueues_.contains(fd) || (has_duplicates && duplicated_descriptors_.contains(fd)))
+                return poll_gate_.attached() && !kevent_mach_poll_required(fd, &nested_mach);
+            return poll_gate_.attached() || !descriptor_requires_host_poll(fd);
         }
         return true;
     };
@@ -361,10 +368,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         // overrides. Keep generation zero: this is never an empty observation.
         if (!mach_start)
             return false;
-        const auto entry = resolve_mach_kevent_locked(registration);
-        if (!entry || !entry->object)
-            return false;
-        registration.empty_mach_queue_object = entry->object;
+        // The successful probe resolved this name under the same lock.
+        // For a set the dependency is the set object, even on a member hit.
+        registration.empty_mach_queue_object = registration.resolved_mach_object;
         mach_lock.unlock();
         if (!workqueue_kevent_bucket_active(workqueue_kevent_qos(registration, qos).bucket))
             return false;
@@ -394,7 +400,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     };
     auto& queues = shared_state_->mach_queue_generation;
     const auto subscribe = [&](const auto& dependencies) {
-        if (workqueue_mach_subscription_.source == &queues &&
+        if (queues.matches(workqueue_mach_subscription_) &&
             workqueue_mach_subscription_.mask == dependencies)
             return;
         if (!mach_lock.owns_lock())
@@ -548,12 +554,12 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         requests.clear(); // Retain capacity without keeping sockets alive.
         workqueue_socket_watch_stamp_ = stamp;
     }
-    if (!pthread_runtime_.workqueue_open() ||
-        !kqueues_.contains(darwin::kqueue::workqueue_descriptor)) {
+    if (!pthread_runtime_.workqueue_open())
         return true;
-    }
-    const auto& registrations =
-        kqueues_.at(darwin::kqueue::workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
+    if (queue == kqueues_.end())
+        return true;
+    const auto& registrations = queue->second;
     const auto& cached = workqueue_mach_poll_cache_;
     // Reuse the poll's all-empty Mach observation, without advancing its
     // generation: an enqueue racing this request must still redrive the next
@@ -658,7 +664,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     }
     const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
     const auto ready = qos_probe.empty() ? std::optional { 0U } : collect_ready_kevents(0U,
-        darwin::kqueue::workqueue_descriptor, 0U, 0U,
+        queue, 0U, 0U,
         darwin::kqueue::WireFormat::QualityOfService, false, &qos_probe);
     if (!ready)
         return false;
@@ -724,11 +730,11 @@ bool CompatibilityKernel::prepare_workqueue_kevent_upcall(
             upcall_stack_gap) {
         return false;
     }
-    const auto list_address = worker.pthread_address - list_size;
+    const auto list_address = static_cast<std::uint32_t>(worker.pthread_address - list_size);
     const auto data_address = list_address - upcall_data_capacity;
-    KeventDataBuffer data_buffer { static_cast<std::uint32_t>(data_address), upcall_data_capacity };
+    KeventDataBuffer data_buffer { data_address, upcall_data_capacity };
     const auto events = collect_ready_kevents(worker.processor,
-        darwin::kqueue::workqueue_descriptor, list_address,
+        workqueue_entry_locked(), list_address,
         upcall_event_capacity, darwin::kqueue::WireFormat::QualityOfService,
         false, nullptr, &data_buffer, item.kevent_qos_bucket);
     if (!events)

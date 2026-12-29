@@ -790,6 +790,13 @@ public:
     {
         return shared_state_->local_device_timer_generation_snapshot();
     }
+    [[nodiscard]] std::optional<std::uint64_t> next_local_device_timer_deadline() const
+    {
+        const auto local = local_device_timer_deadlines();
+        if (local.interval && local.audio)
+            return std::min(*local.interval, *local.audio);
+        return local.interval ? local.interval : local.audio;
+    }
     // The control owner shares one snapshot across siblings. A local
     // timer mutation or a shared publication still takes the full path.
     // Returns this sibling's earliest next local device deadline (interval/audio).
@@ -798,22 +805,12 @@ public:
     {
         if (shared.generation != shared_state_->kernel_event_generation_snapshot())
             shared = shared_timer_deadline_snapshot();
-        const bool stale =
-            local_device_timer_generation_ != local_device_timer_state_generation_;
-        const auto& local = stale ? local_device_timer_deadlines()
-                                  : local_device_timer_deadlines_;
-        if ((shared.deadline && *shared.deadline <= now) ||
-            (local.interval && *local.interval <= now) ||
-            (local.audio && *local.audio <= now)) {
+        const auto local = next_local_device_timer_deadline();
+        if ((shared.deadline && *shared.deadline <= now) || (local && *local <= now)) {
             service_time_dependent_devices(now);
-            const auto& updated = local_device_timer_deadlines();
-            if (updated.interval && updated.audio)
-                return std::min(*updated.interval, *updated.audio);
-            return updated.interval ? updated.interval : updated.audio;
+            return next_local_device_timer_deadline();
         }
-        if (local.interval && local.audio)
-            return std::min(*local.interval, *local.audio);
-        return local.interval ? local.interval : local.audio;
+        return local;
     }
     [[nodiscard]] std::string wait_reason(std::size_t processor) const;
 
@@ -874,6 +871,7 @@ private:
         bool thread_only = false, std::optional<XnuThreadQosPolicy> requested_qos = {});
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
+    bool try_ulock_wait_mismatch(Cpu& cpu);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
     bool register_bsd_pthread(Cpu& cpu);
     bool set_bsd_pthread_qos(Cpu& cpu);
@@ -914,7 +912,11 @@ private:
     bool process_pending_signals(std::size_t processor);
     bool deliver_pending_signal(Cpu& cpu);
     bool complete_cpu_exception(Cpu& cpu, const MachExceptionDelivery::Completion& completion);
-    bool caught_signal_ready(std::size_t processor) const;
+    [[nodiscard]] bool caught_signal_ready(std::size_t processor) const
+    {
+        return (signal_state_.ready(processor) & caught_signals_) && can_deliver_signal(processor);
+    }
+    [[nodiscard]] bool can_deliver_signal(std::size_t processor) const;
     bool interrupt_thread_wait(Cpu& cpu, bool restart);
     bool transition_signal_stop(bool stopped, std::uint32_t signal = 0,
         std::optional<std::uint32_t> continuation_pid = std::nullopt);
@@ -929,6 +931,7 @@ private:
     [[nodiscard]] ProcessResourceUsage collect_resource_usage() const;
     bool try_wait(Cpu& cpu, PendingWait& request);
     void dispatch_bsd_posix_semaphore(Cpu& cpu, std::uint32_t number);
+    [[nodiscard]] bool dispatch_bsd_semaphore_operation(Cpu& cpu, std::uint32_t number, bool lane);
     void release_process_mach_rights();
     void release_process_descriptors();
     [[nodiscard]] bool release_file_descriptor(std::uint32_t descriptor);
@@ -945,7 +948,10 @@ private:
     [[nodiscard]] bool dispatch_bsd_process_spawn(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_lseek(Cpu& cpu);
+    void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    void open_simple_device(Cpu& cpu, std::string_view kind, std::uint32_t flags);
     std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
         bool follow, bool ordinary = false) const;
     void apply_volume_metadata_locked(hfs::Metadata& metadata) const;
@@ -967,8 +973,11 @@ private:
     [[nodiscard]] bool dispatch_bsd_filesystem_timestamps(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number, bool thread_only = false);
-    void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_fstat(Cpu& cpu, std::uint32_t number,
+        bool filesystem_locked = false);
     bool try_simple_mach_send(Cpu& cpu);
+    bool try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations);
+    bool try_anonymous_vm_map_locked(Cpu& cpu, std::span<const std::byte> bytes);
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
@@ -990,7 +999,7 @@ private:
     void dispatch_bsd_socket(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
         std::optional<std::uint32_t> lane_flags = {}, std::span<const KeventValue> changes = {});
-    bool try_lane_kevent(Cpu& cpu);
+    bool try_lane_kevent(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number);
@@ -998,10 +1007,13 @@ private:
     void refresh_network_policy_clients();
     bool reject_guarded_descriptor(Cpu& cpu, std::uint32_t fd, std::uint32_t flags);
     struct LaneSysctl {
-        std::uint32_t node, leaf, capacity;
+        std::array<std::uint32_t, 4> mib { };
+        std::uint32_t mib_count { };
+        std::uint32_t size { };
     };
     void dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
-        std::optional<LaneSysctl> validated = {});
+        std::optional<LaneSysctl> lane_sysctl = {});
+    [[nodiscard]] bool dispatch_bsd_poll(Cpu& cpu, bool lane);
     void dispatch_bsd_select(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool ioctl_bpf_device(Cpu& cpu, std::uint32_t fd);
     [[nodiscard]] bool create_kernel_control_socket(Cpu& cpu);
@@ -1087,7 +1099,8 @@ private:
     void bsd_socket_write_error(Cpu& cpu, std::uint32_t fd, std::uint32_t error);
     void signal_socket_write_error(std::uint32_t error, const SocketOptions* options);
     [[nodiscard]] bool unmap_memory(
-        Cpu& cpu, std::uint32_t address, std::uint32_t size);
+        Cpu& cpu, std::uint32_t address, std::uint32_t size,
+        bool thread_only = false);
     void trace_unknown(Cpu& cpu, std::string kind, std::uint32_t number);
     [[nodiscard]] std::filesystem::path resolve_guest_path(
         const std::string& path, bool follow_final_symlink = true,
@@ -1189,6 +1202,7 @@ private:
         bool waking_blocked_receiver, std::uint32_t data_address = 0U,
         std::uint32_t data_size = 0U);
     bool deliver_pending_io_locked(Cpu& cpu);
+    bool deliver_pending_kevent_locked(Cpu& cpu);
     std::shared_ptr<FileIoOperation> prepare_file_io(Cpu& cpu, std::uint32_t fd,
         FileIoOperation::Kind kind, std::uint32_t address, std::size_t size,
         std::optional<std::uint64_t> position = std::nullopt,
@@ -1228,6 +1242,7 @@ private:
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
     [[nodiscard]] bool subscribe_workqueue_sources_locked();
+    using KqueueTable = std::map<std::uint32_t, std::vector<KeventRegistration>>;
     [[nodiscard]] bool workqueue_poll_clean_locked() const;
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
@@ -1252,8 +1267,17 @@ private:
     [[nodiscard]] bool published_io_current_locked() const;
     [[nodiscard]] bool snapshot_io_current_locked() const;
     [[nodiscard]] std::uint64_t scoped_io_generation_locked(std::uint8_t interest) const;
+    struct PendingIoPollCache;
+    // A candidate scan shares the samples taken after EventPollGate::begin().
+    // Delivery outside the scan always takes a fresh observation.
+    struct PendingIoScan {
+        PendingIoPollCache* cached;
+        std::uint64_t io_generation, mach_generation, guest_now;
+        std::chrono::steady_clock::time_point host_now;
+        bool deadline_due;
+    };
     [[nodiscard]] bool pending_io_poll_required_locked(
-        std::size_t processor);
+        std::size_t processor, const PendingIoScan* scan = nullptr);
     [[nodiscard]] bool pending_io_mach_observation_current_locked(
         std::size_t processor, std::uint64_t observed,
         MachPollDependencies* dependencies = nullptr) const;
@@ -1377,7 +1401,13 @@ private:
         const KernelSharedState::DescriptorTransfer& transfer);
     [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
         std::uint64_t* read_generation = nullptr) const;
-    [[nodiscard]] bool descriptor_writable(std::uint32_t fd) const;
+    [[nodiscard]] const SocketPairEndpoint::ReadObservation& observe_pair_read(
+        const SocketPairEndpoint& endpoint, bool defunct = false,
+        const KernelSharedState::UnixListener* listener = nullptr) const;
+    [[nodiscard]] bool descriptor_backend_readable(std::uint32_t fd,
+        std::uint64_t* read_generation, bool listening, std::uint32_t* available) const;
+    [[nodiscard]] bool descriptor_writable(std::uint32_t fd,
+        const SocketPairEndpoint** pair = nullptr) const;
     using DescriptorPollVisited = boost::container::flat_map<std::uint32_t,
         bool, std::less<std::uint32_t>,
         boost::container::small_vector<std::pair<std::uint32_t, bool>, 16>>;
@@ -1441,7 +1471,7 @@ private:
     [[nodiscard]] std::shared_ptr<bsd::baseband_device::OpenDescription>
     baseband_open_description(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> collect_ready_kevents(
-        std::size_t processor, std::uint32_t queue_fd, std::uint32_t event_address,
+        std::size_t processor, KqueueTable::iterator queue, std::uint32_t event_address,
         std::uint32_t event_count, darwin::kqueue::WireFormat format =
         darwin::kqueue::WireFormat::Legacy32,
         bool waking_blocked_receiver = false,
@@ -1624,7 +1654,37 @@ private:
         std::shared_ptr<KernelSharedState::RouteSocketState>>
         route_socket_states_;
     std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
-    std::map<std::uint32_t, std::vector<KeventRegistration>> kqueues_;
+    KqueueTable kqueues_;
+    // Direct table edits can add or erase the private queue. Check the size
+    // before even comparing a possibly retired iterator. Ordinary descriptor
+    // churn costs at most one lookup before polling is constant-time again.
+    mutable KqueueTable::iterator workqueue_entry_ { kqueues_.end() };
+    mutable std::size_t workqueue_entry_kqueue_count_ {};
+    [[nodiscard]] KqueueTable::iterator workqueue_entry_locked()
+    {
+        if (workqueue_entry_kqueue_count_ != kqueues_.size()) {
+            workqueue_entry_ = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+            workqueue_entry_kqueue_count_ = kqueues_.size();
+        }
+        return workqueue_entry_;
+    }
+    [[nodiscard]] KqueueTable::const_iterator workqueue_entry_locked() const
+    {
+        // Only the iterator cache changes under the task lock.
+        return const_cast<CompatibilityKernel*>(this)->workqueue_entry_locked();
+    }
+    void ensure_workqueue_entry()
+    {
+        if (workqueue_entry_locked() == kqueues_.end()) {
+            workqueue_entry_ = kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor).first;
+            workqueue_entry_kqueue_count_ = kqueues_.size();
+        }
+    }
+    void reset_workqueue_entry()
+    {
+        workqueue_entry_ = kqueues_.end();
+        workqueue_entry_kqueue_count_ = kqueues_.size();
+    }
     std::map<std::size_t, std::uint32_t> thread_ports_;
     struct ThreadIdentity {
         std::uint64_t generation { };
@@ -1635,6 +1695,16 @@ private:
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
     std::array<std::array<std::uint32_t, 4>, 32> signal_actions_ { };
+    std::uint32_t caught_signals_ { };
+    void set_signal_action(std::size_t signal, const std::array<std::uint32_t, 4>& action)
+    {
+        signal_actions_[signal] = action;
+        const auto bit = 1U << (signal - 1U);
+        if (action[0] > darwin::signal::ignore_action)
+            caught_signals_ |= bit;
+        else
+            caught_signals_ &= ~bit;
+    }
     struct SignalSender {
         std::uint32_t pid { }, uid { }, status { }, code { };
     } signal_sender_;
@@ -1677,9 +1747,14 @@ private:
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
     std::uint32_t non_empty_wait_maps_ { };
+    // Exact under mutex_, independent of the atomic interruptibility view.
+    // A slot can own several waits. Keep all of them, and use the maps
+    // directly for oversized slot numbers instead of aliasing the index.
+    static constexpr std::size_t wait_slot_count =
+        DarwinPthreadRuntime::maximum_workqueue_workers + 64U;
+    std::array<std::uint32_t, wait_slot_count> wait_maps_by_slot_ {};
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
-    std::array<std::atomic<std::uint32_t>,
-        DarwinPthreadRuntime::maximum_workqueue_workers + 64U> uninterruptible_wait_slots_ {};
+    std::array<std::atomic<std::uint32_t>, wait_slot_count> uninterruptible_wait_slots_ {};
     void publish_wait(std::size_t slot, std::uint32_t bit, bool pending)
     {
         if (slot >= uninterruptible_wait_slots_.size())
@@ -1691,17 +1766,30 @@ private:
             flags.fetch_and(~bit);
     }
     // Keep the summary and timer snapshot in sync at the mutation boundary.
-    template<class T>
+    // Make the bit a type constant so adjacent empty()/contains() tests
+    // can use one mask without loading each map's bookkeeping.
+    template<class T, unsigned Index>
     class WaitMap : private std::map<std::size_t, T> {
         using Map = std::map<std::size_t, T>;
         CompatibilityKernel& kernel_;
-        std::uint32_t bit_;
-        bool uninterruptible() const { return bit_ & ((1U << 7) | (31U << 9)); }
-        void changed(std::size_t slot)
+        static_assert(Index < 32);
+        static constexpr std::uint32_t bit_ = 1U << Index;
+        static constexpr bool uninterruptible() { return bit_ & ((1U << 7) | (31U << 9)); }
+        void update_slot(std::size_t slot, bool pending)
         {
+            if (slot < wait_slot_count) {
+                auto& mask = kernel_.wait_maps_by_slot_[slot];
+                if (pending)
+                    mask |= bit_;
+                else
+                    mask &= ~bit_;
+            }
             if (uninterruptible())
-                kernel_.publish_wait(slot, bit_, Map::contains(slot));
-            if (empty())
+                kernel_.publish_wait(slot, bit_, pending);
+        }
+        void changed()
+        {
+            if (Map::empty())
                 kernel_.non_empty_wait_maps_ &= ~bit_;
             else
                 kernel_.non_empty_wait_maps_ |= bit_;
@@ -1709,33 +1797,54 @@ private:
             ++kernel_.local_timer_deadline_generation_;
         }
     public:
-        WaitMap(CompatibilityKernel& kernel, std::uint32_t bit) : kernel_(kernel), bit_(bit) { }
+        explicit WaitMap(CompatibilityKernel& kernel) : kernel_(kernel) { }
+        WaitMap(const WaitMap&) = delete;
+        WaitMap& operator=(const WaitMap&) = delete;
+        WaitMap(WaitMap&&) = delete;
+        WaitMap& operator=(WaitMap&&) = delete;
         using Map::begin;
         using Map::end;
-        using Map::empty;
+        bool empty() const noexcept { return !(kernel_.non_empty_wait_maps_ & bit_); }
         using Map::size;
-        using Map::find;
+        auto find(std::size_t slot)
+        {
+            return slot < wait_slot_count && !(kernel_.wait_maps_by_slot_[slot] & bit_)
+                ? Map::end() : Map::find(slot);
+        }
+        auto find(std::size_t slot) const
+        {
+            return slot < wait_slot_count && !(kernel_.wait_maps_by_slot_[slot] & bit_)
+                ? Map::end() : Map::find(slot);
+        }
         bool contains(std::size_t slot) const
         {
-            return (kernel_.non_empty_wait_maps_ & bit_) && Map::contains(slot);
+            return slot < wait_slot_count ? (kernel_.wait_maps_by_slot_[slot] & bit_) != 0
+                                          : Map::contains(slot);
+        }
+        bool only_wait(std::size_t slot) const
+        {
+            return slot < wait_slot_count && kernel_.wait_maps_by_slot_[slot] == bit_;
         }
         using Map::at;
         T& operator[](std::size_t slot)
         {
             auto& value = Map::operator[](slot);
-            changed(slot);
+            update_slot(slot, true);
+            changed();
             return value;
         }
         template<class... Args> auto emplace(Args&&... args)
         {
             auto result = Map::emplace(std::forward<Args>(args)...);
-            changed(result.first->first);
+            update_slot(result.first->first, true);
+            changed();
             return result;
         }
         template<class... Args> auto insert_or_assign(Args&&... args)
         {
             auto result = Map::insert_or_assign(std::forward<Args>(args)...);
-            changed(result.first->first);
+            update_slot(result.first->first, true);
+            changed();
             return result;
         }
         template<class Key> auto erase(Key key)
@@ -1748,20 +1857,21 @@ private:
             }();
             auto count = size();
             auto result = Map::erase(key);
-            if (size() != count)
-                changed(slot);
+            if (size() != count) {
+                update_slot(slot, false);
+                changed();
+            }
             return result;
         }
         void clear()
         {
-            if (uninterruptible())
-                for (const auto& item : *this)
-                    kernel_.publish_wait(item.first, bit_, false);
+            for (const auto& item : *this)
+                update_slot(item.first, false);
             Map::clear();
-            changed(0);
+            changed();
         }
     };
-    WaitMap<PendingProcessImage> pending_process_images_ { *this, 1U << 13 };
+    WaitMap<PendingProcessImage, 13> pending_process_images_ { *this };
     ExecHandler exec_handler_;
     SpawnExecHandler spawn_exec_handler_;
     MappedExecutableHandler mapped_executable_handler_;
@@ -1783,20 +1893,29 @@ private:
     std::set<std::size_t> pending_thread_aborts_;
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
-    WaitMap<PendingMachSend> pending_mach_sends_ { *this, 1U << 0 };
+    WaitMap<PendingMachSend, 0> pending_mach_sends_ { *this };
     // The original receive object is immutable through rename and membership
     // changes. Index it even before registration and after ticket completion.
     class PendingMachReceives {
         using Receives = std::map<std::size_t, PendingMachReceive>;
         CompatibilityKernel& kernel_;
         Receives receives_;
+        // Node addresses remain stable across inserts and unrelated erases.
+        std::array<const PendingMachReceive*, wait_slot_count> slots_ { };
         boost::container::flat_set<std::pair<std::uint32_t, std::size_t>> by_object_;
 
     public:
         explicit PendingMachReceives(CompatibilityKernel& kernel) : kernel_(kernel) { }
         bool empty() const { return receives_.empty(); }
         std::size_t size() const { return receives_.size(); }
-        bool contains(std::size_t slot) const { return receives_.contains(slot); }
+        const PendingMachReceive* lookup(std::size_t slot) const
+        {
+            if (slot < slots_.size())
+                return slots_[slot];
+            const auto it = receives_.find(slot);
+            return it == receives_.end() ? nullptr : &it->second;
+        }
+        bool contains(std::size_t slot) const { return lookup(slot) != nullptr; }
         auto begin() const { return receives_.begin(); }
         auto end() const { return receives_.end(); }
         auto end() { return receives_.end(); }
@@ -1809,6 +1928,7 @@ private:
         void erase(std::size_t slot) { erase(receives_.find(slot)); }
         void clear()
         {
+            slots_.fill(nullptr);
             by_object_.clear();
             receives_.clear();
             kernel_.note_timer_deadline_transition(false);
@@ -1819,45 +1939,45 @@ private:
         {
             for (auto it = by_object_.lower_bound({ object, 0 });
                 it != by_object_.end() && it->first == object; ++it)
-                visit_receive(receives_.at(it->second));
+                visit_receive(*lookup(it->second));
         }
     } pending_mach_receives_ { *this };
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
-    WaitMap<PendingKevent> pending_kevents_ { *this, 1U << 26 };
-    WaitMap<PendingRecvmsg> pending_recvmsgs_ { *this, 1U << 25 };
-    WaitMap<PendingSocketRead> pending_socket_reads_ { *this, 1U << 24 };
-    WaitMap<PendingHostConnect> pending_host_connects_ { *this, 1U << 4 };
-    WaitMap<PendingHostAccept> pending_host_accepts_ { *this, 1U << 5 };
-    WaitMap<PendingHostWrite> pending_host_writes_ { *this, 1U << 6 };
+    WaitMap<PendingKevent, 26> pending_kevents_ { *this };
+    WaitMap<PendingRecvmsg, 25> pending_recvmsgs_ { *this };
+    WaitMap<PendingSocketRead, 24> pending_socket_reads_ { *this };
+    WaitMap<PendingHostConnect, 4> pending_host_connects_ { *this };
+    WaitMap<PendingHostAccept, 5> pending_host_accepts_ { *this };
+    WaitMap<PendingHostWrite, 6> pending_host_writes_ { *this };
     struct PendingHostReadiness {
         std::uint32_t number;
         std::array<std::uint32_t, 16> registers;
         std::uint64_t guest_time;
     };
-    WaitMap<PendingHostReadiness> pending_host_readiness_ { *this, 1U << 3 };
+    WaitMap<PendingHostReadiness, 3> pending_host_readiness_ { *this };
     std::map<std::size_t, std::vector<HostSocketWatch>> host_socket_watches_;
     std::set<std::size_t> closed_host_socket_waits_;
-    WaitMap<std::shared_ptr<FileIoOperation>> pending_file_ios_ { *this, 1U << 7 };
+    WaitMap<std::shared_ptr<FileIoOperation>, 7> pending_file_ios_ { *this };
     struct PendingAioSuspend {
         std::vector<std::shared_ptr<FileIoOperation>> operations;
         std::optional<std::uint64_t> deadline;
     };
-    WaitMap<PendingAioSuspend> pending_aio_suspends_ { *this, 1U << 8 };
-    WaitMap<std::shared_ptr<PendingFileRename>> pending_file_renames_ { *this, 1U << 9 };
+    WaitMap<PendingAioSuspend, 8> pending_aio_suspends_ { *this };
+    WaitMap<std::shared_ptr<PendingFileRename>, 9> pending_file_renames_ { *this };
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
-    WaitMap<PendingFilesystemDispatch> pending_filesystem_dispatches_ { *this, 1U << 10 };
-    WaitMap<PendingFileMapping> pending_file_mappings_ { *this, 1U << 11 };
-    WaitMap<FilePageFault> pending_file_page_faults_ { *this, 1U << 12 };
-    WaitMap<PendingBasebandWrite> pending_baseband_writes_ { *this, 1U << 14 };
-    WaitMap<PendingUnixAccept> pending_unix_accepts_ { *this, 1U << 15 };
-    WaitMap<PendingFlock> pending_flocks_ { *this, 1U << 2 };
-    WaitMap<PendingRecordLock> pending_record_locks_ { *this, 1U << 1 };
-    WaitMap<PendingPoll> pending_polls_ { *this, 1U << 23 };
-    WaitMap<PendingSelect> pending_selects_ { *this, 1U << 22 };
-    WaitMap<PendingTimer> pending_timers_ { *this, 1U << 21 };
-    WaitMap<PendingSemaphoreWait> pending_semaphore_waits_ { *this, 1U << 16 };
-    WaitMap<PendingPsynchWait> pending_psynch_waits_ { *this, 1U << 17 };
-    WaitMap<PendingUlockWait> pending_ulock_waits_ { *this, 1U << 18 };
+    WaitMap<PendingFilesystemDispatch, 10> pending_filesystem_dispatches_ { *this };
+    WaitMap<PendingFileMapping, 11> pending_file_mappings_ { *this };
+    WaitMap<FilePageFault, 12> pending_file_page_faults_ { *this };
+    WaitMap<PendingBasebandWrite, 14> pending_baseband_writes_ { *this };
+    WaitMap<PendingUnixAccept, 15> pending_unix_accepts_ { *this };
+    WaitMap<PendingFlock, 2> pending_flocks_ { *this };
+    WaitMap<PendingRecordLock, 1> pending_record_locks_ { *this };
+    WaitMap<PendingPoll, 23> pending_polls_ { *this };
+    WaitMap<PendingSelect, 22> pending_selects_ { *this };
+    WaitMap<PendingTimer, 21> pending_timers_ { *this };
+    WaitMap<PendingSemaphoreWait, 16> pending_semaphore_waits_ { *this };
+    WaitMap<PendingPsynchWait, 17> pending_psynch_waits_ { *this };
+    WaitMap<PendingUlockWait, 18> pending_ulock_waits_ { *this };
     struct UlockState {
         std::uint32_t opcode;
         // FIFO order breaks ties after effective and scheduled priority.
@@ -1871,8 +1991,8 @@ private:
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
-    WaitMap<PendingSignalSuspend> pending_signal_suspends_ { *this, 1U << 19 };
-    WaitMap<PendingSignalWait> pending_signal_waits_ { *this, 1U << 20 };
+    WaitMap<PendingSignalSuspend, 19> pending_signal_suspends_ { *this };
+    WaitMap<PendingSignalWait, 20> pending_signal_waits_ { *this };
     struct PendingIoPollCache {
         std::uint64_t io_generation { };
         std::uint64_t mach_generation { };
@@ -1956,7 +2076,7 @@ private:
     [[nodiscard]] bool file_poll_pending_locked() const;
     EventPublication publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
-        PollMode mode, IoSample& before);
+        PollMode mode, IoSample& before, bool diagnostics_enabled);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };
@@ -1982,6 +2102,11 @@ private:
     xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_dependency_mask_;
     std::vector<std::size_t> pending_event_mach_candidates_;
     std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
+    struct {
+        std::uint64_t topology { };
+        std::uint64_t receivers { };
+        bool present { };
+    } parked_hid_receiver_;
     bool pending_event_mach_snapshot_valid_ { };
     // Parked waits only. Publication also includes workqueue and file interests.
     std::uint8_t snapshot_io_interest_ { };

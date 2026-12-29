@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <bitset>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -17,7 +18,15 @@
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#if defined(__clang__)
+// LocationDescriptor::AdvancePC adds a signed displacement to a u64 PC.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wsign-conversion"
+#endif
 #include <dynarmic/frontend/A64/a64_location_descriptor.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 namespace ilemu {
 namespace {
@@ -204,10 +213,14 @@ public:
             // Registration can take the slab lock. Refresh outside native
             // execution, including after writes that halted the last run.
             domains_.clear();
+            domains_.reserve(cpu_memory_.immutable_code_regions().size());
             for (const auto& region : cpu_memory_.immutable_code_regions()) {
                 if (auto id = cache_->impl_->register_domain(region))
                     domains_.push_back({ region.start, region.end, id });
             }
+            // The VM revokes overlapping domains before installing a new
+            // one. Registration order need not be guest address order.
+            std::ranges::sort(domains_, {}, &Domain::start);
             domains_generation_ = executable_generation_;
         }
 
@@ -413,13 +426,13 @@ private:
 
     std::uint64_t CanUseSharedDomain(VAddr pc) const override
     {
-        if (domains_generation_ == executable_generation_) {
-            for (const auto& domain : domains_) {
-                if (domain.start <= pc && pc < domain.end)
-                    return domain.id;
-            }
-        }
-        return 0;
+        if (domains_generation_ != executable_generation_ || domains_.empty())
+            return 0;
+        const auto next = std::ranges::upper_bound(domains_, pc, {}, &Domain::start);
+        if (next == domains_.begin())
+            return 0;
+        const auto& domain = *std::prev(next);
+        return pc < domain.end ? domain.id : 0;
     }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr address) override

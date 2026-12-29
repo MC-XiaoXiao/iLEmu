@@ -55,10 +55,9 @@ std::optional<std::uint32_t> OpenGlesHle::program_integer_limit(
 
 void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
 {
-    const auto add = [&](std::string symbol,
+    const auto add = [&](std::string_view symbol,
                          UserlandHleRegistry::Handler handler) {
-        registry.register_function(std::string { opengles_image },
-            std::move(symbol), std::move(handler));
+        registry.register_function(opengles_image, symbol, std::move(handler));
     };
     add("_glGetShaderiv", [this](UserlandHleCall& call) {
         const auto* shader = programs_.shader(call.argument(0));

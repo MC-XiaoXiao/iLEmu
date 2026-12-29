@@ -21,6 +21,10 @@
 #include <sys/types.h>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <sched.h>
+#endif
+
 struct iovec;
 
 namespace ilemu::execution::native_a32 {
@@ -40,6 +44,7 @@ struct RunnerStartupControl {
 };
 
 class RunnerReaper;
+enum class RunnerPlacement;
 
 class RunnerClient {
 public:
@@ -120,8 +125,13 @@ public:
 
     struct AsyncChannel {
         unsigned index {}, mach_slot {};
+        unsigned slow_replies {};
+#if defined(__ANDROID__)
+        cpu_set_t placement {};
+        unsigned placement_uses {};
+#endif
         pid_t tid {};
-        bool leased {}, direct {};
+        bool leased {}, direct {}, host_background {};
         std::mutex publication;
         std::uint32_t generation {};
         bool cancelled {};
@@ -129,7 +139,7 @@ public:
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty {};
     };
     bool supports_async_channels() const noexcept { return async_supported_; }
-    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false);
+    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false, bool background = false);
     void release_channel(AsyncChannel&) noexcept;
     void interrupt_channel(AsyncChannel&) noexcept;
     bool channel_running(const AsyncChannel&) const noexcept;
@@ -140,7 +150,8 @@ public:
             command(ILEMU_A32_QUIESCE, {}, {}, {});
     }
     RunOutcome run_async(AsyncChannel&, const CpuThreadState&, std::uint32_t timeout,
-        bool background, const IlemuKernelView* view, Repair* repair = nullptr);
+        bool background, const IlemuKernelView* view, Repair* repair = nullptr,
+        std::chrono::steady_clock::time_point sampled_at = {});
 
     explicit RunnerClient(const std::filesystem::path&,
         const std::atomic_bool* start_cancelled = nullptr,
@@ -165,6 +176,10 @@ public:
         return map_data_supported_ && supports_run_repair();
     }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
+    [[nodiscard]] bool supports_tracked_read_repair() const noexcept
+    {
+        return tracked_read_repair_ && tracked_write_guards_ && supports_run_repair();
+    }
     [[nodiscard]] bool supports_private_write_repair() const noexcept
     {
         return private_write_repair_supported_ && supports_run_repair() && inline_batch_limit_ != 0;
@@ -223,6 +238,7 @@ public:
     std::optional<std::uint32_t> find_anywhere_range(
         std::uint32_t base, std::uint32_t size, std::uint32_t limit);
     void push(std::uint32_t base, const NativePageBytes&);
+    void push_range(std::uint32_t base, std::span<const std::byte> bytes);
     NativePageBytes pull(std::uint32_t base);
     PulledPage pull_and_protect(std::uint32_t base, unsigned permissions);
     // Return the first matched error after draining the batch. Commit every
@@ -295,7 +311,6 @@ private:
     std::shared_ptr<RunExchange> exchange_;
     bool exchange_active_ = false;
     bool reply_futex_ = false;
-    bool last_reply_parked_ = false;
     bool stream_run_reply_supported_ = false;
     bool stream_push_reply_supported_ = false;
     int channel_ = -1;
@@ -306,6 +321,7 @@ private:
     bool immutable_supported_ = false;
     bool map_data_supported_ = false;
     bool private_write_repair_supported_ = false;
+    bool tracked_read_repair_ = false;
     bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
@@ -327,7 +343,11 @@ private:
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
-    std::optional<bool> last_background_placement_;
+#if defined(__ANDROID__)
+    std::optional<RunnerPlacement> last_placement_;
+    RunnerPlacement placement_target_ {};
+    unsigned placement_retry_ {};
+#endif
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     std::uint8_t svc_copyout_opcode_ = 0;

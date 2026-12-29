@@ -12,6 +12,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace ilemu {
 
@@ -232,7 +233,9 @@ private:
 
         [[nodiscard]] bool may_have_external_writers() const
         {
-            return shared_writable || backing->reflects_file_writes();
+            // Only a still-attached file cache page can receive reflected
+            // writes. Imported aliases and purgable pages are shared_writable.
+            return shared_writable || (file_cached && backing->reflects_file_writes());
         }
     };
     using PageMap = std::map<std::uint64_t, Page>;
@@ -298,13 +301,22 @@ private:
 
         // Cache exact resident tree nodes. The mapping lock owns both the
         // iterator lifetime and the cache, including across vfork facades.
-        mutable std::array<std::array<RecentPage, 2>, 4096> recent_pages {};
+        using RecentSet = std::array<RecentPage, 2>;
+        static constexpr std::size_t max_recent_sets = 32768;
+        mutable std::vector<RecentSet> recent_pages { 4096 };
         [[nodiscard]] auto& recent_set(std::uint64_t base) const
         {
             const auto page = base / page_size;
             return recent_pages[(page ^ (page >> 12)) & (recent_pages.size() - 1)];
         }
-        [[nodiscard]] const RecentPage& recent_page(std::uint64_t base) const;
+        [[nodiscard]] const RecentPage& recent_page(std::uint64_t base) const
+        {
+            auto& ways = recent_set(base);
+            if (ways[0].base != base && ways[1].base == base)
+                std::swap(ways[0], ways[1]);
+            return ways[0];
+        }
+        void grow_page_cache() const;
         void remember_page(RecentPage entry) const;
 
         // Accessed under the map lease shared by all vfork facades. Advance
@@ -386,7 +398,15 @@ private:
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr,
-        bool* anonymous_hole = nullptr) const;
+        bool* anonymous_hole = nullptr) const
+    {
+        if (&resident_pages == &mappings_->pages) {
+            const auto& hit = mappings_->recent_page(base);
+            if (hit.base == base)
+                return &hit.iterator->second;
+        }
+        return resolve_uncached_page_locked(base, resident_pages, faulted, anonymous_hole);
+    }
     [[nodiscard]] Page* resolve_uncached_page_locked(
         std::uint64_t base, PageMap& pages, bool* faulted,
         bool* anonymous_hole) const;
@@ -413,7 +433,14 @@ private:
             return read_shared_page_locked(*page, offset, data, verified);
         if (verified && !page->backing->verified_code(offset, data.size()))
             return false;
-        std::memcpy(data.data(), page->backing->bytes.data() + offset, data.size());
+        const auto* source = page->backing->bytes.data() + offset;
+        // Keep common unaligned guest loads inline even for dynamic spans.
+        if (data.size() == 8)
+            std::memcpy(data.data(), source, 8);
+        else if (data.size() == 4)
+            std::memcpy(data.data(), source, 4);
+        else
+            std::memcpy(data.data(), source, data.size());
         return true;
     }
     [[nodiscard]] static bool read_shared_page_locked(const Page& page,

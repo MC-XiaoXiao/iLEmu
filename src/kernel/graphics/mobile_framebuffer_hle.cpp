@@ -78,10 +78,8 @@ MobileFramebufferHle::MobileFramebufferHle(UserlandHleRegistry& registry,
     , host_graphics_ { shared_gles_renderer() }
 {
     reset_composition_targets();
-    const auto add = [&](std::string symbol,
-                         UserlandHleRegistry::Handler handler) {
-        registry.register_function(std::string { framebuffer_image },
-            std::move(symbol),
+    const auto add = [&](std::string_view symbol, auto handler) {
+        registry.register_function(framebuffer_image, symbol,
             [this, handler = std::move(handler)](UserlandHleCall& call) {
                 const auto entry_symbol = call.symbol();
                 if (entry_symbol.starts_with("_IOMobileFramebufferSwap") ||
@@ -115,7 +113,7 @@ MobileFramebufferHle::MobileFramebufferHle(UserlandHleRegistry& registry,
         call.resume_original_persistently();
     };
     add("_IOMobileFramebufferGetNotifyMessageCount", observe_callback);
-    registry.register_function(std::string { framebuffer_image },
+    registry.register_function(framebuffer_image,
         "_IOMobileFramebufferVsyncNotifyFunc", observe_callback,
         UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals);
     // GetLayerDefaultSurface intentionally remains firmware code. It calls
@@ -378,12 +376,17 @@ bool MobileFramebufferHle::application_surface_allowed(
 
 void MobileFramebufferHle::reset_composition_targets()
 {
-    const auto owner = allocate_gles_renderer_owner();
-    auto lifetime = std::make_shared<GlesRendererOwner>(host_graphics_, owner);
     composition_surfaces_.clear();
     composition_surface_index_ = 0;
-    composition_owner_ = owner;
-    composition_lifetime_ = std::move(lifetime);
+    composition_owner_ = allocate_gles_renderer_owner();
+    composition_lifetime_.reset();
+}
+
+bool MobileFramebufferHle::activate_composition_owner()
+{
+    if (!composition_lifetime_)
+        composition_lifetime_ = std::make_shared<GlesRendererOwner>(host_graphics_, composition_owner_);
+    return composition_lifetime_->activate();
 }
 
 bool MobileFramebufferHle::ensure_scanout_surface()
@@ -397,7 +400,7 @@ bool MobileFramebufferHle::ensure_scanout_surface()
             return true;
         }
     }
-    if (!composition_lifetime_->activate())
+    if (!activate_composition_owner())
         return false;
     const auto pixels =
         static_cast<std::size_t>(display_->width()) * display_->height();
@@ -421,7 +424,7 @@ bool MobileFramebufferHle::ensure_scanout_surface()
 
 std::shared_ptr<HostSurface> MobileFramebufferHle::acquire_composition_surface()
 {
-    if (!composition_lifetime_->activate())
+    if (!activate_composition_owner())
         return { };
     constexpr std::size_t composition_ring_size = 8;
     const auto descriptor =

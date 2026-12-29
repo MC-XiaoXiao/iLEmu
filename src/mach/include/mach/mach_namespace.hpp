@@ -150,30 +150,35 @@ private:
     struct Space {
         TaskId task { };
         std::uint64_t generation { 1 };
-        // The public generation tracks topology only. Cached values also
-        // depend on reference counts, including coalesced send rights.
-        std::uint64_t value_generation { 1 };
-        void note_topology_change()
-        {
-            ++generation;
-            ++value_generation;
-        }
+        void note_topology_change() { ++generation; }
+        MachName next_name { first_dynamic_name };
+        using Entries = std::unordered_map<MachName, NameEntry>;
+        Entries entries;
+        // Node addresses survive rehash and in-place rights/uref changes.
+        // Only erase_entry retires a published node. Never cache misses.
         struct LookupCacheSlot {
-            std::uint64_t generation {};
             MachName name {};
-            NameEntry entry {};
+            const NameEntry* entry {};
         };
         mutable std::array<LookupCacheSlot, 64> lookup_cache {};
-        MachName next_name { first_dynamic_name };
-        std::unordered_map<MachName, NameEntry> entries;
+        LookupCacheSlot& slot_for(MachName name) const
+        {
+            return lookup_cache[((name >> 8U) ^ name) & (lookup_cache.size() - 1)];
+        }
+        void erase_entry(Entries::iterator entry);
         // Most ipc objects have one name in a task, but aliases are legal. Keep
         // the names sorted so name_for/copyout preserve the same lowest-name
         // result as namespace enumeration without scanning the name table.
         // Union of alias rights, maintained at namespace mutations, avoids
         // re-reading every ipc_entry for blocked receive capability checks.
         std::unordered_map<MachObject, ObjectNames> names_by_object;
+        // Direct receives check ownership, then translate the same object.
+        mutable MachObject last_object {};
+        mutable const ObjectNames* last_names {};
+        const ObjectNames* find_object(MachObject object) const;
     };
 
+    const NameEntry* find_entry(TaskId task, MachName name) const;
     void index_name(Space& space, MachName name, const NameEntry& entry);
     void unindex_name(Space& space, MachObject object, MachName name);
     void refresh_indexed_rights(Space& space, MachObject object);

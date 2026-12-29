@@ -169,8 +169,7 @@ std::optional<RecordLockConflict> AdvisoryFileLockRegistry::record_conflict(
         if (candidate.owner != owner &&
             ranges_overlap(candidate, request) &&
             locks_conflict(candidate.kind, request.kind)) {
-            return RecordLockConflict { candidate.kind, candidate.start,
-                candidate.end, candidate.owner.reported_pid() };
+            return RecordLockConflict { candidate, candidate.owner.reported_pid() };
         }
     }
     return std::nullopt;
@@ -205,15 +204,14 @@ bool AdvisoryFileLockRegistry::try_set_record_lock(
             request.kind == AdvisoryLockKind::Shared;
         if (candidate.start < request.start) {
             replacement.push_back(OwnedRecordLock {
-                candidate.kind, candidate.start, request.start, owner });
+                { candidate.kind, candidate.start, request.start }, owner });
         }
         if (request.end && (!candidate.end || *request.end < *candidate.end)) {
             replacement.push_back(OwnedRecordLock {
-                candidate.kind, *request.end, candidate.end, owner });
+                { candidate.kind, *request.end, candidate.end }, owner });
         }
     }
-    replacement.push_back(OwnedRecordLock {
-        request.kind, request.start, request.end, owner });
+    replacement.push_back(OwnedRecordLock { request, owner });
     file = std::move(replacement);
     // A partial conversion to shared can admit another reader.
     if (downgraded && notify_)
@@ -241,11 +239,11 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
         released = true;
         if (candidate.start < range.start) {
             replacement.push_back(OwnedRecordLock {
-                candidate.kind, candidate.start, range.start, owner });
+                { candidate.kind, candidate.start, range.start }, owner });
         }
         if (range.end && (!candidate.end || *range.end < *candidate.end)) {
             replacement.push_back(OwnedRecordLock {
-                candidate.kind, *range.end, candidate.end, owner });
+                { candidate.kind, *range.end, candidate.end }, owner });
         }
     }
     if (replacement.empty()) {

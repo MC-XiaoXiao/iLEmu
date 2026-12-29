@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/address_space.hpp"
+#include "executable_identity_cache.hpp"
+#include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace ilemu {
@@ -12,8 +15,12 @@ std::optional<std::uint32_t> AddressSpace::ImmutableExecutablePage::read32(
         return std::nullopt;
     const auto offset = address - base;
     std::uint32_t value = 0;
-    for (unsigned byte = 0; byte < sizeof(value); ++byte)
-        value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+    } else {
+        for (unsigned byte = 0; byte < sizeof(value); ++byte)
+            value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    }
     if (memory.executable_content_generation() != generation)
         return std::nullopt;
     return value;
@@ -25,10 +32,7 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
 {
     // This identity covers the whole resident page. The same mapping/content
     // stamp that protects instruction reads also revokes its RX/COW eligibility.
-    if (instruction_overlay || size == 0 || size > page_size || address < base ||
-        address - base > page_size - size ||
-        memory.executable_content_generation() != generation ||
-        backing->shared_write_tracking_enabled())
+    if (!covers_identity(memory, address, size))
         return std::nullopt;
     if (!identity) {
         try {
@@ -49,13 +53,13 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
 }
 
 std::optional<AddressSpace::ImmutableExecutablePage>
-AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
+AddressSpace::pin_immutable_executable_page(std::uint32_t address, bool with_identity) const
 {
     const auto base = address & ~(page_size - 1U);
     auto lock = metadata_lock();
-    if (!range_accessible_locked(base, page_size,
-            MemoryPermission::Read | MemoryPermission::Execute) ||
-        range_accessible_locked(base, page_size, MemoryPermission::Write))
+    const auto flags = page_permission_locked(base / page_size);
+    if (!has_read_only_execute_permission(flags) ||
+        !(flags & static_cast<unsigned>(MemoryPermission::Read)))
         return std::nullopt;
     const auto* page = find_page_locked(base);
     if (!page || !page->backing || page->shared_writable ||
@@ -68,14 +72,24 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
             std::span<const std::byte> { *page->instructions }, base,
             executable_content_generation(), {} };
     }
-    const auto* mapping = find_file_mapping_locked(base);
-    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
-        !page->file_cached || !page->backing->has_immutable_bytes())
+    if (!page->file_cached || !page->backing->has_immutable_bytes())
         return std::nullopt;
+    const auto entry = file_mapping_at_or_after_locked(base);
+    if (entry == file_mappings_.end() || entry->first > base ||
+        entry->second.mode != PageMappingMode::CopyOnWrite)
+        return std::nullopt;
+    const auto& mapping = entry->second;
+    std::optional<ExecutableBackingIdentity> identity;
+    // The RX, resident and COW checks above are also the single-page
+    // identity checks. Resolve the optional digest in the same transaction.
+    if (with_identity && mapping.backing && !mapping.transform && !atlas_pages_.contains(base)) {
+        identity = ExecutableIdentityCache::current().get(mapping.backing->content_identity,
+            base, mapping.end, mapping.file_offset + (base - entry->first));
+    }
     // Borrowed snapshot bytes have no writable storage. Shared imports reject
     // them and private writes detach; ordinary vnode pages remain checked.
     return ImmutableExecutablePage { page->backing, {}, page->backing->bytes(),
-        base, executable_content_generation(), {} };
+        base, executable_content_generation(), std::move(identity) };
 }
 
 std::optional<AddressSpace::InstructionPageView>
@@ -85,9 +99,11 @@ AddressSpace::instruction_page_view(std::uint32_t address)
         throw std::logic_error(
             "instruction backing requires an address-space lease");
     const auto base = address & ~(page_size - 1U);
-    if (!range_accessible_locked(base, page_size, MemoryPermission::Execute) ||
-        (vm_translation_locked(base / page_size) &
-            static_cast<std::uint8_t>(MemoryPermission::Execute)) == 0U)
+    constexpr auto execute = static_cast<unsigned>(MemoryPermission::Execute);
+    constexpr auto required = mapped_page_flag | execute;
+    const auto index = base / page_size;
+    if ((page_permission_locked(index) & required) != required ||
+        !(vm_translation_locked(index) & execute))
         return std::nullopt;
     auto* page = find_page_locked(base);
     if (!page || !page->backing)

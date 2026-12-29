@@ -24,15 +24,15 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
-#include <tsl/robin_map.h>
-
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
+#include "foundation/cpu.hpp"
 
 namespace Dynarmic::A32 {
 class NativeCodeSlab;
@@ -114,6 +114,18 @@ struct JitArtifactKey {
 };
 
 struct JitArtifactKeyHash {
+    // guest_pc and thumb are redundant projections of the full descriptor.
+    // Keep the page/model portion reusable across translations on one page.
+    [[nodiscard]] static std::size_t prefix(const JitArtifactKey& key) noexcept;
+    [[nodiscard]] static std::size_t with_location(
+        std::size_t prefix_hash, std::uint64_t descriptor) noexcept
+    {
+        auto hash = (descriptor ^ prefix_hash) * 0x9e3779b97f4a7c15ULL;
+        hash ^= hash >> 32U;
+        hash *= 0xd6e8feb86659fd93ULL;
+        return static_cast<std::size_t>(hash ^ (hash >> 32U));
+    }
+
     [[nodiscard]] std::size_t operator()(
         const JitArtifactKey& key) const noexcept;
 };
@@ -554,22 +566,37 @@ private:
         std::uint64_t translation_nanoseconds { };
         bool boot_working_set { };
     };
-    class ResidentKey;
     struct ArtifactRecord {
         std::shared_ptr<const BlockArtifact> artifact;
-        std::size_t resident_bytes { };
-        std::list<ResidentKey>::iterator lru_position;
-        bool loaded_from_disk { };
+        // The payload and startup provenance are immutable while published.
+        // Cross-lock flags use atomic_ref until shard-exclusive relocation.
+        alignas(std::atomic_ref<bool>::required_alignment) mutable bool loaded_from_disk { };
         bool startup_prefetched { };
         bool startup_prefetch_used { };
+        bool boot_working_set { };
+        alignas(std::atomic_ref<bool>::required_alignment) mutable bool retention_checked { };
+        alignas(std::atomic_ref<bool>::required_alignment) mutable bool recently_used { };
+        std::size_t resident_bytes { };
         std::uint64_t benefit_generation { };
         std::uint64_t benefit_hits { };
-        bool boot_working_set { };
-        bool retention_checked { };
 
+        [[nodiscard]] bool disk_import_pending() const noexcept
+        {
+            return std::atomic_ref { loaded_from_disk }.load(std::memory_order_acquire);
+        }
+        void finish_disk_import() noexcept
+        {
+            std::atomic_ref { loaded_from_disk }.store(false, std::memory_order_release);
+        }
         [[nodiscard]] bool retention_ready() const noexcept
         {
-            return retention_checked && (boot_working_set || artifact->data.native_only());
+            // Only a promoted portable record or a checked native-only
+            // record can have this bit set. Readers never inspect LRU state.
+            return std::atomic_ref { retention_checked }.load(std::memory_order_acquire);
+        }
+        void set_retention_ready(bool ready) noexcept
+        {
+            std::atomic_ref { retention_checked }.store(ready, std::memory_order_release);
         }
     };
     struct PendingWriteback {
@@ -678,8 +705,123 @@ private:
             return left == *right;
         }
     };
-    using ArtifactMap = tsl::robin_map<ResidentKey,
-        ArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
+    // Writers hold mutex_ for the global byte budget, partitioned LRU and
+    // catalog. They additionally lock one shard for slot/index mutations.
+    // Readers take just that shard, never follow LRU links, and drop it
+    // before entering any slow path that can acquire mutex_.
+    class ArtifactMap {
+        using Index = std::uint32_t;
+        static constexpr Index none = UINT32_MAX;
+        static constexpr Index shard_count = 64;
+        // Keep the record, full hash and LRU links in one cache line.
+        struct alignas(64) Entry {
+            std::size_t hash;
+            ArtifactRecord second;
+            // Recency links encode both shard and slot. Free slots reuse newer.
+            Index older = none;
+            Index newer = none;
+
+            [[nodiscard]] ResidentKey key() const noexcept
+            {
+                return { &second.artifact->key, hash };
+            }
+        };
+        static_assert(sizeof(std::size_t) != 8 || sizeof(Entry) == 64);
+        struct Bucket {
+            // Borrow the immutable key so a hit can load it and the slot
+            // in parallel. Only the slot owns the artifact.
+            const JitArtifactKey* key {};
+            // The low bits select the home bucket. The remaining bits
+            // filter collisions without loading a resident slot.
+            Index tag {};
+            Index id = none;
+        };
+    public:
+        struct alignas(64) Shard {
+            std::shared_mutex mutex;
+            std::atomic<std::uint64_t> hits {}, misses {};
+            std::vector<Entry> slots;
+            std::vector<Bucket> buckets;
+            Index free = none;
+            [[nodiscard]] static Index tag(std::size_t hash) noexcept
+            {
+                return static_cast<Index>(hash / shard_count);
+            }
+            void insert_index(Index id) noexcept;
+            void erase_index(std::size_t hash, Index id) noexcept;
+            [[nodiscard]] Entry* find(const ResidentKey& key) noexcept
+            {
+                const auto wanted = tag(key.hash());
+                const auto mask = buckets.size() - 1U;
+                for (auto i = wanted & mask;; i = (i + 1U) & mask) {
+                    const auto bucket = buckets[i];
+                    if (bucket.id == none)
+                        return nullptr;
+                    if (bucket.tag != wanted)
+                        continue;
+                    auto& slot = slots[bucket.id];
+                    const ResidentKey candidate { bucket.key, slot.hash };
+                    if (JitArtifactKeyPointerEqual {}(candidate, key))
+                        return &slot;
+                }
+            }
+        };
+        std::array<Shard, shard_count> shards;
+        [[nodiscard]] Shard& shard(const ResidentKey& key) noexcept
+        {
+            return shards[key.hash() % shard_count];
+        }
+    private:
+        Index oldest_ = none;
+        Index newest_ = none;
+        Index first_boot_ = none;
+        std::size_t size_ {};
+
+        [[nodiscard]] Index index(const Entry* entry) const noexcept
+        {
+            const auto stripe = static_cast<Index>(entry->hash % shard_count);
+            return static_cast<Index>(entry - shards[stripe].slots.data()) * shard_count + stripe;
+        }
+        [[nodiscard]] Entry& slot(Index id) noexcept
+        {
+            return shards[id % shard_count].slots[id / shard_count];
+        }
+        void unlink(Entry* entry) noexcept;
+        void append(Entry* entry) noexcept;
+    public:
+        using iterator = Entry*;
+        ArtifactMap();
+        [[nodiscard]] static constexpr iterator end() noexcept { return nullptr; }
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
+        [[nodiscard]] bool empty() const noexcept { return !size_; }
+        [[nodiscard]] iterator front() noexcept
+        {
+            return oldest_ == none ? nullptr : &slot(oldest_);
+        }
+        [[nodiscard]] iterator next(iterator entry) noexcept
+        {
+            return entry->newer == none ? nullptr : &slot(entry->newer);
+        }
+        [[nodiscard]] iterator find(const ResidentKey& key) noexcept
+        {
+            return shard(key).find(key);
+        }
+        [[nodiscard]] iterator find(const JitArtifactKey& key) noexcept
+        {
+            return find(ResidentKey { &key });
+        }
+        [[nodiscard]] iterator find(const JitArtifactKey* key) noexcept
+        {
+            return find(ResidentKey { key });
+        }
+        [[nodiscard]] bool contains(const ResidentKey& key) noexcept { return find(key); }
+        [[nodiscard]] bool contains(const JitArtifactKey* key) noexcept { return find(key); }
+        iterator insert_absent(ResidentKey key, ArtifactRecord record);
+        void erase(iterator entry) noexcept;
+        void touch(iterator entry) noexcept;
+        bool rotate(iterator entry) noexcept;
+        void promote(iterator entry) noexcept;
+    };
     using DiskArtifactMap = std::unordered_map<JitArtifactKey,
         DiskArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using PendingWritebackMap =
@@ -693,9 +835,18 @@ private:
         Failed,
     };
 
-    [[nodiscard]] bool lru_entry_already_hot(const ArtifactRecord& record) const;
+    friend class JitCallbacks;
+    [[nodiscard]] JitArtifactLookup lookup_hashed(const JitArtifactKey& key,
+        std::size_t hash, JitArtifactRetention retention, bool allow_disk_payload,
+        const std::shared_ptr<JitArtifactLookupToken>& receipt, bool admit_native_pack) const;
+    enum class LookupFallback { Resident, Catalog, Native };
+    [[nodiscard]] JitArtifactLookup lookup_slow(const ResidentKey& resident_key,
+        JitArtifactRetention retention, bool allow_disk_payload,
+        const std::shared_ptr<JitArtifactLookupToken>& receipt, bool admit_native_pack,
+        LookupFallback fallback) const;
     void touch_locked(ArtifactMap::iterator iterator) const;
-    void erase_resident_locked(ArtifactMap::iterator iterator) const;
+    std::shared_ptr<const BlockArtifact> erase_resident_locked(
+        ArtifactMap::iterator iterator) const;
     void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
@@ -709,13 +860,15 @@ private:
         const ResidentKey& resident_key, JitArtifactRetention retention) const;
     void promote_resident_retention_locked(
         ArtifactMap::iterator iterator) const;
-    void evict_until_fit_locked(std::size_t required_bytes) const;
+    std::shared_ptr<const BlockArtifact> evict_until_fit_locked(
+        std::size_t required_bytes) const;
     // Callers hold mutex_ and have already ruled out a resident entry.
     ArtifactMap::iterator insert_absent_locked(
         std::shared_ptr<const BlockArtifact> artifact, std::size_t key_hash,
         std::size_t serialized_bytes,
         DiskArtifactMap::const_iterator disk, bool loaded_from_disk,
-        bool startup_prefetched, JitArtifactRetention retention) const;
+        bool startup_prefetched, JitArtifactRetention retention,
+        std::shared_ptr<const BlockArtifact>* deferred_release = nullptr) const;
     // Publication has established that writeback is enabled and the key is new.
     [[nodiscard]] bool enqueue_absent_writeback_locked(
         const std::shared_ptr<const BlockArtifact>& artifact,
@@ -754,13 +907,11 @@ private:
 
     mutable std::shared_mutex mutex_;
     // Pointer-keyed resident and pending metadata is anchored by the immutable
-    // artifact shared_ptr in each value. Their order lists borrow the same key.
+    // artifact shared_ptr in each value.
     mutable ArtifactMap artifacts_;
 #if defined(__ANDROID__)
     std::shared_ptr<JitNativeSessionPool> native_session_pool_;
 #endif
-    mutable std::list<ResidentKey> lru_;
-    mutable std::list<ResidentKey>::iterator boot_lru_begin_;
     mutable PendingWritebackMap pending_writebacks_;
     mutable std::list<const JitArtifactKey*> writeback_order_;
     mutable DiskReadFlightMap disk_read_flights_;
@@ -804,9 +955,13 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
-    mutable std::atomic<std::uint64_t> lookups_ { };
-    mutable std::atomic<std::uint64_t> memory_hits_ { };
-    mutable std::atomic<std::uint64_t> memory_published_lookups_ { };
+    // A negative hint lets a shard miss skip the catalog entirely. Writers
+    // publish presence before releasing mutex_ or evicting a queued key.
+    mutable std::atomic<bool> has_pending_writebacks_ {};
+    mutable std::atomic<bool> has_disk_records_ {};
+    mutable std::atomic<std::uint64_t> other_lookups_ { };
+    mutable std::atomic<std::uint64_t> other_memory_hits_ { };
+    mutable std::atomic<std::uint64_t> misses_ { };
     mutable std::atomic<std::uint64_t> native_pack_lookups_ { };
     mutable std::atomic<std::uint64_t> validation_successes_ { };
     mutable std::atomic<std::uint64_t> native_imported_ { };
@@ -852,6 +1007,8 @@ public:
         std::size_t cell) const;
     [[nodiscard]] Dynarmic::A32::NativeCodeSlab*
     native_code_slab() const noexcept;
+    // All demand and background JIT constructors bind through this gate.
+    [[nodiscard]] Dynarmic::A32::NativeCodeSlab* bind_native_code_slab();
     // Swap storage at a stopped execution boundary after all compiler
     // workers have finished and the old executors have detached.
     [[nodiscard]] std::shared_ptr<Dynarmic::A32::NativeCodeSlab>
@@ -862,8 +1019,9 @@ public:
     // slab owns the actual generation transition; this epoch lets each
     // executor retire its private artifact probes at its next safe boundary.
     [[nodiscard]] std::uint64_t request_cache_clear();
-    [[nodiscard]] std::uint64_t request_cache_range(
-        std::uint32_t address, std::size_t length);
+    // Ordered, coalesced ranges. Returns the number of cache requests issued.
+    [[nodiscard]] std::size_t request_cache_ranges(
+        std::span<const Cpu::CacheInvalidationRange> ranges);
     [[nodiscard]] std::uint64_t cache_invalidation_epoch() const noexcept
     {
         return cache_invalidation_epoch_.load(std::memory_order_acquire);
@@ -904,6 +1062,7 @@ private:
     std::atomic<std::uint64_t> cache_clear_epoch_ { };
     std::atomic<std::uint64_t> observed_slab_generation_ { };
     mutable std::mutex invalidation_mutex_;
+    bool slab_ever_bound_ { };
     std::vector<std::unique_ptr<LinkCell>> link_cells_;
 };
 

@@ -426,10 +426,9 @@ bool CompatibilityKernel::mach_receive_poll_required_locked(
 bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
     Cpu& cpu, bool waking_blocked_receiver)
 {
-    const auto pending = pending_mach_receives_.find(cpu.processor_id());
-    if (pending == pending_mach_receives_.end() ||
-        !mach_receive_poll_required_locked(
-            pending->second, shared_state_->clock.now())) {
+    const auto* pending = pending_mach_receives_.lookup(cpu.processor_id());
+    if (!pending || !mach_receive_poll_required_locked(
+            *pending, pending->deadline ? shared_state_->clock.now() : 0)) {
         return false;
     }
 
@@ -460,12 +459,16 @@ void CompatibilityKernel::PendingMachReceives::insert_or_assign(
             by_object_.erase({ previous, slot });
         it->second = receive;
     }
+    if (slot < slots_.size())
+        slots_[slot] = &it->second;
 }
 
 void CompatibilityKernel::PendingMachReceives::erase(Receives::iterator it)
 {
     if (it == receives_.end())
         return;
+    if (it->first < slots_.size())
+        slots_[it->first] = nullptr;
     by_object_.erase({ *it->second.receive_object, it->first });
     receives_.erase(it);
     kernel_.note_timer_deadline_transition(false);
@@ -475,6 +478,8 @@ std::optional<std::size_t>
 CompatibilityKernel::preferred_pending_mach_receiver_locked(
     std::uint32_t queued_port, bool include_completed)
 {
+    if (pending_mach_receives_.empty())
+        return std::nullopt;
     struct Candidate {
         std::uint64_t port_queue_sequence { };
         std::uint64_t receiver_sequence { };
@@ -587,9 +592,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         return outcome;
     }
     auto queued_port = delivery ? delivery->destination : *receive.receive_object;
-    auto queue = shared_state_->mach_queues.end();
+    std::list<KernelSharedState::MachMessage>* queue = nullptr;
     bool has_visible_message = false;
-    std::optional<std::uint32_t> selected_port_set;
     const auto select_queue = [&](std::uint32_t candidate_port) {
         const auto candidate = shared_state_->mach_queues.find(candidate_port);
         if (candidate == shared_state_->mach_queues.end() ||
@@ -597,19 +601,15 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             return false;
         }
         has_visible_message = true;
-        // A sole direct waiter has already passed the ownership and ticket
-        // checks above. Competing waiters still require compound FIFO order.
-        if (!pending_mach_receives_.empty() &&
-            !(queued_receiver && !receive.receive_is_port_set &&
-                candidate_port == receive.receive_object && pending_mach_receives_.size() == 1U)) {
-            const auto receiver =
-                preferred_pending_mach_receiver_locked(candidate_port, false);
-            if (queued_receiver ? (!receiver || *receiver != receive.processor)
-                                : receiver.has_value())
+        // A sole queued receiver has already passed the ownership and
+        // ticket checks. Only competing waiters require compound FIFO order.
+        if (pending_mach_receives_.size() > (queued_receiver ? 1U : 0U)) {
+            const auto receiver = preferred_pending_mach_receiver_locked(candidate_port, false);
+            if (receiver && (!queued_receiver || *receiver != receive.processor))
                 return false;
         }
         queued_port = candidate_port;
-        queue = candidate;
+        queue = &candidate->second;
         return true;
     };
 
@@ -618,15 +618,17 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         if (const auto port_set =
                 shared_state_->mach_port_set_preposts.find(port_set_object);
             port_set != shared_state_->mach_port_set_preposts.end()) {
-            for (const auto member : port_set->second) {
-                if (select_queue(member)) {
-                    selected_port_set = port_set_object;
-                    break;
-                }
+            auto& posts = port_set->second;
+            const auto member = std::find_if(posts.begin(), posts.end(), select_queue);
+            if (member != posts.end() && posts.size() > 1U) {
+                // Preserve FIFO rotation even when MACH_RCV_LARGE leaves
+                // the message queued. Selection already found the member.
+                std::rotate(member, member + 1, posts.end());
+                shared_state_->mach_queue_generation.note_enqueue(port_set_object);
             }
         }
     }
-    if (!delivery && (queue == shared_state_->mach_queues.end() || queue->second.empty())) {
+    if (!delivery && !queue) {
         if (receive.deadline &&
             shared_state_->clock.now() >= *receive.deadline) {
             outcome.status = darwin::mach_message::receive_timed_out;
@@ -646,34 +648,15 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
 
     if (!delivery && receive.wait_queue_sequence)
         shared_state_->mach_receive_waiters.retire(receive.wait_queue_sequence);
-    auto& pending_message = delivery ? *delivery->message : queue->second.front();
+    auto& pending_message = delivery ? *delivery->message : queue->front();
     const auto remove_selected = [&] {
         if (delivery)
             delivery->message.reset();
         else {
-            shared_state_->mach_queues.at(queued_port).pop_front();
+            queue->pop_front();
             shared_state_->note_mach_message_dequeued_locked(queued_port);
         }
     };
-    if (selected_port_set) {
-        // XNU's prepost linkage is a FIFO. Keep the selected member at the
-        // tail while the message is being copied out so the next receive on
-        // this set starts at the following ready source.
-        const auto preposts =
-            shared_state_->mach_port_set_preposts.find(*selected_port_set);
-        if (preposts != shared_state_->mach_port_set_preposts.end() &&
-            preposts->second.size() > 1U) {
-            const auto member = std::find(preposts->second.begin(),
-                preposts->second.end(), queued_port);
-            if (member != preposts->second.end()) {
-                const auto selected_member = *member;
-                preposts->second.erase(member);
-                preposts->second.push_back(selected_member);
-                // MACH_RCV_LARGE can leave the selected message queued.
-                shared_state_->mach_queue_generation.note_enqueue(*selected_port_set);
-            }
-        }
-    }
     const auto sequence_number = delivery ? delivery->sequence_number :
         shared_state_->mach_port_objects.sequence_number(queued_port)
             .value_or(0);

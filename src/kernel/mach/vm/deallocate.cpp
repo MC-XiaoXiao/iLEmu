@@ -11,11 +11,13 @@
 namespace ilemu {
 namespace {
 bool unmap_guest_memory(
-    AddressSpace& memory, Cpu& cpu, std::uint32_t address, std::uint32_t size)
+    AddressSpace& memory, Cpu& cpu, std::uint32_t address, std::uint32_t size,
+    bool thread_only)
 {
+    const bool had_executable_pages = memory.has_executable_pages(address, size);
     if (!memory.unmap(address, size))
         return false;
-    if (size == 0U)
+    if (size == 0U || (thread_only && !had_executable_pages))
         return true;
 
     constexpr auto page_mask =
@@ -34,16 +36,16 @@ bool unmap_guest_memory(
 } // namespace
 
 bool CompatibilityKernel::unmap_memory(
-    Cpu& cpu, std::uint32_t address, std::uint32_t size)
+    Cpu& cpu, std::uint32_t address, std::uint32_t size, bool thread_only)
 {
-    return unmap_guest_memory(memory_, cpu, address, size);
+    return unmap_guest_memory(memory_, cpu, address, size, thread_only);
 }
 
 namespace vm_mig {
 using namespace mach_support;
 
 std::uint32_t Deallocation::execute(AddressSpace& memory, Cpu& cpu,
-    std::uint64_t address, std::uint64_t size, bool wide)
+    std::uint64_t address, std::uint64_t size, bool wide, bool thread_only)
 {
     // vm_user.c checks addition in the endpoint's type, then vm_map_remove
     // clamps the rounded range to the target map. Holes are not errors.
@@ -61,13 +63,14 @@ std::uint32_t Deallocation::execute(AddressSpace& memory, Cpu& cpu,
     // UINT32_MAX rounds to the entire ARM32 map when first is zero.
     const auto span = static_cast<std::uint32_t>(
         std::min(end - first, std::uint64_t { UINT32_MAX }));
-    return unmap_guest_memory(memory, cpu, static_cast<std::uint32_t>(first), span)
+    return unmap_guest_memory(memory, cpu, static_cast<std::uint32_t>(first), span,
+        thread_only)
         ? darwin::mach::success : darwin::mach::invalid_argument;
 }
 
 std::uint32_t Deallocation::evaluate_locked(AddressSpace& memory, Cpu& cpu,
     const KernelSharedState& state, std::uint32_t caller,
-    std::uint32_t object, std::span<const std::byte> bytes)
+    std::uint32_t object, std::span<const std::byte> bytes, bool thread_only)
 {
     const auto width = mach_vm_support::MachVmWireFormat::for_interface(
         read_little_word(bytes, 20U) == 4801U, state.darwin_version)
@@ -83,7 +86,7 @@ std::uint32_t Deallocation::evaluate_locked(AddressSpace& memory, Cpu& cpu,
             ? std::uint64_t { read_little_word(bytes, offset + 4U) } << 32U : 0U);
     };
     return execute(memory, cpu, read_address(32U),
-        read_address(32U + width), width == 8U);
+        read_address(32U + width), width == 8U, thread_only);
 }
 
 std::optional<std::uint32_t> Deallocation::dispatch_locked(AddressSpace& memory,
@@ -99,7 +102,8 @@ std::optional<std::uint32_t> Deallocation::dispatch_locked(AddressSpace& memory,
 std::optional<std::uint32_t> Deallocation::try_synchronous_locked(AddressSpace& memory,
     Cpu& cpu, KernelSharedState& state, const ProcessContext& process,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
+    std::uint32_t reply_name, std::uint32_t receive_address,
+    std::uint32_t identifier, bool thread_only)
 {
     const auto width = mach_vm_support::MachVmWireFormat::for_interface(
         identifier == 4801U, state.darwin_version)
@@ -120,7 +124,8 @@ std::optional<std::uint32_t> Deallocation::try_synchronous_locked(AddressSpace& 
     // Deallocation can remove the reply buffer itself. Once it executes,
     // return copyout's error without dispatching the operation a second time.
     const auto result = evaluate_locked(
-        memory, cpu, state, process.pid, destination->task_object, bytes);
+        memory, cpu, state, process.pid, destination->task_object, bytes,
+        thread_only);
     state.mach_port_objects.make_send_once(destination->reply_object);
     return mach_ipc::copyout_kernel_reply_locked<3>(memory, state, receive_address,
         reply_name, destination->reply_object, identifier, std::array { 0U, 1U, result });

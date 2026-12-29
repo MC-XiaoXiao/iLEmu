@@ -77,7 +77,9 @@ namespace {
         const auto bytes = std::as_bytes(std::span { path.c_str(), path.size() + 1U });
         if (lane && (!memory.private_anonymous_range(static_cast<std::uint32_t>(*buffer),
                          static_cast<std::uint32_t>(bytes.size())) ||
-                !memory.accessible(static_cast<std::uint32_t>(*buffer), bytes.size(), MemoryPermission::Write)))
+                !memory.accessible(static_cast<std::uint32_t>(*buffer), bytes.size(), MemoryPermission::Write) ||
+                memory.has_executable_pages(static_cast<std::uint32_t>(*buffer),
+                    static_cast<std::uint32_t>(bytes.size()))))
             return darwin::error::bad_address;
         return memory.copy_in(static_cast<std::uint32_t>(*buffer), bytes)
             ? 0U : darwin::error::bad_address;

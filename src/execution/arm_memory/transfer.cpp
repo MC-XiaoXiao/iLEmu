@@ -77,10 +77,14 @@ std::optional<Completion> try_direct_load(CpuThreadState& state,
         return {};
     const auto size = transfer.control & 7U;
     if (!memory.read || (transfer.control & (load_bit | dual_bit)) != load_bit ||
-        (size != 1 && size != 2 && size != 4) || (transfer.address & (size - 1U)) != 0 ||
+        (size != 1 && size != 2 && size != 4) ||
         ((transfer.control >> 8U) & 15U) == 15U)
         return {};
-    // Only naturally aligned, single-page loads use the current lease.
+    // A misaligned load must satisfy the adapter's policy and fit in this
+    // translation. Checked access handles second-page permissions and faults.
+    if ((transfer.address & (size - 1U)) != 0 &&
+        (!memory.permits_unaligned || (transfer.address & 4095U) > 4096U - size))
+        return {};
     // The table stores host-page minus guest-page, not a C++ array base.
     const auto* bias = memory.read[transfer.address >> 12U];
     if (!bias)

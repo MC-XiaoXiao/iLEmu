@@ -130,11 +130,21 @@ ExecutionMemory::acquire_code_lease(std::uint32_t pc, bool thumb)
     if (impl_->active_)
         throw std::logic_error("execution memory already leased");
     const auto base = execution_page_base(pc);
-    if (!impl_->views_.contains(base) &&
-        impl_->views_.size() == impl_->maximum_views_)
-        impl_->views_.clear();
-    auto& view = impl_->views_.try_emplace(base).first->second;
-    return std::make_unique<Impl::Lease>(*impl_, view, pc, thumb);
+    auto& recent = impl_->recent_view_;
+    if (!recent || recent->first != base) {
+        auto& views = impl_->views_;
+        auto view = views.lower_bound(base);
+        if (view == views.end() || view->first != base) {
+            if (views.size() == impl_->maximum_views_) {
+                recent = nullptr;
+                views.clear();
+                view = views.end();
+            }
+            view = views.try_emplace(view, base);
+        }
+        recent = &*view;
+    }
+    return std::make_unique<Impl::Lease>(*impl_, recent->second, pc, thumb);
 }
 std::optional<execution::MemoryFault>
 ExecutionMemory::prepare_instruction_fetch(std::uint32_t address, unsigned size)

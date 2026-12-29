@@ -27,11 +27,6 @@ struct CoreSurfaceHle::ScanoutRead {
     std::shared_ptr<GlesValueResult<SurfaceCpuReadback>> host;
 };
 
-bool CoreSurfaceHle::default_scanout_pending() const
-{
-    return static_cast<bool>(pending_scanout_);
-}
-
 bool CoreSurfaceHle::default_scanout_ready() const
 {
     if (!pending_scanout_)

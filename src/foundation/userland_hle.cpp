@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -744,13 +746,12 @@ std::vector<std::string> UserlandHleCall::installed_functions(
     std::vector<std::string> result;
     if (!registry_.installed_symbols_)
         return result;
-    const auto& symbols = *registry_.installed_symbols_;
-    for (auto it = std::ranges::lower_bound(symbols, prefix, {},
-             &UserlandHleRegistry::InstalledSymbol::name);
-        it != symbols.end() && (*it)->name.starts_with(prefix); ++it) {
-        if (registry_.has_call((*it)->binding.address))
-            result.push_back((*it)->name);
-    }
+    // Only prefix enumeration needs lexical order. Keep row numbers stable
+    // across image publications and sort just the requested exports here.
+    for (const auto& item : *registry_.installed_symbols_)
+        if (item->name.starts_with(prefix) && registry_.has_call(item->binding.address))
+            result.push_back(item->name);
+    std::ranges::sort(result);
     return result;
 }
 
@@ -2206,6 +2207,65 @@ UserlandHleRegistry::build_prepared_cache(const DyldSharedCache& cache,
     return prepared;
 }
 
+class UserlandHleRegistry::ImageSymbolBindings {
+public:
+    ImageSymbolBindings(const UserlandHleRegistry& registry,
+        std::string_view image_path)
+    {
+        for (const auto& registration : registry.registrations_) {
+            if (registration.virtual_address ||
+                registration.details().objc_instance_method ||
+                !path_has_suffix(image_path, registration.image_suffix)) {
+                continue;
+            }
+            if (registration.prefix)
+                prefixes_.push_back(&registration);
+            else
+                exact_.emplace(registration.symbol, &registration);
+        }
+        for (const auto& [suffix, symbol] : registry.guest_functions_) {
+            if (path_has_suffix(image_path, suffix))
+                guest_functions_.insert(symbol);
+        }
+        for (const auto& [suffix, symbol] : registry.guest_data_symbols_) {
+            if (path_has_suffix(image_path, suffix))
+                guest_data_symbols_.insert(symbol);
+        }
+    }
+
+    [[nodiscard]] const Registration* select_registration(
+        std::string_view symbol) const
+    {
+        if (const auto exact = exact_.find(symbol); exact != exact_.end())
+            return exact->second;
+        const Registration* match = nullptr;
+        for (const auto* prefix : prefixes_) {
+            if (symbol.starts_with(prefix->symbol) &&
+                (match == nullptr ||
+                    prefix->symbol.size() > match->symbol.size())) {
+                match = prefix;
+            }
+        }
+        return match;
+    }
+
+    [[nodiscard]] bool guest_function(std::string_view symbol) const
+    {
+        return guest_functions_.contains(symbol);
+    }
+
+    [[nodiscard]] bool guest_data_symbol(std::string_view symbol) const
+    {
+        return guest_data_symbols_.contains(symbol);
+    }
+
+private:
+    std::unordered_map<std::string_view, const Registration*> exact_;
+    std::vector<const Registration*> prefixes_;
+    std::unordered_set<std::string_view> guest_functions_;
+    std::unordered_set<std::string_view> guest_data_symbols_;
+};
+
 void UserlandHleRegistry::prepare_shared_cache_plan(
     const DyldSharedCache& cache, ArmArchitectureVersion architecture)
 {
@@ -2343,21 +2403,18 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
             continue;
         }
 
+        const ImageSymbolBindings bindings { *this, image.path };
         FrontendPatchExtents extents { *parsed };
         for (const auto& location : parsed->symbol_file_locations()) {
             if (location.symbol_index >= parsed->symbols().size())
                 continue;
             const auto& symbol = parsed->symbols()[location.symbol_index];
             const auto* registration =
-                select_registration(image.path, symbol.name);
+                bindings.select_registration(symbol.name);
             if (symbol.cache_local && registration &&
                 registration->lookup != SymbolLookup::ImageAndCacheLocals)
                 registration = nullptr;
-            auto guest_function = std::any_of(guest_functions_.begin(),
-                guest_functions_.end(), [&](const auto& dependency) {
-                    return path_has_suffix(image.path, dependency.first) &&
-                           dependency.second == symbol.name;
-                });
+            auto guest_function = bindings.guest_function(symbol.name);
             if (registration && !installs_registration(*registration)) {
                 // Keep callable symbols available to other HLE handlers.
                 guest_function |= registration->details().thumb_instructions.empty();
@@ -2485,65 +2542,6 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     }
     hle_generation_plan_builds.fetch_add(1, std::memory_order_relaxed);
 }
-
-class UserlandHleRegistry::ImageSymbolBindings {
-public:
-    ImageSymbolBindings(const UserlandHleRegistry& registry,
-        std::string_view image_path)
-    {
-        for (const auto& registration : registry.registrations_) {
-            if (registration.virtual_address ||
-                registration.details().objc_instance_method ||
-                !path_has_suffix(image_path, registration.image_suffix)) {
-                continue;
-            }
-            if (registration.prefix)
-                prefixes_.push_back(&registration);
-            else
-                exact_.emplace(registration.symbol, &registration);
-        }
-        for (const auto& [suffix, symbol] : registry.guest_functions_) {
-            if (path_has_suffix(image_path, suffix))
-                guest_functions_.insert(symbol);
-        }
-        for (const auto& [suffix, symbol] : registry.guest_data_symbols_) {
-            if (path_has_suffix(image_path, suffix))
-                guest_data_symbols_.insert(symbol);
-        }
-    }
-
-    [[nodiscard]] const Registration* select_registration(
-        std::string_view symbol) const
-    {
-        if (const auto exact = exact_.find(symbol); exact != exact_.end())
-            return exact->second;
-        const Registration* match = nullptr;
-        for (const auto* prefix : prefixes_) {
-            if (symbol.starts_with(prefix->symbol) &&
-                (match == nullptr ||
-                    prefix->symbol.size() > match->symbol.size())) {
-                match = prefix;
-            }
-        }
-        return match;
-    }
-
-    [[nodiscard]] bool guest_function(std::string_view symbol) const
-    {
-        return guest_functions_.contains(symbol);
-    }
-
-    [[nodiscard]] bool guest_data_symbol(std::string_view symbol) const
-    {
-        return guest_data_symbols_.contains(symbol);
-    }
-
-private:
-    std::map<std::string_view, const Registration*, std::less<>> exact_;
-    std::vector<const Registration*> prefixes_;
-    std::set<std::string_view, std::less<>> guest_functions_;
-    std::set<std::string_view, std::less<>> guest_data_symbols_;
-};
 
 const UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
     std::string_view logical_image_path,
@@ -3118,6 +3116,8 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                 static_cast<std::uint64_t>(last.address) + last.length;
             const auto range_end =
                 static_cast<std::uint64_t>(range.address) + range.length;
+            // The CPU publishes the batch together. Preserve compiled code
+            // in the gaps between patch sites, including shared images.
             if (static_cast<std::uint64_t>(range.address) <= last_end) {
                 const auto merged_end = std::max(last_end, range_end);
                 last.length =
@@ -3169,12 +3169,11 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                     if (binding && binding->address == pending.address) {
                         symbols.changes.erase(previous.symbol);
                         if (installed_symbols_) {
-                            if (installed_symbols_.use_count() != 1)
-                                installed_symbols_ = std::make_shared<SymbolIndex>(*installed_symbols_);
-                            std::erase_if(*installed_symbols_, [&](const auto& row) {
+                            auto& index = mutable_installed_symbols();
+                            std::erase_if(index, [&](const auto& row) {
                                 return row->name == previous.symbol && row->binding.address == pending.address;
                             });
-                            installed_symbols_->rebuild();
+                            index.rebuild();
                             ++symbol_generation_;
                         }
                     }
@@ -4015,15 +4014,43 @@ std::uint32_t UserlandHleRegistry::allocate_data(
     return 0;
 }
 
-void UserlandHleRegistry::SymbolIndex::rebuild()
+UserlandHleRegistry::SymbolIndex& UserlandHleRegistry::mutable_installed_symbols()
 {
-    slots.assign(size() * 2 + 1, 0);
+    if (!installed_symbols_)
+        installed_symbols_ = std::make_shared<SymbolIndex>();
+    else if (installed_symbols_->shared_on_fork.load(std::memory_order_acquire))
+        installed_symbols_ = std::make_shared<SymbolIndex>(*installed_symbols_);
+    return *installed_symbols_;
+}
+
+std::size_t UserlandHleRegistry::SymbolIndex::slot_count(std::size_t rows)
+{
+    return std::bit_ceil(std::max<std::size_t>(rows * 2 + 1, 8));
+}
+
+void UserlandHleRegistry::SymbolIndex::rebuild(std::size_t capacity)
+{
+    slots.assign(slot_count(std::max(size(), capacity)), 0);
+    mask = slots.size() - 1;
     for (std::size_t i = 0; i < size(); ++i) {
-        auto pos = std::hash<std::string_view>{}((*this)[i]->name) % slots.size();
+        auto pos = (*this)[i]->name_hash & mask;
         while (slots[pos])
-            pos = pos + 1 == slots.size() ? 0 : pos + 1;
+            pos = (pos + 1) & mask;
         slots[pos] = static_cast<std::uint32_t>(i + 1);
     }
+}
+
+std::size_t UserlandHleRegistry::SymbolIndex::slot_for(
+    std::string_view name, std::size_t hash) const
+{
+    auto pos = hash & mask;
+    while (const auto row = slots[pos]) {
+        const auto& item = *(*this)[row - 1];
+        if (item.name_hash == hash && item.name == name)
+            break;
+        pos = (pos + 1) & mask;
+    }
+    return pos;
 }
 
 const UserlandHleRegistry::SymbolBinding* UserlandHleRegistry::binding(
@@ -4032,15 +4059,8 @@ const UserlandHleRegistry::SymbolBinding* UserlandHleRegistry::binding(
     if (!installed_symbols_ || installed_symbols_->slots.empty())
         return nullptr;
     const auto& index = *installed_symbols_;
-    const auto& slots = index.slots;
-    auto pos = std::hash<std::string_view>{}(name) % slots.size();
-    while (const auto row = slots[pos]) {
-        const auto& item = *index[row - 1];
-        if (item.name == name)
-            return &item.binding;
-        pos = pos + 1 == slots.size() ? 0 : pos + 1;
-    }
-    return nullptr;
+    const auto row = index.slots[index.slot_for(name, std::hash<std::string_view>{}(name))];
+    return row ? &index[row - 1]->binding : nullptr;
 }
 
 const UserlandHleRegistry::SymbolBinding*
@@ -4068,17 +4088,27 @@ void UserlandHleRegistry::SymbolBatch::commit()
     if (changes.empty())
         return;
     using Table = std::vector<InstalledSymbol>;
-    using Row = std::pair<std::string_view, SymbolBinding>;
-    std::vector<Row> rows(changes.begin(), changes.end());
-    std::ranges::sort(rows, {}, &Row::first);
+    struct Row {
+        std::string_view name;
+        SymbolBinding binding;
+        std::size_t name_hash;
+    };
+    std::vector<Row> rows;
+    rows.reserve(changes.size());
+    for (const auto& [name, value] : changes)
+        rows.push_back({ name, value, std::hash<std::string_view>{}(name) });
+    // Canonicalize for interning using the hashes we already computed.
+    std::ranges::sort(rows, [](const Row& a, const Row& b) {
+        return a.name_hash != b.name_hash ? a.name_hash < b.name_hash : a.name < b.name;
+    });
 
     // Share only identical resolved bindings, including slide, mode and any
     // process-specific alias decisions. The weak cache never pins an image.
     static std::mutex mutex;
     static std::unordered_map<std::size_t, std::weak_ptr<const Table>> cache;
     std::size_t key = rows.size();
-    for (const auto& [name, value] : rows)
-        key = key * 33U + std::hash<std::string_view>{}(name) + value.address;
+    for (const auto& row : rows)
+        key = key * 33U + row.name_hash + row.binding.address;
     std::shared_ptr<const Table> table;
     {
         const std::scoped_lock lock { mutex };
@@ -4091,43 +4121,36 @@ void UserlandHleRegistry::SymbolBatch::commit()
         table = slot.lock();
         if (!table || !std::ranges::equal(*table, rows,
                 [](const InstalledSymbol& item, const Row& row) {
-                    return item.name == row.first && item.binding == row.second;
+                    return item.name == row.name && item.binding == row.binding;
                 })) {
             auto fresh = std::make_shared<Table>();
             fresh->reserve(rows.size());
-            for (const auto& [name, value] : rows)
-                fresh->push_back({ std::string { name }, value });
+            for (const auto& row : rows)
+                fresh->push_back({ std::string { row.name }, row.binding, row.name_hash });
             slot = table = std::move(fresh);
         }
     }
 
-    auto& index = registry.installed_symbols_;
-    auto merged = std::make_shared<SymbolIndex>();
-    const auto capacity = (index ? index->size() : 0) + table->size();
-    merged->reserve(capacity);
-    merged->slots.reserve(capacity * 2 + 1);
-    // Move unique entries without touching their reference counts. A
-    // concurrent fork owner keeps its old index and all of its rows intact.
-    const bool unique = index.use_count() == 1;
-    std::size_t pos = 0;
-    const auto keep = [&] {
-        auto& item = (*index)[pos++];
-        if (unique)
-            merged->push_back(std::move(item));
-        else
-            merged->push_back(item);
-    };
+    auto& index = registry.mutable_installed_symbols();
+
+    // Reserve before publishing any row. A batch can only append or replace,
+    // so existing slot numbers survive vector growth and most commits only
+    // probe the changed names. Removal still rebuilds after compacting rows.
+    const auto capacity = index.size() + table->size();
+    const auto slots = SymbolIndex::slot_count(capacity);
+    if (capacity > index.capacity())
+        index.reserve(slots / 2);
+    if (slots > index.slots.size())
+        index.rebuild(capacity);
     for (const auto& row : *table) {
-        while (index && pos < index->size() && (*index)[pos]->name < row.name)
-            keep();
-        if (index && pos < index->size() && (*index)[pos]->name == row.name)
-            ++pos;
-        merged->emplace_back(table, &row);
+        auto& number = index.slots[index.slot_for(row.name, row.name_hash)];
+        if (number) {
+            index[number - 1] = std::shared_ptr<const InstalledSymbol> { table, &row };
+        } else {
+            index.emplace_back(table, &row);
+            number = static_cast<std::uint32_t>(index.size());
+        }
     }
-    while (index && pos < index->size())
-        keep();
-    merged->rebuild();
-    index = std::move(merged);
     ++registry.symbol_generation_;
 }
 
@@ -4237,6 +4260,8 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     shared_calls_ = parent.shared_calls_;
     removed_calls_ = parent.removed_calls_;
     callable_aliases_ = parent.callable_aliases_;
+    if (parent.installed_symbols_)
+        parent.installed_symbols_->shared_on_fork.store(true, std::memory_order_release);
     installed_symbols_ = parent.installed_symbols_;
     ++symbol_generation_;
     arm_call_images_ = parent.arm_call_images_;

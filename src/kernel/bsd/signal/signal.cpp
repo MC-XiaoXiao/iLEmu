@@ -100,7 +100,7 @@ void CompatibilityKernel::reset_signal_actions_for_exec()
         auto& action = signal_actions_[signal];
         if (action[0] != darwin::signal::default_action &&
             action[0] != darwin::signal::ignore_action) {
-            action = { };
+            set_signal_action(signal, { });
             discard_ignored_signal(static_cast<std::uint32_t>(signal));
         }
     }

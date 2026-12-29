@@ -552,6 +552,17 @@ struct SocketPairEndpoint {
     std::shared_ptr<SocketPairOpenDescription> description;
     std::optional<bsd::LocalSocketCredentials> peer_credentials { };
 
+    // Only the task-local ARM32 descriptor table uses this observation,
+    // under its task lock. It travels with the endpoint on dup/fork, never
+    // with an fd number. The open description remains shared across tasks.
+    struct ReadObservation {
+        std::uint64_t pair_generation { };
+        std::uint64_t receive_generation { };
+        std::uint32_t bytes { };
+        bool readable { };
+    };
+    mutable ReadObservation observed_read { };
+
     [[nodiscard]] std::uint32_t io_object_id() const noexcept
     {
         return description && description->lifetime ? description->lifetime->io_object_id : 0U;
@@ -1967,16 +1978,22 @@ struct KernelSharedState {
     // Remove empty members from every prepost queue after delivery/discard.
     void note_mach_message_dequeued_locked(std::uint32_t destination)
     {
-        if (const auto queue = mach_queues.find(destination); queue != mach_queues.end() && queue->second.empty())
+        auto queue = mach_queues.find(destination);
+        if (queue != mach_queues.end() && queue->second.empty()) {
             mach_queues.erase(queue);
-        if (!mach_send_waiters.empty()) {
-            const auto port = mach_port_objects.find(destination);
-            if (port && mach_message_count_locked(destination) < port->queue_limit)
-                grant_mach_send_slots_locked(destination, 1);
+            queue = mach_queues.end();
         }
-        notify_send_possible_locked(destination);
-        if (const auto queue = mach_queues.find(destination);
-            queue != mach_queues.end() && !queue->second.empty()) {
+        if (!mach_send_waiters.empty() || !mach_send_possible_armed_destinations.empty()) {
+            if (!mach_send_waiters.empty()) {
+                const auto port = mach_port_objects.find(destination);
+                if (port && mach_message_count_locked(destination) < port->queue_limit)
+                    grant_mach_send_slots_locked(destination, 1);
+            }
+            notify_send_possible_locked(destination);
+            // A grant or notification can enqueue and rehash mach_queues.
+            queue = mach_queues.find(destination);
+        }
+        if (queue != mach_queues.end() && !queue->second.empty()) {
             note_mach_queue_activity_locked(destination);
             return;
         }
@@ -2908,6 +2925,13 @@ struct SocketReceiveQueue {
     std::deque<std::byte> bytes;
     std::deque<KernelSharedState::SocketAncillaryRecord> ancillary;
     std::uint64_t read_offset {};
+
+    // Under socket_mutex the receive tail counts all bytes ever appended.
+    // Reads and flushes move bytes into read_offset without moving the tail.
+    [[nodiscard]] std::uint64_t read_generation(bool eof, bool control_ready = false) const
+    {
+        return (read_offset + bytes.size()) * 4U + (control_ready ? 2U : 0U) + eof;
+    }
 
     void flush()
     {

@@ -45,21 +45,23 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
                 return false;
         } else if (trap == 21U) {
             const auto disposition = registers[3];
-            if (disposition < 19U || disposition > 21U)
+            const auto source = state.mach_namespaces.lookup(*target, registers[2]);
+            if (disposition < 19U || disposition > 21U ||
+                (source && state.task_resume_port_pids.contains(source->object)))
                 return false;
             // Failed MAKE_SEND_ONCE copyout would enqueue a notification.
             if (disposition == 21U) {
-                const auto source = state.mach_namespaces.lookup(*target, registers[2]);
                 if (!name || name == xnu::ipc::dead_name || state.mach_namespaces.contains(*target, name) ||
                     !source || !(source->type & type_mask(Right::Receive)) ||
                     !state.mach_port_objects.contains(source->object))
                     return false;
             } else if (disposition == 20U && registers[2] != name) {
-                const auto source = state.mach_namespaces.lookup(*target, registers[2]);
                 if (source && state.mach_notifications.contains({ source->object, mach_notify_no_senders }))
                     return false;
             }
         } else if (const auto entry = state.mach_namespaces.lookup(*target, name)) {
+            if (state.task_resume_port_pids.contains(entry->object))
+                return false;
             // Extra send urefs are entirely local. Last-right operations
             // require a plain receive port with no delivery or teardown work.
             const auto refs = state.mach_namespaces.user_references(*target, name, Right::Send).value_or(0);

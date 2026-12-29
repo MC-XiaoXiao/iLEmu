@@ -107,6 +107,22 @@ void DarwinPsynchRuntime::release_mutex_grant_locked(DarwinPsynchThread thread)
     prune_queue_locked(key);
 }
 
+bool DarwinPsynchRuntime::consume_mutex_prepost(QueueState& queue,
+    std::uint32_t sequence, std::uint32_t flags)
+{
+    const auto first_fit = (flags & first_fit_policy) != 0U;
+    const auto prepost = std::find_if(queue.preposts.begin(),
+        queue.preposts.end(), [&](const auto& candidate) {
+            return candidate.kind == DarwinPsynchWaitKind::Mutex &&
+                   (first_fit || candidate.sequence == sequence);
+        });
+    if (prepost == queue.preposts.end())
+        return false;
+    if (--prepost->count == 0U)
+        queue.preposts.erase(prepost);
+    return true;
+}
+
 DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_mutex(
     DarwinPsynchThread thread, DarwinPsynchObject object,
     std::uint32_t lock_generation, std::uint32_t unlock_generation,
@@ -117,19 +133,11 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_mutex(
         thread.process_id, object, flags, QueueFamily::Mutex);
     auto& queue = queues_[key];
     const auto sequence = lock_generation & generation_mask;
-    const auto first_fit = (flags & first_fit_policy) != 0U;
     MutexQosUpdates updates;
     auto* owner = key.process_shared ? nullptr : &mutex_owners_[key];
     if (owner)
         owner->peak_qos = std::max(owner->peak_qos, context.requested_qos);
-    const auto prepost = std::find_if(queue.preposts.begin(),
-        queue.preposts.end(), [&](const auto& candidate) {
-            return candidate.kind == DarwinPsynchWaitKind::Mutex &&
-                   (first_fit || candidate.sequence == sequence);
-        });
-    if (prepost != queue.preposts.end()) {
-        if (--prepost->count == 0U)
-            queue.preposts.erase(prepost);
+    if (consume_mutex_prepost(queue, sequence, flags)) {
         const auto newest = std::max_element(queue.waiters.begin(),
             queue.waiters.end(), [](const auto& left, const auto& right) {
                 return left.sequence != right.sequence &&
@@ -235,6 +243,43 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::drop_mutex_locked(
     return outcome;
 }
 
+std::optional<std::uint32_t> DarwinPsynchRuntime::try_immediate_wait(
+    DarwinPsynchThread thread, std::uint64_t thread_id, DarwinPsynchWaitKind kind,
+    std::uint32_t address, std::uint32_t lock_generation,
+    std::uint32_t sequence_word, std::uint32_t flags)
+{
+    if ((flags & process_shared_flag) || kind == DarwinPsynchWaitKind::Condition)
+        return std::nullopt;
+    std::lock_guard lock { mutex_ };
+    const auto family = kind == DarwinPsynchWaitKind::Mutex ? QueueFamily::Mutex : QueueFamily::RwLock;
+    const auto key = queue_key(thread.process_id, { address, std::nullopt }, flags, family);
+    const auto it = queues_.find(key);
+    if (it == queues_.end() || !it->second.waiters.empty())
+        return std::nullopt;
+    auto& queue = it->second;
+    const auto sequence = lock_generation & generation_mask;
+    if (family == QueueFamily::Mutex) {
+        const auto owner = mutex_owners_.find(key);
+        if (owner == mutex_owners_.end() || owner->second.boosted ||
+            !consume_mutex_prepost(queue, sequence, flags))
+            return std::nullopt;
+        // No contenders and no prior boost: the ordinary ownership update
+        // clears peak QoS without publishing a scheduler donation.
+        MutexQosUpdates updates;
+        update_mutex_owner(key, owner->second, thread, thread_id, false, updates);
+        prune_queue_locked(key);
+        return sequence | kernel_bit | exclusive_bit;
+    }
+    if (!queue.rw)
+        return std::nullopt;
+    auto& rw = *queue.rw;
+    if (kind == DarwinPsynchWaitKind::ReadLock) {
+        if (const auto result = try_rw_overlap(rw, lock_generation, sequence_word))
+            return result;
+    }
+    return try_rw_prepost(rw, sequence, kind);
+}
+
 std::optional<std::uint32_t> DarwinPsynchRuntime::try_uncontended_wake(
     std::uint32_t process_id, std::uint32_t number, std::uint32_t address,
     std::uint32_t low, std::uint32_t high, std::uint32_t sequence, std::uint32_t flags)
@@ -243,7 +288,7 @@ std::optional<std::uint32_t> DarwinPsynchRuntime::try_uncontended_wake(
         return std::nullopt;
     const DarwinPsynchObject object { address, std::nullopt };
     const auto family = number == 302 ? QueueFamily::Mutex :
-        number == 304 ? QueueFamily::Condition : QueueFamily::RwLock;
+        (number == 303 || number == 304) ? QueueFamily::Condition : QueueFamily::RwLock;
     std::lock_guard lock { mutex_ };
     const auto key = queue_key(process_id, object, flags, family);
     if (const auto it = queues_.find(key); it != queues_.end() && !it->second.waiters.empty())
@@ -253,6 +298,9 @@ std::optional<std::uint32_t> DarwinPsynchRuntime::try_uncontended_wake(
             return std::nullopt;
         return drop_mutex_locked(process_id, object, low, high, flags).result;
     }
+    if (number == 303)
+        return broadcast_condition_locked(process_id, object, low | (std::uint64_t { high } << 32),
+            flags).result;
     if (family == QueueFamily::Condition)
         return signal_condition_locked(process_id, object, low | (std::uint64_t { high } << 32),
             sequence, flags, std::nullopt).result;
@@ -381,7 +429,15 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::broadcast_condition(
     std::uint64_t lock_and_signal_generation,
     std::uint64_t unlock_and_count_generation, std::uint32_t flags)
 {
+    static_cast<void>(unlock_and_count_generation);
     std::lock_guard lock { mutex_ };
+    return broadcast_condition_locked(process_id, object, lock_and_signal_generation, flags);
+}
+
+DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::broadcast_condition_locked(
+    std::uint32_t process_id, DarwinPsynchObject object,
+    std::uint64_t lock_and_signal_generation, std::uint32_t flags)
+{
     const auto key =
         queue_key(process_id, object, flags, QueueFamily::Condition);
     auto& queue = queues_[key];
@@ -403,7 +459,6 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::broadcast_condition(
     // broadcast entry while its L/S generations are unbalanced, even when
     // some threads have already been woken. The low half of cvudgen is a
     // separate difference field, not the number of outstanding waiters.
-    static_cast<void>(unlock_and_count_generation);
     const auto signaled_sequence =
         static_cast<std::uint32_t>(lock_and_signal_generation >> 32U) &
         generation_mask;
@@ -448,27 +503,15 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_rwlock(
     if (!queue.rw)
         queue.rw = RwState { };
     auto& rw = *queue.rw;
-    const auto lock_sequence = lock_generation & generation_mask;
-
-    if (kind == DarwinPsynchWaitKind::ReadLock && rw.overlap_watch &&
-        (sequence_word & sequence_save_mask) == 0U &&
-        (lock_generation & write_waiter_bit) == 0U) {
-        const auto current_sequence = sequence_word & generation_mask;
-        const auto high_sequence =
-            rw.next_sequence_word & generation_mask;
-        const auto low_sequence = rw.last_sequence_word & generation_mask;
-        const auto within_grant =
-            sequence_not_after(current_sequence, high_sequence) ||
-            sequence_not_after(current_sequence, low_sequence);
-        if (within_grant) {
-            rw.next_sequence_word += generation_increment;
-            const auto result = generation_increment |
-                                (rw.next_sequence_word & ~generation_mask) |
-                                overlap_bit;
-            return { false, result, { }, { } };
-        }
+    if (kind == DarwinPsynchWaitKind::ReadLock) {
+        if (const auto result = try_rw_overlap(rw, lock_generation, sequence_word))
+            return { false, *result, { }, { } };
     }
-
+    const auto lock_sequence = lock_generation & generation_mask;
+    if (queue.waiters.empty()) {
+        if (const auto result = try_rw_prepost(rw, lock_sequence, kind))
+            return { false, *result, { }, { } };
+    }
     insert_rw_waiter_locked(
         queue, Waiter { thread, lock_sequence, kind });
     if (rw.prepost_count == 0U ||
@@ -492,6 +535,48 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_rwlock(
         return { false, value, std::move(granted.woken_threads), { } };
     }
     return { true, 0, std::move(granted.woken_threads), { } };
+}
+
+std::optional<std::uint32_t> DarwinPsynchRuntime::try_rw_overlap(RwState& rw,
+    std::uint32_t lock_generation, std::uint32_t sequence_word)
+{
+    if (rw.overlap_watch &&
+        (sequence_word & sequence_save_mask) == 0U &&
+        (lock_generation & write_waiter_bit) == 0U) {
+        const auto current_sequence = sequence_word & generation_mask;
+        const auto high_sequence =
+            rw.next_sequence_word & generation_mask;
+        const auto low_sequence = rw.last_sequence_word & generation_mask;
+        const auto within_grant =
+            sequence_not_after(current_sequence, high_sequence) ||
+            sequence_not_after(current_sequence, low_sequence);
+        if (within_grant) {
+            rw.next_sequence_word += generation_increment;
+            const auto result = generation_increment |
+                                (rw.next_sequence_word & ~generation_mask) |
+                                overlap_bit;
+            return result;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> DarwinPsynchRuntime::try_rw_prepost(
+    RwState& rw, std::uint32_t lock_sequence, DarwinPsynchWaitKind kind)
+{
+    // The sole arriving waiter consumes the final prepost. Apply the same
+    // grant as grant_rwlock_locked without ever queueing or waking a thread.
+    if (rw.prepost_count != 1U || !sequence_not_after(lock_sequence, rw.prepost_lock_sequence))
+        return std::nullopt;
+    const auto sequence_word = rw.prepost_sequence_word;
+    rw.prepost_count = 0;
+    rw.prepost_lock_sequence = 0;
+    rw.prepost_sequence_word = 0x01U;
+    begin_rw_grant(rw, sequence_word);
+    rw.overlap_watch = kind == DarwinPsynchWaitKind::ReadLock;
+    const auto result = generation_increment | (rw.overlap_watch ? 0U : kernel_bit | exclusive_bit);
+    rw.next_sequence_word = (sequence_word & generation_mask) + result;
+    return result;
 }
 
 DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::unlock_rwlock(
@@ -563,15 +648,20 @@ void DarwinPsynchRuntime::insert_rw_waiter_locked(
     queue.waiters.insert(position, std::move(waiter));
 }
 
+void DarwinPsynchRuntime::begin_rw_grant(RwState& rw, std::uint32_t sequence_word)
+{
+    rw.last_sequence_word = sequence_word;
+    rw.last_unlock_sequence = sequence_word & generation_mask;
+    rw.has_last_unlock = true;
+    rw.overlap_watch = false;
+}
+
 DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::grant_rwlock_locked(
     QueueState& queue, std::uint32_t sequence_word)
 {
     WakeOutcome outcome;
     auto& rw = *queue.rw;
-    rw.last_sequence_word = sequence_word;
-    rw.last_unlock_sequence = sequence_word & generation_mask;
-    rw.has_last_unlock = true;
-    rw.overlap_watch = false;
+    begin_rw_grant(rw, sequence_word);
     if (queue.waiters.empty()) {
         rw.next_sequence_word = sequence_word;
         return outcome;

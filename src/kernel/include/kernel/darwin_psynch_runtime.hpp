@@ -124,12 +124,20 @@ public:
         DarwinPsynchThread thread, bool retiring = false);
     [[nodiscard]] MutexQosUpdates clear_process(std::uint32_t process_id);
 
+    // A miss leaves queue membership, grants and QoS ownership unchanged.
+    [[nodiscard]] std::optional<std::uint32_t> try_immediate_wait(
+        DarwinPsynchThread thread, std::uint64_t thread_id, DarwinPsynchWaitKind kind,
+        std::uint32_t address, std::uint32_t lock_generation,
+        std::uint32_t sequence_word, std::uint32_t flags);
+
     // Check and commit the prepost under one queue lock.
     [[nodiscard]] std::optional<std::uint32_t> try_uncontended_wake(
         std::uint32_t process_id, std::uint32_t number, std::uint32_t address,
         std::uint32_t low, std::uint32_t high, std::uint32_t sequence, std::uint32_t flags);
 
 private:
+    [[nodiscard]] WakeOutcome broadcast_condition_locked(std::uint32_t process_id,
+        DarwinPsynchObject object, std::uint64_t lock_and_signal_generation, std::uint32_t flags);
     [[nodiscard]] WakeOutcome signal_condition_locked(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint64_t lock_and_signal_generation,
         std::uint32_t unlock_generation, std::uint32_t flags,
@@ -201,6 +209,13 @@ private:
     [[nodiscard]] WakeOutcome drop_mutex_locked(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t flags);
+    [[nodiscard]] static bool consume_mutex_prepost(QueueState& queue,
+        std::uint32_t sequence, std::uint32_t flags);
+    [[nodiscard]] static std::optional<std::uint32_t> try_rw_overlap(RwState& rw,
+        std::uint32_t lock_generation, std::uint32_t sequence_word);
+    [[nodiscard]] static std::optional<std::uint32_t> try_rw_prepost(
+        RwState& rw, std::uint32_t lock_sequence, DarwinPsynchWaitKind kind);
+    static void begin_rw_grant(RwState& rw, std::uint32_t sequence_word);
     void insert_rw_waiter_locked(QueueState& queue, Waiter waiter);
     [[nodiscard]] WakeOutcome grant_rwlock_locked(
         QueueState& queue, std::uint32_t sequence_word);

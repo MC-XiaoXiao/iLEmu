@@ -37,7 +37,8 @@ namespace {
         const auto destination = call.argument(1);
         if (call.would_fault(call.argument(2), size) ||
             call.would_fault(call.argument(3), size) ||
-            call.would_fault(destination, result_size)) {
+            call.would_fault(destination, result_size) ||
+            call.memory().has_executable_pages(destination, static_cast<std::uint32_t>(result_size))) {
             call.resume_original_persistently();
             return;
         }
@@ -96,7 +97,8 @@ namespace {
         if (call.would_fault(call.argument(first + 2U), size) ||
             call.would_fault(call.argument(first + 3U), size) ||
             call.would_fault(context + profile->modulus_offset, size) ||
-            call.would_fault(destination, size)) {
+            call.would_fault(destination, size) ||
+            call.memory().has_executable_pages(destination, static_cast<std::uint32_t>(size))) {
             call.resume_original_persistently();
             return;
         }

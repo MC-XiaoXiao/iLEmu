@@ -29,14 +29,23 @@ static bool next_async_run(struct Carrier *carrier)
     if (carrier->result)
         async_reply(state, 0);
     for (;;) {
-        while (frame_state(&frames->request) <= ILEMU_A32_WAITING) {
-            if (frame_state(&frames->request) == ILEMU_A32_WAITING)
+        // Fault retries are usually immediate. Only shorten the extension
+        // after repeated long gaps between terminal worker turns.
+        const bool train = state->worker && (state->result.reason == ILEMU_A32_SVC ||
+                                             state->result.reason == ILEMU_A32_TIMEOUT);
+        bool late = false;
+        uint32_t request_state;
+        while ((request_state = __atomic_load_n(&frames->request.state, __ATOMIC_RELAXED)) <= ILEMU_A32_WAITING) {
+            if (request_state == ILEMU_A32_WAITING)
                 runner_syscall(__NR_futex, (uintptr_t)&frames->request.state, FUTEX_WAIT,
                                ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
             else
-                wait_for_request(&frames->request, &frames->reply);
+                late = wait_for_request(&frames->request, &frames->reply,
+                                        train ? &state->slow_requests : NULL);
         }
+        state->slow_requests = next_slow_waits(state->slow_requests, train && late);
         const uint32_t length = take_frame(&frames->request);
+        state->worker = (frames->flags & ILEMU_A32_ASYNC_WORKER) != 0;
         IlemuA32Header header;
         if (length < sizeof(header) + sizeof(state->request) || length > sizeof(frames->request_bytes))
             finish(1);
@@ -71,21 +80,22 @@ static bool next_async_run(struct Carrier *carrier)
             finish(1);
         state->generation = __atomic_load_n(&frames->run_gen, __ATOMIC_ACQUIRE);
         state->count = 0;
-        __builtin_memset_inline(&state->result, 0, sizeof(state->result));
+        reset_run_result(&state->result);
         vm_op_lock();
         const int error = repair.operation ?
             repair_run_page(&repair, input + sizeof(state->request), bytes, true) : 0;
-        __builtin_memcpy_inline(&state->view, &kernel_views[__atomic_load_n(&kernel_view_idx,
-                                __ATOMIC_ACQUIRE)], sizeof(state->view));
-        vm_op_unlock();
         if (error) {
+            vm_op_unlock();
             async_reply(state, error);
             continue;
         }
+        if (state->request.reserved & ILEMU_A32_KERNEL_ENTRY)
+            __builtin_memcpy_inline(&state->view, &kernel_views[__atomic_load_n(&kernel_view_idx,
+                                    __ATOMIC_ACQUIRE)], sizeof(state->view));
+        enter_vm_locked();
         carrier->request = &state->request;
         carrier->result = &state->result;
         apply_policy(carrier, state->request.reserved & 1);
-        enter_vm();
         __atomic_store_n(&frames->active, state->generation, __ATOMIC_RELEASE);
         state->result.concurrent_slots = __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_ACQUIRE);
         return true;

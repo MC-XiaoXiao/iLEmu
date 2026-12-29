@@ -9,6 +9,7 @@
 #include "foundation/cpu_run_result.hpp"
 #include "execution/cooperation.hpp"
 #include "cpu_independent_executor.hpp"
+#include "../execution/native_a32/include/native_a32/assist_monitor.hpp"
 #include "foundation/jit_tiered_execution.hpp"
 #include "foundation/guest_execution_coordinator.hpp"
 #include "foundation/host_file_pager.hpp"
@@ -35,6 +36,7 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <dynarmic/backend/arm64/a32_jitstate.h>
@@ -767,7 +769,12 @@ public:
 #endif
     void set_compilation_mode(JitCompilationMode mode) noexcept
     {
+        if (mode != compilation_mode_)
+            native_page_key_valid_ = false;
         compilation_mode_ = mode;
+        artifact_key_base_.codegen_options = jit_artifact_codegen_options |
+            (mode == JitCompilationMode::Baseline ? 2U << 8U : 0U) |
+            (static_cast<std::uint64_t>(jit_compilation_block_limit(mode)) << 32U);
     }
     [[nodiscard]] JitCompilationMode compilation_mode() const noexcept
     {
@@ -794,13 +801,27 @@ public:
     };
 
     JitCallbacks(AddressSpace& memory, const ArmCpuModel& cpu_model,
-        std::shared_ptr<JitArtifactStore> artifact_store,
+        ExecutionContext* execution_context, std::shared_ptr<JitArtifactStore> artifact_store,
         std::shared_ptr<JitNativePreimportTracker> native_preimport_tracker)
         : memory_ { memory }
+        , execution_context_ { execution_context }
         , cpu_model_ { cpu_model }
         , artifact_store_ { std::move(artifact_store) }
         , native_preimport_tracker_ { std::move(native_preimport_tracker) }
     {
+        fixed_artifact_model_ = artifact_store_ && cpu_model_.compilation_identity();
+        if (fixed_artifact_model_) {
+            artifact_key_base_.architecture = cpu_model_.architecture_version();
+            artifact_key_base_.cpu_model = jit_artifact_cpu_model(cpu_model_);
+            artifact_key_base_.guest_ticks_per_second = cpu_model_.ticks_per_second();
+        }
+        artifact_key_base_.timing_model_version = 1U;
+        artifact_key_base_.hle_abi_version = jit_artifact_hle_abi_version;
+        artifact_key_base_.backend_abi_version = jit_artifact_backend_abi_version;
+        artifact_key_base_.dynarmic_build_fingerprint = jit_artifact_dynarmic_build_fingerprint;
+        artifact_key_base_.host_isa = jit_artifact_host_isa();
+        artifact_key_base_.host_feature_mask = jit_artifact_host_feature_mask();
+        artifact_key_base_.artifact_format_version = jit_artifact_format_version;
     }
 
     // Established after lease activation and unwound before lease teardown,
@@ -927,20 +948,17 @@ public:
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
             return miss();
         try {
-            const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
+            const auto* key = native_artifact_key(location_descriptor);
             if (!key)
                 return miss();
-            if (!native_template_lookup_receipt_)
-                native_template_lookup_receipt_ =
-                    std::make_shared<JitArtifactLookupToken>();
             bool admit_native_pack = true;
 #if defined(__aarch64__) || defined(_M_ARM64)
             if (bound_immutable_cache && DescriptorEligible(location_descriptor) &&
                 !bound_immutable_cache->slab->immutable_sealed())
                 admit_native_pack = false;
 #endif
-            auto lookup = artifact_store_->lookup(
-                *key, artifact_retention_, false,
+            const auto hash = JitArtifactKeyHash::with_location(native_page_prefix_, location_descriptor);
+            auto lookup = artifact_store_->lookup_hashed(*key, hash, artifact_retention_, false,
                 native_template_lookup_receipt_, admit_native_pack);
             if (!lookup || !lookup.artifact->data.native_template ||
                 lookup.artifact->data.native_template->LocationDescriptor() !=
@@ -983,7 +1001,7 @@ public:
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - native_template_import_started_).count();
             performance_counters().record_latency(
-                PerfLatencyKind::JitNativeTemplateImport, elapsed);
+                PerfLatencyKind::JitNativeTemplateImport, static_cast<std::uint64_t>(elapsed));
             native_template_import_started_ = {};
         }
         if (imported && newly_emitted) {
@@ -1527,11 +1545,19 @@ private:
             const auto page = artifact.key.guest_pc & ~(AddressSpace::page_size - 1U);
             // Revalidate the entire live page; a key lookup is not proof of
             // current residency, permissions, COW state or mapping identity.
-            const auto current = executable_backing_identity(
-                page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
-            if (!current || current->content != artifact.key.content_identity ||
-                current->layout != artifact.key.layout_identity)
-                return false;
+            if (immutable_code_page_ && immutable_code_page_->identity &&
+                immutable_code_page_->covers_identity(memory_, page, AddressSpace::page_size)) {
+                const auto& current = *immutable_code_page_->identity;
+                if (current.content != artifact.key.content_identity ||
+                    current.layout != artifact.key.layout_identity)
+                    return false;
+            } else {
+                const auto current = executable_backing_identity(
+                    page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
+                if (!current || current->content != artifact.key.content_identity ||
+                    current->layout != artifact.key.layout_identity)
+                    return false;
+            }
         } else if (artifact.data.code_dependencies.empty()) {
             return false;
         }
@@ -1640,6 +1666,7 @@ public:
         if (immutable_code_page_) {
             if (const auto value = immutable_code_page_->read32(memory_, address))
                 return value;
+            native_page_key_valid_ = false;
             immutable_code_page_.reset();
         }
         // Pinned immutable reads cannot fault or record VM events. Switch the
@@ -1800,24 +1827,50 @@ public:
             ~MemoryPause() { memory.resume_parallel_access(); }
         };
         if (owner_->svc_dispatch_mode_ == SvcDispatchMode::Deferred) {
-            if (owner_->parallel_svc_handler_ && !FilePageFaultScope::suspended()) {
+            if (const auto callback = owner_->parallel_svc_handler_; callback.fn && !FilePageFaultScope::suspended()) {
                 // While bound, Cpu::registers()/cpsr() alias the live JIT state
                 // in both directions. Save the post-SVC frame for serial retry.
                 const auto registers = jit_->Regs();
                 const auto cpsr = jit_->Cpsr();
+                const auto number = registers[12];
+                const bool filesystem = number == 6U || number == 33U || number == 338U ||
+                    number == 339U || number == 340U || number == 399U;
                 const auto try_fast = [&] {
                     // A speculative copyin miss belongs to serial dispatch,
                     // not the enclosing instruction's page-fault retry.
                     FilePageFaultScope faults;
                     std::optional<MemoryPause> pause;
-                    if (GuestExecutionCoordinator::in_execution_channel())
+                    if (!memory_.owns_exclusive_access() && GuestExecutionCoordinator::in_execution_channel())
                         pause.emplace(memory_);
-                    return owner_->parallel_svc_handler_(*owner_, immediate) &&
+                    return callback.fn(callback.ctx, *owner_, immediate) &&
                         !FilePageFaultScope::suspended();
                 };
-                if (try_fast()) {
+                const auto exec_gen = memory_.executable_code_generation();
+#if defined(__aarch64__) || defined(_M_ARM64)
+                const auto before = ObserveState();
+#endif
+                const bool handled = try_fast();
+                const bool code_changed = memory_.executable_code_generation() != exec_gen;
+                if (code_changed) {
+                    // Publish the clear to all executors, but never re-enter
+                    // Jit::ClearCache while a translated block is on the stack.
+                    static_cast<void>(execution_context_->request_cache_clear());
+                    jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                }
+                if (handled) {
                     svc_.reset();
-                    maybe_check_host_yield(0, true);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    const auto after = ObserveState();
+                    if (before.enabled != after.enabled || before.domain_id != after.domain_id ||
+                        before.process_epoch != after.process_epoch)
+                        jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+#endif
+                    // Cancellation is cheap to sample on every trap. Bound the
+                    // clock probes for short syscalls, but always time long HLEs.
+                    if (immediate != 0x80U || filesystem ||
+                        execution::GuestCooperationScope::requested(std::memory_order_relaxed) ||
+                        (++fast_syscalls_ & 15U) == 0U)
+                        maybe_check_host_yield(0, true);
                     return;
                 }
                 jit_->Regs() = registers;
@@ -1971,6 +2024,7 @@ public:
         std::chrono::nanoseconds host_slice_budget =
             default_host_cooperative_slice_budget)
     {
+        native_page_key_valid_ = false;
         immutable_code_page_.reset();
         ticks_remaining_ = ticks;
         consumed_ = 0;
@@ -2272,7 +2326,8 @@ private:
 
     [[nodiscard]] std::optional<ExecutableBackingIdentity> executable_backing_identity(
         std::uint32_t address, std::size_t size,
-        ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped) const
+        ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped,
+        bool pin_on_lookup = false) const
     {
         if (immutable_code_page_) {
             if (const auto identity =
@@ -2282,12 +2337,13 @@ private:
         // Demand imports validate resident dependencies before installing code.
         // Pin only already resident immutable pages; cold pages retain the
         // original code-read fault/retry boundary and checked fallback.
-        if (residency == ExecutableBackingResidency::Resident && size != 0 &&
+        if ((pin_on_lookup || residency == ExecutableBackingResidency::Resident) && size != 0 &&
             size <= AddressSpace::page_size &&
             address % AddressSpace::page_size <= AddressSpace::page_size - size) {
-            auto page = memory_.pin_immutable_executable_page(address);
+            auto page = memory_.pin_immutable_executable_page(address, true);
             if (page) {
                 if (const auto identity = page->backing_identity(memory_, address, size)) {
+                    native_page_key_valid_ = false;
                     immutable_code_page_ = std::move(page);
                     return identity;
                 }
@@ -2297,6 +2353,30 @@ private:
     }
 
     enum class ArtifactKeyUse { Lookup, NativeLookup, Capture };
+
+    // This key belongs to the current immutable_code_page_ pin. Replacing
+    // the pin or changing codegen options discards the cached prefix. A cold
+    // mapped-only identity, overlay or mutable CPU model is never reused.
+    [[nodiscard]] const JitArtifactKey* native_artifact_key(std::uint64_t descriptor) noexcept
+    {
+        const auto pc = static_cast<std::uint32_t>(descriptor);
+        if (native_page_key_valid_ && immutable_code_page_ &&
+            immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t))) {
+            native_page_key_.location_descriptor = descriptor;
+            native_page_key_.guest_pc = pc;
+            native_page_key_.thumb = ((descriptor >> 32U) & 1U) != 0;
+        } else {
+            const auto key = make_artifact_key(descriptor, ArtifactKeyUse::NativeLookup);
+            if (!key)
+                return nullptr;
+            native_page_key_ = *key;
+            native_page_prefix_ = JitArtifactKeyHash::prefix(*key);
+            native_page_key_valid_ = fixed_artifact_model_ && immutable_code_page_ &&
+                immutable_code_page_->identity &&
+                immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t));
+        }
+        return &native_page_key_;
+    }
 
     [[nodiscard]] std::optional<JitArtifactKey> make_artifact_key(
         std::uint64_t location_descriptor, ArtifactKeyUse use = ArtifactKeyUse::Lookup) const noexcept
@@ -2314,35 +2394,24 @@ private:
             const auto backing = executable_backing_identity(
                 full_primary_page ? pc & ~(AddressSpace::page_size - 1U)
                                   : pc & ~std::uint32_t { 3 },
-                full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t));
+                full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t),
+                ExecutableBackingResidency::Mapped, use == ArtifactKeyUse::NativeLookup);
             if (!backing)
                 return std::nullopt;
 
-            JitArtifactKey key;
+            // The effective mapping (including slide) is in layout_identity.
+            auto key = artifact_key_base_;
+            if (!fixed_artifact_model_) {
+                // Custom models may change their timing between translations.
+                key.architecture = cpu_model_.architecture_version();
+                key.cpu_model = jit_artifact_cpu_model(cpu_model_);
+                key.guest_ticks_per_second = cpu_model_.ticks_per_second();
+            }
             key.content_identity = backing->content;
             key.layout_identity = backing->layout;
             key.guest_pc = pc;
             key.thumb = ((location_descriptor >> 32U) & 1U) != 0;
             key.location_descriptor = location_descriptor;
-            key.architecture = cpu_model_.architecture_version();
-            key.cpu_model = jit_artifact_cpu_model(cpu_model_);
-            key.timing_model_version = 1U;
-            key.guest_ticks_per_second = cpu_model_.ticks_per_second();
-            // The effective Guest mapping is already part of layout_identity;
-            // no Mach-O slide is available at this generic CPU boundary.
-            key.image_slide = 0U;
-            key.hle_abi_version = jit_artifact_hle_abi_version;
-            key.backend_abi_version = jit_artifact_backend_abi_version;
-            key.dynarmic_build_fingerprint =
-                jit_artifact_dynarmic_build_fingerprint;
-            // Block boundaries are part of the code-generation identity.
-            key.codegen_options = jit_artifact_codegen_options |
-                (compilation_mode_ == JitCompilationMode::Baseline ? 2U << 8U : 0U) |
-                (static_cast<std::uint64_t>(
-                     jit_compilation_block_limit(compilation_mode_)) << 32U);
-            key.host_isa = jit_artifact_host_isa();
-            key.host_feature_mask = jit_artifact_host_feature_mask();
-            key.artifact_format_version = jit_artifact_format_version;
             return key;
         } catch (...) {
             return std::nullopt;
@@ -2504,6 +2573,10 @@ private:
     bool prepare_file_access(std::uint32_t address, std::size_t size,
         MemoryPermission access)
     {
+        // The execution scope has already sampled the fault policy. Outside
+        // a run, preparation must still consult the current thread's scope.
+        if (memory_context_ && !memory_context_->file_faults_enabled())
+            return true;
         if (memory_.prepare_file_access(address, size, access, memory_context_))
             return true;
         // Dynarmic's checked-memory abort preserves the faulting PC and
@@ -2536,7 +2609,13 @@ private:
     }
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
+    JitArtifactKey artifact_key_base_;
+    JitArtifactKey native_page_key_;
+    std::size_t native_page_prefix_ {};
+    mutable bool native_page_key_valid_ {};
+    bool fixed_artifact_model_ {};
     AddressSpace& memory_;
+    ExecutionContext* const execution_context_;
     const AddressSpace::ExecutionMemoryContext* memory_context_ { };
     mutable std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
     const ArmCpuModel& cpu_model_;
@@ -2546,6 +2625,7 @@ private:
     std::uint64_t ticks_remaining_ { };
     std::uint64_t consumed_ { };
     std::optional<std::uint32_t> svc_;
+    std::uint32_t fast_syscalls_ {};
     std::uint64_t svc_calls_ { };
     std::optional<MemoryFault> fault_;
     std::optional<std::uint32_t> breakpoint_;
@@ -2560,7 +2640,12 @@ private:
 #if defined(__aarch64__) || defined(_M_ARM64)
     std::uint64_t native_template_vm_generation_{};
 #endif
-    std::shared_ptr<JitArtifactLookupToken> native_template_lookup_receipt_;
+    // Only this executor consumes the synchronous lookup/completion pair.
+    // An alias with no owning control block keeps the public receipt API
+    // without a heap allocation or shared reference traffic on each hit.
+    JitArtifactLookupToken native_receipt_storage_;
+    const std::shared_ptr<JitArtifactLookupToken> native_template_lookup_receipt_ {
+        std::shared_ptr<void> {}, &native_receipt_storage_ };
     std::chrono::steady_clock::time_point native_template_import_started_;
     std::optional<std::uint64_t> portable_generation_location_;
     bool portable_generation_published_ { };
@@ -2726,7 +2811,7 @@ public:
         , memory_ { memory }
         , monitor_ { monitor }
         , callbacks_ { std::make_unique<JitCallbacks>(memory, cpu_model,
-              std::move(artifact_store), native_preimport_tracker) }
+              execution_context.get(), std::move(artifact_store), native_preimport_tracker) }
         , cp15_ { std::make_unique<ArmSystemControlCoprocessor>(*callbacks_) }
         , execution_context_ { std::move(execution_context) }
         , native_preimport_tracker_ { std::move(native_preimport_tracker) }
@@ -2850,6 +2935,7 @@ public:
             demand_artifact_enabled_ = true;
         }
         diagnostics.checkpoint(PerfLatencyKind::CpuRunEnsureJit);
+        service_pending_local_clear();
         service_pending_shared_invalidation();
         observe_shared_invalidation_epoch();
         diagnostics.checkpoint(PerfLatencyKind::CpuRunInvalidation);
@@ -2908,6 +2994,7 @@ public:
             for (JitCallbacks::MemoryScope memory_scope { *callbacks_ };;) {
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
+                service_pending_local_clear();
                 if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
                     reason != Dynarmic::HaltReason::UserDefined2 ||
                     !callbacks_->can_resume_after_memory_pause(native_ticks) ||
@@ -3123,8 +3210,19 @@ public:
 
     void request_local_cache_clear()
     {
+        observed_clear_epoch_ = execution_context_->cache_clear_epoch();
         if (jit_)
             jit_->ClearCache();
+    }
+
+    void service_pending_local_clear()
+    {
+        // The full-clear epoch is a pending flag for each local cache,
+        // including peers that were idle when the syscall changed code.
+        if constexpr (!JitBackendCapabilities::shared_native_cache) {
+            if (observed_clear_epoch_ != execution_context_->cache_clear_epoch())
+                request_local_cache_clear();
+        }
     }
 
     void request_local_cache_range(std::uint32_t address, std::size_t length)
@@ -3799,7 +3897,7 @@ private:
         config.tiered_compilation = native_code_versions_;
         config.maximum_block_instructions =
             jit_compilation_block_limit(callbacks_->compilation_mode());
-        config.native_code_slab = execution_context_->native_code_slab();
+        config.native_code_slab = execution_context_->bind_native_code_slab();
 #if defined(__aarch64__) || defined(_M_ARM64)
         if (const auto& cache = execution_context_->immutable_code_cache;
             cache && callbacks_->ObserveState().enabled) {
@@ -4090,9 +4188,13 @@ private:
     }
 
 public:
-    void prepare()
+    void prepare(const std::function<bool()>& cancelled)
     {
         const std::lock_guard lock { execution_mutex_ };
+        // A queued warmup may outlive the image it was scheduled for. Avoid
+        // building a slab and its backend prelude for a retired image.
+        if (cancelled && cancelled())
+            return;
         memory_.synchronize_shared_write_tracking();
         ensure_jit();
     }
@@ -4173,6 +4275,7 @@ private:
     std::uint64_t recorded_executor_local_bytes_ { };
     Dynarmic::A32::DispatchCounters recorded_dispatch_counters_ { };
     std::uint64_t observed_invalidation_epoch_ { };
+    std::uint64_t observed_clear_epoch_ { };
     std::uint64_t observed_slab_generation_ { };
     std::unordered_map<std::uint64_t, ArtifactProbe> artifact_probes_;
     std::unordered_map<std::uint64_t, DemandArtifactProbe>
@@ -4193,6 +4296,27 @@ private:
 };
 
 class CpuExecutionPool {
+    // The slot outlives all lazily created backends. Only an executor that
+    // explicitly publishes every possible software reservation can opt out
+    // of the locked clear. Recheck the capability on each reconstruction.
+    struct IndependentSlot final : IndependentCpuExecutor {
+        std::atomic_bool needs_clear { false }; // No backend until first prepare or run.
+
+        IndependentSlot(AddressSpace& memory, const ArmCpuModel& model,
+            const execution::ExecutorFactory& factory, std::size_t cache_bytes)
+            : IndependentCpuExecutor(memory, model, {
+                [this, factory](std::size_t bytes) {
+                    auto backend = factory(bytes);
+                    if (auto* assist = dynamic_cast<execution::native_a32::AssistMonitor*>(backend.get()))
+                        assist->bind_monitor_flag(needs_clear);
+                    else
+                        needs_clear.store(true, std::memory_order_release);
+                    return backend;
+                }, factory.cache_layout() }, cache_bytes)
+        {
+        }
+    };
+
     struct PrecompileEntry {
         std::uint64_t descriptor { };
         JitPrecompileTarget target { JitPrecompileTarget::NativeCode };
@@ -4302,7 +4426,7 @@ public:
             return;
         }
         if (!executors_.empty())
-            executors_.front()->prepare();
+            executors_.front()->prepare(cancelled);
     }
 
     [[nodiscard]] std::size_t precompile_lane_count() const noexcept
@@ -4397,10 +4521,10 @@ public:
             throw std::logic_error(
                 "executor factory must be selected before CPU execution");
         quiesce_precompilation();
-        std::vector<std::unique_ptr<IndependentCpuExecutor>> slots;
+        std::vector<std::unique_ptr<IndependentSlot>> slots;
         slots.reserve(executors_.size());
         for (std::size_t slot = 0; slot < executors_.size(); ++slot)
-            slots.push_back(std::make_unique<IndependentCpuExecutor>(
+            slots.push_back(std::make_unique<IndependentSlot>(
                 memory_, cpu_model_, factory, code_cache_size_));
         independent_executors_ = std::move(slots);
         precompile_executors_.clear();
@@ -4615,10 +4739,19 @@ public:
 
     void clear_exclusive_state(std::size_t slot)
     {
-        if (!independent_executors_.empty())
-            independent_executors_.at(slot)->clear_exclusive_state();
-        else
+        if (!independent_executors_.empty()) {
+            auto& independent = *independent_executors_.at(slot);
+            if (!independent.needs_clear.load(std::memory_order_acquire)) {
+                // A serial VM can also have a guard created independently
+                // of this backend. Never clear another processor's guard.
+                if (independent_executors_.size() == 1U && memory_.has_exclusive_access_tracking())
+                    memory_.clear_exclusive_access_tracking();
+                return;
+            }
+            independent.clear_exclusive_state();
+        } else {
             executor(slot).clear_exclusive_state();
+        }
         // Only a single-executor pool can prove that no other virtual
         // processor still owns a reservation in this address space.
         if (size() == 1U)
@@ -4800,23 +4933,31 @@ public:
     {
         if (length == 0U)
             return;
+        const Cpu::CacheInvalidationRange range { address, length };
+        publish_cache_ranges({ &range, 1 });
+    }
+
+    void publish_cache_ranges(std::span<const Cpu::CacheInvalidationRange> ranges)
+    {
         if (!independent_executors_.empty()) {
             for (auto& executor : independent_executors_)
-                executor->invalidate_cache_range(address, length);
+                for (const auto& range : ranges)
+                    executor->invalidate_cache_range(range.address, range.length);
             return;
         }
-        static_cast<void>(
-            execution_context_->request_cache_range(address, length));
-        if constexpr (!JitBackendCapabilities::shared_native_cache) {
-            for (auto& executor : executors_)
-                executor->request_local_cache_range(address, length);
-            for (auto& executor : precompile_executors_)
-                executor->request_local_cache_range(address, length);
+        const auto submitted = execution_context_->request_cache_ranges(ranges);
+        for (const auto& [address, length] : ranges) {
+            if constexpr (!JitBackendCapabilities::shared_native_cache) {
+                for (auto& executor : executors_)
+                    executor->request_local_cache_range(address, length);
+                for (auto& executor : precompile_executors_)
+                    executor->request_local_cache_range(address, length);
+            }
+            if (native_preimport_tracker_)
+                native_preimport_tracker_->invalidate_range(address, length);
         }
-        if (native_preimport_tracker_) {
-            native_preimport_tracker_->invalidate_range(address, length);
-        }
-        performance_counters().record_jit_shared_invalidation(false);
+        for (std::size_t i = 0; i < submitted; ++i)
+            performance_counters().record_jit_shared_invalidation(false);
     }
 
     void invalidate_cache_ranges(
@@ -4824,14 +4965,30 @@ public:
     {
         if (ranges.empty())
             return;
+        // HLE already supplies ordered, coalesced ranges. Avoid allocating
+        // and sorting a second copy on that path.
+        std::uint64_t previous_end = 0;
+        bool ready = true;
+        for (const auto& range : ranges) {
+            const auto limit = (std::uint64_t { 1 } << 32U) - range.address;
+            if (!range.length || range.length > limit ||
+                (previous_end && range.address <= previous_end)) {
+                ready = false;
+                break;
+            }
+            previous_end = std::uint64_t { range.address } + range.length;
+        }
+        if (ready) {
+            publish_cache_ranges(ranges);
+            return;
+        }
         std::vector<Cpu::CacheInvalidationRange> merged;
         merged.reserve(ranges.size());
         for (const auto& range : ranges) {
             if (range.length == 0U)
                 continue;
             const auto begin = static_cast<std::uint64_t>(range.address);
-            const auto end = begin + range.length;
-            if (end > (std::uint64_t { 1 } << 32U))
+            if (range.length > (std::uint64_t { 1 } << 32U) - begin)
                 continue;
             merged.push_back(range);
         }
@@ -4861,8 +5018,7 @@ public:
                 coalesced.push_back(range);
             }
         }
-        for (const auto& range : coalesced)
-            invalidate_cache_range(range.address, range.length);
+        publish_cache_ranges(coalesced);
     }
 
     void disable_jit_page_table() { memory_.disable_jit_page_table(); }
@@ -6243,7 +6399,7 @@ private:
     std::size_t code_cache_size_ { 64U * 1024U * 1024U };
     std::uint64_t retired_native_storage_generations_ { };
     std::atomic<bool> execution_started_ { false };
-    std::vector<std::unique_ptr<IndependentCpuExecutor>> independent_executors_;
+    std::vector<std::unique_ptr<IndependentSlot>> independent_executors_;
     std::vector<std::unique_ptr<JitExecutor>> executors_;
     std::vector<std::unique_ptr<JitExecutor>> precompile_executors_;
     std::vector<bool> precompile_executor_busy_;
@@ -6572,9 +6728,9 @@ void Cpu::set_svc_handler(SvcHandler handler)
 {
     svc_handler_ = std::move(handler);
 }
-void Cpu::set_parallel_svc_handler(ParallelSvcHandler handler)
+void Cpu::set_parallel_svc_handler(ParallelSvcCallback handler) noexcept
 {
-    parallel_svc_handler_ = std::move(handler);
+    parallel_svc_handler_ = handler;
 }
 void Cpu::set_svc_dispatch_mode(SvcDispatchMode mode)
 {

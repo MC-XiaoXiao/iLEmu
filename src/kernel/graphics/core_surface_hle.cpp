@@ -126,11 +126,9 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
                            : std::make_shared<SurfaceStore>() }
     , presentation_tracker_ { std::move(presentations) }
 {
-    registry.register_prefix(std::string { core_surface_image },
-        std::string { client_buffer_prefix },
+    registry.register_prefix(core_surface_image, client_buffer_prefix,
         [this](UserlandHleCall& call) { dispatch(call); });
-    registry.register_prefix(std::string { io_surface_image },
-        std::string { surface_transport::io_surface_client.symbol_prefix },
+    registry.register_prefix(io_surface_image, surface_transport::io_surface_client.symbol_prefix,
         [this](UserlandHleCall& call) { dispatch(call); });
     // These public helpers construct the firmware's client wrapper around a
     // transport identifier. Keep that native object lifecycle and intercept
@@ -138,35 +136,28 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
     // the unavailable CoreSurface kernel user client.
     for (const auto symbol :
         { client_buffer_alloc, client_buffer_wrap_image }) {
-        registry.register_function(std::string { core_surface_image },
-            std::string { symbol },
+        registry.register_function(core_surface_image, symbol,
             [](UserlandHleCall& call) { call.resume_original_persistently(); });
     }
-    registry.register_function(std::string { core_surface_image },
-        std::string { client_buffer_wrap_image_transport },
+    registry.register_function(core_surface_image, client_buffer_wrap_image_transport,
         [this](UserlandHleCall& call) { dispatch(call); });
     const auto register_property_symbols =
         [&registry](const surface_transport::ClientAbi& profile) {
             for (const auto symbol : profile.create_property_symbols) {
                 if (!symbol.empty()) {
-                    registry.register_guest_data_symbol(
-                        std::string { profile.image_suffix },
-                        std::string { symbol });
+                    registry.register_guest_data_symbol(profile.image_suffix, symbol);
                 }
             }
         };
     register_property_symbols(surface_transport::core_surface_client_buffer);
     register_property_symbols(surface_transport::io_surface_client);
-    registry.register_guest_data_symbol(std::string { io_surface_image }, "_kIOSurfaceIsGlobal");
+    registry.register_guest_data_symbol(io_surface_image, "_kIOSurfaceIsGlobal");
     registry.register_guest_data_symbol("/CoreFoundation.framework/CoreFoundation", "_kCFBooleanFalse");
     SurfacePlaneReader::register_symbols(registry);
     VideoTransform::install(registry, surfaces_);
-    registry.register_guest_function(
-        std::string { core_foundation_image }, "_CFDataCreate");
-    registry.register_guest_function(
-        std::string { core_foundation_image }, "_CFDictionaryGetValue");
-    registry.register_guest_function(
-        std::string { core_foundation_image }, "_CFNumberGetValue");
+    registry.register_guest_function(core_foundation_image, "_CFDataCreate");
+    registry.register_guest_function(core_foundation_image, "_CFDictionaryGetValue");
+    registry.register_guest_function(core_foundation_image, "_CFNumberGetValue");
 }
 
 void CoreSurfaceHle::reset()

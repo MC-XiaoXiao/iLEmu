@@ -47,6 +47,9 @@ public:
 
     void reset();
     void inherit_state(const Mbx2dHle& parent, AddressSpace& memory);
+    // For a kernel fork, CoreSurface inherits the shared store once after
+    // MBX has released its old references and copied its client handles.
+    void inherit_client_state(const Mbx2dHle& parent, AddressSpace& memory);
     [[nodiscard]] bool needs_completion_poll() const noexcept
     {
         return sync_lease_ && sync_lease_->cancelled;

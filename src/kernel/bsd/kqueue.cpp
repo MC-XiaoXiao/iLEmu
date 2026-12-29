@@ -6,6 +6,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "support.hpp"
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <limits>
 #include <mutex>
@@ -16,18 +17,48 @@ namespace {
     constexpr std::uint32_t kevent_flag_workqueue = 0x20U;
 }
 
-bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
+bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
 {
     using namespace darwin::kqueue;
     const auto& r = cpu.registers();
     const auto queue = kqueues_.find(r[0]);
-    if (r[6] || r[2] > 64 || r[4] > 4096 || r[13] > UINT32_MAX - 31U ||
+    if (r[2] > 64 || r[4] > 4096 ||
         r[0] == workqueue_descriptor || queue == kqueues_.end())
         return false;
-    const auto flags = memory_.read_resident_u32(r[13] + 28U);
-    if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)) || !(*flags & 3U))
+    std::optional<std::uint32_t> flags;
+    if (number == 374U) {
+        // The QoS data size is input-only here. Changelists that use it
+        // stay on the serial path so we never re-read guest memory there.
+        if ((r[6] && (r[2] || !memory_.read_resident_u32(r[6]))) || r[13] > UINT32_MAX - 31U ||
+            !memory_.private_anonymous_range(r[13] + 28U, 4))
+            return false;
+        flags = memory_.read_resident_u32(r[13] + 28U);
+        if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)))
+            return false;
+    } else {
+        flags = number == 369U ? r[5] : 0U;
+        if (number == 369U && (*flags & ~3U))
+            return false;
+    }
+    const auto timeout = number == 374U ? 0U : r[number == 369U ? 6U : 5U];
+    bool zero_timeout = false;
+    if (timeout && !(*flags & 3U)) {
+        if (!memory_.private_anonymous_range(timeout, 8) ||
+            !memory_.accessible(timeout, 8, MemoryPermission::Read))
+            return false;
+        const auto seconds = memory_.read_resident_u32(timeout);
+        const auto nanoseconds = memory_.read_resident_u32(timeout + 4U);
+        if (!seconds || !nanoseconds ||
+            static_cast<std::int32_t>(*seconds) < 0 ||
+            *nanoseconds >= nanoseconds_per_second)
+            return false;
+        zero_timeout = !*seconds && !*nanoseconds;
+    }
+    if (r[4] && !(*flags & 3U) && !zero_timeout)
         return false;
-    constexpr KeventWireFormat wire { WireFormat::QualityOfService };
+    const auto format = number == 374U ? WireFormat::QualityOfService
+        : number == 369U ? WireFormat::Extended64 : WireFormat::Legacy32;
+    const KeventWireFormat wire { format };
     // Serial receipt copyout may overwrite a later change before it is read.
     if (r[2] && r[4] && r[1] < std::uint64_t { r[3] } + r[4] * wire.size() &&
         r[3] < std::uint64_t { r[1] } + r[2] * wire.size())
@@ -35,7 +66,8 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
     const auto valid = [&](auto address, auto count, MemoryPermission permission) {
         const auto bytes = count * wire.size();
         return !bytes || (address && memory_.private_anonymous_range(address, bytes) &&
-            memory_.accessible(address, bytes, permission));
+            memory_.accessible(address, bytes, permission) &&
+            (permission != MemoryPermission::Write || !memory_.has_executable_pages(address, bytes)));
     };
     if (!valid(r[1], r[2], MemoryPermission::Read) || !valid(r[3], r[4], MemoryPermission::Write))
         return false;
@@ -45,7 +77,9 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
     const auto safe = [&](const auto& event) {
         switch (event.filter) {
         case filter_mach_port:
-            return !collecting || !(event.filter_flags & darwin::mach_message::option_receive);
+            // Legacy32 reports the ready name and never receives a message.
+            return !collecting || number == 363U ||
+                !(event.filter_flags & darwin::mach_message::option_receive);
         case filter_read: case filter_write: {
             const auto fd = static_cast<std::uint32_t>(event.ident);
             return !collecting || (event.ident <= UINT32_MAX && !kqueues_.contains(fd) &&
@@ -58,10 +92,33 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
             return false;
         }
     };
-    if (collecting && !std::ranges::all_of(queue->second, safe))
-        return false;
+    if (collecting && !std::ranges::all_of(queue->second, safe)) {
+        // A zero-capacity probe cannot receive into a Mach knote's secondary
+        // buffer. Only commit a miss. On fallback leave every EV_CLEAR edge
+        // intact, and let the serial handler re-evaluate any ready sources.
+        if (r[2] || !std::ranges::all_of(queue->second, [&](const auto& event) {
+                return !event.clear_delivered && (event.filter == filter_mach_port || safe(event));
+            }))
+            return false;
+        const auto ready = collect_ready_kevents(cpu.processor_id(), queue, 0, 0, format);
+        if (!ready || *ready)
+            return false;
+        bsd_success(cpu, 0);
+        return true;
+    }
+    if (!r[2]) {
+        // No changes, receipts, workqueue redrive or blocking timeout.
+        const auto ready = collecting
+            ? collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format)
+            : std::optional<std::uint32_t> { 0 };
+        if (ready)
+            bsd_success(cpu, *ready);
+        else
+            bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
     // Validate the entire disjoint changelist before committing any changes.
-    std::vector<KeventValue> changes;
+    boost::container::small_vector<KeventValue, 4> changes;
     changes.reserve(r[2]);
     for (std::uint32_t i = 0; i < r[2]; ++i) {
         const auto change = wire.read(memory_, r[1] + i * wire.size());
@@ -69,7 +126,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
             return false;
         changes.push_back(*change);
     }
-    dispatch_bsd_kqueue(cpu, 374, *flags, changes);
+    dispatch_bsd_kqueue(cpu, number, *flags, { changes.data(), changes.size() });
     return true;
 }
 
@@ -125,7 +182,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                             ? darwin::kqueue::workqueue_descriptor
                             : registers[0];
         if (workqueue_queue)
-            kqueues_.try_emplace(fd, std::vector<KeventRegistration> { });
+            ensure_workqueue_entry();
         const auto queue = kqueues_.find(fd);
         if (queue == kqueues_.end() || registers[2] > 4096 ||
             registers[4] > 4096) {
@@ -202,7 +259,9 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
             return;
         }
         std::optional<std::uint64_t> timeout_deadline;
-        bool poll_only = (call_flags & 1U) != 0U;
+        // The lane validated the timeout before committing its changelist.
+        // A second guest read here could turn a poll into a blocking wait.
+        bool poll_only = lane_flags.has_value() || (call_flags & 1U) != 0U;
         if (timeout_address != 0 && !poll_only) {
             const auto seconds_word =
                 memory_.read32(timeout_address +
@@ -227,15 +286,17 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                                       darwin::kqueue::nanoseconds_per_second +
                                   static_cast<std::uint64_t>(nanoseconds);
             poll_only = duration == 0;
-            const auto now = shared_state_->clock.now();
-            timeout_deadline =
-                duration > std::numeric_limits<std::uint64_t>::max() - now
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : now + duration;
+            if (!poll_only && registers[4]) {
+                const auto now = shared_state_->clock.now();
+                timeout_deadline =
+                    duration > std::numeric_limits<std::uint64_t>::max() - now
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : now + duration;
+            }
         }
         if (registers[4] != 0) {
             const auto ready = collect_ready_kevents(
-                cpu.processor_id(), fd, registers[3], registers[4], format);
+                cpu.processor_id(), queue, registers[3], registers[4], format);
             if (!ready) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;

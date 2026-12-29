@@ -114,8 +114,106 @@ namespace {
 
 namespace ilemu {
 
+bool CompatibilityKernel::dispatch_bsd_poll(Cpu& cpu, bool lane)
+{
+    const auto& registers = cpu.registers();
+    constexpr std::uint32_t maximum_poll_descriptors = 1024;
+    constexpr std::uint64_t nanoseconds_per_millisecond = 1'000'000ULL;
+    const auto descriptor_count = registers[1];
+    if (descriptor_count > maximum_poll_descriptors) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return true;
+    }
+
+    const auto timeout = static_cast<std::int32_t>(registers[2]);
+    if (lane) {
+        // mutex_ pins descriptor ownership. Host sockets require a separate
+        // readiness handoff, and no lane may install a pending wait. The VM
+        // lease keeps the whole pollfd array resident until the last store.
+        const auto bytes = descriptor_count * darwin::poll::pollfd_size;
+        if (timeout || !host_sockets_.empty() ||
+            (bytes && (!memory_.private_anonymous_range(registers[0], bytes) ||
+                !memory_.accessible(registers[0], bytes, MemoryPermission::Read) ||
+                !memory_.accessible(registers[0], bytes, MemoryPermission::Write) ||
+                memory_.has_executable_pages(registers[0], bytes))))
+            return false;
+    }
+    std::vector<PendingPollEntry> entries;
+    if (timeout)
+        entries.reserve(descriptor_count);
+    auto& revents = poll_revents_scratch_;
+    revents.clear();
+    std::uint32_t ready_count = 0;
+    revents.reserve(descriptor_count);
+    for (std::uint32_t index = 0; index < descriptor_count; ++index) {
+        const auto address =
+            registers[0] + index * darwin::poll::pollfd_size;
+        const auto fd = memory_.read32(address + darwin::poll::fd_offset);
+        const auto events =
+            memory_.read16(address + darwin::poll::events_offset);
+        if (!fd || !events) {
+            bsd_error(cpu, bsd_support::bad_address);
+            return true;
+        }
+        const auto entry =
+            PendingPollEntry { static_cast<std::int32_t>(*fd), *events };
+        // The fd and mask are consumed from this snapshot only. Files use
+        // task-local readiness, pipes use socket_mutex, and virtual UDP
+        // samples its network under its own lock. None consume an event.
+        // No guest stores precede the last eligibility check.
+        if (lane && entry.fd >= 0 && !file_descriptors_.contains(*fd) &&
+            !socket_pair_endpoints_.contains(*fd) && !virtual_udp_sockets_.contains(*fd))
+            return false;
+        if (timeout)
+            entries.push_back(entry);
+        const auto result = descriptor_poll_revents(entry.fd, entry.events);
+        revents.push_back(result);
+        if (result)
+            ++ready_count;
+    }
+    for (std::size_t index = 0; index < revents.size(); ++index) {
+        const auto address =
+            registers[0] +
+            static_cast<std::uint32_t>(index * darwin::poll::pollfd_size +
+                                       darwin::poll::revents_offset);
+        if (!memory_.write16(address, revents[index])) {
+            bsd_error(cpu, bsd_support::bad_address);
+            return true;
+        }
+    }
+
+    if (ready_count != 0 || timeout == 0) {
+        bsd_success(cpu, ready_count);
+        return true;
+    }
+
+    std::optional<std::uint64_t> timeout_deadline;
+    if (timeout > 0) {
+        const auto duration = static_cast<std::uint64_t>(timeout) *
+                              nanoseconds_per_millisecond;
+        const auto now = shared_state_->clock.now();
+        timeout_deadline =
+            duration > std::numeric_limits<std::uint64_t>::max() - now
+                ? std::numeric_limits<std::uint64_t>::max()
+                : now + duration;
+    }
+    // A negative timeout blocks indefinitely, while zero returned above
+    // without registering a wait. This is the same state transition used by
+    // select/kevent, so Offline baseband readiness wakes consistently.
+    process_.waiting_for_events = true;
+    pending_polls_[cpu.processor_id()] = PendingPoll { registers[0],
+        std::move(entries), cpu.processor_id(), timeout_deadline };
+    if (output_.enabled("[network]"))
+        output_.write(
+            "[network] poll wait pid=" + std::to_string(process_.pid) +
+            " nfds=" + std::to_string(descriptor_count) + "\n");
+    bsd_success(cpu, 0);
+    cpu.halt(Dynarmic::HaltReason::UserDefined5);
+    return true;
+}
+
 void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
-    std::optional<LaneSysctl> validated)
+    std::optional<LaneSysctl> lane_sysctl)
 {
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     auto& registers = cpu.registers();
@@ -1164,80 +1262,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
         bsd_error(cpu, 25); // ENOTTY
         return;
     }
-    case darwin::syscall::poll: { // poll
-        constexpr std::uint32_t maximum_poll_descriptors = 1024;
-        constexpr std::uint64_t nanoseconds_per_millisecond = 1'000'000ULL;
-        const auto descriptor_count = registers[1];
-        if (descriptor_count > maximum_poll_descriptors) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-
-        std::vector<PendingPollEntry> entries;
-        entries.reserve(descriptor_count);
-        std::vector<std::uint16_t> revents;
-        revents.reserve(descriptor_count);
-        for (std::uint32_t index = 0; index < descriptor_count; ++index) {
-            const auto address =
-                registers[0] + index * darwin::poll::pollfd_size;
-            const auto fd = memory_.read32(address + darwin::poll::fd_offset);
-            const auto events =
-                memory_.read16(address + darwin::poll::events_offset);
-            if (!fd || !events) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            const auto entry =
-                PendingPollEntry { static_cast<std::int32_t>(*fd), *events };
-            entries.push_back(entry);
-            revents.push_back(descriptor_poll_revents(entry.fd, entry.events));
-        }
-
-        std::uint32_t ready_count = 0;
-        for (const auto value : revents) {
-            if (value != 0)
-                ++ready_count;
-        }
-        for (std::size_t index = 0; index < revents.size(); ++index) {
-            const auto address =
-                registers[0] +
-                static_cast<std::uint32_t>(index * darwin::poll::pollfd_size +
-                                           darwin::poll::revents_offset);
-            if (!memory_.write16(address, revents[index])) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-        }
-
-        const auto timeout = static_cast<std::int32_t>(registers[2]);
-        if (ready_count != 0 || timeout == 0) {
-            bsd_success(cpu, ready_count);
-            return;
-        }
-
-        std::optional<std::uint64_t> timeout_deadline;
-        if (timeout > 0) {
-            const auto duration = static_cast<std::uint64_t>(timeout) *
-                                  nanoseconds_per_millisecond;
-            const auto now = shared_state_->clock.now();
-            timeout_deadline =
-                duration > std::numeric_limits<std::uint64_t>::max() - now
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : now + duration;
-        }
-        // A negative timeout blocks indefinitely, while zero returned above
-        // without registering a wait. This is the same state transition used by
-        // select/kevent, so Offline baseband readiness wakes consistently.
-        process_.waiting_for_events = true;
-        pending_polls_[cpu.processor_id()] = PendingPoll { registers[0],
-            std::move(entries), cpu.processor_id(), timeout_deadline };
-        output_.write(
-            "[network] poll wait pid=" + std::to_string(process_.pid) +
-            " nfds=" + std::to_string(descriptor_count) + "\n");
-        bsd_success(cpu, 0);
-        cpu.halt(Dynarmic::HaltReason::UserDefined5);
+    case darwin::syscall::poll:
+        static_cast<void>(dispatch_bsd_poll(cpu, false));
         return;
-    }
     case 93: // select
     case 394: // pselect (395 aliases this entry without cancellation)
         dispatch_bsd_select(cpu, number);
@@ -1247,10 +1274,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
         std::optional<darwin::sysctl::ObjectIdentifier> named_identifier;
         std::array<std::byte, darwin::sysctl::maximum_name_components *
                                   sizeof(std::uint32_t)> numeric_name;
-        if (validated) {
-            named_identifier = darwin::sysctl::ObjectIdentifier {
-                { validated->node, validated->leaf }, 2 };
-        } else if (number == darwin::syscall::posix_semaphore_get_value) {
+        if (!lane_sysctl && number == darwin::syscall::posix_semaphore_get_value) {
             constexpr std::uint32_t maximum_name_length = 1024;
             if (registers[1] >= maximum_name_length) {
                 bsd_error(cpu, darwin::error::name_too_long);
@@ -1277,7 +1301,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, darwin::error::no_entry);
                 return;
             }
-        } else {
+        } else if (!lane_sysctl) {
             if (registers[1] < 2U ||
                 registers[1] > darwin::sysctl::maximum_name_components) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -1292,13 +1316,14 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                 return;
             }
         }
-        const auto mib_count = named_identifier
-                                   ? named_identifier->size
-                                   : static_cast<std::size_t>(registers[1]);
+        const std::size_t mib_count = lane_sysctl ? lane_sysctl->mib_count
+            : named_identifier ? named_identifier->size : registers[1];
         const auto read_mib = [&](std::size_t index)
             -> std::optional<std::uint32_t> {
             if (index >= mib_count)
                 return std::nullopt;
+            if (lane_sysctl)
+                return lane_sysctl->mib[index];
             if (named_identifier)
                 return named_identifier->components[index];
             const auto offset = index * sizeof(std::uint32_t);
@@ -1323,9 +1348,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
             bsd_error(cpu, darwin::error::operation_not_permitted);
             return;
         }
-        const auto old_size = validated ? std::optional { validated->capacity } : registers[3] != 0
-                                  ? memory_.read32(registers[3])
-                                  : std::optional<std::uint32_t> { 0 };
+        const auto old_size = lane_sysctl ? std::optional { lane_sysctl->size }
+            : registers[3] != 0 ? memory_.read32(registers[3])
+                                : std::optional<std::uint32_t> { 0 };
         if (!mib0 || !mib1 || !old_size ||
             (mib_count >= 3 && !mib2) ||
             (mib_count >= 4 && !mib3)) {
@@ -1757,7 +1782,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
 
             const auto record_size =
                 darwin::sysctl::arm32_kernel_process_info_size;
-            const auto bytes_for_records = [record_size](std::size_t count)
+            const auto bytes_for_records = [](std::size_t count)
                 -> std::optional<std::uint32_t> {
                 if (count > std::numeric_limits<std::uint32_t>::max() /
                                 record_size)

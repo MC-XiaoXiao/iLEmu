@@ -147,9 +147,10 @@ public:
 
 private:
     static void execute_bound(GuestExecutionRequest& request, std::uint64_t* processor_owner) noexcept;
-    void submit_locked(std::size_t index, GuestExecutionRequest& request, bool async);
-    void collect_locked(std::vector<std::size_t>& completed);
-    void publish_locked(GuestExecutionRequest& request,
+    void submit_request(std::size_t index, GuestExecutionRequest& request, bool async);
+    GuestExecutionRequest* release_channel(std::size_t index, std::size_t* collected_async = nullptr);
+    void collect(std::vector<std::size_t>& completed);
+    void publish(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
         std::uint64_t commit_generation = 0, bool control_owner = false, bool async = false);
     void run_window(std::span<GuestExecutionRequest*> requests,
@@ -160,8 +161,10 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    std::atomic<std::size_t> completed_count_ { 0 };
-    execution::GuestCooperationSignal host_completions_;
+    // Worker completion traffic must not invalidate the host generation
+    // polled by every cooperative CPU, or the owner's implementation pointer.
+    alignas(64) std::atomic<std::size_t> completed_count_ { 0 };
+    alignas(64) execution::GuestCooperationSignal host_completions_;
     std::uint64_t polled_completion_generation_ { };
     bool host_completion_pending_ { };
 };

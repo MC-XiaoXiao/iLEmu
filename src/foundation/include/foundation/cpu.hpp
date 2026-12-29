@@ -204,7 +204,10 @@ class IndependentCpuExecutor;
 class Cpu {
 public:
     using SvcHandler = std::function<void(Cpu&, std::uint32_t)>;
-    using ParallelSvcHandler = std::function<bool(Cpu&, std::uint32_t)>;
+    struct ParallelSvcCallback {
+        bool (*fn)(void*, Cpu&, std::uint32_t) {};
+        void* ctx {};
+    };
     using MemoryWriteHandler =
         std::function<void(Cpu&, std::uint32_t, std::size_t, std::uint64_t)>;
 
@@ -278,7 +281,7 @@ public:
     void restore_thread_state(CpuThreadState state);
     void set_svc_handler(SvcHandler handler);
     // Called inside a deferred JIT lane. A miss must leave the guest untouched.
-    void set_parallel_svc_handler(ParallelSvcHandler handler);
+    void set_parallel_svc_handler(ParallelSvcCallback handler) noexcept;
     void set_svc_dispatch_mode(SvcDispatchMode mode);
     // Valid only inside the immediate SVC callback. Charge completions
     // before the next kernel entry, including on a fault or preemption.
@@ -326,7 +329,7 @@ private:
     struct SvcOffer;
     SvcOffer* svc_offer_ { };
     SvcHandler svc_handler_;
-    ParallelSvcHandler parallel_svc_handler_;
+    ParallelSvcCallback parallel_svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };
     std::optional<std::uint32_t> memory_write_watch_address_;
@@ -470,7 +473,7 @@ private:
     AddressSpace* memory_ { };
     std::size_t maximum_processor_count_ { };
     bool serialized_execution_ { };
-    const ArmCpuModel* cpu_model_ { };
+    [[maybe_unused]] const ArmCpuModel* cpu_model_ { };
     Dynarmic::ExclusiveMonitor monitor_;
     Dynarmic::ExclusiveMonitor* execution_monitor_ { };
     std::size_t monitor_processor_base_ { };

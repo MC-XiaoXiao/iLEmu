@@ -4,6 +4,10 @@
 #pragma once
 
 #include "process.hpp"
+#include "runtime/physical_input.hpp"
+
+#include <atomic>
+#include <utility>
 
 #if defined(__ANDROID__) || defined(__GLIBC__)
 #include <malloc.h>
@@ -32,14 +36,15 @@ public:
 
     void retire(std::unique_ptr<Runtime> runtime)
     {
-        {
-            std::lock_guard lock { mutex_ };
-            runtimes_.push_back(std::move(runtime));
-            ++statistics_.runtimes;
-            statistics_.peak_runtimes =
-                std::max(statistics_.peak_runtimes, runtimes_.size());
-        }
-        work_available_.notify_one();
+        std::unique_lock lock { mutex_ };
+        runtimes_.push_back(std::move(runtime));
+        ++statistics_.runtimes;
+        statistics_.peak_runtimes =
+            std::max(statistics_.peak_runtimes, runtimes_.size());
+        const bool wake = runtimes_.size() == 1;
+        lock.unlock();
+        if (wake)
+            work_available_.notify_one();
     }
 
     void request_purge(std::size_t released)
@@ -47,27 +52,59 @@ public:
         {
             std::lock_guard lock { mutex_ };
             released_since_purge_ += released;
-            if (released_since_purge_ < 4 * 1024 * 1024)
+            if (purge_pending_ || released_since_purge_ < 4 * 1024 * 1024)
                 return;
             purge_pending_ = true;
         }
         work_available_.notify_one();
     }
 
-    void retire_exec_image(AddressSpace& memory)
+    void request_idle_purge(const PhysicalInput* input, std::uint64_t observed)
     {
+        if (idle_purge_.load(std::memory_order_relaxed) != IdlePurge::Available)
+            return;
         {
             std::lock_guard lock { mutex_ };
-            if (mapping_count_ < 2U) {
-                mappings_.push_back(memory.retire_mappings(AddressSpace::Retirement::Exec));
-                ++mapping_count_;
-                ++statistics_.mappings;
-                work_available_.notify_one();
+            if (stopping_ || idle_purge_ != IdlePurge::Available)
+                return;
+            idle_purge_ = IdlePurge::Pending;
+            // Cover input published since the frontend poll, including a
+            // cancellation that arrived before the request became visible.
+            if (input && input->generation.generation() != observed) {
+                idle_purge_ = IdlePurge::Available;
                 return;
             }
         }
-        ++statistics_.synchronous_clears;
-        static_cast<void>(memory.retire_mappings(AddressSpace::Retirement::Exec));
+        work_available_.notify_one();
+    }
+
+    void cancel_idle_purge()
+    {
+        // Keep frequent input and frame notifications off the queue lock.
+        if (idle_purge_.load(std::memory_order_relaxed) != IdlePurge::Pending)
+            return;
+        std::lock_guard lock { mutex_ };
+        if (idle_purge_ == IdlePurge::Pending)
+            idle_purge_ = IdlePurge::Available;
+    }
+
+    void retire_exec_image(AddressSpace& memory)
+    {
+        // Detaching the old VM can flush files and reset a native runner.
+        // Let the worker finish earlier images while the owner does that.
+        auto retired = memory.retire_mappings(AddressSpace::Retirement::Exec);
+        std::unique_lock lock { mutex_ };
+        if (mapping_count_ >= 2U) {
+            ++statistics_.synchronous_clears;
+            return; // Destroy retired after releasing the queue lock.
+        }
+        mappings_.push_back(std::move(retired));
+        ++mapping_count_;
+        ++statistics_.mappings;
+        const bool wake = mappings_.size() == 1;
+        lock.unlock();
+        if (wake)
+            work_available_.notify_one();
     }
 
     [[nodiscard]] std::optional<std::uint64_t> pending_jit_code_bytes()
@@ -95,13 +132,19 @@ public:
         work_available_.notify_one();
     }
 
-    void finish()
+    void finish(std::vector<std::unique_ptr<Runtime>> remaining = {})
     {
         if (!worker_.joinable())
             return;
         const auto started = std::chrono::steady_clock::now();
         {
             std::lock_guard lock { mutex_ };
+            // The session has joined every lane and detached these owners.
+            // Transfer its storage once, without one enqueue/wake per task.
+            statistics_.runtimes += remaining.size();
+            statistics_.peak_runtimes = std::max(statistics_.peak_runtimes,
+                runtimes_.size() + remaining.size());
+            final_runtimes_ = std::move(remaining);
             stopping_ = true;
         }
         work_available_.notify_one();
@@ -117,6 +160,9 @@ public:
 private:
     void worker_loop()
     {
+        // Otherwise Linux/Android profiles attribute this thread's teardown
+        // to the control thread name inherited at creation.
+        name_runtime_thread("ilemu-reaper");
         using Clock = std::chrono::steady_clock;
         constexpr auto cooldown = std::chrono::seconds { 10 };
         auto next_purge = Clock::now() + cooldown;
@@ -124,7 +170,11 @@ private:
         for (;;) {
             // Coalesce exit storms and purge only after destruction, off
             // the control thread. A final idle purge needs no further exit.
-            if (purge_pending_ && runtimes_.empty() && Clock::now() >= next_purge) {
+            if ((purge_pending_ || idle_purge_ == IdlePurge::Pending) &&
+                !stopping_ && runtimes_.empty() && mappings_.empty() &&
+                !retired_jit_code_ && Clock::now() >= next_purge) {
+                if (idle_purge_ == IdlePurge::Pending)
+                    idle_purge_ = IdlePurge::Claimed;
                 purge_pending_ = false;
                 released_since_purge_ = 0;
                 retired_since_purge_ = 0;
@@ -163,8 +213,13 @@ private:
                     purge_pending_ = true;
                 mapping_turn_ = true;
             } else if (stopping_) {
+                // Preserve admission order after all earlier retirements.
+                // No live queue or purge work can intervene in this batch.
+                lock.unlock();
+                for (auto& runtime : final_runtimes_)
+                    runtime.reset();
                 return;
-            } else if (purge_pending_) {
+            } else if (purge_pending_ || idle_purge_ == IdlePurge::Pending) {
                 work_available_.wait_until(lock, next_purge);
             } else {
                 work_available_.wait(lock);
@@ -175,6 +230,7 @@ private:
     std::mutex mutex_;
     std::condition_variable work_available_;
     std::deque<std::unique_ptr<Runtime>> runtimes_;
+    std::vector<std::unique_ptr<Runtime>> final_runtimes_;
     std::deque<std::shared_ptr<AddressSpace::RetiredMappings>> mappings_;
     std::shared_ptr<Dynarmic::A32::NativeCodeSlab> retired_jit_code_;
     std::optional<std::uint64_t> retired_jit_code_bytes_;
@@ -182,6 +238,9 @@ private:
     bool mapping_turn_ { true };
     std::size_t retired_since_purge_ {};
     bool purge_pending_ {};
+    // One post-boot purge per session. All transitions hold mutex_.
+    enum class IdlePurge { Available, Pending, Claimed };
+    std::atomic<IdlePurge> idle_purge_ { IdlePurge::Available };
     std::size_t released_since_purge_ {};
     bool stopping_ {};
     Statistics statistics_;

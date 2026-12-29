@@ -314,7 +314,7 @@ void OpenGlesHle::register_es1_extra(UserlandHleRegistry& registry)
 {
     const auto add = [this, &registry](std::string_view symbol, auto handler) {
         registry.register_function("/OpenGLES.framework/OpenGLES",
-            std::string { symbol }, [this, handler](UserlandHleCall& call) {
+            symbol, [this, handler](UserlandHleCall& call) {
                 auto* context = current_context(call);
                 if (!context)
                     return set_gl_error(call, gl::invalid_operation);
@@ -324,7 +324,7 @@ void OpenGlesHle::register_es1_extra(UserlandHleRegistry& registry)
     for (auto symbol : { "_glFogf", "_glFogfv", "_glFogx", "_glFogxv",
              "_glPointParameterf", "_glPointParameterfv", "_glPointParameterx",
              "_glPointParameterxv" })
-        registry.register_function("/OpenGLES.framework/OpenGLES", symbol, setter(&OpenGlesHle::set_parameter));
+        registry.register_function("/OpenGLES.framework/OpenGLES", symbol, setter<&OpenGlesHle::set_parameter>());
 
     const auto plane = [this](UserlandHleCall& call, ContextState& context) {
         const auto index = call.argument(0) - gl::clip_plane0;

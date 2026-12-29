@@ -11,10 +11,12 @@
 #include <cstdint>
 #include <array>
 #include <bitset>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "foundation/memory_permission.hpp"
 
@@ -43,14 +45,25 @@ template <typename Address>
 class BasicVmMap {
 public:
     BasicVmMap() = default;
-    BasicVmMap(const BasicVmMap&) = default;
-    BasicVmMap& operator=(const BasicVmMap&) = default;
+    BasicVmMap(const BasicVmMap& other) { *this = other; }
+    BasicVmMap& operator=(const BasicVmMap& other)
+    {
+        if (this != &other) {
+            if (other.storage_)
+                other.storage_->published.store(true, std::memory_order_release);
+            storage_ = other.storage_;
+            mapped_bytes_ = other.mapped_bytes_;
+            purgable_regions_ = other.purgable_regions_;
+            invalidate_cache();
+        }
+        return *this;
+    }
     BasicVmMap(BasicVmMap&& other) noexcept { *this = std::move(other); }
     BasicVmMap& operator=(BasicVmMap&& other) noexcept
     {
         if (this != &other) {
             clear();
-            regions_.swap(other.regions_);
+            storage_ = std::move(other.storage_);
             mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
             purgable_regions_ = std::exchange(other.purgable_regions_, 0);
             other.invalidate_cache();
@@ -92,6 +105,7 @@ public:
 
     [[nodiscard]] bool accessible(
         Address start, std::uint64_t end, MemoryPermission access) const;
+    [[nodiscard]] bool writable_data(Address start, std::uint64_t end) const;
     [[nodiscard]] bool overlaps(Address start, std::uint64_t end,
         MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
@@ -102,13 +116,27 @@ public:
             return *summary;
         return lookup_summary(address);
     }
+    // Fork needs only exceptional intervals. A single ordered walk avoids
+    // a tree search and a purgable-object pin for every ordinary region.
+    [[nodiscard]] std::vector<MappingRegion> non_copy_regions() const
+    {
+        std::vector<MappingRegion> result;
+        if (!storage_ || !storage_->may_have_non_copy)
+            return result;
+        for (const auto& [address, region] : regions()) {
+            if (region.inheritance != VmInheritance::Copy)
+                result.push_back({ address, region.end, region.permissions,
+                    region.inheritance, region.maximum_permissions, region.purgable });
+        }
+        return result;
+    }
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
-    [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
+    [[nodiscard]] std::size_t region_count() const { return regions().size(); }
     [[nodiscard]] std::uint64_t mapped_bytes() const { return mapped_bytes_; }
     bool has_purgable_regions() const { return purgable_regions_ != 0; }
     void clear()
     {
-        regions_.clear();
+        storage_.reset();
         purgable_regions_ = 0;
         mapped_bytes_ = 0;
         invalidate_cache();
@@ -125,6 +153,8 @@ private:
     };
 
     void split_at(std::uint64_t point);
+    template <typename Accept>
+    [[nodiscard]] bool covered_by(Address start, std::uint64_t end, Accept accept) const;
     [[nodiscard]] std::optional<RegionSummary> lookup_summary(Address address) const;
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
@@ -148,16 +178,45 @@ private:
     }
 
     std::uint64_t mapped_bytes_ {};
-    std::map<Address, Region> regions_;
+    using Regions = std::map<Address, Region>;
+    struct RegionStorage {
+        Regions entries;
+        // Publication is sticky. A departing reader never grants another
+        // owner permission to mutate an interval tree it has observed.
+        std::atomic<bool> published {};
+        // Conservative across unmap. Copy-only maps skip the fork walk.
+        bool may_have_non_copy {};
+        RegionStorage() = default;
+        RegionStorage(const RegionStorage& source)
+            : entries(source.entries), may_have_non_copy(source.may_have_non_copy) {}
+    };
+    std::shared_ptr<RegionStorage> storage_;
+    [[nodiscard]] const Regions& regions() const noexcept
+    {
+        static const Regions empty;
+        return storage_ ? storage_->entries : empty;
+    }
+    [[nodiscard]] Regions& writable_regions()
+    {
+        if (!storage_)
+            storage_ = std::make_shared<RegionStorage>();
+        else if (storage_->published.load(std::memory_order_acquire))
+            storage_ = std::make_shared<RegionStorage>(*storage_);
+        return storage_->entries;
+    }
     std::size_t purgable_regions_ {};
     [[nodiscard]] const RegionSummary* cached_summary(Address address) const noexcept
     {
         const auto contains = [address](const RegionSummary& region) {
             return address >= region.address && address < region.end;
         };
-        for (const auto& region : recent_regions_)
+        // Successive permission checks commonly concern the just-filled
+        // region. Walk the existing ring newest first without moving entries.
+        for (std::size_t i = 1; i <= recent_regions_.size(); ++i) {
+            const auto& region = recent_regions_[(recent_next_ - i) % recent_regions_.size()];
             if (contains(region))
                 return &region;
+        }
         const auto index = summary_index(address);
         if (!valid_summaries_[index] || !contains(summary_cache_[index]))
             return nullptr;

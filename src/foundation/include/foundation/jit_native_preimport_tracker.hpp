@@ -218,6 +218,8 @@ public:
             return;
 
         SpinLockGuard guard { preimport_lock_ };
+        if (!ready_count_.load(std::memory_order_relaxed))
+            return;
         for (std::size_t index = 0; index < locations_.size(); ++index) {
             auto& location = locations_[index];
             const auto known = location.load(std::memory_order_acquire);

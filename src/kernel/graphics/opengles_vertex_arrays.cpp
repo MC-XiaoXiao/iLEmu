@@ -14,10 +14,10 @@ namespace ilemu {
 void OpenGlesHle::register_vertex_arrays(
     UserlandHleRegistry& registry, const std::array<const char*, 4>& symbols)
 {
-    const auto add = [&registry](std::string symbol,
+    const auto add = [&registry](std::string_view symbol,
                          UserlandHleRegistry::Handler handler) {
         registry.register_function("/OpenGLES.framework/OpenGLES",
-            std::move(symbol), std::move(handler));
+            symbol, std::move(handler));
     };
     const auto validate_range = [this](UserlandHleCall& call) {
         const auto count = static_cast<std::int32_t>(call.argument(0));

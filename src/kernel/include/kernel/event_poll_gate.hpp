@@ -34,7 +34,7 @@ public:
     }
     void subscribe(Subscription& task, const Mask& mask)
     {
-        if (task.source == &source_ && task.mask == mask)
+        if (source_.matches(task) && task.mask == mask)
             return;
         std::lock_guard lock { writers_ };
         source_.update_subscription(task, mask);

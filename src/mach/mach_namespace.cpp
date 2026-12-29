@@ -236,6 +236,8 @@ void MachNamespaceTable::unindex_name(
         if (object_names->second.rights & type_mask(Right::Send))
             remove_send_space(object);
         remove_sender(space.task, object);
+        if (space.last_object == object)
+            space.last_names = nullptr;
         space.names_by_object.erase(object_names);
     } else {
         refresh_indexed_rights(space, object);
@@ -283,8 +285,6 @@ bool MachNamespaceTable::install(TaskId task, MachName name, MachObject object,
         add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
         if (type & ~existing->second.type)
             space.note_topology_change();
-        else
-            ++space.value_generation;
         add_types(existing->second, type, user_references, true);
         return true;
     }
@@ -336,8 +336,6 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
                 add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
                 if (type & ~entry.type)
                     space.note_topology_change();
-                else
-                    ++space.value_generation;
                 add_types(entry, type, 1, true);
                 return name;
             }
@@ -351,26 +349,40 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
     return preferred_name;
 }
 
-std::optional<NameEntry> MachNamespaceTable::lookup(
-    TaskId task, MachName name) const
+void MachNamespaceTable::Space::erase_entry(Entries::iterator entry)
+{
+    auto& slot = slot_for(entry->first);
+    if (slot.name == entry->first)
+        slot = {};
+    entries.erase(entry);
+}
+
+const NameEntry* MachNamespaceTable::find_entry(TaskId task, MachName name) const
 {
     const auto* space = find_space(task);
     if (!space)
-        return std::nullopt;
-    auto& slot = space->lookup_cache[((name >> 8U) ^ name) & 63U];
-    if (slot.generation == space->value_generation && slot.name == name)
+        return nullptr;
+    auto& slot = space->slot_for(name);
+    if (slot.name == name)
         return slot.entry;
     const auto entry = space->entries.find(name);
     if (entry == space->entries.end())
-        return std::nullopt;
-    slot = { space->value_generation, name, entry->second };
+        return nullptr;
+    slot = { name, &entry->second };
     return slot.entry;
+}
+
+std::optional<NameEntry> MachNamespaceTable::lookup(
+    TaskId task, MachName name) const
+{
+    const auto* entry = find_entry(task, name);
+    return entry ? std::optional { *entry } : std::nullopt;
 }
 
 std::optional<MachObject> MachNamespaceTable::resolve(
     TaskId task, MachName name) const
 {
-    const auto entry = lookup(task, name);
+    const auto* entry = find_entry(task, name);
     return entry ? std::optional { entry->object } : std::nullopt;
 }
 
@@ -399,16 +411,28 @@ std::optional<MachName> MachNamespaceTable::name_for(
     return std::nullopt;
 }
 
+const MachNamespaceTable::ObjectNames* MachNamespaceTable::Space::find_object(MachObject object) const
+{
+    if (last_object == object && last_names)
+        return last_names;
+    const auto found = names_by_object.find(object);
+    if (found == names_by_object.end())
+        return nullptr;
+    last_object = object;
+    last_names = &found->second;
+    return last_names;
+}
+
 std::optional<MachName> MachNamespaceTable::receive_name_for(TaskId task, MachObject object) const
 {
     const auto* space = find_space(task);
     if (!space)
         return std::nullopt;
-    const auto it = space->names_by_object.find(object);
-    if (it == space->names_by_object.end() || !(it->second.rights & type_mask(Right::Receive)))
+    const auto* indexed = space->find_object(object);
+    if (!indexed || !(indexed->rights & type_mask(Right::Receive)))
         return std::nullopt;
-    if (!it->second.names.many)
-        return it->second.names.first;
+    if (!indexed->names.many)
+        return indexed->names.first;
     return name_for(task, object, Right::Receive);
 }
 
@@ -417,7 +441,7 @@ std::optional<MachTypeMask> MachNamespaceTable::type(
 {
     if (name == dead_name)
         return type_mask(Right::DeadName);
-    const auto entry = lookup(task, name);
+    const auto* entry = find_entry(task, name);
     return entry ? std::optional { entry->type } : std::nullopt;
 }
 
@@ -427,9 +451,8 @@ bool MachNamespaceTable::owns_right(
     const auto* space = find_space(task);
     if (!space)
         return false;
-    const auto names = space->names_by_object.find(object);
-    return names != space->names_by_object.end() &&
-           (names->second.rights & type_mask(right)) != 0U;
+    const auto* indexed = space->find_object(object);
+    return indexed && (indexed->rights & type_mask(right)) != 0U;
 }
 
 std::vector<NamedEntry> MachNamespaceTable::entries(TaskId task) const
@@ -453,7 +476,7 @@ bool MachNamespaceTable::contains_task(TaskId task) const
 
 bool MachNamespaceTable::contains(TaskId task, MachName name) const
 {
-    return lookup(task, name).has_value();
+    return find_entry(task, name) != nullptr;
 }
 
 std::size_t MachNamespaceTable::right_reference_count(
@@ -479,7 +502,7 @@ std::size_t MachNamespaceTable::right_reference_count(
 std::optional<std::uint32_t> MachNamespaceTable::user_references(
     TaskId task, MachName name, Right right) const
 {
-    const auto entry = lookup(task, name);
+    const auto* entry = find_entry(task, name);
     if (!entry || (entry->type & type_mask(right)) == 0) {
         return std::nullopt;
     }
@@ -504,7 +527,7 @@ bool MachNamespaceTable::rename(
     auto& entries = space->second.entries;
     entries.emplace(new_name, old_entry->second);
     space->second.note_topology_change();
-    entries.erase(old_name); // emplace may have invalidated old_entry.
+    space->second.erase_entry(entries.find(old_name)); // emplace may have invalidated old_entry.
     if (names.many) {
         auto& aliases = *names.many;
         auto pos = std::lower_bound(aliases.begin(), aliases.end(), old_name);
@@ -546,7 +569,6 @@ bool MachNamespaceTable::modify_references(
         if (references > maximum || amount > maximum - references) {
             return false;
         }
-        ++space->second.value_generation;
         references += amount;
         return true;
     }
@@ -555,14 +577,12 @@ bool MachNamespaceTable::modify_references(
     if (magnitude > references)
         return false;
     references -= static_cast<std::uint32_t>(magnitude);
-    if (references != 0 && magnitude)
-        ++space->second.value_generation;
     if (references == 0) {
         space->second.note_topology_change();
         entry->second.type &= ~mask;
         if (entry->second.type == 0) {
             unindex_name(space->second, entry->second.object, name);
-            space->second.entries.erase(entry);
+            space->second.erase_entry(entry);
         } else {
             refresh_indexed_rights(space->second, entry->second.object);
         }
@@ -582,7 +602,7 @@ std::optional<NameEntry> MachNamespaceTable::destroy_name(
     space->second.note_topology_change();
     auto removed = entry->second;
     unindex_name(space->second, removed.object, name);
-    space->second.entries.erase(entry);
+    space->second.erase_entry(entry);
     return removed;
 }
 
@@ -657,7 +677,7 @@ bool MachNamespaceTable::remove_type(
     }
     if (entry->second.type == 0) {
         unindex_name(space->second, entry->second.object, name);
-        space->second.entries.erase(entry);
+        space->second.erase_entry(entry);
     } else {
         refresh_indexed_rights(space->second, entry->second.object);
     }
@@ -684,7 +704,6 @@ bool MachNamespaceTable::deallocate(TaskId task, MachName name)
                                                         : Right::DeadName;
     auto& references = entry->second.user_references[right_index(released)];
     if (references > 1) {
-        ++space->second.value_generation;
         --references;
         return true;
     }
@@ -693,7 +712,7 @@ bool MachNamespaceTable::deallocate(TaskId task, MachName name)
     entry->second.type &= ~type_mask(released);
     if (entry->second.type == 0) {
         unindex_name(space->second, entry->second.object, name);
-        space->second.entries.erase(entry);
+        space->second.erase_entry(entry);
     } else {
         refresh_indexed_rights(space->second, entry->second.object);
     }

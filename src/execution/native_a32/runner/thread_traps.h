@@ -4,6 +4,38 @@
 #include "../protocol.h"
 #include <stdbool.h>
 
+// At -Oz even a constant divisor can call an EABI helper with guest TLS.
+// For a constant d > 1, floor(2^32 / d) underestimates by at most one
+// quotient unit. Correct the residual after the high-half multiply.
+static inline __attribute__((always_inline)) uint32_t divide_u32_constant(uint32_t value, uint32_t d)
+{
+    const uint32_t reciprocal = (uint32_t)((UINT64_C(1) << 32) / d);
+    const uint32_t quotient = (uint32_t)(((uint64_t)value * reciprocal) >> 32);
+    return quotient + (value - quotient * d >= d);
+}
+
+// ARMv7 has no 64-bit divide. Compute the high half of ns * floor(2^64 / 1e9)
+// with 32-bit products. This estimate is at most one second short, so the
+// remainder fits in 32 bits even before correction. Both wire ABIs use the
+// low 32 bits of seconds, including for a saturated wall clock.
+struct ClockParts { uint32_t seconds, nanoseconds; };
+
+static inline struct ClockParts split_nanoseconds(uint64_t ns)
+{
+    const uint64_t reciprocal = UINT64_MAX / 1000000000U;
+    const uint32_t a = (uint32_t)reciprocal, b = (uint32_t)(reciprocal >> 32);
+    const uint32_t lo = (uint32_t)ns, hi = (uint32_t)(ns >> 32);
+    const uint64_t middle = ((uint64_t)lo * a >> 32) + (uint64_t)hi * a + (uint64_t)lo * b;
+    uint32_t seconds = hi * b + (uint32_t)(middle >> 32);
+    uint32_t nanos = lo - seconds * 1000000000U;
+    if (nanos >= 1000000000U) {
+        ++seconds;
+        nanos -= 1000000000U;
+    }
+    const struct ClockParts parts = { seconds, nanos };
+    return parts;
+}
+
 // Register calls snapshot their arguments before returning to the guest.
 // Keep multi-destination clock writes behind replay of that journal.
 static inline bool ilemu_thread_entry_ordered(const IlemuKernelView *view,
@@ -55,8 +87,8 @@ static inline bool ilemu_timeofday_copyout(uint32_t tv, uint32_t tz, uint32_t ma
 {
     if (!writable(tv) || !writable(tz) || !writable(mach))
         return false;
-    write_clock_pair(tv, (uint32_t)(wall / 1000000000U),
-        (uint32_t)(wall % 1000000000U) / 1000U);
+    const struct ClockParts parts = split_nanoseconds(wall);
+    write_clock_pair(tv, parts.seconds, divide_u32_constant(parts.nanoseconds, 1000U));
     write_clock_pair(tz, 0, 0);
     write_clock_pair(mach, (uint32_t)now, (uint32_t)(now >> 32));
     return true;

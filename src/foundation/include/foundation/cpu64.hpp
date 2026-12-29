@@ -32,7 +32,7 @@ private:
     friend class Cpu64;
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    std::uint64_t prior_slice_ticks_ {};
+    [[maybe_unused]] std::uint64_t prior_slice_ticks_ {}; // Preserve the cache object layout.
 };
 
 // The N51 A7 architecture counter has a fixed 24 MHz clock.

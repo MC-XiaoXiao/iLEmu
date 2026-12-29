@@ -90,9 +90,9 @@ bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
                 { process_.pid, static_cast<std::uint32_t>(processor) }));
             bsd_error(cpu, darwin::error::interrupted);
             completed = true;
-        } else if (const auto pending = pending_ulock_waits_.find(processor);
-                   pending != pending_ulock_waits_.end()) {
-            const auto no_errno = (pending->second.flags & 0x01000000U) != 0U;
+        } else if (const auto ulock = pending_ulock_waits_.find(processor);
+                   ulock != pending_ulock_waits_.end()) {
+            const auto no_errno = (ulock->second.flags & 0x01000000U) != 0U;
             finish_ulock_wait(processor);
             if (no_errno)
                 bsd_success(cpu, 0U - darwin::error::interrupted);

@@ -80,6 +80,27 @@ void CompatibilityKernel::clear_ulock_waits()
     pending_ulock_waits_.clear();
 }
 
+bool CompatibilityKernel::try_ulock_wait_mismatch(Cpu& cpu)
+{
+    const auto& r = cpu.registers();
+    const auto opcode = r[0] & opcode_mask;
+    const auto flags = r[0] & ~opcode_mask;
+    if ((opcode != compare_and_wait && opcode != unfair_lock) ||
+        (flags & ~(no_errno | workqueue_contention)) || !r[1] || (r[1] & 3U) ||
+        !memory_.private_anonymous_range(r[1], 4U))
+        return false;
+    if (const auto lock = ulocks_.find(r[1]);
+        lock != ulocks_.end() && lock->second.opcode != opcode)
+        return false;
+    // Linearize the mismatch at one resident read. Both flags leave this
+    // success result unchanged. Equality requires the blocking handler.
+    const auto value = memory_.read_resident_u32(r[1]);
+    if (!value || *value == r[2])
+        return false;
+    bsd_success(cpu, 0);
+    return true;
+}
+
 void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
 {
     const auto& registers = cpu.registers();

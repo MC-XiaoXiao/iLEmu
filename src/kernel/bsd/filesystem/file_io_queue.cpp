@@ -32,7 +32,7 @@ void FileIoQueue::stage(std::shared_ptr<FileIoOperation> operation)
     {
         const std::lock_guard owners { owners_mutex_ };
         operations_.push_back(std::move(operation));
-        publish_size_locked();
+        publish_ownership_locked();
     }
     bytes_ += size;
 }
@@ -86,7 +86,7 @@ void FileIoQueue::retire_front()
     {
         const std::lock_guard owners { owners_mutex_ };
         operations_.pop_front();
-        publish_size_locked();
+        publish_ownership_locked();
     }
 }
 void FileIoQueue::start()
@@ -157,7 +157,7 @@ void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
     {
         const std::lock_guard owners { owners_mutex_ };
         operations_.erase(found);
-        publish_size_locked();
+        publish_ownership_locked();
     }
     operation->error = darwin::error::operation_canceled;
     operation->committed = true;
@@ -179,22 +179,13 @@ void FileIoQueue::abandon(std::uint32_t owner)
                     operation->cancelled = true;
             }
 }
-bool FileIoQueue::owns(std::uint32_t owner) const
+bool FileIoQueue::owns_multiple(std::uint32_t owner, bool concurrent) const
 {
-    if (empty())
-        return false;
-    const std::lock_guard lock { owners_mutex_ };
-    return owns_locked(owner);
-}
-bool FileIoQueue::owns_concurrent(std::uint32_t owner) const
-{
-    if (empty())
-        return false;
-    const std::unique_lock lock { owners_mutex_, std::try_to_lock };
-    return !lock.owns_lock() || owns_locked(owner);
-}
-bool FileIoQueue::owns_locked(std::uint32_t owner) const
-{
+    std::unique_lock lock { owners_mutex_, std::defer_lock };
+    if (!concurrent)
+        lock.lock();
+    else if (!lock.try_lock())
+        return true;
     for (const auto* list : { &operations_, &admissions_ })
         if (std::any_of(
                 list->begin(), list->end(), [owner](const auto& operation) {

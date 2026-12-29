@@ -102,20 +102,50 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
         return;
     }
 
-    const auto descriptor = registers[0];
+    static_cast<void>(dispatch_bsd_semaphore_operation(cpu, number, false));
+}
+
+bool CompatibilityKernel::dispatch_bsd_semaphore_operation(
+    Cpu& cpu, std::uint32_t number, bool lane)
+{
+    const auto descriptor = cpu.registers()[0];
     const auto descriptor_entry =
         posix_semaphore_descriptors_.find(descriptor);
     if (descriptor_entry == posix_semaphore_descriptors_.end()) {
         bsd_error(cpu, darwin::error::bad_file_descriptor);
-        return;
+        return true;
     }
     const auto semaphore_object = descriptor_entry->second;
     {
+        // mutex_ pins the descriptor. Keep mach_mutex across authorization,
+        // the no-wait/no-wake decision and the count update. A contended
+        // wait or post must return to the owner before changing any state.
         const std::lock_guard lock { shared_state_->mach_mutex };
+        if (lane && (!semaphore_object->waiters.empty() ||
+                (number == darwin::syscall::posix_semaphore_wait && semaphore_object->count <= 0)))
+            return false;
         if (const auto denied = bsd::named_semaphore::authorize_locked(
                 *shared_state_, process_.pid)) {
             bsd_error(cpu, denied);
-            return;
+            return true;
+        }
+        if (number == darwin::syscall::posix_semaphore_try_wait ||
+            (lane && number == darwin::syscall::posix_semaphore_wait)) {
+            if (semaphore_object->count > 0) {
+                --semaphore_object->count;
+                bsd_success(cpu, 0);
+            } else {
+                bsd_error(cpu, darwin::error::would_block);
+            }
+            return true;
+        }
+        if (lane && number == darwin::syscall::posix_semaphore_post) {
+            const auto result = signal_semaphore_state_locked(*semaphore_object, false, true);
+            if (result == 0)
+                bsd_success(cpu, 0);
+            else
+                bsd_error(cpu, darwin::error::invalid_argument);
+            return true;
         }
     }
 
@@ -125,23 +155,7 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
         // implementation calls internally so waits block instead of polling.
         wait_on_semaphore_object(cpu, 0, std::nullopt,
             std::nullopt, true, descriptor, std::nullopt, semaphore_object);
-        return;
-    }
-
-    if (number == darwin::syscall::posix_semaphore_try_wait) {
-        bool acquired = false;
-        {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            if (semaphore_object->count > 0) {
-                --semaphore_object->count;
-                acquired = true;
-            }
-        }
-        if (!acquired)
-            bsd_error(cpu, darwin::error::would_block);
-        else
-            bsd_success(cpu, 0);
-        return;
+        return true;
     }
 
     if (number == darwin::syscall::posix_semaphore_post) {
@@ -157,11 +171,12 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
             bsd_success(cpu, 0);
         else
             bsd_error(cpu, darwin::error::invalid_argument);
-        return;
+        return true;
     }
 
     trace_unknown(cpu, "POSIX semaphore syscall", number);
     bsd_error(cpu, bsd_support::not_implemented);
+    return true;
 }
 
 } // namespace ilemu

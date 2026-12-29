@@ -43,6 +43,7 @@ private:
     // boundary.
     std::recursive_mutex mutex_;
     Cpu* owner_ = nullptr;
+    bool observing_writes_ {};
     bool host_checkpoint_requested_ { };
     std::optional<MemoryFault> callback_fault_;
     std::optional<std::chrono::steady_clock::time_point> preemption_started_;

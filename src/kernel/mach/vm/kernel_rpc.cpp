@@ -95,7 +95,7 @@ bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
         const auto size = wide ? std::uint64_t { registers[3] } |
             (std::uint64_t { registers[4] } << 32U) : registers[2];
         registers[0] = vm_mig::Protection::execute(memory_, cpu, address, size,
-            wide, registers[wide ? 5U : 3U] != 0U, registers[wide ? 6U : 4U]);
+            wide, registers[wide ? 5U : 3U] != 0U, registers[wide ? 6U : 4U], lane);
         return true;
     }
 
@@ -109,7 +109,7 @@ bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
         ? static_cast<std::uint64_t>(registers[3]) |
               (static_cast<std::uint64_t>(registers[4]) << 32U)
         : registers[2];
-    registers[0] = vm_mig::Deallocation::execute(memory_, cpu, address, size, wide);
+    registers[0] = vm_mig::Deallocation::execute(memory_, cpu, address, size, wide, lane);
     return true;
 }
 

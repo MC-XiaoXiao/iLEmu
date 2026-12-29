@@ -49,6 +49,7 @@ CompatibilityKernel::receive_kevent_mach_message(
         .receive_name = name,
         .options = options,
         .processor = processor,
+        .deadline = std::nullopt,
         .receive_object = object,
         .receive_is_port_set = shared_state_->mach_port_sets.contains(*object),
     };

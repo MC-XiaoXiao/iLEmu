@@ -145,6 +145,7 @@ void CompatibilityKernel::release_process_descriptors()
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
+    reset_workqueue_entry();
     ++host_poll_descriptor_generation_;
 }
 
@@ -286,6 +287,9 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 
     auto& registers = cpu.registers();
     switch (number) {
+    case 327: // issetugid
+        bsd_success(cpu, process_.credentials_changed ? 1U : 0U);
+        return;
     case kernel_bsd::uuid_policy::syscall_number: {
         const auto error = kernel_bsd::uuid_policy::control(memory_, process_,
             registers[0], registers[1], registers[2]);
@@ -360,29 +364,20 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             return;
         }
 
-        const auto target_is_live = [&](std::uint32_t pid) {
-            if (pid == 0 || pid == process_.pid)
-                return true;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            const auto target = shared_state_->processes.find(pid);
-            return target != shared_state_->processes.end() &&
-                   !target->second.exited;
-        };
-        const auto target_priority = [&](std::uint32_t pid) {
+        const auto target_priority = [&](std::uint32_t pid) -> std::optional<std::int32_t> {
             if (pid == 0 || pid == process_.pid)
                 return process_.nice_value;
             std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
-            return target == shared_state_->processes.end()
-                       ? std::int32_t { }
-                       : target->second.nice_value;
+            if (target == shared_state_->processes.end() || target->second.exited)
+                return std::nullopt;
+            return target->second.nice_value;
         };
 
         std::optional<std::int32_t> priority;
         switch (which) {
         case darwin::resource::priority_process:
-            if (target_is_live(who))
-                priority = target_priority(who);
+            priority = target_priority(who);
             break;
         case darwin::resource::priority_process_group:
         case darwin::resource::priority_user: {
@@ -418,7 +413,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             priority = 0;
             break;
         case darwin::resource::priority_darwin_process:
-            if (target_is_live(who)) {
+            if (target_priority(who)) {
                 // The firmware uses this query to inspect the process
                 // background policy. The default policy is foreground.
                 priority = 0;
@@ -465,7 +460,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 }
                 requested[index] = *value;
             }
-            action = requested;
+            set_signal_action(signal, requested);
             discard_ignored_signal(signal);
         }
         bsd_success(cpu, 0);

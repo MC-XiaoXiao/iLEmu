@@ -86,37 +86,9 @@ JitWorkSchedule JitWorkScheduler::schedule(
     const JitWorkScheduleRequest& request) const noexcept
 {
     JitWorkSchedule result;
-    const auto find_first = [&](auto predicate) -> const JitWorkCandidate* {
-        const auto found = std::find_if(
-            request.candidates.begin(), request.candidates.end(), predicate);
-        return found == request.candidates.end() ? nullptr : &*found;
-    };
-    const auto transition = find_first([](const JitWorkCandidate& candidate) {
-        return candidate.foreground_transition_destination;
-    });
-    // A pending foreground transition is demand-only. Even independent
-    // Portable workers share host cores, memory bandwidth and the artifact
-    // store with the Guest, while Native prediction additionally publishes
-    // into the demand slab. Defer every speculative candidate until the
-    // transition reaches a terminal state rather than attempting to infer
-    // spare frame time from an incomplete animation.
-    if (transition != nullptr) {
-        note_skip(result, JitWorkScheduleSkip::GuestBusy);
-        return result;
-    }
-    const auto activation = find_first([](const JitWorkCandidate& candidate) {
-        return candidate.image_activation_pending;
-    });
-    const auto active =
-        activation != nullptr
-            ? activation
-            : find_first([](const JitWorkCandidate& candidate) {
-                  return candidate.active_client;
-              });
-    const auto scanout = find_first([](const JitWorkCandidate& candidate) {
-        return candidate.scanout_owner;
-    });
-
+    const JitWorkCandidate* activation = nullptr;
+    const JitWorkCandidate* active = nullptr;
+    const JitWorkCandidate* scanout = nullptr;
     const auto lane_limit = std::min(
         request.maximum_translation_lanes, jit_work_schedule_maximum_entries);
     const auto active_worker_count = [](const JitWorkCandidate& candidate) {
@@ -125,23 +97,25 @@ JitWorkSchedule JitWorkScheduler::schedule(
     };
     std::size_t occupied_lanes { };
     for (const auto& candidate : request.candidates) {
+        // Even independent portable workers contend with demand translation
+        // during a foreground transition. Defer all speculative work.
+        if (candidate.foreground_transition_destination) {
+            note_skip(result, JitWorkScheduleSkip::GuestBusy);
+            return result;
+        }
+        if (!activation && candidate.image_activation_pending)
+            activation = &candidate;
+        if (!active && candidate.active_client)
+            active = &candidate;
+        if (!scanout && candidate.scanout_owner)
+            scanout = &candidate;
         occupied_lanes +=
             std::min(active_worker_count(candidate), candidate.worker_capacity);
     }
+    if (activation)
+        active = activation;
     std::size_t available_lanes =
         occupied_lanes >= lane_limit ? 0U : lane_limit - occupied_lanes;
-    const auto planned_worker_count =
-        [&result](std::uint64_t identity,
-            std::optional<JitScheduledTarget> target = std::nullopt) {
-            std::size_t count { };
-            for (std::size_t index = 0; index < result.size; ++index) {
-                if (result.entries[index].candidate_identity == identity &&
-                    (!target || result.entries[index].target == *target)) {
-                    ++count;
-                }
-            }
-            return count;
-        };
 
     const auto admit = [&](const JitWorkCandidate* candidate,
                            bool count_missing, JitWorkClass work_class) {
@@ -152,8 +126,16 @@ JitWorkSchedule JitWorkScheduler::schedule(
         }
         const auto candidate_capacity = std::min(
             candidate->worker_capacity, jit_work_maximum_translation_lanes);
-        const auto candidate_active = active_worker_count(*candidate) +
-                                      planned_worker_count(candidate->identity);
+        auto candidate_active = active_worker_count(*candidate);
+        auto native_workers = candidate->active_native_workers;
+        for (std::size_t index = 0; index < result.size; ++index) {
+            const auto& entry = result.entries[index];
+            if (entry.candidate_identity == candidate->identity) {
+                ++candidate_active;
+                if (entry.target == JitScheduledTarget::NativeCode)
+                    ++native_workers;
+            }
+        }
         if (candidate_capacity == 0U ||
             candidate_active >= candidate_capacity || available_lanes == 0U) {
             note_skip(result, JitWorkScheduleSkip::WorkerBusy);
@@ -200,10 +182,6 @@ JitWorkSchedule JitWorkScheduler::schedule(
             return;
         }
         const auto native_target = target == JitScheduledTarget::NativeCode;
-        const auto planned_native = planned_worker_count(candidate->identity,
-            JitScheduledTarget::NativeCode);
-        const auto native_workers =
-            candidate->active_native_workers + planned_native;
         if (native_target && native_workers != 0U) {
             note_skip(result, JitWorkScheduleSkip::WorkerBusy);
             return;

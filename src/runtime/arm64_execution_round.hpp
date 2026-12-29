@@ -31,11 +31,11 @@ public:
         // Give an explicit handoff its bound CPU before an ordinary lookup
         // can take the same thread from the shared run queue.
         if (preferred) {
-            const auto info = scheduler_.info(*preferred);
+            const auto info = scheduler_.dispatch_info(*preferred);
             if (info && info->bound_processor)
                 first = *info->bound_processor;
         }
-        for (std::size_t offset = 0; offset < count && remaining_ticks != 0;
+        for (std::size_t offset = 0; offset < count && remaining_ticks && scheduler_.runnable_count();
             ++offset) {
             const auto processor = (first + offset) % count;
             const auto hint = offset == 0 ? preferred : std::nullopt;

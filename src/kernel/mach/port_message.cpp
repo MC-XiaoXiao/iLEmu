@@ -203,23 +203,23 @@ std::optional<std::uint32_t> Lifecycle::dispatch_locked(
 std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& process, std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
+    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address,
+    std::span<const std::byte> captured)
 {
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
-    const auto capacity =
-        identifier == id(Routine::mach_port_allocate) ? 48U : 44U;
-    const auto size = request_size(identifier);
-    const auto destination = mach_ipc::validate_task_rpc_locked(
-        memory, state, process, registers, bits, reply_name, size, capacity);
-    if (!destination)
-        return std::nullopt;
     constexpr auto maximum_request_size =
         mach_port_mod_refs_arguments.back().request_offset +
         sizeof(std::uint32_t);
     std::array<std::byte, maximum_request_size> storage;
-    const auto bytes = std::span { storage }.first(size);
-    if (!memory.copy_out(registers[0], bytes) ||
-        read_little_word(bytes, 16U) != 0U)
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
+        return std::nullopt;
+    const auto identifier = read_little_word(bytes, 20U);
+    const auto capacity =
+        identifier == id(Routine::mach_port_allocate) ? 48U : 44U;
+    const auto size = request_size(identifier);
+    const auto destination = mach_ipc::validate_task_rpc_locked(
+        memory, state, process, registers, bits, reply_name, size, capacity, false, bytes);
+    if (!destination)
         return std::nullopt;
     state.mach_port_objects.make_send_once(destination->reply_object);
     const auto result = evaluate_locked(state, destination->task_object, bytes);
