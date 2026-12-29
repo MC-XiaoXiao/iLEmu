@@ -1013,7 +1013,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             PerfSubmitReason reason = PerfSubmitReason::Other,
             VkSemaphore wait_semaphore = VK_NULL_HANDLE,
             VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VkSemaphore signal_semaphore = VK_NULL_HANDLE);
+            VkSemaphore signal_semaphore = VK_NULL_HANDLE,
+            PerfGlesSync sync = PerfGlesSync::Flush);
         void wait_for_slot(CommandSlot& slot);
         [[nodiscard]] bool try_wait_for_slot(CommandSlot& slot);
         void wait_for_all_slots();
@@ -3477,9 +3478,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     void VulkanGlesRenderer::submit_commands(bool wait, PerfSubmitReason reason,
         VkSemaphore wait_semaphore, VkPipelineStageFlags wait_stage,
-        VkSemaphore signal_semaphore)
+        VkSemaphore signal_semaphore, PerfGlesSync sync)
     {
         if (!command_recording_) {
+            if (reason == PerfSubmitReason::GlesSync)
+                performance_counters().record_gles_sync(PerfGlesSync::CleanElided);
             if (wait)
                 wait_for_all_slots();
             return;
@@ -3549,6 +3552,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             command_slot_index_ = (command_slot_index_ + 1U) % guest_slot_count;
         }
         performance_counters().record_submit(reason);
+        if (reason == PerfSubmitReason::GlesSync)
+            performance_counters().record_gles_sync(sync);
         if (wait)
             wait_for_slot(submitted);
     }
@@ -4528,8 +4533,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // recording commands and clear it only after submission or discard.
         // Leave failure bookkeeping on the serialized path.
         if (!command_recording_.load(std::memory_order_acquire) &&
-            failure_reason() == PerfFallbackReason::None)
+            failure_reason() == PerfFallbackReason::None) {
+            performance_counters().record_gles_sync(PerfGlesSync::CleanElided);
             return true;
+        }
         std::lock_guard lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
@@ -4568,7 +4575,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (target && !targets_.contains(*target))
             return true;
         try {
-            submit_commands(false, reason);
+            submit_commands(false, reason, VK_NULL_HANDLE, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_NULL_HANDLE, PerfGlesSync::Finish);
             // All submissions use one serialized queue. Its last fence covers
             // commands earlier in submission order, not an arbitrary observed
             // completion maximum. The shared owner prevents slot reuse from
@@ -5326,9 +5334,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             if (allocation) {
                 allocation->sampled_fence.reset();
-                if (allow_clear)
+                if (allow_clear) {
                     ++frame_work.reused;
-                else
+                    performance_counters().record_gles_sync(PerfGlesSync::TargetReused);
+                } else
                     ++frame_work.sample_pool_hits;
             } else {
                 allocation = std::make_shared<VulkanProgramTargetAllocation>(
@@ -5341,7 +5350,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 ? std::optional<std::uint32_t> { 0U }
                 : allow_clear ? target.solid_color : std::nullopt;
             if (allocation->initial_color) {
-                ++frame_work.clear_imports;
+                if (load == ProgramTargetLoad::Overwrite)
+                    ++frame_work.overwrite_exports;
+                else
+                    ++frame_work.clear_imports;
+                performance_counters().record_gles_sync(PerfGlesSync::ClearElidedExport);
                 allocations[i] = std::move(allocation);
                 continue;
             }
@@ -5376,7 +5389,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (!allocations.front()->initial_color) {
             const auto ready = command_slot().program_target_ready;
             submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
+                VK_PIPELINE_STAGE_TRANSFER_BIT, ready, PerfGlesSync::TargetExport);
             auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
                 VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
             info.semaphore = ready;
@@ -5447,7 +5460,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             allocation->encode_publish(slot.command, target.image.image,
                 queue_family_, inverted_vertical);
             submit_commands(
-                false, PerfSubmitReason::GlesSync, slot.program_target_written);
+                false, PerfSubmitReason::GlesSync, slot.program_target_written,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_NULL_HANDLE, PerfGlesSync::TargetImport);
             target.valid = true;
             ++frame_work.publishes;
             program_pool_.retain(allocation, descriptor.width, descriptor.height);
@@ -5474,19 +5488,39 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (!native_program_target_ || !surface)
             return {};
         const auto descriptor = surface->descriptor();
-        auto preparation = capture_surface_preparation(*surface);
+        FrameWorkTimer timer { frame_work.capture_ns };
+        ++frame_work.captures;
+        // Overwrite transfers ownership of the external image only. Leave
+        // canonical storage and its CPU generation untouched until publication.
+        const bool overwrite = load == ProgramTargetLoad::Overwrite;
+        auto preparation = overwrite ? SurfacePreparation {} : capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
-        auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
-            preparation.cpu_generation, preparation.gpu_generation,
-            std::move(preparation.cpu_damage));
-        if (!target.valid)
+        auto& target = overwrite
+            ? ensure_target(surface->key(), descriptor.width, descriptor.height)
+            : prepare_host_surface(*surface, preparation.cpu_frame,
+                  preparation.cpu_generation, preparation.gpu_generation,
+                  std::move(preparation.cpu_damage));
+        if (!overwrite && !target.valid)
             throw std::runtime_error {
                 "program input has no current native image"
             };
         const bool sample = load == ProgramTargetLoad::Sample;
         auto& pool = sample ? sample_pool_ : program_pool_;
-        auto allocation = pool.take(descriptor.width, descriptor.height,
-            [](const auto& item) { return item.released; });
+        const auto take = [&] {
+            return pool.take(descriptor.width, descriptor.height,
+                [](const auto& item) { return item.released; });
+        };
+        auto allocation = take();
+        if (!allocation) {
+            // A completed transfer can still pin an FD allocation until
+            // its command slot rotates. Poll only on a miss, never wait.
+            bool retired = false;
+            for (auto& slot : command_slots_)
+                if (slot.in_flight && !slot.program_targets.empty() && try_wait_for_slot(slot))
+                    retired = true;
+            if (retired)
+                allocation = take();
+        }
         if (!allocation) {
             allocation = std::make_shared<VulkanFdProgramAllocation>(
                 physical_device_, device_, descriptor.width, descriptor.height,
@@ -5495,10 +5529,18 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             ++frame_work.sample_pool_hits;
         } else {
             ++frame_work.reused;
+            performance_counters().record_gles_sync(PerfGlesSync::TargetReused);
         }
-        allocation->initial_color = load == ProgramTargetLoad::Overwrite
+        allocation->initial_color = overwrite
             ? std::optional<std::uint32_t> { 0U }
             : sample ? std::nullopt : target.solid_color;
+        if (allocation->initial_color) {
+            if (overwrite)
+                ++frame_work.overwrite_exports;
+            else
+                ++frame_work.clear_imports;
+            performance_counters().record_gles_sync(PerfGlesSync::ClearElidedExport);
+        }
         auto ready = allocation->ready;
         begin_commands();
         snapshot_guest_target(target);
@@ -5520,7 +5562,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto wait = allocation->released ? allocation->written->handle() : VK_NULL_HANDLE;
         allocation->released = false;
         submit_commands(false, PerfSubmitReason::GlesSync, wait,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready->handle());
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready->handle(), PerfGlesSync::TargetExport);
         pool.retain(allocation, descriptor.width, descriptor.height);
         return make_fd_program_target(shared_from_this(), surface,
             program_device_, allocation, std::move(ready),
@@ -5540,6 +5582,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<VulkanFdProgramAllocation> allocation,
         std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical)
     {
+        FrameWorkTimer timer { frame_work.publish_ns };
         // GL signals written after consuming the prior ready signal.
         auto ready = allocation->ready;
         std::lock_guard lock { mutex_ };
@@ -5562,8 +5605,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         allocation->encode(slot.command, target.image.image, queue_family_,
             inverted_vertical, true);
         submit_commands(false, PerfSubmitReason::GlesSync, written->handle(),
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
+            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle(), PerfGlesSync::TargetImport);
+        ++frame_work.publishes;
         target.valid = true;
+        target.kind = descriptor.kind;
         target.cpu_generation = surface.cpu_generation();
         const HostRectangle damage { 0, 0, descriptor.width,
             descriptor.height };

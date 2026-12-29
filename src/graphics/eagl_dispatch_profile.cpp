@@ -98,6 +98,18 @@ namespace {
     }
 }
 
+std::span<const std::uint8_t> EaglContextFirstArm32Profile::guest_frontend()
+{
+#ifdef ILEMU_GLES_GUEST_GLI
+    static constexpr std::uint8_t image[] {
+#include "gles_guest_gli.inc"
+    };
+    return image;
+#else
+    return {};
+#endif
+}
+
 std::optional<EaglContextFirstArm32Profile>
 EaglContextFirstArm32Profile::from_dispatch_bytes(std::uint32_t bytes)
 {

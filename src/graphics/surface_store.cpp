@@ -1937,19 +1937,30 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
 std::optional<bool> SurfaceStore::cpu_sync_required(
     std::uint32_t id, CpuSynchronizationOptions options) const
 {
-    const auto backing = find(id);
-    if (!backing)
-        return std::nullopt;
-    if ((!surface_is_32bit(backing->pixel_format) &&
-            !surface_is_packed_555(backing->pixel_format)) ||
-        (options.avoid_sync && !options.read_only))
-        return false;
-    const auto surface = host_surface(id);
+    std::shared_ptr<HostSurface> surface;
+    std::shared_ptr<SyncState> sync_state;
+    {
+        // Pin both halves of the same authorized publication. Do not copy
+        // plane metadata or hold either store lock while waiting on sync.
+        std::scoped_lock lock { mutex_, registry_->mutex };
+        const auto local = backings_.find(id);
+        if (local == backings_.end())
+            return std::nullopt;
+        const auto format = local->second.pixel_format;
+        if ((!surface_is_32bit(format) && !surface_is_packed_555(format)) ||
+            (options.avoid_sync && !options.read_only))
+            return false;
+        const auto found = registry_->objects.find(id);
+        if (found == registry_->objects.end() ||
+            !can_lookup_surface(found->second.metadata, backings_))
+            return false;
+        surface = found->second.host_surface;
+        sync_state = found->second.sync_state;
+    }
     if (!surface)
         return false;
     if (const auto writer = surface->writer(); writer && !writer->succeeded())
         return writer->ready() ? std::nullopt : std::optional { true };
-    const auto sync_state = shared_sync_state(id);
     if (!sync_state)
         return std::nullopt;
     std::lock_guard lock { sync_state->mutex };

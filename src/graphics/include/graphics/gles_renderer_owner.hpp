@@ -29,6 +29,7 @@ public:
     [[nodiscard]] bool activate();
     [[nodiscard]] bool active() const;
     [[nodiscard]] static bool capacity();
+    [[nodiscard]] bool awaiting_reclamation() const;
     // Distinguish temporary reclamation pressure from a fully live budget.
     [[nodiscard]] static bool retirement_pending();
 

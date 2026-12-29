@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -181,7 +182,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->feedback_varyings.clear();
     program_value->reflected_locations.clear();
     program_value->uniforms.clear();
-    program_value->sampled_units_ = {};
+    program_value->refresh_sampled_units();
     program_value->uniform_locations.clear();
     program_value->draw_uniforms = { };
     const auto has_compiled = [&](std::uint32_t type) {
@@ -333,17 +334,30 @@ void GlesProgramState::Program::refresh_sampled_units()
     // unit must not force a CPU readback of an unrelated framebuffer.
     auto& sampled = sampled_units_;
     sampled.fill(false);
+    rectangle_units.fill(false);
+    extra_texture_banks.fill(false);
+    SampledUnits planar {};
     for (const auto& [location, uniform] : uniforms) {
         if (!uniform.sampler)
             continue;
         for (const auto index : uniform.integers) {
-            if (static_cast<std::size_t>(index) >= sampled.size()) {
+            const auto unit = static_cast<std::size_t>(index);
+            if (unit >= sampled.size()) {
                 sampled.fill(true);
-                return;
+                continue;
             }
-            sampled[static_cast<std::size_t>(index)] = true;
+            sampled[unit] = true;
+            if (uniform.type == 0x8b63)
+                rectangle_units[unit] = true;
+            else if (uniform.type == 0x8b5e)
+                planar[unit] = true;
+            else
+                extra_texture_banks[unit] = true;
         }
     }
+    for (std::size_t i = 0; i < sampled.size(); ++i)
+        if (sampled[i] && !planar[i] && !rectangle_units[i])
+            extra_texture_banks[i] = true;
 }
 
 void GlesProgramState::initialize_uniforms(Program& object)
@@ -573,18 +587,18 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
             return false;
         // Compare the actual stored bits, including signed zero and NaN payloads,
         // before detaching a snapshot still owned by the render worker.
-        std::size_t i = 0;
-        for (; i < count * components; ++i) {
-            const auto index = first * components + i;
-            const auto stored = !current.values.empty()
-                ? std::bit_cast<std::uint32_t>(current.values[index])
-                : !current.integers.empty()
-                    ? std::bit_cast<std::uint32_t>(current.integers[index])
-                    : current.unsigned_values[index];
-            if (stored != incoming(i))
-                break;
-        }
-        if (i == count * components)
+        const auto matches = [&]<class T>(const std::vector<T>& storage) {
+            const auto* data = storage.data() + first * components;
+            if (!transpose && !current.boolean)
+                return std::memcmp(data, words.data(), count * components * sizeof(T)) == 0;
+            for (std::size_t i = 0; i < count * components; ++i)
+                if (std::bit_cast<std::uint32_t>(data[i]) != incoming(i))
+                    return false;
+            return true;
+        };
+        if (!count || (!current.values.empty() ? matches(current.values)
+                          : !current.integers.empty() ? matches(current.integers)
+                                                       : matches(current.unsigned_values)))
             return true;
     } else if (first || words.empty() || words.size() > maximum_uniform_components ||
                (scalar != Scalar::Float && !(scalar == Scalar::Int && words.size() == 1)))
@@ -611,16 +625,21 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
         value.count = static_cast<std::uint32_t>(size / value.components());
         value.array = value.count > 1;
     }
-    for (std::size_t i = 0; i < count * components; ++i) {
-        const auto word = incoming(i);
-        const auto index = first * components + i;
-        if (!value.values.empty())
-            value.values[index] = std::bit_cast<float>(word);
-        else if (!value.integers.empty())
-            value.integers[index] = std::bit_cast<std::int32_t>(word);
-        else
-            value.unsigned_values[index] = word;
-    }
+    const auto write = [&]<class T>(std::vector<T>& storage) {
+        auto* destination = storage.data() + first * components;
+        if (!transpose && !value.boolean) {
+            std::memcpy(destination, words.data(), count * components * sizeof(std::uint32_t));
+        } else {
+            for (std::size_t i = 0; i < count * components; ++i)
+                destination[i] = std::bit_cast<T>(incoming(i));
+        }
+    };
+    if (!value.values.empty())
+        write(value.values);
+    else if (!value.integers.empty())
+        write(value.integers);
+    else
+        write(value.unsigned_values);
     if (value.sampler)
         object->refresh_sampled_units();
     // Binary restoration can advance the program independently of this store.

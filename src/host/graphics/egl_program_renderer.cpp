@@ -572,7 +572,7 @@ namespace {
         struct Rectangle {
             std::string name;
             GLint location;
-            std::size_t index;
+            std::size_t index, unit {};
             std::uint32_t width {}, height {};
         };
         struct Program {
@@ -585,6 +585,7 @@ namespace {
             std::optional<ClipPosition> clip_position;
             bool deferred_cpu_compatible { };
             GLint fetch_sampler { -1 }, fetch_inverse_size { -1 };
+            std::uint32_t fetch_width {}, fetch_height {};
         };
         struct Parameters {
             GlesResourceStore::Sampler sampler;
@@ -638,10 +639,12 @@ namespace {
             EglProgramRenderer& renderer;
             const Es3Functions& api;
             const GlesProgramDraw& draw;
-            GLuint attribute_count;
+            std::uint32_t divisors {};
 
             ~DrawBindings()
             {
+                if (renderer.dedicated_thread_ && draw.uniform_buffers.empty() && !divisors)
+                    return;
                 if (!renderer.ensure_current())
                     return;
                 if (!renderer.dedicated_thread_)
@@ -650,10 +653,8 @@ namespace {
                     for (const auto& block : draw.uniform_buffers)
                         if (block.binding < gles_abi::uniform_bindings)
                             api.BindBufferBase(GL_UNIFORM_BUFFER, block.binding, 0);
-                if (api.VertexAttribDivisor)
-                    for (const auto& attribute : draw.attributes)
-                        if (attribute.divisor && attribute.location < attribute_count)
-                            api.VertexAttribDivisor(attribute.location, 0);
+                for (; divisors; divisors &= divisors - 1)
+                    api.VertexAttribDivisor(static_cast<GLuint>(std::countr_zero(divisors)), 0);
             }
         };
         // The cached primary image always occupies slot zero between draws.
@@ -1448,11 +1449,11 @@ namespace {
         }
 #if defined(__linux__) && !defined(__ANDROID__)
         std::shared_ptr<GlesProgramTarget> reusable_private_target(
-            const GlesRenderer& renderer, const HostSurface& surface, bool inverted) override
+            const GlesRenderer& renderer, const HostSurface& surface, std::optional<bool> inverted) override
         {
             const std::lock_guard lock { mutex_ };
             const auto found = targets_.find(surface.key());
-            if (found == targets_.end() || found->second.inverted_vertical != inverted)
+            if (found == targets_.end() || (inverted && found->second.inverted_vertical != *inverted))
                 return {};
             auto* fd = dynamic_cast<EglFdProgramTarget*>(found->second.shared_target.get());
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
@@ -1618,7 +1619,7 @@ namespace {
                 // From here onward the driver may have touched the target.
                 *deferred = GlesDeferredDrawStatus::Failed;
             }
-            if (!full_clear && frame.pixels.empty() && !input && !targets_.contains(key))
+            if (!full_clear && frame.pixels.empty() && !input && existing == targets_.end())
                 return false;
             auto& target = existing == targets_.end() ? targets_[key] : existing->second;
             // Quarantine only this FBO. A failed pending attachment no longer
@@ -1654,6 +1655,7 @@ namespace {
                             renderer.invalidate_state();
                         for (auto& entry : renderer.programs_) {
                             entry.second.uploaded_uniforms_revision = 0;
+                            entry.second.fetch_width = 0;
                             entry.second.locations.clear();
                             entry.second.sparse_locations.clear();
                             for (auto& rect : entry.second.rectangles)
@@ -1666,10 +1668,13 @@ namespace {
                     }
                 }
             } guard { *this, target };
-            DrawBindings bindings { *this, es3_, draw, attribute_count_ };
+            DrawBindings bindings { *this, es3_, draw };
 #if defined(__linux__) && !defined(__ANDROID__)
-            if (!fd_samples_.empty() || (!fd_imports_.empty() &&
-                    (input || !draw.resident_samples.empty() || use_sequence_ % 64 == 0)))
+            // Cached samples stay acquired. Sweep expired imports periodically
+            // and before new acquisitions, not on every continuation draw.
+            if (!fd_imports_.empty() && (input || !draw.resident_samples.empty() ||
+                    use_sequence_ % 16 == 0 || std::ranges::any_of(draw.sampled_images,
+                        [](const auto& image) { return image != nullptr; })))
                 retire_fd_imports(false);
 #endif
             if (target.exported && !prepare_write(target))
@@ -2209,7 +2214,11 @@ namespace {
                     }
                 }
             };
-            std::vector<Snapshot> snapshots(draw.resident_samples.size());
+            // At most one resident source per texture unit. Keep the common
+            // direct binding free of heap allocation and GL snapshot objects.
+            std::optional<std::array<Snapshot, units>> snapshots;
+            if (draw.resident_samples.size() > units)
+                return false;
             for (std::size_t i = 0; i < draw.resident_samples.size(); ++i) {
                 const auto& sample = draw.resident_samples[i];
                 if (sample.unit >= draw.samplers.size() || !sample.renderer || !sample.surface ||
@@ -2217,8 +2226,6 @@ namespace {
                     sample.renderer->program_target_identity() != program_target_identity() ||
                     native_program_target_ != GlesProgramTarget::Api::ExternalMemoryFd)
                     return false;
-                auto& snapshot = snapshots[i];
-                snapshot.renderer = this;
                 const auto source = targets_.find(sample.surface->key());
                 auto* fd = source != targets_.end() && source->first != key &&
                         source->second.inverted_vertical == sample.inverted_vertical
@@ -2227,8 +2234,13 @@ namespace {
                 // blit and the FBO store GL's bottom row at texture row zero.
                 if (fd && fd->current(*sample.renderer, *sample.surface)) {
                     source->second.last_used = use_sequence_;
+                    performance_counters().record_gles_sync(PerfGlesSync::ResidentSample);
                     bind_texture(sample.unit, source->second.color);
                 } else {
+                    if (!snapshots)
+                        snapshots.emplace();
+                    auto& snapshot = (*snapshots)[i];
+                    snapshot.renderer = this;
                     if (sample.surface->key() == key) {
                         // Feedback must see the pre-draw attachment, including
                         // a newly imported Vulkan clear or CPU baseline.
@@ -2275,13 +2287,7 @@ namespace {
             if (!samples.bind())
                 return false;
             for (auto& rect : program->second.rectangles) {
-                std::size_t unit = 0;
-                for (const auto& [location, uniform] : draw.state->uniforms) {
-                    if (uniform.name == rect.name && rect.index < uniform.integers.size()) {
-                        unit = static_cast<std::size_t>(uniform.integers[rect.index]);
-                        break;
-                    }
-                }
+                const auto unit = rect.unit;
                 if (!state.resources || unit >= units)
                     continue;
                 std::uint32_t width {}, height {};
@@ -2340,7 +2346,7 @@ namespace {
             // FIFO packets move between allocations. A stable client base
             // lets repeated small layouts reuse their VAO pointer state. GL
             // consumes client memory before the draw call returns.
-            const bool stage_client = client && !indices.empty() && !packed.empty() &&
+            const bool stage_client = client && !packed.empty() &&
                 packed.size() <= client_attributes_.size();
             std::size_t attr_offset {}, index_offset {};
             if (client) {
@@ -2421,9 +2427,10 @@ namespace {
                             start += static_cast<std::size_t>(
                                          instance / attribute.divisor) *
                                      attribute.stride;
-                        if (es3_.VertexAttribDivisor)
-                            es3_.VertexAttribDivisor(
-                                location, attribute.divisor);
+                        if (es3_.VertexAttribDivisor) {
+                            es3_.VertexAttribDivisor(location, attribute.divisor);
+                            bindings.divisors |= 1U << location;
+                        }
                     }
                     const auto size = static_cast<GLint>(attribute.size);
                     const auto stride = static_cast<GLsizei>(attribute.stride);
@@ -2450,10 +2457,16 @@ namespace {
                 }
                 samples.issued = true;
                 if (fetch) {
-                    glUniform1i(program->second.fetch_sampler, fetch_texture_unit_);
-                    glUniform2f(program->second.fetch_inverse_size,
-                        1.0F / static_cast<float>(frame.width),
-                        1.0F / static_cast<float>(frame.height));
+                    auto& shader = program->second;
+                    if (!shader.fetch_width)
+                        glUniform1i(shader.fetch_sampler, fetch_texture_unit_);
+                    if (shader.fetch_width != frame.width || shader.fetch_height != frame.height) {
+                        glUniform2f(shader.fetch_inverse_size,
+                            1.0F / static_cast<float>(frame.width),
+                            1.0F / static_cast<float>(frame.height));
+                        shader.fetch_width = frame.width;
+                        shader.fetch_height = frame.height;
+                    }
                     if (!fetch_buffer_)
                         glGenBuffers(1, &fetch_buffer_);
                     bound_framebuffer_ = 0;
@@ -2649,8 +2662,9 @@ namespace {
                 return (gl_error_clean_ || glGetError() == GL_NO_ERROR) && success;
 #else
                 gl_error_clean_ = false;
-                const bool success = target.shared_target->publish(frame);
-                return glGetError() == GL_NO_ERROR && success;
+                // FD publication checks both the signal and reacquire wait.
+                gl_error_clean_ = target.shared_target->publish(frame);
+                return gl_error_clean_;
 #endif
             }
             gl_error_clean_ = false;
@@ -3314,9 +3328,20 @@ namespace {
                 if (unit < units && draw.resident_sample_targets[unit] != GlesRenderTargetKey{}) {
                     const auto it = targets_.find(draw.resident_sample_targets[unit]);
                     if (it == targets_.end() || &it->second == &destination ||
-                        !it->second.color || it->second.published || !it->second.dirty)
+                        !it->second.color || it->second.published)
                         return false;
                     auto& source = it->second;
+#if defined(__linux__) && !defined(__ANDROID__)
+                    if (const auto& borrowed = draw.sampled_images[unit]) {
+                        const auto* fd = dynamic_cast<EglFdProgramTarget*>(source.shared_target.get());
+                        if (!fd || !fd->matches(*borrowed))
+                            return false;
+                    } else
+#endif
+                    if (!source.dirty)
+                        return false;
+                    source.last_used = use_sequence_;
+                    performance_counters().record_gles_sync(PerfGlesSync::ResidentSample);
                     if (source.inverted_vertical)
                         bind_texture(unit, source.color, false);
                     else if (!bind_flipped(unit, source.flipped, source.color,
@@ -3917,6 +3942,15 @@ namespace {
                     continue;
                 upload_uniform(active->second, uniform);
                 *cached = { uniform.name, active->second, true, uniform.revision };
+            }
+            for (auto& rect : program.rectangles) {
+                rect.unit = 0;
+                for (const auto& [location, uniform] : uniforms) {
+                    if (uniform.name == rect.name && rect.index < uniform.integers.size()) {
+                        rect.unit = static_cast<std::size_t>(uniform.integers[rect.index]);
+                        break;
+                    }
+                }
             }
             program.uploaded_uniforms_revision = uniforms.revision();
         }

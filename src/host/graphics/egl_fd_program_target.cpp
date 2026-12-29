@@ -204,9 +204,9 @@ bool EglFdProgramTarget::publish(DisplayFrame& frame)
     signal();
     glFlush();
     input_->publish();
+    // The reacquire is a server-side wait. The next use follows it in
+    // this context, and the next handoff flushes its signal after the wait.
     wait_for_image(entry_.texture, entry_.ready);
-    glFlush();
-    check("queue external program image reacquire");
     failed_ = false;
     reusable_ = true;
     frame.pixels.clear();

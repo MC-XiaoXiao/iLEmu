@@ -27,7 +27,8 @@ public:
     // sharing so the draw does not need a serial CPU readback round-trip.
     [[nodiscard]] bool can_share_all(const GlesProgramDraw& draw) const;
     [[nodiscard]] bool capture(const std::shared_ptr<GlesRenderer>& renderer,
-        GlesProgramDraw* shared_draw = nullptr, class ProgramSampleCache* cache = nullptr);
+        GlesProgramDraw* shared_draw = nullptr, class ProgramSampleCache* cache = nullptr,
+        class GlesPrivateTargetReuse* fused = nullptr, HostSurfaceKey destination = {});
     // A FIFO draw may capture these inputs without a CPU revision commit.
     [[nodiscard]] bool gpu_inputs_only(const GlesProgramDraw& draw) const;
     void record_reads(const std::shared_ptr<const GlesWorkCompletion>& completion) const;

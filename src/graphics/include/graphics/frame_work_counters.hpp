@@ -46,7 +46,7 @@ struct FrameWorkCounters {
     void published(PublishSource source) { ++publish_sources[static_cast<unsigned>(source)]; }
     FrameWorkCount touch_samples {}, touch_delay_us {}, sample_pool_hits {};
     FrameWorkCount worker_ns {}, draw_ns {}, capture_ns {}, publish_ns {};
-    FrameWorkCount clear_imports {}, deferred {};
+    FrameWorkCount clear_imports {}, overwrite_exports {}, deferred {};
     FrameWorkCount commands {}, captures {}, publishes {}, reused {}, sampled_hits {};
     FrameWorkCount vertex_reuses {}, elements {}, client_indices {}, client_attributes {}, uniforms {};
     FrameWorkCount enabled {}, disabled {}, missed_periods {}, client_turns {}, panel_turns {};
@@ -64,6 +64,7 @@ struct FrameWorkCounters {
         field(" capture-ns=", capture_ns);
         field(" publish-ns=", publish_ns);
         field(" clear-imports=", clear_imports);
+        field(" overwrite-blits-elided=", overwrite_exports);
         field(" deferred-inputs=", deferred);
         field(" worker-commands=", commands);
         field(" captures=", captures);

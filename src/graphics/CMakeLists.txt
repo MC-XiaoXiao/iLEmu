@@ -42,6 +42,34 @@ embed_boot_logo(boot-placeholder.png BOOT_PLACEHOLDER_1X_BYTES)
 embed_boot_logo(boot-placeholder@2x.png BOOT_PLACEHOLDER_2X_BYTES)
 configure_file(assets/boot_placeholder.hpp.in boot_placeholder.hpp @ONLY)
 target_include_directories(ilemu_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Dynarmic executes the same context-first ARM text as native A32. Keep
+# Linux builds without a cross assembler on the ordinary GLI call aliases.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(ILEMU_GLI_CLANG clang)
+    find_program(ILEMU_GLI_OBJCOPY llvm-objcopy)
+    if(ILEMU_GLI_CLANG AND ILEMU_GLI_OBJCOPY)
+        set(guest "${CMAKE_CURRENT_BINARY_DIR}/gles_guest_gli")
+        set(source "${PROJECT_SOURCE_DIR}/src/kernel/graphics")
+        set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+        add_custom_command(OUTPUT "${guest}.inc"
+            BYPRODUCTS "${guest}.o" "${guest}.bin"
+            COMMAND "${ILEMU_GLI_CLANG}" --target=armv6-none-eabi -c
+                "${source}/gles_guest_gli.S" -o "${guest}.o"
+            COMMAND "${ILEMU_GLI_OBJCOPY}" -O binary --only-section=.text
+                "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
+                "-DOUTPUT=${guest}.inc" -P "${embed}"
+            DEPENDS "${source}/gles_guest_gli.S" "${source}/gles_guest_entry.inc"
+                "${source}/gles_guest_draw.inc" "${embed}" VERBATIM)
+        target_sources(ilemu_graphics PRIVATE "${guest}.inc")
+        set_property(SOURCE eagl_dispatch_profile.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS ILEMU_GLES_GUEST_GLI)
+    else()
+        message(STATUS "GLI guest frontend disabled (requires clang and llvm-objcopy)")
+    endif()
+endif()
+
 add_library(iLEmu::graphics ALIAS ilemu_graphics)
 ilemu_configure_module(ilemu_graphics)
 target_link_libraries(ilemu_graphics
