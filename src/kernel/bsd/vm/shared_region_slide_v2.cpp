@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -54,37 +55,27 @@ namespace {
         return offset <= size && length <= size - offset;
     }
 
-    [[nodiscard]] std::optional<SlideInfo> read_info(const AddressSpace& memory,
-        std::uint32_t address, std::uint32_t size, std::uint32_t mapping_size)
+    [[nodiscard]] std::optional<SlideInfo> read_info(
+        std::span<const std::byte> metadata, std::uint32_t mapping_size)
     {
-        if (address == 0U || size < header_size ||
-            size > maximum_slide_info_size ||
-            size > std::numeric_limits<std::uint32_t>::max() - address ||
-            !memory.accessible(address, size, MemoryPermission::Read))
+        // Validate the header and tables from the same frozen guest copy.
+        std::array<std::uint32_t, header_size / 4U> words;
+        std::memcpy(words.data(), metadata.data(), header_size);
+        if constexpr (std::endian::native != std::endian::little) {
+            for (auto& word : words)
+                word = __builtin_bswap32(word);
+        }
+        const auto size = static_cast<std::uint32_t>(metadata.size());
+        const auto [version, page_size, starts_offset, starts_count,
+            extras_offset, extras_count, mask, mask_high, add, add_high] = words;
+        if (version != 2U || page_size != AddressSpace::page_size ||
+            starts_count > mapping_size / AddressSpace::page_size ||
+            !within(starts_offset, std::uint64_t { starts_count } * 2U, size) ||
+            !within(extras_offset, std::uint64_t { extras_count } * 2U, size) ||
+            !mask || mask_high || (mask & 3U) || add_high)
             return std::nullopt;
-        const auto version = memory.read32(address);
-        const auto page_size = memory.read32(address + 4U);
-        const auto starts_offset = memory.read32(address + 8U);
-        const auto starts_count = memory.read32(address + 12U);
-        const auto extras_offset = memory.read32(address + 16U);
-        const auto extras_count = memory.read32(address + 20U);
-        const auto delta_mask = memory.read64(address + 24U);
-        const auto value_add = memory.read64(address + 32U);
-        if (!version || !page_size || !starts_offset || !starts_count ||
-            !extras_offset || !extras_count || !delta_mask || !value_add ||
-            *version != 2U || *page_size != AddressSpace::page_size ||
-            *starts_count > mapping_size / AddressSpace::page_size ||
-            !within(*starts_offset,
-                static_cast<std::uint64_t>(*starts_count) * 2U, size) ||
-            !within(*extras_offset,
-                static_cast<std::uint64_t>(*extras_count) * 2U, size) ||
-            *delta_mask == 0U || *delta_mask > UINT32_MAX ||
-            std::countr_zero(static_cast<std::uint32_t>(*delta_mask)) < 2U ||
-            *value_add > UINT32_MAX)
-            return std::nullopt;
-        return SlideInfo { *starts_offset, *starts_count, *extras_offset,
-            *extras_count, static_cast<std::uint32_t>(*delta_mask),
-            static_cast<std::uint32_t>(*value_add) };
+        return SlideInfo { starts_offset, starts_count, extras_offset,
+            extras_count, mask, add };
     }
 
     [[nodiscard]] std::uint32_t decode_chain(std::span<std::byte> page,
@@ -241,6 +232,9 @@ namespace {
             , file_offset_ { file_offset }
             , slide_ { slide }
             , view_ { std::move(view) }
+#if defined(__linux__)
+            , windows_(view_ ? (info.page_starts_count + window_pages - 1U) / window_pages : 0)
+#endif
             , relocated_(view_ ? info.page_starts_count : 0)
         {
         }
@@ -249,7 +243,7 @@ namespace {
         {
 #if defined(__linux__)
             constexpr auto page_size = AddressSpace::page_size;
-            constexpr unsigned pages = 64;
+            constexpr auto pages = window_pages;
             if (&view != view_.get() || offset < file_offset_ ||
                 offset % page_size || file_offset_ % page_size)
                 return {};
@@ -259,17 +253,13 @@ namespace {
             const auto first = index - index % pages;
             const auto count = std::min<std::size_t>(pages, relocated_.size() - first);
             const auto start = file_offset_ + first * page_size;
-            std::lock_guard lock { mutex_ };
-            if (windows_.empty())
-                windows_.resize((relocated_.size() + pages - 1) / pages);
             auto& window = windows_[first / pages];
-            if (!window) {
-                // Publish only after every chain has validated. A malformed
-                // neighbour or an unavailable cache file falls back to page faults.
-                window.emplace();
+            // Independent windows can fault concurrently. A failed build
+            // leaves this slot empty and retains the per-page fallback.
+            std::call_once(window.once, [&] {
                 const auto source = view.range(start, count * page_size);
                 if (source.size() != count * page_size)
-                    return {};
+                    return;
                 std::vector<std::byte> bytes(source.begin(), source.end());
                 for (unsigned i = 0; i < count; ++i) {
                     const auto entry = table_entry(metadata_,
@@ -277,15 +267,15 @@ namespace {
                     if (entry != no_rebase && decode_page(metadata_,
                             std::span { bytes }.subspan(i * page_size, page_size),
                             entry, info_, slide_))
-                        return {};
+                        return;
                 }
                 auto backing = std::make_shared<ReadOnlyWindow>();
                 if (backing->create(view, bytes))
-                    *window = std::move(backing);
-            }
-            if (*window)
-                return { { *window, static_cast<const std::byte*>((*window)->mapping) },
-                    start, static_cast<std::uint32_t>((*window)->size), (*window)->descriptor };
+                    window.backing = std::move(backing);
+            });
+            if (const auto& backing = window.backing)
+                return { { backing, static_cast<const std::byte*>(backing->mapping) },
+                    start, static_cast<std::uint32_t>(backing->size), backing->descriptor };
 #endif
             return {};
         }
@@ -354,7 +344,12 @@ namespace {
         std::uint32_t slide_;
         std::shared_ptr<const ImmutableFileView> view_;
 #if defined(__linux__)
-        mutable std::vector<std::optional<std::shared_ptr<ReadOnlyWindow>>> windows_;
+        static constexpr unsigned window_pages = 64;
+        struct WindowSlot {
+            std::once_flag once;
+            std::shared_ptr<ReadOnlyWindow> backing;
+        };
+        mutable std::vector<WindowSlot> windows_;
 #endif
         mutable std::mutex mutex_;
         mutable std::vector<std::weak_ptr<GuestPageBacking>> relocated_;
@@ -367,14 +362,15 @@ std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     std::uint32_t slide_info_address, std::uint32_t slide_info_size,
     std::shared_ptr<const ImmutableFileView> view)
 {
-    if (mapping_size == 0U)
-        return { };
-    const auto info =
-        read_info(memory, slide_info_address, slide_info_size, mapping_size);
-    if (!info)
+    if (!mapping_size || !slide_info_address || slide_info_size < header_size ||
+        slide_info_size > maximum_slide_info_size ||
+        slide_info_size > UINT32_MAX - slide_info_address)
         return { };
     auto metadata = memory.read_bytes(slide_info_address, slide_info_size);
-    if (!metadata || !validate_tables(*metadata, *info))
+    if (!metadata)
+        return { };
+    const auto info = read_info(*metadata, mapping_size);
+    if (!info || !validate_tables(*metadata, *info))
         return { };
     return std::make_shared<SharedRegionSlideV2>(
         std::move(*metadata), *info, file_offset, slide, std::move(view));
