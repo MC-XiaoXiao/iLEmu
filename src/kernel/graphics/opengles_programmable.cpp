@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -508,22 +509,22 @@ void OpenGlesHle::set_use_program(const StateCall& call)
 {
     auto* context = call.context;
     const auto name = call.argument(0);
-    const auto* program = programs_.program(name);
-    if (context == nullptr) {
-        set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else if (context->feedback().capturing() ||
-               (name != 0U && (program == nullptr || !program->linked))) {
-        set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else if (context->current_program != name) {
-        // A queue drain can run without a live call. Defer host erases
-        // until the next graphics call owns the renderer gate.
-        if (!call.live)
-            return change_program_binding(
-                context->current_program, name, retired_guest_programs_);
-        std::vector<std::uint32_t> retired;
-        change_program_binding(context->current_program, name, retired);
-        erase_host_programs(*call.live, std::move(retired));
-    }
+    auto* program = name ? programs_.program(name) : nullptr;
+    if (!context || context->feedback().capturing() ||
+        (name && (!program || !program->linked)))
+        return set_gl_error(call.processor, gles_abi::invalid_operation);
+    if (context->current_program == name)
+        return;
+    if (program)
+        ++program->bindings;
+    const auto previous = std::exchange(context->current_program, name);
+    if (!programs_.unbind(previous))
+        return;
+    // A queue drain has no live call to suspend for the host erase.
+    if (call.live)
+        erase_host_programs(*call.live, { previous });
+    else
+        retired_guest_programs_.push_back(previous);
 }
 
 void OpenGlesHle::set_attribute_pointer(const StateCall& call)
@@ -550,14 +551,14 @@ void OpenGlesHle::set_attribute_pointer(const StateCall& call)
             !valid_type ? gles_abi::invalid_enum : gles_abi::invalid_value);
     } else if (packed && size != 4) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else if (context->bound_vertex_array != 0 &&
-               context->bound_array_buffer == 0 && call.argument(5) != 0) {
-        set_gl_error(call.processor, gles_abi::invalid_operation);
     } else {
+        const auto pointer = call.argument(5);
+        if (context->bound_vertex_array && !context->bound_array_buffer && pointer)
+            return set_gl_error(call.processor, gles_abi::invalid_operation);
         auto& array = context->vertex_arrays().generic_arrays[index];
         const auto enabled = array.enabled;
         array = ContextState::ArrayPointer { static_cast<std::uint32_t>(size),
-            type, static_cast<std::uint32_t>(stride), call.argument(5),
+            type, static_cast<std::uint32_t>(stride), pointer,
             context->bound_array_buffer, normalized, enabled, false,
             array.divisor };
     }
@@ -611,26 +612,6 @@ void OpenGlesHle::set_current_attribute(const StateCall& call)
     }
     context->current_integers[index] = { };
     context->current_generic_attributes[index] = value;
-}
-
-void OpenGlesHle::set_uniform_scalar(const StateCall& call)
-{
-    using Scalar = GlesProgramState::Scalar;
-    const auto scalar =
-        call.symbol.ends_with("i") ? Scalar::Int : Scalar::Float;
-    set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
-        scalar, 1, static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 2] - '0'),
-        false);
-}
-
-void OpenGlesHle::set_uniform_data(const StateCall& call)
-{
-    const bool matrix = call.symbol.starts_with("_glUniformMatrix");
-    const auto width =
-        static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 3] - '0');
-    set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
-        call.symbol.ends_with("iv") ? GlesProgramState::Scalar::Int : GlesProgramState::Scalar::Float,
-        matrix ? width : 1U, width, true);
 }
 
 void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)

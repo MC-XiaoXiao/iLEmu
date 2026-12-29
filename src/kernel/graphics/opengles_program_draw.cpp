@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -60,6 +61,8 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
         std::find(referenced.begin(), referenced.end(), false) == referenced.end())
         referenced.clear();
     const auto& arrays = context.vertex_arrays().generic_arrays;
+    std::array<std::byte, 512> interleaved;
+    std::uint64_t cached_begin {}, cached_end {};
     draw.attributes.reserve(draw.state->attributes.size());
     for (const auto& [name, location] : draw.state->attributes) {
         static_cast<void>(name);
@@ -123,14 +126,46 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             attribute.stride = element_size;
             auto client = draw.append_attribute(attribute,
                 static_cast<std::size_t>(count) * element_size);
-            if (((!mask && referenced.empty()) || array.divisor) && stride == element_size) {
+            const bool dense = (!mask && referenced.empty()) || array.divisor;
+            if (dense && stride == element_size) {
                 if (!call.memory().copy_out(
                         static_cast<std::uint32_t>(start), client))
                     return false;
                 continue;
             }
-            // Read only referenced vertices. Sparse client arrays can cross
-            // unmapped gaps, and padding need not be readable guest memory.
+            // A small interleaved mesh usually has several attributes in
+            // each record. Read their union once and pack only the fields.
+            if (dense && count > 1 && stride > element_size && extent <= interleaved.size()) {
+                if (start < cached_begin || start + extent > cached_end) {
+                    auto begin = start, end = start + extent;
+                    for (const auto& [slot, other] : arrays) {
+                        if (!other.enabled || other.buffer || other.stride != stride ||
+                            other.divisor != array.divisor)
+                            continue;
+                        const auto address = std::uint64_t { other.pointer } + std::uint64_t { base } * stride;
+                        const auto width = gles_vertex_width(other.type, other.size);
+                        if (!width || address >= start + stride || start >= address + stride)
+                            continue;
+                        begin = std::min(begin, address);
+                        end = std::max(end, address + extent - element_size + width);
+                    }
+                    cached_begin = cached_end = 0;
+                    if (end <= (std::uint64_t { 1 } << 32U) && end - begin <= interleaved.size() &&
+                        call.memory().copy_out(static_cast<std::uint32_t>(begin),
+                            std::span { interleaved }.first(end - begin))) {
+                        cached_begin = begin;
+                        cached_end = end;
+                    }
+                }
+                if (start >= cached_begin && start + extent <= cached_end) {
+                    const auto* source = interleaved.data() + (start - cached_begin);
+                    for (std::size_t i = 0; i < count; ++i)
+                        std::memcpy(client.data() + i * element_size, source + i * stride, element_size);
+                    continue;
+                }
+            }
+            // A failed bulk read is not a GL error. Sparse arrays and
+            // padding can cross unmapped gaps between valid elements.
             for (std::uint32_t index = 0; index < count; ++index) {
                 if (!array.divisor && ((mask && !(mask & (std::uint64_t { 1 } << index))) ||
                         (!referenced.empty() && !referenced[index])))
@@ -149,6 +184,7 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
 void OpenGlesHle::retire_thread(std::size_t processor, AddressSpace& memory)
 {
     if (guest_ && guest_->attempted && !guest_->owner_retired &&
+        (!guest_->gli || guest_->owner_context) &&
         guest_->owner_processor == processor) {
         static_cast<void>(drain_guest_records(memory, nullptr));
         guest_->disarm(memory);
@@ -198,7 +234,8 @@ bool OpenGlesHle::direct_sample(const ResidentProgramTarget& entry,
     const auto* texture = resources_.texture(name);
     if (src.host_surface && src.host_surface->cpu_generation() > entry.surface_cpu_gen)
         return reject(PublishSource::Stale);
-    if (!texture || texture->target != gles_abi::texture_2d)
+    if (!texture || (texture->target != gles_abi::texture_2d &&
+                        texture->target != gles_abi::texture_rectangle_apple))
         return reject(PublishSource::Target);
     if (src.framebuffer_level || texture->levels.size() != 1 ||
         !texture->levels.contains(0) || texture->base_level)
@@ -255,26 +292,31 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
 {
     if (pending_program_targets_.empty())
         return {};
-    if (!pending_program_targets_.contains(binding.key) &&
-        pending_program_targets_.size() >= max_resident_program_targets) {
-        if (reason)
-            *reason = PublishSource::Evict;
-        return std::ranges::min_element(pending_program_targets_, {},
-            [](const auto& item) { return item.second.last_used; })->first;
-    }
-
-    for (const auto& [key, entry] : pending_program_targets_) {
-        const auto& src = entry.binding;
+    const auto dest = pending_program_targets_.find(binding.key);
+    if (dest != pending_program_targets_.end()) {
+        const auto& src = dest->second.binding;
         const bool changed = src.host_surface &&
-            src.host_surface->cpu_generation() > entry.surface_cpu_gen;
-        if (key == binding.key && (changed || src.inverted_vertical != binding.inverted_vertical)) {
+            src.host_surface->cpu_generation() > dest->second.surface_cpu_gen;
+        if (changed || src.inverted_vertical != binding.inverted_vertical) {
             if (reason)
                 *reason = changed ? PublishSource::Cpu : PublishSource::InversionMismatch;
-            return key;
+            return binding.key;
         }
-        for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-            const auto name = draw.textures[unit];
-            if (!samples_target(src, name))
+    }
+    // Skip empty units once. An IOSurface alias needs just one texture
+    // lookup, independent of how many intermediate FBOs are resident.
+    for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
+        const auto name = draw.textures[unit];
+        if (!name)
+            continue;
+        const auto* texture = resources_.texture(name);
+        for (const auto& [key, entry] : pending_program_targets_) {
+            const auto& src = entry.binding;
+            if (name != src.framebuffer_texture &&
+                (!src.backing_identifier || !texture ||
+                    std::ranges::none_of(texture->levels, [&](const auto& level) {
+                        return level.second.surface_id == src.backing_identifier;
+                    })))
                 continue;
             if (key == binding.key || unit >= draw.resident_sample_targets.size()) {
                 if (reason)
@@ -286,6 +328,24 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
             draw.resident_sample_targets[unit] = key;
         }
     }
+    // A required source publication above also frees a slot. If the table
+    // is still full, preserve the inputs this draw can sample directly.
+    if (dest == pending_program_targets_.end() &&
+        pending_program_targets_.size() >= max_resident_program_targets) {
+        const auto& inputs = draw.resident_sample_targets;
+        static_assert(max_resident_program_targets >
+            std::tuple_size_v<decltype(draw.resident_sample_targets)>);
+        auto victim = pending_program_targets_.end();
+        for (auto it = pending_program_targets_.begin(); it != pending_program_targets_.end(); ++it) {
+            if (victim != pending_program_targets_.end() && it->second.last_used >= victim->second.last_used)
+                continue;
+            if (std::ranges::find(inputs, it->first) == inputs.end())
+                victim = it;
+        }
+        if (reason)
+            *reason = PublishSource::Evict;
+        return victim->first;
+    }
     return {};
 }
 
@@ -294,17 +354,27 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
-    if (pending_program_targets_.contains(binding.key)) {
-        frame.pixels.clear();
+    // A blur pass can read the same intermediate across many subsequent
+    // writes. Count those reads in the eviction LRU while the input keys
+    // are still core-owned (the worker can add fused samples after enqueue).
+    for (const auto key : draw.resident_sample_targets) {
+        if (key == TargetKey{})
+            continue;
+        if (auto source = pending_program_targets_.find(key); source != pending_program_targets_.end())
+            source->second.last_used = ++program_target_clock_;
     }
-    collect_program_draw_errors();
+    const bool first = !pending_program_targets_.contains(binding.key);
+    if (!first)
+        frame.pixels.clear();
+    if (program_renderer_->errors_ready())
+        collect_program_draw_errors();
     std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
     std::size_t bytes = 0;
     try {
         draw.cache_uniforms = true;
         prepared = program_renderer_->prepare_draw(frame, binding.key, std::move(draw),
             mode, state, draw_issuer(call), bytes,
-            !pending_program_targets_.contains(binding.key), binding.host_surface != nullptr,
+            first, binding.host_surface != nullptr,
             *surface_store_);
     } catch (const std::bad_alloc&) {
         set_gl_error(call, gles_abi::out_of_memory);
@@ -347,7 +417,7 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
     std::shared_ptr<GlesWorkResult> result;
     try {
         result = program_renderer_->enqueue_input_readback(
-            prepared, renderer_, binding.host_surface);
+            prepared, renderer_, binding.host_surface, true);
     } catch (const std::bad_alloc&) {
         lease->consume();
         set_gl_error(call, gles_abi::out_of_memory);
@@ -420,6 +490,7 @@ void OpenGlesHle::submit_program_clear(UserlandHleCall& call, TargetKey key,
             !context || context->sharegroup->identity != it->second.writer_group)
             it->second.writer_group.reset();
         it->second.last_used = ++program_target_clock_;
+        performance_counters().record_gles_sync(PerfGlesSync::DeferredClear);
         // A clear advances the GPU timeline but produces no query primitives.
         gpu_.submit(key);
     } catch (const std::bad_alloc&) {

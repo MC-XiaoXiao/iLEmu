@@ -1071,28 +1071,30 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         call.set_return(success);
         return;
     }
-    const auto transport =
-        symbol.starts_with(surface_transport::io_surface_client.symbol_prefix)
-            ? surface_transport::io_surface_kind(call)
-            : surface_transport::Kind::CoreSurfaceClientBuffer;
-    const auto& profile = surface_transport::for_kind(transport);
-    if (!symbol.starts_with(profile.symbol_prefix)) {
-        call.set_return(0);
-        return;
-    }
-    const auto operation = symbol.substr(profile.symbol_prefix.size());
+    const bool iosurface = symbol.starts_with(surface_transport::io_surface_client.symbol_prefix);
+    const auto prefix = iosurface ? surface_transport::io_surface_client.symbol_prefix : client_buffer_prefix;
+    if (!symbol.starts_with(prefix))
+        return call.set_return(0);
+    const auto operation = symbol.substr(prefix.size());
+    const auto argument = call.argument(0);
+    // Live wrappers already carry the ABI selected at creation. Probe the
+    // firmware accessors only for new clients and unresolved native wrappers.
+    const auto transport_kind = [&] {
+        return iosurface ? surface_transport::io_surface_kind(call)
+                         : surface_transport::Kind::CoreSurfaceClientBuffer;
+    };
 
     if (operation == "Create") {
-        create_from_dictionary(call, call.argument(0), transport);
+        create_from_dictionary(call, argument, transport_kind());
         return;
     }
     if (operation == "WrapClientMemory") {
         call.set_return(wrap_client_memory(
-            call, call.argument(0), call.argument(1), transport));
+            call, argument, call.argument(1), transport_kind()));
         return;
     }
     if (operation == "WrapClientImage") {
-        const auto width = call.argument(0);
+        const auto width = argument;
         const auto height = call.argument(1);
         const auto pixel_format = call.argument(2);
         const auto bytes_per_row = call.argument(3);
@@ -1114,22 +1116,23 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
                     !call.memory().mapped(base, allocation_size)
                 ? 0
                 : create_buffer(call, base, allocation_size, width, height,
-                      bytes_per_row, pixel_format, false, 0, true, transport));
+                      bytes_per_row, pixel_format, false, 0, true, transport_kind()));
         return;
     }
     if (operation == "Lookup") {
-        call.set_return(lookup_buffer(call, call.argument(0), transport));
+        call.set_return(lookup_buffer(call, argument, transport_kind()));
         return;
     }
     if (operation == "LookupFromMachPort") {
         call.set_return(
-            lookup_from_mach_port(call, call.argument(0), transport));
+            lookup_from_mach_port(call, argument, transport_kind()));
         return;
     }
 
-    const auto argument = call.argument(0);
     auto* buffer = find(argument);
     if (buffer == nullptr) {
+        const auto transport = transport_kind();
+        const auto& profile = surface_transport::for_kind(transport);
         // Also accept a direct transport identifier or a native client object
         // carrying that identifier at its profile-defined offset.
         auto client = clients_by_id_.find({ argument, transport });

@@ -98,10 +98,13 @@ void OpenGlesHle::with_program_renderer(
         [this, completion = std::move(completion)](UserlandHleCall& resumed) {
             const auto ready =
                 program_renderer_ && program_renderer_->initialized();
-            if (ready)
-                resumed.output().marker(
-                    "[gles] GLSL executor=" +
-                    std::string { program_renderer_->name() });
+            if (ready) {
+                const auto sharing = !program_renderer_->shares_target_with(*renderer_) ? "cpu"
+                    : renderer_->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd
+                        ? "external-memory-fd" : "ahb";
+                resumed.output().marker("[gles] GLSL executor=" +
+                    std::string { program_renderer_->name() } + " target-sharing=" + sharing);
+            }
             completion(resumed, ready);
         });
 }

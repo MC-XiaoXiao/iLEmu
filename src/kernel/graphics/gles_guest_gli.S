@@ -378,10 +378,23 @@ gles_enqueue_fog:
     cmp r7, #0
     beq .Lupdate
 .Lcopy:
+    /* Only staged draws and inline data have >= 16 bytes. The setters
+       that need r1-r3 for their shadow have at most 12 stack bytes. */
+    cmp r7, #16
+    blo .Lcopy_word
+.Lcopy_block:
+    ldmia r6!, {r0-r3}
+    stmia r8!, {r0-r3}
+    sub r7, r7, #16
+    cmp r7, #16
+    bhs .Lcopy_block
+    cmp r7, #0
+    beq .Lpublish
+.Lcopy_word:
     ldr r5, [r6], #4
     str r5, [r8], #4
     subs r7, r7, #4
-    bne .Lcopy
+    bne .Lcopy_word
 .Lupdate:
     ldr r5, [r4, #draws]
     cmp r5, #1
@@ -442,11 +455,14 @@ gles_enqueue_fog:
     cmp r2, #0
     blt .Luncertain
     sub r6, r1, #0x1400
-    cmp r6, #6                  /* FLOAT or FIXED */
+    cmp r6, #4                  /* INT, UNSIGNED_INT, FLOAT or FIXED */
+    cmpne r6, #5
+    cmpne r6, #6
     cmpne r6, #12
     moveq r0, r0, lsl #2
     beq .Lwidth
-    cmp r6, #2                  /* SHORT, or UNSIGNED_SHORT for ES2 */
+    cmp r6, #2                  /* SHORT, UNSIGNED_SHORT or HALF_FLOAT */
+    cmpne r6, #11
     beq .Lshort
     cmp r6, #3
     bne .Lbyte
@@ -456,8 +472,9 @@ gles_enqueue_fog:
     lsl r0, r0, #1
     b .Lwidth
 .Lbyte:
-    cmp r6, #1                  /* four UNSIGNED_BYTE components */
-    cmpeq r0, #4
+    cmp r6, #1                  /* four BYTE or UNSIGNED_BYTE components */
+    bhi .Luncertain
+    cmp r0, #4
     bne .Luncertain
 .Lwidth:
     mov r6, #1

@@ -139,6 +139,11 @@
     bcs .Ldraw_bad
     ldr r8, [r4, #index_page]
     check_cache r3, r7, r8, r9, index_page2, index_page3
+#ifdef GLI_CONTEXT_FIRST
+    /* Index and vertex data often share a client allocation. Both tag
+       sets are covered by the same host read guard and generation. */
+    check_cache r3, r7, r8, r9, vertex_pages, vertex_pages+4, vertex_pages+8
+#endif
     check_pages r3, r7, r8, r9
 3:
     mov r8, #0
@@ -203,6 +208,9 @@
     bcs .Ldraw_bad
     mla r7, r9, r3, r7
     check_cache r7, r6, r10, lr, vertex_pages, vertex_pages+4, vertex_pages+8
+#ifdef GLI_CONTEXT_FIRST
+    check_cache r7, r6, r10, lr, index_page, index_page2, index_page3
+#endif
     check_pages r7, r6, r10, lr
 3:
     mov r10, r2

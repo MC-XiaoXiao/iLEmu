@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <utility>
 
 namespace ilemu {
 struct OpenGlesHle::TextureTargetInput {
@@ -72,10 +73,19 @@ bool OpenGlesHle::prepare_texture_target(
             set_gl_error(call, gles_abi::invalid_operation);
             return true;
         }
-        if (!dependency || dependency->ready())
+        if (!dependency || dependency->ready()) {
             dependency = surface ? surface->reader() : nullptr;
-        if (!dependency || dependency->ready())
-            return false;
+            if (!dependency || dependency->ready())
+                return false;
+            // The first fused draw reads the canonical image into its EGL
+            // attachment. Subsequent draws and resident clears use that
+            // same FIFO. Keep waiting for all other readers and every writer.
+            if (program_renderer_ && pending_program_targets_.contains(surface->key()) &&
+                (symbol == "_glDrawElements" || symbol == "_glDrawArrays" ||
+                    (symbol == "_glClear" && resident_clear(call, *context, surface->key()))) &&
+                program_renderer_->owns_target_read(surface->key(), *dependency))
+                return false;
+        }
         const auto lease = program_wait(call);
         call.suspend_for_host([dependency] { return dependency->ready(); },
             [this, lease, handler = handler.retain()](UserlandHleCall& resumed) {
@@ -163,9 +173,7 @@ bool OpenGlesHle::prepare_texture_target(
                 if (surface && !image->surface_id &&
                     resources_.needs_texture_render_target(
                         color.texture, color.image_level(), true) &&
-                    image->argb_generation !=
-                        std::max(surface->cpu_generation(),
-                            surface->gpu_generation())) {
+                    image->argb_generation != surface->pixel_generation()) {
                     selected = &color;
                     break;
                 }
@@ -174,7 +182,7 @@ bool OpenGlesHle::prepare_texture_target(
         name = selected->texture;
         image_level = selected->image_level();
     }
-    const auto* texture = resources_.texture(name);
+    const auto* texture = std::as_const(resources_).texture(name);
     if (!texture)
         return false;
     // A single prepared texture captures all stale slices. Order every
@@ -187,9 +195,8 @@ bool OpenGlesHle::prepare_texture_target(
             if (await_access(surface))
                 return true;
             if ((slice.native_lifetime || slice.surface_id) &&
-                (slice.argb_generation != std::max(surface->cpu_generation(),
-                                              surface->gpu_generation()) ||
-                    slice.pixels().size() !=
+                (slice.argb_generation != surface->pixel_generation() ||
+                    slice.pixel_count() !=
                         static_cast<std::size_t>(slice.width) * slice.height))
                 image_level = key;
         }
@@ -216,9 +223,8 @@ bool OpenGlesHle::prepare_texture_target(
     if (!texture_access && !cpu_clear &&
         !resources_.needs_texture_render_target(name, image_level, true))
         return false;
-    if (image.argb_generation == std::max(image.host_surface->cpu_generation(),
-                                     image.host_surface->gpu_generation()) &&
-        image.pixels().size() ==
+    if (image.argb_generation == image.host_surface->pixel_generation() &&
+        image.pixel_count() ==
             static_cast<std::size_t>(image.width) * image.height)
         return false;
     const auto fail = [&](std::uint32_t error) {
@@ -305,7 +311,7 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
     call.suspend_for_host([result = pending->result] { return result->ready(); },
         [this, pending, lease, handler](UserlandHleCall& resumed) {
             const auto* context = current_context(resumed);
-            const auto* texture = resources_.texture(pending->texture);
+            const auto* texture = std::as_const(resources_).texture(pending->texture);
             const GlesResourceStore::TextureLevel* image = nullptr;
             if (texture) {
                 const auto level = texture->levels.find(pending->level);
