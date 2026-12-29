@@ -4236,6 +4236,8 @@ void EmulatorSession::run()
                           ? ControlMode::InteractiveUniprocessor
                           : ControlMode::Interactive)
             : nullptr;
+        bool guest_frame_presented = false;
+        bool background_isolated = false;
         if (native_a32) {
             output.marker("[native-a32] initial-host-channels=" +
                 std::to_string(execution_channel_count) +
@@ -6002,6 +6004,14 @@ void EmulatorSession::run()
             (recent_input || (dispatch_now - last_input_dispatch < std::chrono::milliseconds { 1500 } &&
                 dispatch_now - last_frame_dispatch < std::chrono::milliseconds { 250 }));
         const bool display_on = initial_runtime->kernel->display_powered_on();
+        // Power-off also advances the sequence. Only a guest present clears the boot logo.
+        if (!guest_frame_presented && observed_display_submissions != 0)
+            guest_frame_presented = !display_state->showing_boot_logo();
+        const bool isolate_background = display_presenter && display_on && guest_frame_presented;
+        if (execution_scope && isolate_background != background_isolated) {
+            execution_scope->set_background_isolated(isolate_background);
+            background_isolated = isolate_background;
+        }
 #if defined(__ANDROID__) && defined(M_PURGE)
         const bool defer_idle_purge = native_trim_deferred || foreground.transitioning ||
             activity.urgent_input || activity.display_callback || display_urgent_lease_deadline;

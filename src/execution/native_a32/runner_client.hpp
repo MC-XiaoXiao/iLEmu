@@ -44,6 +44,7 @@ struct RunnerStartupControl {
 };
 
 class RunnerReaper;
+enum class RunnerPlacement;
 
 class RunnerClient {
 public:
@@ -130,7 +131,7 @@ public:
         unsigned placement_uses {};
 #endif
         pid_t tid {};
-        bool leased {}, direct {};
+        bool leased {}, direct {}, host_background {};
         std::mutex publication;
         std::uint32_t generation {};
         bool cancelled {};
@@ -138,7 +139,7 @@ public:
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty {};
     };
     bool supports_async_channels() const noexcept { return async_supported_; }
-    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false);
+    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false, bool background = false);
     void release_channel(AsyncChannel&) noexcept;
     void interrupt_channel(AsyncChannel&) noexcept;
     bool channel_running(const AsyncChannel&) const noexcept;
@@ -342,7 +343,11 @@ private:
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
-    std::optional<bool> last_background_placement_;
+#if defined(__ANDROID__)
+    std::optional<RunnerPlacement> last_placement_;
+    RunnerPlacement placement_target_ {};
+    unsigned placement_retry_ {};
+#endif
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     std::uint8_t svc_copyout_opcode_ = 0;

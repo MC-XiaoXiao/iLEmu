@@ -3,9 +3,10 @@
 
 #if defined(__ANDROID__)
 #include "execution/factory.hpp"
-#include "runner/run_exchange.h"
+#include "../../foundation/include/foundation/android_thread_affinity.hpp"
 
-#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <dirent.h>
 #include <memory>
@@ -14,6 +15,8 @@
 #include <stdlib.h>
 
 namespace ilemu::execution::native_a32 {
+
+enum class RunnerPlacement { Foreground, Wide, Background };
 
 // Bound speculative IPC polling across synchronous runner handoffs.
 class ExchangeScope final : public ExecutorFactory::ControlScope {
@@ -25,25 +28,14 @@ public:
     {
         if (channels != 1 || active_)
             return {};
-        // A single allowed CPU cannot make progress on both sides of
-        // a polling exchange. Use blocking IPC there.
-        cpu_set_t allowed {};
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) < 2)
-            return {};
         auto scope = std::make_unique<ExchangeScope>();
-        scope->mode_ = mode;
-        if (mode != ControlMode::Headless)
-            scope->select_cpus(allowed);
-        if (CPU_COUNT(&scope->foreground_mask_)) {
-            std::lock_guard lock(helper_mutex_);
-            helper_mask_ = scope->foreground_mask_;
-            helper_prime_ = scope->split_ ? scope->owner_ : helper_mask_;
-            helper_siblings_ = scope->original_;
-            if (scope->split_)
-                CPU_XOR(&helper_siblings_, &scope->original_, &helper_prime_);
-            helper_background_ = scope->background_mask_;
-            has_helper_mask_ = true;
-        }
+        scope->interactive_mode_ = mode != ControlMode::Headless;
+        // Keep the policy hint even when a single CPU requires blocking IPC.
+        cpu_set_t allowed {};
+        scope->polling_ = sched_getaffinity(0, sizeof(allowed), &allowed) == 0 &&
+            CPU_COUNT(&allowed) >= 2;
+        if (scope->polling_)
+            scope->select_cpus(allowed, mode);
         active_ = scope.get();
         return scope;
     }
@@ -51,53 +43,81 @@ public:
     ~ExchangeScope() override
     {
         if (active_ == this) {
-            if (CPU_COUNT(&foreground_mask_)) {
-                {
-                    std::lock_guard lock(helper_mutex_);
-                    has_helper_mask_ = false;
-                }
-                sched_setaffinity(0, sizeof(original_), &original_);
+            {
+                std::lock_guard lock(helper_mutex_);
+                background_throttled_.store(false, std::memory_order_relaxed);
+                background_isolated_.store(false, std::memory_order_relaxed);
+                helper_mask_ = helper_wide_ = helper_little_ = {};
             }
+            if (CPU_COUNT(&foreground_mask_))
+                sched_setaffinity(0, sizeof(original_), &original_);
             active_ = nullptr;
         }
     }
 
-    static ExchangeScope* current() noexcept { return active_; }
+    static ExchangeScope* current() noexcept { return active_ && active_->polling_ ? active_ : nullptr; }
+
+    void set_background_isolated(bool isolated) noexcept override
+    {
+        if (!interactive_mode_)
+            return;
+        std::lock_guard lock(helper_mutex_);
+        background_throttled_.store(isolated, std::memory_order_relaxed);
+        background_isolated_.store(isolated && can_isolate_, std::memory_order_relaxed);
+    }
+
+    static bool background_throttled() noexcept
+    {
+        return background_throttled_.load(std::memory_order_relaxed);
+    }
+
+    static bool background_isolated() noexcept
+    {
+        return background_isolated_.load(std::memory_order_relaxed);
+    }
+
+    // Cache the effective placement so a display transition also moves an
+    // already-running daemon, even if its guest scheduling class is unchanged.
+    static RunnerPlacement placement(bool background, bool wide = false) noexcept
+    {
+        if (background)
+            return background_isolated() ? RunnerPlacement::Background : RunnerPlacement::Foreground;
+        return wide ? RunnerPlacement::Wide : RunnerPlacement::Foreground;
+    }
+
+    struct DispatchPolicy {
+        RunnerPlacement placement;
+        bool host_background;
+    };
+
+    static DispatchPolicy dispatch_policy(bool background, bool wide = false) noexcept
+    {
+        if (!background)
+            return { placement(false, wide), false };
+        // Read both hints on the same side of a display transition.
+        std::lock_guard lock(helper_mutex_);
+        return { placement(true, wide), background_throttled() };
+    }
 
     template<class Spawn>
     static int spawn_helper_runner(Spawn spawn)
     {
         if (const auto* scope = current())
             return scope->spawn_runner(spawn);
-        cpu_set_t mask {};
-        bool has_mask;
-        {
-            std::lock_guard lock(helper_mutex_);
-            has_mask = has_helper_mask_;
-            mask = helper_mask_;
-        }
+        const auto mask = helper_mask(RunnerPlacement::Foreground);
         cpu_set_t saved {};
-        if (!has_mask || sched_getaffinity(0, sizeof(saved), &saved) != 0 ||
+        if (!CPU_COUNT(&mask) || sched_getaffinity(0, sizeof(saved), &saved) != 0 ||
             sched_setaffinity(0, sizeof(mask), &mask) != 0)
             return spawn();
-        struct RestoreAffinity {
-            const cpu_set_t& saved;
-            ~RestoreAffinity() { sched_setaffinity(0, sizeof(saved), &saved); }
-        } restore { saved };
+        RestoreAffinity restore { saved };
         return spawn();
     }
 
-    static void place_carrier(pid_t tid, bool direct, cpu_set_t& previous, unsigned& uses) noexcept
+    static void place_carrier(pid_t tid, RunnerPlacement placement, cpu_set_t& previous, unsigned& uses) noexcept
     {
-        cpu_set_t mask {};
-        {
-            std::lock_guard lock(helper_mutex_);
-            if (!has_helper_mask_) {
-                uses = 0;
-                return;
-            }
-            mask = direct ? helper_prime_ : helper_siblings_;
-        }
+        // Both direct and sibling carriers need to run alongside the polling
+        // owner. Neither may inherit its dedicated Prime CPU.
+        const auto mask = helper_mask(placement);
         // A persistent carrier can be leased thousands of times on one
         // mask. Reassert it periodically for hotplug, as on the owner, and
         // retry a failed placement on the very next lease.
@@ -112,20 +132,10 @@ public:
         }
     }
 
-    static void place_helper_runner(pid_t pid, bool background) noexcept
+    static bool place_helper_runner(pid_t pid, RunnerPlacement placement) noexcept
     {
-        if (const auto* scope = current()) {
-            scope->place_runner(pid, background);
-            return;
-        }
-        cpu_set_t mask {};
-        {
-            std::lock_guard lock(helper_mutex_);
-            if (!has_helper_mask_)
-                return;
-            mask = background ? helper_background_ : helper_mask_;
-        }
-        apply_mask_to_process(pid, mask);
+        const auto mask = helper_mask(placement);
+        return CPU_COUNT(&mask) && apply_mask_to_process(pid, mask);
     }
 
     // A cold runner and its worker manager inherit the spawning thread's
@@ -135,16 +145,8 @@ public:
     {
         if (!split_ || sched_setaffinity(0, sizeof(foreground_mask_), &foreground_mask_))
             return spawn();
-        const int result = spawn();
-        sched_setaffinity(0, sizeof(owner_), &owner_);
-        return result;
-    }
-
-    void place_runner(pid_t pid, bool background) const noexcept
-    {
-        if (!CPU_COUNT(&foreground_mask_))
-            return;
-        apply_mask_to_process(pid, background ? background_mask_ : foreground_mask_);
+        RestoreAffinity restore { owner_ };
+        return spawn();
     }
 
     // Displaced runners park independently. Keep their shared offers open.
@@ -152,112 +154,96 @@ public:
     {
         // Android can reset affinity when a cluster goes offline. Sample
         // placement occasionally, never on every synchronous handoff.
-        if ((split_ || shared_fast_) && ++exchanges_ % 256U == 0) {
+        if (++exchanges_ % 256U == 0 && CPU_COUNT(&owner_)) {
             const int cpu = sched_getcpu();
-            const auto& mask = split_ ? owner_ : foreground_mask_;
-            if (cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &mask))
-                sched_setaffinity(0, sizeof(mask), &mask);
+            if (cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &owner_))
+                sched_setaffinity(0, sizeof(owner_), &owner_);
         }
     }
 
     void on_idle() noexcept override {}
 
 private:
+    struct RestoreAffinity {
+        const cpu_set_t& saved;
+        ~RestoreAffinity() { sched_setaffinity(0, sizeof(saved), &saved); }
+    };
+
     // Short serial bursts often end before Android migrates a woken
     // helper off an efficiency core. Keep both ends of the exchange on
     // the faster clusters when the allowed set has room for both.
-    void select_cpus(const cpu_set_t& allowed) noexcept
+    void select_cpus(const cpu_set_t& allowed, ControlMode mode) noexcept
     {
-        background_mask_ = allowed;
-        unsigned capacity[CPU_SETSIZE] {};
-        unsigned peak = 0;
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-            if (!CPU_ISSET(cpu, &allowed))
-                continue;
-            char path[80];
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-            auto* file = std::fopen(path, "re");
-            if (!file)
-                return;
-            const auto read = std::fscanf(file, "%u", &capacity[cpu]);
-            std::fclose(file);
-            if (read != 1 || !capacity[cpu])
-                return;
-            peak = std::max(peak, capacity[cpu]);
-        }
-        cpu_set_t fast {}, prime {};
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-            if (capacity[cpu] == peak)
-                CPU_SET(cpu, &prime);
-            if (capacity[cpu] > peak / 2)
-                CPU_SET(cpu, &fast);
-        }
-        // Keep background daemons off the interactive cluster when both
-        // clusters are available. Homogeneous hosts retain the allowed set.
-        cpu_set_t little {};
-        CPU_XOR(&little, &allowed, &fast);
-        const bool separate_background = mode_ == ControlMode::Interactive && CPU_COUNT(&little);
-        if (separate_background)
-            background_mask_ = little;
-        // Leave room for a compute peer alongside the control owner and runner.
-        const int minimum = mode_ == ControlMode::InteractiveUniprocessor ? 3 : 4;
-        if (CPU_COUNT(&fast) < minimum) {
-            // Android may temporarily expose only part of a fast cluster.
-            // Share those CPUs between the two ends of the serial exchange.
-            // Leave homogeneous and single-fast-CPU masks unchanged.
-            if (CPU_COUNT(&fast) < 2 || CPU_EQUAL(&fast, &allowed) ||
-                sched_setaffinity(0, sizeof(fast), &fast))
-                return;
-            shared_fast_ = true;
-            original_ = allowed;
-            foreground_mask_ = fast;
+        const auto clusters = android_cpu_clusters(allowed);
+        if (CPU_COUNT(&clusters.fast) < 2)
             return;
-        }
-        // A synchronous wake can preempt the polling owner on the same
-        // CPU. Use a distinct prime core when three fast peers remain.
-        if (CPU_COUNT(&fast) - CPU_COUNT(&prime) >= 3 &&
-            !sched_setaffinity(0, sizeof(prime), &prime)) {
+        if (clusters.can_reserve_prime() &&
+            !sched_setaffinity(0, sizeof(clusters.prime), &clusters.prime)) {
             split_ = true;
-            owner_ = prime;
-            if (!separate_background)
-                CPU_XOR(&background_mask_, &allowed, &prime);
-            CPU_XOR(&fast, &fast, &prime);
-        } else if (CPU_EQUAL(&fast, &allowed) || sched_setaffinity(0, sizeof(fast), &fast)) {
-            return;
+            owner_ = clusters.prime;
+        } else {
+            // Leave homogeneous masks alone. With multiple peak CPUs, or
+            // too few peers for a split, share the whole fast cluster.
+            if (CPU_EQUAL(&clusters.fast, &allowed) ||
+                sched_setaffinity(0, sizeof(clusters.fast), &clusters.fast))
+                return;
+            owner_ = clusters.fast;
         }
         original_ = allowed;
-        foreground_mask_ = fast;
+        foreground_mask_ = clusters.worker_mask(allowed, owner_);
+        can_isolate_ = mode == ControlMode::Interactive && CPU_COUNT(&clusters.little);
+        std::lock_guard lock(helper_mutex_);
+        helper_mask_ = foreground_mask_;
+        helper_wide_ = clusters.fast;
+        helper_little_ = clusters.little;
     }
 
-    static void apply_mask_to_process(pid_t pid, const cpu_set_t& preferred) noexcept
+    static cpu_set_t helper_mask(RunnerPlacement placement) noexcept
+    {
+        std::lock_guard lock(helper_mutex_);
+        if (placement == RunnerPlacement::Wide)
+            return helper_wide_;
+        if (placement == RunnerPlacement::Background)
+            return helper_little_;
+        return helper_mask_;
+    }
+
+    static bool apply_mask_to_process(pid_t pid, const cpu_set_t& allowed) noexcept
     {
         // Intersecting with the previous foreground placement would prevent widening.
-        const auto& allowed = preferred;
-        sched_setaffinity(pid, sizeof(allowed), &allowed);
+        bool success = sched_setaffinity(pid, sizeof(allowed), &allowed) == 0;
         // Move runner worker threads that started before ExchangeScope::enter() too.
         char path[48];
         std::snprintf(path, sizeof(path), "/proc/%d/task", static_cast<int>(pid));
-        if (auto* dir = opendir(path)) {
-            while (const auto* entry = readdir(dir)) {
-                char* end = nullptr;
-                const long tid = strtol(entry->d_name, &end, 10);
-                if (end && *end == '\0' && tid > 0 && static_cast<pid_t>(tid) != pid)
-                    sched_setaffinity(static_cast<pid_t>(tid), sizeof(allowed), &allowed);
+        auto* dir = opendir(path);
+        if (!dir)
+            return false;
+        for (;;) {
+            errno = 0;
+            const auto* entry = readdir(dir);
+            if (!entry) {
+                success = success && errno == 0;
+                break;
             }
-            closedir(dir);
+            char* end = nullptr;
+            const long tid = strtol(entry->d_name, &end, 10);
+            if (end && *end == '\0' && tid > 0 && static_cast<pid_t>(tid) != pid &&
+                sched_setaffinity(static_cast<pid_t>(tid), sizeof(allowed), &allowed) != 0 &&
+                errno != ESRCH && errno != ENOENT)
+                success = false;
         }
+        closedir(dir);
+        return success;
     }
 
-    bool split_ {}, shared_fast_ {};
+    bool polling_ {}, split_ {}, interactive_mode_ {}, can_isolate_ {};
     unsigned exchanges_ {};
-    inline static cpu_set_t helper_prime_ {}, helper_siblings_ {};
-    cpu_set_t original_ {}, foreground_mask_ {}, background_mask_ {}, owner_ {};
+    cpu_set_t original_ {}, foreground_mask_ {}, owner_ {};
 
-    ControlMode mode_ = ControlMode::Interactive;
     static inline thread_local ExchangeScope* active_ = nullptr;
     static inline std::mutex helper_mutex_;
-    static inline cpu_set_t helper_mask_ {}, helper_background_ {};
-    static inline bool has_helper_mask_ = false;
+    static inline cpu_set_t helper_mask_ {}, helper_wide_ {}, helper_little_ {};
+    static inline std::atomic_bool background_isolated_ {}, background_throttled_ {};
 };
 
 } // namespace ilemu::execution::native_a32

@@ -177,8 +177,18 @@ auto writable_bytes_of(T& value)
     return std::as_writable_bytes(std::span { &value, 1 });
 }
 
+bool host_background(bool background) noexcept
+{
+#if defined(__ANDROID__)
+    return background && ExchangeScope::background_throttled();
+#else
+    return background;
+#endif
+}
+
 std::uint32_t slot_flags(std::uint32_t slot, bool background)
 {
+    // Non-leader workers select SCHED_BATCH themselves from this bit.
     return (slot << 1U) | (background ? 1U : 0U);
 }
 
@@ -727,7 +737,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
 
 RunnerClient::~RunnerClient() { stop(); }
 
-RunnerClient::AsyncChannel& RunnerClient::acquire_channel(std::uint32_t slot, bool direct)
+RunnerClient::AsyncChannel& RunnerClient::acquire_channel(std::uint32_t slot, bool direct,
+    bool background)
 {
     std::lock_guard lock(control_mutex_);
     if (!async_supported_)
@@ -762,7 +773,11 @@ RunnerClient::AsyncChannel& RunnerClient::acquire_channel(std::uint32_t slot, bo
         ++layout_generation_; // pthread stack and alternate signal stack.
     }
 #if defined(__ANDROID__)
-    ExchangeScope::place_carrier(best->tid, direct, best->placement, best->placement_uses);
+    const auto policy = ExchangeScope::dispatch_policy(background);
+    best->host_background = policy.host_background;
+    ExchangeScope::place_carrier(best->tid, policy.placement, best->placement, best->placement_uses);
+#else
+    best->host_background = background;
 #endif
     if (best->mach_slot != slot || best->direct != direct)
         best->slow_replies = 0;
@@ -830,7 +845,7 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
 {
     auto& frames = exchange_->async(channel.index);
     IlemuA32RunRequest request;
-    export_run(request, thread, timeout, slot_flags(channel.mach_slot, background) |
+    export_run(request, thread, timeout, slot_flags(channel.mach_slot, channel.host_background) |
         (view ? ILEMU_A32_KERNEL_ENTRY : 0U), view ? thread_view(*view) : IlemuA32ThreadView {});
     IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
         repair ? ILEMU_A32_RUN_AFTER_REPAIR : ILEMU_A32_RUN_GUARDED, 0, 0 };
@@ -1400,10 +1415,30 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
 {
     std::lock_guard control_lock(control_mutex_);
 #if defined(__ANDROID__)
-    const bool wide = background || wide_placement;
-    if (pid_ > 0 && !channels_ && last_background_placement_ != wide) {
-        ExchangeScope::place_helper_runner(pid_, wide);
-        last_background_placement_ = wide;
+    const auto policy = ExchangeScope::dispatch_policy(background, wide_placement);
+    background = policy.host_background;
+    const auto placement = policy.placement;
+    if (placement_target_ != placement) {
+        placement_target_ = placement;
+        placement_retry_ = 0;
+    }
+    if (placement_retry_)
+        --placement_retry_;
+    if (pid_ > 0 && last_placement_ != placement && !placement_retry_) {
+        // A process move would overwrite live carriers' per-lease masks.
+        // Once parked, invalidate their caches along with the move.
+        const std::span carriers { channels_.get(), channels_ ? ILEMU_A32_MAX_ASYNC_CHANNELS : 0U };
+        if (std::ranges::none_of(carriers, &AsyncChannel::leased)) {
+            if (ExchangeScope::place_helper_runner(pid_, placement)) {
+                last_placement_ = placement;
+            } else {
+                // A partial move also invalidates the previous successful placement.
+                last_placement_.reset();
+                placement_retry_ = 64;
+            }
+            for (auto& carrier : carriers)
+                carrier.placement_uses = 0;
+        }
     }
 #else
     (void)wide_placement;
@@ -1475,6 +1510,7 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         thread_requests_.resize(threads.size());
     const auto requests = std::span(thread_requests_).first(threads.size());
     std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> occupied;
+    const bool throttle_background = host_background(true);
     for (std::size_t i = 0; i < threads.size(); ++i) {
         const auto& thread = threads[i];
         const auto slot = thread_slots_supported_ ? thread.slot : 0U;
@@ -1485,11 +1521,12 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         } else {
             occupied.set(i);
         }
+        const bool background = thread.background && throttle_background;
         if (thread_slots_supported_ ? slot == 0 : i == 0)
-            set_leader_background(thread.background);
+            set_leader_background(background);
         const auto entry = thread.view ? run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY : 0U;
         export_run(requests[i], *thread.state, timeout_ms,
-            slot_flags(slot, thread.background) | entry,
+            slot_flags(slot, background) | entry,
             entry ? thread_view(*thread.view) : IlemuA32ThreadView {});
     }
     prepare_run_exchange();

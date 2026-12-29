@@ -706,40 +706,64 @@ private:
         }
     };
     // Writers hold mutex_ for the global byte budget, partitioned LRU and
-    // catalog. They additionally lock one shard for slot/chain mutations.
+    // catalog. They additionally lock one shard for slot/index mutations.
     // Readers take just that shard, never follow LRU links, and drop it
     // before entering any slow path that can acquire mutex_.
     class ArtifactMap {
         using Index = std::uint32_t;
         static constexpr Index none = UINT32_MAX;
-        static constexpr Index shard_count = 16;
-        struct Entry {
-            ResidentKey first;
+        static constexpr Index shard_count = 64;
+        // Keep the record, full hash and LRU links in one cache line.
+        struct alignas(64) Entry {
+            std::size_t hash;
             ArtifactRecord second;
-            // Recency links encode both shard and slot. Chains are local.
+            // Recency links encode both shard and slot. Free slots reuse newer.
             Index older = none;
             Index newer = none;
-            Index chain = none;
+
+            [[nodiscard]] ResidentKey key() const noexcept
+            {
+                return { &second.artifact->key, hash };
+            }
+        };
+        static_assert(sizeof(std::size_t) != 8 || sizeof(Entry) == 64);
+        struct Bucket {
+            // Borrow the immutable key so a hit can load it and the slot
+            // in parallel. Only the slot owns the artifact.
+            const JitArtifactKey* key {};
+            // The low bits select the home bucket. The remaining bits
+            // filter collisions without loading a resident slot.
+            Index tag {};
+            Index id = none;
         };
     public:
         struct alignas(64) Shard {
             std::shared_mutex mutex;
             std::atomic<std::uint64_t> hits {}, misses {};
             std::vector<Entry> slots;
-            std::vector<Index> buckets;
+            std::vector<Bucket> buckets;
             Index free = none;
-            [[nodiscard]] Index& bucket(std::size_t hash) noexcept
+            [[nodiscard]] static Index tag(std::size_t hash) noexcept
             {
-                return buckets[(hash / shard_count) & (buckets.size() - 1U)];
+                return static_cast<Index>(hash / shard_count);
             }
+            void insert_index(Index id) noexcept;
+            void erase_index(std::size_t hash, Index id) noexcept;
             [[nodiscard]] Entry* find(const ResidentKey& key) noexcept
             {
-                for (auto id = bucket(key.hash()); id != none; id = slots[id].chain) {
-                    auto& slot = slots[id];
-                    if (JitArtifactKeyPointerEqual {}(slot.first, key))
+                const auto wanted = tag(key.hash());
+                const auto mask = buckets.size() - 1U;
+                for (auto i = wanted & mask;; i = (i + 1U) & mask) {
+                    const auto bucket = buckets[i];
+                    if (bucket.id == none)
+                        return nullptr;
+                    if (bucket.tag != wanted)
+                        continue;
+                    auto& slot = slots[bucket.id];
+                    const ResidentKey candidate { bucket.key, slot.hash };
+                    if (JitArtifactKeyPointerEqual {}(candidate, key))
                         return &slot;
                 }
-                return nullptr;
             }
         };
         std::array<Shard, shard_count> shards;
@@ -755,7 +779,7 @@ private:
 
         [[nodiscard]] Index index(const Entry* entry) const noexcept
         {
-            const auto stripe = static_cast<Index>(entry->first.hash() % shard_count);
+            const auto stripe = static_cast<Index>(entry->hash % shard_count);
             return static_cast<Index>(entry - shards[stripe].slots.data()) * shard_count + stripe;
         }
         [[nodiscard]] Entry& slot(Index id) noexcept
@@ -821,7 +845,8 @@ private:
         const std::shared_ptr<JitArtifactLookupToken>& receipt, bool admit_native_pack,
         LookupFallback fallback) const;
     void touch_locked(ArtifactMap::iterator iterator) const;
-    void erase_resident_locked(ArtifactMap::iterator iterator) const;
+    std::shared_ptr<const BlockArtifact> erase_resident_locked(
+        ArtifactMap::iterator iterator) const;
     void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
@@ -835,13 +860,15 @@ private:
         const ResidentKey& resident_key, JitArtifactRetention retention) const;
     void promote_resident_retention_locked(
         ArtifactMap::iterator iterator) const;
-    void evict_until_fit_locked(std::size_t required_bytes) const;
+    std::shared_ptr<const BlockArtifact> evict_until_fit_locked(
+        std::size_t required_bytes) const;
     // Callers hold mutex_ and have already ruled out a resident entry.
     ArtifactMap::iterator insert_absent_locked(
         std::shared_ptr<const BlockArtifact> artifact, std::size_t key_hash,
         std::size_t serialized_bytes,
         DiskArtifactMap::const_iterator disk, bool loaded_from_disk,
-        bool startup_prefetched, JitArtifactRetention retention) const;
+        bool startup_prefetched, JitArtifactRetention retention,
+        std::shared_ptr<const BlockArtifact>* deferred_release = nullptr) const;
     // Publication has established that writeback is enabled and the key is new.
     [[nodiscard]] bool enqueue_absent_writeback_locked(
         const std::shared_ptr<const BlockArtifact>& artifact,

@@ -6,6 +6,7 @@
 // execution lanes.
 
 #include "foundation/guest_execution_coordinator.hpp"
+#include "foundation/android_thread_affinity.hpp"
 #include "foundation/cpu_run_result.hpp"
 
 #include <algorithm>
@@ -367,16 +368,16 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     }
     if (async) {
 #if defined(__ANDROID__)
-        // The control scope selects the prime after worker creation. Reserve
-        // it only when the owner actually obtained a dedicated CPU.
+        // Discover capacity against the pre-split session mask. Newly created
+        // workers may themselves have inherited just the owner's Prime CPU.
         if (!impl_->peer_affinity_selected) {
             impl_->peer_affinity_selected = true;
-            cpu_set_t owner {};
-            if (impl_->have_affinity && CPU_COUNT(&impl_->affinity) > 1 &&
-                sched_getaffinity(0, sizeof(owner), &owner) == 0 && CPU_COUNT(&owner) == 1) {
-                cpu_set_t common {};
-                CPU_AND(&common, &impl_->affinity, &owner);
-                CPU_XOR(&impl_->affinity, &impl_->affinity, &common);
+            if (impl_->have_affinity && CPU_COUNT(&impl_->affinity) > 1) {
+                cpu_set_t owner {};
+                if (sched_getaffinity(0, sizeof(owner), &owner) != 0)
+                    CPU_ZERO(&owner);
+                const auto clusters = android_cpu_clusters(impl_->affinity);
+                impl_->affinity = clusters.worker_mask(impl_->affinity, owner);
             }
         }
 #endif
@@ -855,6 +856,9 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     };
     using namespace std::chrono_literals;
     auto refill_spin = 12us;
+#if defined(__ANDROID__)
+    unsigned affinity_retry = 0;
+#endif
     for (;;) {
         if (!ready()) {
             lock.lock();
@@ -872,8 +876,12 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
             return;
 #if defined(__ANDROID__)
         if (channel.async && !channel.affinity_initialized && impl_->have_affinity) {
-            sched_setaffinity(0, sizeof(impl_->affinity), &impl_->affinity);
-            channel.affinity_initialized = true;
+            if (affinity_retry)
+                --affinity_retry;
+            else if (sched_setaffinity(0, sizeof(impl_->affinity), &impl_->affinity) == 0)
+                channel.affinity_initialized = true;
+            else
+                affinity_retry = 63;
         }
 #endif
         channel.state.store(Impl::State::Running, std::memory_order_relaxed);

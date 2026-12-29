@@ -17,6 +17,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -2620,7 +2621,7 @@ JitArtifactStore::~JitArtifactStore()
         const std::lock_guard lock { mutex_ };
         if (native_session_pool_->capturing()) {
             for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot))
-                native_session_pool_->offer(slot->second.artifact, slot->first.hash());
+                native_session_pool_->offer(slot->second.artifact, slot->hash);
         }
         native_session_pool_->finish();
     }
@@ -3083,9 +3084,38 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::find(
 JitArtifactStore::ArtifactMap::ArtifactMap()
 {
     for (auto& stripe : shards) {
-        stripe.buckets.resize(8192U / shard_count, none);
+        stripe.buckets.resize(8192U / shard_count);
         stripe.slots.reserve(stripe.buckets.size() / 2U);
     }
+}
+
+void JitArtifactStore::ArtifactMap::Shard::insert_index(Index id) noexcept
+{
+    const auto key = slots[id].key();
+    const auto wanted = tag(key.hash());
+    const auto mask = buckets.size() - 1U;
+    auto i = wanted & mask;
+    while (buckets[i].id != none)
+        i = (i + 1U) & mask;
+    buckets[i] = { key, wanted, id };
+}
+
+void JitArtifactStore::ArtifactMap::Shard::erase_index(std::size_t hash, Index id) noexcept
+{
+    const auto mask = buckets.size() - 1U;
+    auto hole = tag(hash) & mask;
+    while (buckets[hole].id != id)
+        hole = (hole + 1U) & mask;
+    // Close the gap only for probes that cross it, including wraparound.
+    // At most half the buckets are occupied, so an empty bucket ends the run.
+    for (auto i = (hole + 1U) & mask; buckets[i].id != none; i = (i + 1U) & mask) {
+        const auto home = buckets[i].tag & mask;
+        if (((hole - home) & mask) < ((i - home) & mask)) {
+            buckets[hole] = buckets[i];
+            hole = i;
+        }
+    }
+    buckets[hole] = {};
 }
 
 void JitArtifactStore::ArtifactMap::unlink(iterator entry) noexcept
@@ -3129,29 +3159,27 @@ JitArtifactStore::ArtifactMap::insert_absent(ResidentKey key, ArtifactRecord rec
     auto& stripe = shard(key);
     const std::unique_lock lock { stripe.mutex };
     auto& slots = stripe.slots;
-    if (stripe.free == none && slots.size() == stripe.buckets.size() / 2U) {
-        // Only this stripe can move. Global recency links are stable IDs.
-        if (slots.size() >= none / (2U * shard_count))
-            throw std::bad_alloc {};
-        std::vector<Index> expanded(stripe.buckets.size() * 2U, none);
-        slots.reserve(stripe.buckets.size());
-        stripe.buckets.swap(expanded);
-        for (Index id = 0; id < slots.size(); ++id) {
-            auto& entry = slots[id];
-            entry.chain = std::exchange(stripe.bucket(entry.first.hash()), id);
-        }
-    }
     Index id;
     if (stripe.free == none) {
+        if (slots.size() == stripe.buckets.size() / 2U) [[unlikely]] {
+            // No free slots, so every slot is live. Global LRU IDs stay valid.
+            if (slots.size() >= none / (2U * shard_count))
+                throw std::bad_alloc {};
+            std::vector<Bucket> expanded(stripe.buckets.size() * 2U);
+            slots.reserve(stripe.buckets.size());
+            stripe.buckets.swap(expanded);
+            for (Index live = 0; live < slots.size(); ++live)
+                stripe.insert_index(live);
+        }
         id = static_cast<Index>(slots.size());
-        slots.push_back(Entry { key, std::move(record) });
+        slots.push_back(Entry { key.hash(), std::move(record) });
     } else {
         id = stripe.free;
-        stripe.free = slots[id].chain;
-        slots[id] = Entry { key, std::move(record) };
+        stripe.free = slots[id].newer;
+        slots[id] = Entry { key.hash(), std::move(record) };
     }
     auto& entry = slots[id];
-    entry.chain = std::exchange(stripe.bucket(key.hash()), id);
+    stripe.insert_index(id);
     append(&entry);
     ++size_;
     return &entry;
@@ -3160,15 +3188,12 @@ JitArtifactStore::ArtifactMap::insert_absent(ResidentKey key, ArtifactRecord rec
 void JitArtifactStore::ArtifactMap::erase(iterator entry) noexcept
 {
     // Caller holds both mutex_ and the victim shard exclusively.
-    auto& stripe = shard(entry->first);
+    auto& stripe = shards[entry->hash % shard_count];
     const auto id = static_cast<Index>(entry - stripe.slots.data());
-    auto* link = &stripe.bucket(entry->first.hash());
-    while (*link != id)
-        link = &stripe.slots[*link].chain;
-    *link = entry->chain;
+    stripe.erase_index(entry->hash, id);
     unlink(entry);
     entry->second.artifact.reset();
-    entry->chain = std::exchange(stripe.free, id);
+    entry->newer = std::exchange(stripe.free, id);
     --size_;
 }
 
@@ -3382,21 +3407,25 @@ void JitArtifactStore::promote_resident_retention_locked(
     artifacts_.promote(iterator);
 }
 
-void JitArtifactStore::erase_resident_locked(ArtifactMap::iterator iterator) const
+std::shared_ptr<const BlockArtifact> JitArtifactStore::erase_resident_locked(
+    ArtifactMap::iterator iterator) const
 {
     // Release the payload after dropping the shard lock. Its key anchors
     // the bucket entry until unlink completes.
     std::shared_ptr<const BlockArtifact> retired;
-    const std::unique_lock lock { artifacts_.shard(iterator->first).mutex };
+    const std::unique_lock lock { artifacts_.shard(iterator->key()).mutex };
     resident_bytes_ -= iterator->second.resident_bytes;
     retired = std::move(iterator->second.artifact);
     artifacts_.erase(iterator);
+    return retired;
 }
 
-void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
+std::shared_ptr<const BlockArtifact> JitArtifactStore::evict_until_fit_locked(
+    std::size_t required_bytes) const
 {
+    std::shared_ptr<const BlockArtifact> retired;
     if (limits_.resident_bytes == 0U)
-        return;
+        return {};
     // A successful native import earns one extra turn after the lookup
     // credit. Bound each admission even when imports keep renewing credits.
     auto rotations = std::min<std::size_t>(artifacts_.size(), 16U);
@@ -3420,17 +3449,18 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
         ++stats_.payload_evictions;
 #if defined(__ANDROID__)
         if (native_session_pool_)
-            native_session_pool_->offer(record.artifact, victim->first.hash());
+            native_session_pool_->offer(record.artifact, victim->hash);
 #endif
-        erase_resident_locked(victim);
+        retired = erase_resident_locked(victim);
     }
+    return retired;
 }
 
 JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     std::shared_ptr<const BlockArtifact> artifact, std::size_t key_hash,
     std::size_t serialized_bytes, DiskArtifactMap::const_iterator disk,
     bool loaded_from_disk, bool startup_prefetched,
-    JitArtifactRetention retention) const
+    JitArtifactRetention retention, std::shared_ptr<const BlockArtifact>* deferred_release) const
 {
     // Native templates are transient reuse across runtimes, not persisted
     // startup seeds. Keep them in the common recency queue so old boot code
@@ -3457,7 +3487,9 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
         resident_bytes > limits_.resident_bytes) {
         return artifacts_.end();
     }
-    evict_until_fit_locked(resident_bytes);
+    auto retired = evict_until_fit_locked(resident_bytes);
+    if (deferred_release)
+        *deferred_release = std::move(retired);
     if (limits_.resident_bytes != 0U &&
         resident_bytes_ > limits_.resident_bytes - resident_bytes) {
         return artifacts_.end();
@@ -3559,6 +3591,9 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         return nullptr;
     const ResidentKey resident_key { &key };
     std::shared_ptr<const BlockArtifact> result;
+    // A typical publish evicts one entry. Release its payload outside both
+    // locks without allocating a retirement queue under eviction pressure.
+    std::shared_ptr<const BlockArtifact> retired;
     bool notify_writeback = false;
     std::shared_ptr<const BlockArtifact> native_offer;
     {
@@ -3606,8 +3641,14 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         auto inserted = artifacts_.end();
         if (!requires_writeback || notify_writeback ||
             retention == JitArtifactRetention::BootWorkingSet) {
-            inserted = insert_absent_locked(artifact, resident_key.hash(),
-                *artifact_bytes, disk, false, false, retention);
+            try {
+                inserted = insert_absent_locked(artifact, resident_key.hash(),
+                    *artifact_bytes, disk, false, false, retention, &retired);
+            } catch (const std::bad_alloc&) {
+                if (!notify_writeback)
+                    throw;
+                // The queue already owns the publication. Resident admission is optional.
+            }
         }
         const bool published = inserted != artifacts_.end() || notify_writeback;
         if (published)
@@ -3646,7 +3687,7 @@ std::size_t JitArtifactStore::size() const
         return artifacts_.size();
     std::size_t result = disk_artifacts_.size();
     for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
-        if (!disk_artifacts_.contains(slot->first)) {
+        if (!disk_artifacts_.contains(slot->key())) {
             ++result;
         }
     }
@@ -3702,7 +3743,7 @@ JitArtifactStoreStats JitArtifactStore::stats() const
             }
         }
         for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
-            if (slot->second.boot_working_set && !disk_artifacts_.contains(slot->first)) {
+            if (slot->second.boot_working_set && !disk_artifacts_.contains(slot->key())) {
                 ++result.boot_working_set_artifacts;
             }
         }
@@ -4056,7 +4097,7 @@ bool JitArtifactStore::trim_resident_bytes(
             Clock::now() >= deadline || (yield && yield()))
             return false;
         --trim.probes_left;
-        const std::unique_lock shard_lock { artifacts_.shard(artifact->first).mutex };
+        const std::unique_lock shard_lock { artifacts_.shard(artifact->key()).mutex };
         if (artifact->second.artifact.use_count() != 1U) {
             // Avoid revisiting a pinned prefix on every slice. Never keep
             // iterators across unlocks or move a record into the boot set.
@@ -5013,7 +5054,7 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
             new_artifacts.reserve(
                 artifacts_.size() + pending_writebacks_.size());
             for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
-                if (!slot->second.artifact->data.native_only() && !disk_artifacts_.contains(slot->first))
+                if (!slot->second.artifact->data.native_only() && !disk_artifacts_.contains(slot->key()))
                     new_artifacts.push_back(slot->second.artifact);
             }
             // Persisted writebacks were retired above. Prefer a portable
@@ -5327,7 +5368,7 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
             for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
                 if (snapshot_cancelled())
                     return false;
-                append_resident_entry(*slot->first, slot);
+                append_resident_entry(*slot->key(), slot);
             }
             for (const auto* key : writeback_order_) {
                 if (snapshot_cancelled())
