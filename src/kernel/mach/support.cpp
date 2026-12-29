@@ -444,11 +444,11 @@ namespace mach_support {
         const auto request = state.mach_notifications.find(key);
         if (request == state.mach_notifications.end())
             return false;
-        const auto port_object = state.mach_port_objects.lookup(object);
+        const auto* port_object = state.mach_port_objects.find(object);
         if (!port_object ||
             request->second.notify_object == xnu::ipc::null_name ||
-            port_has_send_rights_locked(state, object) ||
-            port_object->make_send_count < request->second.sync) {
+            port_object->make_send_count < request->second.sync ||
+            port_has_send_rights_locked(state, object)) {
             return false;
         }
         // A notification request can outlive the task that supplied its

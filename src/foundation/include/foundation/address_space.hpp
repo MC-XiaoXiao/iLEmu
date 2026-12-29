@@ -800,6 +800,8 @@ private:
     using PageMap = std::map<std::uint32_t, Page>;
     struct SharedPageMap {
         PageMap pages;
+        // Sequential faults usually insert next to the last new page.
+        PageMap::iterator insertion_hint { pages.end() };
         // Stickily published. A relaxed reference count cannot establish
         // that a departing peer has finished reading the map.
         std::atomic<bool> shared { false };
@@ -860,6 +862,11 @@ private:
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
     static constexpr std::uint8_t mapped_page_flag = 0x80U;
+    [[nodiscard]] bool page_accessible_locked(std::size_t index, MemoryPermission access) const
+    {
+        const auto required = mapped_page_flag | static_cast<std::uint8_t>(access);
+        return (page_permission_locked(index) & required) == required;
+    }
     static constexpr bool has_read_only_execute_permission(std::uint8_t flags)
     {
         constexpr auto executable = mapped_page_flag | static_cast<unsigned>(MemoryPermission::Execute);
@@ -912,29 +919,15 @@ private:
         return true;
     }
     using FileMappingMap = std::map<std::uint32_t, FileMapping>;
+    [[nodiscard]] FileMappingMap::const_iterator update_file_mapping_hint_locked(
+        std::uint32_t address) const;
     [[nodiscard]] FileMappingMap::const_iterator file_mapping_at_or_after_locked(
         std::uint32_t address) const
     {
         const auto hint = file_mapping_hint_;
         if (hint != file_mappings_.end() && address >= file_hint_begin_ && address < hint->second.end)
             return hint;
-        if (file_mappings_.empty() || address >= file_mappings_.rbegin()->second.end)
-            return file_mappings_.end();
-        auto entry = file_mappings_.begin();
-        file_hint_begin_ = 0;
-        if (address >= entry->first) {
-            entry = file_mappings_.upper_bound(address);
-            const auto previous = std::prev(entry);
-            if (address < previous->second.end) {
-                entry = previous;
-                file_hint_begin_ = entry->first;
-            } else {
-                // The entire gap and its successor have the same answer.
-                file_hint_begin_ = static_cast<std::uint32_t>(previous->second.end);
-            }
-        }
-        file_mapping_hint_ = entry;
-        return entry;
+        return update_file_mapping_hint_locked(address);
     }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
@@ -946,6 +939,7 @@ private:
             return page;
         return initialize_page_locked(address & ~(page_size - 1U), page);
     }
+    [[nodiscard]] Page* insert_page_locked(std::uint32_t base);
     [[nodiscard]] Page* initialize_page_locked(std::uint32_t base, Page* page);
     [[nodiscard]] bool prepare_file_page_in(std::uint32_t address,
         std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context);
@@ -1084,6 +1078,9 @@ private:
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, bool execution = false,
         TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
+    bool fault_vm_page_locked(std::size_t index, std::uint8_t required,
+        TaskVmEvents* actor, bool withhold_write);
+    bool prepare_page_access_locked(std::size_t index, MemoryPermission access, TaskVmEvents* actor);
     bool prepare_scalar_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;

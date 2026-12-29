@@ -188,12 +188,12 @@ CompatibilityKernel::display_vsync_callback_processor()
 CompatibilityKernel::DisplayVSyncSchedulingSnapshot
 CompatibilityKernel::display_vsync_scheduling_snapshot()
 {
+    DisplayVSyncSchedulingSnapshot snapshot;
     if (!(shared_state_->display_vsync_enabled_mask.load(std::memory_order_acquire) &
             KernelSharedState::display_owner_bit(process_.pid)))
-        return {};
+        return snapshot;
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    DisplayVSyncSchedulingSnapshot snapshot;
     std::optional<std::size_t> blocked_dependency;
     const KernelSharedState::IOKitDisplayVSync* delivered = nullptr;
     const KernelSharedState::IOKitDisplayVSync* unread = nullptr;
@@ -657,9 +657,10 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             shared_state_->note_mach_message_dequeued_locked(queued_port);
         }
     };
-    const auto sequence_number = delivery ? delivery->sequence_number :
-        shared_state_->mach_port_objects.sequence_number(queued_port)
-            .value_or(0);
+    // The IPC lock keeps this port stable through trailer preparation.
+    // Direct handoffs already consumed their sequence at post time.
+    auto* port = delivery ? nullptr : shared_state_->mach_port_objects.find(queued_port);
+    const auto sequence_number = delivery ? delivery->sequence_number : port ? port->sequence_number : 0U;
     const auto context = shared_state_->mach_port_contexts.empty()
         ? shared_state_->mach_port_contexts.end() : shared_state_->mach_port_contexts.find(queued_port);
     // Keep the queued representation intact for LARGE retries, descriptor
@@ -679,8 +680,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                                                            : 0U,
         shared_state_->darwin_version);
     if (!received) {
-        if (!delivery)
-            static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
+        if (port)
+            ++port->sequence_number;
 
         auto discarded = std::move(pending_message);
         remove_selected();
@@ -719,8 +720,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             // Without MACH_RCV_LARGE XNU consumes and destroys the oversized
             // message, returning only the receive error. Leaving it queued
             // would make a caller retry forever with the same capacity.
-            if (!delivery)
-                static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
+            if (port)
+                ++port->sequence_number;
             auto discarded = std::move(pending_message);
             remove_selected();
             if (discarded.destination_send_once_object) {
@@ -737,8 +738,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     // XNU assigns the receive sequence when it removes a message, even if
     // subsequent right or user-buffer copyout fails. LARGE probing above
     // does not consume the message and therefore keeps the sequence.
-    const bool live_destination = delivery ||
-        shared_state_->mach_port_objects.increment_sequence_number(queued_port);
+    if (port)
+        ++port->sequence_number;
 
     const mach_transport::PortCopyout copyout_received_right {
         *shared_state_, process_.pid };
@@ -759,7 +760,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         return outcome;
     };
 
-    if (!live_destination) {
+    if (!delivery && !port) {
         // A stale queue entry must not be copied out through a dead
         // destination.
         return fail_receive(0x10004008U); // MACH_RCV_INVALID_DATA

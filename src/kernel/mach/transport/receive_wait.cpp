@@ -13,6 +13,8 @@ KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destinatio
     if (mach_receive_waiters.empty())
         return nullptr;
     auto* selected = mach_receive_waiters.first(destination);
+    if (mach_port_set_links_by_member.empty())
+        return selected;
     auto position =
         selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
     if (const auto links = mach_port_set_links_by_member.find(destination);

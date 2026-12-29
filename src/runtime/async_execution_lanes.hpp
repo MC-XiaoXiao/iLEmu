@@ -40,24 +40,26 @@ class AsyncExecutionLanes {
     struct ParallelSvcContext {
         CompatibilityKernel* kernel {};
         XnuThreadQosPolicy qos {};
-        std::atomic_bool* policy_changed {};
+        std::atomic_bool policy_changed {};
+
+        std::optional<XnuThreadQosPolicy> cached_qos() const
+        {
+            return policy_changed.load(std::memory_order_acquire) ? std::nullopt : std::optional { qos };
+        }
 
         static bool invoke(void* context, Cpu& cpu, std::uint32_t svc)
         {
             const auto& self = *static_cast<ParallelSvcContext*>(context);
-            return self.kernel->try_parallel_jit_svc(cpu, svc,
-                self.policy_changed->load(std::memory_order_acquire) ? std::nullopt : std::optional { self.qos });
+            return self.kernel->try_parallel_jit_svc(cpu, svc, self.cached_qos());
         }
     };
 
     struct Lane {
         Runtime* owner {};
-        std::atomic_bool policy_changed {};
-        XnuThreadQosPolicy qos {};
+        ParallelSvcContext parallel_svc;
         std::optional<PreparedGuestSlice> slice;
         execution::NativeDispatch dispatch;
         execution::NativeTurnTiming timing;
-        ParallelSvcContext parallel_svc;
     };
     GuestExecutionCoordinator& coordinator_;
     NativeProcessRuntime& native_;
@@ -226,14 +228,14 @@ public:
 
     bool has_active_lane(const Runtime& vm) const
     {
-        return outstanding_ && vm.worker_processors != 0;
+        return vm.worker_processors != 0;
     }
 
     void invalidate_policy(const Runtime& vm)
     {
         for (auto& lane : lanes_)
             if (lane.owner == &vm)
-                lane.policy_changed.store(true, std::memory_order_release);
+                lane.parallel_svc.policy_changed.store(true, std::memory_order_release);
     }
 
     void interrupt_all_lanes(const Runtime& vm)
@@ -317,8 +319,9 @@ public:
             auto* vm = slice.runtime;
             auto& request = slice.execution;
             slice.deferred_svc = true;
-            lane.qos = scheduler_.find_info(slice.scheduled.thread)->requested_qos;
-            lane.policy_changed.store(false, std::memory_order_relaxed);
+            lane.parallel_svc.kernel = vm->kernel.get();
+            lane.parallel_svc.qos = scheduler_.find_info(slice.scheduled.thread)->requested_qos;
+            lane.parallel_svc.policy_changed.store(false, std::memory_order_relaxed);
             if (native_mode_) {
                 lane.dispatch = native_.take_dispatch(offset++);
                 auto& dispatch = lane.dispatch;
@@ -333,13 +336,10 @@ public:
                 else
                     dispatch.interrupt_callback = std::make_shared<execution::NativeInterrupt>();
                 dispatch.entry.service = [&lane](std::uint32_t svc) {
-                    const auto& current = *lane.slice;
-                    return current.runtime->kernel->try_thread_dispatch(*current.execution.cpu, svc,
-                        lane.policy_changed.load(std::memory_order_acquire)
-                            ? std::nullopt : std::optional { lane.qos });
+                    return lane.parallel_svc.kernel->try_thread_dispatch(*lane.slice->execution.cpu,
+                        svc, lane.parallel_svc.cached_qos());
                 };
             } else {
-                lane.parallel_svc = { vm->kernel.get(), lane.qos, &lane.policy_changed };
                 configure_jit(slice, { ParallelSvcContext::invoke, &lane.parallel_svc });
                 request.absolute_deadline = request.host_deadline;
             }

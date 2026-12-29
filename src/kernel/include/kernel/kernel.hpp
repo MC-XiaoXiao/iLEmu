@@ -1413,6 +1413,15 @@ private:
     export_descriptor(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> import_descriptor(
         const KernelSharedState::DescriptorTransfer& transfer);
+    // Most descriptor kinds have zero or one instance in a given task.
+    static auto find_descriptor(auto& table, std::uint32_t fd)
+    {
+        if (table.empty())
+            return table.end();
+        if (table.size() == 1)
+            return table.begin()->first == fd ? table.begin() : table.end();
+        return table.find(fd);
+    }
     [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
         std::uint64_t* read_generation = nullptr) const;
     [[nodiscard]] const SocketPairEndpoint::ReadObservation& observe_pair_read(
@@ -1475,8 +1484,14 @@ private:
     [[nodiscard]] WorkqueueKeventQos workqueue_kevent_qos(
         const KeventRegistration& registration,
         MachMessageQos message_qos) const;
+    using WorkqueueProcessors = boost::container::flat_set<std::uint32_t>;
+    [[nodiscard]] const WorkqueueProcessors* workqueue_processors(std::uint32_t bucket) const;
     [[nodiscard]] bool workqueue_kevent_bucket_active(
-        std::uint32_t bucket) const;
+        std::uint32_t bucket, const WorkqueueProcessors* processors) const;
+    [[nodiscard]] bool workqueue_kevent_bucket_active(std::uint32_t bucket) const
+    {
+        return workqueue_kevent_bucket_active(bucket, workqueue_processors(bucket));
+    }
     [[nodiscard]] std::optional<std::uint64_t>
     workqueue_kevent_deadline() const;
     [[nodiscard]] bool workqueue_kevent_poll_required(
@@ -1526,7 +1541,8 @@ private:
         bool waking_blocked_receiver = false,
         WorkqueueQosProbe* qos_probe = nullptr,
         KeventDataBuffer* data_buffer = nullptr,
-        std::optional<std::uint32_t> required_qos_bucket = std::nullopt);
+        std::optional<std::uint32_t> required_qos_bucket = std::nullopt,
+        std::optional<std::uint64_t>* guest_time = nullptr);
     [[nodiscard]] std::uint32_t apply_kevent_change(
         std::uint32_t queue_fd, const KeventValue& value);
     void detach_kevents_for_descriptor(std::uint32_t fd);
@@ -1618,9 +1634,7 @@ private:
     bool workqueue_kevent_deferred_redrive_ { false };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
-    boost::container::flat_map<std::uint32_t,
-        boost::container::flat_set<std::uint32_t>>
-        workqueue_kevent_processors_;
+    boost::container::flat_map<std::uint32_t, WorkqueueProcessors> workqueue_kevent_processors_;
     // Knote changes key the timer view; workqueue slot changes invalidate it.
     std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
@@ -1878,13 +1892,23 @@ private:
         using Map::size;
         auto find(std::size_t slot)
         {
-            return slot < wait_slot_count && !(kernel_.wait_maps_by_slot_[slot] & bit)
-                ? Map::end() : Map::find(slot);
+            if (slot < wait_slot_count) {
+                if (!(kernel_.wait_maps_by_slot_[slot] & bit))
+                    return Map::end();
+                if (size() == 1)
+                    return begin();
+            }
+            return Map::find(slot);
         }
         auto find(std::size_t slot) const
         {
-            return slot < wait_slot_count && !(kernel_.wait_maps_by_slot_[slot] & bit)
-                ? Map::end() : Map::find(slot);
+            if (slot < wait_slot_count) {
+                if (!(kernel_.wait_maps_by_slot_[slot] & bit))
+                    return Map::end();
+                if (size() == 1)
+                    return begin();
+            }
+            return Map::find(slot);
         }
         bool contains(std::size_t slot) const
         {
@@ -2122,11 +2146,11 @@ private:
             if (processor < slots.size())
                 slots[processor].reset();
         }
-        void store(std::size_t processor, PendingIoPollCache&& value)
+        PendingIoPollCache& emplace(std::size_t processor, auto&&... args)
         {
             if (processor >= slots.size())
                 slots.resize(processor + 1);
-            slots[processor] = std::move(value);
+            return slots[processor].emplace(std::forward<decltype(args)>(args)...);
         }
     } pending_io_poll_cache_;
     std::vector<std::uint32_t> select_read_scratch_, select_write_scratch_;

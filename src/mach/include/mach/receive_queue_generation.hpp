@@ -141,11 +141,16 @@ public:
 
     void update_subscription(Subscription& task, const DependencyMask& input_mask)
     {
+        const bool current = matches(task);
+        if (current && task.mask == input_mask) {
+            task.dirty->generation.store(snapshot(), std::memory_order_release);
+            return;
+        }
         // Changing IPC spaces (or reconstructing a source at the same address)
         // retires the old weak identity. Preserve an aliased mask before reset.
         DependencyMask aliased_copy;
         const auto* desired = &input_mask;
-        if (!matches(task)) {
+        if (!current) {
             if (desired == &task.mask) {
                 aliased_copy = input_mask;
                 desired = &aliased_copy;
@@ -173,9 +178,7 @@ public:
                 if (old & flag) {
                     const auto slot = task.dirty->position(index);
                     const auto& listeners = subscribers_[index];
-                    if (slot < listeners.size() &&
-                        !listeners[slot].owner_before(task.dirty) &&
-                        !task.dirty.owner_before(listeners[slot]))
+                    if (slot < listeners.size() && listeners[slot].raw == task.dirty.get())
                         remove_listener(index, slot);
                     task.mask.clear(index);
                     continue;
@@ -187,12 +190,12 @@ public:
                 if (listeners.size() >= 16 && listeners.size() == listeners.capacity()) {
                     // Bound expired entries even for buckets never enqueued.
                     for (auto i = listeners.size(); i-- > 0;) {
-                        if (listeners[i].expired())
+                        if (listeners[i].ref.expired())
                             remove_listener(index, i);
                     }
                 }
                 task.dirty->set_position(index, listeners.size());
-                listeners.emplace_back(task.dirty);
+                listeners.push_back({ task.dirty.get(), task.dirty });
                 task.mask.set(index);
             }
         }
@@ -229,7 +232,7 @@ public:
         // generation. A scheduler consuming a dirty bit must see both.
         auto& listeners = subscribers_[changed_bucket];
         for (std::size_t i = 0; i < listeners.size();) {
-            if (const auto dirty = listeners[i].lock()) {
+            if (const auto dirty = listeners[i].ref.lock()) {
                 dirty->generation.store(next, std::memory_order_release);
                 ++i;
             } else {
@@ -238,7 +241,7 @@ public:
         }
         global_.store(next, std::memory_order_release);
         for (const auto& listener : listeners) {
-            if (const auto dirty = listener.lock(); dirty && dirty->notifier)
+            if (const auto dirty = listener.ref.lock(); dirty && dirty->notifier)
                 dirty->notifier->notify();
         }
         completed_global_.store(next, std::memory_order_release);
@@ -375,7 +378,7 @@ private:
         if (slot != listeners.size() - 1) {
             listeners[slot] = std::move(listeners.back());
             // The old tail had a nonzero index, so its page already exists.
-            if (const auto moved = listeners[slot].lock())
+            if (const auto moved = listeners[slot].ref.lock())
                 moved->set_position(index, slot);
         }
         listeners.pop_back();
@@ -383,8 +386,11 @@ private:
 
     static inline std::atomic_uint64_t next_instance_id_ { 1 };
     std::uint64_t instance_id_ { next_instance_id_.fetch_add(1U, std::memory_order_relaxed) };
-    std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
-        subscribers_;
+    struct Listener {
+        DirtyStamp* raw; // Identity only. Access the stamp through ref.lock().
+        std::weak_ptr<DirtyStamp> ref;
+    };
+    std::array<std::vector<Listener>, bucket_count> subscribers_;
     std::atomic_uint64_t global_ { 1 };
     std::atomic_uint64_t completed_global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };

@@ -2410,7 +2410,8 @@ bool CompatibilityKernel::retain_negative_locked(std::size_t processor)
     // newly proven dependencies, retaining the original pre-scan watermarks.
     if (caught_signal_ready(processor))
         return false;
-    if (const auto* receive = pending_mach_receives_.lookup(processor)) {
+    const auto* receive = pending_mach_receives_.lookup(processor);
+    if (receive) {
         const auto& wait = *receive;
         const auto now = wait.deadline || wait.hid_callback_allowed ? shared_state_->clock.now() : 0;
         if (mach_receive_poll_required_locked(wait, now) ||
@@ -2434,8 +2435,9 @@ bool CompatibilityKernel::retain_negative_locked(std::size_t processor)
             pending_event_mach_dependencies_.insert(pending_event_mach_dependencies_.end(),
                 cached->mach_dependencies.begin(), cached->mach_dependencies.end());
     }
-    if (const auto deadline = pending_io_deadline_locked(processor);
-        deadline && (!pending_event_poll_deadline_ || *deadline < *pending_event_poll_deadline_))
+    const auto deadline = receive && processor < wait_slot_count && !wait_maps_by_slot_[processor] &&
+        scheduled_wifi_driver_events_.empty() ? receive->deadline : pending_io_deadline_locked(processor);
+    if (deadline && (!pending_event_poll_deadline_ || *deadline < *pending_event_poll_deadline_))
         pending_event_poll_deadline_ = deadline;
     return true;
 }
@@ -3512,20 +3514,16 @@ CompatibilityKernel::descriptor_sources_locked(std::uint32_t fd) const
     while (!pending.empty()) {
         const auto current = pending.back();
         pending.pop_back();
-        const auto queue = kqueues_.find(current);
+        const auto queue = find_descriptor(kqueues_, current);
         if (queue == kqueues_.end()) {
             std::uint32_t pair_object = 0;
-            if (!socket_pair_endpoints_.empty()) {
-                if (const auto pair = socket_pair_endpoints_.find(current);
-                    pair != socket_pair_endpoints_.end())
-                    pair_object = pair->second.io_object_id();
-            }
+            if (const auto pair = find_descriptor(socket_pair_endpoints_, current);
+                pair != socket_pair_endpoints_.end())
+                pair_object = pair->second.io_object_id();
             std::uint32_t unix_object = 0;
-            if (!socket_options_.empty()) {
-                if (const auto options = socket_options_.find(current);
-                    options != socket_options_.end())
-                    unix_object = options->second->unix_io_object_id;
-            }
+            if (const auto options = find_descriptor(socket_options_, current);
+                options != socket_options_.end())
+                unix_object = options->second->unix_io_object_id;
             if (pair_object || unix_object) {
                 if (pair_object)
                     IoObjectGeneration::add_dependency(dependencies, pair_object);
@@ -3535,16 +3533,12 @@ CompatibilityKernel::descriptor_sources_locked(std::uint32_t fd) const
             } else if (!fsevent_descriptors_.empty() &&
                        fsevent_descriptors_.contains(current)) {
                 interest |= EventPollGate::Fsevents;
-            } else if (!duplicated_descriptors_.empty()) {
-                if (const auto dup = duplicated_descriptors_.find(current);
-                    dup != duplicated_descriptors_.end()) {
-                    if (!visited)
-                        visited.emplace();
-                    if (visited->try_emplace(current, true).second)
-                        pending.push_back(dup->second);
-                } else {
-                    interest |= EventPollGate::Io;
-                }
+            } else if (const auto dup = find_descriptor(duplicated_descriptors_, current);
+                dup != duplicated_descriptors_.end()) {
+                if (!visited)
+                    visited.emplace();
+                if (visited->try_emplace(current, true).second)
+                    pending.push_back(dup->second);
             } else {
                 interest |= EventPollGate::Io;
             }
@@ -3569,7 +3563,7 @@ CompatibilityKernel::descriptor_sources_locked(std::uint32_t fd) const
                     pending.push_back(ident);
                 break;
             case filter_vnode:
-                if (fsevent_descriptors_.contains(ident))
+                if (!fsevent_descriptors_.empty() && fsevent_descriptors_.contains(ident))
                     interest |= EventPollGate::Fsevents;
                 else if (event.vnode_watch && event.vnode_watch->io_object_id())
                     IoObjectGeneration::add_dependency(dependencies, event.vnode_watch->io_object_id());
@@ -3930,16 +3924,15 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
                                    : std::chrono::steady_clock::now() + host_probe_interval;
     }
     pending_event_host_probe_ = std::min(pending_event_host_probe_, next_host_probe);
-    PendingIoPollCache observation {
+    auto& observation = pending_io_poll_cache_.emplace(processor,
         io_generation, mach_generation, local_io_event_generation_,
         pending_event_topology_generation_, host_poll_descriptor_generation_,
         next_host_probe, next_host_probe != never, descriptor_only_wait, interest, scoped,
-        objects, before.objects
-    };
+        objects, before.objects);
     if (poll_gate_.attached()) {
-        observation.mach_cached = true;
         observation.mach_untracked = !pending_io_mach_observation_current_locked(
             processor, mach_generation, &observation.mach_dependencies);
+        observation.mach_cached = true;
         // The saved generation predates delivery. Recheck only dependencies
         // actually probed, including a first subscription racing a producer.
         // Missing observations keep a Mach epoch and a bounded retry.
@@ -3949,7 +3942,6 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
                 std::chrono::steady_clock::now() + std::chrono::milliseconds { 3 });
         }
     }
-    pending_io_poll_cache_.store(processor, std::move(observation));
 }
 
 void CompatibilityKernel::consider_queue_deadline_locked(
@@ -3959,9 +3951,15 @@ void CompatibilityKernel::consider_queue_deadline_locked(
         if (candidate && (!deadline || *candidate < *deadline))
             deadline = candidate;
     };
-    const auto root = kqueues_.find(fd);
+    const auto root = find_descriptor(kqueues_, fd);
     if (root == kqueues_.end())
         return;
+    if (kqueues_.size() == 1U) {
+        for (const auto& event : root->second)
+            if (event.enabled && event.timer)
+                consider(event.timer->deadline());
+        return;
+    }
     // Only readable kqueues expose their child timers. Walk each queue
     // once, without growing the native stack for deep or cyclic graphs.
     DescriptorPollVisited seen;
@@ -3972,7 +3970,7 @@ void CompatibilityKernel::consider_queue_deadline_locked(
                 continue;
             if (event.timer)
                 consider(event.timer->deadline());
-            if (kqueues_.size() == 1U || event.filter != darwin::kqueue::filter_read ||
+            if (event.filter != darwin::kqueue::filter_read ||
                 event.deferred_delete ||
                 (event.clear_delivered &&
                     (event.flags & darwin::kqueue::event_clear) != 0U))
@@ -3996,6 +3994,12 @@ void CompatibilityKernel::consider_queue_deadline_locked(
 std::optional<std::uint64_t>
 CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
 {
+    // Wait changes and timer mutations both advance this generation.
+    if (processor < pending_io_deadline_cache_.size()) {
+        const auto& entry = pending_io_deadline_cache_[processor];
+        if (entry.generation == local_timer_deadline_generation_)
+            return entry.deadline;
+    }
     // The slot mask is exact. Oversized processors only have the global
     // summary, so a set bit there still needs a lookup. Mach receives and
     // scheduled Wi-Fi events are independent of both masks.
@@ -4021,8 +4025,6 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
         if (processor >= pending_io_deadline_cache_.size())
             pending_io_deadline_cache_.resize(processor + 1U);
         cached = &pending_io_deadline_cache_[processor];
-        if (cached->generation == local_timer_deadline_generation_)
-            return cached->deadline;
     }
     std::optional<std::uint64_t> deadline;
     const auto consider = [&deadline](std::optional<std::uint64_t> candidate) {
@@ -4813,19 +4815,21 @@ bool CompatibilityKernel::deliver_pending_descriptor_wait_locked(Cpu& cpu)
 
 bool CompatibilityKernel::deliver_pending_kevent_locked(Cpu& cpu)
 {
-    const auto pending_kevent = pending_kevents_.find(cpu.processor_id());
+    const auto processor = cpu.processor_id();
+    const auto pending_kevent = pending_kevents_.find(processor);
     if (pending_kevent == pending_kevents_.end())
         return false;
-    const auto queue = kqueues_.find(pending_kevent->second.queue_fd);
-    const auto ready = collect_ready_kevents(cpu.processor_id(), queue,
-        pending_kevent->second.event_address,
-        pending_kevent->second.event_count, pending_kevent->second.format, true);
+    const auto& wait = pending_kevent->second;
+    const auto queue = find_descriptor(kqueues_, wait.queue_fd);
+    std::optional<std::uint64_t> now;
+    const auto ready = collect_ready_kevents(processor, queue, wait.event_address,
+        wait.event_count, wait.format, true, nullptr, nullptr, std::nullopt, &now);
     if (!ready) {
         bsd_error(cpu, queue == kqueues_.end() ? ebadf : efault);
     } else if (*ready != 0) {
         bsd_success(cpu, *ready);
-    } else if (pending_kevent->second.deadline &&
-               shared_state_->clock.now() >= *pending_kevent->second.deadline) {
+    } else if (wait.deadline &&
+        ((now && *now >= *wait.deadline) || shared_state_->clock.now() >= *wait.deadline)) {
         bsd_success(cpu, 0);
     } else {
         return false;

@@ -141,9 +141,9 @@ namespace {
                     !state.mach_send_possible_armed_destinations.contains(object));
         }
 
-        const auto notification = state.mach_notifications.lower_bound({ object, 0U });
         if (state.task_resume_port_pids.contains(object) ||
-            (notification != state.mach_notifications.end() && notification->first.first == object) ||
+            state.mach_notifications.contains({ object, mach_notify_no_senders }) ||
+            state.mach_notifications.contains({ object, mach_notify_port_destroyed }) ||
             state.mach_dead_name_notifications.contains({ pid, name }) ||
             state.notifications_by_target.contains(object) ||
             state.mach_receive_waiters.first(object) || state.mach_send_waiters.contains(object) ||
@@ -697,10 +697,9 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         shared_state_->bootstrap_checked_in_services.insert(
             bootstrap_service_name);
     }
-    if (const auto process = shared_state_->processes.find(process_.pid);
-        process != shared_state_->processes.end() &&
-        process->second.core_animation_remote_abi) {
-        const auto& profile = *process->second.core_animation_remote_abi;
+    const auto sender = shared_state_->processes.find(process_.pid);
+    if (sender != shared_state_->processes.end() && sender->second.core_animation_remote_abi) {
+        const auto& profile = *sender->second.core_animation_remote_abi;
         const auto exact_transaction =
             profile.is_transaction_message(message_id);
         const auto render_server_request = [&] {
@@ -719,8 +718,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     queued.destination = remote_object;
     queued.sender_pid = process_.pid;
-    if (const auto sender = shared_state_->processes.find(process_.pid);
-        sender != shared_state_->processes.end()) {
+    if (sender != shared_state_->processes.end()) {
         queued.sender_audit_token = sender->second.audit_token(process_.pid);
     }
     if (performance_counters().cpu_source_diagnostics_configured()) {
@@ -821,8 +819,8 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         try {
             if (queued.importance) {
                 const auto reply = queued.reply_object
-                    ? shared_state_->mach_port_objects.lookup(*queued.reply_object)
-                    : std::nullopt;
+                    ? shared_state_->mach_port_objects.find(*queued.reply_object)
+                    : nullptr;
                 if (!queued.reply_object || reply) {
                     shared_state_->queued_mach_dependencies.track(process_.pid,
                         queued.destination, queued.reply_object.value_or(0U),
@@ -838,7 +836,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         wake_receiver = shared_state_->enqueue_mach_message_locked(
             remote_object, std::move(queued));
     }
-    if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
+    if (const auto* port = shared_state_->mach_port_objects.find(remote_object))
         remote_owner = port->receive_owner;
     // Retire only the donation for this reply port after a successful enqueue.
     if (!kernel_service_handled && shared_state_->foreground_ipc_boosts_active.load(

@@ -52,6 +52,10 @@ struct JitLaneRole {
 class JitLanePolicy {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr auto async_round_limit(bool interactive)
+    {
+        return std::chrono::milliseconds { interactive ? 4 : 16 };
+    }
     static constexpr auto interactive_reserve = std::chrono::microseconds { 1500 };
     static constexpr auto peer_budget = std::chrono::microseconds { 350 };
     static constexpr auto late = std::chrono::microseconds { 600 };

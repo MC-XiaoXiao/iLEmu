@@ -113,6 +113,17 @@ namespace {
     constexpr std::uint8_t lookup_state_imported = 1U << 3U;
     std::atomic<std::uint64_t> next_context_id { 1 };
 
+    std::shared_ptr<JitArtifactLookupToken> lookup_token(
+        const std::shared_ptr<JitArtifactLookupToken>& receipt)
+    {
+        // Native imports and find() supply their own storage. Escaping
+        // lookups need independent state shared by all copies of the result.
+        if (!receipt)
+            return std::make_shared<JitArtifactLookupToken>();
+        receipt->state.store(0U, std::memory_order_relaxed);
+        return receipt;
+    }
+
     bool claim_native_import(const JitArtifactLookup& lookup) noexcept
     {
         if (!lookup.artifact || !lookup.token)
@@ -2657,19 +2668,18 @@ JitArtifactLookup JitArtifactStore::lookup_hashed(const JitArtifactKey& key,
             const auto& entry = resident->second;
             if (!entry.disk_import_pending() && (!boot || entry.retention_ready())) {
                 {
+                    // A recency credit publishes no payload or metadata.
                     const std::atomic_ref recent { entry.recently_used };
-                    if (!recent.load(std::memory_order_acquire))
-                        recent.store(true, std::memory_order_release);
+                    if (!recent.load(std::memory_order_relaxed))
+                        recent.store(true, std::memory_order_relaxed);
                 }
                 // Pin only the immutable payload. Counters and the caller's
                 // receipt are independent of the slot's lifetime.
                 auto artifact = entry.artifact;
                 lock.unlock();
                 shard.hits.fetch_add(1, std::memory_order_relaxed);
-                if (receipt)
-                    receipt->state.store(0U, std::memory_order_relaxed);
                 return { std::move(artifact), JitArtifactLookupProvenance::MemoryPublished,
-                    receipt ? receipt : std::make_shared<JitArtifactLookupToken>() };
+                    lookup_token(receipt) };
             }
             fallback = LookupFallback::Resident;
         } else if (!allow_disk_payload &&
@@ -2717,13 +2727,7 @@ JitArtifactLookup JitArtifactStore::lookup_slow(const ResidentKey& resident_key,
     };
     constexpr unsigned maximum_record_attempts = 3U;
     using Provenance = JitArtifactLookupProvenance;
-    const auto lookup_token = [&receipt] {
-        if (!receipt)
-            return std::make_shared<JitArtifactLookupToken>();
-        receipt->state.store(0U, std::memory_order_relaxed);
-        return receipt;
-    };
-    const auto make_lookup = [this, &lookup_token](
+    const auto make_lookup = [this, &receipt](
                                  std::shared_ptr<const BlockArtifact> artifact,
                                  Provenance source,
                                  bool transient_failure = false) {
@@ -2747,7 +2751,7 @@ JitArtifactLookup JitArtifactStore::lookup_slow(const ResidentKey& resident_key,
             ++stats_.disk_prefetched_lookups;
             break;
         }
-        result.token = lookup_token();
+        result.token = lookup_token(receipt);
         return result;
     };
     const auto provenance = [](bool disk_hit, bool prefetched) {

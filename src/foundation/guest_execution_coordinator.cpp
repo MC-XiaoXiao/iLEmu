@@ -31,6 +31,10 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <pthread.h>
 #include <sched.h>
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace ilemu {
@@ -100,6 +104,47 @@ std::uint64_t counter_frequency()
 }
 #endif
 
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+bool has_event_stream()
+{
+    static const bool available = (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
+    return available;
+}
+
+struct EventWaitResult {
+    bool ready {};
+    bool within_budget {};
+};
+
+// LDXR arms the monitor before each WFE. The event stream bounds the wait
+// when only the secondary predicate changes or no publisher arrives.
+// The worker's state load and collect() acquire the actual publications.
+template <typename Pending>
+EventWaitResult wait_for_event(std::chrono::nanoseconds budget, Pending pending)
+{
+    constexpr unsigned max_wakes = 4096U;
+    const auto ticks = counter_frequency() * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
+    bool waiting = pending();
+    bool within_budget = !waiting;
+    if (waiting) {
+        const auto start = counter_ticks();
+        for (unsigned i = 0; i < max_wakes; ++i) {
+            asm volatile("wfe" ::: "memory");
+            waiting = pending();
+            const bool expired = counter_ticks() - start >= ticks;
+            if (!waiting) {
+                within_budget = !expired;
+                break;
+            }
+            if (expired)
+                break;
+        }
+    }
+    asm volatile("clrex" ::: "memory");
+    return { !waiting, within_budget };
+}
+#endif
+
 // Callers check the publication before starting a timed probe.
 template <unsigned Probes = 32, typename Ready>
 bool spin_until(std::chrono::nanoseconds budget, Ready ready)
@@ -141,7 +186,7 @@ bool GuestExecutionCoordinator::in_execution_channel() noexcept
 }
 
 struct GuestExecutionCoordinator::Impl {
-    enum class State { Idle, Submitted, Running, Completed };
+    enum class State : std::uint32_t { Idle, Submitted, Running, Completed };
     struct alignas(64) Channel {
         std::atomic<State> state { State::Idle };
         std::atomic_bool worker_sleeping {};
@@ -355,6 +400,9 @@ void GuestExecutionCoordinator::stop() noexcept
         std::lock_guard lock { impl_->mutex };
         impl_->stopping.store(true, std::memory_order_seq_cst);
     }
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+    asm volatile("sev" ::: "memory");
+#endif
     for (auto& channel : impl_->channels) {
         std::unique_lock lock { channel.work_mutex };
         lock.unlock();
@@ -526,10 +574,13 @@ void GuestExecutionCoordinator::interrupt_channel(std::size_t index)
 void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
 {
     completed.clear();
-    completed.reserve(impl_->outstanding);
     if (impl_->uses_mask()) {
         const auto collected_bits = completed_mask_.load(std::memory_order_acquire);
-        for (auto mask = collected_bits | impl_->completed_sync_mask(); mask; mask &= mask - 1) {
+        auto mask = collected_bits | impl_->completed_sync_mask();
+        if (!mask)
+            return;
+        completed.reserve(impl_->outstanding);
+        for (; mask; mask &= mask - 1) {
             const auto index = static_cast<std::size_t>(std::countr_zero(mask));
             completed.push_back(index);
             release_channel(index, true);
@@ -540,6 +591,7 @@ void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
             completed_mask_.fetch_and(~collected_bits, std::memory_order_release);
         return;
     }
+    completed.reserve(impl_->outstanding);
     std::size_t collected_async = 0;
     for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
         if (impl_->channels[i].state.load(std::memory_order_acquire) != Impl::State::Completed)
@@ -568,30 +620,55 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     std::vector<std::size_t>& completed)
 {
     using namespace std::chrono_literals;
-    completed.clear();
-    if (!impl_->outstanding)
+    if (!impl_->outstanding) {
+        completed.clear();
         return;
+    }
+    const bool masked = impl_->uses_mask();
+    const auto host_ready = [&] {
+        return host_completions_.generation() != polled_completion_generation_;
+    };
     const auto ready = [&] {
-        if (!has_completed_async() && host_completions_.generation() == polled_completion_generation_)
-            return false;
-        collect(completed);
-        return !completed.empty() || host_completions_.generation() != polled_completion_generation_;
+        if (masked)
+            return completed_mask_.load(std::memory_order_acquire) != 0 || host_ready();
+        // Wide pools increment the advisory count before publishing Completed.
+        return host_ready() || (completed_count_.load(std::memory_order_acquire) && any_completed());
     };
     if (ready())
-        return;
+        return collect(completed);
     auto& spin = impl_->completion_spin;
     auto budget = std::chrono::nanoseconds { spin };
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+    bool allow_event_wait = masked && !host_completion_pending_;
+#endif
     if (deadline != Clock::time_point::max()) {
         const auto now = Clock::now();
-        if (now >= deadline) {
-            collect(completed);
-            return;
-        }
-        budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+        if (now >= deadline)
+            return collect(completed);
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        allow_event_wait = allow_event_wait && remaining >= 120us;
+#endif
+        budget = std::min(budget, remaining);
     }
-    if (spin_until(budget, ready)) {
-        spin = std::min(spin + 1us, 10us);
-        return;
+    const auto probe = [&]() -> std::pair<bool, bool> {
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        if (allow_event_wait && has_event_stream()) {
+            static_assert(sizeof(completed_mask_) == sizeof(std::uint64_t));
+            const auto wait = wait_for_event(budget, [&] {
+                std::uint64_t mask;
+                asm volatile("ldxr %x0, [%1]" : "=&r"(mask) : "r"(&completed_mask_) : "memory");
+                return !mask && !host_ready();
+            });
+            return { wait.ready, wait.within_budget };
+        }
+#endif
+        const bool hit = spin_until(budget, ready);
+        return { hit, hit };
+    };
+    if (const auto [hit, within_budget] = probe(); hit) {
+        spin = within_budget ? std::min(spin + 1us, 10us) : std::max(spin / 2, 1us);
+        return collect(completed);
     }
     // Long compute slices and host waits should go straight back to sleep
     // after a short probe. Only nearby completions grow the next probe.
@@ -930,6 +1007,22 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
             impl_->stopping.load(std::memory_order_acquire);
     };
     using namespace std::chrono_literals;
+    const auto wait_for_refill = [&](std::chrono::microseconds budget) -> std::pair<bool, bool> {
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        if (has_event_stream()) {
+            static_assert(sizeof(channel.state) == sizeof(std::uint32_t));
+            const auto wait = wait_for_event(budget, [&] {
+                std::uint32_t state;
+                asm volatile("ldxr %w0, [%1]" : "=&r"(state) : "r"(&channel.state) : "memory");
+                return state != static_cast<std::uint32_t>(Impl::State::Submitted) &&
+                    !impl_->stopping.load(std::memory_order_acquire);
+            });
+            return { wait.ready, wait.within_budget };
+        }
+#endif
+        const bool hit = spin_until(budget, ready);
+        return { hit, hit };
+    };
     auto refill_spin = 12us;
 #if defined(__ANDROID__)
     unsigned affinity_retry = 0;
@@ -975,16 +1068,14 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         }
         impl_->wake_control();
         if (async && !ready()) {
-            // A quick refill is evidence for a short burst. Back off when
-            // the owner is still busy with the previous completion. If it
-            // collected us during the spin, keep probing for a nearby refill.
-            bool refilled = spin_until(refill_spin, ready);
+            // Keep the full SVC refill window even after a slow turn.
+            auto [refilled, within_budget] = wait_for_refill(refill_spin);
             // Collection can consume almost the whole probe when the owner
             // had to wake. Allow one short commit-to-refill interval only
             // after ownership has actually returned to the scheduler.
             if (!refilled && channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
-                refilled = spin_until(4us, ready);
-            if (refilled)
+                within_budget = spin_until(4us, ready);
+            if (within_budget)
                 refill_spin = std::min(refill_spin + 2us, 20us);
             else if (channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
                 refill_spin = std::max(refill_spin / 2, 2us);

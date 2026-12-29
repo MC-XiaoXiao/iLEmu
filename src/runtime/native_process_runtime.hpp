@@ -262,6 +262,11 @@ public:
                 state.shareable = false;
         }
 
+        const bool single_reservation = batch.empty() && (native_mode ? !free_lanes : free_lanes == 1);
+        const bool single_jit = single_reservation && !native_mode;
+        const auto needs_recovery = [native_mode](const Runtime& vm, XnuThreadId thread) {
+            return !native_mode && vm.empty_cooperations[thread.thread] >= 3;
+        };
         const auto reserve = [&](std::size_t queue_limit) {
             independent_.clear();
             siblings_.clear();
@@ -289,7 +294,10 @@ public:
                         state.runtime = nullptr;
                         return false;
                     }
-                    state.rank = score(*vm);
+                    // The preferred thread wins every comparison. Only native
+                    // dispatch also uses its rank for the background flag.
+                    if (native_mode || queue.thread != preferred)
+                        state.rank = score(*vm);
                     state.ranked = true;
                 }
                 AsyncCandidate candidate { queue, i, bound, state.rank };
@@ -299,9 +307,13 @@ public:
                     if (state.leader == SIZE_MAX) {
                         state.leader = independent_.size();
                         independent_.push_back(candidate);
-                        // With all workers occupied, an independent preferred
-                        // thread wins the sole control-owner slot outright.
-                        return !free_lanes && batch.empty() && queue.thread == preferred;
+                        // The policy pick is visited first. Local queues precede
+                        // the shared queue, whose ordinary FIFO tail is ordered
+                        // by candidate_is_better. Continuations can be LIFO.
+                        const bool top_rank = single_jit && state.rank >= 3 &&
+                            !queue.local && !queue.front_continuation && !queue.realtime;
+                        return single_reservation && (queue.thread == preferred || top_rank) &&
+                            (workers_idle || !needs_recovery(*vm, queue.thread));
                     }
                     auto& leader = independent_[state.leader];
                     if (better(candidate, leader))
@@ -313,6 +325,18 @@ public:
             }, queue_limit, preferred);
 
             const auto worse = [&](const auto& a, const auto& b) { return better(b, a); };
+            if (single_jit && independent_.size() > 1) {
+                // Choose among VM leaders so a sibling cannot bypass a
+                // preferred thread waiting for exclusive recovery.
+                if (!workers_idle)
+                    std::erase_if(independent_, [&](const auto& candidate) {
+                        return needs_recovery(*async_vms_[candidate.vm].runtime, candidate.queue.thread);
+                    });
+                if (independent_.empty())
+                    return;
+                independent_.front() = *std::max_element(independent_.begin(), independent_.end(), worse);
+                independent_.resize(1);
+            }
             for (bool fill_siblings : { false, true }) {
                 if (fill_siblings && !native_mode)
                     break;
@@ -338,7 +362,7 @@ public:
                     const auto thread = candidate.queue.thread;
                     // A JIT recovery step runs exclusively and serially with no
                     // concurrent workers; a synthetic exec boundary takes a solo slot.
-                    const bool jit_recovery = !native_mode && vm->empty_cooperations[thread.thread] >= 3;
+                    const bool jit_recovery = needs_recovery(*vm, thread);
                     if (jit_recovery && (!workers_idle || !batch.empty()))
                         continue;
                     if (!native_mode && !batch.empty() && vm->pending_exec)

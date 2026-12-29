@@ -139,6 +139,7 @@ struct Runtime {
     // releases the budget only after Dynarmic's code cache has been destroyed.
     std::shared_ptr<JitCodeCacheReservation> jit_cache_reservation;
     JitCodeCacheClass jit_cache_class { JitCodeCacheClass::Background };
+    std::uint8_t static_peer_rank { 0 };
     JitCacheActivity jit_cache_activity;
     JitFrameContinuation frame_continuation;
     std::optional<std::chrono::steady_clock::time_point> large_slab_eligible_since;

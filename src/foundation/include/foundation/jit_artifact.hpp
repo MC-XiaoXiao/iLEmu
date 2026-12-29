@@ -716,7 +716,7 @@ private:
     class ArtifactMap {
         using Index = std::uint32_t;
         static constexpr Index none = UINT32_MAX;
-        static constexpr Index shard_count = 64;
+        static constexpr Index shard_count = 128;
         // Keep the record, full hash and LRU links in one cache line.
         struct alignas(64) Entry {
             std::size_t hash;
@@ -761,12 +761,11 @@ private:
                     const auto bucket = buckets[i];
                     if (bucket.id == none)
                         return nullptr;
-                    if (bucket.tag != wanted)
-                        continue;
-                    auto& slot = slots[bucket.id];
-                    const ResidentKey candidate { bucket.key, slot.hash };
-                    if (JitArtifactKeyPointerEqual {}(candidate, key))
-                        return &slot;
+                    // Compare the immutable key directly from the bucket.
+                    // No dependent slot load is needed to validate a hit.
+                    if (bucket.tag == wanted && JitArtifactKeyPointerEqual {}(
+                            bucket.key, static_cast<const JitArtifactKey*>(key)))
+                        return &slots[bucket.id];
                 }
             }
         };
