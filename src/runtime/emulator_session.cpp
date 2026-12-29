@@ -3783,7 +3783,6 @@ void EmulatorSession::run()
     std::vector<std::uint32_t> ipc_boosted_pids;
     std::vector<std::size_t> pending_event_candidates;
     std::optional<CompatibilityKernel::PollEpoch> previous_poll_epoch;
-    CompatibilityKernel::PollEpoch async_io_epoch {};
     bool retry_async_shared = false;
     unsigned consecutive_poll_epoch_retries { };
     std::uint64_t previous_mach_poll { };
@@ -4400,6 +4399,9 @@ void EmulatorSession::run()
     CompatibilityKernel::ForegroundActivity foreground;
     std::optional<std::uint32_t> active_process;
     bool dispatch_context_dirty = true;
+    bool refill_workers = false;
+    GuestDispatchObservation ordinary_dispatch {};
+    GuestDispatchObservation hinted_dispatch {};
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
@@ -4434,29 +4436,34 @@ void EmulatorSession::run()
         const auto input_observed = physical_input ? physical_input->generation.generation() : 0U;
         const auto current_page_completions = indexed_polling
             ? poll_dirty->page_completions.load(std::memory_order_acquire) : 0U;
-        auto loop_host_now = initial_runtime->kernel->sample_host_time();
+        auto& poll_kernel = *initial_runtime->kernel;
+        auto loop_host_now = native_a32 ? poll_kernel.sample_host_time() : std::chrono::steady_clock::now();
         const auto loop_guest_now_est = realtime_pacer
-            ? realtime_pacer->device_time_at(loop_host_now) : initial_runtime->kernel->current_absolute_time();
-        const auto shared_timer_dl = initial_runtime->kernel->shared_timer_deadline_snapshot().deadline;
-        const auto vsync_deadline_now = initial_runtime->kernel->next_display_vsync_deadline();
+            ? realtime_pacer->device_time_at(loop_host_now) : poll_kernel.current_absolute_time();
+        const auto vsync_deadline_now = poll_kernel.next_display_vsync_deadline();
         const auto host_ctrl_deadline_now = next_host_control_deadline();
-        const bool timer_or_vsync_due =
-            (shared_timer_dl && loop_guest_now_est >= *shared_timer_dl) ||
-            (local_timer_deadline_observed && loop_guest_now_est >= *local_timer_deadline_observed) ||
-            (vsync_deadline_now && loop_guest_now_est >= *vsync_deadline_now) ||
-            (next_sibling_local_timer_deadline && loop_guest_now_est >= *next_sibling_local_timer_deadline) ||
-            initial_runtime->kernel->local_device_timer_generation_snapshot() != local_timer_gen_observed;
-        bool fast_refill = async_jit && indexed_polling && lanes.outstanding() != 0 &&
+        // A whole batch may finish together. Keep its refill window open
+        // while there is runnable work, but always poll fully before idle.
+        bool fast_refill = async_jit && indexed_polling &&
+            (lanes.outstanding() || (refill_workers && scheduler.runnable_count())) &&
             loop_host_now < next_async_housekeeping() && previous_poll_epoch &&
             !poll_reindex && indexed_runtime_count == runtimes.size() &&
             runtimes.size() <= PollDirtySet::capacity &&
-            !host.stop_requested() && pending_control_commands.empty() && !quit_after_snapshots &&
-            !timer_or_vsync_due && (!host_ctrl_deadline_now || loop_host_now < *host_ctrl_deadline_now) &&
+            pending_control_commands.empty() && !quit_after_snapshots &&
+            (!host_ctrl_deadline_now || loop_host_now < *host_ctrl_deadline_now) &&
             input_observed == last_input_observed &&
-            initial_runtime->kernel->display_submitted_frames() == observed_display_submissions &&
+            display_state->presented_frames() == observed_display_submissions &&
             (!next_retirement || loop_host_now < *next_retirement) &&
             !poll_dirty->exits_pending.load(std::memory_order_acquire) &&
-            !poll_dirty->waits_pending.load(std::memory_order_acquire);
+            !poll_dirty->waits_pending.load(std::memory_order_acquire) &&
+            (!local_timer_deadline_observed || loop_guest_now_est < *local_timer_deadline_observed) &&
+            (!vsync_deadline_now || loop_guest_now_est < *vsync_deadline_now) &&
+            (!next_sibling_local_timer_deadline || loop_guest_now_est < *next_sibling_local_timer_deadline) &&
+            poll_kernel.local_device_timer_generation_snapshot() == local_timer_gen_observed;
+        if (fast_refill) {
+            const auto shared = poll_kernel.shared_timer_deadline_snapshot();
+            fast_refill = !shared.deadline || loop_guest_now_est < *shared.deadline;
+        }
         // Bound idle maintenance to one quiescent daemon per pass, and defer
         // it while interactive animations or urgent display leases are active
         // so runner unmap IPC never injects VSync delivery hitches.
@@ -4978,8 +4985,10 @@ void EmulatorSession::run()
                 synchronize_turn();
             }
             snapshots.poll();
-            local_timer_gen_observed = initial_runtime->kernel->local_device_timer_generation_snapshot();
-            local_timer_deadline_observed = initial_runtime->kernel->next_local_device_timer_deadline();
+            if (async_jit) {
+                local_timer_gen_observed = poll_kernel.local_device_timer_generation_snapshot();
+                local_timer_deadline_observed = poll_kernel.next_local_device_timer_deadline();
+            }
         }
         // Synchronization can queue VSync without a guest slice. Select its
         // owner after servicing the clock so the receive below follows the
@@ -5073,6 +5082,7 @@ void EmulatorSession::run()
         commit_ready();
         // The caller owns this VM through both the scan and gate publication.
         // Delivery can append runtimes, so pass the stable heap pointer.
+        bool delivered_events = false;
         const auto poll_runtime = [&](Runtime* runtime, std::size_t runtime_slot,
                                       bool file_changed) {
             auto& kernel = *runtime->kernel;
@@ -5164,19 +5174,22 @@ void EmulatorSession::run()
                     }
                 }
             }
-            if (!pending_event_candidates.empty() && display_urgent_process == pid)
-                urgent_snapshot.reset();
+            if (!pending_event_candidates.empty()) {
+                delivered_events = true;
+                if (display_urgent_process == pid)
+                    urgent_snapshot.reset();
+            }
             if (indexed_polling) {
                 const auto outcome = pending_event_candidates.empty()
                     ? scan : kernel.finish_event_poll_delivery();
                 poll_index.record(runtime_slot, kernel.event_poll_gate(), outcome);
             }
         };
-        auto& poll_kernel = *initial_runtime->kernel;
         const bool host_io_changed =
             current_host_activity != polled_host_activity_generation ||
             current_page_completions != polled_page_completions;
-        const bool service_async_shared = host_io_changed || retry_async_shared;
+        const bool service_async_shared = host_io_changed || retry_async_shared ||
+            (fast_refill && poll_kernel.poll_epoch().io != previous_poll_epoch->io);
         polled_host_activity_generation = current_host_activity;
         polled_page_completions = current_page_completions;
         bool poll_complete = false;
@@ -5199,7 +5212,7 @@ void EmulatorSession::run()
                 polled_runtime_count > PollDirtySet::capacity ||
                 !poll_kernel.mach_notification_complete_for(polled_mach_generation);
             const auto hid_delivery = async_jit ? hid_queue.delivery_generation_snapshot() : 0U;
-            if (fast_refill && (full_poll || !workers_at_poll ||
+            if (fast_refill && (full_poll ||
                     hid_delivery != polled_hid_delivery ||
                     hid_queue.receiver_generation_snapshot() != previous_poll_epoch->receivers))
                 fast_refill = false;
@@ -5208,7 +5221,8 @@ void EmulatorSession::run()
             bool hid_changed = false;
             bool graphics_changed = false;
             if (fast_refill) {
-                // Leave the full epoch and Mach generation for housekeeping.
+                // Only advance the two interests serviced here. A deferred
+                // VM republishes its dirty bit when its last worker returns.
                 const bool probe_due = EventPollGate::host_ns(loop_host_now) >= poll_index.next_host_deadline() ||
                     loop_guest_now_est >= poll_index.next_guest_deadline();
                 if (!service_async_shared && !probe_due &&
@@ -5221,9 +5235,8 @@ void EmulatorSession::run()
                 if (service_async_shared) {
                     poll_kernel.service_shared_events();
                     const auto epoch = poll_kernel.poll_epoch();
-                    io_changed = epoch.io != async_io_epoch.io;
-                    file_changed = epoch.file != async_io_epoch.file;
-                    async_io_epoch = epoch;
+                    io_changed = std::exchange(previous_poll_epoch->io, epoch.io) != epoch.io;
+                    file_changed = std::exchange(previous_poll_epoch->file, epoch.file) != epoch.file;
                 }
                 poll_index.begin(*poll_dirty, false, io_changed, false, file_changed,
                     false, false, false, false, false, polled_runtime_count);
@@ -5242,7 +5255,6 @@ void EmulatorSession::run()
                 full_poll = full_poll || !previous_poll_epoch || previous_poll_epoch->receivers != poll_epoch.receivers;
                 const auto mach_since = std::exchange(previous_mach_poll, polled_mach_generation);
                 previous_poll_epoch = poll_epoch;
-                async_io_epoch = poll_epoch;
                 retry_async_shared = false;
                 poll_kernel.service_shared_events();
                 if (poll_reindex || indexed_runtime_count != polled_runtime_count) {
@@ -5300,7 +5312,7 @@ void EmulatorSession::run()
                 // socket-pair notifications use dirty bits, outside epoch.io.
                 if (service_async_shared || first_slot < polled_runtime_count) {
                     const auto after = poll_kernel.poll_epoch();
-                    retry_async_shared = after.file != async_io_epoch.file || after.io != async_io_epoch.io;
+                    retry_async_shared = after.file != previous_poll_epoch->file || after.io != previous_poll_epoch->io;
                 }
                 poll_complete = true;
                 break;
@@ -5334,7 +5346,10 @@ void EmulatorSession::run()
             continue;
         }
         consecutive_poll_epoch_retries = 0;
-        if (!native_a32 && realtime_pacer) {
+        // Host-mapped counter reads cannot run ahead of their source. Only
+        // an already advanced guest clock can require pacing on a refill.
+        if (!native_a32 && realtime_pacer &&
+            (!fast_refill || poll_kernel.last_absolute_time() > loop_guest_now_est)) {
             const auto display_urgent_runnable = [&]() {
                 const auto is_runnable = [&](const auto& thread) {
                     return thread && scheduler.is_runnable(*thread);
@@ -5532,8 +5547,8 @@ void EmulatorSession::run()
         // Event delivery may have advanced NotifyFunc or SwapEnd. Validate
         // the parked identity on every decision, including after an epoch
         // retry. An unrelated submission cannot renew or retire this lease.
-        const auto dispatch_host_now = fast_refill && !runtime_polled
-            ? loop_host_now : initial_runtime->kernel->sample_host_time();
+        const auto dispatch_host_now = fast_refill && !delivered_events
+            ? loop_host_now : native_a32 ? poll_kernel.sample_host_time() : std::chrono::steady_clock::now();
         // Bounded device time cannot advance between selection and execution.
         // Use the same guest sample for dispatch leases and both VSync limits.
         const auto dispatch_guest_now = lane_policy.host_mapped ? 0U
@@ -6006,7 +6021,18 @@ void EmulatorSession::run()
             };
             frame_preference = scheduler.peek_matching_any_processor(critical);
         }
-        const GuestDispatchObservation dispatch_observation {
+        // Keep the policy's priority/FIFO arbitration even on a hint-free
+        // turn. Its empty observation needs only the current lease clock.
+        const bool ordinary = async_execution && !boost_ui && !interaction_generation &&
+            !scheduler_handoff_thread && !display_callback_work_active && !display_urgent_thread &&
+            !display_urgent_lease_deadline && !yielded_thread && !native_event_yielded_thread &&
+            !frame_dependency_thread && !frame_continuation_thread && !activity.urgent_input &&
+            !ipc_dependency_thread && !transition_process && !dispatch_active_process &&
+            foreground_processes.empty();
+        if (ordinary)
+            ordinary_dispatch.now = dispatch_now;
+        else
+            hinted_dispatch = {
             .now = dispatch_now,
             .debugger_thread = debugger_thread,
             .explicit_handoff_thread = scheduler_handoff_thread,
@@ -6038,7 +6064,8 @@ void EmulatorSession::run()
             .realtime_lease_active = display_urgent_lease_deadline &&
                 dispatch_now < *display_urgent_lease_deadline,
             .boost_ui = boost_ui,
-        };
+            };
+        const auto& dispatch_observation = ordinary ? ordinary_dispatch : hinted_dispatch;
         const auto dispatch = !synchronous_jit ? GuestDispatchDecision { }
             : guest_dispatch_policy.decide(scheduler, dispatch_observation,
                 host_continuation);
@@ -6123,11 +6150,31 @@ void EmulatorSession::run()
                 return rank || (peer.spawn_boost_until && dispatch_now < *peer.spawn_boost_until) ? 1U : 0U;
             };
             if (async_execution) {
+                // A running JIT VM cannot also supply a peer. Outside a UI
+                // or IPC handoff leave ordinary boot work in XNU order.
+                const auto ready_peer = [&](std::optional<std::uint32_t> pid) {
+                    if (!runnable(pid))
+                        return false;
+                    const auto* vm = runtime_index.find(*pid);
+                    return vm && !lanes.has_active_lane(*vm);
+                };
+                const auto max_peer_rank = [&]() -> unsigned {
+                    if (live_rank || jit_classes_dirty || ready_peer(active_process) ||
+                        ready_peer(display_urgent_process) || ready_peer(foreground.process) ||
+                        ready_peer(input_receiver_process) ||
+                        (panel_owner && ready_peer(panel_owner->kernel->process().pid)) ||
+                        std::ranges::any_of(foreground_processes, ready_peer))
+                        return 3;
+                    if (interactive_window || boost_ui || ipc_dependency_thread ||
+                        std::ranges::any_of(ipc_boosted_pids, ready_peer))
+                        return 2;
+                    return 0;
+                };
                 native_process_runtime.admit_async(scheduler, scheduler_handoff_thread,
                     guest_dispatch_policy, dispatch_observation, runtime_index, scheduled_batch,
                     lanes.available(), [&](const Runtime& vm) { return lanes.eligible(vm); }, peer_rank,
                     [](const Runtime& vm) { return vm.worker_processors; }, reserved_runtimes, native_a32,
-                    lanes.outstanding() == 0);
+                    lanes.outstanding() == 0, max_peer_rank());
             } else {
                 const bool near_deadline = guest_processor_count > 1 &&
                     lane_deadline != JitLanePolicy::Clock::time_point::max() &&
@@ -6146,6 +6193,10 @@ void EmulatorSession::run()
                 for (const auto& next : scheduled_batch)
                     counters.record_diagnostic_input_execute(next.thread.process, next.thread.thread);
             }
+        }
+        if (fast_refill && scheduled_batch.empty() && !lanes.outstanding()) {
+            refill_workers = false;
+            continue;
         }
         const auto hard_serial = [&](XnuThreadId thread) {
             return debugger_only || (debug_request && debug_request->kind == GdbResumeKind::Step) ||
@@ -6779,6 +6830,7 @@ void EmulatorSession::run()
             const Cpu::SerialInput* previous { Cpu::serial_input };
             ~RestoreInput() { Cpu::serial_input = previous; }
         };
+        refill_workers = async_turn;
         if (async_turn) {
             lanes.submit(prepared_slices);
             prepared_slices.clear();
@@ -6952,7 +7004,8 @@ void EmulatorSession::run()
                 service_sibling_devices_if_due(advanced_time);
             }
         }
-        if (scheduler_round_ticks != 0 || (native_a32 && ran_thread)) {
+        if ((!fast_refill || ran_scanout_owner || !display_scanout_owner) &&
+            (scheduler_round_ticks != 0 || (native_a32 && ran_thread))) {
             // IOMobileFramebuffer scans its reserved CoreSurface directly;
             // firmware does not unlock or swap that front buffer. Cache the
             // publishing task after the first lookup; imported task-local
@@ -6974,12 +7027,11 @@ void EmulatorSession::run()
                         std::to_string(*producer));
                 }
             }
-            if (display_scanout_owner != nullptr && (!fast_refill || ran_scanout_owner) &&
-                !lanes.has_active_lane(*display_scanout_owner))
+            if (display_scanout_owner != nullptr && !lanes.has_active_lane(*display_scanout_owner))
                 static_cast<void>(
                     display_scanout_owner->kernel->refresh_display_scanout());
         }
-        if (!fast_refill || jit_classes_dirty ||
+        if ((!fast_refill && !native_a32) || jit_classes_dirty ||
             (indexed_polling && poll_dirty->policy_changed.load(std::memory_order_relaxed)))
             refresh_jit_runtime_classes();
         const auto display_submissions =

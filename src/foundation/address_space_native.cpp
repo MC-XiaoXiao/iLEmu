@@ -529,15 +529,12 @@ public:
                 if (!lock)
                     return;
             }
-            auto [entry, inserted] = memory_.pages_->pages.try_emplace(base);
-            if (!inserted)
-                return;
-            auto& resident = entry->second;
-            page = &resident;
-            resident.backing = std::move(cached);
-            resident.file_cached = true;
-            resident.copy_on_write_possible = true;
-            memory_.cache_page_locked(base, resident);
+            // read_ahead_page verified an absent slot in a private map.
+            auto* resident = memory_.insert_page_locked(base);
+            page = resident;
+            resident->backing = std::move(cached);
+            resident->file_cached = true;
+            resident->copy_on_write_possible = true;
             memory_.record_resident_page_locked();
             // As on a demand read, retain execute only if the mapping
             // grants it and leave COW stores unarmed. No guest fault charge.
@@ -851,7 +848,7 @@ public:
         for (std::size_t i = 0; i < count; ++i) {
             const auto address = static_cast<std::uint32_t>(base + i * page_size);
             if (i) {
-                auto* page = memory_.ensure_page_locked(address);
+                auto* page = memory_.insert_page_locked(address);
                 page->backing = std::make_shared<GuestPageBacking>(slots[i]);
                 memory_.record_resident_page_locked();
                 memory_.native_write_tracked_pages_.insert(address);
@@ -1250,14 +1247,13 @@ std::size_t AddressSpace::trim_idle_native_memory()
     if (pages_->shared.load(std::memory_order_acquire))
         return 0;
     std::size_t released = 0;
-    for (auto it = pages_->pages.begin(); it != pages_->pages.end();) {
-        const auto& [base, page] = *it++;
+    visit_pages_locked(0, std::uint64_t { 1 } << 32U, [&](std::uint32_t base, const Page& page) {
         if (!page.backing || !page.file_cached || page.write_generation || page.instructions ||
             page.shared_writable || page.copy_may_observe_shared || page.file_writeback_capable ||
             page.backing->native_slot() || page.backing->shared_write_tracking_enabled() ||
             atlas_pages_.contains(base) || write_tracked_pages_.contains(base) ||
             exclusive_write_tracked_pages_.contains(base) || writable_page_locked(base))
-            continue;
+            return;
         const auto* file = find_file_mapping_locked(base);
         // A live descriptor can change between eviction and refault. Require
         // an immutable generation and an unmodified, private file mapping.
@@ -1268,17 +1264,16 @@ std::size_t AddressSpace::trim_idle_native_memory()
                 return entry.second.begin < std::uint64_t { base } + page_size &&
                     entry.second.end > base;
             }) || !file->cache->release_idle_page(page.backing))
-            continue;
-        const auto address = base;
+            return;
         // A rejected runner UNMAP can leave a clean mirror behind. Keep
         // tracking until VM unmap and revalidate before the next execution.
-        note_native_page_change_locked(address);
-        uncache_page_locked(address);
-        pages_->pages.erase(std::prev(it));
-        --resident_current_;
-        refresh_jit_page_locked(address);
+        note_native_page_change_locked(base);
+        pages_->erase(base);
+        refresh_jit_page_locked(base);
         released += page_size;
-    }
+    });
+    resident_current_.store(resident_current_.load(std::memory_order_relaxed) - released / page_size,
+        std::memory_order_relaxed);
     return released;
 }
 

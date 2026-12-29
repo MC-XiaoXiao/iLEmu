@@ -2662,7 +2662,7 @@ JitArtifactLookup JitArtifactStore::lookup_hashed(const JitArtifactKey& key,
     auto& shard = artifacts_.shard(resident_key);
     const bool boot = retention == JitArtifactRetention::BootWorkingSet;
     auto fallback = LookupFallback::Catalog;
-    {
+    if (shard.resident_count.load(std::memory_order_acquire)) {
         std::shared_lock lock { shard.mutex };
         if (const auto* resident = shard.find(resident_key)) {
             const auto& entry = resident->second;
@@ -2677,24 +2677,27 @@ JitArtifactLookup JitArtifactStore::lookup_hashed(const JitArtifactKey& key,
                 // receipt are independent of the slot's lifetime.
                 auto artifact = entry.artifact;
                 lock.unlock();
-                shard.hits.fetch_add(1, std::memory_order_relaxed);
+                artifacts_.local_counters().hits.fetch_add(1, std::memory_order_relaxed);
                 return { std::move(artifact), JitArtifactLookupProvenance::MemoryPublished,
                     lookup_token(receipt) };
             }
             fallback = LookupFallback::Resident;
-        } else if (!allow_disk_payload &&
-            !has_pending_writebacks_.load(std::memory_order_acquire) &&
-            (!boot || !has_disk_records_.load(std::memory_order_acquire))) {
-            lock.unlock();
-            if (!native_persistent_cache_
+        }
+    }
+    // Portable probes only need the disk catalog when it has records.
+    // Native probes can still promote a disk record into the boot set.
+    if (fallback == LookupFallback::Catalog && !allow_disk_payload &&
+        !has_pending_writebacks_.load(std::memory_order_acquire) &&
+        (!boot || !has_disk_records_.load(std::memory_order_acquire))) {
+        if (native_persistent_cache_
 #if defined(__ANDROID__)
-                && (!native_session_pool_ || !native_session_pool_->available())
+            || (native_session_pool_ && native_session_pool_->available())
 #endif
-            ) {
-                shard.misses.fetch_add(1, std::memory_order_relaxed);
-                return {};
-            }
+        ) {
             fallback = LookupFallback::Native;
+        } else {
+            artifacts_.local_counters().misses.fetch_add(1, std::memory_order_relaxed);
+            return {};
         }
     }
     return lookup_slow(resident_key, retention, allow_disk_payload, receipt,
@@ -2846,7 +2849,7 @@ JitArtifactLookup JitArtifactStore::lookup_slow(const ResidentKey& resident_key,
             ++stats_.disk_read_waits;
             flight->condition.wait(
                 lock, [&flight] { return flight->complete; });
-            const auto result = flight->artifact;
+            auto result = flight->artifact;
             if (!result) {
                 misses_.fetch_add(1, std::memory_order_relaxed);
                 JitArtifactLookup missed;
@@ -2862,7 +2865,7 @@ JitArtifactLookup JitArtifactStore::lookup_slow(const ResidentKey& resident_key,
                 prefetched = resident->second.startup_prefetched;
                 touch_locked(resident);
             }
-            return make_lookup(result, provenance(flight->disk_hit, prefetched));
+            return make_lookup(std::move(result), provenance(flight->disk_hit, prefetched));
         }
         record = disk_artifact->second;
         source_path = record.append_log ? disk_append_path_ : disk_source_path_;
@@ -3185,6 +3188,8 @@ JitArtifactStore::ArtifactMap::insert_absent(ResidentKey key, ArtifactRecord rec
     stripe.insert_index(id);
     append(&entry);
     ++size_;
+    stripe.resident_count.store(stripe.resident_count.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_release);
     return &entry;
 }
 
@@ -3198,6 +3203,8 @@ void JitArtifactStore::ArtifactMap::erase(iterator entry) noexcept
     entry->second.artifact.reset();
     entry->newer = std::exchange(stripe.free, id);
     --size_;
+    stripe.resident_count.store(stripe.resident_count.load(std::memory_order_relaxed) - 1U,
+        std::memory_order_release);
 }
 
 void JitArtifactStore::ArtifactMap::touch(iterator entry) noexcept
@@ -3736,9 +3743,9 @@ JitArtifactStoreStats JitArtifactStore::stats() const
         result.memory_hits = other_memory_hits_.load(std::memory_order_relaxed);
         result.native_pack_lookups = native_pack_lookups_.load(std::memory_order_relaxed);
         result.lookups = other_lookups_.load(std::memory_order_relaxed);
-        for (const auto& shard : artifacts_.shards) {
-            const auto hits = shard.hits.load(std::memory_order_relaxed);
-            const auto misses = shard.misses.load(std::memory_order_relaxed);
+        for (const auto& counters : artifacts_.counters) {
+            const auto hits = counters.hits.load(std::memory_order_relaxed);
+            const auto misses = counters.misses.load(std::memory_order_relaxed);
             result.lookups += hits + misses;
             result.memory_hits += hits;
             result.misses += misses;

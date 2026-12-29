@@ -457,8 +457,12 @@ void CompatibilityKernel::PendingMachReceives::insert_or_assign(
         const auto previous = *it->second.receive_object;
         if (previous != object)
             by_object_.erase({ previous, slot });
+        if (it->second.deadline && it->second.deadline == earliest_)
+            rescan_deadlines_ = true;
         it->second = receive;
     }
+    if (receive.deadline && (!earliest_ || *receive.deadline < *earliest_))
+        earliest_ = receive.deadline;
     if (slot < slots_.size())
         slots_[slot] = it;
 }
@@ -469,9 +473,23 @@ void CompatibilityKernel::PendingMachReceives::erase(Receives::iterator it)
         return;
     if (it->first < slots_.size())
         slots_[it->first] = receives_.end();
+    if (it->second.deadline && it->second.deadline == earliest_)
+        rescan_deadlines_ = true;
     by_object_.erase({ *it->second.receive_object, it->first });
     receives_.erase(it);
     kernel_.note_timer_deadline_transition(false);
+}
+
+std::optional<std::uint64_t> CompatibilityKernel::PendingMachReceives::next_deadline() const
+{
+    if (rescan_deadlines_) {
+        earliest_.reset();
+        for (const auto& [slot, receive] : receives_)
+            if (receive.deadline && (!earliest_ || *receive.deadline < *earliest_))
+                earliest_ = receive.deadline;
+        rescan_deadlines_ = false;
+    }
+    return earliest_;
 }
 
 std::optional<std::size_t>

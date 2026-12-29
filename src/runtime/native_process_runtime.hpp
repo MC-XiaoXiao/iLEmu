@@ -175,7 +175,8 @@ public:
         GuestDispatchPolicy& policy, const GuestDispatchObservation& observation,
         const RuntimeIndex& index, std::vector<XnuScheduledSlice>& batch,
         std::size_t free_lanes, Eligible eligible, Score score, Busy&& busy = {},
-        std::span<Runtime*> owners = {}, bool native_mode = true, bool workers_idle = true)
+        std::span<Runtime*> owners = {}, bool native_mode = true, bool workers_idle = true,
+        unsigned max_peer_rank = 3)
     {
         const auto prefix = batch.size();
         if (prefix >= max_host_lanes || ((prefix || !native_mode) && !free_lanes))
@@ -270,6 +271,7 @@ public:
         const auto reserve = [&](std::size_t queue_limit) {
             independent_.clear();
             siblings_.clear();
+            std::size_t settled = 0;
             scheduler.visit_native_candidates([&](const auto& queue, auto bound) {
                 if (bound && *bound >= processors)
                     return false;
@@ -296,7 +298,7 @@ public:
                     }
                     // The preferred thread wins every comparison. Only native
                     // dispatch also uses its rank for the background flag.
-                    if (native_mode || queue.thread != preferred)
+                    if (native_mode || (max_peer_rank && queue.thread != preferred))
                         state.rank = score(*vm);
                     state.ranked = true;
                 }
@@ -307,13 +309,20 @@ public:
                     if (state.leader == SIZE_MAX) {
                         state.leader = independent_.size();
                         independent_.push_back(candidate);
-                        // The policy pick is visited first. Local queues precede
-                        // the shared queue, whose ordinary FIFO tail is ordered
-                        // by candidate_is_better. Continuations can be LIFO.
-                        const bool top_rank = single_jit && state.rank >= 3 &&
-                            !queue.local && !queue.front_continuation && !queue.realtime;
-                        return single_reservation && (queue.thread == preferred || top_rank) &&
-                            (workers_idle || !needs_recovery(*vm, queue.thread));
+                        // The policy pick is first. Only the ordinary shared
+                        // FIFO has an ordered tail after all local queues.
+                        // Count distinct leaders that tail cannot displace.
+                        if (native_mode && !single_reservation)
+                            return false; // Keep conflict alternatives and siblings.
+                        if (queue.thread != preferred && (state.rank < max_peer_rank ||
+                                queue.local || queue.front_continuation || queue.realtime ||
+                                queue.priority == xnu::scheduler::minimum_priority))
+                            return false;
+                        if (needs_recovery(*vm, queue.thread))
+                            return workers_idle && single_reservation;
+                        if (single_reservation)
+                            return true;
+                        return !vm->pending_exec && ++settled == free_lanes;
                     }
                     auto& leader = independent_[state.leader];
                     if (better(candidate, leader))

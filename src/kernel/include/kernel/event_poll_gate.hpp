@@ -34,13 +34,12 @@ public:
     }
     void subscribe(Subscription& task, const Mask& mask)
     {
-        if (source_.matches(task) && task.mask == mask)
+        if (source_.subscribed(task, mask))
             return;
         std::lock_guard lock { writers_ };
-        source_.update_subscription(task, mask);
         // Include a transition racing first registration, but do not count
         // unrelated writes between the negative observation and this lock.
-        task.dirty->generation.store(latest(mask), std::memory_order_release);
+        source_.update_subscription(task, mask, latest(mask));
     }
     [[nodiscard]] bool dirty_since(const Subscription& task, std::uint64_t observed) const
     {

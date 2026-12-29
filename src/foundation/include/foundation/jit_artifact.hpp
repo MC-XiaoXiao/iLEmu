@@ -743,7 +743,9 @@ private:
     public:
         struct alignas(64) Shard {
             std::shared_mutex mutex;
-            std::atomic<std::uint64_t> hits {}, misses {};
+            // Writers serialize under both locks. Zero alone lets a reader
+            // skip the lock; slot and bucket access still requires it.
+            alignas(64) std::atomic<Index> resident_count {};
             std::vector<Entry> slots;
             std::vector<Bucket> buckets;
             Index free = none;
@@ -770,6 +772,18 @@ private:
             }
         };
         std::array<Shard, shard_count> shards;
+        // A worker updates the same line across all shards and stores never
+        // share counters. A reused stripe is safe even across live threads.
+        struct alignas(64) LookupCounters {
+            std::atomic<std::uint64_t> hits {}, misses {};
+        };
+        std::array<LookupCounters, 64> counters;
+        [[nodiscard]] LookupCounters& local_counters() noexcept
+        {
+            static std::atomic<unsigned> next {};
+            static thread_local const auto stripe = next.fetch_add(1, std::memory_order_relaxed);
+            return counters[stripe % counters.size()];
+        }
         [[nodiscard]] Shard& shard(const ResidentKey& key) noexcept
         {
             return shards[key.hash() % shard_count];

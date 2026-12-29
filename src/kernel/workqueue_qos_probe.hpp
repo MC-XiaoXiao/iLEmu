@@ -19,10 +19,12 @@ namespace ilemu {
 // This state lasts for one workqueue request; delivery still uses one bucket.
 class WorkqueueQosProbe {
 public:
-    explicit WorkqueueQosProbe(std::vector<std::uint32_t>& buckets)
-        : buckets_(buckets)
+    WorkqueueQosProbe(std::vector<std::uint32_t>& buckets,
+        boost::container::small_vector<std::size_t, 16>& indices)
+        : candidates(indices), buckets_(buckets)
     {
         buckets_.clear();
+        candidates.clear();
     }
     // Request-local snapshots are only used for the zero-capacity QoS
     // decision. Actual delivery always checks the live queue under mach_mutex.
@@ -35,7 +37,7 @@ public:
     // Request-local indices only. Zero-capacity probes never erase knotes.
     bool indexed = false;
     bool mach_sources_empty = false;
-    boost::container::small_vector<std::size_t, 16> candidates;
+    boost::container::small_vector<std::size_t, 16>& candidates;
     void add_bucket(std::uint32_t bucket) { buckets_.push_back(bucket); }
     [[nodiscard]] bool empty() const { return buckets_.empty(); }
 
