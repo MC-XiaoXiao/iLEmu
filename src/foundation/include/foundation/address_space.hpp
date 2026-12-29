@@ -763,6 +763,12 @@ private:
         bool needs_copy { };
         std::shared_ptr<const FilePageTransform> transform { };
         mutable FileReadAhead read_ahead { };
+
+        [[nodiscard]] bool needs_pager() const noexcept
+        {
+            return !backing->immutable_file_view && !backing->immutable_snapshot &&
+                !backing->shared_anonymous_pages;
+        }
     };
     std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
     std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
@@ -910,24 +916,39 @@ private:
         std::uint32_t address) const
     {
         const auto hint = file_mapping_hint_;
-        if (hint != file_mappings_.end() && address < hint->second.end) {
-            // The same successor also answers consecutive anonymous probes
-            // in the gap before it. Check the live predecessor after splits.
-            if (address >= hint->first || hint == file_mappings_.begin() ||
-                std::prev(hint)->second.end <= address)
-                return hint;
-        }
+        if (hint != file_mappings_.end() && address >= file_hint_begin_ && address < hint->second.end)
+            return hint;
         if (file_mappings_.empty() || address >= file_mappings_.rbegin()->second.end)
             return file_mappings_.end();
-        auto entry = file_mappings_.upper_bound(address);
-        if (entry != file_mappings_.begin() && address < std::prev(entry)->second.end)
-            --entry;
+        auto entry = file_mappings_.begin();
+        file_hint_begin_ = 0;
+        if (address >= entry->first) {
+            entry = file_mappings_.upper_bound(address);
+            const auto previous = std::prev(entry);
+            if (address < previous->second.end) {
+                entry = previous;
+                file_hint_begin_ = entry->first;
+            } else {
+                // The entire gap and its successor have the same answer.
+                file_hint_begin_ = static_cast<std::uint32_t>(previous->second.end);
+            }
+        }
         file_mapping_hint_ = entry;
         return entry;
     }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
-    [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
+    [[nodiscard]] Page* ensure_page_locked(std::uint32_t address)
+    {
+        ensure_unique_page_map_locked();
+        auto* page = find_page_locked(address);
+        if (page && page->backing)
+            return page;
+        return initialize_page_locked(address & ~(page_size - 1U), page);
+    }
+    [[nodiscard]] Page* initialize_page_locked(std::uint32_t base, Page* page);
+    [[nodiscard]] bool prepare_file_page_in(std::uint32_t address,
+        std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context);
     [[nodiscard]] bool range_needs_file_fault_locked(
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool fault_file_pages(
@@ -965,7 +986,12 @@ private:
     [[nodiscard]] PageLookupChunk& writable_lookup_chunk_locked(std::size_t index);
     void cache_page_locked(std::uint32_t address, Page& page);
     void uncache_page_locked(std::uint32_t address);
-    void ensure_unique_page_map_locked();
+    void detach_page_map_locked();
+    void ensure_unique_page_map_locked()
+    {
+        if (pages_->shared.load(std::memory_order_acquire))
+            detach_page_map_locked();
+    }
     void rebuild_page_lookup_locked();
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
@@ -1083,8 +1109,8 @@ private:
     };
     std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
     FileMappingMap file_mappings_;
-    // Metadata transactions serialize the hint. Insertions and protection
-    // splits preserve node addresses and we always check the live end.
+    // All insertions, splits and removals invalidate the hint under the gate.
+    mutable std::uint32_t file_hint_begin_ {};
     mutable FileMappingMap::const_iterator file_mapping_hint_ { file_mappings_.end() };
     // Sparse two-level lookup for resident pages. Tree ownership preserves
     // efficient range unmap while CPU callbacks avoid a tree search.
@@ -1169,6 +1195,13 @@ private:
     std::uint64_t next_mapping_lease_token_ { 1 };
     std::shared_ptr<FilePageCache> file_page_cache_;
     std::shared_ptr<HostFilePager> file_pager_;
+    // Publish both inclusive bounds together. Page alignment leaves last == 0
+    // for the empty span, even when the first page is mapped at address zero.
+    struct PagerSpan {
+        std::uint32_t first { UINT32_MAX };
+        std::uint32_t last {};
+    };
+    std::atomic<PagerSpan> pager_span_ { PagerSpan {} };
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
     NativeTrackedPages<page_size> native_write_tracked_pages_;

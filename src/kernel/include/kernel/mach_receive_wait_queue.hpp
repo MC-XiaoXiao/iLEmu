@@ -92,13 +92,22 @@ public:
         if (completion_handler_)
             completion_handler_(ticket.task);
     }
+    template<class Discard>
+    void retire(std::uint64_t sequence, Discard discard)
+    {
+        auto node = tickets_.extract(sequence);
+        if (node.empty())
+            return;
+        auto& ticket = node.mapped();
+        remove(ticket);
+        // Rights destruction can reenter IPC. The extracted node owns the
+        // message until the discard finishes, outside both wait indices.
+        if (ticket.message)
+            discard(*ticket.message);
+    }
     void retire(std::uint64_t sequence)
     {
-        const auto it = tickets_.find(sequence);
-        if (it == tickets_.end())
-            return;
-        remove(it->second);
-        tickets_.erase(it);
+        retire(sequence, [](Message&) { });
     }
     template <class Discard>
     void cancel(std::uint32_t task, std::optional<std::uint32_t> processor,
@@ -125,7 +134,8 @@ public:
 private:
     void remove(const Ticket& ticket)
     {
-        detach(ticket);
+        if (ticket.state == State::Waiting)
+            detach(ticket);
         auto it = indexed_.find(*ticket.receive.receive_object);
         auto& entries = it->second;
         entries.erase(std::find(entries.begin(), entries.end(), &ticket));

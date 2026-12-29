@@ -1233,6 +1233,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     pages_.swap(retired->pages);
     file_mappings_.swap(retired->file_mappings);
     file_mapping_hint_ = file_mappings_.end();
+    pager_span_.store({}, std::memory_order_release);
     page_lookup_.swap(retired->page_lookup);
     shared_lookup_chunks_.reset();
     page_permissions_.swap(retired->page_permissions);
@@ -1696,12 +1697,9 @@ bool AddressSpace::private_anonymous_range_locked(std::uint32_t first, std::uint
 {
     // Include unfaulted file pages. The first containing or following
     // interval also leaves a reusable hint for repeated stack probes.
-    if (!file_mappings_.empty() && file_mappings_.begin()->first < end &&
-        file_mappings_.rbegin()->second.end > first) {
-        const auto file = file_mapping_at_or_after_locked(first);
-        if (file != file_mappings_.end() && file->first < end)
-            return false;
-    }
+    const auto file = file_mapping_at_or_after_locked(first);
+    if (file != file_mappings_.end() && file->first < end)
+        return false;
     const auto is_private = [](std::uint32_t, const Page& page) {
         return !page.externally_mutable_backing() && !page.file_cached &&
             (!page.backing || !page.backing->file_backed());
@@ -1960,6 +1958,11 @@ bool AddressSpace::map_file_backing(std::uint32_t address, std::uint32_t size,
     if (!inserted)
         return false;
     file_mapping_hint_ = file_mappings_.end();
+    if (mapping->second.needs_pager()) {
+        const auto span = pager_span_.load(std::memory_order_relaxed);
+        pager_span_.store({ std::min(span.first, address),
+            std::max(span.last, static_cast<std::uint32_t>(end - 1U)) }, std::memory_order_release);
+    }
     if (immutable_cache_)
         observe_immutable_mapping_locked(address, mapping->second, permissions, generation);
     if (mode != PageMappingMode::CopyOnWrite)
@@ -2473,15 +2476,12 @@ const AddressSpace::FileMapping* AddressSpace::find_file_mapping_locked(
     return mapping != file_mappings_.end() && mapping->first <= address ? &mapping->second : nullptr;
 }
 
-AddressSpace::Page* AddressSpace::ensure_page_locked(std::uint32_t address)
+AddressSpace::Page* AddressSpace::initialize_page_locked(std::uint32_t base, Page* page)
 {
-    ensure_unique_page_map_locked();
-    if (auto* page = find_page_locked(address); page && page->backing)
-        return page;
-    const auto base = page_base(address);
-    auto [page, inserted] = pages_->pages.try_emplace(base);
-    if (inserted)
-        cache_page_locked(base, page->second);
+    if (!page) {
+        page = &pages_->pages.try_emplace(base).first->second;
+        cache_page_locked(base, *page);
+    }
     const auto entry = file_mapping_at_or_after_locked(base);
     if (entry != file_mappings_.end() && entry->first <= base) {
         performance_counters().record_page_miss();
@@ -2489,11 +2489,11 @@ AddressSpace::Page* AddressSpace::ensure_page_locked(std::uint32_t address)
         const auto file_offset = mapping.file_offset + (base - start);
         const auto byte_count = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             page_size, mapping.backing->end_offset - file_offset));
-        if (!fault_file_page_locked(base, page->second, mapping, file_offset, byte_count))
+        if (!fault_file_page_locked(base, *page, mapping, file_offset, byte_count))
             return nullptr;
         refresh_jit_page_locked(base);
     }
-    return &page->second;
+    return page;
 }
 
 bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
@@ -2673,6 +2673,7 @@ void AddressSpace::unmap_file_mappings_locked(
         backing->content_identity = source.content_identity;
         backing->immutable_snapshot = source.immutable_snapshot;
         backing->immutable_file_view = source.immutable_file_view;
+        backing->shared_anonymous_pages = source.shared_anonymous_pages;
         backing->generation_registry = source.generation_registry;
         backing->io_state = source.io_state;
         backing->object_identity = source.object_identity;
@@ -2721,6 +2722,27 @@ void AddressSpace::unmap_file_mappings_locked(
         file_mappings_.emplace(
             replacement.first, std::move(replacement.second));
     }
+    // Only removing an endpoint can shrink the span. Protection splits
+    // preserve coverage and the backing's pager classification.
+    auto span = pager_span_.load(std::memory_order_relaxed);
+    const bool trims_first = address <= span.first && span.first < end;
+    const bool trims_last = address <= span.last && span.last < end;
+    if (!span.last || (!trims_first && !trims_last))
+        return;
+    const auto needs_pager = [](const auto& entry) { return entry.second.needs_pager(); };
+    if (trims_first) {
+        const auto first = std::find_if(file_mappings_.begin(), file_mappings_.end(), needs_pager);
+        if (first == file_mappings_.end()) {
+            pager_span_.store({}, std::memory_order_release);
+            return;
+        }
+        span.first = first->first;
+    }
+    if (trims_last) {
+        const auto last = std::find_if(file_mappings_.rbegin(), file_mappings_.rend(), needs_pager);
+        span.last = static_cast<std::uint32_t>(last->second.end - 1U);
+    }
+    pager_span_.store(span, std::memory_order_release);
 }
 
 AddressSpace::PageLookupChunk& AddressSpace::writable_lookup_chunk_locked(std::size_t index)
@@ -2749,10 +2771,8 @@ void AddressSpace::uncache_page_locked(std::uint32_t address)
         writable_lookup_chunk_locked(chunk).set(index % page_lookup_chunk_size, nullptr);
 }
 
-void AddressSpace::ensure_unique_page_map_locked()
+void AddressSpace::detach_page_map_locked()
 {
-    if (!pages_->shared.load(std::memory_order_acquire))
-        return;
     auto detached = std::make_shared<SharedPageMap>();
     detached->pages = pages_->pages;
     pages_ = std::move(detached);
@@ -4252,6 +4272,7 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     result->mapped_page_count_ = mapped_page_count_.load();
     result->file_mappings_ = file_mappings_;
     result->file_mapping_hint_ = result->file_mappings_.end();
+    result->pager_span_.store(pager_span_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     result->atlas_pages_ = atlas_pages_;
     result->native_shared_read_counts_ = native_shared_read_counts_;
     result->native_shared_write_counts_ = native_shared_write_counts_;

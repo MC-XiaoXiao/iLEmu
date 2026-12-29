@@ -1419,7 +1419,8 @@ const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_rea
 }
 
 bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
-    std::uint64_t* read_generation, bool listening, std::uint32_t* available) const
+    std::uint64_t* read_generation, bool listening, std::uint32_t* available,
+    const HostSocket** host_socket) const
 {
     // Only kevent requests a byte count. It already sampled listener
     // shutdown and handled terminal accept backlogs before reaching here.
@@ -1436,6 +1437,16 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
             *available = observation.bytes;
         return observation.readable;
     }
+    // Internet sockets own their receive state. Resolve them before the
+    // unrelated device tables and retain the socket for kevent copyout.
+    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end()) {
+        if (host_socket)
+            *host_socket = host->second.get();
+        return host->second->readable() || defunct();
+    }
+    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
+        udp != virtual_udp_sockets_.end())
+        return udp->second->readable(read_generation) || defunct();
     if (!file_descriptors_.empty() && file_descriptors_.contains(fd))
         return true;
     if (const auto control = find_descriptor(kernel_control_endpoints_, fd);
@@ -1489,13 +1500,6 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         shared_state_->offline_serial->pending_bytes() != 0) {
         return true;
     }
-    // These backends own the descriptor's complete receive state. A negative
-    // result cannot become ready through a different descriptor kind below.
-    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end())
-        return host->second->readable() || defunct();
-    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
-        udp != virtual_udp_sockets_.end())
-        return udp->second->readable(read_generation) || defunct();
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (defunct())
         return true;
@@ -1534,7 +1538,8 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     return kernel.collect_ready_kevents(0, queue, 0, 0) == 1U;
 }
 
-bool CompatibilityKernel::descriptor_writable(std::uint32_t fd, const SocketPairEndpoint** pair) const
+bool CompatibilityKernel::descriptor_writable(std::uint32_t fd,
+    const SocketPairEndpoint** pair, const HostSocket** host_socket) const
 {
     if (!network_policy_descriptors_.empty() && network_policy_descriptors_.contains(fd))
         return false;
@@ -1544,11 +1549,14 @@ bool CompatibilityKernel::descriptor_writable(std::uint32_t fd, const SocketPair
             *pair = &endpoint->second;
         return true;
     }
-    if (fd == 1 || fd == 2 || (!file_descriptors_.empty() && file_descriptors_.contains(fd)))
-        return true;
+    const bool standard_output = fd == 1 || fd == 2;
     if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end()) {
-        return host->second->writable();
+        if (host_socket)
+            *host_socket = host->second.get();
+        return standard_output || host->second->writable();
     }
+    if (standard_output || (!file_descriptors_.empty() && file_descriptors_.contains(fd)))
+        return true;
     if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
         udp != virtual_udp_sockets_.end()) {
         return udp->second->writable();
@@ -2060,6 +2068,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
 {
     if (queue == kqueues_.end())
         return std::nullopt;
+    if (queue->second.empty())
+        return 0U;
     const auto queue_fd = queue->first;
     bool mutated = false;
     const auto mark_workqueue_mutated = [&] {
@@ -2124,6 +2134,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->enabled && !registration->deferred_delete;
         if (ordinary_mach) {
             ready_mach_name = probe(*registration, nullptr);
+            if (ready_mach_name && !event_count)
+                return 1U;
             if (!ready_mach_name && !registration->clear_delivered) {
                 ++registration;
                 continue;
@@ -2225,6 +2237,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         const bool listening = (reading || writing) &&
             has_listeners && socket_listening(descriptor);
         const SocketPairEndpoint* write_pair = nullptr;
+        const HostSocket* socket = nullptr;
         if (reading && listening && has_socket_options && socket_defunct(descriptor)) {
             // filt_soread treats listeners separately: queued connections,
             // not receive shutdown or so_error, determine read events.
@@ -2265,9 +2278,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             else if (!source)
                 // kevent_source_state already checked FSEvents and NECP.
                 ready = descriptor_backend_readable(descriptor, &source_state.generation,
-                    listening, &available);
+                    listening, &available, &socket);
         } else if (registration->filter == darwin::kqueue::filter_write) {
-            ready = descriptor_writable(descriptor, &write_pair);
+            ready = descriptor_writable(descriptor, &write_pair, &socket);
         }
         if (!ready) {
             if (registration->clear_delivered &&
@@ -2299,10 +2312,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         } else if (write_pair) {
             available = observe_pair_read(*write_pair).bytes;
         }
-        if (const auto host = (reading || writing) && !listening && !write_pair && has_host_sockets
-                ? host_sockets_.find(descriptor) : host_sockets_.end();
-            host != host_sockets_.end()) {
-            const auto& socket = host->second;
+        if (socket && !listening) {
             const auto socket_events = socket->readiness();
             if (registration->filter == darwin::kqueue::filter_read) {
                 const auto pending = socket->pending_bytes();

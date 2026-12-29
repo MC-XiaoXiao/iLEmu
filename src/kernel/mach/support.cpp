@@ -374,7 +374,7 @@ namespace mach_support {
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name,
         xnu::ipc::Right right)
     {
-        const auto entry = state.mach_namespaces.lookup(task, name);
+        const auto* entry = state.mach_namespaces.task_lookup(task).lookup_ptr(name);
         if (!entry || (entry->type & xnu::ipc::type_mask(right)) == 0) {
             return std::nullopt;
         }
@@ -384,7 +384,7 @@ namespace mach_support {
     std::optional<std::uint32_t> resolve_receive_object(
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name)
     {
-        const auto entry = state.mach_namespaces.lookup(task, name);
+        const auto* entry = state.mach_namespaces.task_lookup(task).lookup_ptr(name);
         if (!entry)
             return std::nullopt;
         if ((entry->type &

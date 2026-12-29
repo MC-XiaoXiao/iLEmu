@@ -101,11 +101,11 @@ std::uint64_t counter_frequency()
 #endif
 
 // Callers check the publication before starting a timed probe.
-template <typename Ready>
+template <unsigned Probes = 32, typename Ready>
 bool spin_until(std::chrono::nanoseconds budget, Ready ready)
 {
     const auto probe = [&] {
-        for (unsigned i = 0; i < 32U; ++i) {
+        for (unsigned i = 0; i < Probes; ++i) {
             if (ready())
                 return true;
             spin_pause();
@@ -407,7 +407,7 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
         }
         return false;
     };
-    if (duplicate())
+    if (!async && duplicate())
         throw std::logic_error { "guest CPU already has an outstanding request" };
     if (async) {
 #if defined(__ANDROID__)
@@ -808,9 +808,8 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             request.host_deadline = std::min(request.host_deadline, *request.absolute_deadline);
             // Avoid acquiring a VM lease for an expired turn. With no lease,
             // the entry sample below already checks the same deadline.
-            if (execution::GuestCooperationScope::requested() ||
-                (request.exclusive_memory && request.host_deadline != Clock::time_point::max() &&
-                    Clock::now() >= request.host_deadline)) {
+            if (request.exclusive_memory && (execution::GuestCooperationScope::requested() ||
+                (request.host_deadline != Clock::time_point::max() && Clock::now() >= request.host_deadline))) {
                 request.skipped_before_entry = true;
                 request.result.host_yielded = true;
                 return;
@@ -860,42 +859,25 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         auto deadline = std::min(request.host_deadline, entered + request.host_slice_budget);
         if (request.new_host_turn)
             request.host_deadline = deadline;
-        // A recovery step has no cooperative timer. Admit one instruction
-        // only if the external deadlines still allow execution at entry.
-        if (request.progress_step && deadline > entered) {
-            enter();
+        if (deadline <= entered) {
+            request.skipped_before_entry = !request.native_dispatch;
+            request.result.host_yielded = true;
+            return;
+        }
+        // Entry already checked cooperation and capped the first run by
+        // both deadlines. Only a resumed turn needs a fresh sample.
+        enter();
+        if (request.progress_step) {
             request.result = request.cpu->step(request.execution_slot);
             return;
         }
-        bool entered_cpu = false;
-        for (;;) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                deadline - (entered_cpu ? Clock::now() : entered));
-            if (remaining <= std::chrono::nanoseconds::zero() ||
-                (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
-                request.skipped_before_entry = !entered_cpu && !request.native_dispatch;
-                request.result.host_yielded = true;
-                break;
-            }
-            if (!entered_cpu) {
-                enter();
-                entered_cpu = true;
-                request.result = request.cpu->run_cooperatively(request.tick_budget,
-                    std::min(remaining, request.host_slice_budget), request.execution_slot);
-            } else {
-                auto part = request.cpu->run_cooperatively(
-                    request.tick_budget - request.result.ticks_consumed,
-                    std::min(remaining, request.host_slice_budget), request.execution_slot);
-                const auto backend_switch = part.backend_switch;
-                accumulate_cpu_run(request.result, std::move(part));
-                request.result.backend_switch = backend_switch;
-            }
-            if (!request.continuation ||
-                (request.cooperation_signal && (!request.native_dispatch ||
+        request.result = request.cpu->run_cooperatively(request.tick_budget,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - entered), request.execution_slot);
+        while (request.continuation && request.result.reason == Dynarmic::HaltReason::UserDefined5) {
+            if ((request.cooperation_signal && (!request.native_dispatch ||
                     execution::GuestCooperationScope::requested())) ||
                 request.commit_signal ||
                 (request.result.file_page_fault && !request.exclusive_memory) ||
-                request.result.reason != Dynarmic::HaltReason::UserDefined5 ||
                 request.result.host_yielded || request.result.fault ||
                 request.result.architectural_exception ||
                 !request.result.exception.empty() || request.result.debug_breakpoint ||
@@ -912,6 +894,18 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             // ticks remain in result, while the next run supplies the stop.
             request.result.reason = {};
             request.result.svc.reset();
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - Clock::now());
+            if (remaining <= std::chrono::nanoseconds::zero() ||
+                (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
+                request.result.host_yielded = true;
+                break;
+            }
+            auto part = request.cpu->run_cooperatively(
+                request.tick_budget - request.result.ticks_consumed,
+                std::min(remaining, request.host_slice_budget), request.execution_slot);
+            request.result.backend_switch = part.backend_switch;
+            accumulate_cpu_run(request.result, std::move(part));
         }
     } catch (...) {
         request.error = std::current_exception();
@@ -968,14 +962,17 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state.store(Impl::State::Running, std::memory_order_relaxed);
         const bool async = channel.async;
         execute_on_channel(*channel.request);
-        // Large pools scan states, so account for the turn before they can
-        // acquire Completed. Small pools acquire the bit after Completed.
-        const bool masked = async && impl_->uses_mask();
-        if (async && !masked)
-            completed_count_.fetch_add(1, std::memory_order_acq_rel);
-        channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
-        if (masked)
+        // Masked async waiters test only the bit. Its SC publication orders
+        // Completed before collection and precedes wake_control's SC probe.
+        // State-scanning waiters need the same SC edge on Completed itself.
+        if (async && impl_->uses_mask()) {
+            channel.state.store(Impl::State::Completed, std::memory_order_release);
             completed_mask_.fetch_or(channel_bit(index), std::memory_order_seq_cst);
+        } else {
+            if (async)
+                completed_count_.fetch_add(1, std::memory_order_acq_rel);
+            channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
+        }
         impl_->wake_control();
         if (async && !ready()) {
             // A quick refill is evidence for a short burst. Back off when

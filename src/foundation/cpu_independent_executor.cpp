@@ -230,7 +230,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         observing_writes_ = observe_writes;
     }
     CpuRunResult result;
-    auto execution_started = std::chrono::steady_clock::now();
+    const auto execution_started = std::chrono::steady_clock::now();
     const auto max_deadline = std::chrono::steady_clock::time_point::max();
     const bool timed = cooperative && !single_step;
     const auto budget = std::max(host_budget, std::chrono::nanoseconds::zero());
@@ -239,7 +239,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             ? (budget >= max_deadline - execution_started ? max_deadline
                                                           : execution_started + budget)
             : max_deadline;
-    const auto translations = executor_->translation_count();
+    // Native A32 has no translator. The slot mutex already protects the
+    // backend and its cache capability for this turn.
+    const bool track_translations = has_code_cache_.load(std::memory_order_relaxed);
+    const auto translations = track_translations ? executor_->translation_count() : 0;
     TranslationMetrics metrics { process_id };
     auto& counters = performance_counters();
     // Only the remaining ticks, sample and single-use offers vary on a
@@ -263,16 +266,8 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     auto* entry = execution::KernelEntryScope::current();
     if (!allow_offers && entry)
         entry->view.reset();
-    for (;;) {
-        if (callback_fault_) {
-            result.fault = callback_fault_;
-            result.reason = result.reason | Dynarmic::HaltReason::MemoryAbort;
-            break;
-        }
-        if (cpu.requested_halt_reason_ != Dynarmic::HaltReason { }) {
-            result.reason = result.reason | cpu.requested_halt_reason_;
-            break;
-        }
+    result.reason = cpu.requested_halt_reason_;
+    while (!result.reason) {
         auto* pending = offer && offer->complete ? &*offer : nullptr;
         if (pending) {
             request.register_calls = pending->calls;
@@ -281,14 +276,15 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         const auto run = executor_->run(cpu.state_, source_, request);
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - execution_started)
+                std::chrono::steady_clock::now() - request.sampled_at)
                 .count());
-        const bool replayed = pending && pending->calls && pending->calls->completed;
-        if (offer)
-            offer->used_results = pending && !pending->calls && pending->batch.completed &&
-                std::holds_alternative<execution::SvcBatch::Results>(pending->batch.request);
+        bool replayed = false;
+        bool used_results = false;
         if (pending) {
             if (const auto count = pending->calls ? pending->calls->completed : pending->batch.completed) {
+                replayed = pending->calls != nullptr;
+                used_results = !replayed &&
+                    std::holds_alternative<execution::SvcBatch::Results>(pending->batch.request);
                 pending->complete(count);
                 result.svc_calls += count;
                 counters.record_svc(count);
@@ -309,7 +305,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         // faults. Backends separately report SingleStep only on retirement.
         if (single_step || has(StopReason::SingleStep))
             result.reason = result.reason | Dynarmic::HaltReason::Step;
-        if (has(StopReason::FetchFault) || has(StopReason::DataFault)) {
+        if (has(StopReason::FetchFault | StopReason::DataFault)) [[unlikely]] {
             result.fault = source_.take_fault();
             if (!result.fault) {
                 auto access = MemoryPermission::Read;
@@ -325,7 +321,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.reason = result.reason | Dynarmic::HaltReason::MemoryAbort;
             counters.record_page_fault();
         }
-        if (has(StopReason::Breakpoint)) {
+        if (has(StopReason::Breakpoint)) [[unlikely]] {
             if (cpu.debug_breakpoints_enabled_) {
                 result.debug_breakpoint = run.pc;
                 result.reason =
@@ -337,8 +333,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                     result.reason | Dynarmic::HaltReason::UserDefined3;
             }
         }
-        if (has(StopReason::UnsupportedInstruction) ||
-            has(StopReason::InvalidTiming)) {
+        if (has(StopReason::UnsupportedInstruction | StopReason::InvalidTiming)) [[unlikely]] {
             std::ostringstream message;
             message << "independent executor stopped at 0x" << std::hex
                     << run.pc;
@@ -347,7 +342,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             message << (has(StopReason::InvalidTiming)
                             ? " invalid timing"
                             : " unsupported instruction or CPU state");
-            result.exception = message.str();
+            result.exception = std::move(message).str();
             result.reason = result.reason | Dynarmic::HaltReason::UserDefined3;
         }
         if (has(StopReason::GuestPreemption))
@@ -392,6 +387,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                         if (!offer)
                             offer.emplace();
                         offer->previous_syscall = previous_syscall;
+                        offer->used_results = used_results;
                         cpu.svc_offer_ = &*offer;
                     }
                     cpu.svc_handler_(cpu, *run.svc);
@@ -406,7 +402,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 !callback_fault_ &&
                 (host_checkpoint_requested_ ||
                     execution::GuestCooperationScope::requested() ||
-                    (execution_started = std::chrono::steady_clock::now()) >= deadline)) {
+                    (request.sampled_at = std::chrono::steady_clock::now()) >= deadline)) {
                 result.host_yielded = true;
                 ++result.host_yield_checks;
             }
@@ -415,10 +411,13 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.backend_switch = true;
             break;
         }
-        if (callback_fault_ ||
-            cpu.requested_halt_reason_ != Dynarmic::HaltReason { })
-            continue;
-        if (single_step || result.reason != Dynarmic::HaltReason { } ||
+        if (callback_fault_) [[unlikely]] {
+            result.fault = std::move(callback_fault_);
+            result.reason |= Dynarmic::HaltReason::MemoryAbort;
+            break;
+        }
+        result.reason |= cpu.requested_halt_reason_;
+        if (result.reason != Dynarmic::HaltReason { } ||
             result.host_yielded || has(StopReason::TickBudget) ||
             result.ticks_consumed >= ticks)
             break;
@@ -427,11 +426,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 "independent executor returned without a boundary");
         // Cooperative SVC continuations already sampled after the handler.
         if (!run.svc || !timed)
-            execution_started = std::chrono::steady_clock::now();
-        request.sampled_at = execution_started;
+            request.sampled_at = std::chrono::steady_clock::now();
         request.tick_budget = ticks - result.ticks_consumed;
     }
-    result.translated_code = executor_->translation_count() != translations;
+    result.translated_code = track_translations && executor_->translation_count() != translations;
     result.host_execution_ns = execution_ns;
     if (Dynarmic::Has(result.reason, Dynarmic::HaltReason::UserDefined2) &&
         Dynarmic::Has(

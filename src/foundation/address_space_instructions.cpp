@@ -128,9 +128,20 @@ bool AddressSpace::immutable_domain_contains(std::uint32_t pc) const noexcept
     const auto* guard = immutable_guard();
     if (!guard || guard->revoked.load() || immutable_debug_disabled())
         return false;
-    const auto* page = guard->domain->page(pc);
-    return page && !guard->test(guard->excluded_pages, page->bit) &&
-        !guard->cache.is_globally_excluded(page->bit);
+    const auto& domain = *guard->domain;
+    std::uint32_t bit;
+    if (domain.intervals.size() == 1) {
+        const auto& interval = domain.intervals.front();
+        if (pc < interval.guest_start || pc >= interval.guest_end)
+            return false;
+        bit = interval.bit_for(pc);
+    } else {
+        const auto* page = domain.page(pc);
+        if (!page)
+            return false;
+        bit = page->bit;
+    }
+    return !guard->test(guard->excluded_pages, bit) && !guard->cache.is_globally_excluded(bit);
 }
 
 bool AddressSpace::verify_canonical_immutable_domain()

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <bit>
 #include <iterator>
 #include <memory>
@@ -28,8 +29,10 @@ public:
     MirrorImage(MirrorImage&&) noexcept = default;
     MirrorImage(const MirrorImage& other)
     {
-        if (other.retained())
-            owned_ = std::make_unique<NativePageBytes>(other.copy());
+        if (other.retained()) {
+            owned_ = std::make_unique_for_overwrite<NativePageBytes>();
+            std::memcpy(owned_->data(), other.view().data(), native_page_size);
+        }
     }
 
     bool retained() const noexcept { return owned_ || pinned_; }
@@ -61,7 +64,7 @@ public:
     NativePageBytes copy() const
     {
         NativePageBytes bytes;
-        std::ranges::copy(view(), bytes.begin());
+        std::memcpy(bytes.data(), view().data(), native_page_size);
         return bytes;
     }
 

@@ -200,7 +200,8 @@ IlemuA32ThreadView thread_view(const IlemuKernelView& view)
 void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
     std::uint32_t timeout_ms, std::uint32_t flags, IlemuA32ThreadView view)
 {
-    std::ranges::copy(thread.registers, request.state.regs);
+    static_assert(sizeof(request.state.regs) == sizeof(thread.registers));
+    std::memcpy(request.state.regs, thread.registers.data(), sizeof(request.state.regs));
     request.state.cpsr = thread.cpsr;
     request.state.fpscr = thread.fpscr;
     static_assert(sizeof(request.state.d) == sizeof(thread.extension_registers));
@@ -355,20 +356,21 @@ public:
         if (state != ILEMU_A32_LISTENING && state != ILEMU_A32_WAITING)
             return false;
         std::size_t size;
-        // Single-body commands include clean RUNs, SVC batches and most
-        // control traffic. Avoid both iovec walks, retaining the fixed copy
-        // for the most common RUN body.
-        if (segments.size() == 2 && segments[0].iov_len == sizeof(IlemuA32Header) &&
+        // Ordinary RUNs already include the header in their wire image.
+        if (segments.size() == 1 && segments.front().iov_len <= sizeof(frames_->request_bytes)) {
+            size = segments.front().iov_len;
+            auto* cursor = request_payload(frames_, size);
+            constexpr auto clean = sizeof(IlemuA32Header) + sizeof(IlemuA32RunRequest);
+            if (size == clean)
+                std::memcpy(cursor, segments.front().iov_base, clean);
+            else
+                std::memcpy(cursor, segments.front().iov_base, size);
+        } else if (segments.size() == 2 && segments[0].iov_len == sizeof(IlemuA32Header) &&
             segments[1].iov_len <= sizeof(frames_->request_bytes) - sizeof(IlemuA32Header)) {
-            const auto body = segments[1].iov_len;
-            size = sizeof(IlemuA32Header) + body;
+            size = sizeof(IlemuA32Header) + segments[1].iov_len;
             auto* cursor = request_payload(frames_, size);
             std::memcpy(cursor, segments[0].iov_base, sizeof(IlemuA32Header));
-            cursor += sizeof(IlemuA32Header);
-            if (body == sizeof(IlemuA32RunRequest))
-                std::memcpy(cursor, segments[1].iov_base, sizeof(IlemuA32RunRequest));
-            else if (body)
-                std::memcpy(cursor, segments[1].iov_base, body);
+            std::memcpy(cursor + sizeof(IlemuA32Header), segments[1].iov_base, segments[1].iov_len);
         } else {
             size = 0;
             for (const auto& part : segments) {
@@ -1573,10 +1575,19 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (repair && !run_repair_supported_)
         throw std::logic_error("native-a32 runner repair capability was not negotiated");
 
-    struct {
+    struct RunBody {
         IlemuA32RunRequest run;
         std::uint32_t previous_pages[2 * ILEMU_A32_MAX_REGISTER_CALLS];
-    } command_body;
+    };
+    // Keep the request aligned and the 20-byte header immediately before
+    // it. The leading alignment word is never part of the wire image.
+    struct RunFrame {
+        std::uint32_t padding;
+        IlemuA32Header header;
+        RunBody body;
+    } run_frame;
+    static_assert(offsetof(RunFrame, body) == offsetof(RunFrame, header) + sizeof(IlemuA32Header));
+    auto& command_body = run_frame.body;
     auto& request = command_body.run;
     // A singleton can silently fall back to the owner if creation fails.
     if (!active_slots_[ilemu_a32_run_slot(run_slot_flags_)])
@@ -1694,8 +1705,17 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     Clock::time_point deadline {};
     try {
         deadline = [&] {
-            if (!repair)
-                return send_command(opcode, body, {}, sample, sampled_at);
+            if (!repair) {
+                run_frame.header = { ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode,
+                    static_cast<std::uint32_t>(body.size()), 0 };
+                auto wire = writable_bytes_of(run_frame).subspan(offsetof(RunFrame, header),
+                    sizeof(run_frame.header) + body.size());
+                iovec segment { wire.data(), wire.size() };
+                const auto end = sampled_at == Clock::time_point {} || startup_
+                    ? transport_deadline() : sampled_at + transport_timeout;
+                send_frames({ &segment, 1 }, end, 1, StreamFallback::Allow, sample);
+                return end;
+            }
             if (canonical_repair) {
                 if (!supports_canonical_run() || repair->count < 2 || !repair->data.empty())
                     throw std::invalid_argument("invalid native-a32 canonical RUN");
@@ -1753,13 +1773,28 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const bool direct = received_.size() == header.payload_size && !receive_buffer_.empty() &&
         received_.data() == receive_buffer_.data() + sizeof(IlemuA32Header) + reply_padding;
     const auto* snapshot = direct ? received_.data() : nullptr;
-    // A clean RUN reply has no trailer. Call batches still need a
-    // count even when no pages were promoted.
-    if (header.payload_size == result_size && !journal && !repeat) {
+    const auto complete_svc = [&](std::size_t address_bytes) {
+        std::uint32_t count;
+        if (direct)
+            std::memcpy(&count, snapshot + result_size + address_bytes, sizeof(count));
+        else
+            receive_bytes(writable_bytes_of(count), deadline);
+        const auto max_calls = opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
+            ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
+        if (count > max_calls)
+            protocol_error("returned an invalid SVC completion count");
+        svc_batch->completed = count;
+    };
+    // A clean SVC batch adds only the count word. Neither clean reply
+    // needs the dirty journal or inline page decoder.
+    const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
+    if (!journal && header.payload_size == result_size + count_bytes) {
         if (direct)
             received_ = {};
         else
             receive_bytes(writable_bytes_of(stream_result_), deadline);
+        if (repeat)
+            complete_svc(0);
         canonical_cleanup.armed = false;
         return { direct ? *reinterpret_cast<const IlemuA32RunResult*>(snapshot) : stream_result_ };
     }
@@ -1826,7 +1861,6 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             protocol_error("short full register journal");
         batch->completed = n;
     } else {
-        const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
         if (bytes < count_bytes || bytes - count_bytes > sizeof(stream_dirty_) ||
             bytes % sizeof(std::uint32_t))
             protocol_error("returned an invalid guarded run reply size");
@@ -1834,18 +1868,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         if (!direct)
             receive_bytes(writable_bytes_of(stream_dirty_).first(address_bytes), deadline);
         outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
-        if (repeat) {
-            std::uint32_t count;
-            if (direct)
-                count = outcome.dirty_pages.back();
-            else
-                receive_bytes(writable_bytes_of(count), deadline);
-            const auto max_calls = opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
-                ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
-            if (count > max_calls)
-                protocol_error("returned an invalid SVC completion count");
-            svc_batch->completed = count;
-        }
+        if (repeat)
+            complete_svc(address_bytes);
     }
     if (inline_count) {
         if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)
@@ -1968,10 +1992,15 @@ ssize_t RunnerClient::read_response(std::span<std::byte> buffer, Clock::time_poi
     const auto remaining = deadline - Clock::now();
     if (remaining <= Clock::duration::zero())
         protocol_error("did not respond within the transport timeout");
-    const bool poll_first = startup_ || remaining < receive_wait;
-    if (poll_first)
-        wait_ready(channel_, POLLIN, deadline);
-    return recv(channel_, buffer.data(), buffer.size(), poll_first ? MSG_DONTWAIT : 0);
+    if (!startup_ && remaining >= receive_wait)
+        return recv(channel_, buffer.data(), buffer.size(), 0);
+    // A short deadline rules out the socket's normal 20 ms blocking read.
+    // An already queued reply still needs neither poll nor another sample.
+    const auto count = recv(channel_, buffer.data(), buffer.size(), MSG_DONTWAIT);
+    if (count >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        return count;
+    wait_ready(channel_, POLLIN, deadline);
+    return recv(channel_, buffer.data(), buffer.size(), MSG_DONTWAIT);
 }
 
 void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point deadline)
@@ -2070,34 +2099,42 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     const bool restoring = !restores_.empty() && expected_replies == 1;
     if (restoring) {
         if (pending.empty() || pending.size() >= prefixed.size() ||
-            pending.front().iov_len != sizeof(augmented))
+            pending.front().iov_len < sizeof(augmented))
             throw std::logic_error("native-a32 invalid immutable restore frame");
         std::memcpy(&augmented, pending.front().iov_base, sizeof(augmented));
         augmented.status = static_cast<std::uint32_t>(restores_.size());
         prefixed[0] = { &augmented, sizeof(augmented) };
         prefixed[1] = { restores_.data(), restores_.size() * sizeof(IlemuA32Range) };
-        std::copy(pending.begin() + 1, pending.end(), prefixed.begin() + 2);
-        pending = std::span(prefixed).first(pending.size() + 1);
+        auto& first = pending.front();
+        if (first.iov_len == sizeof(augmented))
+            pending = pending.subspan(1);
+        else {
+            first.iov_base = static_cast<std::byte*>(first.iov_base) + sizeof(augmented);
+            first.iov_len -= sizeof(augmented);
+        }
+        std::copy(pending.begin(), pending.end(), prefixed.begin() + 2);
+        pending = std::span(prefixed).first(pending.size() + 2);
     }
     bool run = false;
     bool offered_reply = false;
     // StreamReply only governs a missed slot. A shared range repair can
     // complete during the normal probe, just like a one-page repair.
     bool skip_spin = false;
-    const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
+    if (exchange_active_ && received_.empty()) {
 #if defined(__ANDROID__)
-    if (auto* scope = ExchangeScope::current(); use_exchange && scope) {
-        scope->track();
-    }
+        if (auto* scope = ExchangeScope::current())
+            scope->track();
 #endif
-    if (use_exchange) {
         if (startup_ || start_cancelled_)
             check_startup();
         if (startup_ || expected_replies != 1)
             check_deadline(deadline);
         bool push = false;
         bool stream_group = false;
-        if (expected_replies == 1 && pending.front().iov_len == sizeof(IlemuA32Header)) {
+        // Only singleton RUNs pack a body into the first segment.
+        if (expected_replies == 1 && pending.front().iov_len > sizeof(IlemuA32Header)) {
+            run = true;
+        } else if (expected_replies == 1) {
             IlemuA32Header header;
             std::memcpy(&header, pending.front().iov_base, sizeof(header));
             run = is_run_frame(header.opcode);
@@ -2134,10 +2171,19 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     while (!pending.empty()) {
         check_startup();
         check_deadline(deadline);
-        msghdr message {};
-        message.msg_iov = pending.data();
-        message.msg_iovlen = pending.size();
-        const auto count = sendmsg(channel_, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+        constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+        ssize_t count;
+        if (pending.size() == 1) {
+            const auto& part = pending.front();
+            count = send(channel_, part.iov_base, part.iov_len, flags);
+            if (count == static_cast<ssize_t>(part.iov_len))
+                break;
+        } else {
+            msghdr message {};
+            message.msg_iov = pending.data();
+            message.msg_iovlen = pending.size();
+            count = sendmsg(channel_, &message, flags);
+        }
         if (count > 0) {
             auto sent = static_cast<std::size_t>(count);
             while (!pending.empty() && sent >= pending.front().iov_len) {

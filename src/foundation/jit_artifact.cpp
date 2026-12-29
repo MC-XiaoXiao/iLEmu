@@ -2649,34 +2649,33 @@ JitArtifactLookup JitArtifactStore::lookup_hashed(const JitArtifactKey& key,
 {
     const ResidentKey resident_key { &key, hash };
     auto& shard = artifacts_.shard(resident_key);
+    const bool boot = retention == JitArtifactRetention::BootWorkingSet;
     auto fallback = LookupFallback::Catalog;
     {
         std::shared_lock lock { shard.mutex };
-        const auto* resident = shard.find(resident_key);
-        if (resident) {
+        if (const auto* resident = shard.find(resident_key)) {
             const auto& entry = resident->second;
-            if (!entry.disk_import_pending() &&
-                (retention != JitArtifactRetention::BootWorkingSet || entry.retention_ready())) {
+            if (!entry.disk_import_pending() && (!boot || entry.retention_ready())) {
                 {
                     const std::atomic_ref recent { entry.recently_used };
                     if (!recent.load(std::memory_order_acquire))
                         recent.store(true, std::memory_order_release);
                 }
-                shard.hits.fetch_add(1, std::memory_order_relaxed);
-                if (receipt) {
-                    receipt->state.store(0U, std::memory_order_relaxed);
-                    return { entry.artifact, JitArtifactLookupProvenance::MemoryPublished, receipt };
-                }
+                // Pin only the immutable payload. Counters and the caller's
+                // receipt are independent of the slot's lifetime.
                 auto artifact = entry.artifact;
                 lock.unlock();
+                shard.hits.fetch_add(1, std::memory_order_relaxed);
+                if (receipt)
+                    receipt->state.store(0U, std::memory_order_relaxed);
                 return { std::move(artifact), JitArtifactLookupProvenance::MemoryPublished,
-                    std::make_shared<JitArtifactLookupToken>() };
+                    receipt ? receipt : std::make_shared<JitArtifactLookupToken>() };
             }
             fallback = LookupFallback::Resident;
         } else if (!allow_disk_payload &&
             !has_pending_writebacks_.load(std::memory_order_acquire) &&
-            (retention != JitArtifactRetention::BootWorkingSet ||
-                !has_disk_records_.load(std::memory_order_acquire))) {
+            (!boot || !has_disk_records_.load(std::memory_order_acquire))) {
+            lock.unlock();
             if (!native_persistent_cache_
 #if defined(__ANDROID__)
                 && (!native_session_pool_ || !native_session_pool_->available())

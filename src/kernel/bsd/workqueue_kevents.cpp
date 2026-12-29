@@ -16,24 +16,29 @@
 #include <sstream>
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 namespace ilemu {
 namespace {
     class KeventProbeDiagnostics {
     public:
-        explicit KeventProbeDiagnostics(Output& output) : output_ { output }
+        static bool sample()
         {
             if (!performance_counters().cpu_source_diagnostics_enabled())
-                return;
+                return false;
             batch_.random = batch_.random * 6364136223846793005ULL +
                             1442695040888963407ULL;
-            sampled_ = (batch_.random >> 58U) == 0U;
+            return (batch_.random >> 58U) == 0U;
         }
+        explicit KeventProbeDiagnostics(Output& output) : output_ { output } { }
+        struct Disabled {
+            explicit Disabled(Output&) { }
+            bool check(const KeventRegistration&, auto evaluate) const { return evaluate(); }
+            void mach_batch() const { }
+        };
         template <typename Evaluate>
         bool check(const KeventRegistration& registration, Evaluate evaluate)
         {
-            if (!sampled_)
-                return evaluate();
             const auto index = kind(registration);
             const auto started = std::chrono::steady_clock::now();
             const auto current = evaluate();
@@ -44,10 +49,10 @@ namespace {
             batch_.nanoseconds[index] += static_cast<std::uint64_t>(elapsed);
             return current;
         }
-        void mach_batch() { if (sampled_) ++batch_.mach_batches; }
+        void mach_batch() { ++batch_.mach_batches; }
         ~KeventProbeDiagnostics()
         {
-            if (!sampled_ || ++batch_.samples < 8192U)
+            if (++batch_.samples < 8192U)
                 return;
             std::ostringstream report;
             report << "[perf] kevent-probe-sample count=" << batch_.samples
@@ -85,7 +90,6 @@ namespace {
         };
         static thread_local Batch batch_;
         Output& output_;
-        bool sampled_ { };
     };
     thread_local KeventProbeDiagnostics::Batch KeventProbeDiagnostics::batch_;
 
@@ -272,38 +276,72 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     std::uint64_t io_generation, bool io_changed, const IoSample* probe_start,
     std::optional<std::uint64_t> mach_start) const
 {
-    KeventProbeDiagnostics diagnostics { output_ };
-    const auto generation = shared_state_->mach_queue_generation_snapshot();
+    if (KeventProbeDiagnostics::sample()) [[unlikely]]
+        return probe_workqueue_kevents_locked<true>(registrations, sampled_guest_time,
+            io_generation, io_changed, probe_start, mach_start);
+    return probe_workqueue_kevents_locked<false>(registrations, sampled_guest_time,
+        io_generation, io_changed, probe_start, mach_start);
+}
+
+template<bool Sampled>
+bool CompatibilityKernel::probe_workqueue_kevents_locked(
+    std::span<const KeventRegistration> registrations,
+    std::optional<std::uint64_t>& sampled_guest_time,
+    std::uint64_t io_generation, bool io_changed, const IoSample* probe_start,
+    std::optional<std::uint64_t> mach_start) const
+{
+    std::conditional_t<Sampled, KeventProbeDiagnostics, KeventProbeDiagnostics::Disabled>
+        diagnostics { output_ };
+    auto& queues = shared_state_->mach_queue_generation;
+    const auto generation = queues.snapshot();
     auto& cached = workqueue_mach_poll_cache_;
+    const bool indexed = poll_gate_.attached();
     const bool same_queue = cached && cached->registrations == registrations.data() &&
         cached->registration_count == registrations.size() &&
         cached->local_generation == workqueue_observation_generation_;
-    IoObjectGeneration::Mask objects;
-    const auto object_generation = poll_gate_.attached()
-        ? shared_state_->io_object_generation->snapshot() : 0U;
-    const auto interest = !poll_gate_.attached() ? std::uint8_t { 0 } : same_queue
-        ? cached->interest : descriptor_interest_locked(darwin::kqueue::workqueue_descriptor, objects);
-    // Queue-local mutations have their own generation. A local semaphore
-    // wake must not re-probe every descriptor in the workqueue.
-    const auto scoped = poll_gate_.attached()
-        ? scoped_io_generation_locked(interest) - local_io_event_generation_ : 0;
-    if (poll_gate_.attached()) {
-        // A request can discard the workqueue cache after probing. On that
-        // first rebuild, unrelated traffic must not force another redrive.
+    const bool mach_current = same_queue &&
+        ((!cached->busy_mach && cached->generation == generation) ||
+            !queues.dirty_since(workqueue_mach_subscription_, cached->generation));
+    // A new edge on a busy port can change the effective QoS bucket.
+    if (same_queue && cached->busy_mach && !mach_current)
+        return true;
+
+    // Borrow the root mask under the task lock. Only a completed rebuild
+    // needs to copy it into a new negative observation.
+    const auto* sources = indexed && !same_queue
+        ? &descriptor_sources_locked(darwin::kqueue::workqueue_descriptor) : nullptr;
+    const auto interest = same_queue ? cached->interest : sources ? sources->sources : std::uint8_t { };
+    std::uint64_t scoped = 0, object_generation = 0;
+    if (indexed) {
         const auto& before = probe_start ? *probe_start : previous_poll_io_;
         const auto prior = same_queue ? cached->scoped_generation : before.scoped(interest) - before.local;
-        const auto observed = same_queue ? cached->object_generation : before.objects;
-        io_changed = prior != scoped || shared_state_->io_object_generation->latest(
-            same_queue ? cached->io_objects : objects) > observed;
+        scoped = scoped_io_generation_locked(interest) - local_io_event_generation_;
+        io_changed = prior != scoped;
+        const auto& objects = same_queue ? cached->io_objects : sources->objects;
+        if (!objects.none()) {
+            const auto observed = same_queue ? cached->object_generation : before.objects;
+            object_generation = shared_state_->io_object_generation->snapshot();
+            if (!io_changed && object_generation != observed)
+                io_changed = shared_state_->io_object_generation->latest(objects) > observed;
+        }
+    }
+    if (mach_current) {
+        // Keep the pre-check stamps so a racing publication remains visible.
+        cached->generation = generation;
+        cached->object_generation = object_generation;
+        cached->scoped_generation = scoped;
+        diagnostics.mach_batch();
+        if (indexed && !io_changed)
+            return false;
     }
     // A stale queue can hide local readiness (e.g. NOTE_TRIGGER on a
     // nested kqueue) with no shared I/O edge. Request one descriptor scan.
     // The zero-capacity probe already did that scan before rearming here.
-    const bool rebuild_descriptors = poll_gate_.attached() && !same_queue && !probe_start;
+    const bool rebuild_descriptors = indexed && !same_queue && !probe_start;
     const bool has_fsevents = !fsevent_descriptors_.empty();
     const bool has_read_sources = has_fsevents || !network_policy_descriptors_.empty();
     const bool has_duplicates = !duplicated_descriptors_.empty();
-    MachPollDependencies nested_mach;
+    std::optional<MachPollDependencies> nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
     const auto source_generation = [&](const KeventRegistration& registration) {
@@ -315,6 +353,8 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (has_fsevents && (registration.filter == filter_read || registration.filter == filter_vnode) &&
             fsevent_descriptors_.contains(static_cast<std::uint32_t>(registration.ident)))
             return shared_state_->fsevents.generation();
+        // Retained descriptor levels use the same shared stamp on a poll
+        // and a QoS rearm. Object buckets are checked separately above.
         return io_generation;
     };
     const auto query_source = [&](const KeventRegistration& registration, std::uint64_t stamp) {
@@ -345,9 +385,14 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             const auto fd = static_cast<std::uint32_t>(registration.ident);
             // A nested readable queue can also be woken by a Mach message.
             // Do not publish its negative result without those reverse links.
-            if (kqueues_.contains(fd) || (has_duplicates && duplicated_descriptors_.contains(fd)))
-                return poll_gate_.attached() && !kevent_mach_poll_required(fd, &nested_mach);
-            return poll_gate_.attached() || !descriptor_requires_host_poll(fd);
+            if (kqueues_.contains(fd) || (has_duplicates && duplicated_descriptors_.contains(fd))) {
+                if (!indexed)
+                    return false;
+                if (!nested_mach)
+                    nested_mach.emplace();
+                return !kevent_mach_poll_required(fd, &*nested_mach);
+            }
+            return indexed || !descriptor_requires_host_poll(fd);
         }
         return true;
     };
@@ -408,57 +453,46 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return evaluate(registration);
         });
     };
-    auto& queues = shared_state_->mach_queue_generation;
     const auto subscribe = [&](const auto& dependencies) {
-        if (queues.matches(workqueue_mach_subscription_) &&
-            workqueue_mach_subscription_.mask == dependencies)
-            return;
+        auto& links = workqueue_mach_subscription_;
+        if (queues.matches(links) && links.mask == dependencies)
+            return mach_start ? queues.latest(dependencies) : std::uint64_t { };
         if (!mach_lock.owns_lock())
             mach_lock.lock();
-        queues.update_subscription(workqueue_mach_subscription_, dependencies);
-        if (poll_gate_.attached())
-            workqueue_mach_subscription_.dirty->generation.store(
-                queues.latest(dependencies), std::memory_order_release);
+        queues.update_subscription(links, dependencies);
+        const auto latest = indexed ? queues.latest(dependencies) : std::uint64_t { };
+        if (indexed)
+            links.dirty->generation.store(latest, std::memory_order_release);
+        return latest;
     };
-    // A new Mach edge may change the effective bucket of a busy port.
-    // Reapply its override even if another worker still owns the bucket.
-    if (same_queue && cached->busy_mach &&
-        queues.dirty_since(workqueue_mach_subscription_, cached->generation))
-        return true;
-    // generation was sampled before probing every active Mach knote.
-    // Both enqueue and topology changes publish through this same epoch.
-    const bool still_empty = same_queue && !cached->busy_mach && cached->generation == generation;
-    if (still_empty || (same_queue && !queues.dirty_since(workqueue_mach_subscription_, cached->generation))) {
-        // Non-Mach sources retain their readiness, deadline and bucket checks.
-        // The captured generation precedes the dirty check so a racing
-        // publication remains visible to the next poll.
-        cached->generation = generation;
-        diagnostics.mach_batch();
-        if (poll_gate_.attached() && !io_changed)
-            return false;
-        cached->scoped_generation = scoped;
-        cached->object_generation = object_generation;
+    if (mach_current) {
         return !std::all_of(workqueue_other_indices_.begin(),
             workqueue_other_indices_.end(), [&](std::size_t index) {
                 return probe(registrations[index]);
             });
     }
-    if (same_queue && poll_gate_.attached() && !io_changed && !cached->nested_mach) {
-        // A global topology change can rebind a name. Recreate the direct
-        // bucket mask from the new observations, preserving the pre-probe
-        // generation so that a concurrent enqueue remains visible.
-        xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
-        for (const auto index : workqueue_mach_indices_) {
+    if (same_queue && indexed && !io_changed && !cached->nested_mach && !mach_start) {
+        // Enqueues only change readiness. Rebuild the mask only if a name
+        // actually rebound while renewing the direct observations.
+        bool rebound = false;
+        for (const auto& [index, object] : workqueue_mach_indices_) {
             const auto& registration = registrations[index];
             if (!diagnostics.check(registration, [&] { return mach_quiet(registration); }))
                 return true;
-            xnu::ipc::ReceiveQueueGeneration::add_dependency(
-                dependencies, registration.empty_mach_queue_object);
+            rebound |= object != registration.empty_mach_queue_object;
         }
-        subscribe(dependencies);
+        if (rebound) {
+            auto& dependencies = cached->dependencies;
+            dependencies.reset();
+            for (auto& [index, object] : workqueue_mach_indices_) {
+                object = registrations[index].empty_mach_queue_object;
+                xnu::ipc::ReceiveQueueGeneration::add_dependency(dependencies, object);
+            }
+            subscribe(dependencies);
+        }
         cached->busy_mach = busy_mach;
-        cached->dependencies = dependencies;
         cached->generation = generation;
+        cached->object_generation = object_generation;
         return false;
     }
     // Leave the previous indices intact on a positive probe. Nested
@@ -467,22 +501,25 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         return true;
     if (mach_lock.owns_lock())
         mach_lock.unlock();
+    WorkqueueMachPollCache candidate;
     if (same_queue)
-        objects = cached->io_objects;
+        candidate.io_objects = cached->io_objects;
+    else if (sources)
+        candidate.io_objects = sources->objects;
     cached.reset();
     workqueue_mach_indices_.clear();
     workqueue_other_indices_.clear();
-    WorkqueueMachPollCache candidate;
     candidate.busy_mach = busy_mach;
     candidate.generation = mach_start.value_or(generation);
-    candidate.nested_mach = !nested_mach.empty();
-    for (const auto& dependency : nested_mach)
-        xnu::ipc::ReceiveQueueGeneration::add_dependency(candidate.dependencies, dependency.object);
+    candidate.nested_mach = nested_mach && !nested_mach->empty();
+    if (candidate.nested_mach) {
+        for (const auto& dependency : *nested_mach)
+            xnu::ipc::ReceiveQueueGeneration::add_dependency(candidate.dependencies, dependency.object);
+    }
     candidate.registrations = registrations.data();
     candidate.registration_count = registrations.size();
     candidate.interest = interest;
     candidate.local_generation = workqueue_observation_generation_;
-    candidate.io_objects = objects;
     candidate.object_generation = object_generation;
     candidate.scoped_generation = scoped;
     for (const auto& registration : registrations) {
@@ -490,8 +527,8 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             if (registration.enabled || registration.workqueue_servicer) {
                 xnu::ipc::ReceiveQueueGeneration::add_dependency(
                     candidate.dependencies, registration.empty_mach_queue_object);
-                workqueue_mach_indices_.push_back(static_cast<std::size_t>(
-                    &registration - registrations.data()));
+                workqueue_mach_indices_.push_back({ static_cast<std::size_t>(
+                    &registration - registrations.data()), registration.empty_mach_queue_object });
             }
             continue;
         }
@@ -528,10 +565,10 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         workqueue_other_indices_.push_back(static_cast<std::size_t>(
             &registration - registrations.data()));
     }
-    subscribe(candidate.dependencies);
+    const auto latest = subscribe(candidate.dependencies);
     // Cover the interval from the QoS probe through subscription, including
     // a producer racing an initially unsubscribed receive right.
-    if (mach_start && queues.latest(candidate.dependencies) > *mach_start)
+    if (mach_start && latest > *mach_start)
         return true;
     cached = std::move(candidate);
     return false;
@@ -681,8 +718,11 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         workqueue_kevent_deferred_redrive_ = true;
         return true;
     }
-    const auto before = poll_gate_.attached() ? sample_io_locked() : IoSample { };
-    const auto ready = qos_probe.empty() ? std::optional { 0U } : collect_ready_kevents(0U,
+    IoSample before { };
+    if (qos_probe.indexed)
+        before = sample_io_locked(true);
+    const bool no_candidates = qos_probe.empty() || (qos_probe.indexed && qos_probe.candidates.empty());
+    const auto ready = no_candidates ? std::optional { 0U } : collect_ready_kevents(0U,
         queue, 0U, 0U,
         darwin::kqueue::WireFormat::QualityOfService, false, &qos_probe);
     if (!ready)
@@ -693,11 +733,12 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         // probing consumed an edge or a producer raced the scan.
         if (poll_gate_.attached()) {
             std::optional<std::uint64_t> now;
+            // EV_CLEAR resets during collection can retire the earlier cache.
             if (!mach_sources_empty || !cached || shared_state_->mach_queue_generation.dirty_since(
                     workqueue_mach_subscription_, cached->generation))
                 workqueue_mach_poll_cache_.reset();
             if (workqueue_kevent_poll_required(registrations, now,
-                    before.scoped(EventPollGate::SharedIo) + before.objects, false, &before, mach_start)) {
+                    before.scoped(EventPollGate::SharedIo), false, &before, mach_start)) {
                 // Missing knote observations retain their sources and a
                 // bounded probe in the outer gate. A rebuild is not a new
                 // registration mutation and must not redirty every pass.
