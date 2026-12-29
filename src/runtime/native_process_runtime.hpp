@@ -107,6 +107,8 @@ public:
     static bool has_runnable_peer(const XnuScheduler& scheduler,
         const GuestDispatchObservation& hint)
     {
+        if (!scheduler.runnable_count())
+            return false;
         const auto ready = [&](const std::optional<XnuThreadId>& thread) {
             return thread && scheduler.is_runnable(*thread);
         };
@@ -204,74 +206,93 @@ public:
                 return a.rank > b.rank;
             return XnuScheduler::candidate_is_better(a.queue, b.queue);
         };
+        async_vms_.clear();
+        // One-based chains cache misses as well as hits. Keep indices
+        // across vector growth, including the unbounded owner search.
+        // Only read initialized heads. Most turns touch very few buckets.
+        std::array<std::size_t, 64> heads;
+        std::uint64_t used_heads = 0;
+        const auto vm_index = [&](std::uint32_t pid) {
+            const auto bucket = pid % heads.size();
+            const auto bit = std::uint64_t { 1 } << bucket;
+            const auto head = used_heads & bit ? heads[bucket] : 0;
+            for (auto i = head; i; i = async_vms_[i - 1].previous)
+                if (async_vms_[i - 1].pid == pid)
+                    return i - 1;
+            auto& state = async_vms_.emplace_back();
+            state.pid = pid;
+            state.previous = head;
+            used_heads |= bit;
+            heads[bucket] = async_vms_.size();
+            auto* vm = index.find(pid);
+            state.runtime = vm;
+            if (!vm || vm->kernel->process().exited) {
+                state.occupied = all_processors;
+                return async_vms_.size() - 1;
+            }
+            state.shareable = !vm->pending_exec && !vm->event_delivery_pending;
+            if constexpr (std::is_invocable_v<Busy&, const Runtime&, std::size_t>) {
+                // Retain the per-processor predicate interface for callers
+                // without a precomputed mask, including an empty function.
+                const auto has_predicate = [&] {
+                    if constexpr (requires { static_cast<bool>(busy); })
+                        return static_cast<bool>(busy);
+                    return true;
+                };
+                if (has_predicate())
+                    for (std::size_t i = 0; i < processors; ++i)
+                        if (busy(*vm, i))
+                            state.occupied |= std::uint64_t { 1 } << i;
+            } else if constexpr (!std::is_same_v<std::remove_cvref_t<Busy>, std::nullptr_t>) {
+                state.occupied = busy(*vm) & all_processors;
+            }
+            return async_vms_.size() - 1;
+        };
+        // A caller may already own reservations. Account for that prefix
+        // once, before the candidate walk and any changes to the batch.
+        std::size_t count = 0;
+        for (const auto& slice : batch) {
+            auto& state = async_vms_[vm_index(slice.thread.process)];
+            auto* vm = state.runtime;
+            if (!vm || slice.processor >= processors ||
+                slice.thread.thread >= vm->native_compute_credits.size())
+                return;
+            selected[count++] = vm;
+            state.occupied |= std::uint64_t { 1 } << slice.processor;
+            if (vm->native_compute_credits[slice.thread.thread] < required)
+                state.shareable = false;
+        }
+
         const auto reserve = [&](std::size_t queue_limit) {
-            async_vms_.clear();
             independent_.clear();
             siblings_.clear();
-            // One-based chains cache misses as well as hits. Keep indices
-            // across vector growth, including the unbounded owner search.
-            std::array<std::size_t, 64> heads {};
-            const auto vm_index = [&](std::uint32_t pid) {
-                auto& head = heads[pid % heads.size()];
-                for (auto i = head; i; i = async_vms_[i - 1].previous)
-                    if (async_vms_[i - 1].pid == pid)
-                        return i - 1;
-                auto& state = async_vms_.emplace_back();
-                state.pid = pid;
-                state.previous = head;
-                head = async_vms_.size();
-                auto* vm = index.find(pid);
-                if (!vm || vm->kernel->process().exited)
-                    return head - 1;
-                state.shareable = !vm->pending_exec && !vm->event_delivery_pending;
-                if constexpr (std::is_invocable_v<Busy&, const Runtime&, std::size_t>) {
-                    // Retain the per-processor predicate interface for callers
-                    // without a precomputed mask, including an empty function.
-                    const auto has_predicate = [&] {
-                        if constexpr (requires { static_cast<bool>(busy); })
-                            return static_cast<bool>(busy);
-                        return true;
-                    };
-                    if (has_predicate())
-                        for (std::size_t i = 0; i < processors; ++i)
-                            if (busy(*vm, i))
-                                state.occupied |= std::uint64_t { 1 } << i;
-                } else if constexpr (!std::is_same_v<std::remove_cvref_t<Busy>, std::nullptr_t>) {
-                    state.occupied = busy(*vm) & all_processors;
-                }
-                // A full or non-shareable active VM cannot supply a leader
-                // or a sibling. Avoid walking live lanes and task policy for it.
-                if (state.occupied == all_processors || (state.occupied && !state.shareable) ||
-                    !eligible(*vm))
-                    return head - 1;
-                state.runtime = vm;
-                state.rank = score(*vm);
-                return head - 1;
-            };
-            // A caller may already own reservations. Account for that prefix
-            // once, before the candidate walk and any changes to the batch.
-            std::size_t count = 0;
-            for (const auto& slice : batch) {
-                auto* vm = index.find(slice.thread.process);
-                if (!vm || slice.processor >= processors ||
-                    slice.thread.thread >= vm->native_compute_credits.size())
-                    return;
-                selected[count++] = vm;
-                auto& state = async_vms_[vm_index(slice.thread.process)];
-                state.occupied |= std::uint64_t { 1 } << slice.processor;
-                if (vm->native_compute_credits[slice.thread.thread] < required)
-                    state.shareable = false;
-            }
             scheduler.visit_native_candidates([&](const auto& queue, auto bound) {
+                if (bound && *bound >= processors)
+                    return false;
                 const auto i = vm_index(queue.thread.process);
                 auto& state = async_vms_[i];
                 const auto* vm = state.runtime;
                 if (!vm || queue.thread.thread >= vm->native_compute_credits.size() ||
-                    state.occupied == all_processors || (bound && *bound >= processors))
+                    state.occupied == all_processors)
                     return false;
                 // Only the image owner may consume the synthetic exec boundary.
                 if (vm->pending_exec && (!free_lanes || vm->pending_exec->processor != queue.thread.thread))
                     return false;
+                // An occupied VM can only supply a compute sibling on a free
+                // processor. Defer the lane walk and task policy until then.
+                if (state.occupied && (!state.shareable ||
+                        vm->native_compute_credits[queue.thread.thread] < required ||
+                        (bound && (state.occupied & (std::uint64_t { 1 } << *bound))) ||
+                        std::popcount(state.occupied) >= 8))
+                    return false;
+                if (!state.ranked) {
+                    if (!eligible(*vm)) {
+                        state.runtime = nullptr;
+                        return false;
+                    }
+                    state.rank = score(*vm);
+                    state.ranked = true;
+                }
                 AsyncCandidate candidate { queue, i, bound, state.rank };
                 // An idle VM can win only once in the independent pass. Keep
                 // displaced compute threads for the spare-lane pass below.
@@ -350,8 +371,13 @@ public:
         // busy or conflicted, search without a bound for one runnable owner.
         const auto peer_search_limit = 2 * std::min(host_concurrency_, max_host_lanes);
         reserve(peer_search_limit);
-        if (dispatch_.empty() && scheduler.runnable_count() > peer_search_limit)
+        if (dispatch_.empty() && scheduler.runnable_count() > peer_search_limit) {
+            // No successful reservation changed the prefix, occupancy or VM
+            // policy. Rebuild only the candidate order for the wider search.
+            for (auto& state : async_vms_)
+                state.leader = SIZE_MAX;
             reserve(SIZE_MAX);
+        }
     }
 
     execution::NativeDispatch take_dispatch(std::size_t index)
@@ -717,6 +743,7 @@ private:
         std::size_t leader { SIZE_MAX };
         std::uint64_t occupied {};
         bool shareable {};
+        bool ranked {};
     };
     struct AsyncCandidate {
         XnuScheduler::QueueCandidate queue;

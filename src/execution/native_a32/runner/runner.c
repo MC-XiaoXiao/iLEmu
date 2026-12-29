@@ -609,7 +609,8 @@ static void classify_stop(IlemuA32RunResult *result, int signal_number,
 }
 
 static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo_t *info,
-                       ucontext_t *context, struct VfpContext *vfp, uint32_t guest_rw)
+                       ucontext_t *context, struct VfpContext *vfp, uint32_t guest_rw,
+                       bool verified_darwin_svc)
 {
     IlemuA32RunResult *result = carrier->result;
     get_registers(&result->state, &context->uc_mcontext);
@@ -632,6 +633,13 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
                (run_request.inline_data.entries[0] & ILEMU_A32_STOP_WHEN_FULL)) {
         result->reason = ILEMU_A32_JOURNAL_FULL;
         result->exception_pc = result->state.regs[15];
+    } else if (verified_darwin_svc) {
+        // The exact RX instruction was already decoded for local service.
+        // Preserve the deferred group and full-journal boundaries above.
+        result->reason = ILEMU_A32_SVC;
+        result->signal_number = SIGSYS;
+        result->exception_pc = result->state.regs[15] - ((result->state.cpsr & THUMB) ? 2U : 4U);
+        result->svc_immediate = 0x80U;
     } else {
         classify_stop(result, signal_number, info, &context->uc_mcontext);
     }
@@ -1345,6 +1353,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         return;
 
     uint32_t guest_rw = 0;
+    bool verified_darwin_svc = false;
     if (carrier->phase == GUEST) {
         if (signal_number == SIGSEGV) {
             if (carrier->async) {
@@ -1377,7 +1386,8 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             // instruction. Decode once, keeping kernel dispatch priority.
             const bool kernel = carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY;
             const bool batch = !carrier->async && svc_batch_opcode;
-            if ((kernel || batch) && darwin_svc(&context->uc_mcontext) &&
+            verified_darwin_svc = (kernel || batch) && darwin_svc(&context->uc_mcontext);
+            if (verified_darwin_svc &&
                 ((kernel && enter_thread_kernel(carrier, &context->uc_mcontext)) ||
                  (batch && serve_svc_batch(carrier, &context->uc_mcontext))))
                 return;
@@ -1421,6 +1431,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             vm_op_unlock();
         }
         exclusive_decode = (flags & (ILEMU_A32_READ | ILEMU_A32_EXEC)) == ILEMU_A32_EXEC;
+        verified_darwin_svc &= flags == (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_EXEC);
         __atomic_store_n(&carrier->running, 0, __ATOMIC_SEQ_CST);
         if (interrupted(carrier))
             invalidate_watchdog(carrier);
@@ -1429,7 +1440,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             begin_quiesce();
         }
     }
-    stop_guest(carrier, signal_number, info, context, vfp, guest_rw);
+    stop_guest(carrier, signal_number, info, context, vfp, guest_rw, verified_darwin_svc);
     if (carrier->async) {
         if (signal_number == TIMEOUT_SIGNAL)
             carrier->result->reason = ILEMU_A32_TIMEOUT;

@@ -220,32 +220,49 @@ template <typename Address>
 bool BasicVmMap<Address>::accessible(
     Address start, std::uint64_t end, MemoryPermission access) const
 {
+    return covered_by(start, end, [access](MemoryPermission rights) {
+        return has_permission(rights, access);
+    });
+}
+
+template <typename Address>
+bool BasicVmMap<Address>::writable_data(Address start, std::uint64_t end) const
+{
+    return covered_by(start, end, [](MemoryPermission rights) {
+        return has_permission(rights, MemoryPermission::Write) &&
+            !has_permission(rights, MemoryPermission::Execute);
+    });
+}
+
+template <typename Address>
+template <typename Accept>
+bool BasicVmMap<Address>::covered_by(Address start, std::uint64_t end, Accept accept) const
+{
     if (!valid_range(start, end))
         return false;
     if (const auto* summary = cached_summary(start); summary && end <= summary->end)
-        return has_permission(summary->permissions, access);
+        return accept(summary->permissions);
     const auto& entries = regions();
     auto after = entries.upper_bound(start);
     if (after == entries.begin())
         return false;
     auto region = std::prev(after);
-    std::uint64_t cursor = start;
-    while (cursor < end) {
-        if (region == entries.end() || region->first > cursor ||
-            region->second.end <= cursor ||
-            !has_permission(region->second.permissions, access)) {
-            return false;
-        }
-        cursor = region->second.end;
-        if (cursor >= end) {
-            if (region->first <= start && region->second.end >= end)
-                cache_summary(start, RegionSummary { region->first, region->second.end,
-                    region->second.permissions, bool(region->second.purgable) });
-            return true;
-        }
-        ++region;
+    if (region->second.end <= start)
+        return false;
+    if (end <= region->second.end) {
+        cache_summary(start, { region->first, region->second.end,
+            region->second.permissions, bool(region->second.purgable) });
+        return accept(region->second.permissions);
     }
-    return true;
+    for (;;) {
+        if (!accept(region->second.permissions))
+            return false;
+        const auto cursor = region->second.end;
+        if (cursor >= end)
+            return true;
+        if (++region == entries.end() || region->first != cursor)
+            return false;
+    }
 }
 
 template <typename Address>
@@ -254,14 +271,25 @@ bool BasicVmMap<Address>::overlaps(
 {
     if (!valid_range(start, end))
         return false;
-    if (const auto* summary = cached_summary(start); summary && end <= summary->end)
-        return access == MemoryPermission::None || has_permission(summary->permissions, access);
+    if (const auto* summary = cached_summary(start)) {
+        if (has_permission(summary->permissions, access))
+            return true;
+        if (end <= summary->end)
+            return false;
+    }
     const auto& entries = regions();
-    auto region = entries.lower_bound(start);
+    auto region = entries.upper_bound(start);
     if (region != entries.begin()) {
         const auto previous = std::prev(region);
-        if (previous->second.end > start &&
-            has_permission(previous->second.permissions, access))
+        const auto& entry = previous->second;
+        // Cache the actual interval even for a negative execute check.
+        // A gap or a result spanning multiple regions is never a summary.
+        if (end <= entry.end) {
+            cache_summary(start, { previous->first, entry.end,
+                entry.permissions, bool(entry.purgable) });
+            return has_permission(entry.permissions, access);
+        }
+        if (entry.end > start && has_permission(entry.permissions, access))
             return true;
     }
     for (; region != entries.end() && region->first < end; ++region) {

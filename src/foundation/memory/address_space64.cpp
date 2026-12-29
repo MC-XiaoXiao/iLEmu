@@ -1092,8 +1092,12 @@ std::size_t AddressSpace64::resident_page_count_locked() const
     auto count = mappings_->pages.size();
     for (const auto& [start, mapping] : mappings_->shared_mappings) {
         const auto& resident = mapping.backing->resident;
-        count += static_cast<std::size_t>(std::distance(
-            resident.lower_bound(start), resident.lower_bound(mapping.end)));
+        const auto first = resident.lower_bound(start);
+        const auto last = resident.lower_bound(mapping.end);
+        // A fork normally retains the whole shared tree. Split mappings
+        // can cover a subset and still need the bounded walk.
+        count += first == resident.begin() && last == resident.end()
+            ? resident.size() : static_cast<std::size_t>(std::distance(first, last));
     }
     return count;
 }
@@ -1336,24 +1340,35 @@ std::unique_lock<std::mutex> AddressSpace64::lock_shared_pages() const
                                  : std::unique_lock<std::mutex> { };
 }
 
-const AddressSpace64::RecentPage& AddressSpace64::MappingState::recent_page(
-    std::uint64_t base) const
+// Only grow on a miss once the resident set exceeds both ways. Doubling
+// splits existing sets, so no two old sets can compete for a new slot.
+void AddressSpace64::MappingState::grow_page_cache() const
 {
-    auto& ways = recent_set(base);
-    if (ways[1].base == base)
-        std::swap(ways[0], ways[1]);
-    return ways[0];
+    const auto count = std::bit_ceil(std::min(max_recent_sets, (pages.size() + 1) / 2));
+    std::vector<RecentSet> previous;
+    try {
+        previous.resize(count);
+    } catch (const std::bad_alloc&) {
+        return; // An optional cache must not turn a resident hit into a fault.
+    }
+    recent_pages.swap(previous);
+    for (const auto& ways : previous) {
+        for (const auto& entry : ways) {
+            if (entry.base == address_limit)
+                continue;
+            auto& dest = recent_set(entry.base);
+            dest[dest[0].base == address_limit ? 0 : 1] = entry;
+        }
+    }
 }
 
 void AddressSpace64::MappingState::remember_page(RecentPage entry) const
 {
+    if (recent_pages.size() < max_recent_sets && pages.size() > 2 * recent_pages.size())
+        grow_page_cache();
     auto& ways = recent_set(entry.base);
-    if (ways[0].base != entry.base) {
-        if (ways[1].base == entry.base)
-            std::swap(ways[0], ways[1]);
-        else
-            ways[1] = ways[0];
-    }
+    if (ways[0].base != entry.base)
+        ways[1] = ways[0];
     ways[0] = entry;
 }
 
@@ -1379,9 +1394,11 @@ void AddressSpace64::MappingState::erase_local_pages(
     if (first != last) {
         invalidate_write_pte_range(start, end);
         unsigned erased = 0;
-        for (auto it = first; it != last; ++it) {
+        auto it = first;
+        while (it != last) {
             if (++erased > 1024) {
-                recent_pages.fill({});
+                std::ranges::fill(recent_pages, RecentSet {});
+                pages.erase(it, last);
                 break;
             }
             auto& ways = recent_set(it->first);
@@ -1389,8 +1406,8 @@ void AddressSpace64::MappingState::erase_local_pages(
                 ways[0] = std::exchange(ways[1], RecentPage {});
             else if (ways[1].base == it->first)
                 ways[1] = {};
+            it = pages.erase(it);
         }
-        pages.erase(first, last);
     }
 }
 
@@ -1398,7 +1415,7 @@ void AddressSpace64::MappingState::clear_local_pages()
 {
     invalidate_read_pte_all();
     invalidate_write_pte_all();
-    recent_pages.fill({});
+    std::ranges::fill(recent_pages, RecentSet {});
     pages.clear();
 }
 
@@ -1410,32 +1427,28 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
         base, shared ? shared->resident : mappings_->pages);
 }
 
-AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
-    std::uint64_t base, PageMap& pages, bool* faulted, bool* anonymous_hole) const
-{
-    const auto& recent = &pages == &mappings_->pages ? mappings_->recent_page(base)
-                                                    : shared_pages_locked(base)->recent_page(base);
-    if (recent.base == base)
-        return &recent.iterator->second;
-    return resolve_uncached_page_locked(base, pages, faulted, anonymous_hole);
-}
-
 // Keep file I/O, verification and page-in accounting off the resident hit path.
 AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
     std::uint64_t base, PageMap& pages, bool* faulted,
     bool* anonymous_hole) const
 {
+    auto* group = &pages == &mappings_->pages ? nullptr : shared_pages_locked(base);
+    if (group) {
+        const auto& hit = group->recent_page(base);
+        if (hit.base == base)
+            return &hit.iterator->second;
+    }
     const auto remember = [&](PageMap::iterator it) {
-        if (&pages == &mappings_->pages)
-            mappings_->remember_page({ base, it });
+        if (group)
+            group->recent_page(base) = { base, it };
         else
-            shared_pages_locked(base)->recent_page(base) = { base, it };
+            mappings_->remember_page({ base, it });
     };
     // Sequential reads often cross a cold page boundary. An exact cached
     // predecessor gives the lower bound even across holes. Only use a node
     // from this map, under the same lock as erase_local_pages.
     const auto resident = [&] {
-        if (&pages == &mappings_->pages && base >= page_size) {
+        if (!group && base >= page_size) {
             const auto& previous = mappings_->recent_page(base - page_size);
             if (previous.base == base - page_size)
                 return std::next(previous.iterator);
@@ -1489,7 +1502,6 @@ AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
             base, base + page_size, MemoryPermission::Execute);
         if (executable)
             track_shared_execution({ base, base + page_size });
-        const auto* group = shared_pages_locked(base);
         if (executable || (group && group->executable))
             backing->enable_shared_execution_tracking();
         else
@@ -1900,6 +1912,28 @@ bool AddressSpace64::write_checked(std::uint64_t address,
 bool AddressSpace64::write_checked_locked(std::uint64_t address,
     std::span<const std::byte> data, MemoryPermission access)
 {
+    // A single page has one protection summary. Reuse it for the code
+    // write check, but still resolve COW, surface gates and shared aliases.
+    if (!data.empty() && data.size() <= page_size - (address & page_mask)) {
+        const auto region = mappings_->map.region_summary_at(address);
+        if (!region || region->end - address < data.size() ||
+            !has_permission(region->permissions, access)) {
+            record_vm_fault();
+            return false;
+        }
+        const auto base = page_base(address);
+        auto* shared = shared_pages_locked(base);
+        const auto shared_lock = shared ? lock_shared_pages() : std::unique_lock<std::mutex> {};
+        auto& pages = shared ? shared->resident : mappings_->pages;
+        bool faulted = false;
+        auto* page = find_or_fault_page_locked(base, pages, &faulted);
+        if (!write_page_locked(address, data, pages, page, faulted, true))
+            return false;
+        if ((shared && shared->executable) ||
+            has_permission(region->permissions, MemoryPermission::Execute))
+            finish_write_locked(address, address + data.size(), shared && shared->executable);
+        return true;
+    }
     if (!accessible_locked(address, data.size(), access)) {
         record_vm_fault();
         return false;
@@ -1929,9 +1963,17 @@ bool AddressSpace64::copy_out_locked(std::uint64_t address,
         record_vm_fault();
         return false;
     }
+    const bool verified = verified_execution_required_ &&
+        has_permission(access, MemoryPermission::Execute);
+    if (!data.empty() && data.size() <= page_size - (address & page_mask)) {
+        const auto base = page_base(address);
+        auto* shared = shared_pages_locked(base);
+        const auto shared_lock = shared ? lock_shared_pages() : std::unique_lock<std::mutex> {};
+        const auto* page = find_or_fault_page_locked(base, shared ? shared->resident : mappings_->pages);
+        return read_page_locked(page, static_cast<std::uint32_t>(address & page_mask), data, verified);
+    }
     const auto shared_lock = lock_read_range(address, data.size());
-    return read_locked(address, data, verified_execution_required_ &&
-        has_permission(access, MemoryPermission::Execute));
+    return read_locked(address, data, verified);
 }
 
 bool AddressSpace64::copy_resident(

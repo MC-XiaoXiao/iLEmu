@@ -105,6 +105,7 @@ public:
 
     [[nodiscard]] bool accessible(
         Address start, std::uint64_t end, MemoryPermission access) const;
+    [[nodiscard]] bool writable_data(Address start, std::uint64_t end) const;
     [[nodiscard]] bool overlaps(Address start, std::uint64_t end,
         MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
@@ -152,6 +153,8 @@ private:
     };
 
     void split_at(std::uint64_t point);
+    template <typename Accept>
+    [[nodiscard]] bool covered_by(Address start, std::uint64_t end, Accept accept) const;
     [[nodiscard]] std::optional<RegionSummary> lookup_summary(Address address) const;
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
@@ -207,9 +210,13 @@ private:
         const auto contains = [address](const RegionSummary& region) {
             return address >= region.address && address < region.end;
         };
-        for (const auto& region : recent_regions_)
+        // Successive permission checks commonly concern the just-filled
+        // region. Walk the existing ring newest first without moving entries.
+        for (std::size_t i = 1; i <= recent_regions_.size(); ++i) {
+            const auto& region = recent_regions_[(recent_next_ - i) % recent_regions_.size()];
             if (contains(region))
                 return &region;
+        }
         const auto index = summary_index(address);
         if (!valid_summaries_[index] || !contains(summary_cache_[index]))
             return nullptr;

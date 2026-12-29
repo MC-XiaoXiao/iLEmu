@@ -49,6 +49,12 @@ namespace {
     constexpr std::uint32_t einval = 22;
     constexpr std::uint32_t enotconn = 57;
 
+    // Most descriptor kinds have no instances in a given task.
+    auto find_descriptor(auto& table, std::uint32_t fd)
+    {
+        return table.empty() ? table.end() : table.find(fd);
+    }
+
     bool device_requires_host_poll(
         std::string_view kind, bool indexed)
     {
@@ -212,7 +218,7 @@ std::vector<darwin::route::Entry> CompatibilityKernel::route_snapshot() const
 
 bool CompatibilityKernel::socket_defunct(std::uint32_t fd) const
 {
-    const auto options = socket_options_.find(fd);
+    const auto options = find_descriptor(socket_options_, fd);
     return options != socket_options_.end() && options->second->defunct();
 }
 
@@ -1376,10 +1382,10 @@ void CompatibilityKernel::synchronize_interface_routes(
 bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
     std::uint64_t* read_generation) const
 {
-    if (const auto stream = fsevent_descriptors_.find(fd);
+    if (const auto stream = find_descriptor(fsevent_descriptors_, fd);
         stream != fsevent_descriptors_.end())
         return stream->second->state().pending != 0;
-    if (const auto policy = network_policy_descriptors_.find(fd);
+    if (const auto policy = find_descriptor(network_policy_descriptors_, fd);
         policy != network_policy_descriptors_.end())
         return policy->second->readable();
     return descriptor_backend_readable(fd, read_generation,
@@ -1411,10 +1417,14 @@ const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_rea
 bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     std::uint64_t* read_generation, bool listening, std::uint32_t* available) const
 {
-    if (const auto pair = socket_pair_endpoints_.find(fd);
+    // Only kevent requests a byte count. It already sampled listener
+    // shutdown and handled terminal accept backlogs before reaching here.
+    const auto defunct = [&] { return !(listening && available) && socket_defunct(fd); };
+    if (const auto pair = find_descriptor(socket_pair_endpoints_, fd);
         pair != socket_pair_endpoints_.end() && pair->second.description) {
-        const auto listener = listening ? unix_listener_states_.find(fd) : unix_listener_states_.end();
-        const auto& observation = observe_pair_read(pair->second, socket_defunct(fd),
+        const auto listener = listening ? find_descriptor(unix_listener_states_, fd)
+                                        : unix_listener_states_.end();
+        const auto& observation = observe_pair_read(pair->second, defunct(),
             listener == unix_listener_states_.end() ? nullptr : listener->second.get());
         if (read_generation)
             *read_generation = observation.receive_generation;
@@ -1422,16 +1432,16 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
             *available = observation.bytes;
         return observation.readable;
     }
-    if (file_descriptors_.contains(fd))
+    if (!file_descriptors_.empty() && file_descriptors_.contains(fd))
         return true;
-    if (const auto control = kernel_control_endpoints_.find(fd);
+    if (const auto control = find_descriptor(kernel_control_endpoints_, fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
         if (read_generation)
             *read_generation = control->second->read_generation;
         return control->second->pending_bytes() != 0;
     }
-    const auto descriptor = virtual_descriptors_.find(fd);
+    const auto descriptor = find_descriptor(virtual_descriptors_, fd);
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == CompassDevice::descriptor_kind) {
         return shared_state_->sensors && shared_state_->compass.pending_bytes(
@@ -1452,7 +1462,7 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         // RAND_poll probes them with select(2) before issuing read(2).
         return true;
     }
-    if (const auto event_stream = wifi_driver_event_streams_.find(fd);
+    if (const auto event_stream = find_descriptor(wifi_driver_event_streams_, fd);
         event_stream != wifi_driver_event_streams_.end() &&
         event_stream->second) {
         std::lock_guard lock { shared_state_->socket_mutex };
@@ -1477,15 +1487,15 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     }
     // These backends own the descriptor's complete receive state. A negative
     // result cannot become ready through a different descriptor kind below.
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
-        return host->second->readable() || socket_defunct(fd);
-    if (const auto udp = virtual_udp_sockets_.find(fd);
+    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end())
+        return host->second->readable() || defunct();
+    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
         udp != virtual_udp_sockets_.end())
-        return udp->second->readable(read_generation) || socket_defunct(fd);
+        return udp->second->readable(read_generation) || defunct();
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
-    if (socket_defunct(fd))
+    if (defunct())
         return true;
-    if (listening) {
+    if (listening && !unix_listener_states_.empty()) {
         if (const auto listener = unix_listener_states_.find(fd);
             listener != unix_listener_states_.end()) {
             std::lock_guard socket_lock { shared_state_->socket_mutex };
@@ -1496,7 +1506,7 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
             }
         }
     }
-    if (const auto socket = system_event_sockets_.find(fd);
+    if (const auto socket = find_descriptor(system_event_sockets_, fd);
         socket != system_event_sockets_.end()) {
         std::lock_guard lock { shared_state_->socket_mutex };
         if (socket->second->pending.empty())
@@ -1508,7 +1518,7 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     if (!route_socket_states_.empty() && route_message_available(fd))
         return true;
     auto& kernel = *const_cast<CompatibilityKernel*>(this);
-    const auto queue = kernel.kqueues_.find(fd);
+    const auto queue = find_descriptor(kernel.kqueues_, fd);
     if (queue == kernel.kqueues_.end() || queue->second.empty())
         return false;
     // A sole timer's next expiry identifies its readable edge. A delayed
@@ -1522,39 +1532,38 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
 
 bool CompatibilityKernel::descriptor_writable(std::uint32_t fd, const SocketPairEndpoint** pair) const
 {
-    if (network_policy_descriptors_.contains(fd))
+    if (!network_policy_descriptors_.empty() && network_policy_descriptors_.contains(fd))
         return false;
-    if (const auto endpoint = socket_pair_endpoints_.find(fd); endpoint != socket_pair_endpoints_.end()) {
+    if (const auto endpoint = find_descriptor(socket_pair_endpoints_, fd);
+        endpoint != socket_pair_endpoints_.end()) {
         if (pair)
             *pair = &endpoint->second;
         return true;
     }
-    if (fd == 1 || fd == 2 || file_descriptors_.contains(fd))
+    if (fd == 1 || fd == 2 || (!file_descriptors_.empty() && file_descriptors_.contains(fd)))
         return true;
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
+    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end()) {
         return host->second->writable();
     }
-    if (const auto udp = virtual_udp_sockets_.find(fd);
+    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
         udp != virtual_udp_sockets_.end()) {
         return udp->second->writable();
     }
-    if (const auto control = kernel_control_endpoints_.find(fd);
+    if (const auto control = find_descriptor(kernel_control_endpoints_, fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
         return control->second->peer.has_value();
     }
-    if (const auto descriptor = virtual_descriptors_.find(fd);
-        descriptor != virtual_descriptors_.end() &&
-        (descriptor->second == "route-socket" ||
-            descriptor->second == darwin::bpf::descriptor_kind ||
-            (descriptor->second == bsd::baseband_device::descriptor_kind &&
-                baseband_open_description(fd) &&
-                baseband_open_description(fd)->writable()) ||
-            descriptor->second ==
-                bsd::offline_serial_device::descriptor_kind)) {
-        return true;
+    const auto descriptor = find_descriptor(virtual_descriptors_, fd);
+    if (descriptor == virtual_descriptors_.end())
+        return false;
+    const auto& kind = descriptor->second;
+    if (kind == bsd::baseband_device::descriptor_kind) {
+        const auto endpoint = baseband_open_description(fd);
+        return endpoint && endpoint->writable();
     }
-    return false;
+    return kind == "route-socket" || kind == darwin::bpf::descriptor_kind ||
+        kind == bsd::offline_serial_device::descriptor_kind;
 }
 
 std::chrono::steady_clock::time_point
@@ -1571,10 +1580,58 @@ CompatibilityKernel::descriptor_host_probe_deadline_locked(
             periodic_scheduled = true;
         }
     };
-    // A second visit to an active node is a cycle. Completed subtrees have
-    // already contributed their deadlines, including converging dup chains.
     if (!want_read && !want_write)
         return deadline;
+    const auto probe_leaf = [&](std::uint32_t current, bool read) {
+        const auto kind = find_descriptor(virtual_descriptors_, current);
+        if (kind == virtual_descriptors_.end())
+            return;
+        if (kind->second == bsd::baseband_device::descriptor_kind) {
+            if (!read)
+                return;
+            if (const auto endpoint = baseband_open_description(current))
+                deadline = std::min(deadline, endpoint->next_receive_deadline());
+        } else if (kind->second == CompassDevice::descriptor_kind) {
+            if (!read)
+                return;
+            const auto now = Clock::now();
+            const auto delay = shared_state_->compass.next_sample_delay_ns(
+                shared_state_->clock.now(), shared_state_->sensors.get());
+            if (delay) {
+                const auto ns = shared_state_->sensors ? *delay : 16'000'000U;
+                deadline = std::min(deadline, now + std::chrono::nanoseconds { ns });
+            }
+        } else if (device_requires_host_poll(kind->second, poll_gate_.attached())) {
+            periodic();
+        }
+    };
+    const bool has_dups = !duplicated_descriptors_.empty();
+    if (!has_dups || !duplicated_descriptors_.contains(fd)) {
+        const auto root = find_descriptor(kqueues_, fd);
+        if (root == kqueues_.end()) {
+            probe_leaf(fd, want_read);
+            return deadline;
+        }
+        if (!want_read)
+            return deadline;
+        // Check the shape before sampling any source. Fall back for aliases
+        // and nested queues (including self-edges), without double probing.
+        const bool complex = any_descriptor_knote(root->second, [&](std::uint32_t child) {
+            return (has_dups && duplicated_descriptors_.contains(child)) ||
+                (kqueues_.size() == 1 ? child == fd : kqueues_.contains(child));
+        });
+        if (!complex) {
+            // Match the traversal stack's reverse registration order.
+            for (auto it = root->second.rbegin(); it != root->second.rend(); ++it) {
+                const bool read = it->filter == darwin::kqueue::filter_read;
+                if (it->enabled && (read || it->filter == darwin::kqueue::filter_write))
+                    probe_leaf(static_cast<std::uint32_t>(it->ident), read);
+            }
+            return deadline;
+        }
+    }
+    // A second visit to an active node is a cycle. Completed subtrees have
+    // already contributed their deadlines, including converging dup chains.
     // A write-only visit must not hide a later read through the same alias.
     DescriptorPollVisited reads, writes;
     struct Visit {
@@ -1591,8 +1648,9 @@ CompatibilityKernel::descriptor_host_probe_deadline_locked(
             visited.find(current)->second = false;
             continue;
         }
-        const auto dup = duplicated_descriptors_.find(current);
-        const auto queue = kqueues_.find(current);
+        const auto dup = find_descriptor(duplicated_descriptors_, current);
+        const auto queue = dup == duplicated_descriptors_.end()
+            ? find_descriptor(kqueues_, current) : kqueues_.end();
         if (dup != duplicated_descriptors_.end() || queue != kqueues_.end()) {
             const auto [entry, inserted] = visited.try_emplace(current, true);
             if (!inserted) {
@@ -1614,27 +1672,7 @@ CompatibilityKernel::descriptor_host_probe_deadline_locked(
             }
             continue;
         }
-        const auto kind = virtual_descriptors_.find(current);
-        if (kind == virtual_descriptors_.end())
-            continue;
-        if (kind->second == bsd::baseband_device::descriptor_kind) {
-            if (!read)
-                continue;
-            if (const auto endpoint = baseband_open_description(current))
-                deadline = std::min(deadline, endpoint->next_receive_deadline());
-        } else if (kind->second == CompassDevice::descriptor_kind) {
-            if (!read)
-                continue;
-            const auto now = Clock::now();
-            const auto delay = shared_state_->compass.next_sample_delay_ns(
-                shared_state_->clock.now(), shared_state_->sensors.get());
-            if (delay) {
-                const auto ns = shared_state_->sensors ? *delay : 16'000'000U;
-                deadline = std::min(deadline, now + std::chrono::nanoseconds { ns });
-            }
-        } else if (device_requires_host_poll(kind->second, poll_gate_.attached())) {
-            periodic();
-        }
+        probe_leaf(current, read);
     }
     return deadline;
 }
@@ -2053,6 +2091,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             mach_lock.lock();
         return probe_mach_kevent_locked(knote, qos);
     };
+    const bool has_fsevents_or_necp = !fsevent_descriptors_.empty() || !network_policy_descriptors_.empty();
+    const bool has_listeners = !listening_sockets_.empty() || !isolated_stream_sockets_.empty();
+    const bool has_host_sockets = !host_sockets_.empty();
+    const bool has_socket_options = !socket_options_.empty();
+    const bool inspect_qos = qos_probe || required_qos_bucket;
+    const bool workqueue_qos = queue_fd == darwin::kqueue::workqueue_descriptor && inspect_qos;
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
         if (qos_probe && qos_probe->indexed) {
@@ -2077,7 +2121,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
-        const bool ordinary_mach = !qos_probe && !required_qos_bucket &&
+        const bool ordinary_mach = !inspect_qos &&
             registration->filter == darwin::kqueue::filter_mach_port &&
             registration->enabled && !registration->deferred_delete;
         if (ordinary_mach) {
@@ -2087,9 +2131,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 continue;
             }
         }
-        const auto qos_readiness =
-            queue_fd == darwin::kqueue::workqueue_descriptor &&
-            (qos_probe || required_qos_bucket) && registration->enabled &&
+        const auto qos_readiness = workqueue_qos && registration->enabled &&
             !registration->deferred_delete &&
             registration->filter == darwin::kqueue::filter_mach_port &&
             (registration->filter_flags &
@@ -2105,12 +2147,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready_mach_name = probe(*registration, &message_qos);
             }
         }
-        const auto bucket =
-            (qos_probe || required_qos_bucket)
-                ? workqueue_kevent_qos(*registration,
-                      ready_mach_name ? message_qos : MachMessageQos { })
-                      .bucket
-                : 0U;
+        const auto bucket = inspect_qos
+            ? workqueue_kevent_qos(*registration, ready_mach_name ? message_qos : MachMessageQos { }).bucket
+            : 0U;
         if (required_qos_bucket && bucket != *required_qos_bucket) {
             ++registration;
             continue;
@@ -2172,7 +2211,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->filter == darwin::kqueue::filter_mach_port ||
                     registration->filter == darwin::kqueue::filter_write ||
                     (registration->filter == darwin::kqueue::filter_read &&
-                        fsevent_descriptors_.empty() && network_policy_descriptors_.empty())
+                        !has_fsevents_or_necp)
                 ? std::nullopt
                 : kevent_source_state(*registration, sampled_guest_time);
         auto source_state = source.value_or(KeventSourceState { });
@@ -2184,17 +2223,17 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         const bool reading = registration->filter == darwin::kqueue::filter_read;
         const bool writing = registration->filter == darwin::kqueue::filter_write;
         const bool listening = (reading || writing) &&
-            (!listening_sockets_.empty() || !isolated_stream_sockets_.empty()) && socket_listening(descriptor);
+            has_listeners && socket_listening(descriptor);
         const SocketPairEndpoint* write_pair = nullptr;
-        if (reading && listening && socket_defunct(descriptor)) {
+        if (reading && listening && has_socket_options && socket_defunct(descriptor)) {
             // filt_soread treats listeners separately: queued connections,
             // not receive shutdown or so_error, determine read events.
             terminal_listener_pending = 0;
-            if (const auto host = host_sockets_.find(descriptor);
+            if (const auto host = has_host_sockets ? host_sockets_.find(descriptor) : host_sockets_.end();
                 host != host_sockets_.end()) {
                 terminal_listener_pending = static_cast<std::uint32_t>(
                     host->second->preserved_accept_count());
-            } else if (const auto listener = unix_listener_states_.find(descriptor);
+            } else if (const auto listener = find_descriptor(unix_listener_states_, descriptor);
                 listener != unix_listener_states_.end()) {
                 std::lock_guard socket_lock { shared_state_->socket_mutex };
                 terminal_listener_pending = static_cast<std::uint32_t>(
@@ -2260,7 +2299,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         } else if (write_pair) {
             available = observe_pair_read(*write_pair).bytes;
         }
-        if (const auto host = (reading || writing) && !listening && !write_pair && !host_sockets_.empty()
+        if (const auto host = (reading || writing) && !listening && !write_pair && has_host_sockets
                 ? host_sockets_.find(descriptor) : host_sockets_.end();
             host != host_sockets_.end()) {
             const auto& socket = host->second;

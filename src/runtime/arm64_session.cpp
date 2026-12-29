@@ -1574,7 +1574,8 @@ namespace {
         auto& cpu = process.cpu;
         auto& kernel = *process.kernel;
         auto& state = cpu.state();
-        process.threads.activate(slot, cpu);
+        if (process.threads.active_slot() != slot)
+            process.threads.activate(slot, cpu);
         kernel.select_thread(slot);
         const auto slice_started_at = execution_clock_;
         // Each logical processor begins at the round origin. The serialized
@@ -1583,8 +1584,12 @@ namespace {
         cpu.advance_execution_clock_to(slice_started_at);
 
         auto slice_limit = std::min(arm64_run_quantum(realtime_pacer_.has_value()), slice.tick_budget);
-        if (const auto ledger = cpu_limits_.find(slice.thread);
-            ledger != cpu_limits_.end()) {
+        // A sysctl may insert or replace a ledger during dispatch. Map
+        // iterators survive both operations, but a previous miss needs a
+        // fresh lookup if the syscall installed this thread's first limit.
+        const auto limit_count = cpu_limits_.size();
+        auto ledger = cpu_limits_.find(slice.thread);
+        if (ledger != cpu_limits_.end()) {
             const auto& limit = ledger->second;
             slice_limit = std::min(slice_limit, limit.allowance - limit.charged);
             if (!realtime_pacer_) {
@@ -1597,18 +1602,25 @@ namespace {
                            : slice_limit;
         // Deterministic execution keeps every original scheduling boundary.
         const bool allow_local = realtime_pacer_ && !progress.preferred;
-        auto local_deadline = std::chrono::steady_clock::time_point {};
-        if (allow_local) {
-            local_deadline = std::min({ graphics_deadline_, *next_wait_poll_, next_input_, next_control_, next_device_,
+        // The session owns these queues. Nothing publishes new deadlines
+        // before the first continuation guard, so skip this work for slices
+        // that leave through an ordinary trap, fault or exhausted quantum.
+        std::optional<std::chrono::steady_clock::time_point> local_deadline;
+        const auto continuation_deadline = [&] {
+            if (local_deadline)
+                return *local_deadline;
+            auto limit = std::min({ graphics_deadline_, *next_wait_poll_, next_input_, next_control_, next_device_,
                 round_start + slice_local_window });
             if (const auto touch = touch_scheduler_.next_deadline())
-                local_deadline = std::min(local_deadline, *touch);
+                limit = std::min(limit, *touch);
             if (const auto button = button_scheduler_.next_deadline())
-                local_deadline = std::min(local_deadline, *button);
+                limit = std::min(limit, *button);
             if (const auto deadline = waits_.deadlines.next_deadline())
-                local_deadline = std::min(local_deadline,
+                limit = std::min(limit,
                     realtime_pacer_->host_deadline_for(counter_nanoseconds(*deadline)));
-        }
+            local_deadline = limit;
+            return limit;
+        };
         unsigned local_calls = 0;
         unsigned local_gl = 0;
         bool check_time_next = false;
@@ -1636,8 +1648,9 @@ namespace {
                     progress.continued_lanes, &equal_peer) != XnuPreemption::None; },
                 [&] {
                     // round_start is already a lower bound for this sample.
-                    return round_start >= local_deadline ||
-                        (check_time && std::chrono::steady_clock::now() >= local_deadline);
+                    const auto deadline = continuation_deadline();
+                    return round_start >= deadline ||
+                        (check_time && std::chrono::steady_clock::now() >= deadline);
                 });
             if (reason == Arm64GuardExit::None)
                 return true;
@@ -1685,7 +1698,7 @@ namespace {
                     return false;
                 if (!guard(std::exchange(check_time_next, false) ||
                         (local_calls == 0 && (prior_slice_ticks >= 16384 ||
-                            local_deadline - round_start < std::chrono::microseconds { 150 })) ||
+                            continuation_deadline() - round_start < std::chrono::microseconds { 150 })) ||
                         (local_calls & 7U) == 7U))
                     return false;
                 if (svc == 0x80U) {
@@ -1763,8 +1776,8 @@ namespace {
             shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
         else if (result.svc)
             synchronize_realtime_scheduler(scheduler_ticks());
-        if (!kernel.exited() && (result.fault || result.exception ||
-                (!result.svc && result.ticks_consumed == 0))) {
+        if ((result.fault || result.exception || (!result.svc && result.ticks_consumed == 0)) &&
+            !kernel.exited()) {
             const auto error = describe_cpu_error(
                 slice.thread, state, result, process.last_svc);
             output_.marker("[cpu] fatal " + error);
@@ -1789,9 +1802,15 @@ namespace {
         std::optional<Arm64ThreadSchedule> schedule_request;
         if (result.svc && !gles_dispatched && !kernel.exited()) {
             const Arm64Timer svc { Arm64Phase::Svc };
-            if (!(process.public_api && process.public_api->dispatch(*result.svc, slot, tried_leaf)) &&
-                !process.gles.dispatch(*process.memory, state, *result.svc, pid,
-                    slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
+            // Darwin SVCs cannot match either userland gateway. Avoid the
+            // graphics policy query and both dispatchers on the common path.
+            const auto immediate = *result.svc;
+            const bool handled = immediate != 0x80U &&
+                ((immediate == UserlandHleRegistry64::call_svc && process.public_api &&
+                     process.public_api->dispatch(immediate, slot, tried_leaf)) ||
+                    process.gles.dispatch(*process.memory, state, immediate, pid,
+                        slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get()));
+            if (!handled) {
                 // Stock dyld invokes these calls through BSD __syscall.
                 const auto number = static_cast<std::int32_t>(state.x[16]);
                 const auto bsd_selector = number == 0
@@ -1815,7 +1834,8 @@ namespace {
                 if (realtime_pacer_ && (number == -31 || number == -32 || number == -93))
                     next_device_ = {};
                 progress.shutdown = kernel.take_shutdown_request();
-                present_frame();
+                if (pending_frame_)
+                    present_frame();
                 if (const auto started = kernel.take_started_thread())
                     process.threads.add(*started);
                 thread_exited = kernel.take_thread_termination();
@@ -1882,18 +1902,18 @@ namespace {
         }
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
+        if (ledger == cpu_limits_.end() && cpu_limits_.size() != limit_count)
+            ledger = cpu_limits_.find(slice.thread);
         if (thread_exited) {
             if (file_sync_.pending())
                 file_sync_.abandon_thread(pid, slot);
-            cpu_limits_.erase(slice.thread);
+            if (ledger != cpu_limits_.end())
+                cpu_limits_.erase(ledger);
             process.gles.forget_thread(slot);
             if (process.public_api)
                 process.public_api->forget_thread(slot);
             process.threads.retire(slot, cpu);
-        }
-        if (const auto ledger = cpu_limits_.find(slice.thread);
-            ledger != cpu_limits_.end() &&
-                slice_started_at >= ledger->second.installed_at) {
+        } else if (ledger != cpu_limits_.end() && slice_started_at >= ledger->second.installed_at) {
             // A sysctl that installed the ledger ended this slice, after its work.
             ledger->second.charged += consumed;
         }

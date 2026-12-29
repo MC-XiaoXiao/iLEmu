@@ -74,6 +74,7 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint64_t clean_process_generation {};
         std::uint64_t clean_vnode_generation {};
         std::uint64_t empty_mach_global_generation {};
+        bool socket_hint {};
         std::uint32_t empty_socket_pid {};
         std::uint64_t empty_socket_generation {};
         const NetworkSocket* empty_socket {};
@@ -230,8 +231,9 @@ struct Arm64DarwinKernel::Kqueue {
         const auto mach = shared.mach_queue_generation_snapshot();
         const bool timers = negative.timers_current(task, now, frequency);
         if (timers && negative.tracks_mach && negative.mach_bucket_index_valid &&
-            negative.dynamic_notes.empty() && negative.mach_generation != mach &&
-            negative.other_sources_current(shared)) {
+            negative.dynamic_notes.empty() && negative.mach_generation != mach) {
+            if (!negative.other_sources_current(shared))
+                return KqueueProbe { mach, true, false };
             std::array<std::uint16_t, 256> buckets;
             std::size_t count;
             if (!shared.mach_queue_generation.collect_changed_buckets_since(
@@ -291,6 +293,14 @@ struct Arm64DarwinKernel::KqueueScan {
     std::array<std::pair<const Kqueue*, std::uint32_t>, 4> children {};
     std::size_t used {};
     std::map<const Kqueue*, std::uint32_t> overflow;
+    // Nested peeks use the same counter sample and frequency as the root.
+    std::optional<std::uint64_t> now_ns;
+
+    void forget_children()
+    {
+        used = 0;
+        overflow.clear();
+    }
 
     std::pair<std::uint32_t&, bool> readable(const Kqueue* child)
     {
@@ -299,7 +309,7 @@ struct Arm64DarwinKernel::KqueueScan {
                 return { children[i].second, false };
         if (used < children.size()) {
             auto& entry = children[used++];
-            entry.first = child;
+            entry = { child, 0 };
             return { entry.second, true };
         }
         const auto [it, inserted] = overflow.try_emplace(child);
@@ -421,14 +431,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             convert_time(duration, nanoseconds_per_second, frequency, true));
     }
 
-    std::vector<KeventValue> changes;
-    changes.reserve(nchanges);
+    // Read every change before committing any. A single rearm or trigger
+    // needs no heap allocation, even if the output aliases the changelist.
+    KeventValue single;
+    std::vector<KeventValue> batch;
+    if (nchanges > 1)
+        batch.reserve(nchanges);
     for (std::uint32_t index = 0; index < nchanges; ++index) {
         const auto change = wire.read(memory_, args[1] + index * wire.size());
         if (!change)
             return ReturnValue::failure(error::bad_address);
-        changes.push_back(*change);
+        if (nchanges == 1)
+            single = *change;
+        else
+            batch.push_back(*change);
     }
+    const auto changes = nchanges == 1 ? std::span { &single, 1 } : std::span { batch };
 
     const std::lock_guard lock { shared_state_->mach_mutex };
     auto& kqueue = *queue->second;
@@ -538,9 +556,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                     update.vnode_watch.emplace(file->second.path,
                         *shared_state_->guest_file_generation_registry);
                 }
-                if (event.filter != filter_vnode && socket != sockets_.end() &&
-                    socket_readiness_uses_guest_io(*socket->second.socket))
-                    kqueue.negative.has_cacheable_notes = true;
+                update.socket_hint = socket != sockets_.end();
                 break;
             }
             case filter_process: {
@@ -685,7 +701,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     };
 
     std::uint32_t receipts = 0;
-    for (auto change : changes) {
+    for (auto& change : changes) {
         if (extended)
             change.flags &= std::uint16_t { 0x0fff };
         const auto status = apply_change(change);
@@ -744,9 +760,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
 {
     // Most top-level probes are empty. Avoid constructing recursion state
     // and entering the large filter dispatcher for a complete, fresh scan.
-    const auto probe = queue.probe(*shared_state_, pid(), now, frequency);
+    const auto task = process_->pid;
+    const auto probe = queue.probe(*shared_state_, task, now, frequency);
     if (!probe) {
-        if (!peek && pid() == 1U)
+        if (!peek && task == 1U)
             sandbox_audit_senders_[slot].clear();
         return {};
     }
@@ -764,11 +781,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         senders->clear();
     const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
     const bool extended = queue.wire_format == WireFormat::Extended64;
-    std::optional<std::uint64_t> now_ns;
     const auto timer_now = [&] {
-        if (!now_ns)
-            now_ns = convert_time(now, frequency, nanoseconds_per_second);
-        return *now_ns;
+        if (!scan.now_ns)
+            scan.now_ns = convert_time(now, frequency, nanoseconds_per_second);
+        return *scan.now_ns;
     };
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
@@ -831,7 +847,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     auto note = changed_count ? next_change()
                               : reuse ? next_dynamic() : queue.registrations.begin();
     while (note != queue.registrations.end() && count < capacity) {
-        if (!note->enabled || (timers_clean && note->filter == filter_timer)) {
+        // An idle user note has no external dependency. Trigger delivery
+        // already cleared its activation, and only a change can rearm it.
+        if (!note->enabled || (timers_clean && note->filter == filter_timer) ||
+            (note->filter == filter_user && !note->user_triggered)) {
             note = advance(note);
             continue;
         }
@@ -863,10 +882,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 observe = false;
             }
         };
-        KeventValue event { note->ident, note->filter,
-            static_cast<std::uint16_t>(
-                note->flags & (event_one_shot | event_clear | event_dispatch)),
-            0, 0, note->user_data, note->extension };
+        // Readiness and EV_CLEAR only need the payload. Defer the wire
+        // header, user cookie and extension until an actual copyout.
+        auto flags = static_cast<std::uint16_t>(
+            note->flags & (event_one_shot | event_clear | event_dispatch));
+        std::uint32_t filter_flags = 0;
+        std::int64_t data = 0;
+        const KernelSharedState::ProcessKeventState* process_event = nullptr;
         const auto ident = static_cast<std::uint32_t>(note->ident);
         bool ready = false;
         bool tracks_guest_io = false;
@@ -877,7 +899,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto object = mach_support::resolve_receive_object(
                 *shared_state_, task, ident);
             if (extended && object != note->mach_receive_object) {
-                event.flags |= event_end_of_file | event_one_shot;
+                flags |= event_end_of_file | event_one_shot;
                 ready = true;
                 break;
             }
@@ -886,7 +908,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             source_generation =
                 shared_state_->mach_receive_generation_snapshot(*object);
             if (const auto name = ready_mach_name(*shared_state_, task, ident, *object)) {
-                event.data = *name;
+                data = *name;
                 ready = true;
             } else {
                 note->empty_mach_queue_object = *object;
@@ -908,67 +930,68 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 note->clean_process_generation = proc_gen;
                 break;
             }
-            const auto& process = state->second;
+            process_event = &state->second;
+            const auto& process = *process_event;
             if (process.exec_generation != note->process_exec_generation &&
                 (note->filter_flags & process_note_exec) != 0) {
-                event.filter_flags |= process_note_exec;
+                filter_flags |= process_note_exec;
                 source_generation += process.exec_generation;
             }
             if (process.fork_generation != note->process_fork_generation &&
                 (note->filter_flags & process_note_fork) != 0) {
-                event.filter_flags |= process_note_fork;
+                filter_flags |= process_note_fork;
                 source_generation += process.fork_generation;
             }
             if (process.exit_generation != note->process_exit_generation &&
                 (note->filter_flags & process_note_exit) != 0) {
                 source_generation += process.exit_generation;
-                event.flags |= event_end_of_file | event_one_shot | event_clear;
-                event.filter_flags |= process_note_exit |
+                flags |= event_end_of_file | event_one_shot | event_clear;
+                filter_flags |= process_note_exit |
                     (note->filter_flags &
                         (process_note_exit_detail | process_note_exit_status));
-                if ((event.filter_flags & process_note_exit_status) != 0)
-                    event.data = process.wait_status;
+                if ((filter_flags & process_note_exit_status) != 0)
+                    data = process.wait_status;
             }
-            ready = event.filter_flags != 0;
+            ready = filter_flags != 0;
             if (!ready)
                 note->clean_process_generation = proc_gen;
             break;
         }
         case filter_signal:
-            event.data = note->signal->pending;
-            ready = event.data != 0;
+            data = note->signal->pending;
+            ready = data != 0;
             break;
         case filter_filesystem:
-            event.filter_flags = note->filesystem->pending;
-            ready = event.filter_flags != 0;
+            filter_flags = note->filesystem->pending;
+            ready = filter_flags != 0;
             break;
         case filter_vnode: {
             const auto vnode_gen = observe ? negative.file_generation
                 : shared_state_->guest_file_generation_registry->mutation_generation();
             if (note->clean_vnode_generation != vnode_gen && note->vnode_watch) {
-                event.filter_flags =
+                filter_flags =
                     note->vnode_watch->pending(
                         *shared_state_->guest_file_generation_registry) &
                     note->filter_flags;
-                ready = event.filter_flags != 0;
+                ready = filter_flags != 0;
                 if (!ready)
                     note->clean_vnode_generation = vnode_gen;
             }
             break;
         }
         case filter_timer:
-            event.data = note->timer->expirations(timer_now());
-            ready = event.data != 0;
+            data = note->timer->expirations(timer_now());
+            ready = data != 0;
             break;
         case filter_vm:
             ready = note->vm_pressure->pending;
             if (ready)
-                event.filter_flags = vm_note_pressure;
+                filter_flags = vm_note_pressure;
             break;
         case filter_user:
-            ready = note->user_triggered;
-            event.data = note->data;
-            event.filter_flags = note->filter_flags;
+            ready = true;
+            data = note->data;
+            filter_flags = note->filter_flags;
             break;
         case filter_read:
         case filter_write: {
@@ -979,17 +1002,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                         cached = static_cast<std::uint32_t>(scan_kevents(
                             *child, 0, UINT32_MAX, now, frequency, true, slot, scan, *child_probe).first);
                 }
-                event.data = cached;
-                ready = event.data != 0;
+                data = cached;
+                ready = data != 0;
                 source_generation = child->activation_generation;
                 break;
             }
             const auto fd = static_cast<int>(ident);
             // Revalidate the descriptor before using a cached socket. A close
             // or fd reuse can leave the old pointer dangling.
-            const auto cached = note->empty_socket_pid == task && task
-                ? sockets_.find(fd) : sockets_.end();
-            const auto file = cached == sockets_.end() ? files_.find(fd) : files_.end();
+            auto socket = note->socket_hint ? sockets_.find(fd) : sockets_.end();
+            const auto file = socket == sockets_.end() ? files_.find(fd) : files_.end();
+            if (!note->socket_hint && file == files_.end())
+                socket = sockets_.find(fd);
+            note->socket_hint = socket != sockets_.end();
             if (file != files_.end()) {
                 if (file->second.description->hfs_device_offset.has_value()) {
                     // Raw I/O completes synchronously, including failures.
@@ -998,8 +1023,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 }
                 if (const auto& watch = file->second.description->fsevent_watch()) {
                     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-                    event.data = static_cast<std::int64_t>(watch->queue.size() + watch->dropped);
-                    ready = event.data != 0;
+                    data = static_cast<std::int64_t>(watch->queue.size() + watch->dropped);
+                    ready = data != 0;
                     source_generation = watch->generation;
                     break;
                 }
@@ -1010,14 +1035,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     (status.revents & (poll_event | POLLHUP)) != 0) {
                     ready = true;
                     if ((status.revents & POLLHUP) != 0)
-                        event.flags |= event_end_of_file;
+                        flags |= event_end_of_file;
                     int pending = 0;
                     if (note->filter == filter_read &&
                         ::ioctl(status.fd, FIONREAD, &pending) == 0)
-                        event.data = pending;
+                        data = pending;
                 }
-            } else if (const auto socket = cached != sockets_.end() ? cached : sockets_.find(fd);
-                       socket != sockets_.end()) {
+            } else if (socket != sockets_.end()) {
                 const auto& description = *socket->second.socket;
                 // Sample before the probe. A concurrent transition must
                 // invalidate even a negative result in a non-empty scan.
@@ -1033,9 +1057,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 note->empty_socket_pid = 0;
                 if (const auto available = socket_kevent_ready(
                         description, note->filter == filter_read)) {
-                    event.data = available->data;
+                    data = available->data;
                     if (available->eof)
-                        event.flags |= event_end_of_file;
+                        flags |= event_end_of_file;
                     source_generation = available->generation;
                     ready = true;
                 } else {
@@ -1103,14 +1127,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             note = advance(note);
             continue;
         }
-        const bool clear = (event.flags & event_clear) != 0;
+        const bool clear = (flags & event_clear) != 0;
         const bool level = note->filter == filter_mach_port ||
                            note->filter == filter_read ||
                            note->filter == filter_write;
         // When a watched queue only drains, its count changes without
         // posting an activation to its EV_CLEAR readers.
         const auto available = note->watched_queue ? 0U :
-            static_cast<std::uint32_t>(event.data);
+            static_cast<std::uint32_t>(data);
         if (clear && level && note->clear_delivered &&
             note->clear_source_generation == source_generation &&
             note->clear_available == available) {
@@ -1123,9 +1147,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         // trigger is also quiescent. Neither can activate a sibling. Keep
         // observing the suffix, but never publish a truncated observation.
         invalidate_wait_summary();
-        const bool local = !peek && !(event.flags & event_one_shot) &&
-            ((note->filter == filter_user && (clear || (event.flags & event_dispatch))) ||
-             (note->filter == filter_mach_port && (event.flags & event_dispatch)));
+        const bool local = !peek && !(flags & event_one_shot) &&
+            ((note->filter == filter_user && (clear || (flags & event_dispatch))) ||
+             (note->filter == filter_mach_port && (flags & event_dispatch)));
         const auto abandon = [&] {
             negative.valid = false;
             reuse = false;
@@ -1135,7 +1159,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         if (!local)
             abandon();
         const Kqueue::Activation activity { source_generation,
-            note->watched_queue ? 0 : event.data, event.filter_flags, event.flags };
+            note->watched_queue ? 0 : data, filter_flags, flags };
         if (note->activation != activity) {
             note->activation = activity;
             ++queue.activation_generation;
@@ -1145,6 +1169,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             ++note;
             continue;
         }
+        KeventValue event { note->ident, note->filter, flags, filter_flags,
+            data, note->user_data, note->extension };
         if (extended && note->filter == filter_mach_port &&
             (event.flags & event_end_of_file) == 0 &&
             (note->filter_flags & mach_message::option_receive) != 0) {
@@ -1154,7 +1180,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 event.extension[1], senders);
             // A plain dequeue can drain a nested watch without changing
             // the enqueue generation. Discard all memoized positive counts.
-            scan = {};
+            if (scan.used)
+                scan.forget_children();
             // Even failed copyout can discard the last send right and
             // enqueue a notification on a later (possibly nested) note.
             const auto generation = shared_state_->mach_queue_generation_snapshot();
@@ -1210,10 +1237,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 note->filesystem->pending = 0;
             if (note->vm_pressure)
                 note->vm_pressure->pending = false;
-            if (note->filter == filter_process) {
-                const auto& process = shared_state_->process_kevent_states.at(ident);
-                note->process_exec_generation = process.exec_generation;
-                note->process_fork_generation = process.fork_generation;
+            if (process_event) {
+                note->process_exec_generation = process_event->exec_generation;
+                note->process_fork_generation = process_event->fork_generation;
             }
             if (level) {
                 note->clear_delivered = true;
@@ -1428,18 +1454,19 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
 {
     using M = Arm64WakeMask;
     const auto first_wake = ready.size();
+    const auto task = process_->pid;
     for (const auto& [slot, wait] : kevent_waits_) {
         const auto queue = wait.queue.lock();
-        if (queue && !queue->may_watch_queues && !intersects(mask, M::Direct)) {
+        const bool timed_out = wait.deadline && *wait.deadline <= now;
+        if (queue && !timed_out && !queue->may_watch_queues && !intersects(mask, M::Direct)) {
             auto& scan = queue->negative;
             // Dynamic descriptors and child queues are always probed. A
             // complete negative scan describes every other enabled filter.
-            if (scan.timers_current(pid(), now, wait.frequency) && scan.dynamic_notes.empty() &&
+            if (scan.dynamic_notes.empty() && scan.timers_current(task, now, wait.frequency) &&
                 !(scan.tracks_mach && intersects(mask, M::Mach)) &&
                 !(scan.tracks_guest_io && intersects(mask, M::Io)) &&
                 !(scan.tracks_notifications && intersects(mask, M::Notes)) &&
                 !(scan.tracks_vnode && intersects(mask, M::Files)) &&
-                (!wait.deadline || *wait.deadline > now) &&
                 (!intersects(mask, M::Deadline) ||
                     scan.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot()))) {
                 continue;
@@ -1449,8 +1476,7 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
             queue ? collect_kevents(*queue, wait.address, wait.capacity, now,
                         wait.frequency, false, slot)
                   : ReturnValue::failure(error::bad_file_descriptor);
-        if (result.error == 0 && result.first == 0 &&
-            (!wait.deadline || *wait.deadline > now)) {
+        if (result.error == 0 && result.first == 0 && !timed_out) {
             continue;
         }
         ready.push_back({ slot, result.error != 0 ? result.error : result.first,

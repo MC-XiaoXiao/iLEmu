@@ -416,10 +416,12 @@ public:
         // The 20-byte header precedes an eight-byte-aligned RUN result.
         const auto* source = reinterpret_cast<const std::byte*>(frames_->reply_bytes);
         if (buffer.size() < length + reply_padding) {
-            // No bytes from the old snapshot survive this handoff.
-            buffer.clear();
-            buffer.reserve(std::min(std::bit_ceil(length + reply_padding),
-                sizeof(frames_->reply_bytes) + reply_padding));
+            // Within capacity only the new suffix needs initialization.
+            if (buffer.capacity() < length + reply_padding) {
+                buffer.clear();
+                buffer.reserve(std::min(std::bit_ceil(length + reply_padding),
+                    sizeof(frames_->reply_bytes) + reply_padding));
+            }
             buffer.resize(length + reply_padding);
         }
         auto* snapshot = buffer.data() + reply_padding;
@@ -1703,9 +1705,11 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                 send_alias_fd(range.mapping.token, repair->canonical_fd);
                 return send_command(ILEMU_A32_RUN_AFTER_CANONICAL, bytes_of(range), body, nullptr, sampled_at);
             }
-            IlemuA32RunRepair prefix {
-                opcode, repair->operation, repair->base, repair->permissions
-            };
+            struct RepairPrefix {
+                IlemuA32RunRepair repair;
+                std::uint32_t count;
+            } prefix { { opcode, repair->operation, repair->base, repair->permissions }, repair->count };
+            static_assert(offsetof(RepairPrefix, count) == sizeof(IlemuA32RunRepair));
             const bool range = repair->operation == ILEMU_A32_REPAIR_MAP_RANGE;
             const auto data_size = repair->data.size();
             if (range ? !supports_range_repair() || repair->count < 2 ||
@@ -1713,14 +1717,14 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                     data_size != repair->count * native_page_size
                 : data_size != (repair->operation == ILEMU_A32_REPAIR_MAP_DATA ? native_page_size : 0))
                 throw std::invalid_argument("invalid native-a32 repair data");
-            const auto extra = range ? sizeof(repair->count) : 0;
+            // One contiguous prefix, with the count on range repairs only.
+            const auto prefix_size = sizeof(prefix.repair) + (range ? sizeof(prefix.count) : 0);
             IlemuA32Header frame { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
                 ILEMU_A32_RUN_AFTER_REPAIR,
-                static_cast<std::uint32_t>(sizeof(prefix) + extra + body.size() + data_size), 0 };
+                static_cast<std::uint32_t>(prefix_size + body.size() + data_size), 0 };
             iovec segments[] {
                 { &frame, sizeof(frame) },
-                { &prefix, sizeof(prefix) },
-                { &repair->count, extra },
+                { &prefix, prefix_size },
                 { const_cast<std::byte*>(body.data()), body.size() },
                 { const_cast<std::byte*>(repair->data.data()), data_size },
             };
@@ -1728,7 +1732,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             // A cold multi-page repair can still miss the slot. Block on its
             // stream reply instead of spinning while the helper reads and
             // populates the range. Single-page repairs retain the fast slot.
-            send_frames(segments, end, 1, range ? StreamFallback::StreamReply : StreamFallback::Allow);
+            send_frames(std::span(segments).first(data_size ? 4 : 3), end, 1,
+                range ? StreamFallback::StreamReply : StreamFallback::Allow);
             return end;
         }();
         header = receive_header(opcode, deadline, repair);
@@ -1743,6 +1748,21 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
     if (header.payload_size < result_size)
         protocol_error("missing guarded run result");
+    // Only lend a complete, aligned, host-private snapshot. Stream reads
+    // can be partial and must retain their own storage across refills.
+    const bool direct = received_.size() == header.payload_size && !receive_buffer_.empty() &&
+        received_.data() == receive_buffer_.data() + sizeof(IlemuA32Header) + reply_padding;
+    const auto* snapshot = direct ? received_.data() : nullptr;
+    // A clean RUN reply has no trailer. Call batches still need a
+    // count even when no pages were promoted.
+    if (header.payload_size == result_size && !journal && !repeat) {
+        if (direct)
+            received_ = {};
+        else
+            receive_bytes(writable_bytes_of(stream_result_), deadline);
+        canonical_cleanup.armed = false;
+        return { direct ? *reinterpret_cast<const IlemuA32RunResult*>(snapshot) : stream_result_ };
+    }
     // The largest address + call trailer is shorter than one inline record.
     // Decode the pages independently of the opcode-specific trailer.
     const auto limit = batch_inline ? inline_batch_limit_ : single_inline ? 1U :
@@ -1752,24 +1772,12 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (inline_count > limit)
         protocol_error("too many inline dirty pages");
     const auto bytes = tail_size - inline_count * sizeof(InlinePage);
-    // Only lend a complete, aligned, host-private snapshot. Stream reads
-    // can be partial and must retain their own storage across refills.
-    const bool direct = received_.size() == header.payload_size && !receive_buffer_.empty() &&
-        received_.data() == receive_buffer_.data() + sizeof(IlemuA32Header) + reply_padding;
-    const auto* snapshot = direct ? received_.data() : nullptr;
     if (direct)
         received_ = {};
     else
         receive_bytes(writable_bytes_of(stream_result_), deadline);
     RunOutcome outcome { direct ? *reinterpret_cast<const IlemuA32RunResult*>(snapshot) : stream_result_,
         stream_dirty_ };
-    // The private snapshot includes the entire validated frame. Clean
-    // RUNs have no journal to parse. A call batch must still supply its
-    // count, even when no page was promoted.
-    if (!tail_size && !journal && !repeat) {
-        canonical_cleanup.armed = false;
-        return { outcome.result };
-    }
     if (direct)
         outcome.dirty_pages = { reinterpret_cast<const std::uint32_t*>(snapshot + result_size), bytes / 4 };
     if (journal) {
@@ -2056,7 +2064,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
 {
     // Reactivate verified extents on the next ordinary frame, with no
     // separate command or reply. Multi-command transfers never enter RUN.
-    // The largest single command is a five-part range repair.
+    // Leave room for the restore list in front of a range repair.
     std::array<iovec, 6> prefixed;
     IlemuA32Header augmented;
     const bool restoring = !restores_.empty() && expected_replies == 1;

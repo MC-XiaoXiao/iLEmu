@@ -156,8 +156,13 @@ class MirrorPageMap {
             const auto last = offset(sparse.back());
             if (i >= last)
                 return i == last ? std::prev(sparse.end()) : sparse.end();
-            if (i <= offset(sparse.front()))
+            const auto first = offset(sparse.front());
+            if (i <= first)
                 return sparse.begin();
+            // Read-ahead and consecutive stores produce dense runs even
+            // before a leaf reaches the threshold for a full pointer table.
+            if (last - first + 1U == sparse.size())
+                return sparse.begin() + (i - first);
             return std::ranges::lower_bound(sparse, i, {}, offset);
         }
         Entry* find(unsigned i) noexcept
@@ -263,13 +268,14 @@ public:
     }
     bool contains(std::uint32_t base) { return find(base) != end(); }
 
-    MirrorPage& at(std::uint32_t base)
+    iterator checked_find(std::uint32_t base)
     {
         const auto page = find(base);
         if (page == end())
             throw std::out_of_range("native-a32 mirror page is missing");
-        return page->second;
+        return page;
     }
+    MirrorPage& at(std::uint32_t base) { return checked_find(base)->second; }
 
     std::pair<iterator, bool> emplace(std::uint32_t base, MirrorPage&& snapshot)
     {

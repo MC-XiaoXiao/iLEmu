@@ -300,6 +300,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     // nested kqueue) with no shared I/O edge. Request one descriptor scan.
     // The zero-capacity probe already did that scan before rearming here.
     const bool rebuild_descriptors = poll_gate_.attached() && !same_queue && !probe_start;
+    const bool has_fsevents = !fsevent_descriptors_.empty();
+    const bool has_read_sources = has_fsevents || !network_policy_descriptors_.empty();
+    const bool has_duplicates = !duplicated_descriptors_.empty();
     MachPollDependencies nested_mach;
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
@@ -309,7 +312,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return std::uint64_t { 0 }; // Own generation guard or deadline.
         if (registration.vnode_watch)
             return registration.vnode_watch->revision();
-        if ((registration.filter == filter_read || registration.filter == filter_vnode) &&
+        if (has_fsevents && (registration.filter == filter_read || registration.filter == filter_vnode) &&
             fsevent_descriptors_.contains(static_cast<std::uint32_t>(registration.ident)))
             return shared_state_->fsevents.generation();
         return io_generation;
@@ -321,7 +324,12 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         if (registration.filter == darwin::kqueue::filter_timer &&
             !sampled_guest_time)
             sampled_guest_time = shared_state_->clock.now();
-        if (const auto source = kevent_source_state(registration, sampled_guest_time)) {
+        // Only FSEvents and NECP provide retained read state. Other
+        // descriptors still need the generation and nested Mach checks below.
+        const auto source = registration.filter == darwin::kqueue::filter_write ||
+                (registration.filter == darwin::kqueue::filter_read && !has_read_sources)
+            ? std::nullopt : kevent_source_state(registration, sampled_guest_time);
+        if (source) {
             if (!source->ready &&
                 registration.filter != darwin::kqueue::filter_timer)
                 registration.inactive_source_io_generation = stamp;
@@ -338,7 +346,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             const auto fd = static_cast<std::uint32_t>(registration.ident);
             // A nested readable queue can also be woken by a Mach message.
             // Do not publish its negative result without those reverse links.
-            if (kqueues_.contains(fd) || duplicated_descriptors_.contains(fd))
+            if (kqueues_.contains(fd) || (has_duplicates && duplicated_descriptors_.contains(fd)))
                 return poll_gate_.attached() && !kevent_mach_poll_required(fd, &nested_mach);
             return poll_gate_.attached() || !descriptor_requires_host_poll(fd);
         }
@@ -360,10 +368,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         // overrides. Keep generation zero: this is never an empty observation.
         if (!mach_start)
             return false;
-        const auto entry = resolve_mach_kevent_locked(registration);
-        if (!entry || !entry->object)
-            return false;
-        registration.empty_mach_queue_object = entry->object;
+        // The successful probe resolved this name under the same lock.
+        // For a set the dependency is the set object, even on a member hit.
+        registration.empty_mach_queue_object = registration.resolved_mach_object;
         mach_lock.unlock();
         if (!workqueue_kevent_bucket_active(workqueue_kevent_qos(registration, qos).bucket))
             return false;
@@ -393,7 +400,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     };
     auto& queues = shared_state_->mach_queue_generation;
     const auto subscribe = [&](const auto& dependencies) {
-        if (workqueue_mach_subscription_.source == &queues &&
+        if (queues.matches(workqueue_mach_subscription_) &&
             workqueue_mach_subscription_.mask == dependencies)
             return;
         if (!mach_lock.owns_lock())

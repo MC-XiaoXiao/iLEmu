@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
-#include "execution/run.hpp"
+#include "native_a32/assist_monitor.hpp"
 
 #include <filesystem>
 
@@ -13,7 +13,7 @@ namespace native_a32 {
 class RunnerPool;
 }
 
-class NativeA32Executor final : public Executor {
+class NativeA32Executor final : public native_a32::AssistMonitor {
 public:
     explicit NativeA32Executor(std::filesystem::path runner);
     ~NativeA32Executor() override;
@@ -34,6 +34,7 @@ private:
 
     template<class Timing>
     RunResult run_turn(CpuThreadState&, InstructionSource&, const RunRequest&, Timing);
+    ArmInterpreter& begin_assist();
 
     std::filesystem::path runner_;
     std::shared_ptr<native_a32::RunnerPool> runner_pool_;

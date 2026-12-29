@@ -295,6 +295,11 @@ public:
     // thread switch. Restore direct writes for pages that no longer need the
     // checked exclusive-monitor path; every other write restriction remains.
     void clear_exclusive_access_tracking();
+    [[nodiscard]] bool has_exclusive_access_tracking() const noexcept
+    {
+        return exclusive_write_tracking_active_.load(std::memory_order_acquire) ||
+            private_reservation_.token.load(std::memory_order_acquire) != 0;
+    }
     // A physical page can become write-tracked after another AddressSpace has
     // already cached a direct JIT write pointer to it. The execution boundary
     // calls this safe point before re-entering Dynarmic so those old aliases
@@ -661,6 +666,7 @@ public:
     [[nodiscard]] std::size_t resident_page_count() const;
     // For synchronous kernel entries under the task's execution lease.
     [[nodiscard]] bool private_anonymous_range(std::uint32_t address, std::uint32_t size) const;
+    [[nodiscard]] bool writable_private_data_range(std::uint32_t address, std::uint32_t size) const;
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };
@@ -836,6 +842,7 @@ private:
     [[nodiscard]] std::optional<T> exchange_split_integer_locked(std::uint32_t address,
         const T* expected, T value, const ExecutionMemoryContext* context);
 
+    [[nodiscard]] bool private_anonymous_range_locked(std::uint32_t first, std::uint64_t end) const;
     [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
     [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
@@ -903,8 +910,15 @@ private:
         std::uint32_t address) const
     {
         const auto hint = file_mapping_hint_;
-        if (hint != file_mappings_.end() && hint->first <= address && address < hint->second.end)
-            return hint;
+        if (hint != file_mappings_.end() && address < hint->second.end) {
+            // The same successor also answers consecutive anonymous probes
+            // in the gap before it. Check the live predecessor after splits.
+            if (address >= hint->first || hint == file_mappings_.begin() ||
+                std::prev(hint)->second.end <= address)
+                return hint;
+        }
+        if (file_mappings_.empty() || address >= file_mappings_.rbegin()->second.end)
+            return file_mappings_.end();
         auto entry = file_mappings_.upper_bound(address);
         if (entry != file_mappings_.begin() && address < std::prev(entry)->second.end)
             --entry;
@@ -1115,8 +1129,18 @@ private:
     // Physical keys are granule aligned. Odd tokens identify a single
     // serial monitor, including replacements on the very same granule.
     struct PrivateReservation {
-        std::uint64_t token { }, physical { };
+        // A serial dispatch can test for outstanding VM work without taking
+        // the gate. The payload is still only accessed under the gate.
+        std::atomic<std::uint64_t> token { };
+        std::uint64_t physical { };
         std::uint32_t address { };
+        PrivateReservation& operator=(const PrivateReservation& other) noexcept
+        {
+            physical = other.physical;
+            address = other.address;
+            token.store(other.token.load(std::memory_order_relaxed), std::memory_order_release);
+            return *this;
+        }
     } private_reservation_;
     std::uint64_t private_sequence_ { };
     // Latest independent guard stamp per private granule. Retiring a stale

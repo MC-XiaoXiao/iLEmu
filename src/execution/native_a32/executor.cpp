@@ -42,7 +42,6 @@ NativeA32Executor::NativeA32Executor(std::filesystem::path runner,
     std::shared_ptr<native_a32::RunnerPool> runner_pool)
     : runner_(std::move(runner))
     , runner_pool_(std::move(runner_pool))
-    , low_address_assist_(std::make_unique<ArmInterpreter>())
 {
 }
 
@@ -85,9 +84,22 @@ void NativeA32Executor::prepare(InstructionSource& source, const std::function<b
 #endif
 }
 
+ArmInterpreter& NativeA32Executor::begin_assist()
+{
+    if (!low_address_assist_)
+        low_address_assist_ = std::make_unique<ArmInterpreter>();
+    // Publish before entering any instruction, including a faulting LDREX
+    // or an assist that returns before retiring its first instruction.
+    mark_assist();
+    return *low_address_assist_;
+}
+
 void NativeA32Executor::clear_exclusive_state()
 {
+    if (!assist_may_have_monitor_)
+        return;
     low_address_assist_->clear_exclusive_state();
+    acknowledge_clear();
 }
 
 bool NativeA32Executor::available() noexcept
@@ -385,8 +397,8 @@ struct CarrierTurn {
 };
 
 GuestExit run_guest(CpuThreadState& thread,
-    NativeMemoryLease& memory, RunnerSession& session, CarrierTurn& turn, Executor& assist,
-    ArmInstructionProfile profile, std::uint64_t thread_incarnation,
+    NativeMemoryLease& memory, RunnerSession& session, CarrierTurn& turn, NativeA32Executor& executor,
+    InstructionSource& source, std::uint64_t thread_incarnation,
     bool allow_setup_overrun, Clock::time_point deadline, SvcBatch* svc_batch, RegisterCallBatch* calls,
     const auto& checkpoint, auto timing)
 {
@@ -400,11 +412,7 @@ GuestExit run_guest(CpuThreadState& thread,
     const auto refreshed = measure(timing, &NativeTurnTiming::refresh, [&] {
         if (memory.has_running_peer())
             return StopReason::None;
-        std::unique_lock stopped(session.vm_quiesce_mutex_);
-        const auto reason = session.refresh(memory, checkpoint);
-        if (reason == StopReason::None)
-            session.refresh_read_shadows(memory);
-        return reason;
+        return session.refresh(memory, checkpoint);
     });
     if (refreshed != StopReason::None)
         return stopped(refreshed, entry);
@@ -421,10 +429,10 @@ GuestExit run_guest(CpuThreadState& thread,
         // their own request body that cannot be nested inside a repair.
         auto* fetch_repair = !svc_batch && !calls && (!dispatch || dispatch->peers.empty())
             ? pending_repair : nullptr;
-        const auto fault = measure(timing, &NativeTurnTiming::refresh,
+        const auto loaded = measure(timing, &NativeTurnTiming::refresh,
             [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page, fetch_repair); });
-        if (fault)
-            return memory_fault(entry, NativeAccess::Execute, *fault);
+        if (loaded.fault)
+            return memory_fault(entry, NativeAccess::Execute, *loaded.fault);
         if (session.requires_assist(entry))
             return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
     }
@@ -445,7 +453,9 @@ GuestExit run_guest(CpuThreadState& thread,
         if (attempts < initial_instruction_attempts)
             ++attempts;
 
-        assist.clear_exclusive_state();
+        // Internal hardware fault retries cannot arm the interpreter.
+        if (attempts == 1)
+            executor.clear_exclusive_state();
         const auto timeout_ms = watchdog_ms(deadline, checked_at);
         const auto* journal = calls;
         const auto mapping_epoch = session.mapping_epoch;
@@ -511,10 +521,12 @@ GuestExit run_guest(CpuThreadState& thread,
         // Darwin also encounters packed ARM and Thumb LDM/STM operands on v7.
         // Only assist an exact alignment trap at the decoded first word.
         const bool thumb = (thread.cpsr & 0x20U) != 0;
-        const bool unaligned_multiple_fault = result.signal_number == SIGBUS &&
-            (result.fault_address & 3U) != 0 &&
-            (has_armv6t2_extensions(profile) ||
-                (!thumb && profile == ArmInstructionProfile::Armv6K));
+        bool unaligned_multiple_fault = false;
+        if (result.signal_number == SIGBUS && (result.fault_address & 3U) != 0) {
+            const auto profile = source.arm_instruction_profile();
+            unaligned_multiple_fault = has_armv6t2_extensions(profile) ||
+                (!thumb && profile == ArmInstructionProfile::Armv6K);
+        }
         if (((!thumb && (result.signal_number == SIGILL || legacy_swap_fault)) ||
                 unaligned_multiple_fault) && thread.registers[15] == result.exception_pc) {
             const auto instruction = thumb ? thumb_instruction_at(session, result.exception_pc)
@@ -570,8 +582,10 @@ GuestExit run_guest(CpuThreadState& thread,
         const bool check_exclusive = access == NativeAccess::Write && result.signal_number == SIGSEGV &&
             thread.registers[15] == result.exception_pc && session.may_store_exclusive(result.exception_pc, thumb);
         const auto permit_write = [&](auto page) {
+            if (!page)
+                return false;
             if (check_exclusive)
-                session.observe_guarded_exclusive(memory, result.fault_address,
+                session.observe_guarded_exclusive(memory, page, result.fault_address,
                     result.exception_pc, thread_incarnation, thumb);
             return session.permit_write(page, WriteGuard::Writable, pending_repair);
         };
@@ -598,17 +612,18 @@ GuestExit run_guest(CpuThreadState& thread,
             ++session.mapping_epoch;
             // A guarded exclusive retry needs its data mirror immediately
             // for observe_guarded_exclusive, even before the next RUN.
-            if (const auto fault = session.load(memory, result.fault_address, access, lookup,
-                    check_exclusive ? nullptr : pending_repair))
-                return memory_fault(result.exception_pc, access, *fault);
+            const auto loaded = session.load(memory, result.fault_address, access, lookup,
+                check_exclusive ? nullptr : pending_repair);
+            if (loaded.fault)
+                return memory_fault(result.exception_pc, access, *loaded.fault);
             if (session.requires_assist(result.fault_address)) {
                 if (session.prepare_read_shadow(memory, result, thread))
                     continue;
                 return low_trap();
             }
             // A COW read translation may only now have guest write access.
-            if (access == NativeAccess::Write && !repair.command.operation)
-                permit_write(result.fault_address);
+            if (access == NativeAccess::Write && loaded.mirror)
+                permit_write(loaded.mirror);
             continue;
         }
         const auto status = result.signal_number == SIGBUS ? 1U : 0xDU;
@@ -859,10 +874,10 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 // execution share one stable mapping view.
                 svc_batch = nullptr;
                 calls = nullptr;
-                low_address_assist_->clear_exclusive_state();
-                auto result = low_address_assist_->run_page(thread, source,
+                clear_exclusive_state();
+                auto result = begin_assist().run_page(thread, source,
                     *window, std::min(request.deadline, Clock::now() + native_quantum), stop_);
-                low_address_assist_->clear_exclusive_state();
+                clear_exclusive_state();
                 result.ticks_consumed = 0;
                 if constexpr (timed)
                     timing->assist_insns += result.low_address_assisted_instructions;
@@ -876,7 +891,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             GuestExit result;
             try {
                 result = run_guest(thread, *memory, *active, turn,
-                    *low_address_assist_, source.arm_instruction_profile(),
+                    *this, source,
                     request.guest_thread_incarnation, allow_setup_overrun,
                     std::min(request.deadline, assist_deadline),
                     std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checkpoint, timing);
@@ -963,10 +978,10 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             if (software_lease && trap.exclusive_load) {
                 // Returning to hardware after a single assisted LDREX would
                 // discard its monitor before every low-address STREX.
-                low_address_assist_->clear_exclusive_state();
-                auto result = low_address_assist_->run_page(
+                clear_exclusive_state();
+                auto result = begin_assist().run_page(
                     thread, source, *trap.exclusive_load, step_deadline, stop_);
-                low_address_assist_->clear_exclusive_state();
+                clear_exclusive_state();
                 assisted += result.low_address_assisted_instructions;
                 result.ticks_consumed = 0;
                 if (result.reason == StopReason::None ||
@@ -978,7 +993,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             if (software_lease && trap.fetch_page && !single_step_overrun) {
                 auto region = trap.blocked_region(*trap.fetch_page);
                 for (;;) {
-                    auto result = low_address_assist_->run_page(
+                    auto result = begin_assist().run_page(
                         thread, source, region, step_deadline, stop_);
                     assisted += result.low_address_assisted_instructions;
                     result.ticks_consumed = 0;
@@ -997,7 +1012,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 continue;
             }
             // A low data operand alone only authorizes the faulted instruction.
-            auto step = low_address_assist_->run(thread, source,
+            auto step = begin_assist().run(thread, source,
                 { .tick_budget = request.tick_budget,
                     .mode = ExecutionMode::SingleStep,
                     .deadline = step_deadline,

@@ -55,6 +55,12 @@ public:
             words[w] = word(w) | (std::uint64_t { 1 } << (index % 64));
             summary |= std::uint64_t { 1 } << w;
         }
+        void clear(std::size_t index) noexcept
+        {
+            const auto w = index / 64;
+            if (word(w) && !(words[w] &= ~(std::uint64_t { 1 } << (index % 64))))
+                summary &= ~(std::uint64_t { 1 } << w);
+        }
         [[nodiscard]] bool test(std::size_t index) const noexcept
         {
             return (word(index / 64) & (std::uint64_t { 1 } << (index % 64))) != 0;
@@ -84,11 +90,30 @@ public:
     struct DirtyStamp {
         std::atomic_uint64_t generation { };
         std::shared_ptr<Notifier> notifier;
+
+        // Writer-only reverse indices follow the stamp across subscription
+        // moves. A sole listener occupies slot zero, requiring no page.
+        using Positions = std::array<std::size_t, 64>;
+        std::array<std::unique_ptr<Positions>, bucket_count / 64> positions;
+        std::size_t position(std::size_t index) const noexcept
+        {
+            const auto& page = positions[index / 64];
+            return page ? (*page)[index % 64] : 0;
+        }
+        void set_position(std::size_t index, std::size_t slot)
+        {
+            auto& page = positions[index / 64];
+            if (!page && slot)
+                page = std::make_unique<Positions>();
+            if (page)
+                (*page)[index % 64] = slot;
+        }
     };
     struct Subscription {
         DependencyMask mask;
         std::shared_ptr<DirtyStamp> dirty;
         const ReceiveQueueGeneration* source { };
+        std::uint64_t source_id { };
 
         Subscription() = default;
         Subscription(const Subscription&) = delete;
@@ -98,17 +123,33 @@ public:
 
         void set_notifier(const std::shared_ptr<Notifier>& notifier)
         {
-            if (!dirty)
+            if (!dirty) {
+                // A moved-from subscription no longer owns its old mask.
                 dirty = std::make_shared<DirtyStamp>();
+                source = nullptr;
+                source_id = 0;
+                mask.reset();
+            }
             dirty->notifier = notifier;
         }
     };
 
-    void update_subscription(Subscription& task, const DependencyMask& mask)
+    [[nodiscard]] bool matches(const Subscription& task) const noexcept
     {
-        // Changing IPC spaces retires the old weak identity. A notifier can
-        // also be installed before the first observation is published.
-        if (task.source != this || !task.dirty) {
+        return task.source == this && task.source_id == instance_id_ && task.dirty != nullptr;
+    }
+
+    void update_subscription(Subscription& task, const DependencyMask& input_mask)
+    {
+        // Changing IPC spaces (or reconstructing a source at the same address)
+        // retires the old weak identity. Preserve an aliased mask before reset.
+        DependencyMask aliased_copy;
+        const auto* desired = &input_mask;
+        if (!matches(task)) {
+            if (desired == &task.mask) {
+                aliased_copy = input_mask;
+                desired = &aliased_copy;
+            }
             if (!task.dirty || task.source) {
                 auto fresh = std::make_shared<DirtyStamp>();
                 if (task.dirty)
@@ -117,7 +158,9 @@ public:
             }
             task.mask.reset();
             task.source = this;
+            task.source_id = instance_id_;
         }
+        const auto& mask = *desired;
         // Cover any enqueue between the earlier probe and registration.
         task.dirty->generation.store(snapshot(), std::memory_order_release);
         for (auto active = mask.summary | task.mask.summary; active; active &= active - 1) {
@@ -126,16 +169,33 @@ public:
             for (auto delta = old ^ mask.word(w); delta; delta &= delta - 1U) {
                 const auto bit = static_cast<std::size_t>(std::countr_zero(delta));
                 const auto flag = std::uint64_t { 1 } << bit;
-                auto& listeners = subscribers_[64 * w + bit];
-                std::erase_if(listeners, [&](const auto& item) {
-                    return item.expired() || (!item.owner_before(task.dirty) &&
-                        !task.dirty.owner_before(item));
-                });
-                if (mask.word(w) & flag)
-                    listeners.emplace_back(task.dirty);
+                const auto index = 64 * w + bit;
+                if (old & flag) {
+                    const auto slot = task.dirty->position(index);
+                    const auto& listeners = subscribers_[index];
+                    if (slot < listeners.size() &&
+                        !listeners[slot].owner_before(task.dirty) &&
+                        !task.dirty.owner_before(listeners[slot]))
+                        remove_listener(index, slot);
+                    task.mask.clear(index);
+                    continue;
+                }
+                // A fresh stamp starts empty. Each successful insertion
+                // records its bit immediately, even if a later allocation
+                // fails. Thus an added bit cannot already own a slot.
+                auto& listeners = subscribers_[index];
+                if (listeners.size() >= 16 && listeners.size() == listeners.capacity()) {
+                    // Bound expired entries even for buckets never enqueued.
+                    for (auto i = listeners.size(); i-- > 0;) {
+                        if (listeners[i].expired())
+                            remove_listener(index, i);
+                    }
+                }
+                task.dirty->set_position(index, listeners.size());
+                listeners.emplace_back(task.dirty);
+                task.mask.set(index);
             }
         }
-        task.mask = mask;
     }
 
     void subscribe(Subscription& task, const DependencyMask& mask)
@@ -151,7 +211,7 @@ public:
     [[nodiscard]] bool dirty_since(const Subscription& task,
         std::uint64_t observed) const
     {
-        return task.source != this || !task.dirty ||
+        return !matches(task) ||
             topology_.load(std::memory_order_acquire) > observed ||
             task.dirty->generation.load(std::memory_order_acquire) > observed;
     }
@@ -168,13 +228,14 @@ public:
         // Inner caches must see the stamp before acknowledging the global
         // generation. A scheduler consuming a dirty bit must see both.
         auto& listeners = subscribers_[changed_bucket];
-        std::erase_if(listeners, [next](const auto& listener) {
-            const auto dirty = listener.lock();
-            if (!dirty)
-                return true;
-            dirty->generation.store(next, std::memory_order_release);
-            return false;
-        });
+        for (std::size_t i = 0; i < listeners.size();) {
+            if (const auto dirty = listeners[i].lock()) {
+                dirty->generation.store(next, std::memory_order_release);
+                ++i;
+            } else {
+                remove_listener(changed_bucket, i);
+            }
+        }
         global_.store(next, std::memory_order_release);
         for (const auto& listener : listeners) {
             if (const auto dirty = listener.lock(); dirty && dirty->notifier)
@@ -296,6 +357,20 @@ public:
     }
 
 private:
+    void remove_listener(std::size_t index, std::size_t slot)
+    {
+        auto& listeners = subscribers_[index];
+        if (slot != listeners.size() - 1) {
+            listeners[slot] = std::move(listeners.back());
+            // The old tail had a nonzero index, so its page already exists.
+            if (const auto moved = listeners[slot].lock())
+                moved->set_position(index, slot);
+        }
+        listeners.pop_back();
+    }
+
+    static inline std::atomic_uint64_t next_instance_id_ { 1 };
+    std::uint64_t instance_id_ { next_instance_id_.fetch_add(1U, std::memory_order_relaxed) };
     std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
         subscribers_;
     std::atomic_uint64_t global_ { 1 };

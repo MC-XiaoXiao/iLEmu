@@ -543,7 +543,7 @@ std::uint8_t** AddressSpace::jit_write_page_table()
     // The ARM64 executor exits generated code for LDREX and reacquires
     // its tables on re-entry. Select the checked view until STREX/CLREX
     // so even a same-lane store restoring the old bytes revokes the stamp.
-    if (!direct_writes || private_reservation_.token) {
+    if (!direct_writes || private_reservation_.token.load(std::memory_order_relaxed)) {
         // Shared by every parallel lane. Serialized slices can select the
         // guarded private-write table through their executor's runtime link.
         static JitPageTableStorage checked_writes;
@@ -559,7 +559,7 @@ const std::uint8_t* AddressSpace::jit_private_exclusive_bitmap()
         return nullptr;
     auto lock = metadata_lock();
     if (!jit_page_table_enabled_ || !jit_write_page_table_enabled_ ||
-        exclusive_write_observer_ || private_reservation_.token != 0U)
+        exclusive_write_observer_ || private_reservation_.token.load(std::memory_order_relaxed) != 0U)
         return nullptr;
     bool direct_writes = !parallel_access_;
     if constexpr (JitBackendCapabilities::runtime_memory_table_links)
@@ -859,7 +859,7 @@ AddressSpace::ExclusiveAccess::ExclusiveAccess(AddressSpace& memory, bool carrie
 
 AddressSpace::ExclusiveAccess::~ExclusiveAccess()
 {
-    if (lock_.owns_lock())
+    if (lock_.owns_lock() && memory_.private_reservation_.token.load(std::memory_order_relaxed))
         memory_.private_reservation_ = {};
     exclusive_access_ = previous_;
 }
@@ -1038,8 +1038,8 @@ void AddressSpace::unmap_range_locked(
 {
     const bool had_executable_pages =
         vm_map_.overlaps(address, end, MemoryPermission::Execute);
-    if (private_reservation_.token && private_reservation_.address >= address &&
-        private_reservation_.address < end)
+    if (private_reservation_.token.load(std::memory_order_relaxed) &&
+        private_reservation_.address >= address && private_reservation_.address < end)
         private_reservation_ = {};
     if (flush_shared_files)
         flush_shared_file_pages_locked(address, end);
@@ -1669,14 +1669,37 @@ bool AddressSpace::private_anonymous_range(std::uint32_t address, std::uint32_t 
     // This classification only reads mapping and backing metadata. It does
     // not inspect guest bytes or revoke direct pointers in other JIT lanes.
     auto lock = metadata_lock();
+    return private_anonymous_range_locked(page_base(address), std::uint64_t { address } + size);
+}
+
+bool AddressSpace::writable_private_data_range(std::uint32_t address, std::uint32_t size) const
+{
+    if (!size || range_overflows(address, size))
+        return false;
     const auto end = std::uint64_t { address } + size;
     const auto first = page_base(address);
-    // File intervals are disjoint. Only the last one starting before end
-    // can overlap if it reaches first, including an unfaulted file page.
+    auto lock = metadata_lock();
+    // The scalar permission index mirrors the VM map's page-rounded rights.
+    // For larger buffers check coverage and both rights in one interval walk.
+    if (end - first <= page_size) {
+        constexpr auto required = mapped_page_flag | permission_bits(MemoryPermission::Write);
+        constexpr auto mask = required | permission_bits(MemoryPermission::Execute);
+        if ((page_permission_locked(first / page_size) & mask) != required)
+            return false;
+    } else if (!vm_map_.writable_data(first, end)) {
+        return false;
+    }
+    return private_anonymous_range_locked(first, end);
+}
+
+bool AddressSpace::private_anonymous_range_locked(std::uint32_t first, std::uint64_t end) const
+{
+    // Include unfaulted file pages. The first containing or following
+    // interval also leaves a reusable hint for repeated stack probes.
     if (!file_mappings_.empty() && file_mappings_.begin()->first < end &&
         file_mappings_.rbegin()->second.end > first) {
-        const auto after = file_mappings_.upper_bound(static_cast<std::uint32_t>(end - 1));
-        if (std::prev(after)->second.end > first)
+        const auto file = file_mapping_at_or_after_locked(first);
+        if (file != file_mappings_.end() && file->first < end)
             return false;
     }
     const auto is_private = [](std::uint32_t, const Page& page) {
@@ -2984,7 +3007,7 @@ bool AddressSpace::reservation_invalidation_required_locked(
     // last exclusive page marker is consumed. Shared physical pages can carry
     // a reservation from another address-space alias, while parallel execution
     // and modes without the guarded direct-write table cannot make that proof.
-    return private_reservation_.token || page.shared_writable ||
+    return private_reservation_.token.load(std::memory_order_relaxed) || page.shared_writable ||
            (page.backing && page.backing->shared_write_tracking_enabled()) ||
            parallel_access_ || !jit_write_page_table_enabled_ ||
            exclusive_write_tracking_active_.load(std::memory_order_relaxed);
@@ -3388,7 +3411,7 @@ bool AddressSpace::compare_exchange_integer(
             note_canonical_page_change_locked(page_base(address));
             auto key = attempt->key;
             if (key & 1U) {
-                if (private_reservation_.token != key ||
+                if (private_reservation_.token.load(std::memory_order_relaxed) != key ||
                     private_reservation_.address != address || page.shared_writable)
                     return failed();
                 key = private_reservation_.physical;
@@ -3631,6 +3654,8 @@ bool AddressSpace::has_executable_pages(
         return false;
     const auto end = page_range_end(address, size);
     auto lock = metadata_lock();
+    if (end - page_base(address) == page_size)
+        return (page_permission_locked(address / page_size) & permission_bits(MemoryPermission::Execute)) != 0;
     return vm_map_.overlaps(page_base(address), end, MemoryPermission::Execute);
 }
 

@@ -9,6 +9,7 @@
 #include "foundation/cpu_run_result.hpp"
 #include "execution/cooperation.hpp"
 #include "cpu_independent_executor.hpp"
+#include "../execution/native_a32/include/native_a32/assist_monitor.hpp"
 #include "foundation/jit_tiered_execution.hpp"
 #include "foundation/guest_execution_coordinator.hpp"
 #include "foundation/host_file_pager.hpp"
@@ -4295,6 +4296,27 @@ private:
 };
 
 class CpuExecutionPool {
+    // The slot outlives all lazily created backends. Only an executor that
+    // explicitly publishes every possible software reservation can opt out
+    // of the locked clear. Recheck the capability on each reconstruction.
+    struct IndependentSlot final : IndependentCpuExecutor {
+        std::atomic_bool needs_clear { false }; // No backend until first prepare or run.
+
+        IndependentSlot(AddressSpace& memory, const ArmCpuModel& model,
+            const execution::ExecutorFactory& factory, std::size_t cache_bytes)
+            : IndependentCpuExecutor(memory, model, {
+                [this, factory](std::size_t bytes) {
+                    auto backend = factory(bytes);
+                    if (auto* assist = dynamic_cast<execution::native_a32::AssistMonitor*>(backend.get()))
+                        assist->bind_monitor_flag(needs_clear);
+                    else
+                        needs_clear.store(true, std::memory_order_release);
+                    return backend;
+                }, factory.cache_layout() }, cache_bytes)
+        {
+        }
+    };
+
     struct PrecompileEntry {
         std::uint64_t descriptor { };
         JitPrecompileTarget target { JitPrecompileTarget::NativeCode };
@@ -4499,10 +4521,10 @@ public:
             throw std::logic_error(
                 "executor factory must be selected before CPU execution");
         quiesce_precompilation();
-        std::vector<std::unique_ptr<IndependentCpuExecutor>> slots;
+        std::vector<std::unique_ptr<IndependentSlot>> slots;
         slots.reserve(executors_.size());
         for (std::size_t slot = 0; slot < executors_.size(); ++slot)
-            slots.push_back(std::make_unique<IndependentCpuExecutor>(
+            slots.push_back(std::make_unique<IndependentSlot>(
                 memory_, cpu_model_, factory, code_cache_size_));
         independent_executors_ = std::move(slots);
         precompile_executors_.clear();
@@ -4717,10 +4739,19 @@ public:
 
     void clear_exclusive_state(std::size_t slot)
     {
-        if (!independent_executors_.empty())
-            independent_executors_.at(slot)->clear_exclusive_state();
-        else
+        if (!independent_executors_.empty()) {
+            auto& independent = *independent_executors_.at(slot);
+            if (!independent.needs_clear.load(std::memory_order_acquire)) {
+                // A serial VM can also have a guard created independently
+                // of this backend. Never clear another processor's guard.
+                if (independent_executors_.size() == 1U && memory_.has_exclusive_access_tracking())
+                    memory_.clear_exclusive_access_tracking();
+                return;
+            }
+            independent.clear_exclusive_state();
+        } else {
             executor(slot).clear_exclusive_state();
+        }
         // Only a single-executor pool can prove that no other virtual
         // processor still owns a reservation in this address space.
         if (size() == 1U)
@@ -6368,7 +6399,7 @@ private:
     std::size_t code_cache_size_ { 64U * 1024U * 1024U };
     std::uint64_t retired_native_storage_generations_ { };
     std::atomic<bool> execution_started_ { false };
-    std::vector<std::unique_ptr<IndependentCpuExecutor>> independent_executors_;
+    std::vector<std::unique_ptr<IndependentSlot>> independent_executors_;
     std::vector<std::unique_ptr<JitExecutor>> executors_;
     std::vector<std::unique_ptr<JitExecutor>> precompile_executors_;
     std::vector<bool> precompile_executor_busy_;
