@@ -23,16 +23,13 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
     constexpr std::uint64_t batch_bytes =
         guest_file_read_batch_pages * page_size;
     const auto end = std::uint64_t { address } + size;
-    auto entry = file_mappings_.end();
+    auto entry = file_mappings_.cend();
     for (std::uint64_t base = address & ~(page_size - 1U); base < end; base += page_size) {
         const auto current = static_cast<std::uint32_t>(base);
         if (const auto* page = find_page_locked(current); page && page->backing)
             continue;
-        if (entry == file_mappings_.end()) {
-            entry = file_mappings_.upper_bound(current);
-            if (entry != file_mappings_.begin())
-                --entry;
-        }
+        if (entry == file_mappings_.end())
+            entry = file_mapping_at_or_after_locked(current);
         while (entry != file_mappings_.end() && current >= entry->second.end)
             ++entry;
         if (entry == file_mappings_.end() || entry->first >= end)

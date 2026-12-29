@@ -19,6 +19,12 @@ namespace ilemu {
 // is retained, so entries can be reused across independently validated spaces.
 class ExecutableIdentityCache {
 public:
+    [[nodiscard]] static ExecutableIdentityCache& current()
+    {
+        static thread_local ExecutableIdentityCache cache;
+        return cache;
+    }
+
     [[nodiscard]] ExecutableBackingIdentity get(const ContentIdentity& source,
         std::uint64_t page, std::uint64_t mapping_end, std::uint64_t file_offset)
     {

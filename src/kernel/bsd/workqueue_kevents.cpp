@@ -191,13 +191,13 @@ bool CompatibilityKernel::workqueue_kevent_bucket_active(
 }
 
 std::optional<std::uint64_t>
-CompatibilityKernel::workqueue_kevent_deadline(std::optional<KqueueTable::const_iterator> entry) const
+CompatibilityKernel::workqueue_kevent_deadline() const
 {
     if (workqueue_timer_snapshot_ &&
         workqueue_timer_snapshot_->generation == workqueue_observation_generation_)
         return workqueue_timer_snapshot_->deadline;
     std::optional<std::uint64_t> deadline;
-    const auto queue = entry ? *entry : kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
     if (pthread_runtime_.workqueue_open() && !workqueue_kevent_queued_ &&
         queue != kqueues_.end()) {
         for (const auto& event : queue->second) {
@@ -231,7 +231,7 @@ CompatibilityKernel::workqueue_kevent_deadline(std::optional<KqueueTable::const_
 bool CompatibilityKernel::subscribe_workqueue_sources_locked()
 {
     using namespace darwin::kqueue;
-    const auto queue = kqueues_.find(workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
     if (workqueue_mach_poll_cache_ || workqueue_kevent_redrive_ ||
         queue == kqueues_.end() || !poll_gate_.attached())
         return false;
@@ -549,7 +549,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     }
     if (!pthread_runtime_.workqueue_open())
         return true;
-    const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    const auto queue = workqueue_entry_locked();
     if (queue == kqueues_.end())
         return true;
     const auto& registrations = queue->second;
@@ -727,7 +727,7 @@ bool CompatibilityKernel::prepare_workqueue_kevent_upcall(
     const auto data_address = list_address - upcall_data_capacity;
     KeventDataBuffer data_buffer { data_address, upcall_data_capacity };
     const auto events = collect_ready_kevents(worker.processor,
-        kqueues_.find(darwin::kqueue::workqueue_descriptor), list_address,
+        workqueue_entry_locked(), list_address,
         upcall_event_capacity, darwin::kqueue::WireFormat::QualityOfService,
         false, nullptr, &data_buffer, item.kevent_qos_bucket);
     if (!events)

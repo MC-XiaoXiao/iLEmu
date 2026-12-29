@@ -912,7 +912,11 @@ private:
     bool process_pending_signals(std::size_t processor);
     bool deliver_pending_signal(Cpu& cpu);
     bool complete_cpu_exception(Cpu& cpu, const MachExceptionDelivery::Completion& completion);
-    bool caught_signal_ready(std::size_t processor) const;
+    [[nodiscard]] bool caught_signal_ready(std::size_t processor) const
+    {
+        return (signal_state_.ready(processor) & caught_signals_) && can_deliver_signal(processor);
+    }
+    [[nodiscard]] bool can_deliver_signal(std::size_t processor) const;
     bool interrupt_thread_wait(Cpu& cpu, bool restart);
     bool transition_signal_stop(bool stopped, std::uint32_t signal = 0,
         std::optional<std::uint32_t> continuation_pid = std::nullopt);
@@ -947,6 +951,7 @@ private:
     void dispatch_bsd_lseek(Cpu& cpu);
     void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    void open_simple_device(Cpu& cpu, std::string_view kind, std::uint32_t flags);
     std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
         bool follow, bool ordinary = false) const;
     void apply_volume_metadata_locked(hfs::Metadata& metadata) const;
@@ -1239,7 +1244,6 @@ private:
     [[nodiscard]] bool subscribe_workqueue_sources_locked();
     using KqueueTable = std::map<std::uint32_t, std::vector<KeventRegistration>>;
     [[nodiscard]] bool workqueue_poll_clean_locked() const;
-    [[nodiscard]] bool workqueue_poll_clean_locked(KqueueTable::const_iterator queue) const;
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
@@ -1397,9 +1401,13 @@ private:
         const KernelSharedState::DescriptorTransfer& transfer);
     [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
         std::uint64_t* read_generation = nullptr) const;
+    [[nodiscard]] const SocketPairEndpoint::ReadObservation& observe_pair_read(
+        const SocketPairEndpoint& endpoint, bool defunct = false,
+        const KernelSharedState::UnixListener* listener = nullptr) const;
     [[nodiscard]] bool descriptor_backend_readable(std::uint32_t fd,
         std::uint64_t* read_generation, bool listening, std::uint32_t* available) const;
-    [[nodiscard]] bool descriptor_writable(std::uint32_t fd) const;
+    [[nodiscard]] bool descriptor_writable(std::uint32_t fd,
+        const SocketPairEndpoint** pair = nullptr) const;
     using DescriptorPollVisited = boost::container::flat_map<std::uint32_t,
         bool, std::less<std::uint32_t>,
         boost::container::small_vector<std::pair<std::uint32_t, bool>, 16>>;
@@ -1444,7 +1452,7 @@ private:
     [[nodiscard]] bool workqueue_kevent_bucket_active(
         std::uint32_t bucket) const;
     [[nodiscard]] std::optional<std::uint64_t>
-    workqueue_kevent_deadline(std::optional<KqueueTable::const_iterator> entry = {}) const;
+    workqueue_kevent_deadline() const;
     [[nodiscard]] bool workqueue_kevent_poll_required(
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
@@ -1647,6 +1655,36 @@ private:
         route_socket_states_;
     std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
     KqueueTable kqueues_;
+    // Direct table edits can add or erase the private queue. Check the size
+    // before even comparing a possibly retired iterator. Ordinary descriptor
+    // churn costs at most one lookup before polling is constant-time again.
+    mutable KqueueTable::iterator workqueue_entry_ { kqueues_.end() };
+    mutable std::size_t workqueue_entry_kqueue_count_ {};
+    [[nodiscard]] KqueueTable::iterator workqueue_entry_locked()
+    {
+        if (workqueue_entry_kqueue_count_ != kqueues_.size()) {
+            workqueue_entry_ = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+            workqueue_entry_kqueue_count_ = kqueues_.size();
+        }
+        return workqueue_entry_;
+    }
+    [[nodiscard]] KqueueTable::const_iterator workqueue_entry_locked() const
+    {
+        // Only the iterator cache changes under the task lock.
+        return const_cast<CompatibilityKernel*>(this)->workqueue_entry_locked();
+    }
+    void ensure_workqueue_entry()
+    {
+        if (workqueue_entry_locked() == kqueues_.end()) {
+            workqueue_entry_ = kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor).first;
+            workqueue_entry_kqueue_count_ = kqueues_.size();
+        }
+    }
+    void reset_workqueue_entry()
+    {
+        workqueue_entry_ = kqueues_.end();
+        workqueue_entry_kqueue_count_ = kqueues_.size();
+    }
     std::map<std::size_t, std::uint32_t> thread_ports_;
     struct ThreadIdentity {
         std::uint64_t generation { };
@@ -1657,6 +1695,16 @@ private:
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
     std::array<std::array<std::uint32_t, 4>, 32> signal_actions_ { };
+    std::uint32_t caught_signals_ { };
+    void set_signal_action(std::size_t signal, const std::array<std::uint32_t, 4>& action)
+    {
+        signal_actions_[signal] = action;
+        const auto bit = 1U << (signal - 1U);
+        if (action[0] > darwin::signal::ignore_action)
+            caught_signals_ |= bit;
+        else
+            caught_signals_ &= ~bit;
+    }
     struct SignalSender {
         std::uint32_t pid { }, uid { }, status { }, code { };
     } signal_sender_;
@@ -1852,13 +1900,22 @@ private:
         using Receives = std::map<std::size_t, PendingMachReceive>;
         CompatibilityKernel& kernel_;
         Receives receives_;
+        // Node addresses remain stable across inserts and unrelated erases.
+        std::array<const PendingMachReceive*, wait_slot_count> slots_ { };
         boost::container::flat_set<std::pair<std::uint32_t, std::size_t>> by_object_;
 
     public:
         explicit PendingMachReceives(CompatibilityKernel& kernel) : kernel_(kernel) { }
         bool empty() const { return receives_.empty(); }
         std::size_t size() const { return receives_.size(); }
-        bool contains(std::size_t slot) const { return receives_.contains(slot); }
+        const PendingMachReceive* lookup(std::size_t slot) const
+        {
+            if (slot < slots_.size())
+                return slots_[slot];
+            const auto it = receives_.find(slot);
+            return it == receives_.end() ? nullptr : &it->second;
+        }
+        bool contains(std::size_t slot) const { return lookup(slot) != nullptr; }
         auto begin() const { return receives_.begin(); }
         auto end() const { return receives_.end(); }
         auto end() { return receives_.end(); }
@@ -1871,6 +1928,7 @@ private:
         void erase(std::size_t slot) { erase(receives_.find(slot)); }
         void clear()
         {
+            slots_.fill(nullptr);
             by_object_.clear();
             receives_.clear();
             kernel_.note_timer_deadline_transition(false);
@@ -1881,7 +1939,7 @@ private:
         {
             for (auto it = by_object_.lower_bound({ object, 0 });
                 it != by_object_.end() && it->first == object; ++it)
-                visit_receive(receives_.at(it->second));
+                visit_receive(*lookup(it->second));
         }
     } pending_mach_receives_ { *this };
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
@@ -2044,6 +2102,11 @@ private:
     xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_dependency_mask_;
     std::vector<std::size_t> pending_event_mach_candidates_;
     std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
+    struct {
+        std::uint64_t topology { };
+        std::uint64_t receivers { };
+        bool present { };
+    } parked_hid_receiver_;
     bool pending_event_mach_snapshot_valid_ { };
     // Parked waits only. Publication also includes workqueue and file interests.
     std::uint8_t snapshot_io_interest_ { };

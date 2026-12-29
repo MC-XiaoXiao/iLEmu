@@ -259,8 +259,10 @@ std::optional<Arm64DarwinKernel::SocketReady>
 Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) const
 {
     if (socket.system_events) {
+        if (!read)
+            return std::nullopt;
         const std::lock_guard lock { shared_state_->socket_mutex };
-        const auto* event = read ? next_kernel_event(*shared_state_, *socket.system_events) : nullptr;
+        const auto* event = next_kernel_event(*shared_state_, *socket.system_events);
         if (!event)
             return std::nullopt;
         return SocketReady { static_cast<std::int64_t>(event->bytes.size()), false,
@@ -279,7 +281,7 @@ Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) c
     }
     if (socket.local_endpoint) {
         const auto& endpoint = *socket.local_endpoint;
-        std::lock_guard lock { shared_state_->socket_mutex };
+        // Write readiness inspects only immutable metadata and atomic flags.
         if (socket.pipe) {
             const bool readable = (socket.status & darwin::open_flag::access_mode) ==
                                   darwin::open_flag::read_only;
@@ -290,6 +292,7 @@ Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) c
         }
         if (!read)
             return SocketReady { };
+        std::lock_guard lock { shared_state_->socket_mutex };
         if (socket.type == socket_abi::datagram) {
             if (!socket.local_datagrams.empty())
                 return SocketReady { static_cast<std::int64_t>(

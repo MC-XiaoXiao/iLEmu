@@ -94,7 +94,7 @@ public:
     // Direct native execution honors Guest priority across processors and
     // reserves a bounded FIFO grant even while semantic hints stay active.
     [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
-        const XnuScheduler& scheduler, GuestDispatchObservation observation);
+        const XnuScheduler& scheduler, const GuestDispatchObservation& observation);
     // A decision alone is not service. Only real Guest progress by the XNU
     // queue head releases the next host-preference turn on that processor.
     void observe_execution(std::size_t processor, XnuThreadId thread,

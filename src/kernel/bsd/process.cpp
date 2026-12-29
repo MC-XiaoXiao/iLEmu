@@ -145,6 +145,7 @@ void CompatibilityKernel::release_process_descriptors()
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
+    reset_workqueue_entry();
     ++host_poll_descriptor_generation_;
 }
 
@@ -459,7 +460,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 }
                 requested[index] = *value;
             }
-            action = requested;
+            set_signal_action(signal, requested);
             discard_ignored_signal(signal);
         }
         bsd_success(cpu, 0);

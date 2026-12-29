@@ -73,6 +73,7 @@ public:
         before_deadlines_ = ready_;
         if (full) {
             armed_.fill(0);
+            subscribed_.fill(0);
             earliest_ = {};
             graphics_.fill(0);
             mach_.fill(0);
@@ -144,6 +145,18 @@ public:
     {
         if (slot >= DirtySet::capacity)
             return;
+        set(rearm_, slot, publication.retry.has_value());
+        if (publication.retry) {
+            reason_[slot] = *publication.retry;
+            // Explicit retries invalidate the gate and publish a dirty bit
+            // before returning. Keep the old interest projection until that
+            // visit instead of subscribing to All and immediately undoing it.
+            // A displaced slot still takes the normal reindex path.
+            if (gate.slot() == slot && !gate.guest_deadline()) {
+                set(armed_, slot, false);
+                return;
+            }
+        }
         auto& deadline = deadlines_[slot];
         deadline = { gate.guest_deadline(), EventPollGate::host_ns(gate.host_deadline()) };
         const bool armed = deadline.guest && (deadline.guest != EventPollGate::never ||
@@ -151,17 +164,20 @@ public:
         set(armed_, slot, armed);
         if (armed)
             earliest_.include(deadline);
-        set(rearm_, slot, publication.retry.has_value());
-        if (publication.retry)
-            reason_[slot] = *publication.retry;
-        set(graphics_, slot, gate.interested(EventPollGate::Graphics));
-        set(mach_, slot, gate.interested(EventPollGate::Mach));
-        set(io_, slot, gate.interested(EventPollGate::Io));
-        set(hid_, slot, gate.interested(EventPollGate::Hid));
-        set(file_, slot, gate.interested(EventPollGate::File));
-        set(vnode_, slot, gate.interested(EventPollGate::Vnode));
-        set(process_, slot, gate.interested(EventPollGate::Process));
-        set(fsevents_, slot, gate.interested(EventPollGate::Fsevents));
+        // Most idle tasks publish an empty mask repeatedly. An invalidate
+        // after this sample always carries its own producer notification.
+        const bool subscribed = gate.interested(EventPollGate::All);
+        if (!subscribed && !(subscribed_[slot / 64] & (std::uint64_t { 1 } << (slot % 64))))
+            return;
+        set(subscribed_, slot, subscribed);
+        set(graphics_, slot, subscribed && gate.interested(EventPollGate::Graphics));
+        set(mach_, slot, subscribed && gate.interested(EventPollGate::Mach));
+        set(io_, slot, subscribed && gate.interested(EventPollGate::Io));
+        set(hid_, slot, subscribed && gate.interested(EventPollGate::Hid));
+        set(file_, slot, subscribed && gate.interested(EventPollGate::File));
+        set(vnode_, slot, subscribed && gate.interested(EventPollGate::Vnode));
+        set(process_, slot, subscribed && gate.interested(EventPollGate::Process));
+        set(fsevents_, slot, subscribed && gate.interested(EventPollGate::Fsevents));
     }
 
 private:
@@ -178,7 +194,7 @@ private:
     std::array<Deadline, DirtySet::capacity> deadlines_;
     Mask ready_ { }, armed_ { }, io_ { }, hid_ { }, file_ { };
     Mask vnode_ { }, process_ { }, fsevents_ { }, graphics_ { }, mach_ { };
-    Mask dirty_ { }, before_deadlines_ { }, rearm_ { };
+    Mask dirty_ { }, before_deadlines_ { }, rearm_ { }, subscribed_ { };
     std::array<EventDelivery, DirtySet::capacity> reason_ { };
     std::size_t word_ { };
 };

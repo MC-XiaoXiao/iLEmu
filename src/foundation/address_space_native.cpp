@@ -186,7 +186,7 @@ public:
         }
 
         if (memory_.range_needs_file_fault_locked(address, 1) &&
-            !memory_.fault_file_pages(address, 1)) {
+            !memory_.fault_file_pages_locked(address, 1)) {
             fault_ = MemoryFault { address, 1, permission, "file page fault failed" };
             result.fault = execution_fault(address, permission, 5U);
             return result;
@@ -230,10 +230,10 @@ public:
         if (!size || (base | size) % page_size != 0 || end > UINT32_MAX ||
             (permissions & unsigned(execution::NativeAccess::Write)))
             return false;
-        auto it = memory_.file_mappings_.upper_bound(base);
-        if (it == memory_.file_mappings_.begin())
+        const auto it = memory_.file_mapping_at_or_after_locked(base);
+        if (it == memory_.file_mappings_.end() || it->first > base)
             return false;
-        const auto& [start, file] = *--it;
+        const auto& [start, file] = *it;
         if (end > file.end || file.mode != PageMappingMode::CopyOnWrite || file.needs_copy ||
             file.transform || !file.backing || file.backing->immutable_snapshot)
             return false;
@@ -350,10 +350,10 @@ public:
             if (found != overrides.end())
                 max_va = std::min(max_va, found->first);
         }
-        auto mapping = memory_.file_mappings_.upper_bound(base);
-        if (mapping == memory_.file_mappings_.begin())
+        const auto mapping = memory_.file_mapping_at_or_after_locked(base);
+        if (mapping == memory_.file_mappings_.end() || mapping->first > base)
             return {};
-        const auto& [start, file] = *--mapping;
+        const auto& [start, file] = *mapping;
         if (base >= file.end || file.mode != PageMappingMode::CopyOnWrite ||
             file.needs_copy || !file.backing || file.backing->immutable_snapshot)
             return {};
@@ -421,9 +421,9 @@ public:
                 return false;
             const auto offset = file.file_offset + (va - start);
             const auto* bytes = page.backing->bytes().data();
-            return transformed.bytes
-                ? std::memcmp(bytes, data + (offset - transformed.offset), page_size) == 0
-                : bytes == data + offset;
+            const auto* expected = data + (transformed.bytes ? offset - transformed.offset : offset);
+            return bytes == expected ||
+                (transformed.bytes && std::memcmp(bytes, expected, page_size) == 0);
         };
         memory_.all_resident_pages_locked(first, end, [&](std::uint32_t va, const Page& page) {
             if (matches(va, page))
@@ -544,10 +544,11 @@ public:
             }
             // Private anonymous bytes are already exclusive under NativeAdmission.
             // Writable aliases and live file sources still need the physical lock.
-            const bool private_bytes = !shares_writes && !page->file_cached &&
+            const bool immutable = backing.has_immutable_bytes();
+            const bool private_bytes = !immutable && !shares_writes && !page->file_cached &&
                 !page->copy_on_write_possible && !backing.file_backed() &&
                 !backing.shared_write_tracking_enabled();
-            if (backing.has_immutable_bytes()) {
+            if (immutable) {
                 if (speculative && !cache_hit)
                     return;
             } else if (!lock && !private_bytes) {
@@ -557,7 +558,7 @@ public:
             }
             // Sample reflected writes before copying the page.
             const bool track = shares_writes ? can_track_external_writes(backing)
-                                             : mutable_file_source(backing);
+                                             : (!private_bytes && mutable_file_source(backing));
             auto token = track ? backing.pin_shared_write_generation() : nullptr;
             const auto generation = token ? token->load(std::memory_order_acquire) : 0;
             if (fresh_zero) {
@@ -582,7 +583,8 @@ public:
             result.storage = backing.storage_identity();
             result.write_generation = page->write_generation;
             result.shared_write_generation = backing.shared_write_generation();
-            result.private_write_safe = private_write_safe(*page, permissions);
+            constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
+            result.private_write_safe = private_bytes && permissions == rw;
             result.private_read_safe = (permissions & unsigned(MemoryPermission::Write))
                 ? result.private_write_safe : private_read_safe(*page, base, permissions);
             if (shares_writes)
@@ -597,7 +599,7 @@ public:
             // forces every writer to detach before mutation. Never pin a
             // descriptor-reflected or shared writable backing.
             else if (!shares_writes && !(permissions & unsigned(MemoryPermission::Write)) &&
-                (backing.has_immutable_bytes() ||
+                (immutable ||
                     (page->file_cached && !backing.file_backed() &&
                      !backing.shared_write_tracking_enabled())))
                 result.immutable_image = { page->backing, backing.bytes().data() };
@@ -650,10 +652,10 @@ public:
         const bool executable = permissions == unsigned(rx);
         if (!executable && permissions != unsigned(MemoryPermission::Read))
             return {};
-        auto it = memory_.file_mappings_.upper_bound(first);
-        if (it == memory_.file_mappings_.begin())
+        const auto it = memory_.file_mapping_at_or_after_locked(first);
+        if (it == memory_.file_mappings_.end() || it->first > first)
             return {};
-        const auto& [start, file] = *--it;
+        const auto& [start, file] = *it;
         const auto* mapping = &file;
         if (mapping->mode != PageMappingMode::CopyOnWrite || mapping->needs_copy || base >= mapping->end)
             return {};
@@ -716,13 +718,18 @@ public:
         const auto& backing = *page->backing;
         const auto storage = backing.storage_identity();
         const auto shares_writes = has_writable_aliases(*page);
-        return storage == snapshot.storage &&
-               (shares_writes ? storage : 0) == snapshot.shared_storage &&
-               (!shares_writes || backing.shared_write_tracking_enabled()) &&
-               page->write_generation == snapshot.write_generation &&
-               backing.shared_write_generation() == snapshot.shared_write_generation &&
-               private_write_safe(*page, snapshot.permissions) == snapshot.private_write_safe &&
-               private_read_safe(*page, base, snapshot.permissions) == snapshot.private_read_safe;
+        if (storage != snapshot.storage || (shares_writes ? storage : 0) != snapshot.shared_storage ||
+            (shares_writes && !backing.shared_write_tracking_enabled()) ||
+            page->write_generation != snapshot.write_generation ||
+            backing.shared_write_generation() != snapshot.shared_write_generation)
+            return false;
+        // Mirror creation uses the same safety decision for both directions
+        // on writable pages. Avoid a second traversal of the backing flags.
+        if (snapshot.permissions & unsigned(MemoryPermission::Write))
+            return snapshot.private_read_safe == snapshot.private_write_safe &&
+                private_write_safe(*page, snapshot.permissions) == snapshot.private_write_safe;
+        return !snapshot.private_write_safe &&
+            private_read_safe(*page, base, snapshot.permissions) == snapshot.private_read_safe;
     }
 
     std::optional<std::uint64_t> descriptor_write_generation() const noexcept override

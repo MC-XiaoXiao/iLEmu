@@ -172,7 +172,8 @@ public:
     void admit_async(XnuScheduler& scheduler, std::optional<XnuThreadId>& handoff,
         GuestDispatchPolicy& policy, const GuestDispatchObservation& observation,
         const RuntimeIndex& index, std::vector<XnuScheduledSlice>& batch,
-        std::size_t free_lanes, Eligible eligible, Score score, Busy&& busy = {})
+        std::size_t free_lanes, Eligible eligible, Score score, Busy&& busy = {},
+        std::span<Runtime*> owners = {})
     {
         const auto prefix = batch.size();
         if (prefix >= max_host_lanes || (prefix && !free_lanes))
@@ -180,6 +181,13 @@ public:
         dispatch_.clear();
         if (!scheduler.runnable_count())
             return;
+        // Native VMs may share a processor. Return owners in batch order
+        // so the session can prepare each reservation without another lookup.
+        std::array<Runtime*, max_host_lanes> scratch;
+        auto selected = owners.empty() ? std::span<Runtime*> { scratch } : owners;
+        const auto capacity = std::max<std::size_t>(1, prefix) + std::min(free_lanes, max_host_lanes);
+        if (selected.size() < std::min(max_host_lanes, capacity))
+            throw std::logic_error { "native reservation storage too small" };
         auto preferred = handoff;
         if (!preferred || !scheduler.is_runnable(*preferred)) {
             handoff.reset();
@@ -212,36 +220,43 @@ public:
                 state.pid = pid;
                 state.previous = head;
                 head = async_vms_.size();
-                const auto* vm = index.find(pid);
-                if (!vm || vm->kernel->process().exited || !eligible(*vm))
+                auto* vm = index.find(pid);
+                if (!vm || vm->kernel->process().exited)
                     return head - 1;
-                state.runtime = vm;
-                state.rank = score(*vm);
                 state.shareable = !vm->pending_exec && !vm->event_delivery_pending;
                 if constexpr (std::is_invocable_v<Busy&, const Runtime&, std::size_t>) {
                     // Retain the per-processor predicate interface for callers
                     // without a precomputed mask, including an empty function.
-                    if constexpr (requires { static_cast<bool>(busy); })
-                        if (!busy)
-                            return head - 1;
-                    for (std::size_t i = 0; i < processors; ++i)
-                        if (busy(*vm, i))
-                            state.occupied |= std::uint64_t { 1 } << i;
+                    const auto has_predicate = [&] {
+                        if constexpr (requires { static_cast<bool>(busy); })
+                            return static_cast<bool>(busy);
+                        return true;
+                    };
+                    if (has_predicate())
+                        for (std::size_t i = 0; i < processors; ++i)
+                            if (busy(*vm, i))
+                                state.occupied |= std::uint64_t { 1 } << i;
                 } else if constexpr (!std::is_same_v<std::remove_cvref_t<Busy>, std::nullptr_t>) {
                     state.occupied = busy(*vm) & all_processors;
                 }
+                // A full or non-shareable active VM cannot supply a leader
+                // or a sibling. Avoid walking live lanes and task policy for it.
+                if (state.occupied == all_processors || (state.occupied && !state.shareable) ||
+                    !eligible(*vm))
+                    return head - 1;
+                state.runtime = vm;
+                state.rank = score(*vm);
                 return head - 1;
             };
             // A caller may already own reservations. Account for that prefix
             // once, before the candidate walk and any changes to the batch.
-            std::array<const AddressSpace*, max_host_lanes> selected;
             std::size_t count = 0;
             for (const auto& slice : batch) {
-                const auto* vm = index.find(slice.thread.process);
+                auto* vm = index.find(slice.thread.process);
                 if (!vm || slice.processor >= processors ||
                     slice.thread.thread >= vm->native_compute_credits.size())
                     return;
-                selected[count++] = vm->memory.get();
+                selected[count++] = vm;
                 auto& state = async_vms_[vm_index(slice.thread.process)];
                 state.occupied |= std::uint64_t { 1 } << slice.processor;
                 if (vm->native_compute_credits[slice.thread.thread] < required)
@@ -282,9 +297,11 @@ public:
                 auto& candidates = fill_siblings ? siblings_ : independent_;
                 // Heapify once, then consume just the winning prefix plus any
                 // conflicts. The queues themselves stay untouched until reserve.
-                std::make_heap(candidates.begin(), candidates.end(), worse);
+                if (candidates.size() > 1)
+                    std::make_heap(candidates.begin(), candidates.end(), worse);
                 while (!candidates.empty()) {
-                    std::pop_heap(candidates.begin(), candidates.end(), worse);
+                    if (candidates.size() > 1)
+                        std::pop_heap(candidates.begin(), candidates.end(), worse);
                     const auto candidate = candidates.back();
                     candidates.pop_back();
                     auto& state = async_vms_[candidate.vm];
@@ -295,10 +312,11 @@ public:
                     if (!available || (candidate.bound &&
                             !(available & (std::uint64_t { 1 } << *candidate.bound))))
                         continue;
-                    const auto* vm = state.runtime;
+                    auto* vm = state.runtime;
                     const auto* memory = vm->memory.get();
-                    if (std::ranges::any_of(std::span(selected).first(count), [&](const auto* other) {
-                            return memory == other ? !fill_siblings : memory->native_shared_conflicts_with(*other);
+                    if (std::ranges::any_of(selected.first(count), [&](const auto* other) {
+                            return memory == other->memory.get() ? !fill_siblings
+                                : memory->native_shared_conflicts_with(*other->memory);
                         }))
                         continue;
                     // Preserve round-robin placement, wrapping only if no free
@@ -314,16 +332,16 @@ public:
                     state.shareable &= vm->native_compute_credits[thread.thread] >= required;
                     if (thread == handoff)
                         handoff.reset();
-                    selected[count++] = memory;
+                    selected[count++] = vm;
                     if (fill_siblings) {
                         // dispatch_ contains only this call's new reservations.
                         for (std::size_t i = prefix; i < count; ++i)
-                            if (selected[i] == memory)
+                            if (selected[i]->memory.get() == memory)
                                 dispatch_[i - prefix].same_vm = true;
                     }
                     if (count == 1 && !vm->pending_exec)
                         ++free_lanes; // The control owner carries the first reservation.
-                    if (count - prefix >= free_lanes || count >= selected.size() || queue_limit == SIZE_MAX)
+                    if (count - prefix >= free_lanes || count >= max_host_lanes || queue_limit == SIZE_MAX)
                         return;
                 }
             }
@@ -694,7 +712,7 @@ private:
     struct AsyncVm {
         std::uint32_t pid {};
         unsigned rank {};
-        const Runtime* runtime {};
+        Runtime* runtime {};
         std::size_t previous {};
         std::size_t leader { SIZE_MAX };
         std::uint64_t occupied {};
@@ -724,7 +742,7 @@ private:
         // Reserve distinct slots until the complete batch is known.
         dispatch.slot = thread.thread;
         dispatch.background = background;
-        next_processor_ = (processor + 1U) % processor_threads_.size();
+        next_processor_ = processor + 1U == processor_threads_.size() ? 0 : processor + 1U;
         batch.push_back(*scheduled);
         return true;
     }

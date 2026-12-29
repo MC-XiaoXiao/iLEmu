@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -269,7 +270,7 @@ public:
             std::size_t size) const noexcept;
     };
     [[nodiscard]] std::optional<ImmutableExecutablePage>
-    pin_immutable_executable_page(std::uint32_t address) const;
+    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
     // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
@@ -755,7 +756,7 @@ private:
         // Retain the original object/cache when VM_PROT_COPY shadows a file.
         bool needs_copy { };
         std::shared_ptr<const FilePageTransform> transform { };
-        FileReadAhead read_ahead { };
+        mutable FileReadAhead read_ahead { };
     };
     std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
     std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
@@ -897,6 +898,19 @@ private:
         }
         return true;
     }
+    using FileMappingMap = std::map<std::uint32_t, FileMapping>;
+    [[nodiscard]] FileMappingMap::const_iterator file_mapping_at_or_after_locked(
+        std::uint32_t address) const
+    {
+        const auto hint = file_mapping_hint_;
+        if (hint != file_mappings_.end() && hint->first <= address && address < hint->second.end)
+            return hint;
+        auto entry = file_mappings_.upper_bound(address);
+        if (entry != file_mappings_.begin() && address < std::prev(entry)->second.end)
+            --entry;
+        file_mapping_hint_ = entry;
+        return entry;
+    }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
     [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
@@ -904,6 +918,9 @@ private:
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool fault_file_pages(
         std::uint32_t address, std::size_t size);
+    // Caller has validated the range and drained conflicting leases.
+    [[nodiscard]] bool fault_file_pages_locked(std::uint32_t address, std::size_t size);
+    [[nodiscard]] bool install_file_pages_locked(std::uint32_t address, std::size_t size);
     void unmap_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     std::shared_ptr<FileWritebackRequest> flush_shared_file_pages_locked(
         std::uint32_t address, std::uint64_t end, bool synchronous = false);
@@ -966,7 +983,7 @@ private:
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
     void clear_exclusive_write_backings_locked() noexcept;
-    void guard_exclusive_jit_page_locked(std::uint32_t address);
+    void guard_exclusive_jit_page_locked(std::uint32_t address, bool remove_shared_entry);
     void release_exclusive_write_tracking_locked(
         std::uint32_t address, std::size_t size);
     void mark_shared_backing_written_locked(
@@ -1051,7 +1068,10 @@ private:
         std::uint32_t page_index;
     };
     std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
-    std::map<std::uint32_t, FileMapping> file_mappings_;
+    FileMappingMap file_mappings_;
+    // Metadata transactions serialize the hint. Insertions and protection
+    // splits preserve node addresses and we always check the live end.
+    mutable FileMappingMap::const_iterator file_mapping_hint_ { file_mappings_.end() };
     // Sparse two-level lookup for resident pages. Tree ownership preserves
     // efficient range unmap while CPU callbacks avoid a tree search.
     std::array<std::shared_ptr<PageLookupChunk>, page_lookup_chunk_count>

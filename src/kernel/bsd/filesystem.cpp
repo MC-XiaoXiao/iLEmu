@@ -113,6 +113,17 @@ namespace {
     constexpr std::uint32_t wifi_event_device_minor = 2;
     constexpr std::uint32_t fsevents_device_minor = 48;
 
+    std::optional<std::string_view> simple_device_kind(std::string_view path)
+    {
+        if (bsd::null_device::is_path(path))
+            return bsd::null_device::descriptor_kind;
+        if (path == "/dev/console")
+            return "console";
+        if (path == "/dev/random" || path == "/dev/urandom" || path == "/dev/srandom")
+            return "random";
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::optional<std::uint32_t> virtual_character_device_minor(
         std::string_view descriptor_kind)
     {
@@ -428,15 +439,53 @@ void CompatibilityKernel::dispatch_bsd_readlink(Cpu& cpu, const std::string& pat
     bsd_success(cpu, static_cast<std::uint32_t>(count));
 }
 
+void CompatibilityKernel::open_simple_device(Cpu& cpu, std::string_view kind, std::uint32_t flags)
+{
+    const auto fd = allocate_file_descriptor();
+    if (!fd) {
+        bsd_error(cpu, darwin::error::too_many_open_files);
+        return;
+    }
+    const DarwinFileFlags file_flags { shared_state_->darwin_version };
+    virtual_descriptors_.emplace(*fd, kind);
+    file_status_flags_[*fd] = file_flags.status(flags, true);
+    descriptor_flags_[*fd] = file_flags.descriptor(flags);
+    bsd_success(cpu, *fd);
+}
+
 bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
 {
     // Shared publication can finish before this task updates its descriptor paths.
     if (!file_rename_effects_.empty())
         return false;
     const auto& r = cpu.registers();
+    const auto busy = [&] {
+        return shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
+            shared_state_->filesystem_renames_pending.load(std::memory_order_acquire);
+    };
+    // Reject ordinary opens before contending on the shared filesystem.
+    // Every simple device path fits in this bounded resident snapshot.
+    if (number == darwin::syscall::open) {
+        if (rootfs_.empty() ||
+            (r[1] & darwin::open_flag::access_mode) == darwin::open_flag::access_mode)
+            return false;
+        const auto device_path = memory_.read_resident_c_string(r[0], 32U);
+        if (!device_path)
+            return false;
+        const auto device_kind = simple_device_kind(*device_path);
+        if (!device_kind)
+            return false;
+        const std::lock_guard lock { shared_state_->filesystem_mutex };
+        if (busy())
+            return false;
+        if (output_.enabled("[vfs]"))
+            output_.write("[vfs] open " + *device_path + "\n");
+        ++host_poll_descriptor_generation_;
+        open_simple_device(cpu, *device_kind, r[1]);
+        return true;
+    }
     const std::lock_guard lock { shared_state_->filesystem_mutex };
-    if (shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
-        shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
+    if (busy())
         return false;
     if (number == 158U || number == 346U) { // fstatfs / fstatfs64
         // mutex_ pins this open description. Only use an already resolved
@@ -540,22 +589,28 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
     }
 
     if (number == 33) {
-        if (r[1] & 2U) // The writable path uses the process overlay.
+        // A single non-faulting input snapshot also admits path literals
+        // stored in resident images. The lane never writes through this pointer.
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path)
             return false;
-        const auto access_path = memory_.read_resident_c_string(r[0]);
-        if (!access_path || !memory_.private_anonymous_range(
-                r[0], static_cast<std::uint32_t>(access_path->size() + 1U)) ||
-            access_path->starts_with("/dev/") ||
-            *access_path == CompassDevice::path ||
-            bsd::baseband_device::is_path(*access_path) ||
-            bsd::baseband_device::is_mux_channel_path(*access_path))
+        const auto device = simple_device_kind(*path);
+        if (!device && (path->starts_with("/dev/") || *path == CompassDevice::path ||
+                bsd::baseband_device::is_path(*path) || bsd::baseband_device::is_mux_channel_path(*path)))
             return false;
-        output_.write("[vfs] access " + *access_path + "\n");
+        if (output_.enabled("[vfs]"))
+            output_.write("[vfs] access " + *path + "\n");
+        if (device) {
+            bsd_success(cpu, 0);
+            return true;
+        }
+        // W_OK selects the ordinary path, without the preferences fallback.
+        const auto host = (r[1] & 2U) ? resolve_guest_path(cpu, *path) : resolve_read_path(cpu, *path, true);
         std::error_code error;
-        if (std::filesystem::exists(resolve_read_path(cpu, *access_path, true), error))
+        if (std::filesystem::exists(host, error))
             bsd_success(cpu, 0);
         else
-            bsd_error(cpu, 2);
+            bsd_error(cpu, darwin::error::no_entry);
         return true;
     }
 
@@ -1110,10 +1165,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_success(cpu, *fd);
             return;
         }
-        if (*path == "/dev/random" || *path == "/dev/urandom" ||
-            *path == "/dev/srandom" || *path == "/dev/console" ||
-            bsd::null_device::is_path(*path) ||
-            (bsd::baseband_device::is_path(*path) &&
+        if (const auto kind = simple_device_kind(*path)) {
+            open_simple_device(cpu, *kind, flags);
+            return;
+        }
+        if ((bsd::baseband_device::is_path(*path) &&
                 shared_state_->baseband_device_state.available()) ||
             bsd::offline_serial_device::is_path(*path) ||
             *path == bsd::offline_serial_device::reset_path ||
@@ -1124,19 +1180,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            const auto kind = *path == "/dev/console"
-                                  ? std::string_view { "console" }
-                              : *path == CompassDevice::path
+            const auto kind = *path == CompassDevice::path
                                   ? CompassDevice::descriptor_kind
-                              : bsd::null_device::is_path(*path)
-                                  ? bsd::null_device::descriptor_kind
                               : bsd::baseband_device::is_path(*path)
                                   ? bsd::baseband_device::descriptor_kind
                               : bsd::offline_serial_device::is_path(*path)
                                   ? bsd::offline_serial_device::descriptor_kind
-                              : *path == bsd::offline_serial_device::reset_path
-                                  ? bsd::offline_serial_device::reset_descriptor_kind
-                                  : std::string_view { "random" };
+                                  : bsd::offline_serial_device::reset_descriptor_kind;
             virtual_descriptors_.emplace(*fd, kind);
             if (kind == bsd::offline_serial_device::reset_descriptor_kind)
                 bluetooth_reset_open_descriptions_[*fd] =
@@ -1372,9 +1422,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_success(cpu, 0);
             return;
         }
-        if (*path == "/dev/console" || *path == "/dev/random" ||
-            *path == "/dev/urandom" || *path == "/dev/srandom" ||
-            bsd::null_device::is_path(*path) || hfs_volumes_.find_device(*path) ||
+        if (simple_device_kind(*path) || hfs_volumes_.find_device(*path) ||
             *path == darwin::network::apple80211_driver::event_device_path ||
             darwin::packet_filter::minor_for_path(*path) ||
             (bsd::baseband_device::is_path(*path) &&

@@ -608,6 +608,12 @@ namespace {
                 return false;
             if (!outstanding_)
                 return true;
+            // An idle VM's mappings are stable until the next control
+            // operation. With no shared aliases it cannot conflict with any
+            // worker. Active siblings still need the same-VM checks below.
+            if (!vm.worker_processors && !vm.memory->native_shared_write_mask() &&
+                !vm.memory->native_shared_read_mask())
+                return true;
             for (const auto& lane : lanes_)
                 if (lane.owner && (lane.owner->memory == vm.memory
                         ? (vm.pending_exec || vm.event_delivery_pending || !lane.dispatch.same_vm)
@@ -1319,8 +1325,11 @@ void EmulatorSession::run()
     const auto poll_dirty = indexed_polling ? std::make_shared<PollDirtySet>() : nullptr;
     EventPollIndex poll_index;
     JitLanePolicy lane_policy { device_time_policy };
-    bool poll_list_changed = true;
-    // Consumed independently of poll_list_changed at either clock sync.
+    // Appending preserves the existing prefix. Erasure shifts slots and
+    // requires a synchronized full pass even if a later spawn restores size.
+    std::size_t indexed_runtime_count {};
+    bool poll_reindex = true;
+    // Consumed independently of poll registration at either clock sync.
     bool sibling_list_changed = true;
     bool jit_classes_dirty = true;
     std::vector<Runtime*> preparing_runtimes;
@@ -2854,7 +2863,7 @@ void EmulatorSession::run()
             observe_runtime_jit_memory_counted(*child);
             runtime_index.insert(*child);
             runtimes.push_back(std::move(child));
-            sibling_list_changed = poll_list_changed = true;
+            sibling_list_changed = true;
             jit_classes_dirty = true;
             if (native_a32)
                 parent_cpu.request_host_checkpoint();
@@ -4163,7 +4172,7 @@ void EmulatorSession::run()
     scheduled_batch.reserve(execution_channel_count + async_native);
     // The control owner retains these heap pointers from reservation through
     // preparation. No runtime is retired within a dispatch or refill.
-    std::vector<Runtime*> reserved_runtimes(guest_processor_count);
+    std::vector<Runtime*> reserved_runtimes(async_native ? execution_channel_count + 1 : guest_processor_count);
     // Native batches can reuse a virtual processor. Only JIT diagnostics
     // consume per-processor contexts, so native reservations never index them.
     std::vector<DiagnosticSchedulerDispatchContext> dispatch_contexts(native_a32 ? 0 : guest_processor_count);
@@ -4283,7 +4292,9 @@ void EmulatorSession::run()
                 guest_parallelism_policy.forget_process(runtime.kernel->process().pid);
                 continue;
             }
-            if (!scheduler.contains(scheduled->thread))
+            // Successful native activation above already validated the
+            // pending thread. Direct turns can mutate the scheduler in an SVC.
+            if (!(native_a32 && prepared.deferred_svc) && !scheduler.contains(scheduled->thread))
                 continue;
             if (!native_a32 && !jit_accounting.commit_entry(*scheduled, prepared.execution,
                     prepared.budget, entered_lanes))
@@ -5367,10 +5378,6 @@ void EmulatorSession::run()
                 const auto ticket = waiting
                     ? runtime->kernel->host_wait_ticket(processor) : HostCompletionTicket { };
                 const auto delivery = runtime->kernel->deliver_pending_event_outcome(waiting_cpu);
-                const auto cached = std::ranges::find_if(display_snapshots,
-                    [&](const auto& item) { return item.first == thread.process; });
-                if (cached != display_snapshots.end())
-                    display_snapshots.erase(cached);
                 if (waiting)
                     continuation.delivered(processor, ticket, delivery,
                         runtime->kernel->host_wait_ticket(processor));
@@ -5441,6 +5448,14 @@ void EmulatorSession::run()
                     }
                 }
             }
+            // No display snapshot is consumed between deliveries to this VM.
+            if (!pending_event_candidates.empty() && !display_snapshots.empty()) {
+                const auto pid = runtime->kernel->process().pid;
+                const auto cached = std::ranges::find_if(display_snapshots,
+                    [pid](const auto& item) { return item.first == pid; });
+                if (cached != display_snapshots.end())
+                    display_snapshots.erase(cached);
+            }
             if (indexed_polling) {
                 const auto outcome = pending_event_candidates.empty()
                     ? scan : runtime->kernel->finish_event_poll_delivery();
@@ -5486,17 +5501,25 @@ void EmulatorSession::run()
                 EventPollGate::host_ns(loop_host_now);
             // A generation is visible to kernel caches before its last dirty bit
             // is published. In that gap visit every task regardless of the bits.
-            const bool full_poll = !indexed_polling || poll_list_changed || receivers_changed ||
+            const bool full_poll = !indexed_polling || poll_reindex || receivers_changed ||
                 polled_runtime_count > PollDirtySet::capacity ||
                 !initial_runtime->kernel->mach_notification_complete_for(polled_mach_generation) ||
                 initial_runtime->kernel->mach_topology_changed_since(mach_since);
             if (full_poll)
                 poll_index.selections.full += polled_runtime_count;
             if (indexed_polling) {
-                if (poll_list_changed) {
-                    poll_list_changed = false;
-                    for (std::size_t slot = 0; slot < polled_runtime_count; ++slot)
+                if (poll_reindex || indexed_runtime_count != polled_runtime_count) {
+                    // reindex acquires any notification sent before the slot
+                    // existed. Force its first visit even without a producer.
+                    for (auto slot = poll_reindex ? 0U : indexed_runtime_count;
+                         slot < polled_runtime_count; ++slot) {
                         runtimes[slot]->kernel->set_event_poll_slot(slot);
+                        if (!full_poll)
+                            poll_dirty->words[slot / 64].fetch_or(
+                                std::uint64_t { 1 } << (slot % 64), std::memory_order_release);
+                    }
+                    indexed_runtime_count = polled_runtime_count;
+                    poll_reindex = false;
                 }
                 poll_index.begin(*poll_dirty, full_poll, io_changed, hid_changed, file_changed,
                     vnode_changed, process_changed, fsevents_changed, graphics_changed,
@@ -5725,7 +5748,7 @@ void EmulatorSession::run()
                     std::erase(preparing_runtimes, runtime->get());
                     runtime_reaper.retire(std::move(*runtime));
                     runtime = runtimes.erase(runtime);
-                    sibling_list_changed = poll_list_changed = true;
+                    sibling_list_changed = poll_reindex = true;
                     jit_classes_dirty = true;
                 } else {
                     const auto deadline = (*runtime)->retirement_after;
@@ -5766,7 +5789,7 @@ void EmulatorSession::run()
             if (display_urgent_process) {
                 if (auto* runtime = runtime_index.find(*display_urgent_process);
                     runtime && !runtime->kernel->process().exited) {
-                    auto display = display_snapshot(*runtime);
+                    const auto& display = display_snapshot(*runtime);
                     observe_frame(*runtime, display);
                     return display;
                 }
@@ -6315,7 +6338,7 @@ void EmulatorSession::run()
                 native_process_runtime.admit_async(scheduler, scheduler_handoff_thread,
                     guest_dispatch_policy, dispatch_observation, runtime_index, scheduled_batch,
                     lanes.available(), [&](const Runtime& vm) { return lanes.eligible(vm); }, peer_rank,
-                    [](const Runtime& vm) { return vm.worker_processors; });
+                    [](const Runtime& vm) { return vm.worker_processors; }, reserved_runtimes);
             } else {
                 const bool near_deadline = guest_processor_count > 1 &&
                     lane_deadline != JitLanePolicy::Clock::time_point::max() &&
@@ -6324,11 +6347,15 @@ void EmulatorSession::run()
                     scheduler_handoff_thread, guest_dispatch_policy, dispatch_observation,
                     runtime_index, scheduled_batch, false, !explicit_handoff, near_deadline, peer_rank);
             }
-            for (const auto& next : scheduled_batch) {
-                if (native_event_yielded_thread && *native_event_yielded_thread != next.thread)
-                    native_event_yielded_thread.reset();
-                performance_counters().record_diagnostic_input_execute(
-                    next.thread.process, next.thread.thread);
+            if (native_event_yielded_thread && !scheduled_batch.empty() &&
+                (scheduled_batch.size() > 1 || scheduled_batch.front().thread != native_event_yielded_thread))
+                native_event_yielded_thread.reset();
+            // The diagnostic's default timestamp samples the host clock.
+            auto& counters = performance_counters();
+            if (counters.display_window_active() &&
+                (counters.frame_content_diagnostics_enabled() || counters.cpu_source_diagnostics_enabled())) {
+                for (const auto& next : scheduled_batch)
+                    counters.record_diagnostic_input_execute(next.thread.process, next.thread.thread);
             }
         }
         const auto hard_serial = [&](XnuThreadId thread) {
@@ -6337,9 +6364,9 @@ void EmulatorSession::run()
                 guest_execution_policy.needs_progress_step(thread) ||
                 guest_parallelism_policy.should_serialize(thread);
         };
-        auto lane_limit = lane_policy.width(execution_channel_count, interactive_window,
-            selection_time, lane_deadline);
-        if (!lane_policy.host_mapped && display_vsync_deadline) {
+        auto lane_limit = native_a32 || async_jit ? execution_channel_count
+            : lane_policy.width(execution_channel_count, interactive_window, selection_time, lane_deadline);
+        if (!native_a32 && !async_jit && !lane_policy.host_mapped && display_vsync_deadline) {
             const auto now = initial_runtime->kernel->current_absolute_time();
             const auto reserve = interactive_window ? JitLanePolicy::interactive_reserve
                 : std::chrono::microseconds { 1000 };
@@ -6419,16 +6446,12 @@ void EmulatorSession::run()
                     if (std::ranges::find(async_jit_round.awaiting_delivery, thread) !=
                         async_jit_round.awaiting_delivery.end())
                         return false;
-                    const auto conflicts = [runtime](const Runtime* owner) {
-                        return owner && (owner->memory == runtime->memory || owner->cpus == runtime->cpus);
-                    };
-                    // Each Runtime exclusively owns its cluster and memory.
-                    // worker_processors already excludes every active VM;
-                    // only this pass's unpublished reservations remain.
-                    for (const auto& peer : scheduled_batch)
-                        if (conflicts(reserved_runtimes[peer.processor]))
-                            return false;
-                    return true;
+                    // Each VM uniquely owns its memory and cluster. A stale
+                    // position from a prior batch cannot match unless this
+                    // pass has already reserved the very same VM there.
+                    const auto pos = runtime->jit_reservation_index;
+                    return pos >= scheduled_batch.size() ||
+                        reserved_runtimes[scheduled_batch[pos].processor] != runtime;
                 };
                 const auto hint = primary && processor == preferred_processor &&
                         preferred_thread && preferred_info &&
@@ -6439,8 +6462,9 @@ void EmulatorSession::run()
                 const auto ordinary = performance_counters().cpu_source_diagnostics_enabled()
                     ? scheduler.peek_next_for_processor(processor) : std::nullopt;
                 if (auto selected = reserve_guest_slice(processor, hint, ordinary)) {
-                    scheduled_batch.push_back(*selected);
                     auto* chosen_runtime = runtime_index.find(hint->process);
+                    chosen_runtime->jit_reservation_index = scheduled_batch.size();
+                    scheduled_batch.push_back(*selected);
                     reserved_runtimes[processor] = chosen_runtime;
                     if (primary && (chosen_runtime->pending_exec ||
                             guest_execution_policy.needs_progress_step(*hint)))
@@ -6642,13 +6666,15 @@ void EmulatorSession::run()
             execution.progress_step = !native_a32 &&
                 guest_execution_policy.needs_progress_step(scheduled_value.thread);
         };
-        for (const auto& scheduled_value : scheduled_batch) {
-            if (async_batch)
-                break;
-            if (!scheduler.contains(scheduled_value.thread))
+        for (std::size_t i = 0; !async_batch && i < scheduled_batch.size(); ++i) {
+            const auto& scheduled_value = scheduled_batch[i];
+            // Native reservation and preparation are contiguous on the
+            // control owner. Commit still validates the exact execution token.
+            if (!native_a32 && !scheduler.contains(scheduled_value.thread))
                 continue;
-            auto* selected_runtime = native_a32 ? runtime_index.find(scheduled_value.thread.process)
-                                                : reserved_runtimes[scheduled_value.processor];
+            auto* selected_runtime = async_native ? reserved_runtimes[i]
+                : native_a32 ? runtime_index.find(scheduled_value.thread.process)
+                             : reserved_runtimes[scheduled_value.processor];
             if (selected_runtime == nullptr ||
                 scheduled_value.thread.thread >=
                     selected_runtime->cpus->size()) {
@@ -7277,7 +7303,8 @@ void EmulatorSession::run()
                         return word.load(std::memory_order_acquire) != 0;
                     }))
                     return;
-                if (poll_list_changed || runtimes.size() > PollDirtySet::capacity) {
+                if (poll_reindex || indexed_runtime_count != runtimes.size() ||
+                    runtimes.size() > PollDirtySet::capacity) {
                     async_jit_round.request_drain();
                     return;
                 }
@@ -8554,10 +8581,8 @@ void EmulatorSession::run()
     for (auto& runtime : runtimes) {
         account_runtime_jit_memory(*runtime, true);
         runtime_index.erase(*runtime);
-        runtime_reaper.retire(std::move(runtime));
     }
-    runtimes.clear();
-    runtime_reaper.finish();
+    runtime_reaper.finish(std::move(runtimes));
     if (report_performance) {
         const auto& reclamation = runtime_reaper.statistics();
         output.line("[perf-reclamation] runtimes=" +

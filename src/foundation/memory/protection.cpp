@@ -54,9 +54,11 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
         cursor = region_end;
     }
     refresh_jit_page_range_locked(first, end);
+    // VM_PROT_COPY can shadow an entire RX mapping without changing permissions.
+    if (result.executable_permissions_changed || copy)
+        bump_executable_content_generation_locked();
     if (result.executable_permissions_changed) {
         stamp_instruction_pages_locked(first, end);
-        bump_executable_content_generation_locked();
         bump_executable_code_generation_locked();
     }
     return { .succeeded = true,
@@ -135,12 +137,16 @@ void AddressSpace::split_shared_files_locked(std::uint32_t address, std::uint64_
         if (!all && (entry->second.mode == PageMappingMode::CopyOnWrite || entry->second.needs_copy))
             return;
         auto right = entry->second;
-        if (right.mode != PageMappingMode::CopyOnWrite)
-            adjust_shared_locked(shared_bucket(right.backing.get()), 1,
-                !right.needs_copy && writable_page_locked(entry->first));
         right.file_offset += point - entry->first;
-        entry->second.end = point;
         file_mappings_.emplace(static_cast<std::uint32_t>(point), std::move(right));
+        file_mapping_hint_ = file_mappings_.end();
+        entry->second.end = point;
+        // The left interval's end participates in the cached layout identity,
+        // even when only the right interval is being protected.
+        bump_executable_content_generation_locked();
+        if (entry->second.mode != PageMappingMode::CopyOnWrite)
+            adjust_shared_locked(shared_bucket(entry->second.backing.get()), 1,
+                !entry->second.needs_copy && writable_page_locked(entry->first));
     };
     split(address);
     split(end);

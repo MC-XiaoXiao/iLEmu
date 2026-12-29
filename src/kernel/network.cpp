@@ -20,6 +20,7 @@
 #include "kernel/kernel_network.hpp"
 #include "kernel/kernel_control.hpp"
 #include "kernel/offline_serial_device.hpp"
+#include "kernel/null_device.hpp"
 #include "mach/mig_wire_abi.hpp"
 
 #include <algorithm>
@@ -1385,48 +1386,44 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
         !unix_listener_states_.empty() && socket_listening(fd), nullptr);
 }
 
+const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_read(
+    const SocketPairEndpoint& endpoint, bool defunct,
+    const KernelSharedState::UnixListener* listener) const
+{
+    auto& observation = endpoint.observed_read;
+    // Backlog and SOF_DEFUNCT have independent producers. Sample backlog
+    // and receive state under the same lock, without caching either.
+    const auto generation = listener || defunct ? 0U :
+        endpoint.description->lifetime->readiness_generation.load(std::memory_order_acquire);
+    if (generation && generation == observation.pair_generation)
+        return observation;
+    std::lock_guard lock { shared_state_->socket_mutex };
+    const auto& queue = endpoint.receive_queue();
+    const bool eof = defunct || !endpoint.local_read_open() || !endpoint.peer_write_open();
+    // Cache the pre-probe stamp. A final close can race the socket lock.
+    // The stamp invalidates both directions, but EV_CLEAR observes only
+    // this receive tail and EOF, including after a same-size drain/refill.
+    observation = { generation, queue.read_generation(eof), static_cast<std::uint32_t>(queue.bytes.size()),
+        eof || !queue.bytes.empty() || (listener && !listener->pending_endpoints.empty()) };
+    return observation;
+}
+
 bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     std::uint64_t* read_generation, bool listening, std::uint32_t* available) const
 {
-    // Pipes and connected local endpoints own their receive state. Sample
-    // the byte count and level together so EV_CLEAR cannot observe a refill
-    // between two socket locks. A local endpoint can also have a listen
-    // backlog. Queued accepts make it readable, but the pair supplies data.
     if (const auto pair = socket_pair_endpoints_.find(fd);
         pair != socket_pair_endpoints_.end() && pair->second.description) {
-        const auto& endpoint = pair->second;
-        const bool defunct = socket_defunct(fd);
-        // A send, drain, shutdown or final close advances the pair stamp.
-        // A listener's backlog and SOF_DEFUNCT have independent sources.
-        const auto& description = *endpoint.description;
-        const auto generation = description.lifetime->readiness_generation.load(std::memory_order_acquire);
-        if (!listening && !defunct && generation &&
-            description.empty_read_generation.load(std::memory_order_acquire) == generation) {
-            if (available)
-                *available = 0;
-            return false;
-        }
-        std::lock_guard lock { shared_state_->socket_mutex };
-        const auto& queue = endpoint.receive_queue();
-        const auto bytes = queue.bytes.size();
-        const bool eof = defunct || !endpoint.local_read_open() || !endpoint.peer_write_open();
-        // The pair stamp invalidates cached misses in either direction. Only
-        // arrivals and EOF on this receive queue generate EV_CLEAR edges.
+        const auto listener = listening ? unix_listener_states_.find(fd) : unix_listener_states_.end();
+        const auto& observation = observe_pair_read(pair->second, socket_defunct(fd),
+            listener == unix_listener_states_.end() ? nullptr : listener->second.get());
         if (read_generation)
-            *read_generation = queue.read_generation(eof);
+            *read_generation = observation.receive_generation;
         if (available)
-            *available = static_cast<std::uint32_t>(bytes);
-        if (eof || bytes)
-            return true;
-        if (!listening) {
-            // Store the pre-probe generation. A peer can close without the
-            // socket lock between checking write_open and publishing here.
-            endpoint.description->empty_read_generation.store(generation, std::memory_order_release);
-            return false;
-        }
-        const auto listener = unix_listener_states_.find(fd);
-        return listener != unix_listener_states_.end() && !listener->second->pending_endpoints.empty();
+            *available = observation.bytes;
+        return observation.readable;
     }
+    if (file_descriptors_.contains(fd))
+        return true;
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
@@ -1440,8 +1437,9 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         return shared_state_->sensors && shared_state_->compass.pending_bytes(
             *shared_state_->sensors, shared_state_->clock.now()) != 0;
     }
-    if (file_descriptors_.contains(fd))
-        return true;
+    if (descriptor != virtual_descriptors_.end() &&
+        descriptor->second == bsd::null_device::descriptor_kind)
+        return false;
     if (!bpf_descriptors_.empty()) {
         if (bpf_descriptor_readable(fd, read_generation))
             return true;
@@ -1522,14 +1520,17 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     return kernel.collect_ready_kevents(0, queue, 0, 0) == 1U;
 }
 
-bool CompatibilityKernel::descriptor_writable(std::uint32_t fd) const
+bool CompatibilityKernel::descriptor_writable(std::uint32_t fd, const SocketPairEndpoint** pair) const
 {
     if (network_policy_descriptors_.contains(fd))
         return false;
-    if (fd == 1 || fd == 2 || file_descriptors_.contains(fd) ||
-        socket_pair_endpoints_.contains(fd)) {
+    if (const auto endpoint = socket_pair_endpoints_.find(fd); endpoint != socket_pair_endpoints_.end()) {
+        if (pair)
+            *pair = &endpoint->second;
         return true;
     }
+    if (fd == 1 || fd == 2 || file_descriptors_.contains(fd))
+        return true;
     if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
         return host->second->writable();
     }
@@ -2182,7 +2183,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         const auto descriptor = static_cast<std::uint32_t>(registration->ident);
         const bool reading = registration->filter == darwin::kqueue::filter_read;
         const bool writing = registration->filter == darwin::kqueue::filter_write;
-        const bool listening = (reading || writing) && socket_listening(descriptor);
+        const bool listening = (reading || writing) &&
+            (!listening_sockets_.empty() || !isolated_stream_sockets_.empty()) && socket_listening(descriptor);
+        const SocketPairEndpoint* write_pair = nullptr;
         if (reading && listening && socket_defunct(descriptor)) {
             // filt_soread treats listeners separately: queued connections,
             // not receive shutdown or so_error, determine read events.
@@ -2225,7 +2228,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready = descriptor_backend_readable(descriptor, &source_state.generation,
                     listening, &available);
         } else if (registration->filter == darwin::kqueue::filter_write) {
-            ready = descriptor_writable(descriptor);
+            ready = descriptor_writable(descriptor, &write_pair);
         }
         if (!ready) {
             if (registration->clear_delivered &&
@@ -2254,15 +2257,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         if (terminal_listener_pending) {
             available = *terminal_listener_pending;
-        } else if (writing) {
-            if (const auto endpoint = socket_pair_endpoints_.find(descriptor);
-                endpoint != socket_pair_endpoints_.end()) {
-                std::lock_guard socket_lock { shared_state_->socket_mutex };
-                available = static_cast<std::uint32_t>(
-                    endpoint->second.receive_queue().bytes.size());
-            }
+        } else if (write_pair) {
+            available = observe_pair_read(*write_pair).bytes;
         }
-        if (const auto host = (reading || writing) && !listening
+        if (const auto host = (reading || writing) && !listening && !write_pair && !host_sockets_.empty()
                 ? host_sockets_.find(descriptor) : host_sockets_.end();
             host != host_sockets_.end()) {
             const auto& socket = host->second;

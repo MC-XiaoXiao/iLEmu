@@ -54,6 +54,8 @@ public:
     {
         if (processor >= threads_.size())
             threads_.resize(processor + 1U);
+        if (threads_[processor].pending)
+            --pending_threads_;
         threads_[processor] = { value & ~unmaskable, std::nullopt, true, 0, next_order_++ };
     }
     void retire(std::size_t processor)
@@ -61,6 +63,8 @@ public:
         if (processor < threads_.size()) {
             if (retain_retired_)
                 retired_pending_ |= threads_[processor].pending & exec_mask;
+            if (threads_[processor].pending)
+                --pending_threads_;
             threads_[processor] = { };
         }
     }
@@ -77,6 +81,7 @@ public:
     void reset(std::size_t processor, std::uint32_t value)
     {
         threads_.clear();
+        pending_threads_ = 0;
         retired_pending_ = 0;
         next_order_ = 1;
         initialize(processor, value);
@@ -107,10 +112,7 @@ public:
     }
     [[nodiscard]] bool has_pending() const
     {
-        for (const auto& thread : threads_)
-            if (thread.pending)
-                return true;
-        return false;
+        return pending_threads_ != 0;
     }
     void suspend(std::size_t processor, std::uint32_t value)
     {
@@ -137,7 +139,10 @@ public:
     }
     [[nodiscard]] std::uint32_t ready(std::size_t processor) const
     {
-        return pending(processor) & (~mask(processor) | waiting_for(processor));
+        if (!has_pending() || processor >= threads_.size())
+            return 0;
+        const auto& thread = threads_[processor];
+        return thread.pending & (~thread.mask | thread.wait_mask);
     }
     void begin_wait(std::size_t processor, std::uint32_t signals)
     {
@@ -217,6 +222,8 @@ public:
         if (processor >= threads_.size() || !threads_[processor].active)
             return;
         auto& list = threads_[processor].pending;
+        if (!list && bit)
+            ++pending_threads_;
         if (bit & continue_mask)
             list &= ~stop_mask;
         if (bit & stop_mask)
@@ -226,17 +233,19 @@ public:
     void consume(std::size_t processor, std::uint32_t bits)
     {
         if (processor < threads_.size())
-            threads_[processor].pending &= ~bits;
+            remove_pending(threads_[processor].pending, bits);
     }
     void discard(std::uint32_t bits)
     {
         retired_pending_ &= ~bits;
         for (auto& thread : threads_)
-            thread.pending &= ~bits;
+            remove_pending(thread.pending, bits);
     }
     template <typename Visitor>
     void for_each_ready(Visitor visit)
     {
+        if (!has_pending())
+            return;
         for (std::size_t i = 0; i < threads_.size(); ++i)
             if (ready(i))
                 visit(i);
@@ -251,6 +260,7 @@ public:
         const auto value = mask(processor);
         reset(processor, value);
         threads_[processor].pending = list;
+        pending_threads_ = list ? 1U : 0U;
     }
 private:
     static constexpr std::uint32_t stop_mask =
@@ -265,6 +275,17 @@ private:
     const bool wait_consumes_owner_;
     const bool wait_reports_interrupt_;
     const ChildPolicy child_policy_;
+    // Only live pending lists can trigger a user AST. Retired lists are
+    // folded into the surviving thread once, at exec.
+    std::size_t pending_threads_ { };
+    void remove_pending(std::uint32_t& list, std::uint32_t bits)
+    {
+        if (!list)
+            return;
+        list &= ~bits;
+        if (!list)
+            --pending_threads_;
+    }
     std::uint32_t retired_pending_ { };
     std::uint64_t next_order_ { 2 };
     struct Thread {

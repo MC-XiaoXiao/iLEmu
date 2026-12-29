@@ -67,7 +67,7 @@ public:
     bool refresh_default_scanout(
         AddressSpace& memory, std::uint32_t owner_process_id = 0);
 
-    [[nodiscard]] bool default_scanout_pending() const;
+    [[nodiscard]] bool default_scanout_pending() const { return static_cast<bool>(pending_scanout_); }
     [[nodiscard]] bool default_scanout_ready() const;
     void discard_default_scanout();
 

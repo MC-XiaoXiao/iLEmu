@@ -122,8 +122,8 @@ static void prepare_exchange(void)
         request_wait_enabled = strcmp(mode, ILEMU_A32_EXCHANGE_WAIT_MODE) == 0;
 #if defined(__arm__)
         const uint32_t frequency = probe_runner_timer();
-        request_ticks = frequency / 12500U;     // 80 us
-        unconsumed_ticks = frequency / 80000U;  // 12.5 us
+        request_ticks = divide_u32_constant(frequency, 12500U);    // 80 us
+        unconsumed_ticks = divide_u32_constant(frequency, 80000U); // 12.5 us
         runner_wfe_enabled = request_ticks && (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
 #endif
     }
@@ -281,7 +281,8 @@ static void receive_next_frame(void)
     if (request_offer == NO_OFFER)
         return;
     IlemuA32FrameSlot *slot = &exchange->request;
-    (void)wait_for_request(slot, request_offer == SHARED_REPLY ? &exchange->reply : NULL, NULL);
+    (void)wait_for_request(slot,
+        request_offer == SHARED_REPLY ? &exchange->reply : NULL, NULL);
     request_offer = NO_OFFER;
     const uint32_t length = take_frame(slot);
     if (!length || length == ILEMU_A32_WAITING)

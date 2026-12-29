@@ -151,8 +151,13 @@ class MirrorPageMap {
         auto lower(unsigned i) noexcept
         {
             // Sequential demand faults and read-ahead usually append.
-            if (sparse.empty() || offset(sparse.back()) < i)
+            if (sparse.empty())
                 return sparse.end();
+            const auto last = offset(sparse.back());
+            if (i >= last)
+                return i == last ? std::prev(sparse.end()) : sparse.end();
+            if (i <= offset(sparse.front()))
+                return sparse.begin();
             return std::ranges::lower_bound(sparse, i, {}, offset);
         }
         Entry* find(unsigned i) noexcept

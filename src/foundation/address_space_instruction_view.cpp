@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/address_space.hpp"
+#include "executable_identity_cache.hpp"
 #include <bit>
 #include <cstring>
 #include <stdexcept>
@@ -52,7 +53,7 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
 }
 
 std::optional<AddressSpace::ImmutableExecutablePage>
-AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
+AddressSpace::pin_immutable_executable_page(std::uint32_t address, bool with_identity) const
 {
     const auto base = address & ~(page_size - 1U);
     auto lock = metadata_lock();
@@ -73,13 +74,22 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
     }
     if (!page->file_cached || !page->backing->has_immutable_bytes())
         return std::nullopt;
-    const auto* mapping = find_file_mapping_locked(base);
-    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite)
+    const auto entry = file_mapping_at_or_after_locked(base);
+    if (entry == file_mappings_.end() || entry->first > base ||
+        entry->second.mode != PageMappingMode::CopyOnWrite)
         return std::nullopt;
+    const auto& mapping = entry->second;
+    std::optional<ExecutableBackingIdentity> identity;
+    // The RX, resident and COW checks above are also the single-page
+    // identity checks. Resolve the optional digest in the same transaction.
+    if (with_identity && mapping.backing && !mapping.transform && !atlas_pages_.contains(base)) {
+        identity = ExecutableIdentityCache::current().get(mapping.backing->content_identity,
+            base, mapping.end, mapping.file_offset + (base - entry->first));
+    }
     // Borrowed snapshot bytes have no writable storage. Shared imports reject
     // them and private writes detach; ordinary vnode pages remain checked.
     return ImmutableExecutablePage { page->backing, {}, page->backing->bytes(),
-        base, executable_content_generation(), {} };
+        base, executable_content_generation(), std::move(identity) };
 }
 
 std::optional<AddressSpace::InstructionPageView>

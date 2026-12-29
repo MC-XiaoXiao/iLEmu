@@ -310,7 +310,6 @@ private:
     std::shared_ptr<RunExchange> exchange_;
     bool exchange_active_ = false;
     bool reply_futex_ = false;
-    bool last_reply_parked_ = false;
     bool stream_run_reply_supported_ = false;
     bool stream_push_reply_supported_ = false;
     int channel_ = -1;

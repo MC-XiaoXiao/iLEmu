@@ -678,6 +678,14 @@ private:
     std::atomic<bool> copy_on_write_shared_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };
+    // Only lazy descriptor pages start pending. The transition to ready
+    // publishes fully initialized bytes, including asynchronous page-ins.
+    mutable std::atomic<bool> file_read_pending_ {};
+    void finish_file_read_locked() const noexcept
+    {
+        file_backing_.reset();
+        file_read_pending_.store(false, std::memory_order_release);
+    }
     std::atomic<std::uint64_t> shared_write_generation_ { };
     // The observer owns only the token; it cannot make a COW backing look
     // shared. The backing owns its token for the whole publication lifetime.

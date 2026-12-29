@@ -58,14 +58,14 @@ std::optional<XnuThreadId> XnuScheduler::RunnableOrder::head(
 void XnuScheduler::ThreadRecord::refresh_rank()
 {
     if (queued) {
-        task_order->erase<&ThreadRecord::rank>(*this);
+        task->rank.erase<&ThreadRecord::rank>(*this);
         index_rank();
     }
 }
 
 void XnuScheduler::ThreadRecord::index_rank()
 {
-    task_order->insert<&ThreadRecord::rank>(*this, [](const auto& a, const auto& b) {
+    task->rank.insert<&ThreadRecord::rank>(*this, [](const auto& a, const auto& b) {
         if (a.queued_priority != b.queued_priority)
             return a.queued_priority > b.queued_priority;
         if (a.info.realtime != b.info.realtime)
@@ -259,6 +259,11 @@ std::optional<XnuThreadId> XnuScheduler::peek_next_for_processor(
 
 std::optional<XnuThreadId> XnuScheduler::peek_next_for_any_processor() const
 {
+    // With one queued record, priority, affinity and FIFO all agree.
+    if (runnable_count_ <= 1)
+        return age_order_.first ? std::optional { age_order_.first->id } : std::nullopt;
+    if (processor_set_run_queue_.count == runnable_count_)
+        return peek_highest(processor_set_run_queue_).id;
     auto best = candidate_for_queue(processor_set_run_queue_, false);
     for (const auto& queue : processor_run_queues_) {
         if (!queue.count || (best && queue.high_queue < best->priority))
@@ -288,7 +293,7 @@ void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
     record.queued = false;
     record.queued_processor.reset();
     age_order_.erase<&ThreadRecord::age>(record);
-    record.task_order->erase<&ThreadRecord::rank>(record);
+    record.task->rank.erase<&ThreadRecord::rank>(record);
     --runnable_count_;
     --run_queue.count;
     --run_queue.counts[static_cast<std::size_t>(priority)];

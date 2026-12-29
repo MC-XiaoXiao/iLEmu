@@ -132,13 +132,19 @@ public:
         work_available_.notify_one();
     }
 
-    void finish()
+    void finish(std::vector<std::unique_ptr<Runtime>> remaining = {})
     {
         if (!worker_.joinable())
             return;
         const auto started = std::chrono::steady_clock::now();
         {
             std::lock_guard lock { mutex_ };
+            // The session has joined every lane and detached these owners.
+            // Transfer its storage once, without one enqueue/wake per task.
+            statistics_.runtimes += remaining.size();
+            statistics_.peak_runtimes = std::max(statistics_.peak_runtimes,
+                runtimes_.size() + remaining.size());
+            final_runtimes_ = std::move(remaining);
             stopping_ = true;
         }
         work_available_.notify_one();
@@ -207,6 +213,11 @@ private:
                     purge_pending_ = true;
                 mapping_turn_ = true;
             } else if (stopping_) {
+                // Preserve admission order after all earlier retirements.
+                // No live queue or purge work can intervene in this batch.
+                lock.unlock();
+                for (auto& runtime : final_runtimes_)
+                    runtime.reset();
                 return;
             } else if (purge_pending_ || idle_purge_ == IdlePurge::Pending) {
                 work_available_.wait_until(lock, next_purge);
@@ -219,6 +230,7 @@ private:
     std::mutex mutex_;
     std::condition_variable work_available_;
     std::deque<std::unique_ptr<Runtime>> runtimes_;
+    std::vector<std::unique_ptr<Runtime>> final_runtimes_;
     std::deque<std::shared_ptr<AddressSpace::RetiredMappings>> mappings_;
     std::shared_ptr<Dynarmic::A32::NativeCodeSlab> retired_jit_code_;
     std::optional<std::uint64_t> retired_jit_code_bytes_;

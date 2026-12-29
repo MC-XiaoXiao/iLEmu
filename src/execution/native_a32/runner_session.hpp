@@ -499,17 +499,7 @@ public:
             const auto base = changed[first];
             // A singleton needs only an exact lookup. Ranges need the first mapped successor.
             if (first + 1 == changed.size()) {
-                const auto page = pages_.find(base);
-                if (page != pages_.end() && !memory.is_page_current(base, page->second)) {
-                    if (auto updated = memory.refresh_page(base)) {
-                        replace(memory, page, std::move(*updated));
-                    } else {
-                        runner.unmap(base);
-                        remember_clear(base, native_page_size);
-                        erase_shared_page(page);
-                        pages_.erase(page);
-                    }
-                }
+                refresh_one(memory, pages_.find(base));
             } else {
                 auto page = pages_.lower_bound(base);
                 refresh_range(memory, page, end);
@@ -1169,6 +1159,10 @@ public:
         if (exclusive_hints_.empty() && (thread.registers[15] & 0xfffU) <
                 native_page_size - GuardedExclusiveWindow::Signature::reach)
             return {};
+        // Most turns have no pending exclusive work. Consult the lease
+        // only before actually inspecting or changing a stopped mapping.
+        if (memory.has_running_peer())
+            return {};
         const auto it = std::ranges::find(exclusive_hints_, incarnation, &HintEntry::first);
         if (it == exclusive_hints_.end())
             return page_tail_exclusive_window(memory, thread);
@@ -1591,8 +1585,7 @@ private:
                     if (const auto reason = before_chunk(); reason != StopReason::None)
                         return reason;
                     for (auto base : changed) {
-                        auto page = pages_.find(base);
-                        refresh_range(memory, page, std::uint64_t { base } + native_page_size);
+                        refresh_one(memory, pages_.find(base));
                     }
                 }
                 tracked_generation_ = generation;
@@ -1627,8 +1620,7 @@ private:
                         continue;
                     }
                     const auto key = shared.key;
-                    auto page = shared.page;
-                    refresh_range(memory, page, std::uint64_t { key.base } + native_page_size, discard);
+                    refresh_one(memory, shared.page, discard);
                     if (index < shared_pages_.size() && shared_pages_[index].key == key)
                         ++index;
                 }
@@ -1671,6 +1663,27 @@ private:
             while (first != it)
                 pages_.erase(first++);
         }
+    }
+
+    // An isolated change needs neither the next populated VA nor the
+    // range packer's scratch buffers. Reuse the alias index's exact hit.
+    void refresh_one(NativeMemoryLease& memory, MirrorPageMap::iterator page, bool discard = false)
+    {
+        if (!page)
+            return;
+        const auto base = page->first;
+        if (!discard) {
+            if (memory.is_page_current(base, page->second))
+                return;
+            if (auto updated = memory.refresh_page(base)) {
+                replace(memory, page, std::move(*updated));
+                return;
+            }
+        }
+        runner.unmap(base);
+        remember_clear(base, native_page_size);
+        erase_shared_page(page);
+        pages_.erase(page);
     }
 
     void refresh_range(NativeMemoryLease& memory, MirrorPageMap::iterator& page,
@@ -2075,7 +2088,8 @@ private:
         Promotion cause = Promotion::Hot)
     {
         const bool initial = cause == Promotion::Initial;
-        auto page = pages_.find(base);
+        // Initial promotion follows a lookup that already proved a gap.
+        auto page = initial ? pages_.end() : pages_.find(base);
         if (!initial &&
             (page == pages_.end() || page->second.dirty ||
              page->second.alias || page->second.shared_storage || !page->second.private_write_safe ||
@@ -2388,13 +2402,15 @@ private:
     // Non-overlapping extents are ordered by both base and end.
     std::vector<Extent>::iterator first_preserved_after(std::uint32_t base)
     {
+        if (preserved_immutable_.empty() || base >= preserved_immutable_.back().end())
+            return preserved_immutable_.end();
+        if (base < preserved_immutable_.front().end())
+            return preserved_immutable_.begin();
         return std::ranges::upper_bound(preserved_immutable_, base, {}, &Extent::end);
     }
 
     bool unmap_preserved_for_probe(std::uint32_t base, std::uint32_t size)
     {
-        if (preserved_immutable_.empty())
-            return false;
         const auto end = std::uint64_t { base } + size;
         auto first = first_preserved_after(base);
         auto last = first;
@@ -2411,6 +2427,7 @@ private:
     // Every structural edit invalidates all cached vector addresses.
     std::array<Extent*, 4> extents_mru_ {};
     std::uint64_t gap_begin_ = 0, gap_end_ = 0;
+    std::size_t gap_next_ = 0;
     void reset_extent_cache() noexcept
     {
         extents_mru_.fill(nullptr);
@@ -2418,6 +2435,9 @@ private:
     }
     std::vector<Extent>::iterator extent_lower_bound(std::uint32_t base) noexcept
     {
+        // A demand miss has usually just located both neighbors in extent_at.
+        if (base >= gap_begin_ && base < gap_end_)
+            return extents_.begin() + static_cast<std::ptrdiff_t>(gap_next_);
         return std::ranges::lower_bound(extents_, base, {}, &Extent::base);
     }
     // Invalidation is noexcept. Overflow switches to the authoritative
@@ -2467,6 +2487,7 @@ private:
         if (it == extents_.begin() || address >= std::prev(it)->end()) {
             gap_begin_ = it == extents_.begin() ? 0 : std::prev(it)->end();
             gap_end_ = it == extents_.end() ? (UINT64_C(1) << 32) : it->base;
+            gap_next_ = static_cast<std::size_t>(it - extents_.begin());
             return nullptr;
         }
         std::move_backward(extents_mru_.begin(), extents_mru_.end() - 1, extents_mru_.end());
@@ -2534,10 +2555,15 @@ private:
         }
         Page& insert(Page&& page)
         {
-            if (auto* previous = find(page.base))
-                return *previous;
+            // Reserving dense storage can move pins but only a rehash
+            // changes the open slot for this base.
+            const auto capacity = slots_.size();
+            auto pos = capacity ? slot(page.base) : 0;
+            if (capacity && slots_[pos])
+                return pages_[slots_[pos] - 1U];
             reserve_one();
-            const auto pos = slot(page.base);
+            if (capacity != slots_.size())
+                pos = slot(page.base);
             pages_.push_back(std::move(page));
             slots_[pos] = static_cast<Index>(size());
             return pages_.back();

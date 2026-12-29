@@ -79,6 +79,8 @@ struct Carrier {
     int tid;
     int timer_id;
     uint64_t watchdog_deadline_ns;
+    uint32_t watchdog_slot;
+    uint32_t index; // Physical mailbox, independent of the leased Mach slot.
     int policy;
     uint32_t running;
     // Each pthread installs its own seccomp filter. Keep the ARM EABI
@@ -399,34 +401,69 @@ static int native_protection(uint32_t protection)
 
 static bool read_monotonic(struct Carrier *carrier, uint64_t *now);
 
+// A peer can shorten a running carrier's timer while it is stopping. The
+// VM gate (or group rendezvous) excludes the next entry until that update
+// completes. Only the carrier can publish a nonzero reusable deadline.
+static void invalidate_watchdog(struct Carrier *carrier)
+{
+    _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0), "signal-safe watchdog cache");
+    __atomic_store_n(&carrier->watchdog_deadline_ns, 0, __ATOMIC_RELAXED);
+}
+
+static void invalidate_async_watchdogs(void)
+{
+    for (unsigned i = 0; i < ILEMU_A32_MAX_ASYNC_CHANNELS; ++i)
+        if (async_carriers[i].async)
+            invalidate_watchdog(&async_carriers[i]);
+}
+
+static int arm_deadline(const struct Carrier *carrier, uint64_t deadline)
+{
+    // Use the same absolute CLOCK_MONOTONIC value for the kernel and cache.
+    // Preemption between reading the clock and arming cannot extend the RUN.
+    const struct ClockParts parts = split_nanoseconds(deadline);
+    const struct itimerspec timer = { .it_value = {
+        .tv_sec = (time_t)parts.seconds, .tv_nsec = (long)parts.nanoseconds } };
+    return syscall_error(CALL(__NR_timer_settime, carrier->timer_id, TIMER_ABSTIME, &timer));
+}
+
 static int set_timer(struct Carrier *carrier, uint32_t timeout_ms)
 {
-    // Only serial direct handoffs retain a deadline. Group peers may
-    // shorten each other's timers, so they always arm a fresh one-shot.
-    uint64_t deadline = 0;
     uint64_t now;
-    // A serial RUN without a direct handoff discards its deadline on
-    // return. Async carriers still need it to resume after a VM pause.
+    // Group peers always arm fresh one-shots. Direct handoffs keep the
+    // timer armed across the masked reply and request wait.
     if (timeout_ms && !parallel_run && (carrier->async || short_run_opcode) &&
-        read_monotonic(carrier, &now)) {
-        deadline = now + (uint64_t)timeout_ms * 1000000U;
-        if (!carrier->async && reuse_watchdog(carrier->watchdog_deadline_ns, now, deadline))
+        read_monotonic(carrier, &now) && carrier->monotonic_stamp.seconds < INT32_MAX) {
+        const uint64_t deadline = now + (uint64_t)timeout_ms * 1000000U;
+        const uint64_t armed = __atomic_load_n(&carrier->watchdog_deadline_ns, __ATOMIC_RELAXED);
+        const uint32_t slot = ilemu_a32_run_slot(carrier->request->reserved);
+        const bool reuse = carrier->watchdog_slot == slot && reuse_watchdog(armed, now, deadline);
+        carrier->watchdog_slot = slot;
+        if (carrier->async)
+            carrier->async->run_deadline_ns = reuse ? armed : deadline;
+        if (reuse)
             return 0;
+        const int error = arm_deadline(carrier, deadline);
+        __atomic_store_n(&carrier->watchdog_deadline_ns, error ? 0 : deadline, __ATOMIC_RELAXED);
+        return error;
     }
+    invalidate_watchdog(carrier);
+    if (carrier->async)
+        carrier->async->run_deadline_ns = 0;
+    _Static_assert(ILEMU_A32_MAX_TIMEOUT_MS <= 1000U, "watchdog fits in one second");
     const struct itimerspec time = {
         .it_value = {
-            .tv_sec = timeout_ms / 1000u,
-            .tv_nsec = (long)(timeout_ms % 1000u) * 1000000l,
+            .tv_sec = timeout_ms == 1000U,
+            .tv_nsec = timeout_ms == 1000U ? 0 : (long)timeout_ms * 1000000L,
         },
     };
     _Static_assert(sizeof(time) == 16, "legacy ARM timer ABI");
-    const int error = syscall_error(CALL(__NR_timer_settime, carrier->timer_id, 0, &time));
-    carrier->watchdog_deadline_ns = error ? 0 : deadline;
-    return error;
+    return syscall_error(CALL(__NR_timer_settime, carrier->timer_id, 0, &time));
 }
 
-static void shorten_timer(const struct Carrier *carrier)
+static void shorten_timer(struct Carrier *carrier)
 {
+    invalidate_watchdog(carrier);
     // Expire even a 1 ms watchdog promptly. Zero would disarm the timer.
     // Keep SI_TIMER delivery and the stale-notification check in the handler.
     const struct itimerspec soon = { .it_value = { .tv_nsec = 1 } };
@@ -502,6 +539,7 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         carrier->run_error = set_tls(carrier->request->state.thread_pointer_read_only,
                                      carrier->request->state.thread_pointer_user_rw);
     if (carrier->run_error) {
+        invalidate_watchdog(carrier);
         carrier->phase = IDLE;
         return false;
     }
@@ -841,7 +879,7 @@ static bool next_shared_run(struct Carrier *carrier)
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
     if (((run_request.run.reserved ^ previous) & ~ILEMU_A32_INLINE_PROMOTIONS) ||
-        ilemu_a32_run_slot(previous) != (uint32_t)(carrier - carriers) ||
+        ilemu_a32_run_slot(previous) != carrier->index ||
         !valid_run_state(&run_request.run))
         return false;
     const uint32_t pc = run_request.run.state.regs[15];
@@ -1116,7 +1154,7 @@ static void return_clock(mcontext_t *context, uint64_t value)
     if (context->arm_ip == 116U) {
         const struct ClockParts parts = split_nanoseconds(value);
         context->arm_r0 = parts.seconds;
-        context->arm_r1 = parts.nanoseconds / 1000U;
+        context->arm_r1 = divide_u32_constant(parts.nanoseconds, 1000U);
     } else {
         context->arm_r0 = (uint32_t)value;
         context->arm_r1 = (uint32_t)(value >> 32);
@@ -1287,11 +1325,15 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         finish(1);
     struct Carrier *carrier = &carriers[alternate->slot];
     if (signal_number == TIMEOUT_SIGNAL) {
-        if (carrier->async && info->si_code == SI_TKILL) {
-            if (info->si_pid != parent_pid || carrier->phase != GUEST || !interrupted(carrier))
-                return;
-        } else {
-            if (info->si_code != SI_TIMER || carrier->phase != GUEST || timer_armed(carrier))
+        // Even a stale notification retires the cache. A pending timer
+        // and a parent cancellation can coalesce into the same SIGUSR2.
+        invalidate_watchdog(carrier);
+        const bool parent = carrier->async && info->si_code == SI_TKILL && info->si_pid == parent_pid;
+        if (carrier->phase != GUEST || (!parent && info->si_code != SI_TIMER))
+            return;
+        if (!carrier->async || !interrupted(carrier)) {
+            // A stale parent signal can also mask a real timer expiry.
+            if (timer_armed(carrier))
                 return;
             if (carrier->async && quiescing() && park_guest(carrier, context->uc_mcontext.arm_pc))
                 return;
@@ -1364,8 +1406,6 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     // RUN handoff. Only raw runner syscalls, lock-free atomics and inline
     // copies are safe until we restore host TLS on exit to the command loop.
     _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "shared slot atomics");
-    if (signal_number == TIMEOUT_SIGNAL)
-        carrier->watchdog_deadline_ns = 0;
     // An execute-only decode must not wait for its own VM reference.
     bool exclusive_decode = false;
     if (carrier->async) {
@@ -1382,6 +1422,8 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         }
         exclusive_decode = (flags & (ILEMU_A32_READ | ILEMU_A32_EXEC)) == ILEMU_A32_EXEC;
         __atomic_store_n(&carrier->running, 0, __ATOMIC_SEQ_CST);
+        if (interrupted(carrier))
+            invalidate_watchdog(carrier);
         if (exclusive_decode) {
             leave_vm();
             begin_quiesce();
@@ -1410,8 +1452,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         if (parallel || carrier->async)
             finish(1); // Other members may already have executed.
     }
-    if (!parallel)
-        carrier->watchdog_deadline_ns = 0;
+    invalidate_watchdog(carrier);
     if (set_tls(carrier->host_tls_read_only, carrier->host_tls_user_rw))
         finish(1);
     restore_host(carrier, context);
@@ -1422,8 +1463,8 @@ static int prepare_signals(void)
     static const int signals[] = {
         ENTER_SIGNAL, TIMEOUT_SIGNAL, SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE,
     };
-    // SIGUSR2 is unblocked only in the guest frame. Each run rearms the
-    // timer before unblocking it, so host commands run without timer signals.
+    // SIGUSR2 is unblocked only in the guest frame. Each run arms or
+    // verifies its timer before unblocking, including after an idle wait.
     const uint64_t timeout_mask = UINT64_C(1) << (TIMEOUT_SIGNAL - 1);
     const int error = syscall_error(runner_syscall(__NR_rt_sigprocmask, SIG_SETMASK,
                                                    (uintptr_t)&timeout_mask, 0,
@@ -1448,7 +1489,7 @@ static int prepare_signals(void)
 
 static int prepare_carrier(struct Carrier *carrier, struct SignalStack *stack)
 {
-    stack->slot = (uint32_t)(carrier - carriers);
+    stack->slot = carrier->index;
     carrier->tid = gettid();
     carrier->host_tls_read_only = read_tls_read_only();
     carrier->host_tls_user_rw = read_tls_user_rw();
@@ -2022,33 +2063,47 @@ static void handle_canonical_page(const struct Carrier *owner, const IlemuA32Hea
 
 static int change_range(const IlemuA32Range *range, uint32_t opcode)
 {
-    const bool unmap = opcode == ILEMU_A32_UNMAP;
     const uint32_t first = range->address / ILEMU_A32_PAGE_SIZE;
     uint8_t *flags = &pages[first];
     const size_t count = range->size / ILEMU_A32_PAGE_SIZE;
-    if (!unmap) {
-        for (size_t i = 0; i < count; ++i) {
-            if ((flags[i] & GUEST_CANONICAL_PAGE) || immutable_page(first + i))
-                return EPERM;
-            if ((flags[i] & GUEST_DATA_ALIAS) &&
-                (range->protection & ~(ILEMU_A32_READ | ILEMU_A32_WRITE)))
-                return EINVAL;
-        }
-    }
-    const long status = unmap ? CALL(__NR_munmap, range->address, range->size, 0)
-                              : CALL(__NR_mprotect, range->address, range->size,
-                                     native_protection(range->protection));
-    if (status < 0)
-        return syscall_error(status);
-    if (unmap) {
+    if (opcode == ILEMU_A32_UNMAP) {
+        const long status = CALL(__NR_munmap, range->address, range->size, 0);
+        if (status < 0)
+            return syscall_error(status);
         fill_page_flags(flags, count, 0);
         update_occupancy(first, count, false);
         set_immutable_pages(first, count, false);
-    } else {
-        for (size_t i = 0; i < count; ++i)
-            __atomic_store_n(&flags[i], (flags[i] & GUEST_DATA_ALIAS) | GUEST_MAPPED | range->protection, __ATOMIC_RELEASE);
+        return 0;
     }
-    if (!unmap && (range->protection & ILEMU_A32_EXEC)) {
+    // A failed multi-VMA mprotect can leave a changed prefix. From then
+    // on always ask the kernel, even when the recorded protections match.
+    static bool uncertain;
+    const int protection = native_protection(range->protection);
+    bool change = uncertain;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t before = flags[i];
+        if ((before & GUEST_CANONICAL_PAGE) || immutable_page(first + i))
+            return EPERM;
+        if ((before & GUEST_DATA_ALIAS) &&
+            (range->protection & ~(ILEMU_A32_READ | ILEMU_A32_WRITE)))
+            return EINVAL;
+        change |= native_protection(before) != protection;
+    }
+    if (change) {
+        const long status = CALL(__NR_mprotect, range->address, range->size, protection);
+        if (status < 0) {
+            uncertain = true;
+            return syscall_error(status);
+        }
+    }
+    // A guard-only transition still changes the journal policy. Executable
+    // requests also retain their cache maintenance on identical protections.
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t updated = (flags[i] & GUEST_DATA_ALIAS) | GUEST_MAPPED | range->protection;
+        if (flags[i] != updated)
+            __atomic_store_n(&flags[i], updated, __ATOMIC_RELEASE);
+    }
+    if (range->protection & ILEMU_A32_EXEC) {
         return syscall_error(CALL(__ARM_NR_cacheflush, range->address,
                                   range->address + range->size, 0));
     }
@@ -2255,7 +2310,7 @@ static void execute_thread(struct Carrier *carrier)
 // the same Mach thread need no extra wakeup or return to slot zero.
 static bool await_group(struct Carrier *carrier)
 {
-    uint32_t *state = &worker_states[carrier - carriers];
+    uint32_t *state = &worker_states[carrier->index];
     const uint32_t action = wait_for_change(state, PARKED);
     if (action == DISPATCH)
         return false;
@@ -2271,7 +2326,7 @@ static bool await_group(struct Carrier *carrier)
 // original request_entry so that the peer can take over the command loop.
 static bool next_group_run(struct Carrier *carrier)
 {
-    uint32_t *state = &worker_states[carrier - carriers];
+    uint32_t *state = &worker_states[carrier->index];
     if (__atomic_load_n(state, __ATOMIC_RELAXED) == DISPATCH)
         return false;
     // Capture the hint before PARKED releases all per-group state. A short
@@ -2303,9 +2358,9 @@ static _Noreturn void command_loop(struct Carrier *owner);
 static void *worker_loop(void *argument)
 {
     struct Carrier *carrier = argument;
-    uint32_t *state = &worker_states[carrier - carriers];
+    uint32_t *state = &worker_states[carrier->index];
     char name[16];
-    snprintf(name, sizeof(name), "ilemu-a32-%u", (unsigned)(carrier - carriers));
+    snprintf(name, sizeof(name), "ilemu-a32-%u", carrier->index);
     pthread_setname_np(pthread_self(), name);
 #if defined(__ANDROID__)
     // A prewarmed runner creates its manager before the control owner
@@ -2361,6 +2416,7 @@ static void *create_workers(void *unused)
             finish(1);
         uint32_t *state = &worker_states[slot];
         pthread_t thread;
+        carriers[slot].index = slot;
         if (pthread_create(&thread, &attributes, worker_loop, &carriers[slot]))
             publish_state(state, UNAVAILABLE);
         else if (wait_for_change(state, STARTING) != PARKED)
@@ -2402,7 +2458,7 @@ static bool ensure_worker(uint32_t slot)
 
 static void wait_worker(const struct Carrier *carrier)
 {
-    if (wait_for_change(&worker_states[carrier - carriers], RUNNING) != PARKED)
+    if (wait_for_change(&worker_states[carrier->index], RUNNING) != PARKED)
         finish(1);
 }
 
@@ -2413,7 +2469,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     static IlemuA32RunRequest requests[ILEMU_A32_MAX_THREAD_SLOTS];
     static IlemuA32RunResult results[ILEMU_A32_MAX_THREAD_SLOTS];
     const bool slots = header->opcode == ILEMU_A32_RUN_SLOTS;
-    const size_t count = header->payload_size / sizeof(*requests);
+    const size_t count = divide_u32_constant(header->payload_size, sizeof(*requests));
     if (count < 2 || count > (slots ? ILEMU_A32_MAX_THREAD_SLOTS : ILEMU_A32_MAX_THREADS) ||
         count * sizeof(*requests) != header->payload_size ||
         !read_all(requests, header->payload_size))
@@ -2438,7 +2494,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     // Complete all fallible preparation before granting any context entry.
     // Once a worker has started, retrying the whole request is never safe.
     for (size_t i = 0; i < count; ++i) {
-        if (!ensure_worker((uint32_t)(group_members[i] - carriers))) {
+        if (!ensure_worker(slots ? ilemu_a32_run_slot(requests[i].reserved) : i)) {
             reply(header->opcode, slots ? EAGAIN : ENOTSUP, NULL, 0);
             return;
         }
@@ -2461,8 +2517,11 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     last_pair_peer = peer;
     __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
     parallel_run = true;
+    if (async_open)
+        invalidate_async_watchdogs();
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
+        invalidate_watchdog(carrier);
         reset_run_result(&results[i]);
         carrier->request = &requests[i];
         carrier->result = &results[i];
@@ -2470,9 +2529,9 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     }
     for (size_t i = 0; i < count; ++i) {
         if (group_members[i] != owner)
-            publish_state(&worker_states[group_members[i] - carriers], RUNNING);
+            publish_state(&worker_states[group_members[i]->index], RUNNING);
     }
-    const size_t slot = owner - carriers;
+    const size_t slot = owner->index;
     if (occupied[slot / 32U] & (1U << (slot % 32U))) {
         apply_policy(owner, owner->request->reserved & 1U);
         execute_thread(owner);
@@ -2486,6 +2545,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     parallel_run = false;
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
+        invalidate_watchdog(carrier);
         if (!results[i].signal_number)
             finish(1);
         classify_stop(&results[i], (int)results[i].signal_number,
@@ -2570,6 +2630,13 @@ static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error)
 // Also called with guest TLS installed. Use only inline copies and raw syscalls.
 static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t count)
 {
+    if (count == 1) {
+        const uint32_t base = bases[0];
+        copy_page_bytes(records + offsetof(IlemuA32InlineDirtyPage, bytes), (const void *)(uintptr_t)base);
+        const int error = syscall_error(CALL(__NR_mprotect, base, ILEMU_A32_PAGE_SIZE, PROT_READ));
+        record_inline_rearm(records, base, error);
+        return;
+    }
     const size_t stride = sizeof(IlemuA32InlineDirtyPage);
     uint8_t order[ILEMU_A32_MAX_INLINE_PAGES_V2];
     // Snapshot every page before changing any of its protections. A failed
@@ -2747,7 +2814,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
         // Publish our availability before transferring sole ownership.
         // The next owner can immediately borrow us for a group. Do not
         // touch parser state again until a later DISPATCH hands it back.
-        __atomic_store_n(&worker_states[owner - carriers], PARKED, __ATOMIC_RELEASE);
+        __atomic_store_n(&worker_states[owner->index], PARKED, __ATOMIC_RELEASE);
         publish_state(&worker_states[slot], DISPATCH);
         await_dispatch(owner);
     }
@@ -3219,6 +3286,8 @@ static _Noreturn void command_loop(struct Carrier *owner)
                     __atomic_load_n(&worker->async->frames->active, __ATOMIC_ACQUIRE) ==
                     __atomic_load_n(&worker->async->frames->interrupt_gen, __ATOMIC_ACQUIRE))
                     shorten_timer(worker);
+                else
+                    invalidate_watchdog(worker); // Cancellation raced the stop.
                 reply(header.opcode, 0, NULL, 0);
                 break;
             }

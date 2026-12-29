@@ -2149,7 +2149,7 @@ std::optional<GuestFileGeneration> file_descriptor_generation(int descriptor)
 
 bool GuestPageBacking::needs_file_read() const
 {
-    if (!has_file_source_)
+    if (!file_read_pending_.load(std::memory_order_acquire))
         return false;
     const std::lock_guard lock { mutex_ };
     return file_backing_ && !file_backing_->immutable_snapshot &&
@@ -2158,20 +2158,20 @@ bool GuestPageBacking::needs_file_read() const
 
 bool GuestPageBacking::materialize() const
 {
-    if (!has_file_source_)
+    if (!file_read_pending_.load(std::memory_order_acquire))
         return false;
     const std::scoped_lock page_lock { mutex_ };
     if (!file_backing_)
         return false;
 
-    const auto file = file_backing_;
+    const auto& file = file_backing_;
     auto& page_bytes = writable_bytes();
     std::fill(page_bytes.begin(), page_bytes.end(), std::byte { });
     if (file->immutable_file_view) {
         const auto snapshot =
             file->immutable_file_view->range(file_offset_, file_byte_count_);
         std::copy(snapshot.begin(), snapshot.end(), page_bytes.begin());
-        file_backing_.reset();
+        finish_file_read_locked();
         return true;
     }
     if (file->immutable_snapshot) {
@@ -2185,7 +2185,7 @@ bool GuestPageBacking::materialize() const
                 snapshot.begin() + static_cast<std::ptrdiff_t>(file_offset_),
                 copied, page_bytes.begin());
         }
-        file_backing_.reset();
+        finish_file_read_locked();
         return true;
     }
     const auto io_state = file->io_state;
@@ -2207,7 +2207,7 @@ bool GuestPageBacking::materialize() const
     if (const auto pending = vnode->pending_writeback_pages.find(file_offset_);
         pending != vnode->pending_writeback_pages.end())
         std::copy_n(pending->second->begin(), file_byte_count_, page_bytes.begin());
-    file_backing_.reset();
+    finish_file_read_locked();
     return received != 0;
 }
 
@@ -2469,7 +2469,8 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
         return {};
     auto& record = cached->second;
     if (record.page) {
-        lru_.splice(lru_.end(), lru_, record.position);
+        if (std::next(record.position) != lru_.end())
+            lru_.splice(lru_.end(), lru_, record.position);
     } else {
         record.page = record.backing.lock();
         if (!record.page) {
@@ -2556,8 +2557,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
 
     // A mapped file can require a lazy page-in. Heap snapshots, like
     // owned cache pages, were already populated by the loader.
-    std::unique_lock page_lock { page->mutex_, std::try_to_lock };
-    if (!page_lock || page->file_backing_)
+    if (page->file_read_pending_.load(std::memory_order_acquire))
         return {};
     if (page->has_immutable_bytes() && !page->file_writeback_->immutable_snapshot) {
 #if defined(__linux__)
@@ -2585,7 +2585,9 @@ bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& map
     if (!shared_vnode) {
         std::shared_lock lock { mutex_ };
         const auto cached = pages_.find(key);
-        if (cached != pages_.end() && cached->second.page)
+        if (cached == pages_.end())
+            return true;
+        if (cached->second.page)
             return cached->second.page->needs_file_read();
     }
     const std::unique_lock lock { mutex_ };
@@ -2626,7 +2628,7 @@ void FilePageCache::publish_pages(PreparedFilePages& prepared, bool shared_vnode
             pending != vnode->pending_writeback_pages.end())
             std::copy_n(pending->second->begin(), key.byte_count,
                 page->writable_bytes().begin());
-        page->file_backing_.reset();
+        page->finish_file_read_locked();
     }
     maintain_pages_locked();
 }
@@ -3138,10 +3140,12 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     if (mapping->shared_anonymous_pages)
         return mapping->shared_anonymous_pages->at(file_offset);
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
+    bool absent = false;
     if (!shared_vnode) {
         const std::shared_lock lock { mutex_ };
         const auto cached = pages_.find(key);
-        if (cached != pages_.end() && cached->second.page &&
+        absent = cached == pages_.end();
+        if (!absent && cached->second.page &&
             (pages_.size() < limits_.maximum_pages - limits_.maximum_pages / 4U ||
                 std::next(cached->second.position) == lru_.end()))
             return cached->second.page;
@@ -3161,7 +3165,9 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     if (!shared_vnode && key.immutable_snapshot && byte_count == guest_memory_page_size &&
         load_immutable_pages(mapping, file_offset, { &page, 1U }))
         return page;
-    {
+    // A private miss is rechecked at publication. Shared aliases still
+    // need the live-vnode index before we allocate a new physical page.
+    if (!absent) {
         const std::scoped_lock lock { mutex_ };
         page = find_page_locked(key);
     }
@@ -3172,6 +3178,7 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
 
     page = std::make_shared<GuestPageBacking>();
     page->file_backing_ = mapping;
+    page->file_read_pending_.store(true, std::memory_order_relaxed);
     page->file_writeback_ = mapping;
     page->file_offset_ = file_offset;
     page->file_byte_count_ = byte_count;

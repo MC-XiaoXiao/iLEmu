@@ -335,7 +335,7 @@ void CompatibilityKernel::apply_spawn_attributes(
             DarwinSignalState::Scope::Process));
     for (std::size_t signal = 1; signal < signal_actions_.size(); ++signal) {
         if ((attributes.defaults & (1U << (signal - 1U))) != 0U)
-            signal_actions_[signal] = { };
+            set_signal_action(signal, { });
     }
 }
 

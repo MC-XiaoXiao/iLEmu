@@ -27,7 +27,9 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         return false;
     std::optional<std::uint32_t> flags;
     if (number == 374U) {
-        if (r[6] || r[13] > UINT32_MAX - 31U ||
+        // The QoS data size is input-only here. Changelists that use it
+        // stay on the serial path so we never re-read guest memory there.
+        if ((r[6] && (r[2] || !memory_.read_resident_u32(r[6]))) || r[13] > UINT32_MAX - 31U ||
             !memory_.private_anonymous_range(r[13] + 28U, 4))
             return false;
         flags = memory_.read_resident_u32(r[13] + 28U);
@@ -54,8 +56,9 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
     }
     if (r[4] && !(*flags & 3U) && !zero_timeout)
         return false;
-    const KeventWireFormat wire { number == 374U ? WireFormat::QualityOfService
-        : number == 369U ? WireFormat::Extended64 : WireFormat::Legacy32 };
+    const auto format = number == 374U ? WireFormat::QualityOfService
+        : number == 369U ? WireFormat::Extended64 : WireFormat::Legacy32;
+    const KeventWireFormat wire { format };
     // Serial receipt copyout may overwrite a later change before it is read.
     if (r[2] && r[4] && r[1] < std::uint64_t { r[3] } + r[4] * wire.size() &&
         r[3] < std::uint64_t { r[1] } + r[2] * wire.size())
@@ -89,8 +92,31 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
             return false;
         }
     };
-    if (collecting && !std::ranges::all_of(queue->second, safe))
-        return false;
+    if (collecting && !std::ranges::all_of(queue->second, safe)) {
+        // A zero-capacity probe cannot receive into a Mach knote's secondary
+        // buffer. Only commit a miss. On fallback leave every EV_CLEAR edge
+        // intact, and let the serial handler re-evaluate any ready sources.
+        if (r[2] || !std::ranges::all_of(queue->second, [&](const auto& event) {
+                return !event.clear_delivered && (event.filter == filter_mach_port || safe(event));
+            }))
+            return false;
+        const auto ready = collect_ready_kevents(cpu.processor_id(), queue, 0, 0, format);
+        if (!ready || *ready)
+            return false;
+        bsd_success(cpu, 0);
+        return true;
+    }
+    if (!r[2]) {
+        // No changes, receipts, workqueue redrive or blocking timeout.
+        const auto ready = collecting
+            ? collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format)
+            : std::optional<std::uint32_t> { 0 };
+        if (ready)
+            bsd_success(cpu, *ready);
+        else
+            bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
     // Validate the entire disjoint changelist before committing any changes.
     boost::container::small_vector<KeventValue, 4> changes;
     changes.reserve(r[2]);
@@ -156,7 +182,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                             ? darwin::kqueue::workqueue_descriptor
                             : registers[0];
         if (workqueue_queue)
-            kqueues_.try_emplace(fd, std::vector<KeventRegistration> { });
+            ensure_workqueue_entry();
         const auto queue = kqueues_.find(fd);
         if (queue == kqueues_.end() || registers[2] > 4096 ||
             registers[4] > 4096) {

@@ -232,16 +232,27 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     CpuRunResult result;
     auto execution_started = std::chrono::steady_clock::now();
     const auto max_deadline = std::chrono::steady_clock::time_point::max();
+    const bool timed = cooperative && !single_step;
     const auto budget = std::max(host_budget, std::chrono::nanoseconds::zero());
     const auto deadline =
-        cooperative && !single_step
+        timed
             ? (budget >= max_deadline - execution_started ? max_deadline
                                                           : execution_started + budget)
             : max_deadline;
     const auto translations = executor_->translation_count();
     TranslationMetrics metrics { process_id };
     auto& counters = performance_counters();
-    auto* observer = counters.enabled() ? &metrics : nullptr;
+    // Only the remaining ticks, sample and single-use offers vary on a
+    // serviced SVC. Keep the absolute deadline fixed across all reentries.
+    execution::RunRequest request {
+        .tick_budget = ticks,
+        .mode = single_step ? execution::ExecutionMode::SingleStep : execution::ExecutionMode::Run,
+        .deadline = deadline,
+        .translation_observer = counters.enabled() ? &metrics : nullptr,
+        .block_end_pc = std::nullopt,
+        .guest_thread_incarnation = cpu.independent_thread_incarnation_,
+        .sampled_at = execution_started,
+    };
     std::uint64_t execution_ns = 0;
     // Deferred exits and kernel-view fast traps never install an offer.
     // Build the variant and callback only on the first serial slow path.
@@ -263,15 +274,11 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             break;
         }
         auto* pending = offer && offer->complete ? &*offer : nullptr;
-        const auto run = executor_->run(cpu.state_, source_,
-            { .tick_budget = ticks - std::min(ticks, result.ticks_consumed),
-                .mode = single_step ? execution::ExecutionMode::SingleStep
-                                    : execution::ExecutionMode::Run,
-                .deadline = deadline, .translation_observer = observer,
-                .block_end_pc = std::nullopt,
-                .guest_thread_incarnation = cpu.independent_thread_incarnation_,
-                .svc_batch = pending && !pending->calls ? &pending->batch : nullptr,
-                .register_calls = pending ? pending->calls : nullptr, .sampled_at = execution_started });
+        if (pending) {
+            request.register_calls = pending->calls;
+            request.svc_batch = pending->calls ? nullptr : &pending->batch;
+        }
+        const auto run = executor_->run(cpu.state_, source_, request);
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
@@ -288,6 +295,8 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             }
             pending->complete = nullptr;
             pending->calls = nullptr;
+            request.svc_batch = nullptr;
+            request.register_calls = nullptr;
         }
         if (run.ticks_consumed > UINT64_MAX - result.ticks_consumed)
             throw std::overflow_error("CPU execution tick count overflow");
@@ -362,37 +371,37 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 UnlockGuard(std::unique_lock<std::recursive_mutex>& lock) : guard(lock) { guard.unlock(); }
                 ~UnlockGuard() { guard.lock(); }
             };
-            bool serviced = false;
-            if (allow_offers && entry && entry->view && entry->service) {
-                const UnlockGuard unlocked { lock };
-                serviced = entry->service(*run.svc);
+            const bool try_service = allow_offers && entry && entry->view && entry->service;
+            if (!try_service && (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred || !cpu.svc_handler_)) {
+                result.reason = result.reason | Dynarmic::HaltReason::UserDefined2;
+                break;
             }
-            if (serviced) {
-                ++entry->serviced;
-                result.svc.reset(); // Retired here. Never replay at the join.
-            } else {
-                if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred ||
-                    !cpu.svc_handler_) {
-                    result.reason =
-                        result.reason | Dynarmic::HaltReason::UserDefined2;
-                    break;
-                }
-                if (allow_offers) {
-                    if (!offer)
-                        offer.emplace();
-                    offer->previous_syscall = previous_syscall;
-                    cpu.svc_offer_ = &*offer;
-                }
-                {
-                    const UnlockGuard unlocked { lock };
+            {
+                // Both handlers run outside the executor mutex. A declined
+                // fast trap can fall through without a lock/unlock round trip.
+                const UnlockGuard unlocked { lock };
+                if (try_service && entry->service(*run.svc)) {
+                    ++entry->serviced;
+                    result.svc.reset(); // Retired here. Never replay at the join.
+                } else {
+                    if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred || !cpu.svc_handler_) {
+                        result.reason = result.reason | Dynarmic::HaltReason::UserDefined2;
+                        break;
+                    }
+                    if (allow_offers) {
+                        if (!offer)
+                            offer.emplace();
+                        offer->previous_syscall = previous_syscall;
+                        cpu.svc_offer_ = &*offer;
+                    }
                     cpu.svc_handler_(cpu, *run.svc);
+                    cpu.svc_offer_ = nullptr;
                 }
-                cpu.svc_offer_ = nullptr;
             }
             previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             // The post-service deadline check is also the next backend's
             // entry sample. Never include the unlocked handler in CPU time.
-            if (!result.host_yielded && cooperative && !single_step &&
+            if (!result.host_yielded && timed &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
                 !callback_fault_ &&
                 (host_checkpoint_requested_ ||
@@ -417,8 +426,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             throw std::logic_error(
                 "independent executor returned without a boundary");
         // Cooperative SVC continuations already sampled after the handler.
-        if (!run.svc || !cooperative)
+        if (!run.svc || !timed)
             execution_started = std::chrono::steady_clock::now();
+        request.sampled_at = execution_started;
+        request.tick_budget = ticks - result.ticks_consumed;
     }
     result.translated_code = executor_->translation_count() != translations;
     result.host_execution_ns = execution_ns;

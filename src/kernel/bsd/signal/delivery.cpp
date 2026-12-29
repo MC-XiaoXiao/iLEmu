@@ -11,11 +11,9 @@
 
 namespace ilemu {
 
-bool CompatibilityKernel::caught_signal_ready(std::size_t processor) const
+bool CompatibilityKernel::can_deliver_signal(std::size_t processor) const
 {
-    if (exception_delivery_.waiting(processor)) return false;
-    auto ready = signal_state_.ready(processor);
-    if (!ready || process_.exited)
+    if (process_.exited || exception_delivery_.waiting(processor))
         return false;
     // Accepted filesystem work owns its buffers until completion. Defer the
     // user AST without repeatedly polling an uncancellable continuation.
@@ -27,27 +25,17 @@ bool CompatibilityKernel::caught_signal_ready(std::size_t processor) const
         pending_file_page_faults_.contains(processor) ||
         pending_process_images_.contains(processor))
         return false;
-    while (ready) {
-        const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
-        if (signal_actions_[signal][0] > darwin::signal::ignore_action)
-            return true;
-        ready &= ready - 1U;
-    }
-    return false;
+    return true;
 }
 
 bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
 {
     using namespace darwin::signal_context;
     const auto processor = cpu.processor_id();
-    if (!caught_signal_ready(processor))
+    const auto ready = signal_state_.ready(processor) & caught_signals_;
+    if (!ready || !can_deliver_signal(processor))
         return false;
-    auto ready = signal_state_.ready(processor);
-    std::uint32_t signal = 0;
-    do {
-        signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
-        ready &= ready - 1U;
-    } while (signal_actions_[signal][0] <= darwin::signal::ignore_action);
+    const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
     const auto bit = 1U << (signal - 1U);
     const auto action = signal_actions_[signal];
     const auto return_mask = signal_state_.inherited_mask(processor);
@@ -86,7 +74,7 @@ bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
     const auto bad_stack = [&] {
         // sendsig's failed copyout forces default SIGILL even if it was
         // caught, ignored or masked; do not recursively enter a broken stack.
-        signal_actions_[4] = { };
+        set_signal_action(4, { });
         exit_process(0, 4);
         cpu.halt(Dynarmic::HaltReason::UserDefined1);
     };
@@ -133,8 +121,10 @@ bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
         handler_mask | action[2] | ((action[3] & no_defer_action) ? 0U : bit),
         DarwinSignalState::Scope::Thread));
     if ((action[3] & reset_action) && signal != 4U && signal != 5U) {
-        signal_actions_[signal][0] = darwin::signal::default_action;
-        signal_actions_[signal][3] &= ~(information_action | no_defer_action);
+        auto reset = action;
+        reset[0] = darwin::signal::default_action;
+        reset[3] &= ~(information_action | no_defer_action);
+        set_signal_action(signal, reset);
         discard_ignored_signal(signal);
     }
     if (use_alternate)

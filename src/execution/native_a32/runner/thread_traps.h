@@ -4,6 +4,16 @@
 #include "../protocol.h"
 #include <stdbool.h>
 
+// At -Oz even a constant divisor can call an EABI helper with guest TLS.
+// For a constant d > 1, floor(2^32 / d) underestimates by at most one
+// quotient unit. Correct the residual after the high-half multiply.
+static inline __attribute__((always_inline)) uint32_t divide_u32_constant(uint32_t value, uint32_t d)
+{
+    const uint32_t reciprocal = (uint32_t)((UINT64_C(1) << 32) / d);
+    const uint32_t quotient = (uint32_t)(((uint64_t)value * reciprocal) >> 32);
+    return quotient + (value - quotient * d >= d);
+}
+
 // ARMv7 has no 64-bit divide. Compute the high half of ns * floor(2^64 / 1e9)
 // with 32-bit products. This estimate is at most one second short, so the
 // remainder fits in 32 bits even before correction. Both wire ABIs use the
@@ -78,7 +88,7 @@ static inline bool ilemu_timeofday_copyout(uint32_t tv, uint32_t tz, uint32_t ma
     if (!writable(tv) || !writable(tz) || !writable(mach))
         return false;
     const struct ClockParts parts = split_nanoseconds(wall);
-    write_clock_pair(tv, parts.seconds, parts.nanoseconds / 1000U);
+    write_clock_pair(tv, parts.seconds, divide_u32_constant(parts.nanoseconds, 1000U));
     write_clock_pair(tz, 0, 0);
     write_clock_pair(mach, (uint32_t)now, (uint32_t)(now >> 32));
     return true;

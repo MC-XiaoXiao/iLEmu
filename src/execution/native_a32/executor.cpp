@@ -334,10 +334,9 @@ struct CarrierTurn {
         turn.session.runner.interrupt_channel(*turn.channel);
     }
 
-    auto run(const CpuThreadState& thread, std::uint32_t timeout)
+    auto run(const CpuThreadState& thread, std::uint32_t timeout, native_a32::RunnerClient::Repair& repair)
     {
         session.runner.flush_restores();
-        auto& repair = session.scratch().repair.command;
         if (repair.operation)
             session.stage_async_grant(repair);
         std::shared_lock running(session.vm_quiesce_mutex_);
@@ -374,7 +373,8 @@ struct CarrierTurn {
             }
         }();
         rejoin();
-        repair = {};
+        if (repair.operation)
+            repair = {};
         if (session.retired)
             throw std::runtime_error("native-a32 sibling failed during execution");
         dispatch->concurrent_slots = std::max<unsigned>(dispatch->concurrent_slots,
@@ -450,7 +450,7 @@ GuestExit run_guest(CpuThreadState& thread,
         const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             if (turn.channel)
-                return turn.run(thread, timeout_ms);
+                return turn.run(thread, timeout_ms, repair.command);
             if (attempts == 1 && dispatch && !dispatch->peers.empty() && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
@@ -463,8 +463,9 @@ GuestExit run_guest(CpuThreadState& thread,
             if (journal)
                 dispatch->register_calls += journal->completed;
         }
-        session.accept_promoted_pages(outcome.promoted_pages());
-        if (turn.channel && memory.has_running_peer() && session.journal_full())
+        if (outcome.dirty_count)
+            session.accept_promoted_pages(outcome.promoted_pages());
+        if (turn.channel && session.journal_full() && memory.has_running_peer())
             session.runner.interrupt_all();
         const auto& result = outcome.result;
         if (auto* kernel_entry = KernelEntryScope::current())
@@ -826,6 +827,10 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             auto* dispatch = NativeDispatchScope::current();
             CarrierTurn turn(*active, *memory, dispatch);
             const auto publish = [&] {
+                if constexpr (!timed) {
+                    if (!active->has_dirty_pages())
+                        return;
+                }
                 if (active->retired || memory->has_running_peer())
                     return;
                 if (active->has_dirty_pages()) {
@@ -845,8 +850,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             active->probe_image(memory->image_probe_address());
             if (active->has_dirty_pages())
                 publish();
-            if (const auto window = memory->has_running_peer() ? std::nullopt :
-                    active->take_guarded_exclusive_window(
+            if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
                 // The stopped helper has no writes pending here. The native
                 // lease and standalone software-assist lease hold the same

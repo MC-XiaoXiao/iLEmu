@@ -336,6 +336,8 @@ public:
         const auto match = [&](const ThreadRecord& record) { return eligible(record.id); };
         if (scan_queue(processor_set_run_queue_, SIZE_MAX, nullptr, match))
             return true;
+        if (processor_set_run_queue_.count == runnable_count_)
+            return false;
         for (const auto& queue : processor_run_queues_)
             if (scan_queue(queue, SIZE_MAX, nullptr, match))
                 return true;
@@ -372,21 +374,9 @@ public:
     [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
         std::size_t processor, Eligible eligible, std::size_t queue_limit = SIZE_MAX) const
     {
-        if (processor >= processor_run_queues_.size() || !queue_limit)
-            return std::nullopt;
-        const auto first = [&](const RunQueue& queue) -> std::optional<QueueCandidate> {
-            const auto* found = scan_queue(queue, queue_limit, nullptr,
-                [&](const ThreadRecord& record) { return eligible(record.id); });
-            return found ? std::optional { queue_candidate(*found) } : std::nullopt;
-        };
-        const auto local = first(processor_run_queues_[processor]);
-        const auto global = first(processor_set_run_queue_);
-        // On equal ordinary priority keep the unbound candidate available
-        // for a later lane. A bound peer has only this opportunity.
-        if (local && (!global || candidate_is_better(*local, *global) ||
-                (!local->realtime && !global->realtime && local->priority == global->priority)))
-            return local->thread;
-        return global ? std::optional { global->thread } : std::nullopt;
+        const auto* found = matching_record(processor, queue_limit,
+            [&](const ThreadRecord& record) { return eligible(record.id); });
+        return found ? std::optional { found->id } : std::nullopt;
     }
 
     [[nodiscard]] XnuPreemption preemption_for(
@@ -547,6 +537,14 @@ private:
         std::optional<XnuThreadId> head(Links ThreadRecord::*links,
             std::optional<XnuThreadId> excluded) const;
     };
+    // The map node survives rehash and exec. The rank list contains queued
+    // threads only, while the runnable count includes running threads too.
+    struct TaskHistory {
+        RunnableOrder rank;
+        std::size_t runnable_count {};
+        std::uint64_t terminated_user_ticks {};
+        std::uint32_t context_switches {};
+    };
     struct ThreadRecord : mcl::intrusive_list_node<ThreadRecord> {
         XnuThreadSchedulingInfo info;
         std::int32_t importance { };
@@ -590,7 +588,7 @@ private:
         std::size_t usage_index { no_usage_index };
         RealtimeQueue::node_type realtime_node;
         Links age, rank;
-        RunnableOrder* task_order {};
+        TaskHistory* task {};
         void index_rank();
         void refresh_rank();
     };
@@ -611,15 +609,17 @@ private:
             const auto found = threads_.find(*preferred);
             if (found != threads_.end() && found->second.queued) {
                 pick = &found->second;
-                if (visit(*pick))
+                if (visit(*pick) || runnable_count_ == 1)
                     return;
             }
         }
         if (!queue_limit)
             return;
-        for (const auto& queue : processor_run_queues_)
-            if (scan_queue(queue, queue_limit, pick, visit))
-                return;
+        if (processor_set_run_queue_.count != runnable_count_) {
+            for (const auto& queue : processor_run_queues_)
+                if (scan_queue(queue, queue_limit, pick, visit))
+                    return;
+        }
         scan_queue(processor_set_run_queue_, queue_limit, pick, visit);
     }
 
@@ -662,6 +662,22 @@ private:
         return nullptr;
     }
 
+    template<class Match>
+    const ThreadRecord* matching_record(std::size_t processor, std::size_t limit, Match match) const
+    {
+        if (processor >= processor_run_queues_.size() || !limit)
+            return nullptr;
+        const auto* local = scan_queue(processor_run_queues_[processor], limit, nullptr, match);
+        const auto* global = scan_queue(processor_set_run_queue_, limit, nullptr, match);
+        if (!local || !global)
+            return local ? local : global;
+        // Keep an equal ordinary unbound peer available for a later lane.
+        if (!local->info.realtime && !global->info.realtime &&
+            local->info.scheduled_priority == global->info.scheduled_priority)
+            return local;
+        return candidate_is_better(queue_candidate(*local), queue_candidate(*global)) ? local : global;
+    }
+
     enum class QueuePosition { Front, Back, Restore };
     enum class Selection { Immediate, Native, Reserve };
 
@@ -672,8 +688,7 @@ private:
         std::uint64_t scheduler_tick_ticks);
     static void begin_runnable_generation(ThreadRecord& record);
     [[nodiscard]] static bool is_runnable_state(XnuThreadState state);
-    void transition_state(XnuThreadId thread, ThreadRecord& record,
-        XnuThreadState state);
+    void transition_state(ThreadRecord& record, XnuThreadState state);
     void release_processor_context(const ThreadRecord& record);
     void install_processor_context(const ThreadRecord& record, std::size_t processor);
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
@@ -687,7 +702,7 @@ private:
     void unindex_depression(XnuThreadId thread, const ThreadRecord& record);
     void index_failsafe(XnuThreadId thread, const ThreadRecord& record);
     void unindex_failsafe(XnuThreadId thread, const ThreadRecord& record);
-    void unindex_thread(XnuThreadId thread);
+    void unindex_thread(const ThreadRecord& record);
     [[nodiscard]] std::optional<QueueCandidate> candidate_for_queue(
         const RunQueue& run_queue, bool local) const;
     [[nodiscard]] RunQueue* selected_run_queue(std::size_t processor);
@@ -716,27 +731,17 @@ private:
     std::unordered_map<std::uint32_t,
         std::unordered_set<XnuThreadId, XnuThreadIdHash>>
         process_threads_;
-    struct TaskHistory {
-        std::uint64_t terminated_user_ticks { };
-        // Task lifetime aggregate: ordinary thread exit/exec cannot discard it.
-        std::uint32_t context_switches { };
-    };
     std::unordered_map<std::uint32_t, TaskHistory> task_history_;
     std::unordered_map<std::uint32_t, XnuTaskQosPolicy> task_qos_policies_;
     // Host slices do not imply a native context switch. Track the last guest
     // context installed on each emulated processor until a real wait/hold.
     std::vector<std::optional<XnuThreadId>> processor_contexts_;
-    // Runnable/Running membership is a scheduler state-machine invariant.
-    // Keep its per-task projection beside the run queues so host cooperation
-    // and JIT policy observations do not rescan every thread on each turn.
-    std::unordered_map<std::uint32_t, std::size_t> process_runnable_counts_;
     std::set<std::pair<std::uint64_t, XnuThreadId>> depression_order_;
     std::set<std::pair<std::uint64_t, XnuThreadId>> failsafe_order_;
     // Only records with nonzero decaying usage need periodic housekeeping.
     // unordered_map rehashing preserves the addresses of its elements.
     std::vector<ThreadRecord*> usage_records_;
     RunnableOrder age_order_;
-    std::unordered_map<std::uint32_t, RunnableOrder> task_orders_;
     std::size_t runnable_count_ { };
     std::size_t waiting_count_ { };
     std::size_t host_await_count_ { };

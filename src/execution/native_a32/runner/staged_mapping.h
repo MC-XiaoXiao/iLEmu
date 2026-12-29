@@ -49,7 +49,7 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data)
                 copy_page_bytes((void *)(uintptr_t)(base + i), data + i);
             if (prot & PROT_EXEC)
                 error = syscall_error(CALL(__ARM_NR_cacheflush, base, base + size, 0));
-            if (!error)
+            if (!error && prot != (PROT_READ | PROT_WRITE))
                 error = syscall_error(CALL(__NR_mprotect, base, size, prot));
             if (error)
                 CALL(__NR_munmap, base, size, 0);

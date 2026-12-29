@@ -414,10 +414,13 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
 {
     using namespace darwin::mach_message;
     const auto& r = cpu.registers();
-    constexpr auto allowed = option_send | option_send_timeout | option_send_override;
+    // SEND_NOTIFY only arms on a failed send. Admission below requires
+    // queue space under mach_mutex all the way through the post.
+    constexpr auto allowed = option_send | option_send_timeout | option_send_override | option_send_notify;
     if (!(r[1] & option_send) || (r[1] & ~allowed) ||
         r[2] < darwin::mig_wire::message_header_size || r[2] > 65536 || r[2] % 4 ||
         !memory_.private_anonymous_range(r[0], r[2]) ||
+        !memory_.accessible(r[0], r[2], MemoryPermission::Read) ||
         pending_mach_receives_.contains(cpu.processor_id()) ||
         pending_mach_sends_.contains(cpu.processor_id()))
         return false;
@@ -426,10 +429,11 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
         return false;
     const auto bits = read_little_word(*bytes, 0);
     const bool copy_send = bits == darwin::mig_wire::disposition_copy_send;
+    const bool make_send = bits == darwin::mig_wire::disposition_make_send;
     const bool move_send_once = bits == darwin::mig_wire::disposition_move_send_once;
     const bool with_reply = bits == (darwin::mig_wire::disposition_copy_send |
         (darwin::mig_wire::disposition_make_send_once << 8U));
-    if ((!copy_send && !move_send_once && !with_reply) ||
+    if ((!copy_send && !make_send && !move_send_once && !with_reply) ||
         (with_reply ? !read_little_word(*bytes, 12) : read_little_word(*bytes, 12)))
         return false;
     const auto id = read_little_word(*bytes, 20);
@@ -448,8 +452,10 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     auto& state = *shared_state_;
     std::unique_lock lock { state.mach_mutex };
     const auto remote_name = read_little_word(*bytes, 8);
-    const auto remote_right = move_send_once ? xnu::ipc::Right::SendOnce
-        : xnu::ipc::Right::Send;
+    // Only accept genuine MAKE_SEND here. Received-type aliases still
+    // need the serial header copyin rules and must not mint another right.
+    const auto remote_right = make_send ? xnu::ipc::Right::Receive
+        : move_send_once ? xnu::ipc::Right::SendOnce : xnu::ipc::Right::Send;
     const auto object = resolve_name_with_right(state, process_.pid,
         remote_name, remote_right);
     if (!object || state.task_resume_port_pids.contains(*object) ||
@@ -499,6 +505,8 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     if (move_send_once && !consume_moved_right_locked(state, process_.pid,
             remote_name, xnu::ipc::Right::SendOnce, true))
         return false;
+    if (make_send)
+        static_cast<void>(state.mach_port_objects.increment_make_send_count(*object));
     if (reply_object)
         state.mach_port_objects.make_send_once(*reply_object);
     KernelSharedState::MachMessage message;
@@ -564,24 +572,25 @@ void CompatibilityKernel::begin_mach_receive(
             registers[3], registers[4], registers[1], cpu.processor_id(),
             deadline, receive_object,
             shared_state_->mach_port_sets.contains(*receive_object),
-            HidEventSystemHle::can_retry_receive(cpu), 0,
-            shared_state_->allocate_mach_wait_queue_sequence_locked() };
+            HidEventSystemHle::can_retry_receive(cpu), 0, 0 };
         process_.waiting_for_events = true;
         // With no competing FIFO waiters, attempt the receive before
         // allocating a map node. Publish only a genuinely blocked receive.
-        if (pending_mach_receives_.empty()) {
+        const bool competing = !pending_mach_receives_.empty();
+        if (!competing) {
             if (const auto result = receive_mach_message_locked(receive, false, false)) {
                 registers[0] = result->status;
                 process_.waiting_for_events = false;
                 cpu.clear_halt();
                 return;
             }
-            pending_mach_receives_.insert_or_assign(receive);
-        } else {
-            pending_mach_receives_.insert_or_assign(receive);
-            if (deliver_pending_mach_locked(cpu, false))
-                return;
         }
+        // Allocate a FIFO position only on registration. No sender, set
+        // insertion or competing receiver can interleave under mach_mutex.
+        receive.wait_queue_sequence = shared_state_->allocate_mach_wait_queue_sequence_locked();
+        pending_mach_receives_.insert_or_assign(receive);
+        if (competing && deliver_pending_mach_locked(cpu, false))
+            return;
         // With an expired deadline receive_mach_message_locked always
         // returns either the message or a terminal error under this lock.
         shared_state_->mach_receive_waiters.wait(process_.pid,

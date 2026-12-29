@@ -230,24 +230,30 @@ struct GuestExecutionCoordinator::Impl {
         if (ready())
             return;
         std::unique_lock lock { mutex };
-        control_sleeping.store(true, std::memory_order_seq_cst);
+        // Each sleep has one notification claim. Re-arm before every
+        // predicate check: a targeted wait can wake for a different lane.
+        const auto parked_ready = [&] {
+            control_sleeping.store(true, std::memory_order_seq_cst);
+            return ready();
+        };
         if (deadline == Clock::time_point::max())
-            completion_available.wait(lock, ready);
+            completion_available.wait(lock, parked_ready);
         else
-            completion_available.wait_until(lock, deadline, ready);
+            completion_available.wait_until(lock, deadline, parked_ready);
         control_sleeping.store(false, std::memory_order_release);
     }
 
     void wake_control()
     {
-        if (control_sleeping.load(std::memory_order_seq_cst)) {
-            std::unique_lock lock { mutex };
-            // A peer may have woken the owner while we waited for the lock.
-            if (!control_sleeping.load(std::memory_order_seq_cst))
-                return;
-            lock.unlock();
-            completion_available.notify_one();
-        }
+        // Only the first publisher in a burst crosses the park transition.
+        // Once claimed, always notify: peers may rely on this wake even if
+        // their own Completed store follows our exchange.
+        if (!control_sleeping.load(std::memory_order_seq_cst) ||
+            !control_sleeping.exchange(false, std::memory_order_seq_cst))
+            return;
+        std::unique_lock lock { mutex };
+        lock.unlock();
+        completion_available.notify_one();
     }
 
     bool any_completed() const
@@ -343,13 +349,22 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     auto& channel = impl_->channels[channel_index];
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
-    for (const auto& other : impl_->channels)
-        if (other.request && (other.request->cpu == request.cpu ||
+    // Only the control owner installs or retires request pointers. During
+    // refill the unused tail can be much wider than the active set.
+    auto remaining = impl_->outstanding;
+    for (const auto& other : impl_->channels) {
+        if (!remaining)
+            break;
+        if (!other.request)
+            continue;
+        --remaining;
+        if (other.request->cpu == request.cpu ||
                 (other.request->cpu->execution_pool_ == request.cpu->execution_pool_ &&
                     other.request->execution_slot == request.execution_slot) ||
                 (request.scheduled_processor &&
-                    request.scheduled_processor == other.request->scheduled_processor)))
+                    request.scheduled_processor == other.request->scheduled_processor))
             throw std::logic_error { "guest CPU already has an outstanding request" };
+    }
     if (async) {
 #if defined(__ANDROID__)
         // The control scope selects the prime after worker creation. Reserve

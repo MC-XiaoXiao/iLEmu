@@ -101,29 +101,42 @@ void XnuScheduler::set_dispatch_diagnostics(bool enabled)
 bool XnuScheduler::register_thread(
     XnuThreadId thread, std::int32_t base_priority, bool runnable)
 {
-    const auto [iterator, inserted] = threads_.try_emplace(thread);
-    if (!inserted)
+    if (threads_.contains(thread))
         return false;
+    if (usage_records_.capacity() <= threads_.size())
+        usage_records_.reserve(std::bit_ceil(threads_.size() + 1U));
 
+    // Finish all allocating operations before charging either state. A new
+    // thread starts unbound and non-realtime, so its queue links are intrusive.
+    const auto [task, new_task] = task_history_.try_emplace(thread.process);
+    auto iterator = threads_.end();
+    try {
+        iterator = threads_.try_emplace(thread).first;
+        auto& record = iterator->second;
+        record.id = thread;
+        record.task = &task->second;
+        record.info.base_priority = clamp_priority(base_priority);
+        record.legacy_base_priority = record.info.base_priority;
+        if (const auto policy = task_qos_policies_.find(thread.process);
+            policy != task_qos_policies_.end())
+            record.task_qos = policy->second;
+        record.info.scheduled_priority = record.info.base_priority;
+        record.info.remaining_quantum = quantum_ticks_;
+        record.info.scheduler_stamp = scheduler_tick_;
+        recompute_priority(thread, record);
+        process_threads_[thread.process].insert(thread);
+    } catch (...) {
+        if (iterator != threads_.end()) {
+            unindex_thread(iterator->second);
+            threads_.erase(iterator);
+        }
+        if (new_task)
+            task_history_.erase(task);
+        throw;
+    }
     auto& record = iterator->second;
-    record.id = thread;
-    if (usage_records_.capacity() < threads_.size())
-        usage_records_.reserve(std::bit_ceil(threads_.size()));
-    record.info.base_priority = clamp_priority(base_priority);
-    record.legacy_base_priority = record.info.base_priority;
-    if (const auto policy = task_qos_policies_.find(thread.process);
-        policy != task_qos_policies_.end())
-        record.task_qos = policy->second;
-    record.info.scheduled_priority = record.info.base_priority;
-    record.info.remaining_quantum = quantum_ticks_;
-    record.info.scheduler_stamp = scheduler_tick_;
-    recompute_priority(thread, record);
-    process_threads_[thread.process].insert(thread);
-    record.task_order = &task_orders_[thread.process];
-    process_runnable_counts_.try_emplace(thread.process, 0);
-    task_history_.try_emplace(thread.process);
     if (runnable) {
-        transition_state(thread, record, XnuThreadState::Runnable);
+        transition_state(record, XnuThreadState::Runnable);
         performance_counters().record_scheduler_runnable_transition();
         begin_runnable_generation(record);
         enqueue(record, QueuePosition::Back);
@@ -142,14 +155,14 @@ bool XnuScheduler::remove_thread(XnuThreadId thread, std::uint64_t pending_ticks
     if (iterator->second.info.state == XnuThreadState::Waiting) {
         --waiting_count_;
     } else {
-        transition_state(thread, iterator->second, XnuThreadState::Waiting);
+        transition_state(iterator->second, XnuThreadState::Waiting);
     }
     release_processor_context(iterator->second);
-    auto& retired = task_history_.at(thread.process).terminated_user_ticks;
+    auto& retired = iterator->second.task->terminated_user_ticks;
     retired = saturating_add(retired,
         saturating_add(iterator->second.user_ticks, pending_ticks));
     remove_from_queue(thread, iterator->second);
-    unindex_thread(thread);
+    unindex_thread(iterator->second);
     untrack_usage(iterator->second);
     threads_.erase(iterator);
     return true;
@@ -207,8 +220,8 @@ bool XnuScheduler::replace_process_threads(
 
 std::size_t XnuScheduler::process_runnable_count(std::uint32_t process) const
 {
-    const auto iterator = process_runnable_counts_.find(process);
-    return iterator == process_runnable_counts_.end() ? 0 : iterator->second;
+    const auto iterator = task_history_.find(process);
+    return iterator == task_history_.end() ? 0 : iterator->second.runnable_count;
 }
 
 void XnuScheduler::queued_threads_by_age(
@@ -282,11 +295,11 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread(
     std::uint64_t oldest_enqueue_sequence =
         std::numeric_limits<std::uint64_t>::max();
     for (const auto process : processes) {
-        const auto task = task_orders_.find(process);
-        if (task == task_orders_.end())
+        const auto task = task_history_.find(process);
+        if (task == task_history_.end())
             continue;
         // The per-task priority list contains only queued records.
-        for (auto* item = task->second.first; item; item = item->rank.next) {
+        for (auto* item = task->second.rank.first; item; item = item->rank.next) {
             if (excluded == item->id)
                 continue;
             if (!oldest || item->runnable_enqueue_sequence < oldest_enqueue_sequence) {
@@ -323,9 +336,9 @@ std::optional<XnuThreadId> XnuScheduler::oldest_runnable_thread_except(
 std::optional<XnuThreadId> XnuScheduler::highest_priority_runnable_thread(
     std::uint32_t process, std::optional<XnuThreadId> excluded) const
 {
-    const auto task = task_orders_.find(process);
-    return task == task_orders_.end() ? std::nullopt
-        : task->second.head(&ThreadRecord::rank, excluded);
+    const auto task = task_history_.find(process);
+    return task == task_history_.end() ? std::nullopt
+        : task->second.rank.head(&ThreadRecord::rank, excluded);
 }
 
 bool XnuScheduler::make_runnable(XnuThreadId thread)
@@ -347,7 +360,7 @@ bool XnuScheduler::make_runnable(XnuThreadId thread)
         performance_counters().record_scheduler_runnable_transition();
         performance_counters().record_scheduler_wakeup(false, false);
     }
-    transition_state(thread, record, XnuThreadState::Runnable);
+    transition_state(record, XnuThreadState::Runnable);
     begin_runnable_generation(record);
     if (!host_continuation) {
         record.info.remaining_quantum = quantum_for(record);
@@ -434,7 +447,7 @@ bool XnuScheduler::block(XnuThreadId thread)
     const auto was_waiting = record.info.state == XnuThreadState::Waiting;
     remove_from_queue(thread, record);
     record.enqueued_at = { };
-    transition_state(thread, record, XnuThreadState::Waiting);
+    transition_state(record, XnuThreadState::Waiting);
     if (!was_waiting) {
         ++waiting_count_;
         performance_counters().record_scheduler_block();
@@ -467,7 +480,7 @@ bool XnuScheduler::suspend_thread(XnuThreadId thread, XnuThreadSuspension reason
             release_processor_context(record);
         remove_from_queue(thread, record);
         record.enqueued_at = { };
-        transition_state(thread, record, XnuThreadState::Waiting);
+        transition_state(record, XnuThreadState::Waiting);
         ++waiting_count_;
         performance_counters().record_scheduler_block();
     }
@@ -489,13 +502,13 @@ bool XnuScheduler::resume_thread(XnuThreadId thread, XnuThreadSuspension reason)
     if (!record.resume_runnable) {
         if (record.host_await) {
             --waiting_count_;
-            transition_state(thread, record, XnuThreadState::HostAwait);
+            transition_state(record, XnuThreadState::HostAwait);
         }
         return true;
     }
     record.resume_runnable = false;
     --waiting_count_;
-    transition_state(thread, record, XnuThreadState::Runnable);
+    transition_state(record, XnuThreadState::Runnable);
     begin_runnable_generation(record);
     record.info.remaining_quantum = quantum_for(record);
     record.info.computation_metered = 0;
@@ -928,7 +941,7 @@ bool XnuScheduler::cancel_reserved_slice(const XnuScheduledSlice& slice)
         return true;
     }
     record->front_continuation = slice.front_continuation;
-    transition_state(slice.thread, *record, XnuThreadState::Runnable);
+    transition_state(*record, XnuThreadState::Runnable);
     enqueue(*record, QueuePosition::Restore);
     return true;
 }
@@ -989,7 +1002,7 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next_for_execution(
     XnuScheduledSlice slice { thread, processor, record.info.remaining_quantum,
         record.enqueued_at, record.runnable_generation, record.front_continuation };
     remove_from_queue(thread, record);
-    transition_state(thread, record, XnuThreadState::Running);
+    transition_state(record, XnuThreadState::Running);
     if (selection != Selection::Immediate) {
         if (++next_execution_token_ == 0)
             ++next_execution_token_;
@@ -1092,11 +1105,10 @@ XnuPreemption XnuScheduler::evaluate_preemption(const XnuThreadSchedulingInfo* c
             });
     };
     if (!completed_lanes.empty() && occupied(*head)) {
-        const auto next = peek_matching_for_processor(processor,
-            [&](auto id) { return !occupied(threads_.at(id)); });
-        if (!next)
+        head = matching_record(processor, SIZE_MAX,
+            [&](const ThreadRecord& record) { return !occupied(record); });
+        if (!head)
             return observe(XnuPreemption::None);
-        head = &threads_.at(*next);
     }
     const auto& candidate = head->info;
     const auto candidate_priority = candidate.scheduled_priority;
@@ -1211,7 +1223,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
             if (record.info.state == XnuThreadState::Waiting) {
                 --waiting_count_;
             }
-            transition_state(thread, record, XnuThreadState::HostAwait);
+            transition_state(record, XnuThreadState::HostAwait);
         }
         if (record.info.remaining_quantum == 0) {
             performance_counters().record_scheduler_quantum_expiry();
@@ -1246,7 +1258,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     if (completion == XnuSliceCompletion::Block) {
         if (record.wake_pending) {
             record.wake_pending = false;
-            transition_state(thread, record, XnuThreadState::Runnable);
+            transition_state(record, XnuThreadState::Runnable);
             performance_counters().record_scheduler_runnable_transition();
             begin_runnable_generation(record);
             record.info.remaining_quantum = quantum_for(record);
@@ -1255,7 +1267,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
             enqueue(record, QueuePosition::Back);
             return true;
         }
-        transition_state(thread, record, XnuThreadState::Waiting);
+        transition_state(record, XnuThreadState::Waiting);
         release_processor_context(record);
         ++waiting_count_;
         performance_counters().record_scheduler_block();
@@ -1278,14 +1290,14 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
         // continuation contract: otherwise an equal-priority peer can remain
         // runnable for hundreds of host milliseconds while an expensive HLE
         // syscall consumes almost no Guest instruction ticks.
-        transition_state(thread, record, XnuThreadState::Runnable);
+        transition_state(record, XnuThreadState::Runnable);
         performance_counters().record_scheduler_runnable_transition();
         begin_runnable_generation(record);
         enqueue(record, QueuePosition::Back);
     } else if (completion == XnuSliceCompletion::Yield || quantum_expired) {
         record.info.remaining_quantum = quantum_for(record);
         recompute_priority(thread, record);
-        transition_state(thread, record, XnuThreadState::Runnable);
+        transition_state(record, XnuThreadState::Runnable);
         performance_counters().record_scheduler_runnable_transition();
         begin_runnable_generation(record);
         if (completion != XnuSliceCompletion::Yield && record.info.timeshare &&
@@ -1298,7 +1310,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
             enqueue(record, QueuePosition::Back);
         }
     } else {
-        transition_state(thread, record, XnuThreadState::Runnable);
+        transition_state(record, XnuThreadState::Runnable);
         performance_counters().record_scheduler_runnable_transition();
         begin_runnable_generation(record);
         enqueue(record, QueuePosition::Front);
@@ -1325,7 +1337,7 @@ void XnuScheduler::install_processor_context(
         return;
     // XNU thread_invoke charges the incoming thread, including returns
     // from idle. Aggregate at task lifetime; avoid scanning retired threads.
-    ++task_history_.at(record.id.process).context_switches;
+    ++record.task->context_switches;
     release_processor_context(record);
     processor_contexts_[processor] = record.id;
 }
@@ -1473,8 +1485,7 @@ bool XnuScheduler::is_runnable_state(XnuThreadState state)
            state == XnuThreadState::Running;
 }
 
-void XnuScheduler::transition_state(
-    XnuThreadId thread, ThreadRecord& record, XnuThreadState state)
+void XnuScheduler::transition_state(ThreadRecord& record, XnuThreadState state)
 {
     const auto was_active = record.info.state != XnuThreadState::Waiting;
     const auto active = state != XnuThreadState::Waiting;
@@ -1487,18 +1498,13 @@ void XnuScheduler::transition_state(
     const auto was_runnable = is_runnable_state(record.info.state);
     const auto is_runnable = is_runnable_state(state);
     if (was_runnable != is_runnable) {
-        if (is_runnable) {
-            ++process_runnable_counts_[thread.process];
-        } else {
-            const auto iterator = process_runnable_counts_.find(thread.process);
-            if (iterator == process_runnable_counts_.end() ||
-                iterator->second == 0) {
-                throw std::logic_error {
-                    "XNU process runnable count is inconsistent"
-                };
-            }
-            --iterator->second;
-        }
+        auto& count = record.task->runnable_count;
+        if (is_runnable)
+            ++count;
+        else if (count)
+            --count;
+        else
+            throw std::logic_error { "XNU process runnable count is inconsistent" };
     }
     record.info.state = state;
 }
@@ -1535,22 +1541,17 @@ void XnuScheduler::unindex_failsafe(
     }
 }
 
-void XnuScheduler::unindex_thread(XnuThreadId thread)
+void XnuScheduler::unindex_thread(const ThreadRecord& record)
 {
-    const auto thread_iterator = threads_.find(thread);
-    if (thread_iterator != threads_.end()) {
-        unindex_depression(thread, thread_iterator->second);
-        unindex_failsafe(thread, thread_iterator->second);
-    }
+    const auto thread = record.id;
+    unindex_depression(thread, record);
+    unindex_failsafe(thread, record);
     const auto process_iterator = process_threads_.find(thread.process);
     if (process_iterator == process_threads_.end())
         return;
     process_iterator->second.erase(thread);
-    if (process_iterator->second.empty()) {
-        task_orders_.erase(thread.process);
-        process_runnable_counts_.erase(thread.process);
+    if (process_iterator->second.empty())
         process_threads_.erase(process_iterator);
-    }
 }
 
 void XnuScheduler::advance_scheduler_time(std::uint64_t consumed_ticks)

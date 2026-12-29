@@ -172,9 +172,19 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
 }
 
 std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
-    const XnuScheduler& scheduler, GuestDispatchObservation observation)
+    const XnuScheduler& scheduler, const GuestDispatchObservation& supplied)
 {
-    const auto yielded = observation.realtime_yielded_thread;
+    const auto yielded = supplied.realtime_yielded_thread;
+    // Only a yield can require a private, filtered copy of the hints.
+    std::optional<GuestDispatchObservation> filtered;
+    if (yielded) {
+        auto& hints = filtered.emplace(supplied);
+        for (auto* target : { &hints.input_target_thread, &hints.queued_input_thread,
+                 &hints.frame_dependency_thread, &hints.ipc_dependency_thread })
+            if (*target == yielded)
+                target->reset();
+    }
+    const auto& observation = filtered ? *filtered : supplied;
     // Native admission chooses the leader before assigning its lane.
     // Preserve XNU priority across all lanes and bound bypasses below.
     const auto priority_head = scheduler.peek_next_for_any_processor();
@@ -201,15 +211,6 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
         return thread;
     };
-    if (yielded) {
-        for (auto* target : { &observation.input_target_thread,
-                 &observation.queued_input_thread, &observation.frame_dependency_thread,
-                 &observation.ipc_dependency_thread }) {
-            if (*target == yielded)
-                target->reset();
-        }
-    }
-
     if (frame && !fifo_turn && native_bypasses_ < burst_limit) {
         ++native_bypasses_;
         return grant(observation.frame_preference_thread);

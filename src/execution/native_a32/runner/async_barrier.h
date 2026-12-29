@@ -80,6 +80,9 @@ static void begin_quiesce(void)
             wait_private(&runner_locks[ACTIVE_VM_USERS], users);
         vm_op_lock();
     }
+    // Admission is closed and all users have left. This also covers idle
+    // channels that could otherwise reuse a timer across a VM reset.
+    invalidate_async_watchdogs();
 }
 
 static void end_quiesce(void)
@@ -99,17 +102,18 @@ static bool interrupted(const struct Carrier *carrier)
 
 static bool park_guest(struct Carrier *carrier, uint32_t pc)
 {
+    const uint64_t deadline = carrier->async->run_deadline_ns;
+    invalidate_watchdog(carrier);
     leave_vm();
     vm_op_lock();
     enter_vm_locked();
     uint64_t now;
     if (interrupted(carrier) || !(page_flags(pc) & ILEMU_A32_EXEC) ||
-        !read_monotonic(carrier, &now) || now >= carrier->watchdog_deadline_ns)
+        !read_monotonic(carrier, &now) || now >= deadline)
         return false;
-    const struct ClockParts remaining = split_nanoseconds(carrier->watchdog_deadline_ns - now);
-    const struct itimerspec timer = { .it_value = {
-        .tv_sec = (time_t)remaining.seconds, .tv_nsec = (long)remaining.nanoseconds } };
-    if (CALL(__NR_timer_settime, carrier->timer_id, 0, &timer) < 0)
+    // Keep the cache invalid even after a successful resume. A second
+    // pause in this RUN still uses the same original deadline.
+    if (arm_deadline(carrier, deadline))
         return false;
     if (quiescing() || interrupted(carrier))
         shorten_timer(carrier);

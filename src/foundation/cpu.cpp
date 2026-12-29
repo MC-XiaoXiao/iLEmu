@@ -768,6 +768,8 @@ public:
 #endif
     void set_compilation_mode(JitCompilationMode mode) noexcept
     {
+        if (mode != compilation_mode_)
+            native_page_key_valid_ = false;
         compilation_mode_ = mode;
         artifact_key_base_.codegen_options = jit_artifact_codegen_options |
             (mode == JitCompilationMode::Baseline ? 2U << 8U : 0U) |
@@ -945,7 +947,7 @@ public:
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
             return miss();
         try {
-            const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
+            const auto* key = native_artifact_key(location_descriptor);
             if (!key)
                 return miss();
             bool admit_native_pack = true;
@@ -954,8 +956,8 @@ public:
                 !bound_immutable_cache->slab->immutable_sealed())
                 admit_native_pack = false;
 #endif
-            auto lookup = artifact_store_->lookup(
-                *key, artifact_retention_, false,
+            const auto hash = JitArtifactKeyHash::with_location(native_page_prefix_, location_descriptor);
+            auto lookup = artifact_store_->lookup_hashed(*key, hash, artifact_retention_, false,
                 native_template_lookup_receipt_, admit_native_pack);
             if (!lookup || !lookup.artifact->data.native_template ||
                 lookup.artifact->data.native_template->LocationDescriptor() !=
@@ -1663,6 +1665,7 @@ public:
         if (immutable_code_page_) {
             if (const auto value = immutable_code_page_->read32(memory_, address))
                 return value;
+            native_page_key_valid_ = false;
             immutable_code_page_.reset();
         }
         // Pinned immutable reads cannot fault or record VM events. Switch the
@@ -2020,6 +2023,7 @@ public:
         std::chrono::nanoseconds host_slice_budget =
             default_host_cooperative_slice_budget)
     {
+        native_page_key_valid_ = false;
         immutable_code_page_.reset();
         ticks_remaining_ = ticks;
         consumed_ = 0;
@@ -2335,9 +2339,10 @@ private:
         if ((pin_on_lookup || residency == ExecutableBackingResidency::Resident) && size != 0 &&
             size <= AddressSpace::page_size &&
             address % AddressSpace::page_size <= AddressSpace::page_size - size) {
-            auto page = memory_.pin_immutable_executable_page(address);
+            auto page = memory_.pin_immutable_executable_page(address, true);
             if (page) {
                 if (const auto identity = page->backing_identity(memory_, address, size)) {
+                    native_page_key_valid_ = false;
                     immutable_code_page_ = std::move(page);
                     return identity;
                 }
@@ -2347,6 +2352,30 @@ private:
     }
 
     enum class ArtifactKeyUse { Lookup, NativeLookup, Capture };
+
+    // This key belongs to the current immutable_code_page_ pin. Replacing
+    // the pin or changing codegen options discards the cached prefix. A cold
+    // mapped-only identity, overlay or mutable CPU model is never reused.
+    [[nodiscard]] const JitArtifactKey* native_artifact_key(std::uint64_t descriptor) noexcept
+    {
+        const auto pc = static_cast<std::uint32_t>(descriptor);
+        if (native_page_key_valid_ && immutable_code_page_ &&
+            immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t))) {
+            native_page_key_.location_descriptor = descriptor;
+            native_page_key_.guest_pc = pc;
+            native_page_key_.thumb = ((descriptor >> 32U) & 1U) != 0;
+        } else {
+            const auto key = make_artifact_key(descriptor, ArtifactKeyUse::NativeLookup);
+            if (!key)
+                return nullptr;
+            native_page_key_ = *key;
+            native_page_prefix_ = JitArtifactKeyHash::prefix(*key);
+            native_page_key_valid_ = fixed_artifact_model_ && immutable_code_page_ &&
+                immutable_code_page_->identity &&
+                immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t));
+        }
+        return &native_page_key_;
+    }
 
     [[nodiscard]] std::optional<JitArtifactKey> make_artifact_key(
         std::uint64_t location_descriptor, ArtifactKeyUse use = ArtifactKeyUse::Lookup) const noexcept
@@ -2580,6 +2609,9 @@ private:
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     JitArtifactKey artifact_key_base_;
+    JitArtifactKey native_page_key_;
+    std::size_t native_page_prefix_ {};
+    mutable bool native_page_key_valid_ {};
     bool fixed_artifact_model_ {};
     AddressSpace& memory_;
     ExecutionContext* const execution_context_;

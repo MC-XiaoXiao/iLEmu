@@ -177,6 +177,9 @@ struct Runtime {
     // Control-owner projection of occupied virtual processors. Native peers
     // release on collection, JIT lanes when removed for ordered commit.
     std::uint64_t worker_processors {};
+    // A hint into the control owner's current, unpublished JIT batch.
+    // Always validate the owner at this position before using it.
+    std::size_t jit_reservation_index {};
     static constexpr std::uint8_t initial_compute_credit = 1;
     std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
         std::array<std::uint8_t, maximum_guest_threads> credits;
@@ -256,15 +259,21 @@ struct Runtime {
     ~Runtime()
     {
         PerformanceLatencyScope latency { PerfLatencyKind::RuntimeDestructor };
-        static_cast<void>(work_epoch.begin_transition());
-        for (const auto& precompile : precompile_tasks)
-            precompile.cancel();
-        if (execution_prepare_task)
-            execution_prepare_task->cancel();
-        if (cpus)
-            cpus->quiesce_precompilation();
-        if (execution_prepare_task)
-            execution_prepare_task->wait_finished();
+        // Every JIT runtime installs a work signal before accepting work.
+        // Native-only pools have no compiler lanes. Once preparation is
+        // finished they need only CpuCluster's own destruction barrier.
+        const bool preparing = execution_prepare_task && !execution_prepare_task->finished();
+        if (jit_work_signal || !precompile_tasks.empty() || preparing) {
+            static_cast<void>(work_epoch.begin_transition());
+            for (const auto& precompile : precompile_tasks)
+                precompile.cancel();
+            if (preparing)
+                execution_prepare_task->cancel();
+            if (cpus)
+                cpus->quiesce_precompilation();
+            if (preparing)
+                execution_prepare_task->wait_finished();
+        }
         pending_exec.reset();
         std::vector<bool> { }.swap(allocated);
         kernel.reset();

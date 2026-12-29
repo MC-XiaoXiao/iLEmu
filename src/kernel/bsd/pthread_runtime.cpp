@@ -337,7 +337,7 @@ void CompatibilityKernel::clear_thread_pthread_state(std::size_t processor)
 {
     note_workqueue_kevent_transition();
     thread_working_directories_.erase(processor);
-    if (const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    if (const auto queue = workqueue_entry_locked();
         queue != kqueues_.end()) {
         for (auto& registration : queue->second)
             if (registration.workqueue_servicer == processor)
@@ -715,10 +715,6 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         constexpr std::uint32_t thread_set_concurrency = 8U;
         constexpr std::uint32_t query_dispatch_spi = 16U;
         constexpr std::uint32_t request_dispatch_threads = 32U;
-        if (thread_only && registers[0] != query_dispatch_spi && registers[0] != queue_remove &&
-            (!pthread_runtime_.workqueue_open() || (registers[0] != queue_add &&
-                registers[0] != thread_return && registers[0] != thread_kevent_return)))
-            return false;
         // Feature discovery precedes workq_open. XNU only requires that the
         // process has registered its pthread entry points at this stage.
         if (registers[0] == query_dispatch_spi) {
@@ -741,6 +737,19 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         const auto raw_priority = registers[3];
         const auto priority =
             raw_priority & ~DarwinPthreadRuntime::workqueue_overcommit;
+        // When scheduling state is external, the caller is the only
+        // worker known to be active without invoking a scheduler callback.
+        const auto minimum_active = [&] {
+            if (!thread_scheduling_state_query_)
+                return workqueue_active_workers();
+            DarwinPthreadRuntime::ActiveWorkers active;
+            if (const auto current = pthread_runtime_.worker(
+                    static_cast<std::uint32_t>(cpu.processor_id())); current && !current->idle) {
+                ++active.priorities[current->priority];
+                ++active.classes[current->thread_class];
+            }
+            return active;
+        };
         if (operation == request_dispatch_threads) {
             const auto count = affinity;
             const auto decoded =
@@ -750,10 +759,27 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return true;
             }
+            // No older item can become eligible, and every new request
+            // targets the same saturated class. A single eligibility pass
+            // below preserves the runtime's limit flags for the whole batch.
+            DarwinPthreadRuntime::ActiveWorkers active;
+            if (thread_only) {
+                if (decoded->overcommit || pthread_runtime_.has_pending_workitems())
+                    return false;
+                active = minimum_active();
+                if (active.classes[decoded->thread_class] < pthread_runtime_.target_concurrency(decoded->queue))
+                    return false;
+            }
             if (!pthread_runtime_.request_dispatch_threads(count,
                     decoded->queue, decoded->overcommit,
                     decoded->thread_class)) {
                 bsd_error(cpu, darwin::error::no_memory);
+                return true;
+            }
+            if (thread_only) {
+                static_cast<void>(pthread_runtime_.take_workitem(
+                    active, std::nullopt, !pthread_runtime_.idle_worker(), true));
+                bsd_success(cpu, 0);
                 return true;
             }
             for (std::uint32_t index = 0; index < count; ++index) {
@@ -772,16 +798,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             if (thread_only) {
                 if (overcommit || priority >= pthread_runtime_.workqueue_priority_count())
                     return false;
-                // With a scheduler query installed, only the caller is known
-                // to be running. Use that lower bound to prove saturation.
-                DarwinPthreadRuntime::ActiveWorkers active;
-                if (!thread_scheduling_state_query_) {
-                    active = workqueue_active_workers();
-                } else if (const auto current = pthread_runtime_.worker(
-                               static_cast<std::uint32_t>(cpu.processor_id())); current && !current->idle) {
-                    ++active.priorities[current->priority];
-                    ++active.classes[current->thread_class];
-                }
+                const auto active = minimum_active();
                 std::size_t count = 0;
                 for (unsigned i = 0; i <= priority; ++i)
                     count += active.priorities[i];
@@ -818,11 +835,13 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             return true;
         }
         if (operation == thread_set_concurrency) {
+            if (thread_only && pthread_runtime_.has_pending_workitems())
+                return false;
             if (!pthread_runtime_.set_target_concurrency(priority, affinity)) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return true;
             }
-            if (!service_bsd_workqueue(&cpu)) {
+            if (!thread_only && !service_bsd_workqueue(&cpu)) {
                 bsd_error(cpu, darwin::error::no_memory);
                 return true;
             }
@@ -872,6 +891,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                         return false;
                 }
                 lane_item = pthread_runtime_.take_workitem(active, processor);
+                if (!lane_item)
+                    return false;
             }
             if (!worker) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -883,9 +904,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
             }
-            if (const auto queue =
-                    kqueues_.find(darwin::kqueue::workqueue_descriptor);
-                queue != kqueues_.end()) {
+            if (const auto queue = workqueue_entry_locked(); queue != kqueues_.end()) {
                 for (auto& registration : queue->second)
                     if (registration.workqueue_servicer == processor)
                         registration.workqueue_servicer.reset();
@@ -904,8 +923,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                     bsd_error(cpu, bsd_support::bad_address);
                     return true;
                 }
-                kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor,
-                    std::vector<KeventRegistration> { });
+                ensure_workqueue_entry();
                 std::uint32_t errors = 0U;
                 for (std::uint32_t index = 0U; index < affinity; ++index) {
                     const auto value = wire.read(memory_, item_address +

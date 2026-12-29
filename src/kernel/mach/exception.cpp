@@ -74,12 +74,13 @@ bool CompatibilityKernel::complete_cpu_exception(
             exception.codes[1] < stack_top) {
             exception.signal = 11U;
             constexpr auto bit = 1U << 10U;
-            auto& action = signal_actions_[exception.signal];
+            auto action = signal_actions_[exception.signal];
             if (action[0] == darwin::signal::ignore_action ||
                 (signal_state_.mask(processor) & bit) ||
                 (signal_state_.waiting_for(processor) & bit) ||
                 !(action[3] & darwin::signal_context::on_stack_action)) {
                 action[0] = darwin::signal::default_action;
+                set_signal_action(exception.signal, action);
                 if (signal_state_.waiting_for(processor) & bit)
                     signal_state_.resume(processor);
                 static_cast<void>(signal_state_.update(

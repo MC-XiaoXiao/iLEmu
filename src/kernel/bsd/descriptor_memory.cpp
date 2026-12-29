@@ -1038,7 +1038,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         }
         // XNU attaches descriptor filters to an fd-table entry. Replacing the
         // destination closes that entry and detaches every associated knote.
-        static_cast<void>(release_file_descriptor(destination));
+        // Inline admission pins an empty destination under the task lock.
+        if (!thread_only)
+            static_cast<void>(release_file_descriptor(destination));
         if (const auto file = file_descriptors_.find(source);
             file != file_descriptors_.end()) {
             file_descriptors_[destination] = file->second;
@@ -1192,7 +1194,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             // All descriptor types, including BPF and kqueues, already share
             // the dup2 state-copy path. The selected slot is empty here.
             registers[1] = *destination;
-            dispatch_bsd_descriptor_memory(cpu, darwin::syscall::duplicate_to);
+            dispatch_bsd_descriptor_memory(cpu, darwin::syscall::duplicate_to, thread_only);
             registers[1] = command;
             if ((cpu.cpsr() & bsd_support::carry_flag) == 0U) {
                 descriptor_flags_[*destination] =

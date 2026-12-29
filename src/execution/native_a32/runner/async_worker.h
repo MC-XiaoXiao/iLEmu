@@ -84,13 +84,14 @@ static bool next_async_run(struct Carrier *carrier)
         vm_op_lock();
         const int error = repair.operation ?
             repair_run_page(&repair, input + sizeof(state->request), bytes, true) : 0;
-        __builtin_memcpy_inline(&state->view, &kernel_views[__atomic_load_n(&kernel_view_idx,
-                                __ATOMIC_ACQUIRE)], sizeof(state->view));
         if (error) {
             vm_op_unlock();
             async_reply(state, error);
             continue;
         }
+        if (state->request.reserved & ILEMU_A32_KERNEL_ENTRY)
+            __builtin_memcpy_inline(&state->view, &kernel_views[__atomic_load_n(&kernel_view_idx,
+                                    __ATOMIC_ACQUIRE)], sizeof(state->view));
         enter_vm_locked();
         carrier->request = &state->request;
         carrier->result = &state->result;
