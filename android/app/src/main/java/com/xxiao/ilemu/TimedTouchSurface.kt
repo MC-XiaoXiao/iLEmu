@@ -5,12 +5,24 @@ import android.hardware.Sensor
 import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.SurfaceHolder
 import android.view.View
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
 import kotlin.math.sqrt
 
 internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface(context) {
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        super.surfaceCreated(holder)
+        NativeBridge.setSurfaceAvailable(true)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // Stop presentation before SDL releases its ANativeWindow.
+        NativeBridge.setSurfaceAvailable(false)
+        super.surfaceDestroyed(holder)
+    }
+
     private companion object {
         const val CANCELLED_PRESSURE = -1f
         const val STRIDE = 6

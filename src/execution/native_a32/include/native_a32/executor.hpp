@@ -21,9 +21,11 @@ public:
     static bool available() noexcept;
     static void validate_runner_path(const std::filesystem::path&);
     static ExecutorFactory make_factory(std::filesystem::path);
+    void prepare(InstructionSource&, const std::function<bool()>&) override;
     RunResult run(CpuThreadState&, InstructionSource&, const RunRequest&) override;
     void request_stop(StopReason reason) noexcept override { stop_.request(reason); }
     void clear_stop() noexcept override { static_cast<void>(stop_.consume()); }
+    bool has_code_cache() const noexcept override { return false; }
     void clear_exclusive_state() override;
 
 private:

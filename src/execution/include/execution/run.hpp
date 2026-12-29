@@ -91,11 +91,15 @@ struct SvcBatch {
 // bridges whose only inputs are r0..r3. Replay every accepted call in
 // order before processing the next stop. The backend may always decline.
 struct RegisterCallBatch {
-    static constexpr unsigned capacity = 16;
+    // Keep this equal to ILEMU_A32_MAX_REGISTER_CALLS in the native-a32
+    // protocol. This header is shared by non-native backends and cannot
+    // include the wire protocol without creating a dependency cycle.
+    static constexpr unsigned capacity = 32;
     struct Entry { std::uint32_t address, instruction; };
-    struct Call { std::uint32_t index, arguments[4]; };
+    struct Call { std::uint32_t index, arguments[20]; };
     std::array<Entry, capacity> entries {};
     std::array<Call, capacity> calls {};
+    std::array<unsigned char, capacity> stack_words {};
     // A prefixed bridge must stop before a different explicit context.
     std::optional<std::uint32_t> required_r0;
     unsigned completed = 0;
@@ -112,6 +116,7 @@ struct RunRequest {
     std::uint64_t guest_thread_incarnation = 0;
     SvcBatch* svc_batch = nullptr;
     RegisterCallBatch* register_calls = nullptr;
+    std::chrono::steady_clock::time_point sampled_at {};
 };
 struct RunResult {
     StopReason reason = StopReason::None;
@@ -308,11 +313,13 @@ public:
 class Executor {
 public:
     virtual ~Executor() = default;
+    virtual void prepare(InstructionSource&, const std::function<bool()>&) { }
     virtual RunResult run(
         CpuThreadState&, InstructionSource&, const RunRequest&) = 0;
     virtual void request_stop(StopReason) noexcept = 0;
     virtual void clear_stop() noexcept = 0;
     // Owner-only, outside a backend invocation. Interpreters have no cache.
+    virtual bool has_code_cache() const noexcept { return true; }
     virtual void clear_cache() { }
     // Sources can inspect their entire instruction region during translation.
     // Backends without dependency tracking retain conservative invalidation.

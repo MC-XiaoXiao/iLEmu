@@ -13,11 +13,13 @@ namespace ilemu {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
+    // A nested queue can affect any cached parent, including via dup.
+    ++host_poll_descriptor_generation_;
+    note_timer_deadline_transition(false);
     if (queue_fd == darwin::kqueue::workqueue_descriptor) {
         ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
     }
-    workqueue_interest_cache_.reset();
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;
@@ -67,6 +69,18 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         found->flags &= ~darwin::kqueue::event_disable;
         return 0U;
     }
+    const auto poll_necp = [&](KeventRegistration& registration) {
+        if (signed_filter != darwin::kqueue::filter_read)
+            return;
+        const auto policy =
+            network_policy_descriptors_.find(static_cast<std::uint32_t>(ident));
+        if (policy != network_policy_descriptors_.end()) {
+            registration.necp_poll_generation =
+                policy->second->readable_generation();
+            registration.clear_delivered = false;
+            registration.inactive_source_io_generation.reset();
+        }
+    };
     if ((flags & darwin::kqueue::event_add) != 0) {
         if (signed_filter == darwin::kqueue::filter_read ||
             signed_filter == darwin::kqueue::filter_write ||
@@ -185,12 +199,28 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     current_exit_generation;
             }
         }
+        poll_necp(registration);
         if (found == queue->second.end()) {
             queue->second.push_back(registration);
         } else {
+            if (found->ident == ident && found->filter == signed_filter) {
+                if (!(filter_flags & ~found->filter_flags))
+                    registration.inactive_process_generation = found->inactive_process_generation;
+                if (signed_filter == darwin::kqueue::filter_mach_port &&
+                    found->empty_mach_queue_pid == process_.pid) {
+                    registration.resolved_mach_space_generation = found->resolved_mach_space_generation;
+                    registration.resolved_mach_object = found->resolved_mach_object;
+                    registration.resolved_mach_type = found->resolved_mach_type;
+                    registration.resolved_mach_pid = found->resolved_mach_pid;
+                    registration.empty_mach_queue_generation = found->empty_mach_queue_generation;
+                    registration.empty_mach_queue_object = found->empty_mach_queue_object;
+                    registration.empty_mach_queue_pid = found->empty_mach_queue_pid;
+                }
+            }
             *found = registration;
         }
     } else if (found != queue->second.end()) {
+        poll_necp(*found);
         if (signed_filter == darwin::kqueue::filter_user) {
             if ((flags & darwin::kqueue::event_trigger) != 0U ||
                 (filter_flags & darwin::kqueue::user_note_trigger) !=

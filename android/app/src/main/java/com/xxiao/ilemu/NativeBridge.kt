@@ -1,5 +1,6 @@
 package com.xxiao.ilemu
 
+import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.system.Os
@@ -38,15 +39,15 @@ internal object NativeBridge {
 
     // SDL sessions are exclusive. Keep dyld snapshots with their owner and
     // restore the application directory before another session can start.
-    private val appTemp = Os.getenv("TMPDIR")
+    private val appTemp = Os.getenv("ILEMU_SHARED_CACHE_DIR")
 
-    fun useContainerCache(directory: File) {
-        check(directory.isDirectory || directory.mkdirs()) { "无法创建容器缓存目录" }
-        Os.setenv("TMPDIR", directory.absolutePath, true)
+    fun useContainerCache(context: Context, directory: File) {
+        check(directory.isDirectory || directory.mkdirs()) { context.getString(R.string.error_container_cache_dir_create) }
+        setNativeCacheDirectory(directory.absolutePath)
     }
 
     @Synchronized fun releaseActivity() {
-        if (session.value?.owner != null && appTemp != null) Os.setenv("TMPDIR", appTemp, true)
+        if (session.value?.owner != null && appTemp != null) setNativeCacheDirectory(appTemp)
         session.value = null
     }
 
@@ -59,10 +60,13 @@ internal object NativeBridge {
         ContainerTasks.reclaimNativeSessionMemory()
     }
 
+    external fun notifyKeyInput()
     external fun observePanel(enabled: Boolean)
+    external fun setSurfaceAvailable(available: Boolean)
     external fun submitAndroidTouchBatch(sdlActivity: Class<*>, samples: IntArray,
         times: LongArray, count: Int)
     external fun isRunning(): Boolean
+    external fun installApplication(stagingDirectory: String): Int
     private val nativeCacheKey: SecretKey by lazy {
         val alias = "ilemu.native-cache.hmac.v1"
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

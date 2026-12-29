@@ -71,6 +71,7 @@ namespace {
         case GuestFileMutationKind::Write:
             return 1;
         case GuestFileMutationKind::Observation:
+        case GuestFileMutationKind::Metadata:
             return 0;
         }
         return 0;

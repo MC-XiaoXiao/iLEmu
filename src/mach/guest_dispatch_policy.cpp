@@ -183,8 +183,17 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     // Preserve XNU priority across all lanes and bound bypasses below.
     const auto priority_head = scheduler.peek_next_for_any_processor();
     const auto use_guest_priority = priority_head && priority_head != yielded;
-    const auto fifo_turn =
-        native_fifo_bypasses_ >= preferred_process_burst_limit;
+    // During a bounded input lease allow two ordinary bursts to drain
+    // the receiver and its renderer. Both priority and FIFO debt survive
+    // changes of owner, and the normal bound resumes as the lease ends.
+    // Native frame hints are bounded by the original edge/callback time.
+    // Preserve accumulated FIFO debt when the lease ends or the owner blocks.
+    const bool frame = observation.boost_ui && observation.frame_preference_thread &&
+        observation.frame_preference_thread != yielded && !observation.debugger_thread &&
+        !observation.explicit_handoff_thread && runnable(scheduler, *observation.frame_preference_thread);
+    const auto burst_limit = frame ? 24U : observation.boost_ui
+        ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
+    const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
     auto oldest = priority_head && scheduler.runnable_count() == 1U
         ? priority_head : scheduler.oldest_runnable_thread_except(yielded);
     if (!oldest && yielded)
@@ -205,12 +214,16 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         }
     }
 
+    if (frame && !fifo_turn && native_bypasses_ < burst_limit) {
+        ++native_bypasses_;
+        return grant(observation.frame_preference_thread);
+    }
     auto decision = decide_hint(scheduler, observation);
     // Reserve the last preferred turn for a ready guest launch destination
     // when display callbacks have kept the application off the fast path.
-    if ((native_bypasses_ == preferred_process_burst_limit - 1U ||
+    if ((native_bypasses_ == burst_limit - 1U ||
             (use_guest_priority &&
-                native_fifo_bypasses_ == preferred_process_burst_limit - 1U)) &&
+                native_fifo_bypasses_ == burst_limit - 1U)) &&
         observation.foreground_transition_process) {
         if (const auto launching = scheduler.highest_priority_runnable_thread(
                 *observation.foreground_transition_process, yielded)) {
@@ -219,6 +232,11 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         }
     }
     auto preferred = decision.preferred_thread;
+    // IPC hints identify a provider task by its oldest runnable member.
+    // Honor the task's run queue so a low-QoS sibling cannot take the
+    // donated turn ahead of a boosted receiver.
+    if (decision.reason == GuestDispatchReason::IpcDependency && preferred)
+        preferred = scheduler.highest_priority_runnable_thread(preferred->process, yielded);
     const auto ordinary_dependency = preferred &&
         ((decision.reason == GuestDispatchReason::RealtimeDependency &&
              preferred->process != observation.realtime_process) ||
@@ -237,7 +255,7 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
             preferred = active;
     }
     if (fifo_turn || !ordinary || !preferred || preferred == ordinary || preferred == yielded ||
-        ordinary_dependency || native_bypasses_ >= preferred_process_burst_limit) {
+        ordinary_dependency || native_bypasses_ >= burst_limit) {
         native_bypasses_ = 0U;
         return grant(ordinary);
     }

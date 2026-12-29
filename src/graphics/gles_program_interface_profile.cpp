@@ -5,6 +5,7 @@
 // Classify conventional compositor shader inputs from their GLSL contract.
 
 #include "graphics/gles_program_interface_profile.hpp"
+#include "graphics/gles_clip_position.hpp"
 #include "gles_shader_scan.hpp"
 
 #include <algorithm>
@@ -255,7 +256,7 @@ namespace {
     }
 
     bool simple_texture_vertex(const std::vector<std::string_view>& vertex,
-        std::string_view vertex_source)
+        std::string_view vertex_source, bool allow_velocity = false)
     {
         constexpr std::string_view position[] {
             "gl_Position", "=", "vertex_matrix", "*", "vertex_position", ";"
@@ -275,6 +276,20 @@ namespace {
         ++it;
         bool has_position = false, has_coordinate = false;
         while (it != vertex.end() && *it != "}") {
+            // A motion vector computed from the same input cannot change
+            // coverage. Match the whole block, including the two temporaries.
+            if (allow_velocity && *it == "highp") {
+                static const auto velocity = tokenize(R"(
+                    highp vec4 vp1 = vertex_position;
+                    highp vec4 vp0 = vertex_velocity_matrix * vertex_position;
+                    velocity = (vp1.xy / vp1.w) - (vp0.xy / vp0.w);
+                )");
+                if (static_cast<std::size_t>(vertex.end() - it) < velocity.size() ||
+                    !std::equal(velocity.begin(), velocity.end(), it))
+                    return false;
+                it += static_cast<std::ptrdiff_t>(velocity.size());
+                continue;
+            }
             const auto end = std::find(it, vertex.end(), ";");
             if (end == vertex.end())
                 return false;
@@ -291,6 +306,11 @@ namespace {
                     std::ranges::find(unused, *it) == std::end(unused))
                     return false;
                 for (auto token = it + 2; token != end; ++token) {
+                    // Restrict calls in the expanded path to constructors.
+                    // Out parameters must never rewrite the clip position.
+                    if (allow_velocity && *token == "(" && token[-1] != "vec3" &&
+                        token[-1] != "float")
+                        return false;
                     if (*token == "=" || *token == "{" || *token == "}" ||
                         ((*token == "+" || *token == "-") && token[1] == *token))
                         return false;
@@ -300,6 +320,36 @@ namespace {
         }
         return has_position && has_coordinate && it != vertex.end() &&
                it + 1 == vertex.end();
+    }
+
+    bool unconditional_color_write(const std::vector<std::string_view>& vertex,
+        std::string_view vertex_source, const std::vector<std::string_view>& fragment,
+        std::string_view fragment_source)
+    {
+        constexpr std::string_view matrix[] { "uniform", "highp", "mat4", "vertex_matrix", ";" };
+        constexpr std::string_view attribute[] { "attribute", "highp", "vec4", "vertex_position", ";" };
+        constexpr std::string_view output[] { "gl_FragData", "[", "0", "]", "=" };
+        if (!copy_directives(fragment_source) || has_helper_functions(fragment) ||
+            !contains_sequence(vertex, matrix) || !contains_sequence(vertex, attribute) ||
+            !simple_texture_vertex(vertex, vertex_source, true))
+            return false;
+        // Require one unconditional assignment to all four components. No
+        // branches, early exits, framebuffer fetch, sample mask or other
+        // built-ins. This does not restrict how the new color is computed.
+        const auto body = std::ranges::find(fragment, "{");
+        if (body == fragment.end() || fragment.back() != "}")
+            return false;
+        for (auto it = body + 1; it != fragment.end() - 1; ++it) {
+            if (*it == "{" || *it == "}" || *it == "if" || *it == "for" ||
+                *it == "while" || *it == "do" || *it == "switch" || *it == "?" ||
+                *it == "return" || *it == "discard" || *it == "inout" ||
+                (it->starts_with("gl_") && *it != "gl_FragData"))
+                return false;
+        }
+        const auto write = std::ranges::search(fragment, output);
+        return !write.empty() && write.begin() > body && write.end() < fragment.end() - 1 &&
+            *write.end() != "=" && (write.begin()[-1] == ";" || write.begin()[-1] == "{") &&
+            std::ranges::count(fragment, "gl_FragData") == 1;
     }
 
     // Match the complete fragment body. Replacing just a vec4 constructor
@@ -998,6 +1048,15 @@ static GlesProgramInterfaceProfile analyze_interface(
     const auto vertex_tokens = tokenize(vertex);
     const auto fragment_tokens = tokenize(fragment);
     result.opaque_texture_copy = opaque_texture_copy(vertex_tokens, vertex, uncommented);
+    // Tokenization does not implement preprocessor line splicing. Only
+    // prove coverage on unambiguous source, before comment removal.
+    const auto plain_source = [](std::string_view source) {
+        return source.find('\\') == source.npos && source.find('\0') == source.npos &&
+            source.find('\r') == source.npos;
+    };
+    if (plain_source(vertex) && plain_source(fragment))
+        result.unconditional_color_write = unconditional_color_write(
+            vertex_tokens, vertex, fragment_tokens, fragment);
     const auto vertex_declarations = declarations(vertex_tokens);
     const auto fragment_declarations = declarations(fragment_tokens);
     // The compositor adapter bypasses host linking. Retain the same typed
@@ -1275,6 +1334,137 @@ static GlesProgramInterfaceProfile analyze_interface(
         }
     }
     return result;
+}
+
+std::optional<GlesClipPositionAttribute> gles_clip_position_attribute(std::string_view source)
+{
+    // Only these literal preprocessor lines can occur in a proven shader.
+    // The stock numeric macros affect varying calculations only and cannot
+    // rewrite the declarations or the position expression.
+    if (source.size() > 64U * 1024U || source.find('\\') != std::string_view::npos ||
+        source.find('\0') != std::string_view::npos)
+        return std::nullopt;
+    // The tokenizer ends line comments and directives at LF. A bare CR
+    // can terminate a line for the GLSL compiler and expose another write.
+    for (auto cr = source.find('\r'); cr != std::string_view::npos;
+            cr = source.find('\r', cr + 1U)) {
+        if (cr + 1U == source.size() || source[cr + 1U] != '\n')
+            return std::nullopt;
+    }
+    for (auto hash = source.find('#'); hash != std::string_view::npos;
+            hash = source.find('#', hash + 1U)) {
+        const auto first = source.rfind('\n', hash);
+        const auto prior = source.substr(first == std::string_view::npos ? 0 : first + 1U,
+            first == std::string_view::npos ? hash : hash - first - 1U);
+        const auto newline = source.find('\n', hash);
+        auto directive = source.substr(hash, newline - hash);
+        const auto last = directive.find_last_not_of(" \t\r");
+        directive = directive.substr(0, last + 1U);
+        if (prior.find_first_not_of(" \t\r") != std::string_view::npos ||
+            (directive != "#version 100" && directive != "#define NOISE_SIZE 32" &&
+                directive != "#define DITHER_SCALE 128.0"))
+            return std::nullopt;
+    }
+    const auto tokens = tokenize(source);
+    const auto block = std::ranges::find(tokens, "{");
+    const auto end = std::ranges::find(tokens, "}");
+    if (block == tokens.end() || end == tokens.end() || end != tokens.end() - 1 ||
+        std::ranges::count(tokens, "{") != 1 || block - tokens.begin() < 4)
+        return std::nullopt;
+    const auto main = std::span { tokens.begin(), block };
+    constexpr std::array<std::string_view, 4> main_signature { "void", "main", "(", ")" };
+    constexpr std::array<std::string_view, 5> main_void_signature { "void", "main", "(", "void", ")" };
+    if (!std::ranges::equal(main.last(4), main_signature) &&
+        (main.size() < 5 || !std::ranges::equal(main.last(5), main_void_signature)))
+        return std::nullopt;
+    // No control flow can skip the single, unconditional position write.
+    constexpr std::array<std::string_view, 7> control_flow {
+        "if", "else", "for", "while", "do", "return", "switch"
+    };
+    if (std::ranges::any_of(control_flow, [&](auto word) {
+            return std::ranges::find(tokens, word) != tokens.end();
+        }))
+        return std::nullopt;
+    const auto output = std::ranges::find(tokens, "gl_Position");
+    if (output == tokens.end() || output <= block || output + 1 >= end ||
+        (*(output - 1) != "{" && *(output - 1) != ";") || *(output + 1) != "=")
+        return std::nullopt;
+    const auto value_begin = output + 2;
+    const auto statement_end = std::find(value_begin, end, ";");
+    if (statement_end == end)
+        return std::nullopt;
+    const auto value = std::span { value_begin, statement_end };
+    std::string_view name;
+    bool xy_only = false;
+    bool matrix_position = false;
+    if (value.size() == 1) {
+        name = value.front();
+    } else if (value.size() == 3 && value[0] == "vertex_matrix" &&
+        value[1] == "*" && value[2] == "vertex_position") {
+        name = value[2];
+        matrix_position = true;
+    } else if (value.size() == 12) {
+        const std::array<std::string_view, 12> construct {
+            "vec4", "(", value[2], ",", "0", ".", "0", ",", "1", ".", "0", ")"
+        };
+        if (!std::ranges::equal(value, construct))
+            return std::nullopt;
+        name = value[2];
+        xy_only = true;
+    } else {
+        return std::nullopt;
+    }
+    // Later statements may read the position in a varying expression.
+    // Only constructors and arithmetic are allowed in such expressions,
+    // with no second assignment, out argument, or increment.
+    for (auto begin = statement_end + 1; begin != end;) {
+        const auto next = std::find(begin, end, ";");
+        if (std::find(begin, next, "gl_Position") != next) {
+            const auto equal = std::find(begin, next, "=");
+            if (equal == next || std::find(begin, equal, "gl_Position") != equal)
+                return std::nullopt;
+            for (auto it = equal + 1; it != next; ++it) {
+                if (*it == "=" || *it == "?" || *it == ":" ||
+                    ((*it == "+" || *it == "-") && it + 1 != next && *it == *(it + 1)))
+                    return std::nullopt;
+                if (*it != "(" || it == equal + 1)
+                    continue;
+                const auto previous = *(it - 1);
+                if (identifier_character(previous.front()) && previous != "vec2" &&
+                    previous != "vec3" && previous != "vec4" && previous != "float")
+                    return std::nullopt;
+            }
+        }
+        begin = next == end ? end : next + 1;
+    }
+    // Before the certified assignment, each input name appears only in
+    // its global declaration. A local cannot shadow it at the assignment.
+    const auto declaration = std::find(tokens.begin(), block, name);
+    if (declaration == block || declaration - tokens.begin() < 2 ||
+        *(declaration + 1) != ";" ||
+        std::count(tokens.begin(), statement_end, name) != 2)
+        return std::nullopt;
+    const auto type = xy_only ? "vec2" : "vec4";
+    if (*(declaration - 1) != type)
+        return std::nullopt;
+    const bool explicit_highp = *(declaration - 2) == "highp";
+    if (explicit_highp && declaration - tokens.begin() < 3)
+        return std::nullopt;
+    const auto storage = explicit_highp ? declaration - 3 : declaration - 2;
+    if (*storage != "attribute" ||
+        (!explicit_highp && std::ranges::find(tokens, "precision") != tokens.end()))
+        return std::nullopt;
+    if (matrix_position) {
+        const auto uniform = std::find(tokens.begin(), block, "vertex_matrix");
+        constexpr std::array<std::string_view, 5> declaration_tokens {
+            "uniform", "highp", "mat4", "vertex_matrix", ";"
+        };
+        if (!explicit_highp || uniform == block || uniform - tokens.begin() < 3 ||
+            std::count(tokens.begin(), statement_end, "vertex_matrix") != 2 ||
+            !std::ranges::equal(std::span { uniform - 3, uniform + 2 }, declaration_tokens))
+            return std::nullopt;
+    }
+    return GlesClipPositionAttribute { name, xy_only, matrix_position };
 }
 
 std::shared_ptr<const GlesProgramInterfaceProfile> shader::cached_profile(

@@ -48,11 +48,20 @@ struct CameraHardwareProfile {
 
 enum class AudioHardwareProfile : std::uint8_t {
     CodecBaseband,
+    // The original phone records through the modem's duplex audio port.
+    BasebandMicrophone,
     CodecBasebandVoiceRouting,
     // Speaker-protection hardware exposes a separate Speaker endpoint in
     // addition to the codec/baseband/voice routing graph.
     CodecBasebandVoiceRoutingSpeakerProtection,
+    // No built-in microphone, and no external headset is attached.
+    CodecPlaybackOnly,
 };
+
+[[nodiscard]] constexpr bool has_builtin_microphone(AudioHardwareProfile profile)
+{
+    return profile != AudioHardwareProfile::CodecPlaybackOnly;
+}
 
 // A physical ambient-light controller is discovered by early ThermalMonitor
 // builds through the IOKit registry. Keep the service and calibration values in

@@ -2,6 +2,7 @@ package com.xxiao.ilemu.containers
 
 import android.content.Context
 import android.util.AtomicFile
+import com.xxiao.ilemu.R
 import com.xxiao.ilemu.firmware.DownloadState
 import com.xxiao.ilemu.firmware.FirmwareMetadata
 import com.xxiao.ilemu.replaceCommitted
@@ -28,11 +29,13 @@ internal class ContainerRepository(context: Context) {
         return Collections.unmodifiableList(List(array.length()) { Container.fromJson(array.getJSONObject(it)) })
     }
 
-    fun get(id: String): Container = list().firstOrNull { it.id == id } ?: error("容器不存在")
+    fun get(id: String): Container = list().firstOrNull { it.id == id } ?: error(context.getString(R.string.error_container_not_found))
 
     fun save(container: Container) = synchronized(lock) {
-        require(container.name.trim().length in 1..80) { "容器名称应为 1–80 个字符" }
-        require(container.cores in 1..8 && container.jitCacheMiB in 8..128)
+        require(container.name.trim().length in 1..80) { context.getString(R.string.container_name_length_error) }
+        require(container.cores in Container.AUTO_CORES..Container.MAX_CORES) {
+            context.getString(R.string.container_cores_range_error, Container.MAX_CORES)
+        }
         val entries = list().toMutableList()
         val position = entries.indexOfFirst { it.id == container.id }
         if (position < 0) entries.add(container) else entries[position] = container
@@ -70,10 +73,10 @@ internal class ContainerRepository(context: Context) {
         if (preferences.getBoolean("legacyRegistered", false)) return@synchronized
         val root = File(context.filesDir, "rootfs")
         if (root.isDirectory) {
-            val metadata = FirmwareMetadata.inspectRoot(root)
+            val metadata = FirmwareMetadata.inspectRoot(context, root)
             val previous = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE).getString("device", null)
             val device = previous ?: FirmwareMetadata.models().first().identifier
-            if (list().none { it.legacy }) save(Container(name = "已有容器", device = device,
+            if (list().none { it.legacy }) save(Container(name = context.getString(R.string.container_legacy_name), device = device,
                 version = metadata.version, build = metadata.build, ready = true, legacy = true))
         }
         preferences.edit().putBoolean("legacyRegistered", true).commit()

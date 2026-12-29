@@ -9,8 +9,17 @@
 #include "graphics/gles_abi.hpp"
 
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 namespace ilemu {
+
+class AddressSpace64;
+
+[[nodiscard]] constexpr bool valid_gles_pixel_alignment(std::uint32_t value)
+{
+    return value == 1 || value == 2 || value == 4 || value == 8;
+}
 
 struct GlesPixelUnpack {
     std::uint32_t alignment { gles_abi::default_pixel_alignment };
@@ -29,5 +38,14 @@ enum class GlesClientBitmapProfile {
     Standard,
     Sgx543AlignedClientBitmap,
 };
+
+// Decode an ES2 client image into the renderer's ARGB texels. A validated
+// producer pitch is used only without explicit pixel-store or SBPC layout.
+[[nodiscard]] std::uint32_t unpack_gles_texture_2d(AddressSpace64&,
+    std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
+    std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
+    const GlesPixelUnpack&, bool unpack_layout_explicit,
+    std::vector<std::uint32_t>& result,
+    std::optional<std::uint32_t> producer_row_bytes = std::nullopt);
 
 } // namespace ilemu

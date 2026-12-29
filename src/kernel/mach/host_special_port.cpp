@@ -11,7 +11,9 @@
 #include "mach/host_priv_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 
+#include "host/special_port.hpp"
 #include "support.hpp"
+#include "transport/kernel_reply.hpp"
 
 #include <array>
 #include <cstdint>
@@ -19,6 +21,75 @@
 #include <string>
 
 namespace ilemu {
+namespace {
+
+void replace_special_port_locked(KernelSharedState& state,
+    std::uint32_t which, std::uint32_t object)
+{
+    namespace ipc = xnu::ipc;
+    const auto previous = state.host_special_ports.find(which);
+    const auto prior_object = previous == state.host_special_ports.end()
+                                  ? ipc::null_name
+                                  : previous->second;
+    if (object == prior_object)
+        return;
+
+    if (object == ipc::null_name) {
+        state.host_special_ports.erase(which);
+    } else {
+        if (object != ipc::dead_name)
+            mach_support::retain_kernel_send_right_locked(state, object);
+        state.host_special_ports[which] = object;
+    }
+    mach_support::release_kernel_send_right_locked(state, prior_object);
+}
+
+} // namespace
+
+std::optional<std::uint32_t> host_mig::set_special_port_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    namespace ipc = xnu::ipc;
+    using namespace darwin::mig_wire;
+    using namespace mach_support;
+    using namespace xnu::mig::host_priv;
+
+    const auto reply = [&](std::uint32_t status) {
+        return mach_ipc::enqueue_kernel_reply_locked(state, request,
+            id(Routine::host_set_special_port),
+            std::array<std::uint32_t, 3> { 0, 1, status });
+    };
+    constexpr auto which_offset = host_set_special_port_arguments[1].request_offset;
+    constexpr auto port_offset = host_set_special_port_arguments[2].request_offset;
+    const auto& bytes = request.bytes;
+    if (bytes.size() != which_offset + sizeof(std::uint32_t) ||
+        (read_little_word(bytes, header_bits_offset) & message_complex_bit) == 0 ||
+        read_little_word(bytes, complex_descriptor_count_offset) != 1U)
+        return reply(darwin::mig::bad_arguments);
+
+    const auto metadata = read_little_word(bytes, port_offset + 8U);
+    const auto disposition = (metadata >> descriptor_disposition_shift) & 0xffU;
+    if (metadata >> descriptor_type_shift != port_descriptor_type ||
+        right_for_disposition(disposition) != ipc::Right::Send)
+        return reply(darwin::mig::type_error);
+
+    // Darwin 13 reserves slots 0-7 for the kernel and accepts slots 8-21.
+    const auto which = read_little_word(bytes, which_offset);
+    if (which < 8U || which > 21U)
+        return reply(darwin::mach::invalid_argument);
+
+    auto object = read_little_word(bytes, port_offset);
+    if (object != ipc::null_name && object != ipc::dead_name) {
+        const auto& rights = request.port_transfers;
+        if (rights.size() != 1U || rights.front().descriptor_offset != port_offset ||
+            rights.front().array_index || rights.front().right != ipc::Right::Send ||
+            !state.mach_port_objects.contains(rights.front().object))
+            return reply(darwin::mach::invalid_capability);
+        object = rights.front().object;
+    }
+    replace_special_port_locked(state, which, object);
+    return reply(darwin::mach::success);
+}
 
 bool CompatibilityKernel::dispatch_mach_host_special_port_message(
     Cpu& cpu, const MachMessageRequest& request)
@@ -146,27 +217,14 @@ bool CompatibilityKernel::dispatch_mach_host_special_port_message(
                     disposition != darwin::mig_wire::disposition_copy_send)) {
                 result = darwin::mach::invalid_capability;
             } else {
-                const auto previous = shared_state_->host_special_ports.find(*which);
-                const auto prior_object =
-                    previous == shared_state_->host_special_ports.end()
-                        ? 0U
-                        : previous->second;
                 if (disposition == darwin::mig_wire::disposition_move_send &&
                     *input_object != 0 &&
                     !mach_support::consume_moved_right_locked(*shared_state_, process_.pid,
                         *input_name, xnu::ipc::Right::Send, true)) {
                     result = darwin::mach::invalid_right;
                 } else {
-                    if (*input_object != 0 && *input_object != prior_object)
-                        mach_support::retain_kernel_send_right_locked(
-                            *shared_state_, *input_object);
-                    if (*input_object == 0)
-                        shared_state_->host_special_ports.erase(*which);
-                    else
-                        shared_state_->host_special_ports[*which] = *input_object;
-                    if (prior_object != 0 && prior_object != *input_object)
-                        mach_support::release_kernel_send_right_locked(
-                            *shared_state_, prior_object);
+                    replace_special_port_locked(*shared_state_, *which,
+                        *input_object);
                 }
             }
         }

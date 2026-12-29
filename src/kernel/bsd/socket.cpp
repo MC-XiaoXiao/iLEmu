@@ -211,6 +211,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 queue->ancillary.push_back(KernelSharedState::SocketAncillaryRecord {
                         ancillary_offset, std::move(transfers) });
             }
+            ++endpoint->second.description->lifetime->readiness_generation;
+            shared_state_->note_io_event_transition();
         }
         output_.write("[network] sendmsg pid=" +
                       std::to_string(process_.pid) + " fd=" +
@@ -243,7 +245,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         if (!host_sockets_.contains(fd) && !virtual_udp_sockets_.contains(fd) &&
             !socket_pair_endpoints_.contains(fd) &&
             !kernel_control_endpoints_.contains(fd) &&
-            !system_event_next_identifiers_.contains(fd)) {
+            !system_event_sockets_.contains(fd)) {
             bsd_error(cpu, bsd_support::not_connected);
             return;
         }
@@ -251,8 +253,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        if (receive_socket_bytes(cpu, fd, registers[1], registers[2],
-                *source)) {
+        const bool peek = (registers[3] & 0x2U) != 0; // MSG_PEEK
+        if (receive_socket_bytes(
+                cpu, fd, registers[1], registers[2], *source, { }, peek)) {
             return;
         }
         if ((registers[3] & darwin::socket::message_dont_wait) != 0 ||
@@ -263,7 +266,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         record_bsd_sleep();
         pending_socket_reads_[cpu.processor_id()] =
             PendingSocketRead { fd, registers[1], registers[2], *source,
-                cpu.processor_id(), std::nullopt };
+                cpu.processor_id(), std::nullopt, { }, { }, peek };
         process_.waiting_for_events = true;
         bsd_success(cpu, 0);
         cpu.halt(Dynarmic::HaltReason::UserDefined5);
@@ -450,7 +453,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 registers[0] == darwin::network::address_family_inet6) &&
             (registers[1] == darwin::socket::stream ||
                 registers[1] == darwin::socket::datagram)) {
-            if (host_network_policy_ == HostNetworkPolicy::Isolated &&
+            if ((host_network_policy_ == HostNetworkPolicy::Isolated ||
+                    host_network_policy_ == HostNetworkPolicy::Disabled) &&
                 registers[1] == darwin::socket::stream) {
                 const auto fd = allocate_file_descriptor();
                 if (!fd) {
@@ -469,9 +473,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_success(cpu, *fd);
                 return;
             }
-            if (host_network_policy_ != HostNetworkPolicy::Isolated) {
+            if (host_network_policy_ != HostNetworkPolicy::Isolated &&
+                host_network_policy_ != HostNetworkPolicy::Disabled) {
                 const auto created = HostSocket::create(host_network_policy_,
-                    registers[0], registers[1], registers[2]);
+                    registers[0], registers[1], registers[2],
+                    host_network_policy_ == HostNetworkPolicy::Host
+                        ? wifi_state_
+                        : nullptr);
                 if (!created.socket) {
                     output_.write("[network] socket-create failed pid=" +
                                   std::to_string(process_.pid) +
@@ -518,11 +526,11 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, *fd);
             return;
         }
+        // XNU rts_attach uses the protocol as a broadcast filter. The
+        // reachability client opens PF_ROUTE/SOCK_RAW/PF_ROUTE to receive
+        // only its direct RTM_GET_SILENT replies, not IP route broadcasts.
         if (registers[0] == darwin::route::protocol_family &&
-            registers[1] == darwin::socket::raw &&
-            (registers[2] == darwin::network::address_family_unspecified ||
-                registers[2] == darwin::network::address_family_inet ||
-                registers[2] == darwin::network::address_family_inet6)) {
+            registers[1] == darwin::socket::raw) {
             const auto fd = allocate_file_descriptor();
             if (!fd) {
                 bsd_error(cpu, 24); // EMFILE
@@ -563,8 +571,12 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             socket_options_[*fd] = std::make_shared<SocketOptions>();
             {
                 std::lock_guard socket_lock { shared_state_->socket_mutex };
-                system_event_next_identifiers_[*fd] =
-                    shared_state_->next_kernel_event_identifier;
+                auto socket = std::make_shared<SystemEventSocket>();
+                auto& listeners = shared_state_->system_event_listeners;
+                std::erase_if(listeners,
+                    [](const auto& entry) { return entry.expired(); });
+                listeners.emplace_back(socket);
+                system_event_sockets_.emplace(*fd, std::move(socket));
             }
             bsd_success(cpu, *fd);
             return;
@@ -701,6 +713,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         listener->pending_endpoints.push_back({ std::move(endpoints.second),
             listener->options->accepted_snapshot(
                 shared_state_->darwin_version) });
+        ++listener->connection_generation;
+        ++*listener->readiness_generation;
         shared_state_->note_io_object_transition(listener->options->unix_io_object_id);
         if (poll_gate_.attached()) {
             // Replace the unconnected socket subscription with the new pair.
@@ -1379,6 +1393,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
+            ++endpoint->second.description->lifetime->readiness_generation;
             shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;

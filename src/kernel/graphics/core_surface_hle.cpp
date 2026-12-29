@@ -157,6 +157,8 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
         };
     register_property_symbols(surface_transport::core_surface_client_buffer);
     register_property_symbols(surface_transport::io_surface_client);
+    registry.register_guest_data_symbol(std::string { io_surface_image }, "_kIOSurfaceIsGlobal");
+    registry.register_guest_data_symbol("/CoreFoundation.framework/CoreFoundation", "_kCFBooleanFalse");
     SurfacePlaneReader::register_symbols(registry);
     VideoTransform::install(registry, surfaces_);
     registry.register_guest_function(
@@ -169,13 +171,14 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
 
 void CoreSurfaceHle::reset()
 {
+    property_keys_.clear();
+    cached_property_keys_ = {};
     buffers_.clear();
     clients_by_id_.clear();
     free_client_buffers_.clear();
     surface_mappings_.clear();
     deferred_mapping_releases_.clear();
     free_imported_mappings_.clear();
-    cached_property_keys_ = { };
     unsupported_trace_count_ = 0;
     discard_default_scanout();
     last_scanout_publication_ = 0;
@@ -187,6 +190,8 @@ void CoreSurfaceHle::reset()
 
 void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
 {
+    property_keys_.clear();
+    cached_property_keys_ = {};
     buffers_ = parent.buffers_;
     for (auto& [client, buffer] : buffers_) {
         static_cast<void>(client);
@@ -197,7 +202,6 @@ void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
     surface_mappings_ = parent.surface_mappings_;
     deferred_mapping_releases_ = parent.deferred_mapping_releases_;
     free_imported_mappings_ = parent.free_imported_mappings_;
-    cached_property_keys_ = { };
     discard_default_scanout();
     last_scanout_publication_ = parent.last_scanout_publication_;
     last_scanout_gpu_generation_ = parent.last_scanout_gpu_generation_;
@@ -244,18 +248,31 @@ void CoreSurfaceHle::set_surface_port_handlers(
 std::uint32_t CoreSurfaceHle::cached_property_key(UserlandHleCall& call,
     surface_transport::Kind transport, std::size_t index)
 {
-    const auto transport_index =
-        transport == surface_transport::Kind::CoreSurfaceClientBuffer ? 0U : 1U;
-    if (index < cached_property_keys_[transport_index].size()) {
-        if (const auto cached = cached_property_keys_[transport_index][index];
-            cached != 0U)
-            return cached;
-    }
     const auto& profile = surface_transport::for_kind(transport);
-    const auto key = property_key(call, profile.create_property_symbols[index]);
-    if (key != 0U && index < cached_property_keys_[transport_index].size())
-        cached_property_keys_[transport_index][index] = key;
-    return key;
+    if (index >= profile.create_property_symbols.size())
+        return 0;
+    const auto symbol = profile.create_property_symbols[index];
+    if (symbol.empty())
+        return 0;
+#if defined(__ANDROID__)
+    // The native adapter owns the nine-address cache, including privacy
+    // and plane keys. The scalar fallback may run without that adapter.
+    return property_key(call, symbol);
+#else
+    auto& addresses = cached_property_keys_[
+        transport == surface_transport::Kind::CoreSurfaceClientBuffer ? 0U : 1U];
+    auto& generation = property_keys_[transport].generation;
+    if (generation != call.symbol_generation()) {
+        addresses = {};
+        generation = call.symbol_generation();
+    }
+    // The symbol address is stable within a generation. Its guest value
+    // can still change as the framework initializes its CFString objects.
+    auto& address = addresses.at(index);
+    if (!address)
+        address = call.symbol_address(symbol).value_or(0);
+    return address ? call.memory().read32(address).value_or(0) : 0;
+#endif
 }
 
 CoreSurfaceHle::Buffer* CoreSurfaceHle::find(std::uint32_t client)
@@ -287,29 +304,53 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
         if (lookup && convert) {
             // Snapshot the exported CFString constants, not the dictionary
             // values. The firmware performs every lookup and conversion.
-            decltype(request->properties) keys {};
+            const auto count = request->properties.size();
+            std::array<std::uint32_t, std::tuple_size_v<decltype(request->properties)> + 2> keys {};
             const auto& profile = surface_transport::for_kind(transport);
+            auto [slot, fresh] = property_keys_.try_emplace(transport);
+            auto& cached = slot->second;
+            if (fresh || cached.generation != call.symbol_generation()) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto symbol = profile.create_property_symbols[i];
+                    cached.addresses[i] = symbol.empty() ? 0 : call.symbol_address(symbol).value_or(0);
+                }
+                if (transport != surface_transport::Kind::CoreSurfaceClientBuffer) {
+                    cached.addresses[count] = call.symbol_address("_kIOSurfaceIsGlobal").value_or(0);
+                    cached.addresses[count + 1] = call.symbol_address("_kIOSurfacePlaneInfo").value_or(0);
+                }
+                cached.generation = call.symbol_generation();
+            }
             for (std::size_t i = 0; i < keys.size(); ++i)
-                keys[i] = cached_property_key(call, transport, i);
+                if (cached.addresses[i])
+                    keys[i] = call.memory().read32(cached.addresses[i]).value_or(0);
             static constexpr std::uint8_t code[] {
 #include "surface_properties.inc"
             };
             // Six saved registers. The adapter replaces keys in place.
             if (call.call_arm_frontend(code, std::as_bytes(std::span { keys }), 24U,
-                    [this, request](UserlandHleCall& result, std::uint32_t stack) {
-                        auto values = std::span { request->properties };
-                        if (!result.memory().copy_out(stack, std::as_writable_bytes(values))) {
+                    [this, request, count, global = keys[count]](UserlandHleCall& result, std::uint32_t stack) {
+                        decltype(keys) values {};
+                        if (!result.memory().copy_out(stack, std::as_writable_bytes(std::span { values }))) {
                             result.set_return(0);
                             return;
                         }
-                        request->property_index = values.size();
-                        read_next_create_property(result, request);
+                        std::copy_n(values.begin(), count, request->properties.begin());
+                        request->non_global = global && (!values[count] ||
+                            values[count] == property_key(result, "_kCFBooleanFalse"));
+                        if (!values[count + 1])
+                            return finish_create_from_dictionary(result, request);
+                        SurfacePlaneReader::read_array(result, values[count + 1],
+                            request->number_output, [this, request](UserlandHleCall& completed,
+                                std::vector<SurfacePlane> planes) {
+                                request->planes = std::move(planes);
+                                finish_create_from_dictionary(completed, request);
+                            });
                     })) {
                 auto& registers = call.cpu().registers();
                 registers[0] = dictionary;
                 registers[1] = *lookup;
                 registers[2] = *convert;
-                registers[3] = static_cast<std::uint32_t>(keys.size());
+                registers[3] = static_cast<std::uint32_t>(count);
                 return;
             }
         }
@@ -327,6 +368,23 @@ void CoreSurfaceHle::read_next_create_property(
             surface_transport::Kind::CoreSurfaceClientBuffer) {
             finish_create_from_dictionary(call, request);
         } else {
+            // A missing symbol is unknown, while an absent dictionary key
+            // means the IOSurface default (non-global). CFBoolean is not a
+            // CFNumber. Compare its canonical singleton without conversion.
+            if (request->property_index == profile.create_property_symbols.size()) {
+                ++request->property_index;
+                if (const auto global = property_key(call, "_kIOSurfaceIsGlobal")) {
+                    call.cpu().registers()[0] = request->dictionary;
+                    call.cpu().registers()[1] = global;
+                    if (call.call_guest_function("_CFDictionaryGetValue",
+                            [this, request](UserlandHleCall& result) {
+                                const auto value = result.cpu().registers()[0];
+                                request->non_global = !value || value == property_key(result, "_kCFBooleanFalse");
+                                read_next_create_property(result, request);
+                            }))
+                        return;
+                }
+            }
             SurfacePlaneReader::read(call, request->dictionary,
                 request->number_output,
                 [this, request](UserlandHleCall& completed,
@@ -337,8 +395,7 @@ void CoreSurfaceHle::read_next_create_property(
         }
         return;
     }
-    const auto key = cached_property_key(
-        call, request->transport, request->property_index);
+    const auto key = cached_property_key(call, request->transport, request->property_index);
     if (key == 0) {
         ++request->property_index;
         read_next_create_property(call, request);
@@ -505,7 +562,7 @@ void CoreSurfaceHle::finish_create_from_dictionary(
     }
     const auto client = create_buffer(call, storage, usable_size,
         surface_width, surface_height, bytes_per_row, format, true, 0, true,
-        request->transport, request->planes);
+        request->transport, request->planes, request->non_global);
     if (const auto* buffer = find(client)) {
         surface_mappings_.emplace(
             storage, SurfaceMapping { mapped_size, token, { buffer->id } });
@@ -555,8 +612,10 @@ std::uint32_t CoreSurfaceHle::wrap_client_memory(UserlandHleCall& call,
 }
 
 std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
-    std::uint32_t requested_id, surface_transport::Kind transport)
+    std::uint32_t requested_id, surface_transport::Kind transport, bool resolved_port)
 {
+    const auto lookup = resolved_port ? SurfaceStore::Lookup::ResolvedMachPort
+                                      : SurfaceStore::Lookup::NumericId;
     if (requested_id == 0)
         return 0;
     const auto client_key = std::pair { requested_id, transport };
@@ -578,13 +637,13 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
             else
                 deferred_mapping_releases_.erase(requested_id);
         } else if (const auto shared =
-                       surfaces_->shared_mapping(requested_id)) {
+                       surfaces_->shared_mapping(requested_id, lookup)) {
             const auto mapping_address =
                 acquire_imported_mapping(call, shared->mapping_size);
             if (mapping_address != 0) {
                 std::uint64_t mapping_lease_token = 0;
                 if (const auto imported = surfaces_->import(call.memory(),
-                        *shared, mapping_address, &mapping_lease_token)) {
+                        *shared, mapping_address, &mapping_lease_token, lookup)) {
                     created = create_buffer(call, imported->base,
                         imported->allocation_size, imported->width,
                         imported->height, imported->bytes_per_row,
@@ -628,9 +687,11 @@ std::uint32_t CoreSurfaceHle::lookup_buffer(UserlandHleCall& call,
 std::uint32_t CoreSurfaceHle::create_mach_port(
     UserlandHleCall& call, const Buffer& buffer)
 {
-    return create_surface_port_
-               ? create_surface_port_(call.process_id(), buffer.id)
-               : 0U;
+    const auto port = create_surface_port_
+        ? create_surface_port_(call.process_id(), buffer.id) : 0U;
+    if (port)
+        surfaces_->mark_externally_shared(buffer.id);
+    return port;
 }
 
 std::uint32_t CoreSurfaceHle::lookup_from_mach_port(UserlandHleCall& call,
@@ -639,7 +700,7 @@ std::uint32_t CoreSurfaceHle::lookup_from_mach_port(UserlandHleCall& call,
     if (!lookup_surface_port_ || port_name == 0)
         return 0;
     const auto surface_id = lookup_surface_port_(call.process_id(), port_name);
-    return surface_id ? lookup_buffer(call, *surface_id, transport) : 0U;
+    return surface_id ? lookup_buffer(call, *surface_id, transport, true) : 0U;
 }
 
 std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
@@ -647,7 +708,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
     std::uint32_t height, std::uint32_t bytes_per_row,
     std::uint32_t pixel_format, bool owns_memory, std::uint32_t requested_id,
     bool publish, surface_transport::Kind transport,
-    std::vector<SurfacePlane> planes)
+    std::vector<SurfacePlane> planes, bool non_global)
 {
     const auto& profile = surface_transport::for_kind(transport);
     const auto client = acquire_client_buffer(call, profile);
@@ -678,6 +739,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
         bytes_per_row, pixel_format, { }, planes };
     backing.provenance.producer_process_id = call.process_id();
     backing.provenance.client_memory = !owns_memory;
+    backing.provenance.non_global = non_global;
     // Only the legacy continuously scanned display surface needs per-store
     // generations. Ordinary CoreSurface/IOSurface buffers publish completed
     // CPU writes at their explicit synchronization boundary instead.
@@ -734,11 +796,12 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
         bytes_per_row, pixel_format, 1, 1, transport, owns_memory, { },
         std::move(planes) };
     clients_by_id_[{ id, transport }] = client;
-    call.output().write(
-        "[coresurface-hle] create pid=" + std::to_string(call.process_id()) +
-        " id=" + std::to_string(id) + " client=" + std::to_string(client) +
-        " base=" + std::to_string(base) + " size=" + std::to_string(size) +
-        " planes=" + std::to_string(buffers_[client].planes.size()) + "\n");
+    if (call.output().enabled("[coresurface-hle] create "))
+        call.output().write(
+            "[coresurface-hle] create pid=" + std::to_string(call.process_id()) +
+            " id=" + std::to_string(id) + " client=" + std::to_string(client) +
+            " base=" + std::to_string(base) + " size=" + std::to_string(size) +
+            " planes=" + std::to_string(buffers_[client].planes.size()) + "\n");
     return client;
 }
 
@@ -747,6 +810,12 @@ std::uint32_t CoreSurfaceHle::acquire_client_buffer(
 {
     constexpr auto permissions =
         MemoryPermission::Read | MemoryPermission::Write;
+    std::array<std::byte, 256> small {};
+    std::vector<std::byte> large;
+    if (profile.client_structure_size > small.size())
+        large.resize(profile.client_structure_size);
+    const auto cleared = large.empty() ? std::span { small }.first(profile.client_structure_size)
+                                       : std::span { large };
     auto& free_clients = free_client_buffers_[profile.client_structure_size];
     while (!free_clients.empty()) {
         const auto client = free_clients.back();
@@ -755,7 +824,6 @@ std::uint32_t CoreSurfaceHle::acquire_client_buffer(
                 client, profile.client_structure_size, permissions)) {
             continue;
         }
-        std::vector<std::byte> cleared(profile.client_structure_size);
         if (call.memory().copy_in(client, cleared))
             return client;
     }
@@ -764,7 +832,6 @@ std::uint32_t CoreSurfaceHle::acquire_client_buffer(
         profile.client_structure_size, client_buffer_alignment);
     if (client == 0)
         return 0;
-    std::vector<std::byte> cleared(profile.client_structure_size);
     return call.memory().copy_in(client, cleared) ? client : 0;
 }
 
@@ -1083,7 +1150,21 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         return;
     }
     const auto& buffer_abi = surface_transport::for_kind(buffer->transport);
-    if (operation == "CreateMachPort") {
+    if (operation == "Lock" || operation == "LockPlane") {
+        synchronize_buffer(call, *buffer, false);
+    } else if (operation == "Unlock" || operation == "UnlockPlane") {
+        import_buffer(call, *buffer, false);
+    } else if (operation == "GetBaseAddress") {
+        call.set_return(buffer->base);
+    } else if (operation == "GetID") {
+        call.set_return(buffer->id);
+    } else if (operation == "GetWidth") {
+        call.set_return(buffer->width);
+    } else if (operation == "GetHeight") {
+        call.set_return(buffer->height);
+    } else if (operation == "GetBytesPerRow") {
+        call.set_return(buffer->bytes_per_row);
+    } else if (operation == "CreateMachPort") {
         call.set_return(create_mach_port(call, *buffer));
     } else if (operation == "Retain") {
         ++buffer->references;
@@ -1126,27 +1207,17 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
             call.set_return(plane.element_width);
         else
             call.set_return(plane.element_height);
-    } else if (operation == "GetID") {
-        call.set_return(buffer->id);
     } else if (operation == "GetAllocSize") {
         call.set_return(buffer->allocation_size);
-    } else if (operation == "GetWidth") {
-        call.set_return(buffer->width);
     } else if (operation == "GetWidthOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->width : 0);
-    } else if (operation == "GetHeight") {
-        call.set_return(buffer->height);
     } else if (operation == "GetHeightOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->height : 0);
-    } else if (operation == "GetBytesPerRow") {
-        call.set_return(buffer->bytes_per_row);
     } else if (operation == "GetBytesPerRowOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->bytes_per_row : 0);
     } else if (operation == "GetPixelFormatType" ||
                operation == "GetPixelFormat") {
         call.set_return(buffer->pixel_format);
-    } else if (operation == "GetBaseAddress") {
-        call.set_return(buffer->base);
     } else if (operation == "GetBaseAddressOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->base : 0);
     } else if (operation == "GetSeed" || operation == "GetSeedOfPlane") {
@@ -1167,13 +1238,10 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
                operation == "GetBitsPerBlockOfPlane") {
         call.set_return(32);
     } else if (operation == "IsGlobal") {
-        call.set_return(1);
-    } else if (operation == "Lock" || operation == "LockPlane") {
-        synchronize_buffer(call, *buffer, false);
+        const auto backing = surfaces_->find(buffer->id);
+        call.set_return(!backing || !backing->provenance.non_global);
     } else if (operation == "FlushProcessorCaches") {
         import_buffer(call, *buffer, true);
-    } else if (operation == "Unlock" || operation == "UnlockPlane") {
-        import_buffer(call, *buffer, false);
     } else if ((operation == "CopyValue" || operation == "RemoveValue") &&
                shared_state_ &&
                shared_state_->camera_profile.isp_generation ==

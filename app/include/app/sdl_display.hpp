@@ -30,6 +30,9 @@ public:
     SdlDisplay& operator=(const SdlDisplay&) = delete;
 
     [[nodiscard]] static bool available();
+#if defined(__ANDROID__)
+    static void set_android_surface_available(bool available);
+#endif
     [[nodiscard]] std::optional<VulkanPresenterConfiguration>
     vulkan_presenter_configuration() const override;
     void set_host_graphics(

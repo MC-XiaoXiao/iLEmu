@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "foundation/surface_publication_gate.hpp"
+
 #include "foundation/shared_memory_identity.hpp"
 #include <array>
 #include <atomic>
@@ -86,6 +88,18 @@ public:
         const GuestFileGeneration& generation,
         const ContentIdentity& content_identity, std::uint64_t byte_size);
 
+    // Standalone loader snapshots have no exportable descriptor. Passing
+    // an empty span probes the live index without reading the file again.
+    [[nodiscard]] static std::shared_ptr<const ImmutableFileView> snapshot(
+        const GuestFileGeneration& generation, const ContentIdentity& identity,
+        std::span<const std::byte> bytes = {});
+
+    [[nodiscard]] static std::shared_ptr<const ImmutableFileView> publish(
+        std::span<const std::byte> bytes);
+    // Hold the returned pin until the descriptor has been sent to the runner.
+    [[nodiscard]] std::shared_ptr<const int> acquire_read_only_descriptor() const;
+    // Legacy borrowers require a stable descriptor for the lifetime of the view.
+    [[nodiscard]] int read_only_descriptor() const noexcept;
     [[nodiscard]] std::uint64_t size() const noexcept { return byte_size_; }
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept;
     [[nodiscard]] std::span<const std::byte> range(
@@ -104,18 +118,23 @@ public:
     }
 
 private:
-    ImmutableFileView(int file_descriptor, void* mapping,
+    static std::shared_ptr<const ImmutableFileView> open_impl(
+        const std::filesystem::path& source_path, const GuestFileGeneration& generation,
+        const ContentIdentity& identity, std::span<const std::byte> generated);
+    ImmutableFileView(std::uint64_t device, std::uint64_t inode, void* mapping,
         std::uint64_t byte_size, std::filesystem::path backing_path,
         std::filesystem::path lease_path, GuestFileGeneration generation,
         ContentIdentity content_identity) noexcept;
 
-    int file_descriptor_ { -1 };
+    std::uint64_t device_, inode_;
     void* mapping_ { };
     std::uint64_t byte_size_ { };
     std::filesystem::path backing_path_;
     std::filesystem::path lease_path_;
     GuestFileGeneration generation_;
     ContentIdentity content_identity_;
+    mutable std::once_flag descriptor_once_;
+    mutable std::shared_ptr<const int> borrowed_descriptor_;
 };
 
 enum class GuestFileMutationKind : std::uint8_t {
@@ -131,6 +150,7 @@ enum class GuestFileMutationKind : std::uint8_t {
     // must not be filtered by the old executable-path index.
     SubtreeCreate,
     SubtreeRemove,
+    Metadata,
 };
 
 struct GuestFileGenerationSnapshot {
@@ -305,6 +325,8 @@ struct GuestFileIoState {
     mutable std::map<std::uint64_t, std::shared_ptr<const GuestPageBytes>> pending_writeback_pages;
 };
 
+class SharedAnonymousPages;
+
 struct GuestFileBacking {
     GuestFileBacking(std::filesystem::path file_path,
         std::uint64_t mapping_start, std::uint64_t mapping_end)
@@ -334,8 +356,11 @@ struct GuestFileBacking {
     // Canonical live vnode owner, independent of path/content generations and
     // page-cache residency. Its retained descriptor prevents inode reuse.
     std::shared_ptr<const GuestFileIoState> object_identity;
+    std::shared_ptr<SharedAnonymousPages> shared_anonymous_pages;
     std::uint64_t first_offset { };
     std::uint64_t end_offset { };
+    // Keep data-only immutable views separate from pages carrying code proofs.
+    bool immutable_data_only { };
 };
 
 class FilePageCache;
@@ -350,8 +375,9 @@ class FileMappingPreparation {
 public:
     [[nodiscard]] static std::shared_ptr<FileMappingPreparation> begin(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
-        std::uint64_t file_offset, std::uint32_t size, int source_descriptor = -1,
-        bool defer_completion = false);
+        std::uint64_t file_offset, std::uint64_t size, int source_descriptor = -1,
+        bool defer_completion = false,
+        std::uint64_t eof_alignment = guest_memory_page_size);
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] bool requires_identity() const noexcept
     {
@@ -377,7 +403,61 @@ private:
     std::atomic<bool> ready_ { false };
 };
 
+// An aggregate version for anonymous physical pages owned by one IOSurface.
+// Writes remain protected by the existing backing locks. The counter allows
+// a reader reusing an already retained snapshot to detect in-flight writes.
+class GuestSurfaceWriteTracker {
+public:
+    explicit GuestSurfaceWriteTracker(std::uint64_t publication) noexcept
+        : publication_ { publication }
+    {
+    }
+
+    class Write {
+    public:
+        explicit Write(GuestSurfaceWriteTracker* tracker) noexcept
+            : tracker_ { tracker }
+        {
+            if (tracker_)
+                tracker_->begin();
+        }
+        ~Write()
+        {
+            if (tracker_)
+                tracker_->finish();
+        }
+        Write(const Write&) = delete;
+        Write& operator=(const Write&) = delete;
+        Write(Write&& other) noexcept : tracker_ { other.tracker_ }
+        {
+            other.tracker_ = nullptr;
+        }
+    private:
+        GuestSurfaceWriteTracker* tracker_;
+    };
+
+    [[nodiscard]] std::optional<std::uint64_t> generation() const noexcept;
+    [[nodiscard]] bool usable() const noexcept;
+    [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
+    [[nodiscard]] SurfacePublicationGate& publication_gate() noexcept { return publication_gate_; }
+    void disable() noexcept;
+
+private:
+    void begin() noexcept;
+    void finish() noexcept;
+
+    static constexpr std::uint64_t writer = std::uint64_t { 1 } << 48;
+    static constexpr std::uint64_t version_mask = writer - 1;
+    static constexpr std::uint64_t disabled = std::uint64_t { 1 } << 63;
+    const std::uint64_t publication_;
+    std::atomic<std::uint64_t> state_ { };
+    SurfacePublicationGate publication_gate_;
+};
+
 struct GuestPageBacking {
+    // The first export or import fixes the stripe for every future alias.
+    std::atomic<std::uint64_t> shared_group_id {};
+
 private:
     using ByteView = std::span<const std::byte, guest_memory_page_size>;
     // Preserve vector and cache-line alignment for owned storage.
@@ -392,16 +472,45 @@ private:
 
 public:
     GuestPageBacking();
+    enum class InitialTracking { SharedWrites };
+    explicit GuestPageBacking(InitialTracking);
     explicit GuestPageBacking(std::shared_ptr<NativeCanonicalSlot>);
     explicit GuestPageBacking(BorrowedBytes source);
     ~GuestPageBacking();
     GuestPageBacking(const GuestPageBacking& other);
     GuestPageBacking& operator=(const GuestPageBacking&) = delete;
 
-    [[nodiscard]] ByteView bytes() const noexcept
-    {
-        return ByteView { bytes_, guest_memory_page_size };
-    }
+    // Includes unmapped cache entries and other sessions, so this is an
+    // upper bound on the resident backing count of any single session.
+    [[nodiscard]] static std::size_t live_count() noexcept;
+    // ARM64's direct page tables use one pointer type for read and write
+    // entries. File-cached pages are installed read-only and detached before
+    // a store. Other consumers use bytes() for a const view.
+    class PageBytes {
+    public:
+        explicit PageBytes(GuestPageBacking& page) : page_ { page } { }
+        [[nodiscard]] ByteView operator()() const noexcept
+        {
+            return ByteView { page_.bytes_, guest_memory_page_size };
+        }
+        [[nodiscard]] const std::byte* data() const noexcept { return page_.bytes_; }
+        [[nodiscard]] std::byte* data() noexcept
+        {
+            return const_cast<std::byte*>(page_.bytes_);
+        }
+        auto begin() { return page_.writable_bytes().begin(); }
+        auto end() { return page_.writable_bytes().end(); }
+        auto begin() const { return operator()().begin(); }
+        auto end() const { return operator()().end(); }
+        auto size() const noexcept { return guest_memory_page_size; }
+        void fill(std::byte value) { page_.writable_bytes().fill(value); }
+        std::byte& operator[](std::size_t i) { return page_.writable_bytes()[i]; }
+        const std::byte& operator[](std::size_t i) const { return page_.bytes_[i]; }
+
+    private:
+        GuestPageBacking& page_;
+    };
+    PageBytes bytes { *this };
     [[nodiscard]] GuestPageBytes copy_bytes() const;
     [[nodiscard]] const std::shared_ptr<NativeCanonicalSlot>& native_slot() const noexcept
     {
@@ -421,19 +530,24 @@ public:
     // Private writes are excluded by their AddressSpace lease or detach via COW.
     [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read() const
     {
-        return std::shared_lock { instruction_mutex_ };
+        return std::shared_lock { cold().instruction_mutex };
+    }
+    [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read(bool acquire) const
+    {
+        if (!acquire)
+            return {};
+        return lock_instruction_read();
     }
     [[nodiscard]] std::shared_lock<std::shared_mutex> try_lock_instruction_read() const
     {
-        return std::shared_lock { instruction_mutex_, std::try_to_lock };
+        return std::shared_lock { cold().instruction_mutex, std::try_to_lock };
     }
     [[nodiscard]] std::unique_lock<std::shared_mutex> lock_instruction_write(
         bool shared = true) const
     {
-        std::unique_lock lock { instruction_mutex_, std::defer_lock };
-        if (shared)
-            lock.lock();
-        return lock;
+        if (!shared)
+            return {};
+        return std::unique_lock { cold().instruction_mutex };
     }
 
     // Shared aliases use the same physical granule identity. Only writes to
@@ -443,9 +557,14 @@ public:
     void invalidate_reservation_identity(std::uint32_t offset = 0,
         std::size_t size = guest_memory_page_size) noexcept;
 
+    void mark_verified_code(std::uint32_t start, std::uint32_t end) noexcept;
+    [[nodiscard]] bool verified_code(std::uint32_t start, std::size_t size) const noexcept;
+    void invalidate_verified_code() noexcept;
+
     // File-backed mappings are materialized on first guest access. Anonymous
     // and IPC-backed pages have no source and remain ordinary byte arrays.
-    void materialize() const;
+    // True when this access populated a previously unmaterialized file page.
+    bool materialize() const;
     [[nodiscard]] bool needs_file_read() const;
     // A consumer of a shared mapping can opt its physical page into a common
     // write generation. Later aliases then retain cross-address-space dirty
@@ -454,6 +573,8 @@ public:
     [[nodiscard]] bool shared_write_tracking_enabled() const;
     [[nodiscard]] static std::uint64_t shared_write_tracking_epoch();
     [[nodiscard]] std::uint64_t shared_write_generation() const;
+    void enable_shared_execution_tracking();
+    [[nodiscard]] static std::uint64_t shared_execution_generation() noexcept;
     [[nodiscard]] std::shared_ptr<const std::atomic<std::uint64_t>>
     pin_shared_write_generation();
     void mark_shared_write();
@@ -462,6 +583,34 @@ public:
     // checked callback path.
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
+    // Once published to a fork peer, the original bytes stay read-only
+    // even after the other address space drops its last reference.
+    void mark_copy_on_write_shared() noexcept
+    {
+        copy_on_write_shared_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool copy_on_write_shared() const noexcept
+    {
+        return copy_on_write_shared_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool reflects_file_writes() const noexcept
+    {
+        return reflects_file_writes_;
+    }
+    // Installed once while the backing is still owned by its creator. The
+    // page retains the tracker for all later aliases and maps.
+    [[nodiscard]] bool bind_surface_tracker(
+        const std::shared_ptr<GuestSurfaceWriteTracker>& tracker);
+    [[nodiscard]] GuestSurfaceWriteTracker* surface_tracker() const noexcept
+    {
+        return surface_tracker_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] SurfacePublicationGate* surface_publication_gate() const noexcept
+    {
+        auto* tracker = surface_tracker();
+        return tracker ? &tracker->publication_gate() : nullptr;
+    }
+    [[nodiscard]] bool shared_file_vnode() const { return shared_vnode_; }
     [[nodiscard]] std::optional<SharedMemoryIdentity> shared_file_identity(
         std::uint32_t offset) const;
     [[nodiscard]] std::shared_ptr<GuestFileIoState> writeback_io_state() const;
@@ -493,14 +642,26 @@ private:
     // bytes for the backing's lifetime.
     const std::byte* const bytes_;
     mutable std::mutex mutex_;
-    mutable std::shared_mutex instruction_mutex_;
+    // File origin and the reservation seed stay inline: immutable views
+    // pin their source, and storage_identity() must remain allocation-free.
+    struct ColdState {
+        std::shared_mutex instruction_mutex;
+        std::shared_ptr<const GuestPageBytes> flushed;
+        std::shared_ptr<FileWritebackRequest> request;
+        std::shared_ptr<std::atomic<std::uint64_t>> token;
+    };
+    ColdState& cold() const
+    {
+        std::call_once(cold_once_, [this] { cold_ = std::make_unique<ColdState>(); });
+        return *cold_;
+    }
+    mutable std::unique_ptr<ColdState> cold_;
     mutable std::shared_ptr<GuestFileBacking> file_backing_;
     std::shared_ptr<GuestFileBacking> file_writeback_;
     std::uint64_t file_offset_ { };
     std::uint32_t file_byte_count_ { };
-    std::shared_ptr<const GuestPageBytes> file_flushed_bytes_;
-    std::shared_ptr<FileWritebackRequest> file_writeback_request_;
     std::atomic<std::uint64_t> reservation_identity_ { };
+    std::atomic<std::uint32_t> verified_code_range_ { };
     using ReservationGranules = std::array<std::atomic<std::uint64_t>,
         guest_memory_page_size / guest_exclusive_granule_size>;
     // Most pages never participate in exclusives. Publish this lazily and
@@ -508,16 +669,32 @@ private:
     mutable std::atomic<ReservationGranules*> reservation_granules_ { };
     // Set before this page is published and never changed afterwards. This
     // avoids taking the page lock for anonymous and already-private pages.
+    mutable std::once_flag cold_once_;
     bool has_file_source_ { };
+    bool reflects_file_writes_ { };
     bool shared_vnode_ { };
     // A published weak owner token must survive the next private write.
     std::atomic<bool> shared_identity_published_ { };
+    std::atomic<bool> copy_on_write_shared_ { };
     std::atomic<bool> shared_write_tracking_ { };
+    std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
     // The observer owns only the token; it cannot make a COW backing look
     // shared. The backing owns its token for the whole publication lifetime.
-    std::shared_ptr<std::atomic<std::uint64_t>> shared_write_token_;
     std::atomic<std::atomic<std::uint64_t>*> shared_write_token_ptr_ { };
+    std::shared_ptr<GuestSurfaceWriteTracker> surface_tracker_owner_;
+    std::atomic<GuestSurfaceWriteTracker*> surface_tracker_ { };
+};
+
+// A volatile VM object owns physical 4 KiB pages for its lifetime, including
+// intervals between mappings. Both guest ABIs fault these pages by offset.
+class SharedAnonymousPages {
+public:
+    [[nodiscard]] std::shared_ptr<GuestPageBacking> at(std::uint64_t offset);
+
+private:
+    std::mutex mutex_;
+    std::map<std::uint64_t, std::shared_ptr<GuestPageBacking>> pages_;
 };
 
 // Process-family cache for immutable firmware file pages. AddressSpace keeps a
@@ -526,7 +703,11 @@ private:
 struct FilePageCacheLimits {
     // Zero means unbounded. Eviction only drops the cache's reference; an
     // AddressSpace that still maps a page keeps the backing alive.
+#if defined(__ANDROID__)
+    std::size_t maximum_pages { 8192U };
+#else
     std::size_t maximum_pages { 32U * 1024U };
+#endif
     // The identity index is metadata-only. A mapping retains its immutable
     // generation and content identity independently after this entry is
     // evicted.
@@ -655,6 +836,8 @@ public:
     explicit FilePageCache(FilePageCacheLimits limits = { },
         std::shared_ptr<GuestFileGenerationRegistry> generation_registry = { });
 
+    void trim_idle();
+    bool release_idle_page(const std::shared_ptr<GuestPageBacking>& page);
     void set_generation_registry(
         std::shared_ptr<GuestFileGenerationRegistry> generation_registry);
 
@@ -662,7 +845,7 @@ public:
     // later page faults. No per-page objects or file contents are created here.
     [[nodiscard]] std::optional<std::shared_ptr<GuestFileBacking>> open_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,
-        std::uint32_t size,
+        std::uint64_t size,
         std::optional<GuestFileGeneration> expected_generation = std::nullopt,
         std::optional<ContentIdentity> expected_content_identity = std::nullopt,
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot = { },
@@ -700,6 +883,10 @@ public:
     [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
+    [[nodiscard]] std::shared_ptr<SharedFileWriteback> capture_shared_vnode(int descriptor);
+    [[nodiscard]] bool flush_shared_vnode(int file_descriptor,
+        std::uint64_t begin = 0, std::uint64_t end = UINT64_MAX, bool synchronous = false);
+    void reflect_shared_vnode_truncate(int file_descriptor, std::uint64_t size);
 
     // At the serialized VM boundary, invalidate detached reads and discard
     // resident bytes beyond the new EOF before the vnode can grow again.
@@ -711,15 +898,20 @@ public:
 private:
     friend class FileMappingPreparation;
     friend class PreparedFilePages;
+    [[nodiscard]] std::vector<std::shared_ptr<GuestPageBacking>>
+        shared_vnode_pages(int file_descriptor, std::uint64_t first_offset);
+    static void resize_shared_page_locked(GuestPageBacking& page,
+        std::uint64_t size, int growth_descriptor = -1);
     void publish_pages(PreparedFilePages& prepared, bool shared_vnode);
     [[nodiscard]] std::shared_ptr<FileMappingPreparation> prepare_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,
-        std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+        std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
         std::optional<ContentIdentity> expected_content_identity,
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
         std::shared_ptr<const ImmutableFileView> immutable_file_view,
         std::shared_ptr<const GuestFileBacking> reusable_mapping,
-        int source_descriptor = -1, bool defer_completion = false);
+        int source_descriptor = -1, bool defer_completion = false,
+        std::uint64_t eof_alignment = guest_memory_page_size);
 
     struct Identity {
         GuestFileGeneration generation;
@@ -738,6 +930,7 @@ private:
         bool immutable_snapshot { };
         bool shared_vnode { };
         bool derived_immutable { };
+        bool immutable_data_only { };
 
         friend bool operator==(const Key&, const Key&) = default;
     };
@@ -754,6 +947,7 @@ private:
         std::shared_ptr<GuestPageBacking> page;
         std::weak_ptr<GuestPageBacking> backing;
         PageList::iterator position;
+        std::size_t path_index {};
     };
 
     struct MutablePageKey {
@@ -776,17 +970,19 @@ private:
     void erase_identity_locked(
         std::map<std::string, Identity>::iterator iterator);
     void evict_identity_locked();
-    void evict_locked();
+    void evict_locked(std::size_t limit);
     [[nodiscard]] std::shared_ptr<GuestPageBacking> find_page_locked(
         const Key& key);
     void prune_mutable_pages_locked();
 
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     FilePageCacheLimits limits_;
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
+    void erase_indexed_page_locked(PageList::value_type entry);
     std::unordered_map<Key, PageRecord, KeyHash> pages_;
+    std::unordered_map<std::string, std::vector<PageList::value_type>> pages_by_path_;
     PageList lru_;
     // Eviction drops only our strong reference. A live mapping can still
     // supply the original physical page for this exact generation.

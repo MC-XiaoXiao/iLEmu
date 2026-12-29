@@ -28,30 +28,8 @@
 #include "state_server.hpp"
 
 namespace ilemu {
-namespace {
 
-    using namespace mach_support;
-
-    constexpr std::uint32_t mach_message_success = 0;
-    constexpr std::uint32_t mach_receive_invalid_data = 0x10004008U;
-    constexpr std::uint32_t kernel_invalid_argument = 4;
-    constexpr std::uint32_t simple_reply_size = 36;
-    constexpr std::uint32_t state_reply_prefix_size = 40;
-
-    bool write_words(AddressSpace& memory, std::uint32_t address,
-        std::span<const std::uint32_t> words)
-    {
-        for (std::size_t index = 0; index < words.size(); ++index) {
-            if (!memory.write32(address + static_cast<std::uint32_t>(
-                                              index * sizeof(std::uint32_t)),
-                    words[index])) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-} // namespace
+using namespace mach_support;
 
 bool CompatibilityKernel::dispatch_mach_thread_state_message(
     Cpu& cpu, const MachMessageRequest& request)
@@ -74,10 +52,10 @@ bool CompatibilityKernel::dispatch_mach_thread_state_message(
     auto& registers = cpu.registers();
     if (!pending_mach_receives_.empty())
         return false;
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
+    std::unique_lock mach_lock { shared_state_->mach_mutex };
     const auto result = thread_mig::State::try_synchronous_locked(memory_, cpu,
         *shared_state_, process_, registers, request.bits, request.local_port,
-        request.address, request.identifier, thread_state_query_, thread_state_update_handler_);
+        request.address, request.identifier, thread_state_query_, thread_state_update_handler_, mach_lock);
     if (!result)
         return false;
     registers[0] = *result;

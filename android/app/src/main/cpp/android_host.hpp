@@ -11,8 +11,9 @@
 namespace ilemu {
 
 class HostEventOwner;
+struct LiveControlCommand;
 
-void set_android_control_wake(std::function<void()> wake);
+bool post_android_control(LiveControlCommand command);
 void notify_android_control_input();
 
 class AndroidHost final : public SessionHost {
@@ -29,6 +30,7 @@ public:
         const DeviceModel&) override;
     std::unique_ptr<ControlChannel> create_control(const DeviceModel&) override;
     SessionAudio create_audio() override;
+    std::shared_ptr<AudioInput> microphone() override;
     std::shared_ptr<CameraInput> camera() override;
     std::shared_ptr<SensorInput> sensors() override;
     HostMemorySnapshot memory_snapshot() const override;

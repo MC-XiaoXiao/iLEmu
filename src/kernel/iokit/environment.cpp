@@ -6,7 +6,9 @@
 
 #include "environment.hpp"
 
+#include "hid/arm64.hpp"
 #include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #ifdef ILEMU_HAS_LIBPLIST
@@ -28,10 +30,13 @@ namespace ilemu::kernel_iokit::environment {
 namespace {
 
     constexpr std::string_view io_service_class { "IOService" };
+    constexpr std::string_view hid_event_service_class { "IOHIDEventService" };
 #ifdef ILEMU_HAS_LIBPLIST
     using Plist = std::unique_ptr<void, decltype(&plist_free)>;
     Plist parse(std::span<const std::byte> data)
     {
+        if (data.empty())
+            return { nullptr, plist_free };
         const auto text =
             std::string_view { reinterpret_cast<const char*>(data.data()),
                 data.size() };
@@ -42,6 +47,29 @@ namespace {
         plist_from_xml(
             xml.data(), static_cast<std::uint32_t>(xml.size()), &parsed);
         return { parsed, plist_free };
+    }
+
+    bool is_true(plist_t item)
+    {
+        if (!item || plist_get_node_type(item) != PLIST_BOOLEAN)
+            return false;
+        std::uint8_t value = 0;
+        plist_get_bool_val(item, &value);
+        return value != 0;
+    }
+
+    bool matches_ambient_light_usage(plist_t properties)
+    {
+        const auto page_item =
+            plist_dict_get_item(properties, "PrimaryUsagePage");
+        const auto usage_item = plist_dict_get_item(properties, "PrimaryUsage");
+        if (!page_item || plist_get_node_type(page_item) != PLIST_UINT ||
+            !usage_item || plist_get_node_type(usage_item) != PLIST_UINT)
+            return false;
+        std::uint64_t page = 0, usage = 0;
+        plist_get_uint_val(page_item, &page);
+        plist_get_uint_val(usage_item, &usage);
+        return page == 0xff00U && usage == 4U;
     }
 #endif
 
@@ -126,17 +154,103 @@ bool matches_hid_service(std::span<const std::byte> matching)
 {
 #ifdef ILEMU_HAS_LIBPLIST
     const auto root = parse(matching);
-    const auto properties = plist_dict_get_item(root.get(), "IOPropertyMatch");
-    if (!properties)
+    if (!root || plist_get_node_type(root.get()) != PLIST_DICT)
         return false;
-    std::uint64_t page = 0, usage = 0;
-    plist_get_uint_val(
-        plist_dict_get_item(properties, "PrimaryUsagePage"), &page);
-    plist_get_uint_val(plist_dict_get_item(properties, "PrimaryUsage"), &usage);
-    return page == 0xff00U && usage == 4U;
+    const auto properties = plist_dict_get_item(root.get(), "IOPropertyMatch");
+    return properties && plist_get_node_type(properties) == PLIST_DICT &&
+           matches_ambient_light_usage(properties);
 #else
     return false;
 #endif
+}
+
+bool supports_builtin_hid_service(const KernelSharedState& state)
+{
+    return state.device_board_config == "N51AP";
+}
+
+BuiltinHidMatch match_builtin_hid_service(
+    [[maybe_unused]] std::span<const std::byte> matching)
+{
+#ifdef ILEMU_HAS_LIBPLIST
+    const auto root = parse(matching);
+    if (!root || plist_get_node_type(root.get()) != PLIST_DICT)
+        return BuiltinHidMatch::None;
+    const auto properties = plist_dict_get_item(root.get(), "IOPropertyMatch");
+    const auto provider_item =
+        plist_dict_get_item(root.get(), "IOProviderClass");
+    const auto name_item = plist_dict_get_item(root.get(), "IONameMatch");
+    const auto size = plist_dict_get_size(root.get());
+    if (size == 1U) {
+        // IOServiceMatching and IOServiceNameMatching produce single-key
+        // dictionaries. The named virtual entries use their service classes.
+        const auto item = provider_item ? provider_item : name_item;
+        if (item && plist_get_node_type(item) == PLIST_STRING) {
+            const auto value = plist_get_string_ptr(item, nullptr);
+            if (value && value == hid::service_class)
+                return BuiltinHidMatch::Digitizer;
+            if (value && value == hid::n51_button_service_class)
+                return BuiltinHidMatch::Buttons;
+        }
+    }
+    const auto hid_support =
+        plist_dict_get_item(root.get(), "HIDServiceSupport");
+    const auto matching_keys = (properties ? 1U : 0U) +
+                               (provider_item ? 1U : 0U) +
+                               (hid_support ? 1U : 0U);
+    if (size != matching_keys)
+        return BuiltinHidMatch::None;
+
+    std::string_view provider;
+    if (provider_item) {
+        if (plist_get_node_type(provider_item) != PLIST_STRING)
+            return BuiltinHidMatch::None;
+        const auto name = plist_get_string_ptr(provider_item, nullptr);
+        if (!name ||
+            (name != io_service_class && name != hid_event_service_class))
+            return BuiltinHidMatch::None;
+        provider = name;
+    }
+    if (hid_support && !is_true(hid_support))
+        return BuiltinHidMatch::None;
+    if (properties && plist_get_node_type(properties) != PLIST_DICT)
+        return BuiltinHidMatch::None;
+
+    std::uint32_t matched = 0;
+    if (properties) {
+        for (const auto* key :
+            { "HIDServiceSupport", "Built-In", "UseAABPlugin" }) {
+            const auto item = plist_dict_get_item(properties, key);
+            if (!item)
+                continue;
+            if (!is_true(item))
+                return BuiltinHidMatch::None;
+            ++matched;
+        }
+        const auto has_usage =
+            plist_dict_get_item(properties, "PrimaryUsagePage") ||
+            plist_dict_get_item(properties, "PrimaryUsage");
+        if (has_usage) {
+            return matched + 2U == plist_dict_get_size(properties) &&
+                           matches_ambient_light_usage(properties)
+                       ? BuiltinHidMatch::Sensor
+                       : BuiltinHidMatch::None;
+        }
+        if (matched != plist_dict_get_size(properties))
+            return BuiltinHidMatch::None;
+        if (plist_dict_get_item(properties, "UseAABPlugin"))
+            return BuiltinHidMatch::Sensor;
+    }
+
+    // The legacy HID path accepts HIDServiceSupport at the root, as well as
+    // inside IOPropertyMatch. A class-only IOHIDEventService query is generic.
+    if (provider == hid_event_service_class ||
+        (provider == io_service_class &&
+            (hid_support || (properties && plist_dict_get_item(properties,
+                                               "HIDServiceSupport")))))
+        return BuiltinHidMatch::Generic;
+#endif
+    return BuiltinHidMatch::None;
 }
 
 std::uint32_t ensure_hid_service_locked(KernelSharedState& state)
@@ -178,10 +292,13 @@ std::uint32_t ensure_hid_service_locked(KernelSharedState& state)
     properties.emplace("DeviceUsagePairs", std::move(usages));
     properties.emplace("IOCFPlugInTypes", std::move(plugins));
     state.iokit_services.emplace(object,
-        KernelSharedState::IOKitService { "IOHIDEventService", { "IOService" },
-            std::move(properties), "IOService:/AmbientLightSensor",
-            state.iokit_registry_root_object,
-            KernelSharedState::IOKitUserClientKind::HidEventService });
+        KernelSharedState::IOKitService {
+            std::string { hid_event_service_class },
+            { std::string { io_service_class } }, std::move(properties),
+            "IOService:/AmbientLightSensor", state.iokit_registry_root_object,
+            supports_builtin_hid_service(state)
+                ? KernelSharedState::IOKitUserClientKind::AmbientLightHid
+                : KernelSharedState::IOKitUserClientKind::HidEventService });
     return object;
 }
 

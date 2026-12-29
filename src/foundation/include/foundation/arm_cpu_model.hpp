@@ -16,17 +16,27 @@ namespace ilemu::execution { struct CodeIdentity; }
 namespace ilemu {
 
 inline constexpr std::uint32_t arm_mach_cpu_type = 12U;
+inline constexpr std::uint32_t arm64_mach_cpu_type = 0x01000000U | arm_mach_cpu_type;
 
 enum class ArmArchitectureVersion : std::uint8_t {
     Armv6K,
     Armv7,
+    Armv8,
 };
+
+[[nodiscard]] constexpr std::uint32_t mach_cpu_type_for_architecture(
+    ArmArchitectureVersion version) noexcept
+{
+    return version == ArmArchitectureVersion::Armv8 ? arm64_mach_cpu_type
+                                                   : arm_mach_cpu_type;
+}
 
 enum class ArmCpuModelKind : std::uint8_t {
     Arm1176JzfS,
     CortexA8,
     CortexA9,
     AppleSwift,
+    AppleCyclone,
 };
 
 // ARM permits implementation-defined handling for instructions whose result
@@ -60,6 +70,8 @@ enum class ArmUnpredictableInstructionPolicy : std::uint8_t {
         return 0x96077ef1U; // CPUFAMILY_ARM_14
     case ArmCpuModelKind::AppleSwift:
         return 0x1e2d6381U; // CPUFAMILY_ARM_SWIFT
+    case ArmCpuModelKind::AppleCyclone:
+        return 0x37a09642U; // CPUFAMILY_ARM_CYCLONE
     }
     return 0U;
 }
@@ -74,6 +86,8 @@ enum class ArmUnpredictableInstructionPolicy : std::uint8_t {
     case ArmCpuModelKind::CortexA9:
     case ArmCpuModelKind::AppleSwift:
         return ArmArchitectureVersion::Armv7;
+    case ArmCpuModelKind::AppleCyclone:
+        return ArmArchitectureVersion::Armv8;
     }
     return ArmArchitectureVersion::Armv6K;
 }
@@ -86,6 +100,8 @@ enum class ArmUnpredictableInstructionPolicy : std::uint8_t {
         return 6U; // CPU_SUBTYPE_ARM_V6
     case ArmArchitectureVersion::Armv7:
         return 9U; // CPU_SUBTYPE_ARM_V7
+    case ArmArchitectureVersion::Armv8:
+        return 0U; // CPU_SUBTYPE_ARM64_ALL
     }
     return 6U;
 }
@@ -120,9 +136,15 @@ public:
 
     [[nodiscard]] virtual ArmCpuModelKind kind() const noexcept
     {
-        return architecture_version() == ArmArchitectureVersion::Armv7
-                   ? ArmCpuModelKind::CortexA8
-                   : ArmCpuModelKind::Arm1176JzfS;
+        switch (architecture_version()) {
+        case ArmArchitectureVersion::Armv6K:
+            return ArmCpuModelKind::Arm1176JzfS;
+        case ArmArchitectureVersion::Armv7:
+            return ArmCpuModelKind::CortexA8;
+        case ArmArchitectureVersion::Armv8:
+            return ArmCpuModelKind::AppleCyclone;
+        }
+        return ArmCpuModelKind::Arm1176JzfS;
     }
 
     [[nodiscard]] virtual ArmArchitectureVersion

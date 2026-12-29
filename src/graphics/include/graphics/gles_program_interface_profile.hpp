@@ -59,6 +59,9 @@ struct GlesProgramInterfaceProfile {
     GlesFilterProfile filter;
     bool transparent_output { };
     bool opaque_texture_copy { };
+    // Straight-line fragment output with the conventional highp projection.
+    // Geometry and all raster tests still have to be checked at draw time.
+    bool unconditional_color_write { };
     // Immutable texture-environment choices. Uniform values and attribute
     // bindings remain per-program draw state.
     enum class TextureExpression {

@@ -3,6 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_device_state STATIC
+    application_installation.cpp
     darwin_versions.cpp
     darwin_build_version.cpp
     darwin_firmware_identity.cpp
@@ -20,7 +21,7 @@ ilemu_configure_module(ilemu_device_state)
 target_link_libraries(ilemu_device_state PUBLIC
     iLEmu::foundation iLEmu::network)
 if(TARGET iLEmu::plist)
-    target_link_libraries(ilemu_device_state PRIVATE iLEmu::plist)
+    target_link_libraries(ilemu_device_state PRIVATE iLEmu::plist iLEmu::crypto)
     target_compile_definitions(ilemu_device_state PRIVATE
         ILEMU_HAS_LIBPLIST=1)
 endif()

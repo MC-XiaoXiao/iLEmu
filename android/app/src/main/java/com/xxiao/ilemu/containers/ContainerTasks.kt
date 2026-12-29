@@ -2,6 +2,7 @@ package com.xxiao.ilemu.containers
 
 import android.content.Context
 import com.xxiao.ilemu.NativeBridge
+import com.xxiao.ilemu.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
@@ -26,8 +27,8 @@ internal object ContainerTasks {
         executor.execute { NativeBridge.reclaimNativeSessionRetention() }
     }
 
-    fun run(id: String, operation: () -> Unit, completed: (Throwable?) -> Unit) {
-        check(reserve(id)) { "容器正在使用中" }
+    fun run(context: Context, id: String, operation: () -> Unit, completed: (Throwable?) -> Unit) {
+        check(reserve(id)) { context.getString(R.string.error_container_in_use) }
         executor.execute {
             val result = runCatching(operation)
             release(id)
@@ -48,7 +49,11 @@ internal object ContainerTasks {
                     repository.update(id) { it.copy(dirty = false, error = "") }
                 }
             } catch (error: Exception) {
-                runCatching { ContainerRepository(context).update(id) { it.copy(error = "目录同步失败：${error.message}") } }
+                runCatching {
+                    ContainerRepository(context).update(id) {
+                        it.copy(error = context.getString(R.string.error_directory_sync_failed, error.message))
+                    }
+                }
             } finally { release(id) }
         }
     }

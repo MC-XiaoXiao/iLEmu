@@ -41,12 +41,12 @@ internal object SessionLogs {
 
     // Retain at most one configured tail. Compare the actual overlapping bytes
     // on the worker so a truncate/rewrite with an identical suffix cannot splice sessions.
-    fun readIfChanged(file: File, maxBytes: Int, previous: Snapshot?, force: Boolean = false): Update? {
+    fun readIfChanged(context: Context, file: File, maxBytes: Int, previous: Snapshot?, force: Boolean = false): Update? {
         val limit = maxBytes.coerceAtLeast(1024)
         val stamp = runCatching { Os.stat(file.path).stamp(limit) }.getOrNull()
         if (!force && previous != null && stamp == previous.stamp) return null
         if (stamp == null) {
-            return Update(Snapshot(null, byteArrayOf(), false), "尚无运行日志。启动此容器后，日志会显示在这里。")
+            return Update(Snapshot(null, byteArrayOf(), false), context.getString(R.string.logs_empty))
         }
         return runCatching {
             RandomAccessFile(file, "r").use { input ->
@@ -74,11 +74,11 @@ internal object SessionLogs {
                     String(previous.bytes, 0, previous.bytes.size - retained, Charsets.UTF_8).length
                 } else 0
                 val next = Snapshot(current, bytes, !text.endsWith('\uFFFD'))
-                Update(next, text.ifEmpty { "正在等待日志…" }, append, discarded)
+                Update(next, text.ifEmpty { context.getString(R.string.logs_waiting) }, append, discarded)
             }
         }.getOrElse {
             // Retry a transient read error on the next tick.
-            Update(Snapshot(stamp.copy(length = -1), byteArrayOf(), false), "日志读取失败：${it.message}")
+            Update(Snapshot(stamp.copy(length = -1), byteArrayOf(), false), context.getString(R.string.logs_read_failed, it.message))
         }
     }
 
@@ -124,6 +124,7 @@ internal class LogViewerController(
     private val onInitialLoad: () -> Unit = {},
     private val intervalMs: Long = 1000L
 ) {
+    private val context = scroll.context.applicationContext
     private val file by lazy(file)
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -197,10 +198,10 @@ internal class LogViewerController(
         runCatching {
             io.execute {
                 val next = try {
-                    SessionLogs.readIfChanged(file, maxBytes, prev, force)
+                    SessionLogs.readIfChanged(context, file, maxBytes, prev, force)
                 } catch (error: Exception) {
                     // The session may have disappeared before its log path was resolved.
-                    SessionLogs.Update(SessionLogs.Snapshot(null, byteArrayOf(), false), "日志读取失败：${error.message}")
+                    SessionLogs.Update(SessionLogs.Snapshot(null, byteArrayOf(), false), context.getString(R.string.logs_read_failed, error.message))
                 }
                 main.post { applyResult(next, force, scrollToBottom) }
             }

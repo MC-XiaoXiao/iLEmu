@@ -16,7 +16,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <unordered_map>
 #include <optional>
 
 namespace ilemu::xnu::ipc {
@@ -263,6 +263,18 @@ public:
         return true;
     }
 
+    [[nodiscard]] const PortObject* find(PortObjectId object) const
+    {
+        const auto it = objects_.find(object);
+        return it == objects_.end() ? nullptr : &it->second;
+    }
+
+    [[nodiscard]] std::uint32_t fetch_increment_sequence_number(PortObjectId object)
+    {
+        const auto it = objects_.find(object);
+        return it == objects_.end() ? 0 : it->second.sequence_number++;
+    }
+
     [[nodiscard]] bool increment_sequence_number(PortObjectId object)
     {
         const auto found = objects_.find(object);
@@ -295,7 +307,8 @@ public:
     [[nodiscard]] std::size_t size() const { return objects_.size(); }
 
 private:
-    std::map<PortObjectId, PortObject> objects_;
+    // Node addresses (including borrowed request tables) survive rehash.
+    std::unordered_map<PortObjectId, PortObject> objects_;
     ImportanceTaskResolver importance_task_;
 };
 

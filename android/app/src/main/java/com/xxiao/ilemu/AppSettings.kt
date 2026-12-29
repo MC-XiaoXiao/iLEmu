@@ -14,9 +14,35 @@ internal class AppSettings private constructor(context: Context) {
     var keepAwake: Boolean
         get() = preferences.getBoolean("keepAwake", true)
         set(value) { preferences.edit().putBoolean("keepAwake", value).apply() }
+    var simulateScreenBrightness: Boolean
+        get() = preferences.getBoolean("simulateScreenBrightness", true)
+        set(value) { preferences.edit().putBoolean("simulateScreenBrightness", value).apply() }
     var useHostCamera: Boolean
         get() = preferences.getBoolean("useHostCamera", true)
         set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }
+    var useHostMicrophone: Boolean
+        get() = preferences.getBoolean("useHostMicrophone", true)
+        set(value) {
+            val edit = preferences.edit().putBoolean("useHostMicrophone", value)
+            if (value) edit.remove("microphonePermissionRequested")
+            edit.apply()
+        }
+    var microphonePermissionRequested: Boolean
+        get() = preferences.getBoolean("microphonePermissionRequested", false)
+        set(value) { preferences.edit().putBoolean("microphonePermissionRequested", value).apply() }
+    init {
+        // Preserve the previous camera audio policy and any prior denial.
+        if (!preferences.contains("useHostMicrophone")) {
+            val legacy = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+            preferences.edit()
+                .putBoolean("useHostMicrophone", useHostCamera)
+                .putBoolean("microphonePermissionRequested", legacy.getBoolean("cameraAudioPermissionRequested", false))
+                .apply()
+        }
+    }
+    var networkAccess: Boolean
+        get() = preferences.getBoolean("networkAccess", true)
+        set(value) { preferences.edit().putBoolean("networkAccess", value).apply() }
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }
@@ -29,12 +55,6 @@ internal class AppSettings private constructor(context: Context) {
             return SessionExecutor.entries.firstOrNull { it.argument == selected } ?: SessionExecutor.JIT
         }
         set(value) { preferences.edit().putString("sessionExecutor", value.argument).apply() }
-    var defaultCores: Int
-        get() = preferences.getInt("defaultCores", 1).coerceIn(1, 8)
-        set(value) { preferences.edit().putInt("defaultCores", value.coerceIn(1, 8)).apply() }
-    var defaultJit: Int
-        get() = preferences.getInt("defaultJit", 16).takeIf { it in JIT_OPTIONS_MIB } ?: 16
-        set(value) { preferences.edit().putInt("defaultJit", value).apply() }
     var downloadThreads: Int
         get() = preferences.getInt("downloadThreads", 4).coerceIn(1, 8)
         set(value) { preferences.edit().putInt("downloadThreads", value.coerceIn(1, 8)).apply() }
@@ -57,8 +77,7 @@ internal class AppSettings private constructor(context: Context) {
             instance ?: AppSettings(context.applicationContext).also { instance = it }
         }
 
-        private val JIT_OPTIONS_MIB = listOf(8, 16, 32, 64, 128)
         val LOG_TAIL_OPTIONS_KIB = listOf(32, 64, 128, 256, 512, 1024)
-        fun formatLogTail(kib: Int): String = if (kib >= 1024 && kib % 1024 == 0) "${kib / 1024} MiB" else "$kib KiB"
+        fun formatLogTail(kib: Int): String = if (kib >= 1024 && kib % 1024 == 0) "${kib / 1024} MB" else "$kib KB"
     }
 }

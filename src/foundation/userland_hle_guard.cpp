@@ -253,8 +253,9 @@ namespace {
 
 std::optional<std::uint32_t> UserlandHleCall::argument_guard_entry() const
 {
-    const auto call = registry_.installed_calls_.find(entry_address_);
-    if (call == registry_.installed_calls_.end() ||
+    // Only local instruction overlays can own mutable guard state.
+    const auto call = registry_.installed_calls().find(entry_address_);
+    if (call == registry_.installed_calls().end() ||
         !call->second.original_entry)
         return std::nullopt;
     return call->second.original_entry;
@@ -266,13 +267,16 @@ bool UserlandHleCall::guard_unsigned_argument(
 {
     const AddressSpace::ExclusiveAccess access { memory_ };
     const auto entry = entry_address_;
-    const auto installed = registry_.installed_calls_.find(entry);
-    if (installed == registry_.installed_calls_.end() ||
+    const auto installed = registry_.installed_calls().find(entry);
+    if (installed == registry_.installed_calls().end() ||
         installed->second.prefix_arguments != 0U || index >= 4U ||
         minimum > maximum)
         return false;
     if (installed->second.original_entry != 0U)
-        return routine.matches(memory_, installed->second.original_entry);
+        return !would_fault(installed->second.original_entry, routine.size) &&
+               routine.matches(memory_, installed->second.original_entry);
+    if (defer_parallel_call())
+        return false;
     if (!routine.matches(memory_, entry))
         return false;
     const auto* registration =
@@ -286,7 +290,7 @@ bool UserlandHleCall::guard_unsigned_argument(
         return false;
     for (auto offset = instruction_size; offset < patch_size;
         offset += instruction_size) {
-        if (registry_.installed_calls_.contains(entry + offset))
+        if (registry_.has_call(entry + offset))
             return false;
     }
     auto original = memory_.read_bytes(entry, patch_size);
@@ -317,7 +321,8 @@ bool UserlandHleCall::guard_unsigned_argument(
     auto guarded = installed->second;
     guarded.original = *original;
     guarded.original_entry = entry;
-    const auto [alias, inserted] = registry_.installed_calls_.emplace(
+    auto& calls = registry_.mutable_installed_calls();
+    const auto [alias, inserted] = calls.emplace(
         *address + guard->svc_offset, std::move(guarded));
     if (!inserted)
         return false;
@@ -325,14 +330,14 @@ bool UserlandHleCall::guard_unsigned_argument(
     // the absolute target in volatile IP before transferring control.
     const AddressSpace::CopyInOperation operation { entry, guard->patch };
     if (!memory_.overlay_instructions({ &operation, 1U })) {
-        registry_.installed_calls_.erase(alias);
+        calls.erase(alias);
         return false;
     }
-    // Preserve the source symbol's storage: the active call has a string_view
-    // into it. Map insertion leaves the dispatcher's iterator valid as well.
-    installed->second.original = std::move(*original);
-    installed->second.original_entry = entry;
-    installed->second.argument_guard_patch =
+    // The original iterator may belong to the pre-detach snapshot.
+    auto& source = calls.at(entry);
+    source.original = std::move(*original);
+    source.original_entry = entry;
+    source.argument_guard_patch =
         std::make_shared<const UserlandHleRegistry::ArgumentGuardPatch>(
             routine, std::move(guard->patch));
     registry_.persistent_trampolines_.insert_or_assign(

@@ -114,9 +114,17 @@ bool OpenGlesHle::GpuTimeline::signaled(std::uint64_t sequence)
     return sequence <= finished;
 }
 
+bool OpenGlesHle::has_pending_program_target_through(std::uint64_t sequence) const
+{
+    return std::ranges::any_of(pending_program_targets_, [sequence](const auto& item) {
+        const auto first = item.second.first_submission;
+        return first == 0 || first <= sequence;
+    });
+}
+
 void OpenGlesHle::insert_gpu_fence()
 {
-    if (gpu_.signaled(gpu_.submitted) || pending_program_target_ ||
+    if (gpu_.signaled(gpu_.submitted) || has_pending_program_target_through(gpu_.submitted) ||
         gpu_.covering(gpu_.submitted))
         return;
     // Bound retained submissions even if the driver stops making progress.
@@ -142,7 +150,7 @@ bool OpenGlesHle::poll_gpu(std::uint64_t sequence, bool wait)
 {
     if (gpu_.signaled(sequence))
         return true;
-    if ((gpu_.completion && sequence <= gpu_.polling) || pending_program_target_)
+    if ((gpu_.completion && sequence <= gpu_.polling) || has_pending_program_target_through(sequence))
         return false;
     const auto fence = gpu_.covering(sequence);
     if (fence && !wait)
@@ -153,11 +161,15 @@ bool OpenGlesHle::poll_gpu(std::uint64_t sequence, bool wait)
             if (fence)
                 return fence->issued->succeeded() &&
                        (!fence->probe || fence->probe(true));
-            return renderer->finish(key);
+            // The newest target may still be resident only on the program
+            // worker. Capture the queue even if Vulkan has no such target.
+            GlesRenderer::FenceProbe probe;
+            return renderer->insert_fence(key, probe) && (!probe || probe(true));
         });
     if (!result)
         return false;
-    gpu_.polling = fence ? fence->sequence : gpu_.submitted;
+    // A fallback finish cannot certify later, still-resident program draws.
+    gpu_.polling = fence ? fence->sequence : sequence;
     gpu_.completion = result->completion();
     return gpu_.signaled(sequence);
 }
@@ -174,7 +186,7 @@ void OpenGlesHle::await_gpu(UserlandHleCall& call, std::uint64_t sequence,
     // completion data across the wait, so deleting the name cannot invalidate
     // it.
     const bool reuse = gpu_.completion && sequence <= gpu_.polling;
-    auto finish = [this, through = reuse ? gpu_.polling : gpu_.submitted,
+    auto finish = [this, through = reuse ? gpu_.polling : sequence,
                       owner = renderer_owner_,
                       completed = std::move(completed)](
                       UserlandHleCall& resumed, bool ok) {
@@ -192,8 +204,8 @@ void OpenGlesHle::await_gpu(UserlandHleCall& call, std::uint64_t sequence,
             ticket->ticket());
         return;
     }
-    // The call gate already drained frame draws and published the program
-    // target. Finish the submitting target, even if a different context waits.
+    // The call gate has published all program targets through this sequence.
+    // Wait on the shared queue even if another context issued the fence.
     submit_renderer_async(
         call, gpu_.target, true, renderer_lifetime_, std::move(finish));
 }

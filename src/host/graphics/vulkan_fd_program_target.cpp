@@ -16,26 +16,22 @@ namespace {
         if (result != VK_SUCCESS)
             throw std::runtime_error { operation };
     }
-    std::atomic<std::uint64_t> next_allocation_id { 1U };
     class SharedTarget final : public FdProgramTarget {
     public:
         SharedTarget(std::shared_ptr<GlesRenderer> owner,
             std::shared_ptr<HostSurface> surface, DeviceIdentity device,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
-            std::function<void()> publish)
+            std::shared_ptr<VulkanFdSemaphore> ready,
+            std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
+            std::function<bool(const VulkanFdProgramPublication&)> current)
             : FdProgramTarget { std::move(owner), std::move(surface), device }
             , allocation_ { std::move(allocation) }
+            , ready_ { std::move(ready) }
             , publish_ { std::move(publish) }
+            , current_ { std::move(current) }
         {
         }
-        std::uint64_t allocation_id() const override
-        {
-            return allocation_->id();
-        }
-        std::shared_ptr<const std::atomic<bool>> allocation_alive() const override
-        {
-            return allocation_->alive_flag();
-        }
+        ImportKey allocation_key() const override { return allocation_; }
         std::uint64_t allocation_size() const override
         {
             return allocation_->size();
@@ -44,24 +40,37 @@ namespace {
         {
             return allocation_->export_fd();
         }
-        int export_vk_to_gl_semaphore_fd() const override
+        int export_ready_fd() const override { return ready_->export_fd(); }
+        std::optional<std::uint32_t> initial_color() const override
         {
-            return allocation_->export_vk_to_gl_fd();
+            return allocation_->initial_color;
         }
-        int export_gl_to_vk_semaphore_fd() const override
+        ImportKey begin_publication() override
         {
-            return allocation_->export_gl_to_vk_fd();
+            allocation_->prepare_publication();
+            return allocation_->written;
         }
-        void publish_ready() override { publish_(); }
-        void complete_release() override
+        int export_publication_fd() const override { return allocation_->written->export_fd(); }
+        void released() override { allocation_->released = true; }
+        void publish() override
         {
-            allocation_->arm_gl_to_vk();
-            allocation_->set_reusable(true);
+            published_ = publish_(allocation_->written);
+            if (published_.ready != ready_)
+                throw std::runtime_error { "external program ready semaphore changed" };
+            published_.ready.reset();
+        }
+        bool publication_current(const GlesRenderer& renderer, const HostSurface& surface) const override
+        {
+            return owner_.get() == &renderer && surface_.get() == &surface &&
+                published_.generation != 0 && current_(published_);
         }
 
     private:
         std::shared_ptr<VulkanFdProgramAllocation> allocation_;
-        std::function<void()> publish_;
+        std::shared_ptr<VulkanFdSemaphore> ready_;
+        std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish_;
+        std::function<bool(const VulkanFdProgramPublication&)> current_;
+        VulkanFdProgramPublication published_;
     };
 }
 std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
@@ -72,12 +81,10 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
     vkGetPhysicalDeviceProperties(physical, &legacy);
     if (std::min(instance_version, legacy.apiVersion) < VK_API_VERSION_1_1)
         return std::nullopt;
-    VkPhysicalDeviceIDProperties id {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
-    };
-    VkPhysicalDeviceProperties2 properties {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
-    };
+    VkPhysicalDeviceIDProperties id {};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     properties.pNext = &id;
     vkGetPhysicalDeviceProperties2(physical, &properties);
     std::uint32_t count { };
@@ -95,25 +102,21 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
                 return std::strcmp(name, p.extensionName) == 0;
             }))
             return std::nullopt;
-    VkPhysicalDeviceExternalImageFormatInfo external {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO
-    };
+    VkPhysicalDeviceExternalImageFormatInfo external {};
+    external.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
     external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkPhysicalDeviceImageFormatInfo2 image {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2
-    };
+    VkPhysicalDeviceImageFormatInfo2 image {};
+    image.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
     image.pNext = &external;
     image.format = VK_FORMAT_R8G8B8A8_UNORM;
     image.type = VK_IMAGE_TYPE_2D;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.usage = usage;
     image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    VkExternalImageFormatProperties exported {
-        VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES
-    };
-    VkImageFormatProperties2 format {
-        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2
-    };
+    VkExternalImageFormatProperties exported {};
+    exported.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+    VkImageFormatProperties2 format {};
+    format.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     format.pNext = &exported;
     const auto result =
         vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &format);
@@ -123,13 +126,11 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
     if (!(exported.externalMemoryProperties.externalMemoryFeatures &
             VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
         return std::nullopt;
-    VkPhysicalDeviceExternalSemaphoreInfo semaphore {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO
-    };
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore {};
+    semaphore.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
     semaphore.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkExternalSemaphoreProperties sync {
-        VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES
-    };
+    VkExternalSemaphoreProperties sync {};
+    sync.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
     vkGetPhysicalDeviceExternalSemaphoreProperties(physical, &semaphore, &sync);
     if (!(sync.externalSemaphoreFeatures &
             VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))
@@ -152,18 +153,15 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
         device.driver.begin());
     return device;
 }
-VulkanFdSemaphore::VulkanFdSemaphore(
-    VkDevice device, PFN_vkGetSemaphoreFdKHR get_fd)
+VulkanFdSemaphore::VulkanFdSemaphore(VkDevice device, PFN_vkGetSemaphoreFdKHR get_fd)
     : device_ { device }
-    , get_fd_ { get_fd ? get_fd
-                       : reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
-                             vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR")) }
+    , get_fd_ { get_fd }
 {
-    VkExportSemaphoreCreateInfo external {
-        VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO
-    };
+    VkExportSemaphoreCreateInfo external {};
+    external.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
     external.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkSemaphoreCreateInfo info { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphoreCreateInfo info {};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     info.pNext = &external;
     check(vkCreateSemaphore(device_, &info, nullptr, &semaphore_),
         "create external program semaphore");
@@ -174,9 +172,8 @@ VulkanFdSemaphore::~VulkanFdSemaphore()
 }
 int VulkanFdSemaphore::export_fd() const
 {
-    VkSemaphoreGetFdInfoKHR info {
-        VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR
-    };
+    VkSemaphoreGetFdInfoKHR info {};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
     info.semaphore = semaphore_;
     info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;
@@ -185,24 +182,19 @@ int VulkanFdSemaphore::export_fd() const
 }
 VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
     VkDevice device, std::uint32_t width, std::uint32_t height,
-    PFN_vkGetMemoryFdKHR get_memory_fd,
-    PFN_vkGetSemaphoreFdKHR get_semaphore_fd)
-    : id_ { next_allocation_id.fetch_add(1U, std::memory_order_relaxed) }
-    , alive_ { std::make_shared<std::atomic<bool>>(true) }
+    PFN_vkGetMemoryFdKHR get_memory_fd, PFN_vkGetSemaphoreFdKHR get_semaphore_fd)
+    : ready { std::make_shared<VulkanFdSemaphore>(device, get_semaphore_fd) }
     , device_ { device }
-    , get_fd_ { get_memory_fd ? get_memory_fd
-                              : reinterpret_cast<PFN_vkGetMemoryFdKHR>(
-                                    vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR")) }
+    , get_memory_fd_ { get_memory_fd }
+    , get_semaphore_fd_ { get_semaphore_fd }
     , extent_ { width, height }
-    , vk_to_gl_ { device_, get_semaphore_fd }
-    , gl_to_vk_ { device_, get_semaphore_fd }
 {
     try {
-        VkExternalMemoryImageCreateInfo external {
-            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO
-        };
+        VkExternalMemoryImageCreateInfo external {};
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-        VkImageCreateInfo image { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        VkImageCreateInfo image {};
+        image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         image.pNext = &external;
         image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         image.imageType = VK_IMAGE_TYPE_2D;
@@ -228,16 +220,15 @@ VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
             throw std::runtime_error {
                 "external program image has no device-local memory"
             };
-        VkExportMemoryAllocateInfo exported {
-            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO
-        };
+        VkExportMemoryAllocateInfo exported {};
+        exported.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
         exported.handleTypes = external.handleTypes;
-        VkMemoryDedicatedAllocateInfo dedicated {
-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
-        };
+        VkMemoryDedicatedAllocateInfo dedicated {};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
         dedicated.pNext = &exported;
         dedicated.image = image_;
-        VkMemoryAllocateInfo memory { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        VkMemoryAllocateInfo memory {};
+        memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         memory.pNext = &dedicated;
         memory.allocationSize = size_ = requirements.size;
         memory.memoryTypeIndex = type;
@@ -252,8 +243,6 @@ VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
 }
 void VulkanFdProgramAllocation::destroy()
 {
-    if (alive_)
-        alive_->store(false, std::memory_order_relaxed);
     if (image_)
         vkDestroyImage(device_, image_, nullptr);
     if (memory_)
@@ -262,98 +251,67 @@ void VulkanFdProgramAllocation::destroy()
 VulkanFdProgramAllocation::~VulkanFdProgramAllocation() { destroy(); }
 int VulkanFdProgramAllocation::export_fd() const
 {
-    VkMemoryGetFdInfoKHR info { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+    VkMemoryGetFdInfoKHR info {};
+    info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
     info.memory = memory_;
     info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;
-    check(get_fd_(device_, &info, &fd), "export program image memory");
+    check(get_memory_fd_(device_, &info, &fd), "export program image memory");
     return fd;
+}
+void VulkanFdProgramAllocation::prepare_publication()
+{
+    // Each command slot owns its wait through fence retirement. Keep a
+    // rotating set of imports so a live wait is never signalled twice.
+    if (written.use_count() == 1)
+        return;
+    for (auto& semaphore : pending_waits_) {
+        if (semaphore.use_count() == 1) {
+            written.swap(semaphore);
+            return;
+        }
+    }
+    if (written)
+        pending_waits_.push_back(std::move(written));
+    written = std::make_shared<VulkanFdSemaphore>(device_, get_semaphore_fd_);
 }
 void VulkanFdProgramAllocation::encode(VkCommandBuffer command,
     VkImage canonical, std::uint32_t queue_family, bool inverted_vertical,
-    bool publishing)
+    bool publishing) const
 {
-    encode_program_transfer(command, canonical, image_, extent_, queue_family,
-        VK_QUEUE_FAMILY_EXTERNAL, exported_once_, inverted_vertical, publishing);
-    exported_once_ = true;
-}
-VulkanFdProgramAllocationPool::VulkanFdProgramAllocationPool(VkDevice device)
-    : device_ { device }
-    , get_memory_fd_ { reinterpret_cast<PFN_vkGetMemoryFdKHR>(
-          vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR")) }
-    , get_semaphore_fd_ { reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
-          vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR")) }
-{
-}
-VulkanFdProgramAllocationPool::~VulkanFdProgramAllocationPool() { shutdown(); }
-std::shared_ptr<VulkanFdProgramAllocation>
-VulkanFdProgramAllocationPool::acquire(VkPhysicalDevice physical,
-    std::uint32_t width, std::uint32_t height)
-{
-    std::unique_ptr<VulkanFdProgramAllocation> owned;
-    {
-        std::lock_guard lock { mutex_ };
-        if (alive_) {
-            for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-                const auto extent = (*it)->extent();
-                if (extent.width == width && extent.height == height) {
-                    owned = std::move(*it);
-                    pooled_bytes_ -= owned->size();
-                    entries_.erase(std::next(it).base());
-                    break;
-                }
-            }
+    if (!publishing && initial_color) {
+        // GL initializes color. Vulkan still has to hand off image ownership.
+        VkImageMemoryBarrier barrier {};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.image = image_;
+        barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        if (released) {
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            barrier.dstQueueFamilyIndex = queue_family;
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+            barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-    }
-    if (owned) {
-        owned->set_reusable(false);
-    } else {
-        owned = std::make_unique<VulkanFdProgramAllocation>(
-            physical, device_, width, height, get_memory_fd_, get_semaphore_fd_);
-    }
-    auto pool = shared_from_this();
-    return std::shared_ptr<VulkanFdProgramAllocation> {
-        owned.release(),
-        [pool = std::move(pool)](VulkanFdProgramAllocation* raw) {
-            if (!raw)
-                return;
-            pool->recycle(std::unique_ptr<VulkanFdProgramAllocation> { raw });
-        }
-    };
-}
-void VulkanFdProgramAllocationPool::recycle(
-    std::unique_ptr<VulkanFdProgramAllocation> allocation)
-{
-    std::lock_guard lock { mutex_ };
-    if (!alive_ || !allocation->reusable() || allocation->size() > max_bytes)
+        barrier.srcQueueFamilyIndex = queue_family;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         return;
-    while (entries_.size() >= max_entries ||
-           pooled_bytes_ + allocation->size() > max_bytes) {
-        if (entries_.empty())
-            return;
-        pooled_bytes_ -= entries_.front()->size();
-        entries_.erase(entries_.begin());
     }
-    pooled_bytes_ += allocation->size();
-    entries_.push_back(std::move(allocation));
-}
-void VulkanFdProgramAllocationPool::shutdown()
-{
-    std::vector<std::unique_ptr<VulkanFdProgramAllocation>> doomed;
-    {
-        std::lock_guard lock { mutex_ };
-        alive_ = false;
-        pooled_bytes_ = 0;
-        doomed.swap(entries_);
-    }
+    encode_program_transfer(command, canonical, image_, extent_, queue_family,
+        VK_QUEUE_FAMILY_EXTERNAL, released, inverted_vertical, publishing);
 }
 std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
-    std::function<void()> publish)
+    std::shared_ptr<VulkanFdSemaphore> ready,
+    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
+    std::function<bool(const VulkanFdProgramPublication&)> current)
 {
     return std::make_shared<SharedTarget>(std::move(owner), std::move(surface),
-        device, std::move(allocation), std::move(publish));
+        device, std::move(allocation), std::move(ready), std::move(publish), std::move(current));
 }
 }

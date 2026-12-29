@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace ilemu {
 
@@ -21,6 +22,13 @@ struct KernelSharedState;
 struct ProcessContext;
 
 namespace kernel_iokit {
+
+    inline constexpr std::string_view power_root_class = "IOPMrootDomain";
+    inline constexpr std::string_view power_root_path =
+        "IOPower:/IOPowerConnection/IOPMrootDomain";
+
+    // Callers hold state.mach_mutex.
+    std::uint32_t ensure_power_root_service_locked(KernelSharedState& state);
 
     // Implements the root power-domain subset used by
     // IORegisterForSystemPower. Requests for other IOKit services are left to

@@ -1,10 +1,17 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
+
 #include "android_host.hpp"
 #include "android_camera.hpp"
 #include "android_sensors.hpp"
 #include "app/command_line.hpp"
+#include "app/sdl_display.hpp"
+#include "debug/control_channel.hpp"
+#include "runtime/application_installation.hpp"
 #include "foundation/jit_artifact.hpp"
 #include "foundation/jit_native_cache.hpp"
 
@@ -145,6 +152,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_NativeBridge_observePanel
         post_panel_frame();
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_NativeBridge_setSurfaceAvailable(
+    JNIEnv*, jobject, jboolean available)
+{
+    ilemu::SdlDisplay::set_android_surface_available(available == JNI_TRUE);
+}
+
 extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_isRunning(
     JNIEnv*, jobject)
 {
@@ -218,10 +231,52 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_command(
     return sent ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jint JNICALL Java_com_xxiao_ilemu_NativeBridge_installApplication(
+    JNIEnv* env, jobject, jstring directory)
+{
+    using Status = ilemu::ApplicationInstallStatus;
+    try {
+        auto request = std::make_shared<ilemu::ApplicationInstallRequest>();
+        const char* path = env->GetStringUTFChars(directory, nullptr);
+        if (!path)
+            return static_cast<jint>(Status::StorageError);
+        request->stage = path;
+        env->ReleaseStringUTFChars(directory, path);
+        auto result = request->result.get_future();
+        ilemu::LiveControlCommand command;
+        command.kind = ilemu::LiveControlCommandKind::InstallApplication;
+        const std::weak_ptr pending { request };
+        command.installation = std::move(request);
+        if (!running.load() || stop_requested.load() ||
+            !ilemu::post_android_control(std::move(command)))
+            return static_cast<jint>(Status::NotReady);
+        // Only the installer's IO worker waits. Session teardown drops any
+        // unhandled command or guest continuation and breaks the promise.
+        if (result.wait_for(std::chrono::seconds { 45 }) == std::future_status::timeout) {
+            // Do not let cleanup race a delayed control command or an in-flight move.
+            if (auto active = pending.lock()) {
+                const std::lock_guard lock { active->mutex };
+                active->expired = true;
+                return static_cast<jint>(active->published ?
+                    Status::RegistrationFailed : Status::NotReady);
+            }
+        }
+        return static_cast<jint>(result.get());
+    } catch (const std::future_error&) {
+        return static_cast<jint>(Status::NotReady);
+    } catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_ERROR, "iLEmu", "Install IPA: %s", error.what());
+        return static_cast<jint>(Status::StorageError);
+    }
+}
+
 extern "C" int SDL_main(int argc, char** argv)
 {
     if (running.exchange(true))
         return 1;
+#if defined(__ANDROID__) && defined(M_DECAY_TIME)
+    mallopt(M_DECAY_TIME, 1);
+#endif
     pthread_setname_np(pthread_self(), "ilemu-sdl");
     struct RunningGuard {
         ~RunningGuard()

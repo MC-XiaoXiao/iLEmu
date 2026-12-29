@@ -1,5 +1,6 @@
 package com.xxiao.ilemu.ui.compose
 
+import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerRepository
+import com.xxiao.ilemu.firmware.DownloadPhase
 import com.xxiao.ilemu.firmware.DownloadState
 import kotlinx.coroutines.delay
 
@@ -69,6 +71,7 @@ internal data class ContainerCardModel(
 ) {
     companion object {
         fun from(
+            context: Context,
             value: Container,
             repository: ContainerRepository,
             models: Map<String, String>,
@@ -79,20 +82,25 @@ internal data class ContainerCardModel(
             val download = if (!value.ready || value.firmware != null) DownloadState.read(repository, value) else null
             val downloadError = !value.ready && !busy && download?.error?.isNotEmpty() == true
             val hasError = value.error.isNotEmpty() || downloadError
+            val warning = if (value.ready) download?.warning.orEmpty() else ""
             val state = when {
-                busy -> if (value.ready) (if (running) "运行中" else "正在同步数据…") else download!!.summary
+                busy -> if (value.ready) {
+                    context.getString(if (running) R.string.container_status_running else R.string.container_status_syncing)
+                } else {
+                    download!!.summary(context)
+                }
                 value.error.isNotEmpty() -> value.error
-                value.dirty -> "数据等待同步"
-                value.ready -> download?.warning.orEmpty()
-                else -> download!!.summary
+                value.dirty -> context.getString(R.string.container_status_sync_pending)
+                value.ready -> warning
+                else -> download!!.summary(context)
             }
             val (badgeLabel, badgeKind) = when {
-                running -> "运行中" to ContainerBadgeKind.RUNNING
-                busy && !value.ready -> "准备中" to ContainerBadgeKind.PREPARING
-                busy && value.ready -> "同步中" to ContainerBadgeKind.SYNCING
-                hasError -> "异常" to ContainerBadgeKind.ERROR
-                value.dirty -> "待同步" to ContainerBadgeKind.SYNCING
-                !value.ready -> "待准备" to ContainerBadgeKind.PENDING
+                running -> context.getString(R.string.container_status_running) to ContainerBadgeKind.RUNNING
+                busy && !value.ready -> context.getString(R.string.container_badge_preparing) to ContainerBadgeKind.PREPARING
+                busy && value.ready -> context.getString(R.string.container_badge_syncing) to ContainerBadgeKind.SYNCING
+                hasError -> context.getString(R.string.container_badge_error) to ContainerBadgeKind.ERROR
+                value.dirty -> context.getString(R.string.container_badge_pending_sync) to ContainerBadgeKind.SYNCING
+                !value.ready -> context.getString(R.string.container_badge_pending_prepare) to ContainerBadgeKind.PENDING
                 else -> "" to ContainerBadgeKind.NONE
             }
             val modelLabel = models[value.device]?.let { "$it (${value.device})" } ?: value.device
@@ -100,32 +108,37 @@ internal data class ContainerCardModel(
                 "iOS ${value.version.ifEmpty { "—" }}" + value.build.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
             } else ""
             val specParts = buildList {
-                if (value.headless) add("无画面")
-                if (value.storageTree.isNotEmpty()) add("外部存储")
+                if (value.headless) add(context.getString(R.string.container_spec_headless))
+                if (value.storageTree.isNotEmpty()) add(context.getString(R.string.container_spec_external_storage))
             }
+            val waitingDownload = !value.ready && !busy && value.error.isEmpty() && !value.dirty &&
+                download?.phase == DownloadPhase.WAITING && download.error.isEmpty()
             val detailText = when {
-                running && state == "运行中" -> ""
-                !value.ready && !busy && state == "等待下载" -> "等待下载固件，点击右侧按钮开始"
+                running -> ""
+                waitingDownload -> context.getString(R.string.container_status_waiting_download)
                 else -> state
             }
             val metadata = if (osLabel.isNotEmpty()) "$modelLabel\n$osLabel" else modelLabel
-            val description = listOf(value.name, metadata.replace('\n', '，'), badgeLabel, detailText)
-                .filter { it.isNotEmpty() }.joinToString("，")
-            val primaryLabel = when {
-                running -> "停止"
-                value.ready -> "启动"
-                busy -> "暂停准备"
-                else -> "继续准备"
-            }
+            val separator = context.getString(R.string.list_separator)
+            val description = listOf(value.name, metadata.replace("\n", separator), badgeLabel, detailText)
+                .filter { it.isNotEmpty() }.joinToString(separator)
+            val primaryLabel = context.getString(
+                when {
+                    running -> R.string.action_close
+                    value.ready -> R.string.container_action_start
+                    busy -> R.string.container_action_pause_prepare
+                    else -> R.string.container_action_resume_prepare
+                },
+            )
             return ContainerCardModel(
                 container = value,
                 metadata = metadata,
                 cardDescription = description,
-                primaryDescription = "$primaryLabel ${value.name}",
-                logsDescription = "日志 ${value.name}",
-                settingsDescription = "设置 ${value.name}",
-                deleteDescription = "删除 ${value.name}",
-                specs = specParts.joinToString("，"),
+                primaryDescription = context.getString(R.string.container_action_primary_description, primaryLabel, value.name),
+                logsDescription = context.getString(R.string.container_action_logs_description, value.name),
+                settingsDescription = context.getString(R.string.container_action_settings_description, value.name),
+                deleteDescription = context.getString(R.string.container_action_delete_description, value.name),
+                specs = specParts.joinToString(separator),
                 ready = value.ready,
                 canPrepare = value.firmware != null,
                 busy = busy,
@@ -135,7 +148,7 @@ internal data class ContainerCardModel(
                 progress = download?.progressPercent,
                 badgeLabel = badgeLabel,
                 badgeKind = badgeKind,
-                showingWarning = value.ready && !busy && value.error.isEmpty() && !value.dirty && state.isNotEmpty(),
+                showingWarning = value.ready && !busy && value.error.isEmpty() && !value.dirty && warning.isNotEmpty(),
                 hasError = hasError,
             )
         }

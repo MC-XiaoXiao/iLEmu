@@ -28,6 +28,8 @@ void LiveTouchScheduler::schedule(std::span<const LiveTouchEvent> gesture)
 
 std::vector<TouchInput> LiveTouchScheduler::poll()
 {
+    if (events_.empty())
+        return {};
     std::vector<TouchInput> result;
     const auto now = std::chrono::steady_clock::now();
     while (!events_.empty() && events_.front().deadline <= now) {

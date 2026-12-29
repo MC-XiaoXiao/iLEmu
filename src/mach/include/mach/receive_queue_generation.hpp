@@ -24,27 +24,55 @@ class ReceiveQueueGeneration {
 public:
     static constexpr std::size_t bucket_count = 4096;
     struct DependencyMask {
-        std::array<std::uint64_t, bucket_count / 64> words { };
-
+        std::uint64_t summary { 0 };
+        DependencyMask() noexcept { }
+        DependencyMask(const DependencyMask& other) noexcept { *this = other; }
+        DependencyMask& operator=(const DependencyMask& other) noexcept
+        {
+            summary = other.summary;
+            for (auto bits = summary; bits; bits &= bits - 1) {
+                const auto w = static_cast<std::size_t>(std::countr_zero(bits));
+                words[w] = other.words[w];
+            }
+            return *this;
+        }
+        [[nodiscard]] std::uint64_t word(std::size_t w) const noexcept
+        {
+            return (summary >> w) & 1U ? words[w] : 0;
+        }
         void merge(const DependencyMask& other) noexcept
         {
-            for (std::size_t i = 0; i < words.size(); ++i)
-                words[i] |= other.words[i];
+            for (auto bits = other.summary; bits; bits &= bits - 1) {
+                const auto w = static_cast<std::size_t>(std::countr_zero(bits));
+                words[w] = word(w) | other.words[w];
+            }
+            summary |= other.summary;
         }
-        void reset() noexcept { words.fill(0); }
+        void reset() noexcept { summary = 0; }
         void set(std::size_t index) noexcept
         {
-            words[index / 64] |= std::uint64_t { 1 } << (index % 64);
+            const auto w = index / 64;
+            words[w] = word(w) | (std::uint64_t { 1 } << (index % 64));
+            summary |= std::uint64_t { 1 } << w;
         }
         [[nodiscard]] bool test(std::size_t index) const noexcept
         {
-            return (words[index / 64] & (std::uint64_t { 1 } << (index % 64))) != 0;
+            return (word(index / 64) & (std::uint64_t { 1 } << (index % 64))) != 0;
         }
-        [[nodiscard]] bool none() const noexcept
+        [[nodiscard]] bool none() const noexcept { return summary == 0; }
+        bool operator==(const DependencyMask& other) const noexcept
         {
-            return std::all_of(words.begin(), words.end(), [](auto word) { return word == 0; });
+            if (summary != other.summary)
+                return false;
+            for (auto bits = summary; bits; bits &= bits - 1) {
+                const auto w = static_cast<std::size_t>(std::countr_zero(bits));
+                if (words[w] != other.words[w])
+                    return false;
+            }
+            return true;
         }
-        bool operator==(const DependencyMask&) const = default;
+    private:
+        std::array<std::uint64_t, bucket_count / 64> words;
     };
 
     // Called under the IPC writer lock. Implementations only signal atomics
@@ -92,9 +120,10 @@ public:
         }
         // Cover any enqueue between the earlier probe and registration.
         task.dirty->generation.store(snapshot(), std::memory_order_release);
-        for (std::size_t w = 0; w < mask.words.size(); ++w) {
-            auto& old = task.mask.words[w];
-            for (auto delta = old ^ mask.words[w]; delta; delta &= delta - 1U) {
+        for (auto active = mask.summary | task.mask.summary; active; active &= active - 1) {
+            const auto w = static_cast<std::size_t>(std::countr_zero(active));
+            const auto old = task.mask.word(w);
+            for (auto delta = old ^ mask.word(w); delta; delta &= delta - 1U) {
                 const auto bit = static_cast<std::size_t>(std::countr_zero(delta));
                 const auto flag = std::uint64_t { 1 } << bit;
                 auto& listeners = subscribers_[64 * w + bit];
@@ -102,11 +131,11 @@ public:
                     return item.expired() || (!item.owner_before(task.dirty) &&
                         !task.dirty.owner_before(item));
                 });
-                if (mask.words[w] & flag)
+                if (mask.word(w) & flag)
                     listeners.emplace_back(task.dirty);
-                old ^= flag;
             }
         }
+        task.mask = mask;
     }
 
     void subscribe(Subscription& task, const DependencyMask& mask)
@@ -195,13 +224,43 @@ public:
     [[nodiscard]] std::uint64_t latest(const DependencyMask& mask) const noexcept
     {
         auto latest = topology_.load(std::memory_order_acquire);
-        for (std::size_t w = 0; w < mask.words.size(); ++w) {
-            for (auto bits = mask.words[w]; bits; bits &= bits - 1U) {
+        for (auto active = mask.summary; active; active &= active - 1) {
+            const auto w = static_cast<std::size_t>(std::countr_zero(active));
+            for (auto bits = mask.word(w); bits; bits &= bits - 1U) {
                 const auto i = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
                 latest = std::max(latest, objects_[i].load(std::memory_order_acquire));
             }
         }
         return latest;
+    }
+
+    [[nodiscard]] bool collect_changed_buckets_since(
+        std::uint64_t observed, std::array<std::uint16_t, 256>& buckets,
+        std::size_t& count) const noexcept
+    {
+        count = 0;
+        const auto current = snapshot();
+        if (current == observed)
+            return true;
+        if (current < observed || topology_.load(std::memory_order_acquire) > observed)
+            return false;
+        const auto distance = current - observed;
+        if (distance > std::min(journal_size, buckets.size()))
+            return false;
+        DependencyMask seen;
+        for (std::uint64_t offset = 1; offset <= distance; ++offset) {
+            const auto sequence = observed + offset;
+            const auto record = changes_[sequence % journal_size].load(std::memory_order_acquire);
+            if ((record & ~std::uint64_t { bucket_count - 1 }) !=
+                    (sequence << bucket_bits))
+                return false;
+            const auto changed = static_cast<std::uint16_t>(record & (bucket_count - 1));
+            if (!seen.test(changed)) {
+                seen.set(changed);
+                buckets[count++] = changed;
+            }
+        }
+        return true;
     }
 
     static void add_dependency(DependencyMask& mask, std::uint32_t object)
@@ -221,11 +280,9 @@ public:
         if (current < observed ||
             topology_.load(std::memory_order_acquire) > observed)
             return true;
-        if (dependencies.none())
-            return false;
         const auto distance = current - observed;
         if (distance > std::min(journal_size, maximum_changes))
-            return true;
+            return !dependencies.none();
         constexpr auto bucket_mask = bucket_count - 1U;
         for (std::uint64_t offset = 1; offset <= distance; ++offset) {
             const auto sequence = observed + offset;
@@ -241,15 +298,16 @@ public:
 
 private:
     static constexpr unsigned bucket_bits = 12;
+    static_assert(bucket_count == (1U << bucket_bits));
     static constexpr std::size_t journal_size = 256;
 
+public:
     [[nodiscard]] static constexpr std::size_t bucket(std::uint32_t object)
     {
-        // Object identifiers normally advance by 0x100. Use multiplicative
-        // hashing to spread aligned identifiers uniformly across buckets.
-        return ((object * 0x9e3779b1U) >> (32U - bucket_bits)) & (bucket_count - 1U);
+        return (object * 0x9e3779b1U) >> (32U - bucket_bits);
     }
 
+private:
     std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
         subscribers_;
     std::atomic_uint64_t global_ { 1 };

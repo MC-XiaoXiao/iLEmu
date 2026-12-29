@@ -10,6 +10,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_mman.c
 
 #include "kernel/kernel.hpp"
+#include "posix_shared_memory.hpp"
 #include "../mach/vm/protect.hpp"
 #include "vm/protection.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
@@ -24,7 +25,6 @@
 #include "network/darwin_network_abi.hpp"
 #include "kernel/darwin_resource_abi.hpp"
 #include "network/darwin_route_socket.hpp"
-#include "device_state/graphics_services_capabilities.hpp"
 #include "kernel/kernel_network.hpp"
 #include "kernel/null_device.hpp"
 #include "kernel/offline_serial_device.hpp"
@@ -35,7 +35,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -60,11 +59,12 @@ namespace {
 } // namespace
 
 void CompatibilityKernel::dispatch_bsd_descriptor_memory(
-    Cpu& cpu, std::uint32_t number)
+    Cpu& cpu, std::uint32_t number, bool thread_only)
 {
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
-    service_completed_file_renames();
-    if (!shared_state_->file_io.empty()) {
+    if (!thread_only)
+        service_completed_file_renames();
+    if (!thread_only && !shared_state_->file_io.empty()) {
         switch (number) {
         case darwin::syscall::read:
         case darwin::syscall::read_vector:
@@ -80,7 +80,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
     }
-    if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
+    if (!thread_only && shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
         const auto needs_namespace = [&] {
             switch (number) {
             case 41: // dup retains an already-open vnode
@@ -304,6 +304,12 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bytes.clear();
         } else if (const auto file = file_descriptors_.find(fd);
             file != file_descriptors_.end()) {
+            const auto description = regular_file_open_descriptions_.find(fd);
+            if (description != regular_file_open_descriptions_.end() &&
+                description->second->posix_shared_memory) {
+                bsd_error(cpu, darwin::error::not_supported);
+                return;
+            }
             if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Read,
                     registers[1], size, std::nullopt, std::move(vectors)))
                 wait_for_file_io(cpu, std::move(operation));
@@ -517,14 +523,21 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 }
             }
 
-            const auto include_interface =
-                (parsed.message->addresses &
-                    darwin::route::address_interface) != 0;
+            // XNU returns both RTAX_IFP and RTAX_IFA when either is
+            // requested. Use the selected route's interface, not the
+            // (usually empty) sockaddr_dl in the reachability query.
+            constexpr auto interface_fields =
+                darwin::route::address_interface |
+                darwin::route::address_interface_address;
+            const auto interface =
+                queried_entry && (parsed.message->addresses & interface_fields)
+                    ? network_interface_snapshot(queried_entry->interface_name)
+                    : std::nullopt;
             auto response =
                 queried_entry
                     ? darwin::route::make_entry_message(*queried_entry,
                           process_.pid, parsed.message->sequence, true,
-                          include_interface)
+                          interface ? &*interface : nullptr)
                     : darwin::route::make_response(*bytes, process_.pid,
                           route_error, entry->interface_index);
             if (parsed.message->type == darwin::route::message_get_silent &&
@@ -551,7 +564,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                         ? std::string { }
                         : " if=" + entry->interface_name) +
                 " error=" + std::to_string(route_error) + "\n");
-            if (route_error != 0) {
+            // rtsock.c queues silent lookup errors in rtm_errno. The
+            // write itself succeeded once the reply reached this socket.
+            if (route_error != 0 && !silent) {
                 bsd_error(cpu, route_error);
             } else {
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
@@ -630,6 +645,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
+            ++endpoint->second.description->lifetime->readiness_generation;
             shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
@@ -727,6 +743,12 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         }
         if (const auto file = file_descriptors_.find(fd);
             file != file_descriptors_.end()) {
+            const auto description = regular_file_open_descriptions_.find(fd);
+            if (description != regular_file_open_descriptions_.end() &&
+                description->second->posix_shared_memory) {
+                bsd_error(cpu, darwin::error::not_supported);
+                return;
+            }
             if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Write,
                     address, size))
                 wait_for_file_io(cpu, std::move(operation));
@@ -793,6 +815,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 host != host_sockets_.end()) {
                 auto copied = host->second;
                 host_sockets_[allocated] = std::move(copied);
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
@@ -835,13 +858,14 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 auto copied = listener->second;
                 unix_listener_states_[allocated] = std::move(copied);
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[allocated] = filter->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[allocated] = socket->second;
             }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[allocated] = cursor->second;
+            if (const auto stream = wifi_driver_event_streams_.find(source);
+                stream != wifi_driver_event_streams_.end()) {
+                auto copied = stream->second;
+                wifi_driver_event_streams_[allocated] = std::move(copied);
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
@@ -1052,6 +1076,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 host != host_sockets_.end()) {
                 auto copied = host->second;
                 host_sockets_[destination] = std::move(copied);
+                ++host_sockets_generation_;
             }
             if (const auto socket = virtual_udp_sockets_.find(source);
                 socket != virtual_udp_sockets_.end()) {
@@ -1094,13 +1119,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 auto copied = listener->second;
                 unix_listener_states_[destination] = std::move(copied);
             }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[destination] = filter->second;
-            }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[destination] = cursor->second;
+            if (const auto socket = system_event_sockets_.find(source);
+                socket != system_event_sockets_.end()) {
+                system_event_sockets_[destination] = socket->second;
             }
             if (const auto state = route_socket_states_.find(source);
                 state != route_socket_states_.end()) {
@@ -1164,7 +1185,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
-        if (dispatch_bsd_record_locking(cpu, registers[1]))
+        if (!thread_only && dispatch_bsd_record_locking(cpu, registers[1]))
             return;
         switch (registers[1]) {
         case darwin::fcntl_command::duplicate_descriptor:
@@ -1235,6 +1256,48 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             bsd_success(cpu, 0);
             return;
+        case darwin::fcntl_command::set_no_sigpipe:
+        case darwin::fcntl_command::get_no_sigpipe: {
+            if (shared_state_->darwin_version < DarwinGeneration::Ios5) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
+            // The flag follows the open description through dup and fileports.
+            // On a socket XNU aliases these commands to SO_NOSIGPIPE.
+            const auto duplicate = duplicated_descriptors_.find(fd);
+            const auto target = duplicate == duplicated_descriptors_.end()
+                                    ? fd
+                                    : duplicate->second;
+            const bool set =
+                registers[1] == darwin::fcntl_command::set_no_sigpipe;
+            const bool enabled = registers[2] != 0;
+            if (const auto socket = socket_options_.find(target);
+                socket != socket_options_.end()) {
+                constexpr auto level = darwin::socket::option_level;
+                constexpr auto option = darwin::socket::option_no_sigpipe;
+                if (set) {
+                    SocketOptions::Value value(sizeof(std::uint32_t));
+                    value.front() = enabled ? std::byte { 1 } : std::byte { 0 };
+                    socket->second->update(level, option, std::move(value),
+                        [](const auto&) { return 0U; });
+                }
+                bsd_success(
+                    cpu, !set && socket->second->enabled(level, option));
+            } else if (set) {
+                const auto defaults = virtual_descriptors_.contains(target)
+                                          ? darwin::open_flag::read_write
+                                          : darwin::open_flag::read_only;
+                auto flags =
+                    file_status_flags_.try_emplace(target, defaults).first;
+                flags->second.set_no_sigpipe(enabled);
+                bsd_success(cpu, 0);
+            } else {
+                const auto flags = file_status_flags_.find(target);
+                bsd_success(cpu, flags != file_status_flags_.end() &&
+                                     flags->second.no_sigpipe());
+            }
+            return;
+        }
         case darwin::fcntl_command::get_protection_class_ios4:
         case darwin::fcntl_command::get_protection_class:
         case darwin::fcntl_command::set_protection_class: {
@@ -1290,7 +1353,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                     bsd_error(cpu, darwin::error::bad_file_descriptor);
                     return;
                 }
-                const std::lock_guard filesystem_lock {
+                std::unique_lock filesystem_lock {
                     shared_state_->filesystem_mutex
                 };
                 auto& update =
@@ -1299,8 +1362,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 update.data_protection_class =
                     requested == UINT32_MAX ? 0U : requested;
                 persist_hfs_metadata(*metadata, update);
-                publish_fsevent(FseventType::StatChanged, file->second, {},
-                    make_fsevent_file_info(*metadata, &update));
+                const auto event_info = make_fsevent_file_info(*metadata, &update);
+                filesystem_lock.unlock();
+                publish_fsevent(FseventType::StatChanged, file->second, {}, event_info);
                 bsd_success(cpu, 0);
                 return;
             }
@@ -1555,138 +1619,43 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
     case 197: // mmap
         dispatch_bsd_mmap(cpu);
         return;
-    case 266: { // shm_open
+    case 266: // shm_open
+    case 267: { // shm_unlink
         const auto name = memory_.read_c_string(registers[0], 256);
         if (!name) {
-            bsd_error(cpu, bsd_support::bad_address);
+            bsd_error(cpu, darwin::error::bad_address);
             return;
         }
-        auto object_name = *name;
-        if (!object_name.empty() && object_name.front() == '/') {
-            object_name.erase(object_name.begin());
-        }
-        // Darwin 8's own notifyd uses "apple.shm.notification_center"
-        // without the POSIX-leading slash, so accept both spellings while
-        // still rejecting path traversal and hierarchical names.
-        if (object_name.empty() || object_name.find('/') != std::string::npos) {
-            bsd_error(cpu, bsd_support::invalid_argument);
+        if (number == 267) {
+            if (const auto error = bsd::posix_shm::unlink(
+                    *shared_state_, process_, *name))
+                bsd_error(cpu, error);
+            else
+                bsd_success(cpu, 0);
             return;
-        }
-        if ((registers[1] & darwin::open_flag::access_mode) ==
-            darwin::open_flag::access_mode) {
-            bsd_error(cpu, darwin::error::invalid_argument);
-            return;
-        }
-        constexpr std::uint32_t o_creat = 0x0200U;
-        constexpr std::uint32_t o_trunc = 0x0400U;
-        constexpr std::uint32_t o_excl = 0x0800U;
-        const auto seed_capabilities = object_name ==
-                graphics_services_capability_object_name &&
-            (registers[1] & o_creat) == 0 &&
-            !shared_state_->graphics_services_capability_memory.empty();
-        std::filesystem::path backing;
-        bool created = false;
-        {
-            std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            const auto existing =
-                shared_state_->shared_memory_objects.find(object_name);
-            if (existing != shared_state_->shared_memory_objects.end()) {
-                if ((registers[1] & (o_creat | o_excl)) == (o_creat | o_excl)) {
-                    bsd_error(cpu, 17); // EEXIST
-                    return;
-                }
-                backing = existing->second;
-            } else {
-                if (((registers[1] & o_creat) == 0 && !seed_capabilities) ||
-                    rootfs_.empty()) {
-                    bsd_error(cpu, 2); // ENOENT
-                    return;
-                }
-                const auto directory =
-                    rootfs_.parent_path() / "runtime" / "shm";
-                std::error_code error;
-                std::filesystem::create_directories(directory, error);
-                if (error) {
-                    bsd_error(
-                        cpu, error == std::errc::permission_denied ? 13U : 5U);
-                    return;
-                }
-                backing = directory /
-                          (std::to_string(
-                               shared_state_->next_shared_memory_object++) +
-                              ".shm");
-                std::ofstream create { backing,
-                    std::ios::binary | std::ios::trunc };
-                if (!create ||
-                    (seed_capabilities &&
-                        !create.write(
-                            reinterpret_cast<const char*>(
-                                shared_state_->graphics_services_capability_memory
-                                    .data()),
-                            static_cast<std::streamsize>(
-                                shared_state_->graphics_services_capability_memory
-                                    .size())))) {
-                    bsd_error(cpu, 5); // EIO
-                    return;
-                }
-                shared_state_->shared_memory_objects.emplace(
-                    object_name, backing);
-                shared_state_->volatile_shared_memory_backings.insert(backing);
-                created = true;
-            }
-        }
-        if (!created && (registers[1] & o_trunc) != 0) {
-            std::error_code error;
-            std::filesystem::resize_file(backing, 0, error);
-            if (error) {
-                bsd_error(cpu, 5);
-                return;
-            }
         }
         const auto fd = allocate_file_descriptor();
         if (!fd) {
-            bsd_error(cpu, 24); // EMFILE
+            bsd_error(cpu, darwin::error::too_many_open_files);
             return;
         }
-        file_descriptors_[*fd] = backing;
+        auto description = shared_state_->advisory_file_locks->open(0, -1);
+        const auto handle = bsd::posix_shm::open(*shared_state_, process_,
+            *name, registers[1], registers[2]);
+        if (handle.error) {
+            bsd_error(cpu, handle.error);
+            return;
+        }
+        description->posix_shared_memory = handle.object;
+        file_descriptors_[*fd] = std::filesystem::path { };
         file_offsets_[*fd] = 0;
         const DarwinFileFlags flags { shared_state_->darwin_version };
         file_status_flags_[*fd] = flags.status(registers[1]);
         descriptor_flags_[*fd] = 1U; // shm_open always sets UF_EXCLOSE.
-        static_cast<void>(ensure_regular_file_open_description(*fd));
-        output_.write("[vfs] shm_open " + object_name +
+        regular_file_open_descriptions_[*fd] = std::move(description);
+        output_.write("[vfs] shm_open " + *name +
                       " fd=" + std::to_string(*fd) + "\n");
         bsd_success(cpu, *fd);
-        return;
-    }
-    case 267: { // shm_unlink
-        const auto name = memory_.read_c_string(registers[0], 256);
-        if (!name) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        auto object_name = *name;
-        if (!object_name.empty() && object_name.front() == '/') {
-            object_name.erase(object_name.begin());
-        }
-        if (object_name.empty() || object_name.find('/') != std::string::npos) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        bool erased = false;
-        {
-            std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            erased =
-                shared_state_->shared_memory_objects.erase(object_name) != 0;
-        }
-        if (!erased) {
-            bsd_error(cpu, 2); // ENOENT
-            return;
-        }
-        // Keep the backing inode until process teardown so descriptors and
-        // mappings opened before unlink remain valid, as POSIX requires.
-        output_.write("[vfs] shm_unlink " + object_name + "\n");
-        bsd_success(cpu, 0);
         return;
     }
     default:

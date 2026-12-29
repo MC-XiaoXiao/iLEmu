@@ -26,7 +26,7 @@ namespace ilemu {
 using namespace mach_support;
 
 bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
-    Cpu& cpu, std::uint32_t trap)
+    Cpu& cpu, std::uint32_t trap, bool lane)
 {
     // ARM32 libsystem exports both 64-bit mach_vm_* and pointer-sized
     // vm_* direct traps. Keep their fast paths in one handler;
@@ -37,8 +37,22 @@ bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
         const auto target = target_task_for_port(
             *shared_state_, process_.pid, registers[0]);
         if (!target || *target != process_.pid) {
+            if (lane)
+                return false;
             registers[0] = darwin::mach_message::send_invalid_destination;
             return true;
+        }
+    }
+
+    if (lane) {
+        if (trap == 10U) {
+            const darwin::mach::vm_allocation::Contract contract { shared_state_->darwin_version };
+            if (contract.replaces_mapping(registers[4]) ||
+                !memory_.private_anonymous_range(registers[1], 8))
+                return false;
+        } else if (registers[2] || registers[4] ||
+            !memory_.private_anonymous_range(registers[1], registers[3])) {
+            return false;
         }
     }
 

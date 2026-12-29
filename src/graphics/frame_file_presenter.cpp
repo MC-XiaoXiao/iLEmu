@@ -53,7 +53,7 @@ namespace {
         for (std::uint32_t y = 0; y < frame.height; ++y) {
             const auto offset = static_cast<std::size_t>(y) * frame.width;
             for (std::uint32_t x = 0; x < frame.width; ++x) {
-                const auto pixel = frame.pixels[offset + x];
+                const auto pixel = frame.pixel_span()[offset + x];
                 const auto target = static_cast<std::size_t>(x) * 3U;
                 row[target] = static_cast<char>((pixel >> 16U) & 0xffU);
                 row[target + 1U] = static_cast<char>((pixel >> 8U) & 0xffU);
@@ -95,7 +95,7 @@ namespace {
             const auto offset =
                 static_cast<std::size_t>(row - 1U) * frame.width;
             for (std::uint32_t column = 0; column < frame.width; ++column) {
-                const auto pixel = frame.pixels[offset + column];
+                const auto pixel = frame.pixel_span()[offset + column];
                 const char bgra[] { static_cast<char>(pixel & 0xffU),
                     static_cast<char>((pixel >> 8U) & 0xffU),
                     static_cast<char>((pixel >> 16U) & 0xffU),
@@ -112,8 +112,8 @@ namespace {
         // any retained framebuffer alpha is internal coverage metadata and
         // must not make screenshots depend on the host viewer background.
         std::vector<std::uint8_t> rgb;
-        rgb.reserve(frame.pixels.size() * 3U);
-        for (const auto pixel : frame.pixels) {
+        rgb.reserve(frame.pixel_span().size() * 3U);
+        for (const auto pixel : frame.pixel_span()) {
             rgb.push_back(static_cast<std::uint8_t>((pixel >> 16U) & 0xffU));
             rgb.push_back(static_cast<std::uint8_t>((pixel >> 8U) & 0xffU));
             rgb.push_back(static_cast<std::uint8_t>(pixel & 0xffU));
@@ -151,28 +151,38 @@ void FrameFilePresenter::present(const DisplayFrame& frame)
 {
     if (!enabled())
         return;
-    DisplayFrame materialized = frame;
     const auto expected = static_cast<std::size_t>(frame.width) * frame.height;
-    if (materialized.pixels.size() != expected && materialized.read_pixels) {
-        materialized.pixels = materialized.read_pixels();
-    }
-    if (materialized.width == 0 || materialized.height == 0 ||
-        materialized.pixels.size() != expected) {
+    if (!expected)
         return;
+    // Borrow either representation for ordinary portrait output. Only
+    // readback, rotation or backlight attenuation needs private storage.
+    DisplayFrame scratch { frame.width, frame.height, frame.sequence, {} };
+    const auto* source = &frame;
+    if (frame.pixel_span().size() != expected && frame.read_pixels) {
+        scratch.pixels = frame.read_pixels();
+        source = &scratch;
     }
-    apply_display_backlight(materialized.pixels, materialized.backlight_level);
-    if (materialized.orientation != DisplayOrientation::Portrait) {
-        auto oriented =
-            orient_display_pixels({ materialized.width, materialized.height },
-                materialized.pixels, materialized.orientation);
+    if (source->pixel_span().size() != expected)
+        return;
+    if (frame.orientation != DisplayOrientation::Portrait) {
+        auto oriented = orient_display_pixels({ frame.width, frame.height },
+            source->pixel_span(), frame.orientation);
         if (oriented.empty())
             return;
-        if (is_landscape(materialized.orientation))
-            std::swap(materialized.width, materialized.height);
-        materialized.pixels = std::move(oriented);
-        materialized.host_surface.reset();
-        materialized.read_pixels = { };
+        if (is_landscape(frame.orientation))
+            std::swap(scratch.width, scratch.height);
+        scratch.pixels = std::move(oriented);
+        source = &scratch;
     }
+    if (frame.backlight_level != 255) {
+        if (source != &scratch) {
+            const auto pixels = source->pixel_span();
+            scratch.pixels.assign(pixels.begin(), pixels.end());
+            source = &scratch;
+        }
+        apply_display_backlight(scratch.pixels, frame.backlight_level);
+    }
+    const auto& materialized = *source;
     const std::scoped_lock lock { mutex_ };
     auto temporary = path_;
     temporary += ".tmp";

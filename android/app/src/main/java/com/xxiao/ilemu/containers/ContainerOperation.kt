@@ -1,15 +1,25 @@
 package com.xxiao.ilemu.containers
 
+import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
+import com.xxiao.ilemu.R
 
 // Keep writes attached to the editor across configuration changes.
-internal class ContainerOperation : ViewModel() {
-    data class State(val working: Boolean = false, val completed: Boolean = false, val error: Throwable? = null, val progress: String? = null)
+internal class ContainerOperation(application: Application) : AndroidViewModel(application) {
+    enum class Kind { SAVE, IMPORT, SYNC_STORAGE, DELETE }
+
+    data class State(
+        val working: Boolean = false,
+        val completed: Boolean = false,
+        val error: Throwable? = null,
+        val progress: String? = null,
+        val kind: Kind = Kind.SAVE,
+    )
     var state by mutableStateOf(State())
         private set
     private val main = Handler(Looper.getMainLooper())
@@ -31,18 +41,23 @@ internal class ContainerOperation : ViewModel() {
         }
     }
 
-    fun start(id: String, operation: () -> Unit, onPrepared: (() -> Unit)? = null) {
-        check(!state.working)
-        state = State(working = true)
+    fun start(
+        id: String,
+        operation: () -> Unit,
+        onPrepared: (() -> Unit)? = null,
+        kind: Kind = Kind.SAVE,
+    ) {
+        check(!state.working) { getApplication<Application>().getString(R.string.container_operation_wait) }
+        state = State(working = true, kind = kind)
         try {
-            ContainerTasks.run(id, operation) { error ->
+            ContainerTasks.run(getApplication(), id, operation) { error ->
                 main.post {
                     val result = error ?: runCatching { onPrepared?.invoke() }.exceptionOrNull()
-                    state = State(completed = result == null && onPrepared != null, error = result)
+                    state = State(completed = result == null && onPrepared != null, error = result, kind = kind)
                 }
             }
         } catch (error: Exception) {
-            state = State(error = error)
+            state = State(error = error, kind = kind)
         }
     }
 }

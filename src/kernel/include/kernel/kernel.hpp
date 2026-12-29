@@ -60,7 +60,6 @@
 #include "kernel/darwin_tty_abi.hpp"
 #include "kernel/hid_event_system_hle.hpp"
 #include "kernel/iokit_method_hle.hpp"
-#include "kernel/kernel_control.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
@@ -76,7 +75,7 @@
 #include "media/core_audio_hle.hpp"
 #include "media/core_media_hle.hpp"
 #include "network/apple80211_event_stream.hpp"
-#include "network/apple80211_hle.hpp"
+#include "network/apple80211_layout.hpp"
 #include "network/host_network.hpp"
 #include "network/system_configuration_hle.hpp"
 #include "network/virtual_udp.hpp"
@@ -84,7 +83,9 @@
 
 namespace ilemu {
 
+namespace execution { struct KernelEntry; }
 class MachOImage;
+struct InstalledApplication;
 struct KeventValue;
 class WorkqueueQosProbe;
 
@@ -196,16 +197,32 @@ public:
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
+    enum class ChildTopology { Fresh, Inherit };
     CompatibilityKernel(AddressSpace& memory, const CompatibilityKernel& parent,
         std::optional<bool> activated = std::nullopt,
-        LockdownCapabilities lockdown_capabilities = { });
+        LockdownCapabilities lockdown_capabilities = { },
+        ChildTopology topology = ChildTopology::Inherit);
 
     void attach(Cpu& cpu);
     void set_key_store(std::shared_ptr<KeyStore> key_store)
     {
         shared_state_->key_store = std::move(key_store);
     }
+    void set_simulated_screen_brightness_enabled(bool enabled)
+    {
+        shared_state_->panel_backlight.set_enabled(enabled);
+    }
     void dispatch(Cpu& cpu, std::uint32_t svc_immediate);
+    void set_device_quiesce_handler(std::function<void(std::uint32_t)> handler)
+    {
+        device_quiesce_ = std::move(handler);
+    }
+    void prepare_thread_entry(const Cpu&, execution::KernelEntry&);
+    void charge_thread_entry(execution::KernelEntry&);
+    [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate,
+        std::optional<XnuThreadQosPolicy> requested_qos = {}, bool allow_vm_mutations = true);
+    [[nodiscard]] bool try_parallel_jit_svc(Cpu&, std::uint32_t immediate,
+        std::optional<XnuThreadQosPolicy> requested_qos = {});
     // The host scheduler calls this only after committing a guest thread to
     // Waiting. Darwin workqueues use that transition to remove a blocked
     // worker from their active-concurrency count and start queued work on a
@@ -291,13 +308,8 @@ public:
     void wait_for_file_page(Cpu& cpu, FilePageFault fault);
     [[nodiscard]] bool thread_wait_uninterruptible(std::size_t processor) const
     {
-        return userland_hle_.pending_call(processor) ||
-               pending_file_ios_.contains(processor) ||
-               pending_file_renames_.contains(processor) ||
-               pending_filesystem_dispatches_.contains(processor) ||
-               pending_file_mappings_.contains(processor) ||
-               pending_file_page_faults_.contains(processor) ||
-               pending_process_images_.contains(processor);
+        return processor < uninterruptible_wait_slots_.size() &&
+            uninterruptible_wait_slots_[processor].load() != 0;
     }
     [[nodiscard]] bool thread_awaits_host(std::size_t processor) const
     {
@@ -408,6 +420,10 @@ public:
     {
         audio_service_->set_sink(std::move(sink));
     }
+    void set_audio_input(std::shared_ptr<AudioInput> input)
+    {
+        shared_state_->audio_input = std::move(input);
+    }
     void set_camera_input(std::shared_ptr<CameraInput> input)
     {
         shared_state_->camera_input = std::move(input);
@@ -479,10 +495,8 @@ public:
     }
     [[nodiscard]] std::optional<std::uint32_t> active_client_process_id() const
     {
-        const auto active_scene = scene_coordinator_->active_client_scene();
-        return active_scene ? std::optional<std::uint32_t> { active_scene
-                                  ->client_process_id }
-                            : std::nullopt;
+        const auto pid = scene_coordinator_->active_client_pid();
+        return pid ? std::optional { pid } : std::nullopt;
     }
     [[nodiscard]] std::optional<std::uint32_t> foreground_application_process_id() const
     {
@@ -524,6 +538,15 @@ public:
     {
         shared_state_->clock.set_counter_source(std::move(source), origin);
     }
+    [[nodiscard]] std::chrono::steady_clock::time_point sample_host_time() const
+    {
+        return std::chrono::steady_clock::time_point {
+            std::chrono::nanoseconds { shared_state_->clock.sample_host_ns() } };
+    }
+    [[nodiscard]] std::uint64_t last_absolute_time() const
+    {
+        return shared_state_->clock.last_sampled_now();
+    }
     [[nodiscard]] std::uint64_t current_absolute_time() const
     {
         return shared_state_->clock.now();
@@ -549,10 +572,11 @@ public:
     [[nodiscard]] bool owns_display_scanout() const;
     [[nodiscard]] std::optional<std::uint32_t> display_scanout_producer() const;
     bool set_virtual_processor_count(std::size_t processor_count);
-    void set_preferred_wifi_networks(std::vector<std::string> ssids)
-    {
-        wifi_state_->set_preferred_networks(std::move(ssids));
-    }
+    void initialize_wifi(
+        std::vector<std::string> preferred_networks, bool powered);
+    // Keep the network stack and Wi-Fi driver available while hiding the
+    // simulator access point from guest scans.
+    void disable_wifi_network();
     // The runtime supplies its mandatory I/O executor. Embedded synchronous
     // callers retain their existing dispatch contract when none is installed.
     void set_file_mapping_preparer(std::shared_ptr<HostFileMappingPreparer> preparer)
@@ -561,7 +585,10 @@ public:
         shared_state_->file_mapping_preparer = std::move(preparer);
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
-    void set_host_network_policy(HostNetworkPolicy policy);
+    void set_host_network_policy(HostNetworkPolicy policy)
+    {
+        host_network_policy_ = policy;
+    }
     // Set before publishing the commpage or caching blocked waits.
     void set_native_thread_execution(bool enabled)
     {
@@ -590,6 +617,9 @@ public:
     graphics_input_receiver_process_id() const;
     void set_ringer_switch_active(bool active);
     void toggle_ringer_switch();
+    [[nodiscard]] bool can_register_application() const;
+    [[nodiscard]] bool register_installed_application(
+        const InstalledApplication& app, std::function<void(bool)> completion);
     [[nodiscard]] bool display_powered_on() const;
     [[nodiscard]] std::uint8_t display_backlight_level() const;
     [[nodiscard]] std::vector<std::byte> take_baseband_output();
@@ -626,6 +656,7 @@ public:
     }
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
+    [[nodiscard]] bool has_pending_event(std::size_t processor) const;
     [[nodiscard]] EventDelivery deliver_pending_event_outcome(Cpu& cpu);
     [[nodiscard]] bool deliver_pending_event(Cpu& cpu)
     {
@@ -729,6 +760,8 @@ public:
         std::optional<std::size_t> preceding_receiver;
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
+        using Pulse = KernelSharedState::IOKitDisplayVSync::Pulse;
+        Pulse pending_pulse {};
         // NotifyFunc has begun but SwapEnd has not retired its sequence.
         struct Inflight {
             std::size_t processor;
@@ -736,10 +769,12 @@ public:
             std::uint32_t connection, thread_object;
             std::uint64_t image_epoch;
             std::chrono::steady_clock::time_point started;
+            Pulse pulse {};
             bool operator==(const Inflight&) const = default;
         };
         boost::container::small_vector<Inflight, 1> inflight;
         bool callback_pending { };
+        std::optional<std::chrono::steady_clock::time_point> queued_at;
     };
     // Read the related host scheduling hints under one ownership boundary.
     // Reuse only until Guest execution or event delivery can change them.
@@ -789,7 +824,8 @@ private:
         std::optional<DarwinConfiguration> configuration,
         std::shared_ptr<DisplayState> display,
         const CompatibilityKernel* parent,
-        UserlandHleRegistry::RoutinePolicy routine_policy);
+        UserlandHleRegistry::RoutinePolicy routine_policy,
+        ChildTopology topology = ChildTopology::Fresh);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;
@@ -826,11 +862,16 @@ private:
         std::uint32_t catalog_id { };
     };
 
+    void prepare_thread_entry_locked(const Cpu&, execution::KernelEntry&) const;
+    static bool is_credential_setter(std::uint32_t number);
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
+    [[nodiscard]] bool can_dispatch_parallel(const Cpu&) const;
+    [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
-    [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number);
+    [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
+        bool thread_only = false, std::optional<XnuThreadQosPolicy> requested_qos = {});
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
@@ -904,9 +945,14 @@ private:
     [[nodiscard]] bool dispatch_bsd_process_spawn(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_directory_attributes(Cpu& cpu);
+    bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
+        bool follow, bool ordinary = false) const;
+    void apply_volume_metadata_locked(hfs::Metadata& metadata) const;
+    void dispatch_bsd_directory_attributes(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const std::vector<DirectoryEntry>* cached_directory_entries(
-        const std::filesystem::path& path, std::uint32_t& error);
+        const std::filesystem::path& path, std::uint32_t& error,
+        std::uint32_t* change_token = nullptr);
     [[nodiscard]] bool dispatch_bsd_filesystem_control(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_filesystem_ownership(
@@ -920,13 +966,15 @@ private:
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_filesystem_timestamps(
         Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number, bool thread_only = false);
+    void dispatch_bsd_fstat64(Cpu& cpu, std::uint32_t number);
+    bool try_simple_mach_send(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
         const std::filesystem::path& path, int descriptor = -1);
     [[nodiscard]] bool dispatch_bsd_debug(Cpu& cpu, std::uint32_t number);
-    [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number);
+    [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number, bool lane = false);
     void dispatch_bsd_csr(Cpu& cpu);
     void dispatch_bsd_persona(Cpu& cpu);
     [[nodiscard]] std::uint32_t read_spawn_persona(
@@ -940,14 +988,20 @@ private:
     void dispatch_bsd_getentropy(Cpu& cpu);
     void dispatch_bsd_code_signing(Cpu& cpu, bool require_audit_token = false);
     void dispatch_bsd_socket(Cpu& cpu, std::uint32_t number);
-    void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number);
+    void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
+        std::optional<std::uint32_t> lane_flags = {}, std::span<const KeventValue> changes = {});
+    bool try_lane_kevent(Cpu& cpu);
     void dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus_options(Cpu& cpu, nexus::Controller& controller, bool set);
     void refresh_network_policy_clients();
     bool reject_guarded_descriptor(Cpu& cpu, std::uint32_t fd, std::uint32_t flags);
-    void dispatch_bsd_events(Cpu& cpu, std::uint32_t number);
+    struct LaneSysctl {
+        std::uint32_t node, leaf, capacity;
+    };
+    void dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
+        std::optional<LaneSysctl> validated = {});
     void dispatch_bsd_select(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool ioctl_bpf_device(Cpu& cpu, std::uint32_t fd);
     [[nodiscard]] bool create_kernel_control_socket(Cpu& cpu);
@@ -963,7 +1017,8 @@ private:
     void dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap);
     void dispatch_mach_scheduler_trap(Cpu& cpu, std::uint32_t trap);
     void dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap);
-    void dispatch_mach_voucher_trap(Cpu& cpu, std::uint32_t trap);
+    void dispatch_mach_voucher_trap(Cpu& cpu, std::uint32_t trap,
+        std::optional<std::uint32_t> lane_capacity = {});
     struct MachVoucherCreation {
         std::uint32_t error;
         std::uint32_t name;
@@ -972,9 +1027,9 @@ private:
         std::uint32_t host_name, std::span<const std::byte> recipes);
 
     [[nodiscard]] bool dispatch_mach_port_kernel_rpc_trap(
-        Cpu& cpu, std::uint32_t trap);
+        Cpu& cpu, std::uint32_t trap, bool lane = false);
     [[nodiscard]] bool dispatch_mach_vm_kernel_rpc_trap(
-        Cpu& cpu, std::uint32_t trap);
+        Cpu& cpu, std::uint32_t trap, bool lane = false);
     void dispatch_mach_message(Cpu& cpu,
         std::optional<std::uint32_t> receive_address = std::nullopt);
     [[nodiscard]] bool dispatch_mach_host_message(
@@ -1093,7 +1148,7 @@ private:
         std::uint32_t mapping_size, std::uint64_t file_offset,
         bool shared_cache_mapping = false,
         std::shared_ptr<const MachOImage> parsed_image = { }, int descriptor = -1);
-    void install_commpage();
+    void install_commpage(bool reuse_resident = false);
     void configure_darwin_notify_state();
     struct PendingMachSend {
         KernelSharedState::MachSendWaiters::Handle ticket;
@@ -1172,6 +1227,7 @@ private:
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
+    [[nodiscard]] bool subscribe_workqueue_sources_locked();
     [[nodiscard]] bool workqueue_poll_clean_locked() const;
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
@@ -1185,8 +1241,6 @@ private:
     void note_local_io_event_transition_locked(bool descriptors_changed = false) noexcept;
     [[nodiscard]] std::uint32_t socket_io_object_locked(std::uint32_t fd) const;
     [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
-        IoObjectGeneration::Mask& objects) const;
-    [[nodiscard]] std::uint8_t workqueue_descriptor_interest_locked(
         IoObjectGeneration::Mask& objects) const;
     [[nodiscard]] std::uint8_t wait_interest_locked(std::size_t processor,
         IoObjectGeneration::Mask& objects) const;
@@ -1214,11 +1268,28 @@ private:
     using HostSocketRequests = boost::container::flat_map<std::uint32_t,
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
     using VisitedDescriptors = boost::container::flat_set<std::uint32_t>;
+    std::uint64_t host_sockets_generation_ { 1 };
+    std::pair<std::uint64_t, std::uint64_t> workqueue_socket_watch_stamp_ { };
+    struct SocketWatchStamp {
+        std::uint64_t descriptors, sockets;
+        std::uint32_t queue;
+        bool operator==(const SocketWatchStamp&) const = default;
+    };
+    std::unordered_map<std::size_t, SocketWatchStamp> socket_watch_stamps_;
     HostSocketRequests workqueue_socket_requests_;
-    VisitedDescriptors workqueue_visited_, workqueue_observed_buckets_;
+    VisitedDescriptors workqueue_visited_;
     std::vector<std::uint32_t> workqueue_qos_buckets_;
-    boost::container::flat_map<std::uint32_t, std::optional<std::int32_t>>
-        workqueue_overrides_;
+    // Close, dup, transfer and BSD dispatch advance the descriptor epoch.
+    struct DescriptorInterest {
+        std::uint64_t generation {};
+        std::uint32_t fd {};
+        std::uint8_t sources {};
+        IoObjectGeneration::Mask objects;
+    };
+    mutable std::array<DescriptorInterest, 4> descriptor_interests_ {};
+    // Keep the workqueue's root mask across collisions with ordinary fds.
+    mutable DescriptorInterest workqueue_interest_ {};
+    mutable std::uint64_t workqueue_interest_generation_ {};
     void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
         HostSocketRequests& requests, VisitedDescriptors& visited) const;
     [[nodiscard]] HostSocketRequests host_readiness_requests(
@@ -1269,7 +1340,7 @@ private:
         std::uint64_t* read_generation = nullptr) const;
     bool receive_socket_bytes(Cpu& cpu, std::uint32_t fd, std::uint32_t address,
         std::uint32_t size, const GuestSocketAddressOutput& source = {},
-        std::span<const GuestReadVector> vectors = {});
+        std::span<const GuestReadVector> vectors = {}, bool peek = false);
     [[nodiscard]] std::optional<std::uint32_t> socket_type(
         std::uint32_t descriptor) const;
     bool copy_socket_address(std::uint32_t address,
@@ -1293,11 +1364,9 @@ private:
             std::nullopt);
     void post_data_link_event(
         std::string_view interface_name, std::uint32_t event_code);
-    [[nodiscard]] bool system_event_matches(
-        std::uint32_t fd, const KernelSharedState::KernelEvent& event) const;
-    [[nodiscard]] bool system_event_available(std::uint32_t fd) const;
-    [[nodiscard]] std::optional<KernelSharedState::KernelEvent>
-    consume_system_event(std::uint32_t fd);
+    using SystemEventSocket = KernelSharedState::SystemEventSocket;
+    void set_system_event_filter(
+        SystemEventSocket& socket, const std::array<std::uint32_t, 3>& filter);
     [[nodiscard]] bool route_message_available(std::uint32_t fd) const;
     [[nodiscard]] std::optional<KernelSharedState::RouteSocketMessage>
     consume_route_message(std::uint32_t fd);
@@ -1328,11 +1397,22 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> ready_mach_kevent_name(
         const KeventRegistration& registration,
         MachMessageQos* message_qos = nullptr) const;
-    [[nodiscard]] std::optional<std::uint32_t> ready_mach_kevent_name_locked(
-        const KeventRegistration& registration,
-        xnu::ipc::MachNamespaceTable::TaskLookup task_lookup,
-        std::uint64_t mach_topology,
-        MachMessageQos* message_qos = nullptr) const;
+    // A batch borrows the task's name table and topology only while it
+    // holds mach_mutex. Every reacquisition must refresh both observations.
+    struct MachKeventSnapshot {
+        xnu::ipc::MachNamespaceTable::TaskLookup names;
+        std::uint64_t topology;
+    };
+    [[nodiscard]] MachKeventSnapshot mach_kevent_snapshot_locked() const
+    {
+        return { shared_state_->mach_namespaces.task_lookup(process_.pid),
+            shared_state_->mach_queue_generation.topology_snapshot() };
+    }
+    [[nodiscard]] std::optional<xnu::ipc::NameEntry> resolve_mach_kevent_locked(
+        const KeventRegistration& registration, const MachKeventSnapshot& snapshot) const;
+    [[nodiscard]] std::optional<std::uint32_t> probe_mach_kevent_locked(
+        const KeventRegistration& registration, MachMessageQos* message_qos,
+        const MachKeventSnapshot& snapshot) const;
     struct KeventSourceState {
         bool ready { };
         std::uint32_t filter_flags { };
@@ -1361,7 +1441,8 @@ private:
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
         std::uint64_t io_generation, bool io_changed,
-        const IoSample* probe_start = nullptr) const;
+        const IoSample* probe_start = nullptr,
+        std::optional<std::uint64_t> mach_start = {}) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
         const KeventRegistration& registration) const noexcept
@@ -1440,8 +1521,7 @@ private:
     void service_shared_devices(std::uint64_t deadline);
     void schedule_due_audio_io(std::uint64_t deadline);
     void service_due_wifi_driver_events_locked();
-    void inject_wifi_driver_event(
-        std::uint32_t descriptor, std::uint32_t event);
+    void inject_wifi_driver_event(std::uint32_t event);
     void reap_stopped_audio_threads();
 
     AddressSpace& memory_;
@@ -1467,7 +1547,6 @@ private:
     AudioToolboxHle audio_toolbox_hle_;
     CoreMediaHle core_media_hle_;
     CoreAudioHle core_audio_hle_;
-    Apple80211Hle apple80211_hle_;
     std::shared_ptr<SurfaceStore> surface_store_ {
         std::make_shared<SurfaceStore>()
     };
@@ -1488,6 +1567,7 @@ private:
     void reset_pthread_runtime();
     DarwinPthreadRuntime pthread_runtime_;
     bool workqueue_kevent_queued_ { };
+    bool workqueue_kevent_deferred_redrive_ { false };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
     boost::container::flat_map<std::uint32_t,
@@ -1499,7 +1579,8 @@ private:
     struct WorkqueueMachPollCache {
         std::uint64_t generation { };
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
-        std::size_t mach_count { };
+        bool nested_mach { };
+        bool busy_mach { };
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };
@@ -1509,16 +1590,12 @@ private:
             std::chrono::steady_clock::time_point::max() };
         const KeventRegistration* registrations { };
         std::size_t registration_count { };
-        boost::container::small_vector<std::size_t, 16> other_indices;
     };
+    // Indices are valid only with the corresponding negative observation.
+    // Keep their storage across invalidations, including zero-capacity probes.
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_mach_indices_;
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_other_indices_;
     mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
-    struct WorkqueueInterestCache {
-        std::uint64_t descriptor_generation { };
-        std::uint64_t workqueue_generation { };
-        std::uint8_t interest { };
-        IoObjectGeneration::Mask objects;
-    };
-    mutable std::optional<WorkqueueInterestCache> workqueue_interest_cache_;
     std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>
         regular_file_open_descriptions_;
@@ -1551,8 +1628,8 @@ private:
         bluetooth_reset_open_descriptions_;
     std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
         bpf_descriptors_;
-    boost::container::flat_map<std::uint32_t, std::shared_ptr<HostSocket>>
-        host_sockets_;
+    boost::container::flat_map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
+    Apple80211LayoutResolver apple80211_layouts_;
     boost::container::flat_map<std::uint32_t,
         std::shared_ptr<darwin::network::apple80211_driver::EventStream>>
         wifi_driver_event_streams_;
@@ -1580,21 +1657,23 @@ private:
     boost::container::flat_map<std::uint32_t,
         std::shared_ptr<KernelSharedState::UnixListener>>
         unix_listener_states_;
-    boost::container::flat_map<std::uint32_t, std::shared_ptr<SocketOptions>>
-        socket_options_;
-    boost::container::flat_map<std::uint32_t, std::uint32_t>
-        duplicated_descriptors_;
-    std::map<std::uint32_t, std::array<std::uint32_t, 3>> system_event_filters_;
-    std::set<std::uint32_t> apple80211_scan_delivered_;
-    std::map<std::uint32_t, std::uint32_t> system_event_next_identifiers_;
+    boost::container::flat_map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
+    boost::container::flat_map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
+    std::map<std::uint32_t, std::shared_ptr<SystemEventSocket>>
+        system_event_sockets_;
     std::map<std::uint32_t,
         std::shared_ptr<KernelSharedState::RouteSocketState>>
         route_socket_states_;
     boost::container::flat_map<std::uint32_t, SocketPairEndpoint>
         socket_pair_endpoints_;
-    boost::container::flat_map<std::uint32_t, std::vector<KeventRegistration>>
-        kqueues_;
+    std::map<std::uint32_t, std::vector<KeventRegistration>> kqueues_;
     std::map<std::size_t, std::uint32_t> thread_ports_;
+    struct ThreadIdentity {
+        std::uint64_t generation { };
+        std::size_t slot { };
+        std::uint32_t task { }, object { };
+    };
+    mutable std::array<ThreadIdentity, 8> thread_identities_ { };
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
     std::array<std::array<std::uint32_t, 4>, 32> signal_actions_ { };
@@ -1618,6 +1697,7 @@ private:
     std::map<std::size_t, MachExceptionDelivery::Exception> synchronous_exceptions_;
     ThreadCreateHandler thread_create_handler_;
     ThreadTerminateHandler thread_terminate_handler_;
+    std::function<void(std::uint32_t)> device_quiesce_;
     ThreadStateQuery thread_state_query_;
     ThreadStateUpdateHandler thread_state_update_handler_;
     ThreadPointerUpdateHandler thread_pointer_update_handler_;
@@ -1638,7 +1718,93 @@ private:
         ProcessImageCommit commit;
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
-    std::map<std::size_t, PendingProcessImage> pending_process_images_;
+    std::uint32_t non_empty_wait_maps_ { };
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    std::array<std::atomic<std::uint32_t>,
+        DarwinPthreadRuntime::maximum_workqueue_workers + 64U> uninterruptible_wait_slots_ {};
+    void publish_wait(std::size_t slot, std::uint32_t bit, bool pending)
+    {
+        if (slot >= uninterruptible_wait_slots_.size())
+            return;
+        auto& flags = uninterruptible_wait_slots_[slot];
+        if (pending)
+            flags.fetch_or(bit);
+        else
+            flags.fetch_and(~bit);
+    }
+    // Keep the summary and timer snapshot in sync at the mutation boundary.
+    template<class T, class Map = std::map<std::size_t, T>>
+    class WaitMap : private Map {
+        CompatibilityKernel& kernel_;
+        std::uint32_t bit_;
+        bool uninterruptible() const { return bit_ & ((1U << 7) | (31U << 9)); }
+        void changed(std::size_t slot)
+        {
+            if (uninterruptible())
+                kernel_.publish_wait(slot, bit_, Map::contains(slot));
+            if (empty())
+                kernel_.non_empty_wait_maps_ &= ~bit_;
+            else
+                kernel_.non_empty_wait_maps_ |= bit_;
+            kernel_.local_timer_deadline_cache_valid_ = false;
+            ++kernel_.local_timer_deadline_generation_;
+        }
+    public:
+        WaitMap(CompatibilityKernel& kernel, std::uint32_t bit) : kernel_(kernel), bit_(bit) { }
+        using Map::begin;
+        using Map::end;
+        using Map::empty;
+        using Map::size;
+        using Map::find;
+        bool contains(std::size_t slot) const
+        {
+            return (kernel_.non_empty_wait_maps_ & bit_) && Map::contains(slot);
+        }
+        using Map::at;
+        T& operator[](std::size_t slot)
+        {
+            auto& value = Map::operator[](slot);
+            changed(slot);
+            return value;
+        }
+        template<class... Args> auto emplace(Args&&... args)
+        {
+            auto result = Map::emplace(std::forward<Args>(args)...);
+            changed(result.first->first);
+            return result;
+        }
+        template<class... Args> auto insert_or_assign(Args&&... args)
+        {
+            auto result = Map::insert_or_assign(std::forward<Args>(args)...);
+            changed(result.first->first);
+            return result;
+        }
+        template<class Key> auto erase(Key key)
+        {
+            const std::size_t slot = [&]() -> std::size_t {
+                if constexpr (std::is_convertible_v<Key, std::size_t>)
+                    return key;
+                else
+                    return key->first;
+            }();
+            auto count = size();
+            auto result = Map::erase(key);
+            if (size() != count)
+                changed(slot);
+            return result;
+        }
+        void clear()
+        {
+            if (uninterruptible())
+                for (const auto& item : *this)
+                    kernel_.publish_wait(item.first, bit_, false);
+            Map::clear();
+            changed(0);
+        }
+    };
+    template<class T>
+    using FlatWaitMap = WaitMap<T, boost::container::flat_map<std::size_t, T>>;
+    WaitMap<PendingProcessImage> pending_process_images_ { *this, 1U << 13 };
     ExecHandler exec_handler_;
     SpawnExecHandler spawn_exec_handler_;
     MappedExecutableHandler mapped_executable_handler_;
@@ -1660,16 +1826,17 @@ private:
     std::set<std::size_t> pending_thread_aborts_;
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
-    boost::container::flat_map<std::size_t, PendingMachSend>
-        pending_mach_sends_;
+    FlatWaitMap<PendingMachSend> pending_mach_sends_ { *this, 1U << 0 };
     // The original receive object is immutable through rename and membership
     // changes. Index it even before registration and after ticket completion.
     class PendingMachReceives {
         using Receives = std::map<std::size_t, PendingMachReceive>;
+        CompatibilityKernel& kernel_;
         Receives receives_;
         boost::container::flat_set<std::pair<std::uint32_t, std::size_t>> by_object_;
 
     public:
+        explicit PendingMachReceives(CompatibilityKernel& kernel) : kernel_(kernel) { }
         bool empty() const { return receives_.empty(); }
         std::size_t size() const { return receives_.size(); }
         bool contains(std::size_t slot) const { return receives_.contains(slot); }
@@ -1687,6 +1854,7 @@ private:
         {
             by_object_.clear();
             receives_.clear();
+            kernel_.note_timer_deadline_transition(false);
         }
 
         template <class Visit>
@@ -1696,46 +1864,47 @@ private:
                 it != by_object_.end() && it->first == object; ++it)
                 visit_receive(receives_.at(it->second));
         }
-    } pending_mach_receives_;
+    } pending_mach_receives_ { *this };
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
-    boost::container::flat_map<std::size_t, PendingKevent> pending_kevents_;
-    std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
-    std::map<std::size_t, PendingSocketRead> pending_socket_reads_;
-    std::map<std::size_t, PendingHostConnect> pending_host_connects_;
-    std::map<std::size_t, PendingHostAccept> pending_host_accepts_;
-    std::map<std::size_t, PendingHostWrite> pending_host_writes_;
+    FlatWaitMap<PendingKevent> pending_kevents_ { *this, 1U << 26 };
+    WaitMap<PendingRecvmsg> pending_recvmsgs_ { *this, 1U << 25 };
+    WaitMap<PendingSocketRead> pending_socket_reads_ { *this, 1U << 24 };
+    WaitMap<PendingHostConnect> pending_host_connects_ { *this, 1U << 4 };
+    WaitMap<PendingHostAccept> pending_host_accepts_ { *this, 1U << 5 };
+    WaitMap<PendingHostWrite> pending_host_writes_ { *this, 1U << 6 };
     struct PendingHostReadiness {
         std::uint32_t number;
         std::array<std::uint32_t, 16> registers;
         std::uint64_t guest_time;
     };
-    std::map<std::size_t, PendingHostReadiness> pending_host_readiness_;
+    WaitMap<PendingHostReadiness> pending_host_readiness_ { *this, 1U << 3 };
     std::map<std::size_t, std::vector<HostSocketWatch>> host_socket_watches_;
     std::set<std::size_t> closed_host_socket_waits_;
-    std::map<std::size_t, std::shared_ptr<FileIoOperation>> pending_file_ios_;
+    WaitMap<std::shared_ptr<FileIoOperation>> pending_file_ios_ { *this, 1U << 7 };
     struct PendingAioSuspend {
         std::vector<std::shared_ptr<FileIoOperation>> operations;
         std::optional<std::uint64_t> deadline;
     };
-    std::map<std::size_t, PendingAioSuspend> pending_aio_suspends_;
-    std::map<std::size_t, std::shared_ptr<PendingFileRename>> pending_file_renames_;
+    WaitMap<PendingAioSuspend> pending_aio_suspends_ { *this, 1U << 8 };
+    WaitMap<std::shared_ptr<PendingFileRename>> pending_file_renames_ { *this, 1U << 9 };
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
-    std::map<std::size_t, PendingFilesystemDispatch> pending_filesystem_dispatches_;
-    std::map<std::size_t, PendingFileMapping> pending_file_mappings_;
-    std::map<std::size_t, FilePageFault> pending_file_page_faults_;
-    std::map<std::size_t, PendingBasebandWrite> pending_baseband_writes_;
-    std::map<std::size_t, PendingUnixAccept> pending_unix_accepts_;
-    std::map<std::size_t, PendingFlock> pending_flocks_;
-    std::map<std::size_t, PendingRecordLock> pending_record_locks_;
-    std::map<std::size_t, PendingPoll> pending_polls_;
-    std::map<std::size_t, PendingSelect> pending_selects_;
-    std::map<std::size_t, PendingTimer> pending_timers_;
-    std::map<std::size_t, PendingSemaphoreWait> pending_semaphore_waits_;
-    std::map<std::size_t, PendingPsynchWait> pending_psynch_waits_;
-    std::map<std::size_t, PendingUlockWait> pending_ulock_waits_;
+    WaitMap<PendingFilesystemDispatch> pending_filesystem_dispatches_ { *this, 1U << 10 };
+    WaitMap<PendingFileMapping> pending_file_mappings_ { *this, 1U << 11 };
+    WaitMap<FilePageFault> pending_file_page_faults_ { *this, 1U << 12 };
+    WaitMap<PendingBasebandWrite> pending_baseband_writes_ { *this, 1U << 14 };
+    WaitMap<PendingUnixAccept> pending_unix_accepts_ { *this, 1U << 15 };
+    WaitMap<PendingFlock> pending_flocks_ { *this, 1U << 2 };
+    WaitMap<PendingRecordLock> pending_record_locks_ { *this, 1U << 1 };
+    WaitMap<PendingPoll> pending_polls_ { *this, 1U << 23 };
+    WaitMap<PendingSelect> pending_selects_ { *this, 1U << 22 };
+    WaitMap<PendingTimer> pending_timers_ { *this, 1U << 21 };
+    WaitMap<PendingSemaphoreWait> pending_semaphore_waits_ { *this, 1U << 16 };
+    WaitMap<PendingPsynchWait> pending_psynch_waits_ { *this, 1U << 17 };
+    WaitMap<PendingUlockWait> pending_ulock_waits_ { *this, 1U << 18 };
     struct UlockState {
         std::uint32_t opcode;
-        std::size_t waiters { };
+        // FIFO order breaks ties after effective and scheduled priority.
+        std::vector<std::size_t> waiters;
         std::optional<std::size_t> owner;
         XnuUserPromotionToken promotion;
     };
@@ -1745,9 +1914,8 @@ private:
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
-    std::uint64_t next_ulock_wait_sequence_ { 1 };
-    std::map<std::size_t, PendingSignalSuspend> pending_signal_suspends_;
-    std::map<std::size_t, PendingSignalWait> pending_signal_waits_;
+    WaitMap<PendingSignalSuspend> pending_signal_suspends_ { *this, 1U << 19 };
+    WaitMap<PendingSignalWait> pending_signal_waits_ { *this, 1U << 20 };
     struct PendingIoPollCache {
         std::uint64_t io_generation { };
         std::uint64_t mach_generation { };
@@ -1831,7 +1999,7 @@ private:
     [[nodiscard]] bool file_poll_pending_locked() const;
     EventPublication publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
-        PollMode mode, const IoSample& before);
+        PollMode mode, IoSample& before);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };
@@ -1888,7 +2056,7 @@ private:
     std::optional<std::uint64_t> next_display_scanout_deadline_;
     std::uint32_t virtual_processor_count_ { 1 };
     HostNetworkPolicy host_network_policy_ { HostNetworkPolicy::Isolated };
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 };
 
 } // namespace ilemu

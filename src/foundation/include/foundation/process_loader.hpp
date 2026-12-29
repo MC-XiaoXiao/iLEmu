@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,18 @@
 #include "foundation/macho.hpp"
 
 namespace ilemu {
+
+enum class ProcessImageAbi { Arm32, Arm64 };
+
+// Select the preferred ABI for one resolved executable. The chosen loader
+// validates the matching slice, including its file type and load commands.
+[[nodiscard]] ProcessImageAbi select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture);
+[[nodiscard]] std::optional<ProcessImageAbi> select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture,
+    std::span<const std::uint32_t> binary_preferences);
 
 class ExecutableCatalog;
 

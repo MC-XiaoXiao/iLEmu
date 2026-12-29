@@ -25,6 +25,14 @@ struct LockdownCapabilities {
     bool brick_state { };
 };
 
+// An explicit virtual-device public read model shared by a boot's processes.
+// Empty means the firmware owns the result. This is not a credential or an
+// authorization decision for native device operations.
+struct LockdownPublicModel {
+    std::optional<bool> activated;
+    LockdownCapabilities capabilities;
+};
+
 struct LockdownStateUpdate {
     std::filesystem::path path;
     bool changed { };

@@ -197,6 +197,7 @@ void VulkanPresentTiming::detach()
 {
 #if defined(VK_EXT_present_timing)
     swapchain_ = VK_NULL_HANDLE;
+    calibrated_at_ = {};
     present_id_ = 0;
     last_submission_ = { };
     target_ = { };
@@ -209,22 +210,25 @@ bool VulkanPresentTiming::calibrate()
 {
     auto domains = structure<VkSwapchainTimeDomainPropertiesEXT>(
         VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT);
-    if (time_domains_(device_, swapchain_, &domains, &domain_counter_) !=
-            VK_SUCCESS ||
+    std::uint64_t counter {};
+    if (time_domains_(device_, swapchain_, &domains, &counter) != VK_SUCCESS ||
         !domains.timeDomainCount)
         return false;
-    std::vector<VkTimeDomainKHR> types(domains.timeDomainCount);
-    std::vector<std::uint64_t> ids(domains.timeDomainCount);
-    domains.pTimeDomains = types.data();
-    domains.pTimeDomainIds = ids.data();
-    if (time_domains_(device_, swapchain_, &domains, &domain_counter_) !=
-        VK_SUCCESS)
-        return false;
-    auto found = std::find(
-        types.begin(), types.end(), VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT);
-    if (found == types.end())
-        return false;
-    domain_ = ids[static_cast<std::size_t>(found - types.begin())];
+    // The ID remains valid for this swapchain until the domain list changes.
+    if (calibrated_at_ == std::chrono::steady_clock::time_point {} || counter != domain_counter_) {
+        std::vector<VkTimeDomainKHR> types(domains.timeDomainCount);
+        std::vector<std::uint64_t> ids(domains.timeDomainCount);
+        domains.pTimeDomains = types.data();
+        domains.pTimeDomainIds = ids.data();
+        if (time_domains_(device_, swapchain_, &domains, &domain_counter_) !=
+            VK_SUCCESS)
+            return false;
+        auto found = std::find(
+            types.begin(), types.end(), VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT);
+        if (found == types.end())
+            return false;
+        domain_ = ids[static_cast<std::size_t>(found - types.begin())];
+    }
     auto stage = structure<VkSwapchainCalibratedTimestampInfoEXT>(
         VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT);
     stage.swapchain = swapchain_;
@@ -265,15 +269,9 @@ VkResult VulkanPresentTiming::present(VkQueue queue,
     if (swapchain_ != VK_NULL_HANDLE && info.swapchainCount == 1 &&
         info.pSwapchains[0] == swapchain_ && period.count() > 0 &&
         period <= std::chrono::seconds(1)) {
-        auto domains = structure<VkSwapchainTimeDomainPropertiesEXT>(
-            VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT);
-        std::uint64_t counter { };
-        if (time_domains_(device_, swapchain_, &domains, &counter) !=
-                VK_SUCCESS ||
-            ((counter != domain_counter_ ||
-                 std::chrono::steady_clock::now() - calibrated_at_ >
-                     std::chrono::seconds(1)) &&
-                !calibrate())) {
+        // Refresh the swapchain's domain together with the clock calibration.
+        if (std::chrono::steady_clock::now() - calibrated_at_ > std::chrono::seconds(1) &&
+            !calibrate()) {
             detach();
             return enqueue(info);
         }

@@ -10,6 +10,8 @@
 #include "foundation/performance.hpp"
 
 #include <algorithm>
+#include <array>
+#include <new>
 #include <utility>
 
 namespace ilemu {
@@ -30,15 +32,85 @@ namespace {
         }
     }
 
-    std::vector<std::uint32_t> visible_pixels(
-        const std::vector<std::uint32_t>& scanout, bool powered_on)
+    using Pixels = std::vector<std::uint32_t>;
+    struct PixelPool {
+        std::mutex mutex;
+        std::array<Pixels, 4> slots;
+        std::size_t victim {};
+    };
+
+    // Late frame destructors may run after other statics. Only acquisition
+    // initializes the process-lifetime pool, never the noexcept return path.
+    constinit std::atomic<PixelPool*> published_pool {};
+
+    PixelPool* pixel_pool() noexcept
     {
-        if (powered_on)
-            return scanout;
-        return std::vector<std::uint32_t>(scanout.size(), 0xff000000U);
+        static auto* pool = [] {
+            auto* created = new (std::nothrow) PixelPool;
+            published_pool.store(created, std::memory_order_release);
+            return created;
+        }();
+        return pool;
+    }
+
+    struct PixelOwner {
+        Pixels pixels;
+        ~PixelOwner() { recycle_pixel_buffer(std::move(pixels)); }
+    };
+
+    DisplayFrame::SharedPixels own_pixels(Pixels pixels)
+    {
+        auto owner = std::make_shared<PixelOwner>();
+        owner->pixels = std::move(pixels);
+        return { owner, &owner->pixels };
+    }
+
+    bool equal_pixels(const Pixels& a, const Pixels& b)
+    {
+        if (&a == &b)
+            return true;
+        if (a.size() != b.size())
+            return false;
+        const auto n = a.size();
+        if (n > 8) {
+            for (auto i : { n / 2, n - n / 4, n / 4, n - n / 8, n - 1 })
+                if (a[i] != b[i])
+                    return false;
+        }
+        return a == b;
     }
 
 } // namespace
+
+std::vector<std::uint32_t> acquire_pixel_buffer(std::size_t count)
+{
+    if (auto* pool = pixel_pool(); pool && count >= 4096) {
+        std::lock_guard lock { pool->mutex };
+        for (auto& slot : pool->slots)
+            if (slot.size() == count)
+                return std::move(slot);
+    }
+    return Pixels(count);
+}
+
+void recycle_pixel_buffer(Pixels pixels) noexcept
+{
+    // Four slots of at most 4 MiB each. No allocations on the return path.
+    if (pixels.size() < 4096 || pixels.capacity() > 1024 * 1024)
+        return;
+    if (auto* pool = published_pool.load(std::memory_order_acquire)) {
+        std::lock_guard lock { pool->mutex };
+        for (auto& slot : pool->slots) {
+            if (slot.empty()) {
+                slot.swap(pixels);
+                return;
+            }
+        }
+        // A burst of other geometries must not permanently crowd out scanout.
+        pool->slots[pool->victim].swap(pixels);
+        pool->victim = (pool->victim + 1) % pool->slots.size();
+    }
+}
 
 DisplayState::DisplayState()
     : DisplayState(default_display_geometry)
@@ -49,14 +121,16 @@ DisplayState::DisplayState(
     DisplayGeometry geometry, std::chrono::nanoseconds nominal_period)
     : geometry_ { geometry.valid() ? geometry : default_display_geometry }
     , nominal_period_ { nominal_period }
-    , pixels_(geometry_.pixel_count(), 0xff000000U)
+    , black_(std::make_shared<const Pixels>(geometry_.pixel_count(), 0xff000000U))
+    , pixels_(black_)
 {
 }
 
 void DisplayState::set_boot_logo(std::vector<std::uint32_t> pixels)
 {
+    auto next = own_pixels(std::move(pixels));
     std::lock_guard lock { mutex_ };
-    pixels_ = std::move(pixels);
+    pixels_.swap(next);
     showing_boot_logo_ = true;
     ++content_revision_;
 }
@@ -73,6 +147,12 @@ void DisplayState::set_presenter(Presenter presenter)
     presenter_ = std::move(presenter);
 }
 
+void DisplayState::set_headless_observer(std::function<void()> observer)
+{
+    std::lock_guard lock { mutex_ };
+    headless_observer_ = std::move(observer);
+}
+
 void DisplayState::set_orientation_resolver(OrientationResolver resolver)
 {
     std::lock_guard lock { mutex_ };
@@ -84,8 +164,11 @@ void DisplayState::clear(std::uint32_t argb)
     std::function<std::vector<std::uint32_t>()> retired_reader;
     std::function<std::uint64_t()> retired_revision;
     std::shared_ptr<HostSurfacePresentationLease> retired_lease;
+    DisplayFrame::SharedPixels retired_pixels;
     std::lock_guard lock { mutex_ };
-    std::fill(pixels_.begin(), pixels_.end(), argb);
+    auto next = argb == 0xff000000U ? black_
+                                   : std::make_shared<const Pixels>(pixels_->size(), argb);
+    retired_pixels = std::exchange(pixels_, std::move(next));
     host_surface_.reset();
     retired_reader = std::move(surface_reader_);
     retired_revision = std::move(surface_content_revision_reader_);
@@ -99,8 +182,14 @@ void DisplayState::clear(std::uint32_t argb)
 void DisplayState::replace_pixels(
     std::vector<std::uint32_t> pixels, std::uint32_t owner_process_id)
 {
-    const auto expected = geometry_.pixel_count();
-    if (pixels.size() != expected)
+    if (pixels.size() == geometry_.pixel_count())
+        replace_shared_pixels(own_pixels(std::move(pixels)), owner_process_id);
+}
+
+void DisplayState::replace_shared_pixels(
+    DisplayFrame::SharedPixels pixels, std::uint32_t owner_process_id)
+{
+    if (!pixels || pixels->size() != geometry_.pixel_count())
         return;
     std::function<std::vector<std::uint32_t>()> retired_reader;
     std::function<std::uint64_t()> retired_revision;
@@ -112,9 +201,11 @@ void DisplayState::replace_pixels(
     if (owner_process_id != 0 && orientation_resolver_)
         next_orientation = orientation_resolver_(owner_process_id);
     const auto content_unchanged = !host_surface_ && !owner_changed &&
-                                   pixels_ == pixels &&
+                                   equal_pixels(*pixels_, *pixels) &&
                                    next_orientation == content_orientation_;
-    pixels_ = std::move(pixels);
+    // Release the old publication after unlocking. Its owner may have a
+    // custom deleter or release a presentation lease.
+    pixels_.swap(pixels);
     host_surface_.reset();
     retired_reader = std::move(surface_reader_);
     retired_revision = std::move(surface_content_revision_reader_);
@@ -187,14 +278,15 @@ void apply_display_backlight(
 DisplayFrame DisplayState::presentation_frame_locked()
 {
     DisplayFrame frame;
-    if (powered_on_ && host_surface_) {
+    const bool visible = powered_on_ && scanout_ready_;
+    if (visible && host_surface_) {
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
             { }, host_surface_, surface_reader_,
             content_owner_process_id_ };
     } else {
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-            visible_pixels(pixels_, powered_on_), { }, { },
-            content_owner_process_id_ };
+            { }, { }, { }, content_owner_process_id_ };
+        frame.shared_pixels = visible ? pixels_ : black_;
     }
     frame.orientation = content_orientation_;
     frame.backlight_level = backlight_level_;
@@ -211,7 +303,7 @@ void DisplayState::set_backlight_level(std::uint8_t level, bool defer_refresh)
     {
         std::lock_guard lock { mutex_ };
         backlight_level_ = level;
-        if (defer_refresh || !powered_on_ || !presenter_ ||
+        if (defer_refresh || !powered_on_ || !scanout_ready_ || !presenter_ ||
             level == submitted_backlight_level())
             return;
         // A scanout that already carried this level needs no second draw.
@@ -241,8 +333,16 @@ void DisplayState::set_powered_on(bool powered_on)
         if (powered_on_ == powered_on)
             return;
         powered_on_ = powered_on;
+        // A power request is not a framebuffer swap. Keep the panel black
+        // until a new scanout has been committed, in either event order.
+        if (!powered_on)
+            scanout_ready_ = false;
+        else if (!scanout_ready_)
+            return;
         ++content_revision_;
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         presenter = presenter_;
         if (!presenter)
             return;
@@ -287,7 +387,13 @@ void DisplayState::present(std::uint32_t owner_process_id)
     {
         std::lock_guard lock { mutex_ };
         showing_boot_logo_ = false;
+        if (!scanout_ready_) {
+            scanout_ready_ = true;
+            ++content_revision_;
+        }
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         if (owner_process_id != 0) {
             content_owner_process_id_ = owner_process_id;
             if (orientation_resolver_)
@@ -320,11 +426,12 @@ bool DisplayState::clear_if_owner(std::uint32_t owner_process_id)
     std::function<std::vector<std::uint32_t>()> retired_reader;
     std::function<std::uint64_t()> retired_revision;
     std::shared_ptr<HostSurfacePresentationLease> retired_lease;
+    DisplayFrame::SharedPixels retired_pixels;
     {
         std::lock_guard lock { mutex_ };
         if (content_owner_process_id_ != owner_process_id)
             return false;
-        std::fill(pixels_.begin(), pixels_.end(), 0xff000000U);
+        retired_pixels = std::exchange(pixels_, black_);
         host_surface_.reset();
         retired_reader = std::move(surface_reader_);
         retired_revision = std::move(surface_content_revision_reader_);
@@ -334,6 +441,8 @@ bool DisplayState::clear_if_owner(std::uint32_t owner_process_id)
         content_orientation_ = DisplayOrientation::Portrait;
         ++content_revision_;
         ++sequence_;
+        if (!presenter_ && headless_observer_)
+            headless_observer_();
         presenter = presenter_;
         if (!presenter)
             return true;
@@ -356,10 +465,11 @@ DisplayFrame DisplayState::capture_frame() const
     DisplayFrame frame;
     {
         std::lock_guard lock { mutex_ };
+        const bool visible = powered_on_ && scanout_ready_;
         frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-            powered_on_ && host_surface_ ? std::vector<std::uint32_t> { }
-                                         : visible_pixels(pixels_, powered_on_),
-            powered_on_ ? host_surface_ : nullptr, { },
+            visible && host_surface_ ? std::vector<std::uint32_t> { }
+                                     : *(visible ? pixels_ : black_),
+            visible ? host_surface_ : nullptr, { },
             content_owner_process_id_ };
         frame.orientation = content_orientation_;
         frame.backlight_level = backlight_level_;
@@ -378,29 +488,28 @@ DisplayFrame DisplayState::snapshot() const
     std::function<std::vector<std::uint32_t>()> reader;
     std::shared_ptr<HostSurface> surface;
     std::shared_ptr<HostSurfacePresentationLease> presentation_lease;
-    std::vector<std::uint32_t> pixels;
+    DisplayFrame::SharedPixels fallback;
     std::uint64_t sequence { };
-    bool powered_on { };
     std::uint32_t owner_process_id { };
     DisplayOrientation orientation { DisplayOrientation::Portrait };
     {
         std::lock_guard lock { mutex_ };
-        reader = surface_reader_;
-        surface = host_surface_;
-        presentation_lease = surface_presentation_lease_;
-        pixels = pixels_;
+        const bool visible = powered_on_ && scanout_ready_;
+        if (visible) {
+            reader = surface_reader_;
+            surface = host_surface_;
+            presentation_lease = surface_presentation_lease_;
+        }
+        fallback = visible ? pixels_ : black_;
         sequence = sequence_;
-        powered_on = powered_on_;
         owner_process_id = content_owner_process_id_;
         orientation = content_orientation_;
     }
-    if (!powered_on) {
-        pixels.assign(geometry_.pixel_count(), 0xff000000U);
-    } else if (surface && reader) {
-        auto materialized = reader();
-        if (materialized.size() == geometry_.pixel_count())
-            pixels = std::move(materialized);
-    }
+    Pixels pixels;
+    if (surface && reader)
+        pixels = reader();
+    if (pixels.size() != geometry_.pixel_count())
+        pixels = *fallback;
     auto frame = DisplayFrame { geometry_.width, geometry_.height, sequence,
         std::move(pixels), std::move(surface), std::move(reader),
         owner_process_id };
@@ -411,26 +520,22 @@ DisplayFrame DisplayState::snapshot() const
 
 std::uint64_t DisplayState::presented_frames() const
 {
-    std::lock_guard lock { mutex_ };
-    return sequence_;
+    return sequence_.load(std::memory_order_acquire);
 }
 
 std::uint64_t DisplayState::content_revision() const
 {
-    std::lock_guard lock { mutex_ };
-    return content_revision_;
+    return content_revision_.load(std::memory_order_acquire);
 }
 
 std::uint32_t DisplayState::content_owner_process_id() const
 {
-    std::lock_guard lock { mutex_ };
-    return content_owner_process_id_;
+    return content_owner_process_id_.load(std::memory_order_acquire);
 }
 
 bool DisplayState::powered_on() const
 {
-    std::lock_guard lock { mutex_ };
-    return powered_on_;
+    return powered_on_.load(std::memory_order_acquire);
 }
 
 } // namespace ilemu

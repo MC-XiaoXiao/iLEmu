@@ -50,28 +50,19 @@ inline bool observe_jit_eviction(Runtime& runtime, std::uint64_t recycled, bool 
 inline bool apply_jit_class(Runtime& runtime, JitImagePolicy policy,
     JitClassTransition transition, JitCodeCacheGovernor& governor,
     RuntimeReaper& reaper, HostResourceController& resources,
-    std::chrono::steady_clock::time_point now, bool eviction = false)
+    std::chrono::steady_clock::time_point, bool eviction = false)
 {
     const bool live = transition == JitClassTransition::Live;
     auto desired = policy.retention;
     if (live && runtime.jit_cache_class == JitCodeCacheClass::BootCritical)
         desired = JitCodeCacheClass::BootCritical;
     auto& reservation = runtime.jit_cache_reservation;
-    if (!live || policy.slab != JitSlabSize::Large)
-        runtime.large_slab_eligible_since.reset();
-    if (live) {
-        // Do not retire an emitter on a transient activation or a single
-        // observation of a newly registered display/input endpoint.
-        if (policy.slab == JitSlabSize::Large && !runtime.large_slab_eligible_since)
-            runtime.large_slab_eligible_since = now;
-        const bool sustained = runtime.large_slab_eligible_since &&
-            now - *runtime.large_slab_eligible_since >= std::chrono::milliseconds { 250 };
-        policy.slab = sustained || eviction ? JitSlabSize::Large : JitSlabSize::Standard;
-    }
-    const auto target = governor.shared_capacity(policy.slab);
-    // Never shrink a live image when visibility changes.
+    // Visibility changes retention immediately. Only observed eviction
+    // justifies discarding live translations to grow the slab.
+    const auto slab = live ? JitSlabSize::Large : policy.slab;
+    const auto target = governor.shared_capacity(slab);
     const bool resize = reservation && target &&
-        (live ? *target > reservation->shared_slab_bytes()
+        (live ? eviction && *target > reservation->shared_slab_bytes()
               : *target != reservation->shared_slab_bytes());
     if (live && !resize && runtime.jit_cache_class == desired)
         return false;
@@ -86,7 +77,7 @@ inline bool apply_jit_class(Runtime& runtime, JitImagePolicy policy,
         }
         runtime.last_recycled_code_bytes = 0;
         governor.refresh_actual(*reservation, 0);
-        const auto capacity = governor.reclassify(*reservation, desired, policy.slab);
+        const auto capacity = governor.reclassify(*reservation, desired, slab);
         runtime.cpus->set_jit_code_cache_size(*capacity);
     } else {
         if (!live) {

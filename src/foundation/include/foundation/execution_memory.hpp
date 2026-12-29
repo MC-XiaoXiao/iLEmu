@@ -29,11 +29,12 @@ public:
         ExecutionMemoryPolicy = { }, std::size_t maximum_views = 4096);
     ~ExecutionMemory() override;
     [[nodiscard]] static std::optional<std::uint32_t>
-    native_runner_pid(const AddressSpace&);
+    native_runner_pid(const AddressSpace&, bool* reused = nullptr);
     std::unique_ptr<execution::InstructionLease> acquire_code_lease(
         std::uint32_t pc, bool thumb) override;
     execution::MemoryAccess* data_memory() noexcept override { return this; }
     execution::NativeMemory* native_memory() noexcept override { return this; }
+    void with_native_memory(void*, LeaseCallback) override;
     std::unique_ptr<execution::NativeMemoryLease> acquire_native_memory() override;
     std::unique_ptr<execution::NativeSoftwareAssistLease>
     acquire_native_software_assist() override;

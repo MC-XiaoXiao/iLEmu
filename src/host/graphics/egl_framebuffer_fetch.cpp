@@ -241,7 +241,8 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
     } else {
         return false;
     }
-    return glGetError() == GL_NO_ERROR;
+    // The renderer checks GL errors after restoring all draw bindings.
+    return true;
 }
 
 } // namespace ilemu

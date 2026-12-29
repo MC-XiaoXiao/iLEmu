@@ -72,12 +72,17 @@ private:
 class SharedFileWriteback {
 public:
     explicit SharedFileWriteback(std::shared_ptr<HostSharedFileWriter> writer);
+    // Deferred builders retain immutable ranges for a caller-owned FIFO.
+    SharedFileWriteback() : deferred_ { true } {}
+    ~SharedFileWriteback();
     void append(const std::shared_ptr<GuestPageBacking>& page);
     [[nodiscard]] std::shared_ptr<FileWritebackRequest> finish(
         bool synchronous);
 
 private:
     void flush();
+    bool deferred_ {};
+    std::vector<FileWritebackRange> captured_;
     std::shared_ptr<HostSharedFileWriter> writer_;
     std::shared_ptr<FileWritebackRequest> request_ {
         std::make_shared<FileWritebackRequest>()
@@ -85,5 +90,9 @@ private:
     FileWritebackRange range_;
     std::set<std::shared_ptr<GuestFileIoState>> files_;
 };
+
+// Capture dirty AArch64 pages on the serialized guest thread. The sync
+// worker writes only immutable ranges, before issuing the host barrier.
+[[nodiscard]] std::shared_ptr<SharedFileWriteback> capture_arm64_shared_writeback(int descriptor);
 
 } // namespace ilemu

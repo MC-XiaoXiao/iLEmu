@@ -213,6 +213,7 @@ void OpenGlesHle::program_binary(UserlandHleCall& call)
     if (!program->load_binary(*data, *saved)) {
         program->linked = program->validated = program->native_execution =
             false;
+        programs_.refresh_linked_mask(name);
         program->info_log = "Invalid ILE3 program binary";
         sync_guest_frontend(call.memory());
         return;
@@ -227,7 +228,7 @@ void OpenGlesHle::register_es3_textures_uniforms(UserlandHleRegistry& registry)
                          std::initializer_list<const char*> symbols,
                          UserlandHleRegistry::Handler handler) {
         for (auto symbol : symbols)
-            registry.register_function("/OpenGLES.framework/OpenGLES", symbol,
+            registry.register_state_function("/OpenGLES.framework/OpenGLES", symbol,
                 [this, handler](UserlandHleCall& call) {
                     const auto failure = [&] {
                         if (call.symbol() == "_glIsSampler")
@@ -246,7 +247,8 @@ void OpenGlesHle::register_es3_textures_uniforms(UserlandHleRegistry& registry)
                         failure();
                         set_gl_error(call, gl::out_of_memory);
                     }
-                });
+                }, std::string_view { symbol } == "_glBindSampler" ?
+                    UserlandHleRegistry::StateAbi::ContextFirst : UserlandHleRegistry::StateAbi::None);
     };
 
     add({ "_glTexImage3D", "_glTexSubImage3D", "_glCompressedTexImage3D",

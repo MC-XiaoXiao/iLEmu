@@ -16,7 +16,8 @@
 namespace ilemu {
 const std::vector<CompatibilityKernel::DirectoryEntry>*
 CompatibilityKernel::cached_directory_entries(
-    const std::filesystem::path& path, std::uint32_t& error)
+    const std::filesystem::path& path, std::uint32_t& error,
+    std::uint32_t* change_token)
 {
     std::error_code directory_error;
     const auto cache_key = path.lexically_normal();
@@ -34,6 +35,11 @@ CompatibilityKernel::cached_directory_entries(
         static_cast<std::uint64_t>(status.st_ctim.tv_sec),
         static_cast<std::uint64_t>(status.st_ctim.tv_nsec),
     };
+    // Directory mtime changes with its entries. Expose an opaque 32-bit
+    // change token independently of the open directory's position.
+    if (change_token)
+        *change_token = static_cast<std::uint32_t>(
+            generation[2] * 1'000'000'000ULL + generation[3]);
     auto cached_entries = directory_entries_cache_.find(cache_key);
     // Host notifications are only hints and can arrive late or overflow. Check
     // the directory itself so external create/rename/unlink is visible on the
@@ -141,11 +147,33 @@ CompatibilityKernel::cached_directory_entries(
     return &cached_entries->second.entries;
 }
 
-// Darwin getattrlistbulk(2), using the same directory position and catalog
-// entries as getdirentries. Each complete record commits its own offset.
-void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
+// getdirentriesattr and getattrlistbulk share the open directory cursor,
+// but use different record layouts and report progress through different ABIs.
+void CompatibilityKernel::dispatch_bsd_directory_attributes(
+    Cpu& cpu, std::uint32_t number)
 {
     const auto& registers = cpu.registers();
+    const bool legacy = number == 222U;
+    std::size_t limit = std::numeric_limits<std::uint32_t>::max();
+    if (legacy) {
+        // The ARM syscall stub loads r4-r6 and saves four registers. The
+        // eighth argument stays on the caller's stack at saved SP + 28.
+        const auto options = registers[13] <= UINT32_MAX - 28U
+                                 ? memory_.read32(registers[13] + 28U)
+                                 : std::nullopt;
+        const auto count = memory_.read32(registers[4]);
+        if (!options || !count) {
+            bsd_error(cpu, bsd_support::bad_address);
+            return;
+        }
+        constexpr auto allowed = 3U; // FSOPT_NOFOLLOW | FSOPT_NOINMEMUPDATE
+        if ((*options & ~allowed) || !registers[3] || !*count ||
+            *count > INT32_MAX) {
+            bsd_error(cpu, bsd_support::invalid_argument);
+            return;
+        }
+        limit = *count;
+    }
     auto fd = registers[0];
     if (const auto duplicate = duplicated_descriptors_.find(fd);
         duplicate != duplicated_descriptors_.end())
@@ -161,7 +189,7 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
     }
     std::error_code host_error;
     if (!std::filesystem::is_directory(descriptor->second, host_error)) {
-        bsd_error(cpu, 20); // ENOTDIR
+        bsd_error(cpu, legacy ? bsd_support::invalid_argument : 20U);
         return;
     }
     const auto attributes = memory_.read_bytes(registers[1], 24);
@@ -178,57 +206,81 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
     };
     const hfs::AttributeRequest request { read_word(4), read_word(8),
         read_word(12), read_word(16), read_word(20) };
-    if ((read_word(0) & 0xffffU) != 5 ||
-        !hfs::MetadataProvider::valid_bulk_request(request)) {
+    const bool valid = legacy
+        ? hfs::MetadataProvider::valid_directory_request(request)
+        : hfs::MetadataProvider::valid_bulk_request(request);
+    if ((read_word(0) & 0xffffU) != 5 || !valid) {
         bsd_error(cpu, bsd_support::invalid_argument);
         return;
     }
-    // XNU cannot even inspect an entry unless length, returned masks and
+    // getattrlistbulk cannot inspect an entry unless length, returned masks and
     // NAME's attrreference fit, plus at least one byte of variable data.
-    if (registers[3] <= 32U) {
+    if (!legacy && registers[3] <= 32U) {
         bsd_error(cpu, 34U); // ERANGE, including zero-sized requests at EOF
         return;
     }
     std::uint32_t error = 0;
-    const auto* entries = cached_directory_entries(descriptor->second, error);
+    std::uint32_t change_token = 0;
+    const auto* entries = cached_directory_entries(
+        descriptor->second, error, &change_token);
     if (!entries) {
         bsd_error(cpu, error);
         return;
     }
-    auto index = std::min<std::uint64_t>(file_offsets_[fd], entries->size());
+    auto& cursor = file_offsets_[fd];
+    const auto guard = cursor.lock();
+    const std::uint64_t initial = cursor;
+    auto index = std::min<std::uint64_t>(initial, entries->size());
     std::uint32_t count = 0;
     std::uint64_t copied = 0;
     const auto buffer_size = registers[3];
     const auto buffer = registers[2];
-    const bool pack_invalid = (registers[4] & 8U) != 0;
+    const auto entry_budget = legacy
+        ? hfs::MetadataProvider::directory_entry_budget(request)
+        : 0U;
+    if (legacy)
+        limit = std::min(limit, buffer_size / entry_budget);
+    const bool pack_invalid = !legacy && (registers[4] & 8U) != 0;
     while (index < entries->size()) {
         const auto& entry = (*entries)[index];
         if (entry.name == "." || entry.name == "..") {
-            file_offsets_[fd] = ++index;
+            ++index;
             continue;
         }
+        if (legacy && !limit) {
+            bsd_error(cpu, bsd_support::invalid_argument);
+            return;
+        }
+        if (count >= limit || buffer_size - copied < entry_budget)
+            break;
         const auto path = descriptor->second / entry.name;
         const auto metadata = query_hfs_metadata(path, false,
             (request.directory & hfs::attribute::directory_entry_count) != 0);
         if (!metadata) {
             // A cached entry may have disappeared since the last read.
-            file_offsets_[fd] = ++index;
+            ++index;
             continue;
         }
-        const auto guest_path =
-            (std::filesystem::path { "/" } / path.lexically_relative(rootfs_))
-                .lexically_normal()
-                .generic_string();
-        auto record = hfs::MetadataProvider::pack_returned_attributes(
-            *metadata, request, guest_path, pack_invalid);
         const auto remaining = buffer_size - copied;
+        std::vector<std::byte> record;
+        if (legacy) {
+            record = hfs::MetadataProvider::pack_directory_entry(
+                *metadata, request);
+        } else {
+            const auto guest_path =
+                (std::filesystem::path { "/" } / path.lexically_relative(rootfs_))
+                    .lexically_normal()
+                    .generic_string();
+            record = hfs::MetadataProvider::pack_returned_attributes(
+                *metadata, request, guest_path, pack_invalid);
+            const auto aligned = (record.size() + 7U) & ~std::size_t { 7 };
+            if (aligned <= remaining)
+                record.resize(aligned);
+            for (unsigned i = 0; i != 4; ++i)
+                record[i] = static_cast<std::byte>(record.size() >> (8 * i));
+        }
         if (record.size() > remaining)
             break;
-        const auto aligned = (record.size() + 7U) & ~std::size_t { 7 };
-        if (aligned <= remaining)
-            record.resize(aligned);
-        for (unsigned i = 0; i != 4; ++i)
-            record[i] = static_cast<std::byte>(record.size() >> (8 * i));
         if (static_cast<std::uint64_t>(buffer) + copied + record.size() >
                 (std::uint64_t { 1 } << 32U) ||
             !memory_.copy_in(
@@ -238,9 +290,24 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
         }
         copied += record.size();
         ++count;
-        file_offsets_[fd] = ++index;
+        ++index;
     }
-    if (count != 0 || (!error && index == entries->size())) {
+    if (legacy && error) {
+        bsd_error(cpu, error);
+        return;
+    }
+    cursor = index;
+    if (legacy) {
+        if (!memory_.write32(registers[4], count) ||
+            !memory_.write32(registers[6], change_token) ||
+            !memory_.write32(registers[5], static_cast<std::uint32_t>(initial))) {
+            bsd_error(cpu, bsd_support::bad_address);
+            return;
+        }
+        // HFS also ends the batch when even the first variable-length
+        // record exceeds the space available for the estimated entry.
+        bsd_success(cpu, !count || index == entries->size() ? 1U : 0U);
+    } else if (count != 0 || (!error && index == entries->size())) {
         bsd_success(cpu, count);
     } else {
         bsd_error(cpu, error ? error : 34U); // ERANGE unless true EOF

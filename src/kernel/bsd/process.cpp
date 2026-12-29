@@ -11,8 +11,10 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_resource.c
 
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "process/resource_monitor.hpp"
 #include "process/groups.hpp"
+#include "process/identity.hpp"
 #include "process/job_control.hpp"
 #include "process/uuid_policy.hpp"
 #include "security/extensions.hpp"
@@ -77,50 +79,10 @@ void CompatibilityKernel::release_process_mach_rights()
     pending_semaphore_waits_.clear();
     shared_state_->cancel_mach_sends_locked(process_.pid);
     shared_state_->cancel_mach_receives_locked(process_.pid);
-    auto entries = shared_state_->mach_namespaces.entries(process_.pid);
-
-    // An application can relinquish its receive right before calling exit, so
-    // explicit scene ownership must be retired before ipc_space teardown tries
-    // to infer anything from the remaining port objects.
+    // Retire explicit GUI ownership before dismantling the application's names.
     graphics_services_input::release_application_process_locked(
         *shared_state_, process_.pid);
-
-    // Tear down names without receive rights first. Notification endpoints in
-    // this task therefore remain alive long enough to absorb cancellation and
-    // send-once notifications generated while the ipc_space is dismantled.
-    const auto receive_type =
-        xnu::ipc::type_mask(xnu::ipc::Right::Receive);
-    std::stable_sort(entries.begin(), entries.end(),
-        [receive_type](const auto& left, const auto& right) {
-            const auto left_receives = (left.entry.type & receive_type) != 0;
-            const auto right_receives = (right.entry.type & receive_type) != 0;
-            return !left_receives && right_receives;
-        });
-    for (const auto& entry : entries) {
-        static_cast<void>(mach_support::destroy_port_name_locked(
-            *shared_state_, process_.pid, entry.name));
-    }
-    // In XNU a task/thread kernel port is terminated when its task dies. This
-    // converts foreign Send rights to DeadName before the PID indexes go away;
-    // simply erasing the indexes would leave apparently live capabilities in
-    // other ipc_spaces.
-    mach_support::terminate_exited_task_ports_locked(
-        *shared_state_, process_.pid);
-    mach_support::terminate_exited_semaphores_locked(
-        *shared_state_, process_.pid);
-    if (const auto registered =
-            shared_state_->mach_registered_ports.find(process_.pid);
-        registered != shared_state_->mach_registered_ports.end()) {
-        for (const auto object : registered->second) {
-            if (object != xnu::ipc::null_name)
-                mach_support::release_kernel_send_right_locked(
-                    *shared_state_, object);
-        }
-        shared_state_->mach_registered_ports.erase(registered);
-    }
-    shared_state_->mach_namespaces.destroy_task(process_.pid);
-    mach_support::cleanup_exited_process_metadata_locked(
-        *shared_state_, process_.pid);
+    mach_support::terminate_task_ipc_space_locked(*shared_state_, process_.pid);
 }
 
 void CompatibilityKernel::release_process_descriptors()
@@ -137,18 +99,24 @@ void CompatibilityKernel::release_process_descriptors()
     file_status_flags_.clear();
     descriptor_flags_.clear();
     virtual_descriptors_.clear();
-    std::erase_if(pending_socket_reads_, [](const auto& pending) {
-        return static_cast<bool>(pending.second.fsevent_read);
-    });
+    for (auto it = pending_socket_reads_.begin(); it != pending_socket_reads_.end();) {
+        if (it->second.fsevent_read)
+            it = pending_socket_reads_.erase(it);
+        else
+            ++it;
+    }
     fsevent_descriptors_.clear();
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
     bluetooth_reset_open_descriptions_.clear();
     bpf_descriptors_.clear();
     host_socket_watches_.clear();
+    socket_watch_stamps_.clear();
+    workqueue_socket_watch_stamp_ = {};
     pending_host_readiness_.clear();
     closed_host_socket_waits_.clear();
     host_sockets_.clear();
+    ++host_sockets_generation_;
     pending_host_writes_.clear();
     pending_file_renames_.clear();
     pending_filesystem_dispatches_.clear();
@@ -173,9 +141,7 @@ void CompatibilityKernel::release_process_descriptors()
     }
     socket_options_.clear();
     duplicated_descriptors_.clear();
-    system_event_filters_.clear();
-    apple80211_scan_delivered_.clear();
-    system_event_next_identifiers_.clear();
+    system_event_sockets_.clear();
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
@@ -238,19 +204,19 @@ void CompatibilityKernel::exit_process(
             events.exit_generation = 1U;
         events.wait_status =
             signal != 0U ? signal & 0x7fU : (status & 0xffU) << 8U;
+        shared_state_->note_process_kevent_change_locked();
         shared_state_->mark_foreground_transition_cancelled_for_process_locked(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);
-    }
-    if (poll_gate_.attached())
         shared_state_->note_process_event_transition();
-    else
+    }
+    if (!poll_gate_.attached())
         shared_state_->note_io_event_transition();
     kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
     note_local_device_timer_transition();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
-    apple80211_hle_.reset(process_.pid);
+    apple80211_layouts_.reset();
     // Exit also closes shared endpoints and releases locks. Publish those
     // effects independently of the process knote, after tearing them down.
     const bool shared_descriptors = poll_gate_.attached() &&
@@ -285,6 +251,12 @@ void CompatibilityKernel::exit_process(
 
 void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 {
+    std::uint32_t identity_value;
+    const auto identity = kernel_bsd::identity_view(process_);
+    if (ilemu_kernel_identity(&identity, number, &identity_value)) {
+        bsd_success(cpu, identity_value);
+        return;
+    }
     if (number == 491U || number == 492U) {
         dispatch_bsd_stackshot(cpu, number);
         return;
@@ -358,15 +330,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
     case 173: // waitid
         dispatch_wait(cpu, true);
         return;
-    case 20: // getpid
-        bsd_success(cpu, process_.pid);
-        return;
-    case 24: // getuid
-        bsd_success(cpu, process_.uid);
-        return;
-    case 25: // geteuid
-        bsd_success(cpu, process_.effective_uid);
-        return;
     case 39: // getppid
         bsd_success(cpu, process_.parent_pid);
         return;
@@ -376,12 +339,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         // state, so preserve that observable result without touching the
         // caller-provided output pointers.
         bsd_error(cpu, darwin::error::no_such_process);
-        return;
-    case 43: // getegid
-        bsd_success(cpu, process_.effective_gid);
-        return;
-    case 47: // getgid
-        bsd_success(cpu, process_.gid);
         return;
     case darwin::syscall::get_process_group:
         bsd_success(cpu, process_.membership->group());
@@ -593,7 +550,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             return;
         }
         prepare_process_image(cpu, std::move(*path), *arguments, 2,
-            [this, environment = *environment](Cpu& cpu,
+            [this, environment = *environment](Cpu& entry_cpu,
                 PreparedProcessImage image) mutable {
                 std::ostringstream message;
                 message << "[process] exec pid=" << process_.pid << " "
@@ -606,12 +563,12 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 message << '\n';
                 output_.write(message.str());
                 if (!exec_handler_ ||
-                    !exec_handler_(cpu, std::move(image), std::move(environment))) {
-                    bsd_error(cpu, 2);
+                    !exec_handler_(entry_cpu, std::move(image), std::move(environment))) {
+                    bsd_error(entry_cpu, 2);
                     return;
                 }
                 performance_counters().record_exec();
-                cpu.halt(Dynarmic::HaltReason::UserDefined6);
+                entry_cpu.halt(Dynarmic::HaltReason::UserDefined6);
             });
         return;
     }
@@ -954,9 +911,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             cpu, registers[0], registers[1], timeout_interval, true);
         return;
     }
-    case 327: // issetugid
-        bsd_success(cpu, 0);
-        return;
     case 355: { // getaudit
         // Darwin 8 auditinfo: auid, two mask words, terminal port/machine,
         // and audit session ID (six 32-bit words).

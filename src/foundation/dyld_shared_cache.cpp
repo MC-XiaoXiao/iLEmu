@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -43,6 +44,7 @@ struct DyldSharedCache::ImageStore {
     std::map<std::pair<std::uint32_t, std::uint8_t>,
         std::shared_ptr<const MachOImage>>
         images;
+    std::map<std::uint32_t, std::shared_ptr<const MachOImage64>> arm64_images;
 };
 
 struct DyldSharedCache::FileViewStore {
@@ -112,6 +114,8 @@ namespace {
     constexpr std::size_t mapping_count_field = 20;
     constexpr std::size_t images_offset_old_field = 24;
     constexpr std::size_t images_count_old_field = 28;
+    constexpr std::size_t slide_info_offset_field = 56;
+    constexpr std::size_t slide_info_size_field = 64;
     constexpr std::size_t uuid_field = 88;
     constexpr std::size_t images_text_offset_field = 136;
     constexpr std::size_t images_text_count_field = 144;
@@ -364,6 +368,9 @@ namespace {
             parsed.file.uuid = *uuid;
         }
 
+        // Legacy caches describe the first writable mapping in the header.
+        bool legacy_slide = !has_mapping_with_slide &&
+            field_available(*mapping_offset, slide_info_size_field, sizeof(std::uint64_t));
         parsed.file.mappings.reserve(*mapping_count);
         for (std::uint32_t index = 0; index < *mapping_count; ++index) {
             const auto offset =
@@ -393,10 +400,18 @@ namespace {
             mapping.maximum_protection = *max_protection;
             mapping.initial_protection = *initial_protection;
             if (has_mapping_with_slide) {
-                const auto slide_offset = read_u64(input, offset + 24U);
-                const auto slide_size = read_u64(input, offset + 32U);
                 const auto flags = read_u64(input, offset + 40U);
-                if (!slide_offset || !slide_size || !flags ||
+                if (!flags)
+                    return std::nullopt;
+                mapping.flags = *flags;
+            }
+            if (has_mapping_with_slide || (legacy_slide && (*initial_protection & 2U))) {
+                const auto slide_offset = read_u64(input,
+                    legacy_slide ? slide_info_offset_field : offset + 24U);
+                const auto slide_size = read_u64(input,
+                    legacy_slide ? slide_info_size_field : offset + 32U);
+                legacy_slide = false;
+                if (!slide_offset || !slide_size ||
                     (*slide_size != 0U &&
                         (add_overflows(*slide_offset, *slide_size) ||
                             *slide_offset + *slide_size > file_size))) {
@@ -404,7 +419,6 @@ namespace {
                 }
                 mapping.slide_info_offset = *slide_offset;
                 mapping.slide_info_size = *slide_size;
-                mapping.flags = *flags;
                 if (*slide_size >= sizeof(std::uint32_t)) {
                     const auto version = read_u32(input, *slide_offset);
                     if (!version)
@@ -784,9 +798,9 @@ namespace {
     }
 
     [[nodiscard]] bool generation_files_are_current(
-        const GenerationCacheEntry& entry)
+        const auto& files)
     {
-        for (const auto& file : entry.files) {
+        for (const auto& file : files) {
             const auto generation = read_file_generation(file.path);
             if (!generation || !file.file_generation ||
                 *generation != *file.file_generation) {
@@ -814,7 +828,7 @@ namespace {
     }
 
     constexpr std::string_view dyld_generation_magic { "ILEMU-DYLD-GEN" };
-    constexpr std::uint32_t dyld_generation_artifact_version = 2U;
+    constexpr std::uint32_t dyld_generation_artifact_version = 3U;
     constexpr std::size_t dyld_generation_header_size = 155U;
     constexpr std::size_t dyld_file_record_size = 145U;
     constexpr std::size_t dyld_image_record_size = 86U;
@@ -879,6 +893,66 @@ namespace {
         return element_size != 0U && count <= (bytes.size() / element_size) &&
                offset <= bytes.size() &&
                count * element_size <= bytes.size() - offset;
+    }
+
+    [[nodiscard]] std::uint32_t slide_v2_word(std::span<const std::byte> data,
+        std::size_t offset, std::span<const std::byte> info)
+    {
+        constexpr std::uint16_t no_rebase = 0x4000U;
+        constexpr std::uint16_t extra_chain = 0x8000U;
+        constexpr std::uint16_t chain_value = 0x3fffU;
+        const auto raw = read_span_u32(data, offset);
+        if (info.size() < 40U)
+            return raw;
+        const auto page_size = read_span_u32(info, 4U);
+        const auto starts = read_span_u32(info, 8U);
+        const auto start_count = read_span_u32(info, 12U);
+        const auto extras = read_span_u32(info, 16U);
+        const auto extra_count = read_span_u32(info, 20U);
+        const auto mask = *read_artifact_u64(info, 24U);
+        const auto add = *read_artifact_u64(info, 32U);
+        if (page_size < 4096U || !std::has_single_bit(page_size) ||
+            offset / page_size >= start_count || !mask || (mask & 3U) ||
+            mask > UINT32_MAX || add > UINT32_MAX ||
+            !artifact_table_fits(info, starts, start_count, 2U) ||
+            !artifact_table_fits(info, extras, extra_count, 2U))
+            return raw;
+
+        const auto entry = [&](std::size_t table, std::size_t index) {
+            const auto pos = table + index * 2U;
+            return std::to_integer<unsigned>(info[pos]) |
+                   (std::to_integer<unsigned>(info[pos + 1]) << 8U);
+        };
+        const auto start = entry(starts, offset / page_size);
+        if (start & no_rebase)
+            return raw;
+
+        // Chain starts and deltas count words. Stop as soon as we pass the
+        // requested word, leaving non-pointer Objective-C fields untouched.
+        const auto page = offset - offset % page_size;
+        const auto target = (offset - page) / 4U;
+        const auto shift = std::countr_zero(mask);
+        const auto contains = [&](std::uint64_t word) {
+            while (word < target) {
+                const auto next = (read_span_u32(data, page + word * 4U) & mask) >> shift;
+                if (!next)
+                    return false;
+                word += next;
+            }
+            return word == target;
+        };
+        const auto pointer = raw & ~mask;
+        const auto decoded = pointer ? static_cast<std::uint32_t>(pointer + add) : 0U;
+        if (!(start & extra_chain))
+            return contains(start) ? decoded : raw;
+        for (auto index = start & chain_value; index < extra_count; ++index) {
+            const auto extra = entry(extras, index);
+            if (contains(extra & chain_value))
+                return decoded;
+            if (extra & extra_chain)
+                break;
+        }
+        return raw;
     }
 
     template <typename T>
@@ -1530,6 +1604,11 @@ void DyldSharedCache::publish_shared_generation_artifact(
     return;
 }
 
+bool DyldSharedCache::files_are_current() const
+{
+    return generation_files_are_current(files());
+}
+
 DyldSharedCache::ParseResult DyldSharedCache::parse(
     const std::filesystem::path& path, DyldSharedCacheOptions options)
 {
@@ -1550,7 +1629,7 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
     std::unique_lock generation_lock { generation_cache_mutex };
     if (const auto cached = generation_cache.find(cache_key);
         cached != generation_cache.end() &&
-        generation_files_are_current(cached->second)) {
+        generation_files_are_current(cached->second.files)) {
         if (const auto generation = cached->second.generation.lock()) {
             ++generation_hits;
             return generation;
@@ -1935,6 +2014,27 @@ std::optional<std::string> DyldSharedCache::read_vm_c_string(
     return std::nullopt;
 }
 
+std::optional<std::uint32_t> DyldSharedCache::read_vm_u32(
+    std::uint64_t address) const
+{
+    for (const auto file : files()) {
+        for (const auto& mapping : file.mappings) {
+            if (address < mapping.address || address - mapping.address >= mapping.size)
+                continue;
+            const auto delta = address - mapping.address;
+            const auto view = immutable_file_view_at(mapping.file_index);
+            if (!view || mapping.size - delta < sizeof(std::uint32_t))
+                return std::nullopt;
+            const auto data = view->range(mapping.file_offset, mapping.size);
+            if (mapping.slide_info_version == 2U && delta % 4U == 0U)
+                return slide_v2_word(data, delta,
+                    view->range(mapping.slide_info_offset, mapping.slide_info_size));
+            return read_span_u32(data, delta);
+        }
+    }
+    return std::nullopt;
+}
+
 std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
     std::uint32_t image_index, ArmArchitectureVersion architecture,
     ImageRetention retention) const
@@ -1993,6 +2093,45 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
         // untouched.
         return { };
     }
+}
+
+std::shared_ptr<const MachOImage64> DyldSharedCache::parse_arm64_image(
+    std::uint32_t image_index) const
+{
+    if (!image_store_ || image_index >= images().size())
+        return { };
+    const std::lock_guard image_lock { image_store_->mutex };
+    auto& parsed = image_store_->arm64_images;
+    if (const auto cached = parsed.find(image_index); cached != parsed.end()) {
+        ++image_hits;
+        return cached->second;
+    }
+    const auto image = image_view_at(image_index);
+    for (std::size_t index = 0; index < files().size(); ++index) {
+        for (const auto& mapping : file_view_at(index).mappings) {
+            if (image.unslid_load_address < mapping.address)
+                continue;
+            const auto offset = image.unslid_load_address - mapping.address;
+            if (offset >= mapping.size ||
+                add_overflows(mapping.file_offset, offset))
+                continue;
+            const auto cache = immutable_file_view_at(index);
+            if (!cache)
+                return { };
+            try {
+                auto result = std::make_shared<const MachOImage64>(
+                    MachOImage::parse_arm64_cache_image(
+                        std::filesystem::path { image.path }, cache,
+                        mapping.file_offset + offset));
+                parsed.emplace(image_index, result);
+                ++image_builds;
+                return result;
+            } catch (const std::exception&) {
+                return { };
+            }
+        }
+    }
+    return { };
 }
 
 std::shared_ptr<const DyldSharedCache::InstallationImages>
@@ -2112,6 +2251,11 @@ DyldCacheImageView DyldSharedCache::image_view_at(std::size_t index) const
         image.unslid_load_address, image.text_uuid, image.text_segment_size,
         std::span<const DyldCacheRange> { image.executable_ranges },
         image.text_identity };
+}
+
+DyldCacheFileView DyldSharedCache::main_cache() const
+{
+    return file_view_at(0U);
 }
 
 DyldCacheFileRange DyldSharedCache::files() const noexcept

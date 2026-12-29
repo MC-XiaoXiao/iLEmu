@@ -56,11 +56,11 @@ namespace {
     // VirtualAudio selects a built-in microphone according to the capture
     // route. All sources feed the same mono codec stream.
     constexpr IOAudio2SelectorItemDescription internal_microphone {
-        four_cc('i', 'm', 'i', 'c'), "Internal Microphone" };
+        four_cc('i', 'm', 'i', 'c'), "Internal Microphone", true };
     constexpr IOAudio2SelectorItemDescription secondary_microphone {
-        four_cc('s', 'm', 'i', 'c'), "Secondary Microphone" };
+        four_cc('s', 'm', 'i', 'c'), "Secondary Microphone", true };
     constexpr IOAudio2SelectorItemDescription front_microphone {
-        four_cc('f', 'm', 'i', 'c'), "Front Microphone" };
+        four_cc('f', 'm', 'i', 'c'), "Front Microphone", true };
     constexpr IOAudio2SelectorItemDescription external_microphone {
         four_cc('e', 'm', 'i', 'c'), "External Microphone" };
     constexpr IOAudio2SelectorItemDescription line_input {
@@ -316,6 +316,7 @@ namespace {
             .io_buffer_frame_size = 1024,
             .streams = codec_streams,
             .controls = codec_controls<codec_input_sources>,
+            .built_in_microphone = true,
         },
         IOAudio2DeviceDescription {
             .name = "Baseband",
@@ -337,8 +338,53 @@ namespace {
         },
     };
 
-    // The separate-amplifier topology has a duplex Voice port. VirtualAudio
-    // enumerates both stream IDs before it can construct the routing graph.
+    constexpr auto baseband_microphone_catalog = [] {
+        auto codec = device_catalog[0];
+        auto baseband = device_catalog[1];
+        codec.built_in_microphone = false;
+        baseband.built_in_microphone = true;
+        return std::array { codec, baseband };
+    }();
+
+    constexpr auto playback_only_catalog = [] {
+        auto codec = device_catalog.front();
+        codec.built_in_microphone = false;
+        // The codec lists its playback stream and controls before input.
+        codec.streams = { codec.streams.begin(),
+            std::ranges::find(codec.streams, IOAudio2StreamDirection::Input,
+                &IOAudio2StreamDescription::direction) };
+        codec.controls = { codec.controls.begin(),
+            std::ranges::find(codec.controls, input_scope,
+                &IOAudio2ControlDescription::scope) };
+        return std::array { codec };
+    }();
+
+    // On the separate-amplifier topology, VirtualAudio can route recording
+    // through Voice instead of Codec. It selects the play-through destination,
+    // clock and input source before activating the duplex port.
+    constexpr auto voice_destination = four_cc('a', 'p', '2', 'd');
+    constexpr auto voice_clock = four_cc('i', '2', 's', 'M');
+    constexpr std::array voice_destinations {
+        IOAudio2SelectorItemDescription {
+            voice_destination, "Application Processor" },
+    };
+    constexpr std::array voice_clocks {
+        IOAudio2SelectorItemDescription { voice_clock, "I2S Master" },
+    };
+    constexpr std::array duplex_voice_controls {
+        voice_controls.front(),
+        IOAudio2ControlDescription { 2U, selector_control_base_class,
+            four_cc('d', 'e', 's', 't'), playthrough_scope, 0U,
+            voice_destination, false, std::nullopt, voice_destinations },
+        IOAudio2ControlDescription { 3U, selector_control_base_class,
+            four_cc('c', 'l', 'c', 'k'), four_cc('g', 'l', 'o', 'b'), 0U,
+            voice_clock, false, std::nullopt, voice_clocks },
+        IOAudio2ControlDescription { 4U, selector_control_base_class,
+            data_source_control_class, input_scope, 0U,
+            internal_microphone.value, false, std::nullopt,
+            three_mic_input_sources },
+    };
+
     constexpr std::uint32_t voice_period_frames = 3072;
     constexpr auto voice_formats = [] {
         constexpr std::array rates { 8000U, 11025U, 12000U, 16000U, 22050U,
@@ -358,8 +404,8 @@ namespace {
             .starting_channel = 1,
             .buffer_mapping_options = 1,
             .buffer_size =
-                voice_period_frames * baseband_telephony_format.bytes_per_frame,
-            .format = baseband_telephony_format,
+                voice_period_frames * mono_pcm_44100.bytes_per_frame,
+            .format = mono_pcm_44100,
             .available_formats = voice_formats,
         };
     };
@@ -371,6 +417,8 @@ namespace {
         auto device = device_catalog[2];
         device.io_buffer_frame_size = voice_period_frames;
         device.streams = duplex_voice_streams;
+        device.controls = duplex_voice_controls;
+        device.built_in_microphone = true;
         return device;
     }();
 
@@ -411,6 +459,10 @@ namespace {
 std::span<const IOAudio2DeviceDescription> IOAudio2DeviceCatalog::devices(
     AudioHardwareProfile profile)
 {
+    if (profile == AudioHardwareProfile::CodecPlaybackOnly)
+        return playback_only_catalog;
+    if (profile == AudioHardwareProfile::BasebandMicrophone)
+        return baseband_microphone_catalog;
     if (profile ==
         AudioHardwareProfile::CodecBasebandVoiceRoutingSpeakerProtection)
         return std::span { speaker_protection_device_catalog };

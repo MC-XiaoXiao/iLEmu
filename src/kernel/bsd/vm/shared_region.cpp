@@ -47,6 +47,7 @@ struct LegacySharedRegionPlan {
     };
 
     std::shared_ptr<const DyldSharedCache> generation;
+    ArmArchitectureVersion architecture {};
     std::vector<Mapping> mappings;
     std::uint32_t data_address { };
     std::shared_ptr<const FilePageTransform> transform;
@@ -623,7 +624,7 @@ namespace {
         {
         }
 
-        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const
+        [[nodiscard]] bool matches(std::span<const std::byte> metadata) const override
         {
             return std::ranges::equal(metadata_, metadata);
         }
@@ -766,7 +767,7 @@ namespace {
     make_legacy_region_plan(std::shared_ptr<const DyldSharedCache> generation,
         std::uint32_t slide, std::uint32_t data_address,
         std::shared_ptr<const FilePageTransform> transform,
-        DarwinAddressBounds bounds)
+        DarwinAddressBounds bounds, std::optional<std::size_t> requested_count = std::nullopt)
     {
         if (!transform || generation->files().size() != 1)
             return { };
@@ -784,12 +785,8 @@ namespace {
         auto signature_size = little_endian_field<std::uint64_t>(header, 48);
         const auto info_offset = little_endian_field<std::uint64_t>(header, 56);
         const auto info_size = little_endian_field<std::uint64_t>(header, 64);
-        const auto slide_metadata = view->range(info_offset, info_size);
-        const auto* v1 = dynamic_cast<const SharedRegionSlideV1*>(transform.get());
-        const bool metadata_matches = v1
-            ? v1->matches(slide_metadata)
-            : shared_region_slide_v2_matches(*transform, slide_metadata);
-        if (mapping_offset < header.size() || !metadata_matches)
+        if (mapping_offset < header.size() || signature_offset > file.file_size ||
+            !transform->matches(view->range(info_offset, info_size)))
             return { };
         auto plan = std::make_shared<LegacySharedRegionPlan>();
         plan->generation = std::move(generation);
@@ -806,24 +803,27 @@ namespace {
                 range.maximum_protection, range.initial_protection };
             if (!valid_mapping(mapping, file.file_size, bounds))
                 return { };
-            if (mapping.address == data_address &&
-                (mapping.initial_protection & 2U) != 0U)
+            if (mapping.address == data_address && (mapping.initial_protection & 2U))
                 found_data_mapping = true;
             plan->mappings.push_back(mapping);
         }
         if (!found_data_mapping)
             return { };
-        if (signature_offset <= file.file_size) {
-            if (!signature_size)
-                signature_size = file.file_size - signature_offset;
-            if (signature_size && signature_size <= UINT32_MAX) {
-                const auto& last = plan->mappings.back();
-                Mapping tail { last.address + last.size,
-                    static_cast<std::uint32_t>(signature_size), signature_offset,
-                    1U, 1U };
-                if (valid_mapping(tail, file.file_size, bounds))
-                    plan->mappings.push_back(tail);
-            }
+        // Newer dyld registers the signature separately with fcntl.
+        if (requested_count == file.mappings.size())
+            return plan;
+        if (!signature_size)
+            signature_size = file.file_size - signature_offset;
+        if (signature_size) {
+            if (signature_size > UINT32_MAX)
+                return { };
+            const auto& last = plan->mappings.back();
+            Mapping tail { last.address + last.size,
+                static_cast<std::uint32_t>(signature_size), signature_offset,
+                1U, 1U };
+            if (!valid_mapping(tail, file.file_size, bounds))
+                return { };
+            plan->mappings.push_back(tail);
         }
         return plan;
     }
@@ -836,12 +836,6 @@ namespace {
     {
         const auto cache_mapping_count =
             plan.generation->files()[0].mappings.size();
-        if (requested.size() == cache_mapping_count &&
-            plan.mappings.size() == cache_mapping_count + 1U) {
-            // Newer dyld releases (iOS 10+) map only the declared cache
-            // segments without appending the code-signature tail.
-            plan.mappings.pop_back();
-        }
         if (requested.size() != plan.mappings.size())
             return false;
         for (std::size_t i = 0; i < requested.size(); ++i) {
@@ -876,13 +870,9 @@ namespace {
     {
         const auto file = plan.generation->files()[0];
         const auto view = plan.generation->immutable_file_view_at(0);
-        DyldSharedCacheOptions options;
-        options.architecture = architecture == ArmArchitectureVersion::Armv7
-                                   ? "armv7" : "armv6k";
-        // A retained immutable view may outlive its pathname. Revalidate the
-        // generation before installing it into a newly exec'd address space.
-        if (!view || DyldSharedCache::parse(file.path, options).shared() !=
-                         plan.generation ||
+        // The plan pins the parsed single-file generation. Revalidate its
+        // pathname and content without looking it up in the parser cache.
+        if (!view || architecture != plan.architecture || !plan.generation->files_are_current() ||
             !choose_slide(memory, plan.mappings, false, bounds))
             return false;
 
@@ -935,11 +925,9 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
     dyld_shared_cache_attempted_ = true;
     dyld_shared_cache_path_ = path;
     DyldSharedCacheOptions options;
-    options.architecture =
-        arm_architecture_for_model(device_model_.processor.model) ==
-                ArmArchitectureVersion::Armv7
-            ? "armv7"
-            : "armv6k";
+    const auto architecture =
+        arm_architecture_for_model(device_model_.processor.model);
+    options.architecture = aarch32_dyld_cache_architecture(architecture);
     if (const auto parsed = DyldSharedCache::parse(path, options)) {
         const auto previous_generation = dyld_shared_cache_;
         dyld_shared_cache_ = parsed.shared();
@@ -950,8 +938,7 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
                 " images=" +
                 std::to_string(dyld_shared_cache_->images().size()) + "\n");
         }
-        userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_,
-            arm_architecture_for_model(device_model_.processor.model));
+        userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_, architecture);
     } else {
         // Never publish a stale generation after a failed revalidation.
         dyld_shared_cache_.reset();
@@ -1015,11 +1002,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         return true;
     }
-    const auto publish_region = [&](std::shared_ptr<const LegacySharedRegionPlan> plan) {
+    const auto publish_region = [&](std::shared_ptr<LegacySharedRegionPlan> plan) {
+        plan->architecture = arm_architecture_for_model(device_model_.processor.model);
         std::lock_guard lock { shared_state_->mach_mutex };
         auto& published = shared_state_->legacy_shared_region;
         if (!published || published->generation != plan->generation)
-            published.swap(plan);
+            published = std::move(plan);
     };
     if (number == 437) { // shared_region_slide_np
         // Legacy ARM dyld maps the cache at its chosen addresses with 295,
@@ -1335,23 +1323,21 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             });
         std::uint32_t slide_error;
         if (version && *version == 2U && slide_mapping != mappings->end()) {
-            auto pinned_view =
-                shared_cache && shared_cache->files().size() == 1
-                    ? shared_cache->immutable_file_view_at(0)
-                    : nullptr;
             auto transform = prepare_shared_region_slide_v2(memory_,
                 slide_mapping->size, slide_mapping->file_offset, content_slide,
-                slide_info_address, slide_info_size, std::move(pinned_view));
+                slide_info_address, slide_info_size,
+                shared_cache && shared_cache->files().size() == 1
+                    ? shared_cache->immutable_file_view_at(0) : nullptr);
             slide_error =
                 transform && memory_.transform_file_mapping(
                                  slide_mapping->address + *address_slide,
                                  transform)
                     ? 0U
                     : bsd_support::invalid_argument;
-            if (!slide_error && shared_cache && *address_slide == 0U &&
-                page_aligned(content_slide)) {
+            if (!slide_error && shared_cache &&
+                !*address_slide && page_aligned(content_slide)) {
                 auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
-                    slide_mapping->address, std::move(transform), bounds);
+                    slide_mapping->address, std::move(transform), bounds, mappings->size());
                 if (plan && validate_fixed_region(*plan, *mappings, content_slide))
                     publish_region(std::move(plan));
             }
@@ -1362,10 +1348,10 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             slide_error = apply_slide_info_v1(memory_, *slide_mapping,
                 content_slide, slide_info_address, slide_info_size, &transform,
                 shared_cache);
-            if (!slide_error && shared_cache && *address_slide == 0U &&
+            if (!slide_error && shared_cache && !*address_slide &&
                 page_aligned(content_slide)) {
                 auto plan = make_legacy_region_plan(dyld_shared_cache_, content_slide,
-                    slide_mapping->address, std::move(transform), bounds);
+                    slide_mapping->address, std::move(transform), bounds, mappings->size());
                 if (plan && validate_fixed_region(*plan, *mappings, content_slide))
                     publish_region(std::move(plan));
             }
@@ -1401,7 +1387,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         }
         if (!source)
             continue;
-        if (shared_cache != nullptr) {
+        if (shared_cache != nullptr && !executable) {
             static_cast<void>(
                 userland_hle_.resolve_mapped_shared_cache_data_symbols(
                     source->path, mapping.address + *address_slide,

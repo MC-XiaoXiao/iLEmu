@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace ilemu {
@@ -25,6 +28,9 @@ struct DeviceIdentity {
     // This is distinct from product_type (for example, iPhone1,1) and the
     // hardware board configuration (for example, M68AP).
     std::string_view model_number;
+    // Opaque board identifier published as CFData at IODeviceTree:/product.
+    using ProductId = std::array<std::uint8_t, 20>;
+    std::optional<ProductId> product_id { };
     [[nodiscard]] constexpr std::string_view hardware_model() const noexcept
     {
         return hardware_model_override.empty() ? board_config

@@ -11,6 +11,7 @@
 #include "mach/mach_namespace.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 
 namespace ilemu::xnu::ipc {
@@ -66,37 +67,70 @@ namespace {
 
 } // namespace
 
+void MachNamespaceTable::Ids::insert(std::uint32_t id)
+{
+    if (!many) {
+        if (id != first)
+            many = std::make_unique<std::vector<std::uint32_t>>(
+                std::initializer_list<std::uint32_t> { std::min(first, id), std::max(first, id) });
+        return;
+    }
+    const auto pos = std::lower_bound(many->begin(), many->end(), id);
+    if (pos == many->end() || *pos != id)
+        many->insert(pos, id);
+}
+
+bool MachNamespaceTable::Ids::remove(std::uint32_t id)
+{
+    if (!many)
+        return first == id;
+    const auto pos = std::lower_bound(many->begin(), many->end(), id);
+    if (pos != many->end() && *pos == id)
+        many->erase(pos);
+    if (many->size() == 1) {
+        first = many->front();
+        many.reset();
+    }
+    return false;
+}
+
 MachNamespaceTable::Space& MachNamespaceTable::ensure_space(TaskId task)
 {
-    if (task < fast_task_limit && fast_spaces_[task] != nullptr)
+    if (task < fast_spaces_.size() && fast_spaces_[task])
         return *fast_spaces_[task];
+    if (task < 1024 && task >= fast_spaces_.size())
+        fast_spaces_.resize(task + 1);
     auto& space = spaces_[task];
-    if (task < fast_task_limit)
+    space.task = task;
+    if (task < fast_spaces_.size())
         fast_spaces_[task] = &space;
     return space;
 }
 
-MachNamespaceTable::Space* MachNamespaceTable::find_space(TaskId task) noexcept
+const MachNamespaceTable::Space* MachNamespaceTable::find_space(TaskId task) const
 {
-    if (task < fast_task_limit)
+    if (task < fast_spaces_.size())
         return fast_spaces_[task];
-    const auto found = spaces_.find(task);
-    return found == spaces_.end() ? nullptr : &found->second;
+    auto& hint = hints_[(task * 0x9e3779b1U) >> 24U];
+    if (hint.task == task && hint.space)
+        return hint.space;
+    const auto it = spaces_.find(task);
+    if (it == spaces_.end())
+        return nullptr;
+    hint = { task, &it->second };
+    return hint.space;
 }
 
-const MachNamespaceTable::Space* MachNamespaceTable::find_space(
-    TaskId task) const noexcept
+void MachNamespaceTable::unindex_task(MachObject object, TaskId task)
 {
-    if (task < fast_task_limit)
-        return fast_spaces_[task];
-    const auto found = spaces_.find(task);
-    return found == spaces_.end() ? nullptr : &found->second;
+    const auto it = object_tasks_.find(object);
+    if (it == object_tasks_.end())
+        return;
+    if (it->second.remove(task))
+        object_tasks_.erase(it);
 }
 
-void MachNamespaceTable::create_task(TaskId task)
-{
-    static_cast<void>(ensure_space(task));
-}
+void MachNamespaceTable::create_task(TaskId task) { ensure_space(task); }
 
 void MachNamespaceTable::destroy_task(TaskId task)
 {
@@ -104,20 +138,44 @@ void MachNamespaceTable::destroy_task(TaskId task)
     if (found == spaces_.end())
         return;
     for (const auto& [object, indexed] : found->second.names_by_object) {
+        remove_sender(task, object);
+        unindex_task(object, task);
         if (indexed.rights & type_mask(Right::Send))
             remove_send_space(object);
     }
-    if (task < fast_task_limit)
+    if (task < fast_spaces_.size())
         fast_spaces_[task] = nullptr;
+    else if (auto& hint = hints_[(task * 0x9e3779b1U) >> 24U]; hint.task == task)
+        hint = {};
     spaces_.erase(found);
 }
 
 void MachNamespaceTable::add_indexed_rights(
-    ObjectNames& indexed, MachObject object, MachTypeMask type)
+    TaskId task, ObjectNames& indexed, MachObject object, MachTypeMask type)
 {
-    if ((type & ~indexed.rights) & type_mask(Right::Send))
-        ++send_spaces_[object];
+    constexpr auto sends = type_mask(Right::Send) | type_mask(Right::SendOnce);
+    const bool new_sender = (type & sends) && !(indexed.rights & sends);
+    try {
+        if (new_sender)
+            send_or_send_once_spaces_[object].insert(task);
+        if ((type & ~indexed.rights) & type_mask(Right::Send))
+            ++send_spaces_[object];
+    } catch (...) {
+        if (new_sender)
+            remove_sender(task, object);
+        throw;
+    }
     indexed.rights |= type;
+}
+
+void MachNamespaceTable::remove_sender(TaskId task, MachObject object)
+{
+    const auto it = send_or_send_once_spaces_.find(object);
+    if (it != send_or_send_once_spaces_.end()) {
+        it->second.erase(task);
+        if (it->second.empty())
+            send_or_send_once_spaces_.erase(it);
+    }
 }
 
 void MachNamespaceTable::remove_send_space(MachObject object)
@@ -127,14 +185,44 @@ void MachNamespaceTable::remove_send_space(MachObject object)
 }
 
 void MachNamespaceTable::index_name(
-    Space& space, MachObject object, MachName name)
+    Space& space, MachName name, const NameEntry& entry)
 {
-    auto& indexed = space.names_by_object[object];
-    auto& names = indexed.names;
-    const auto position = std::lower_bound(names.begin(), names.end(), name);
-    if (position == names.end() || *position != name)
-        names.insert(position, name);
-    add_indexed_rights(indexed, object, space.entries.at(name).type);
+    const auto object = entry.object;
+    space.entries.emplace(name, entry);
+    try {
+        auto [it, inserted] = space.names_by_object.try_emplace(object);
+        auto& indexed = it->second;
+        // Each Ids insertion has a strong guarantee. Undo only completed
+        // steps if a later allocation (including send_spaces_) fails.
+        bool linked = false;
+        try {
+            if (inserted) {
+                indexed.names.first = name;
+                auto [tasks, fresh] = object_tasks_.try_emplace(object);
+                if (fresh)
+                    tasks->second.first = space.task;
+                else
+                    tasks->second.insert(space.task);
+            } else {
+                indexed.names.insert(name);
+            }
+            linked = true;
+            add_indexed_rights(space.task, indexed, object, entry.type);
+            space.note_topology_change();
+        } catch (...) {
+            if (inserted) {
+                if (linked)
+                    unindex_task(object, space.task);
+                space.names_by_object.erase(it);
+            } else if (linked) {
+                indexed.names.remove(name);
+            }
+            throw;
+        }
+    } catch (...) {
+        space.entries.erase(name);
+        throw;
+    }
 }
 
 void MachNamespaceTable::unindex_name(
@@ -143,13 +231,11 @@ void MachNamespaceTable::unindex_name(
     const auto object_names = space.names_by_object.find(object);
     if (object_names == space.names_by_object.end())
         return;
-    auto& names = object_names->second.names;
-    const auto position = std::lower_bound(names.begin(), names.end(), name);
-    if (position != names.end() && *position == name)
-        names.erase(position);
-    if (names.empty()) {
+    if (object_names->second.names.remove(name)) {
+        unindex_task(object, space.task);
         if (object_names->second.rights & type_mask(Right::Send))
             remove_send_space(object);
+        remove_sender(space.task, object);
         space.names_by_object.erase(object_names);
     } else {
         refresh_indexed_rights(space, object);
@@ -164,22 +250,24 @@ void MachNamespaceTable::refresh_indexed_rights(Space& space, MachObject object)
     auto& indexed = found->second;
     const auto previous_rights = indexed.rights;
     indexed.rights = 0;
-    for (const auto name : indexed.names) {
+    for (const auto name : indexed.names.values()) {
         indexed.rights |= space.entries.at(name).type;
         // Removal usually leaves another alias with the same rights. Once
         // every previous right is found, no further alias can add one.
         if ((indexed.rights & previous_rights) == previous_rights)
             break;
     }
+    if (!(indexed.rights & (type_mask(Right::Send) | type_mask(Right::SendOnce))))
+        remove_sender(space.task, object);
     if ((previous_rights & ~indexed.rights) & type_mask(Right::Send))
         remove_send_space(object);
 }
 
-const std::vector<MachName>* MachNamespaceTable::indexed_names(
+std::span<const MachName> MachNamespaceTable::indexed_names(
     const Space& space, MachObject object)
 {
     const auto names = space.names_by_object.find(object);
-    return names == space.names_by_object.end() ? nullptr : &names->second.names;
+    return names == space.names_by_object.end() ? std::span<const MachName> {} : names->second.names.values();
 }
 
 bool MachNamespaceTable::install(TaskId task, MachName name, MachObject object,
@@ -188,15 +276,19 @@ bool MachNamespaceTable::install(TaskId task, MachName name, MachObject object,
     if (!valid_name(name) || object == null_name || type == 0)
         return false;
     auto& space = ensure_space(task);
-    if (auto* existing = space.entries.find(name)) {
+    const auto existing = space.entries.find(name);
+    if (existing) {
         if (existing->object != object)
             return false;
+        add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
+        if (type & ~existing->type)
+            space.note_topology_change();
+        else
+            ++space.value_generation;
         add_types(*existing, type, user_references, true);
-        add_indexed_rights(space.names_by_object.at(object), object, type);
         return true;
     }
-    space.entries.emplace(name, make_entry(object, type, user_references));
-    index_name(space, object, name);
+    index_name(space, name, make_entry(object, type, user_references));
     return true;
 }
 
@@ -214,8 +306,7 @@ std::optional<MachName> MachNamespaceTable::allocate(
         }
         candidate += name_index_stride;
     }
-    space.entries.emplace(candidate, make_entry(object, type, 1));
-    index_name(space, object, candidate);
+    index_name(space, candidate, make_entry(object, type, 1));
     if (candidate <= std::numeric_limits<MachName>::max() - name_index_stride) {
         space.next_name = candidate + name_index_stride;
     }
@@ -235,15 +326,19 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
     // Send-once rights always need distinct names, even for the same object.
     if ((type & type_mask(Right::SendOnce)) == 0) {
         if (const auto names = indexed_names(space, object);
-            names && !names->empty()) {
-            for (const auto name : *names) {
+            !names.empty()) {
+            for (const auto name : names) {
                 auto& entry = space.entries.at(name);
                 // ipc_right_reverse never coalesces an ordinary capability into
                 // a send-once alias. Its token must retain an independent name.
                 if ((entry.type & type_mask(Right::SendOnce)) != 0U)
                     continue;
+                add_indexed_rights(space.task, space.names_by_object.at(object), object, type);
+                if (type & ~entry.type)
+                    space.note_topology_change();
+                else
+                    ++space.value_generation;
                 add_types(entry, type, 1, true);
-                add_indexed_rights(space.names_by_object.at(object), object, type);
                 return name;
             }
         }
@@ -252,9 +347,13 @@ std::optional<MachName> MachNamespaceTable::copyout_at_name(
         space.entries.contains(preferred_name)) {
         return allocate(task, object, type);
     }
-    space.entries.emplace(preferred_name, make_entry(object, type, 1));
-    index_name(space, object, preferred_name);
+    index_name(space, preferred_name, make_entry(object, type, 1));
     return preferred_name;
+}
+
+std::uint64_t MachNamespaceTable::TaskLookup::generation() const noexcept
+{
+    return space_ ? space_->generation : 0;
 }
 
 const NameEntry* MachNamespaceTable::TaskLookup::lookup_ptr(
@@ -262,7 +361,7 @@ const NameEntry* MachNamespaceTable::TaskLookup::lookup_ptr(
 {
     if (!space_)
         return nullptr;
-    return static_cast<const Space*>(space_)->entries.find(name);
+    return space_->entries.find(name);
 }
 
 std::optional<MachName> MachNamespaceTable::TaskLookup::name_for(
@@ -270,9 +369,8 @@ std::optional<MachName> MachNamespaceTable::TaskLookup::name_for(
 {
     if (!space_)
         return std::nullopt;
-    const auto names = indexed_names(*static_cast<const Space*>(space_), object);
-    return names && !names->empty() ? std::optional { names->front() }
-                                    : std::nullopt;
+    const auto names = indexed_names(*space_, object);
+    return !names.empty() ? std::optional { names.front() } : std::nullopt;
 }
 
 MachNamespaceTable::TaskLookup MachNamespaceTable::task_lookup(
@@ -293,8 +391,17 @@ const NameEntry* MachNamespaceTable::lookup_ptr(
 std::optional<NameEntry> MachNamespaceTable::lookup(
     TaskId task, MachName name) const
 {
-    const auto* entry = lookup_ptr(task, name);
-    return entry ? std::optional { *entry } : std::nullopt;
+    const auto* space = find_space(task);
+    if (!space)
+        return std::nullopt;
+    auto& slot = space->lookup_cache[((name >> 8U) ^ name) & 63U];
+    if (slot.generation == space->value_generation && slot.name == name)
+        return slot.entry;
+    const auto entry = space->entries.find(name);
+    if (!entry)
+        return std::nullopt;
+    slot = { space->value_generation, name, *entry };
+    return slot.entry;
 }
 
 std::optional<MachObject> MachNamespaceTable::resolve(
@@ -311,8 +418,7 @@ std::optional<MachName> MachNamespaceTable::name_for(
     if (!space)
         return std::nullopt;
     const auto names = indexed_names(*space, object);
-    return names && !names->empty() ? std::optional { names->front() }
-                                    : std::nullopt;
+    return !names.empty() ? std::optional { names.front() } : std::nullopt;
 }
 
 std::optional<MachName> MachNamespaceTable::name_for(
@@ -321,15 +427,26 @@ std::optional<MachName> MachNamespaceTable::name_for(
     const auto* space = find_space(task);
     if (!space)
         return std::nullopt;
-    const auto names = indexed_names(*space, object);
-    if (names) {
-        for (const auto name : *names) {
-            const auto* entry = space->entries.find(name);
-            if (entry != nullptr && (entry->type & type_mask(right)) != 0U)
-                return name;
-        }
+    for (const auto name : indexed_names(*space, object)) {
+        const auto entry = space->entries.find(name);
+        if (entry &&
+            (entry->type & type_mask(right)) != 0U)
+            return name;
     }
     return std::nullopt;
+}
+
+std::optional<MachName> MachNamespaceTable::receive_name_for(TaskId task, MachObject object) const
+{
+    const auto* space = find_space(task);
+    if (!space)
+        return std::nullopt;
+    const auto it = space->names_by_object.find(object);
+    if (it == space->names_by_object.end() || !(it->second.rights & type_mask(Right::Receive)))
+        return std::nullopt;
+    if (!it->second.names.many)
+        return it->second.names.first;
+    return name_for(task, object, Right::Receive);
 }
 
 std::optional<MachTypeMask> MachNamespaceTable::type(
@@ -359,10 +476,10 @@ std::vector<NamedEntry> MachNamespaceTable::entries(TaskId task) const
     if (!space)
         return result;
     result.reserve(space->entries.size());
-    for (const auto& slot : space->entries.slots()) {
-        if (slot.name == null_name || slot.name == dead_name)
+    for (const auto& [name, entry] : space->entries.slots()) {
+        if (!valid_name(name))
             continue;
-        result.push_back(NamedEntry { task, slot.name, slot.entry });
+        result.push_back(NamedEntry { task, name, entry });
     }
     std::ranges::sort(result, {}, &NamedEntry::name);
     return result;
@@ -383,12 +500,12 @@ std::size_t MachNamespaceTable::right_reference_count(
 {
     const auto mask = type_mask(right);
     std::size_t count = 0;
-    for (const auto& [task, space] : spaces_) {
-        static_cast<void>(task);
-        const auto names = indexed_names(space, object);
-        if (!names)
-            continue;
-        for (const auto name : *names) {
+    const auto tasks = object_tasks_.find(object);
+    if (tasks == object_tasks_.end())
+        return 0;
+    for (const auto task : tasks->second.values()) {
+        const auto& space = *find_space(task);
+        for (const auto name : indexed_names(space, object)) {
             const auto& entry = space.entries.at(name);
             if ((entry.type & mask) != 0) {
                 count += entry.user_references[right_index(right)];
@@ -401,7 +518,7 @@ std::size_t MachNamespaceTable::right_reference_count(
 std::optional<std::uint32_t> MachNamespaceTable::user_references(
     TaskId task, MachName name, Right right) const
 {
-    const auto entry = lookup(task, name);
+    const auto* entry = lookup_ptr(task, name);
     if (!entry || (entry->type & type_mask(right)) == 0) {
         return std::nullopt;
     }
@@ -413,31 +530,48 @@ bool MachNamespaceTable::rename(
 {
     if (!valid_name(old_name) || !valid_name(new_name))
         return false;
-    auto* space = find_space(task);
-    if (!space || space->entries.contains(new_name)) {
+    const auto space = spaces_.find(task);
+    if (space == spaces_.end() || space->second.entries.contains(new_name)) {
         return false;
     }
-    const auto* old_entry = space->entries.find(old_name);
+    const auto old_entry = space->second.entries.find(old_name);
     if (!old_entry)
         return false;
-    auto entry = *old_entry;
-    const auto object = entry.object;
-    space->entries.erase(old_name);
-    space->entries.emplace(new_name, std::move(entry));
-    unindex_name(*space, object, old_name);
-    index_name(*space, object, new_name);
+    // Allocate before removing the old key. Renaming never changes the
+    // object, its task membership or its rights, so no other index grows.
+    auto& names = space->second.names_by_object.at(old_entry->object).names;
+    auto& entries = space->second.entries;
+    entries.emplace(new_name, *old_entry);
+    space->second.note_topology_change();
+    entries.erase(old_name); // emplace may have invalidated old_entry.
+    if (names.many) {
+        auto& aliases = *names.many;
+        auto pos = std::lower_bound(aliases.begin(), aliases.end(), old_name);
+        while (pos != aliases.begin() && pos[-1] > new_name) {
+            *pos = pos[-1];
+            --pos;
+        }
+        while (pos + 1 != aliases.end() && pos[1] < new_name) {
+            *pos = pos[1];
+            ++pos;
+        }
+        *pos = new_name;
+    } else {
+        names.first = new_name;
+    }
     return true;
 }
 
 bool MachNamespaceTable::modify_references(
     TaskId task, MachName name, Right right, std::int32_t delta)
 {
-    auto* space = find_space(task);
-    if (!space)
+    const auto space = spaces_.find(task);
+    if (space == spaces_.end())
         return false;
-    auto* entry = space->entries.find(name);
+    const auto entry = space->second.entries.find(name);
     const auto mask = type_mask(right);
-    if (!entry || (entry->type & mask) == 0) {
+    if (!entry ||
+        (entry->type & mask) == 0) {
         return false;
     }
     if (delta > 0 && right != Right::Send && right != Right::DeadName) {
@@ -451,6 +585,7 @@ bool MachNamespaceTable::modify_references(
         if (references > maximum || amount > maximum - references) {
             return false;
         }
+        ++space->second.value_generation;
         references += amount;
         return true;
     }
@@ -459,14 +594,16 @@ bool MachNamespaceTable::modify_references(
     if (magnitude > references)
         return false;
     references -= static_cast<std::uint32_t>(magnitude);
+    if (references != 0 && magnitude)
+        ++space->second.value_generation;
     if (references == 0) {
+        space->second.note_topology_change();
         entry->type &= ~mask;
-        const auto object = entry->object;
         if (entry->type == 0) {
-            unindex_name(*space, object, name);
-            space->entries.erase(name);
+            unindex_name(space->second, entry->object, name);
+            space->second.entries.erase(name);
         } else {
-            refresh_indexed_rights(*space, object);
+            refresh_indexed_rights(space->second, entry->object);
         }
     }
     return true;
@@ -475,15 +612,16 @@ bool MachNamespaceTable::modify_references(
 std::optional<NameEntry> MachNamespaceTable::destroy_name(
     TaskId task, MachName name)
 {
-    auto* space = find_space(task);
-    if (!space)
+    const auto space = spaces_.find(task);
+    if (space == spaces_.end())
         return std::nullopt;
-    const auto* entry = space->entries.find(name);
+    const auto entry = space->second.entries.find(name);
     if (!entry)
         return std::nullopt;
+    space->second.note_topology_change();
     auto removed = *entry;
-    unindex_name(*space, removed.object, name);
-    space->entries.erase(name);
+    unindex_name(space->second, removed.object, name);
+    space->second.entries.erase(name);
     return removed;
 }
 
@@ -493,11 +631,15 @@ std::vector<NamedEntry> MachNamespaceTable::mark_object_dead(MachObject object)
     const auto send_index = right_index(Right::Send);
     const auto send_once_index = right_index(Right::SendOnce);
     const auto dead_index = right_index(Right::DeadName);
-    for (auto& [task, space] : spaces_) {
+    const auto senders = send_or_send_once_spaces_.extract(object);
+    if (!senders)
+        return affected;
+    for (const auto task : senders.mapped()) {
+        auto& space = spaces_.at(task);
         const auto names = indexed_names(space, object);
-        if (!names)
+        if (names.empty())
             continue;
-        for (const auto name : *names) {
+        for (const auto name : names) {
             auto& entry = space.entries.at(name);
             if ((entry.type & (type_mask(Right::Send) |
                                   type_mask(Right::SendOnce))) == 0) {
@@ -510,6 +652,7 @@ std::vector<NamedEntry> MachNamespaceTable::mark_object_dead(MachObject object)
             const auto references =
                 static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
                     combined, 1, std::numeric_limits<std::uint32_t>::max()));
+            space.note_topology_change();
             entry.type &=
                 ~(type_mask(Right::Send) | type_mask(Right::SendOnce));
             entry.type |= type_mask(Right::DeadName);
@@ -535,13 +678,15 @@ std::vector<NamedEntry> MachNamespaceTable::mark_object_dead(MachObject object)
 bool MachNamespaceTable::remove_type(
     TaskId task, MachName name, MachTypeMask type)
 {
-    auto* space = find_space(task);
-    if (!space)
+    const auto space = spaces_.find(task);
+    if (space == spaces_.end())
         return false;
-    auto* entry = space->entries.find(name);
-    if (!entry || (entry->type & type) == 0) {
+    const auto entry = space->second.entries.find(name);
+    if (!entry ||
+        (entry->type & type) == 0) {
         return false;
     }
+    space->second.note_topology_change();
     entry->type &= ~type;
     for (std::size_t index = 0; index < right_count; ++index) {
         const auto right = static_cast<Right>(index);
@@ -549,22 +694,21 @@ bool MachNamespaceTable::remove_type(
             entry->user_references[index] = 0;
         }
     }
-    const auto object = entry->object;
     if (entry->type == 0) {
-        unindex_name(*space, object, name);
-        space->entries.erase(name);
+        unindex_name(space->second, entry->object, name);
+        space->second.entries.erase(name);
     } else {
-        refresh_indexed_rights(*space, object);
+        refresh_indexed_rights(space->second, entry->object);
     }
     return true;
 }
 
 bool MachNamespaceTable::deallocate(TaskId task, MachName name)
 {
-    auto* space = find_space(task);
-    if (!space)
+    const auto space = spaces_.find(task);
+    if (space == spaces_.end())
         return false;
-    auto* entry = space->entries.find(name);
+    const auto entry = space->second.entries.find(name);
     if (!entry)
         return false;
     constexpr auto releasable = type_mask(Right::Send) |
@@ -579,17 +723,18 @@ bool MachNamespaceTable::deallocate(TaskId task, MachName name)
                                                         : Right::DeadName;
     auto& references = entry->user_references[right_index(released)];
     if (references > 1) {
+        ++space->second.value_generation;
         --references;
         return true;
     }
     references = 0;
+    space->second.note_topology_change();
     entry->type &= ~type_mask(released);
-    const auto object = entry->object;
     if (entry->type == 0) {
-        unindex_name(*space, object, name);
-        space->entries.erase(name);
+        unindex_name(space->second, entry->object, name);
+        space->second.entries.erase(name);
     } else {
-        refresh_indexed_rights(*space, object);
+        refresh_indexed_rights(space->second, entry->object);
     }
     return true;
 }

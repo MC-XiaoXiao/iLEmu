@@ -27,6 +27,14 @@ public:
         open_ = false;
         schedule(0);
     }
+    void set_open(bool open, std::uint64_t now)
+    {
+        std::lock_guard lock { mutex_ };
+        if (open_ != open) {
+            open_ = open;
+            schedule(now);
+        }
+    }
     void set_continuous(bool enabled, std::uint64_t now)
     {
         std::lock_guard lock { mutex_ };

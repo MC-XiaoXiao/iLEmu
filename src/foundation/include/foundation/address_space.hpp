@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -108,10 +109,14 @@ public:
     // The firmware, checked reads and the software CPU keep the original STR.
     void set_native_release_store(std::uint32_t entry,
         const FirmwareRoutine& routine, std::uint32_t offset);
-    // A task with a potentially writable alias takes a serial native lease.
-    [[nodiscard]] bool native_has_writable_aliases() const noexcept
+    std::size_t trim_idle_native_memory();
+    [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept { return native_shared_read_mask_.load(); }
+    [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept { return native_shared_write_mask_.load(); }
+    [[nodiscard]] bool native_has_writable_aliases() const noexcept { return native_shared_write_mask() != 0; }
+    [[nodiscard]] bool native_shared_conflicts_with(const AddressSpace& other) const noexcept
     {
-        return native_has_writable_aliases_.load(std::memory_order_acquire);
+        return (native_shared_write_mask() & (other.native_shared_read_mask() | other.native_shared_write_mask())) ||
+            (other.native_shared_write_mask() & native_shared_read_mask());
     }
 
     // Bind before execution. The task owns history across address-space
@@ -148,7 +153,7 @@ public:
     // can execute independently; shared writable backings use checked access.
     class ExclusiveAccess {
     public:
-        explicit ExclusiveAccess(AddressSpace& memory);
+        explicit ExclusiveAccess(AddressSpace& memory, bool carrier = false);
         ~ExclusiveAccess();
         ExclusiveAccess(const ExclusiveAccess&) = delete;
         ExclusiveAccess& operator=(const ExclusiveAccess&) = delete;
@@ -300,6 +305,11 @@ public:
     bool map_anonymous(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, AnonymousMappingMode mode,
         VmMappingAttributes attributes = {});
+    // Replace only pristine, full RX pages from the specified file slice.
+    bool install_immutable_patched_pages(std::uint32_t base,
+        const ImmutableFileView& source, std::uint64_t offset,
+        const std::shared_ptr<GuestFileBacking>& atlas, std::uint32_t page_index,
+        std::uint32_t count);
     bool unmap(std::uint32_t address, std::uint32_t size);
     enum class FileSyncResult { Success, Unmapped, IoError };
     // Writes shared file pages through their retained backing descriptors.
@@ -317,7 +327,7 @@ public:
     class RetiredMappings;
     // Flush shared data and revoke live pointers/leases before detaching VM
     // ownership. The returned object only releases already-retired storage.
-    enum class Retirement { Clear, Exec };
+    enum class Retirement { Clear, Exec, Exit };
     [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings(
         Retirement reason = Retirement::Clear);
     struct ProtectResult {
@@ -381,9 +391,13 @@ public:
         const CopyInOperation& preceding_store);
     [[nodiscard]] bool copy_out(
         std::uint32_t address, std::span<std::byte> data) const;
-    // Only a positive answer certifies a match. Missing and nonresident
-    // pages stay on the caller's ordinary checked read path.
+    // Missing and nonresident pages stay on the caller's ordinary checked read path.
+    [[nodiscard]] std::optional<std::string> read_resident_c_string(
+        std::uint32_t address, std::size_t max_bytes = 4096) const;
+    [[nodiscard]] std::optional<std::uint32_t> read_resident_u32(std::uint32_t address) const;
     [[nodiscard]] bool matches_resident_bytes(
+        std::uint32_t address, std::span<const std::byte> expected) const;
+    [[nodiscard]] bool matches_private_resident_bytes(
         std::uint32_t address, std::span<const std::byte> expected) const;
     // Installs page-aligned immutable file backing. A guest write automatically
     // detaches that page, providing MAP_PRIVATE/shared-region COW semantics.
@@ -499,6 +513,8 @@ public:
     bool write64(std::uint32_t address, std::uint64_t value,
         const ExecutionMemoryContext* context = nullptr);
 
+    // Fast kernel entries must defer before any synchronous file page-in.
+    [[nodiscard]] bool needs_file_fault(std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool accessible(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
     // Returns true only for executable, non-writable file-backed pages whose
@@ -622,6 +638,8 @@ public:
     [[nodiscard]] std::size_t mapped_page_count() const;
     // Demand-zero mappings do not become resident until their first write.
     [[nodiscard]] std::size_t resident_page_count() const;
+    // For synchronous kernel entries under the task's execution lease.
+    [[nodiscard]] bool private_anonymous_range(std::uint32_t address, std::uint32_t size) const;
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };
@@ -644,12 +662,17 @@ public:
 private:
     friend class ExecutionMemory;
     class NativeLease;
+    static void retire_native_session(std::unique_ptr<execution::NativeMemorySession> session);
+    void reclaim_canonical_storage(std::size_t min_run);
+    void with_native_memory(std::optional<MemoryFault>&, void*, execution::NativeMemory::LeaseCallback);
     [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
     acquire_native_memory(std::optional<MemoryFault>& fault);
     [[nodiscard]] std::unique_ptr<execution::NativeSoftwareAssistLease>
     acquire_native_software_assist();
     bool copy_in_batch_locked(std::span<const CopyInOperation> operations,
         bool guest_write);
+    [[nodiscard]] bool matches_resident_bytes_impl(std::uint32_t address,
+        std::span<const std::byte> expected, bool require_private) const;
     void copy_resident_bytes_locked(
         std::uint32_t address, std::span<std::byte> data) const;
     struct ParallelView {
@@ -680,14 +703,28 @@ private:
         // Writable file-backed MAP_SHARED mappings use coarse release-time
         // writeback so ordinary guest stores retain the direct JIT path.
         bool file_writeback { };
-        // Avoid an atomic shared_ptr use-count read on every guest store. This
-        // is set only when fork/file/private-object sharing can require a
-        // detach.
+        // Only fork, file and private-object sharing can require a detach.
         mutable bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
         // Imported COW views can observe writes through an existing shared
         // mapping until the first private store detaches their backing.
         bool copy_may_observe_shared { };
+
+        bool writable_alias() const noexcept
+        {
+            return shared_writable || copy_may_observe_shared;
+        }
+
+        [[nodiscard]] bool externally_mutable_backing() const noexcept
+        {
+            return writable_alias() || (backing && backing->reflects_file_writes());
+        }
+
+        [[nodiscard]] bool needs_private_copy() const noexcept
+        {
+            return file_cached || (copy_on_write_possible && !shared_writable &&
+                (copy_may_observe_shared || backing->copy_on_write_shared()));
+        }
     };
     struct FileMapping {
         std::uint64_t end { };
@@ -719,14 +756,38 @@ private:
         std::uint32_t read_flag {};
         std::vector<std::uint32_t> read_pages {};
     };
-    static constexpr std::size_t page_lookup_chunk_size = 1024;
+    // Sparse tasks often touch only a few pages in a 4 MiB region.
+    // Keep O(1) lookup but allocate the pointer table in 1 MiB regions.
+    static constexpr std::size_t page_lookup_chunk_size = 256;
     static constexpr std::size_t page_lookup_chunk_count =
         page_count / page_lookup_chunk_size;
     static constexpr std::size_t page_permission_chunk_size = 4096;
     static constexpr std::size_t page_permission_chunk_count =
         page_count / page_permission_chunk_size;
     using PageMap = std::map<std::uint32_t, Page>;
-    using PageLookupChunk = std::array<Page*, page_lookup_chunk_size>;
+    struct SharedPageMap {
+        PageMap pages;
+        // Stickily published. A relaxed reference count cannot establish
+        // that a departing peer has finished reading the map.
+        std::atomic<bool> shared { false };
+    };
+    struct PageLookupChunk {
+        // Walk sparse chunks in guest-address order without chasing tree
+        // nodes or examining every empty slot during fork.
+        static_assert(page_lookup_chunk_size % 64 == 0);
+        std::array<std::uint64_t, page_lookup_chunk_size / 64> occupied {};
+        std::array<Page*, page_lookup_chunk_size> pages {};
+
+        void set(std::size_t offset, Page* page) noexcept
+        {
+            pages[offset] = page;
+            const auto mask = std::uint64_t { 1 } << (offset % 64);
+            if (page)
+                occupied[offset / 64] |= mask;
+            else
+                occupied[offset / 64] &= ~mask;
+        }
+    };
     using PagePermissionChunk =
         std::array<std::uint8_t, page_permission_chunk_size>;
     using ReadLock = std::unique_lock<GuestMemoryGate>;
@@ -748,6 +809,10 @@ private:
     template <typename T>
     [[nodiscard]] std::optional<T> exchange_integer(
         std::uint32_t address, T value, const ExecutionMemoryContext* context);
+
+    template <typename T>
+    [[nodiscard]] std::optional<T> exchange_split_integer_locked(std::uint32_t address,
+        const T* expected, T value, const ExecutionMemoryContext* context);
 
     [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
@@ -795,6 +860,7 @@ private:
     bool fault_file_page_locked(std::uint32_t address, Page& page,
         const FileMapping& mapping, std::uint64_t file_offset,
         std::uint32_t byte_count);
+    [[nodiscard]] PageLookupChunk& writable_lookup_chunk_locked(std::size_t index);
     void cache_page_locked(std::uint32_t address, Page& page);
     void uncache_page_locked(std::uint32_t address);
     void ensure_unique_page_map_locked();
@@ -815,8 +881,9 @@ private:
     [[nodiscard]] static std::byte read_byte_locked(
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
-        Page& page, bool* jit_eligibility_changed = nullptr,
-        bool guest_write = false, const ExecutionMemoryContext* context = nullptr);
+        std::uint32_t address, Page& page, bool* jit_eligibility_changed = nullptr,
+        bool guest_write = false, const ExecutionMemoryContext* context = nullptr,
+        bool backing_locked = false);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
@@ -869,7 +936,7 @@ private:
     VmMap translation_profile_map_;
     // Guarded by the memory gate; count mapped backings, including aliases.
     // COW replacement does not change residency. Never update per load/store.
-    ResidentPageStatistics resident_pages_;
+    std::atomic<std::size_t> mapped_page_count_ {}, resident_current_ {}, resident_maximum_ {};
     void record_resident_page_locked();
     [[nodiscard]] static TaskVmEvents* access_actor(const ExecutionMemoryContext* context) noexcept
     {
@@ -889,15 +956,21 @@ private:
     void set_vm_translation_locked(std::size_t index, std::uint8_t permissions);
     void trim_vm_translations_locked(std::uint32_t address, std::uint64_t end,
         std::uint8_t permissions);
-    std::shared_ptr<PageMap> pages_ { std::make_shared<PageMap>() };
+    std::shared_ptr<SharedPageMap> pages_ { std::make_shared<SharedPageMap>() };
     // File-backed vm_map entries remain range metadata until a guest access
     // faults an individual page into pages_. This mirrors XNU's vnode pager and
     // avoids constructing thousands of page objects during mmap.
+    struct AtlasPageOverride {
+        std::shared_ptr<const ImmutableFileView> view;
+        std::uint32_t page_index;
+    };
+    std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
     std::map<std::uint32_t, FileMapping> file_mappings_;
     // Sparse two-level lookup for resident pages. Tree ownership preserves
     // efficient range unmap while CPU callbacks avoid a tree search.
-    std::array<std::unique_ptr<PageLookupChunk>, page_lookup_chunk_count>
+    std::array<std::shared_ptr<PageLookupChunk>, page_lookup_chunk_count>
         page_lookup_ { };
+    std::bitset<page_lookup_chunk_count> shared_lookup_chunks_;
     // The interval map remains the source of truth for VM operations. A sparse
     // chunked byte index keeps callback permission checks O(1) while fork
     // clones share untouched chunks and detach only metadata ranges they
@@ -905,6 +978,9 @@ private:
     std::array<std::shared_ptr<PagePermissionChunk>,
         page_permission_chunk_count>
         page_permissions_ { };
+    // A fork or a uniform mapping publishes an immutable chunk. The first
+    // partial edit detaches even if the other VM has since dropped its copy.
+    std::bitset<page_permission_chunk_count> shared_permission_chunks_;
     std::unique_ptr<JitPageTableStorage> jit_instruction_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_read_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_write_page_table_;
@@ -981,7 +1057,18 @@ private:
     std::optional<NativeReleaseStore> native_release_store_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
-    std::atomic<bool> native_has_writable_aliases_ { };
+    bool writable_page_locked(std::uint32_t address) const;
+    void split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all);
+    void update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable);
+    static unsigned shared_bucket(const GuestFileBacking* file) noexcept;
+    static unsigned shared_bucket(const Page& page) noexcept;
+    void adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept;
+    std::array<std::uint32_t, 64> native_shared_read_counts_ {}, native_shared_write_counts_ {};
+    std::atomic<std::uint64_t> native_shared_read_mask_ {}, native_shared_write_mask_ {};
+    std::size_t native_active_lanes_ {};
+    std::uint64_t active_reads_ {}, active_writes_ {};
+    // Foreign canonical slots need not belong to a local arena or session.
+    bool imported_native_slots_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>,
         execution::native_canonical_arena_count> native_canonical_arenas_;

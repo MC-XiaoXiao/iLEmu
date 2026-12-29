@@ -4,8 +4,10 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace ilemu {
@@ -48,6 +50,9 @@ inline constexpr SystemGestures classic_centered_tablet_system_gestures {
 
 struct DeviceInputProfile {
     SystemGestures system_gestures { classic_compact_system_gestures };
+    // Board GPIO function published as CFData on IODeviceTree:/buttons.
+    using RingerSwitchFunction = std::array<std::uint8_t, 16>;
+    std::optional<RingerSwitchFunction> ringer_switch_function { };
 };
 
 } // namespace ilemu

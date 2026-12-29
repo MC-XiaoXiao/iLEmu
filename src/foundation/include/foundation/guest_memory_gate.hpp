@@ -77,6 +77,27 @@ public:
         bool enabled_ { true };
     };
 
+    // A returning carrier must be able to accept its dirty journal before
+    // a destructive transaction obtains the gate. Wait outside mutex_.
+    void lock_carrier(bool returning)
+    {
+        for (;;) {
+            mutex_.lock();
+            std::unique_lock lock(leases_mutex_);
+            if (returning || !native_waiters_) {
+                transaction_lease_ = nullptr;
+                transaction_active_ = true;
+                for (auto* reader = leases_; reader; reader = reader->next_)
+                    reader->blocked_ = true;
+                lock.unlock();
+                quiesce([](const void* resource, const void*) noexcept { return resource != nullptr; });
+                return;
+            }
+            mutex_.unlock();
+            leases_changed_.wait(lock, [&] { return !native_waiters_; });
+        }
+    }
+
     // Acquire metadata without touching native data or revoking any pointer.
     // The caller must classify the operation, then quiesce before data access
     // or mutation. Until then, existing native users run but cannot re-enter.
@@ -84,12 +105,34 @@ public:
     // registered later starts blocked until this transaction unlocks.
     bool lock_metadata() { return lock_metadata(current_lease()); }
 
-    bool lock_metadata(Lease* lease)
+    bool lock_metadata(Lease* lease, Conflict allow_native = nullptr,
+        const void* operation = nullptr)
     {
         if (lease)
             lease->suspend();
         try {
-            mutex_.lock();
+            for (;;) {
+                mutex_.lock();
+                std::unique_lock lock(leases_mutex_);
+                bool running = false;
+                for (auto* reader = leases_; reader; reader = reader->next_)
+                    if (!reader->resource_ && !(allow_native && allow_native(nullptr, operation))) {
+                        running = true;
+                        reader->interrupt_(reader->context_);
+                    }
+                if (!running)
+                    break;
+                ++native_waiters_;
+                mutex_.unlock();
+                leases_changed_.wait(lock, [&] {
+                    for (auto* reader = leases_; reader; reader = reader->next_)
+                        if (!reader->resource_)
+                            return false;
+                    return true;
+                });
+                --native_waiters_;
+                leases_changed_.notify_all();
+            }
         } catch (...) {
             if (lease)
                 lease->resume();
@@ -180,6 +223,7 @@ private:
     std::mutex leases_mutex_;
     std::condition_variable leases_changed_;
     Lease* leases_ { };
+    unsigned native_waiters_ {};
     bool transaction_active_ { };
 };
 

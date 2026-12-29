@@ -470,7 +470,8 @@ void VirtualUdpNetwork::enqueue_locked(VirtualUdpSocket& socket,
 }
 
 std::optional<VirtualUdpDatagram> VirtualUdpNetwork::receive(
-    VirtualUdpSocket& socket, std::size_t capacity, SocketReceiveTarget* target)
+    VirtualUdpSocket& socket, std::size_t capacity, SocketReceiveTarget* target,
+    bool peek)
 {
     std::lock_guard lock { mutex_ };
     if (socket.incoming_.empty())
@@ -480,13 +481,16 @@ std::optional<VirtualUdpDatagram> VirtualUdpNetwork::receive(
                       std::min(capacity, front.bytes.size())))) {
         // Native soreceive has already consumed address/control mbufs.
         // Only the failed payload remains queued for the next receive.
-        front.source_address.clear();
-        front.destination_address.clear();
-        front.metadata_consumed = true;
+        if (!peek) {
+            front.source_address.clear();
+            front.destination_address.clear();
+            front.metadata_consumed = true;
+        }
         return std::nullopt;
     }
-    auto datagram = std::move(socket.incoming_.front());
-    socket.incoming_.pop_front();
+    auto datagram = peek ? front : std::move(front);
+    if (!peek)
+        socket.incoming_.pop_front();
     if (datagram.bytes.size() > capacity)
         datagram.bytes.resize(capacity);
     return datagram;
@@ -619,10 +623,10 @@ VirtualUdpStatus VirtualUdpSocket::send(std::span<const std::byte> bytes)
 }
 
 std::optional<VirtualUdpDatagram> VirtualUdpSocket::receive(
-    std::size_t capacity, SocketReceiveTarget* target)
+    std::size_t capacity, SocketReceiveTarget* target, bool peek)
 {
     const auto network = network_.lock();
-    return network ? network->receive(*this, capacity, target) : std::nullopt;
+    return network ? network->receive(*this, capacity, target, peek) : std::nullopt;
 }
 
 std::vector<std::byte> VirtualUdpSocket::local_address() const

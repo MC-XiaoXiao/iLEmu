@@ -56,6 +56,7 @@ void bind_bsd_entries(Table& table, DarwinVersion version)
     add(492, "microstackshot", Handler::BsdProcess);
     add(515, "ulock_wait", Handler::BsdUlock);
     add(516, "ulock_wake", Handler::BsdUlock);
+    add(222, "getdirentriesattr", Handler::BsdDirectoryAttributes);
     add(461, "getattrlistbulk", Handler::BsdDirectoryAttributes,
         Contract::LaterEpoch, (version >= DarwinGeneration::Ios7));
     add(463, "openat", Handler::BsdFilesystem, Contract::LaterEpoch,
@@ -358,7 +359,7 @@ void bind_bsd_entries(Table& table, DarwinVersion version)
     add(darwin::syscall::aio_read, "aio_read", Handler::BsdAio);
     add(darwin::syscall::aio_write, "aio_write", Handler::BsdAio);
     add(darwin::syscall::ptrace, "ptrace", Handler::BsdDebug);
-    add(180, "kdebug_trace", Handler::BsdDebug);
+    add(darwin::syscall::kdebug_trace, "kdebug_trace", Handler::BsdDebug);
     add(27, "recvmsg", Handler::BsdSocket);
     add(28, "sendmsg", Handler::BsdSocket);
     add(darwin::syscall::receive_from, "receive_from", Handler::BsdSocket);

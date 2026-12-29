@@ -1,12 +1,17 @@
 package com.xxiao.ilemu
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -20,6 +25,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -37,12 +43,22 @@ import com.xxiao.ilemu.containers.ContainerTasks
 import com.xxiao.ilemu.ui.DeviceChassis
 import com.xxiao.ilemu.ui.PhoneFrame
 import com.xxiao.ilemu.ui.ScreenUi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLSurface
 import java.io.File
+import java.net.Inet4Address
 
 /** SDL remains the display/input host; Android chrome only sends public control commands. */
 class EmulatorActivity : SDLActivity() {
+    private companion object {
+        const val PICK_IPA = 101
+    }
+
     private var hostCamera: HostCamera? = null
     private var hostSensors: HostSensors? = null
     private var frame: PhoneFrame? = null
@@ -52,6 +68,9 @@ class EmulatorActivity : SDLActivity() {
     private var stopDialog: AlertDialog? = null
     private var logDialog: AlertDialog? = null
     private var sheetDialog: BottomSheetDialog? = null
+    private var installDialog: AlertDialog? = null
+    private var pickingIpa = false
+    private val installScope = CoroutineScope(Dispatchers.Main.immediate)
     private var modeMenuItem: MenuItem? = null
     private var borderlessBar: LinearLayout? = null
     private var borderlessRingerBtn: MaterialButton? = null
@@ -59,6 +78,7 @@ class EmulatorActivity : SDLActivity() {
     private val heldVolumeKeys = mutableSetOf<String>()
     private var edgeToEdgeConfigured = false
     private val containerId get() = intent.getStringExtra("containerId")
+    private val booting get() = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
     private val density get() = resources.displayMetrics.density
     private val stageColor = 0xff12151a.toInt()
     private val barColor = 0xff1a1e25.toInt()
@@ -75,10 +95,27 @@ class EmulatorActivity : SDLActivity() {
             nativeSetenv("ILEMU_NATIVE_A32_RUNNER", SessionExecutor.nativeRunner(this).path)
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
+        if (arguments.firstOrNull() == "boot") {
+            val network = arguments.indexOf("--network")
+            val resolver = if (network >= 0 && network + 1 < hostEnd && arguments[network + 1] == "host") {
+                val connectivity = getSystemService(ConnectivityManager::class.java)
+                connectivity?.activeNetwork?.let { connectivity.getLinkProperties(it) }
+                    ?.dnsServers?.firstOrNull { it is Inet4Address }?.hostAddress
+            } else null
+            nativeSetenv("ILEMU_ANDROID_DNS_IPV4", resolver.orEmpty())
+        }
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
         // SDLMain obtains the arguments immediately before entering nativeRunMain.
         NativeBridge.executionChanged(containerId, running = true)
-        return arguments.take(hostEnd).toTypedArray() + arrayOf("--output", log.path) + arguments.drop(hostEnd).toTypedArray()
+        val options = arguments.take(hostEnd).toMutableList()
+        if (arguments.firstOrNull() == "boot") {
+            // Apply the same policy to container launches and debug intents.
+            options.removeAll { it == "--microphone" }
+            if (AppSettings(this).useHostMicrophone &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                options.add("--microphone")
+        }
+        return options.toTypedArray() + arrayOf("--output", log.path) + arguments.drop(hostEnd).toTypedArray()
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -101,18 +138,6 @@ class EmulatorActivity : SDLActivity() {
         edgeToEdgeConfigured = true
         applyEdgeToEdge()
         val settings = AppSettings(this)
-        val booting = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
-        if (booting && settings.useHostCamera) {
-            hostCamera = HostCamera(this).also { it.start() }
-        }
-        if (booting) hostSensors = HostSensors(this) {
-            // Replace SDLSurface's accelerometer-driven orientation polling.
-            val orientation = SDLActivity.getCurrentOrientation()
-            if (orientation != mCurrentOrientation) {
-                mCurrentOrientation = orientation
-                SDLActivity.onNativeOrientationChanged(orientation)
-            }
-        }.also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         val keepAwake = settings.keepAwake
@@ -132,13 +157,13 @@ class EmulatorActivity : SDLActivity() {
         }
         screenshots = SessionScreenshots(this, ::sendCommand)
         val toolbar = MaterialToolbar(this).apply {
-            title = intent.getStringExtra("title") ?: "iLEmu"
+            title = intent.getStringExtra("title") ?: getString(R.string.app_name)
             subtitle = intent.getStringExtra("subtitle")?.takeIf { it.isNotEmpty() }
             setTitleTextColor(chromeTitleColor)
             setSubtitleTextColor(chromeMutedColor)
             setNavigationIcon(R.drawable.ic_close)
             setNavigationIconTint(chromeMutedColor)
-            navigationContentDescription = "关闭模拟器"
+            navigationContentDescription = getString(R.string.emulator_close)
             setNavigationOnClickListener { confirmStop() }
 
             fun addAction(icon: Int, label: String, action: () -> Unit): MenuItem =
@@ -154,19 +179,19 @@ class EmulatorActivity : SDLActivity() {
 
             modeMenuItem = addAction(
                 if (settings.emulatorBorderless) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen,
-                if (settings.emulatorBorderless) "恢复经典机身" else "无边框铺满",
+                getString(if (settings.emulatorBorderless) R.string.emulator_mode_classic else R.string.emulator_mode_borderless),
                 ::toggleDisplayMode
             )
-            addAction(R.drawable.ic_camera, "截图") {
+            addAction(R.drawable.ic_camera, getString(R.string.emulator_screenshot)) {
                 screenshots?.capture { result ->
                     if (!isFinishing && !isDestroyed) Toast.makeText(
                         this@EmulatorActivity,
-                        result.getOrElse { "截图失败：${it.message}" },
+                        result.getOrElse { getString(R.string.emulator_screenshot_failed, it.message) },
                         Toast.LENGTH_LONG
                     ).show()
                 }
             }
-            addAction(R.drawable.ic_more, "更多操作", ::showMenu)
+            addAction(R.drawable.ic_more, getString(R.string.emulator_more_actions), ::showMenu)
         }
         root.addView(toolbar, LinearLayout.LayoutParams(-1, resources.getDimensionPixelSize(com.google.android.material.R.dimen.m3_appbar_size_compact)))
 
@@ -222,7 +247,7 @@ class EmulatorActivity : SDLActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     if (!view.isEnabled) return@setOnTouchListener false
                     if (!controls.command("button $key down")) {
-                        Toast.makeText(this, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
                         return@setOnTouchListener true
                     }
                     down = true
@@ -288,32 +313,33 @@ class EmulatorActivity : SDLActivity() {
 
         val leftViews = mutableListOf<View>()
         if (deviceChassis.volumeDown != null) {
-            leftViews += createBarButton(R.drawable.ic_volume_down, "音量减小").also {
+            leftViews += createBarButton(R.drawable.ic_volume_down, getString(R.string.hardware_key_volume_down)).also {
                 bindHoldKey(it, "volume-down", borderlessKeyReleasers)
             }
         }
         if (deviceChassis.volumeUp != null) {
-            leftViews += createBarButton(R.drawable.ic_volume_up, "音量增加").also {
+            leftViews += createBarButton(R.drawable.ic_volume_up, getString(R.string.hardware_key_volume_up)).also {
                 bindHoldKey(it, "volume-up", borderlessKeyReleasers)
             }
         }
 
-        val homeBtn = createBarButton(R.drawable.ic_home, "Home 键", prominent = true).also {
+        val homeBtn = createBarButton(R.drawable.ic_home, getString(R.string.hardware_key_home), prominent = true).also {
             bindHoldKey(it, "home", borderlessKeyReleasers)
         }
 
         val rightViews = mutableListOf<View>()
         if (deviceChassis.ringer != null) {
-            borderlessRingerBtn = createBarButton(R.drawable.ic_ring, "静音开关").apply {
-                tooltipText = "静音开关"
+            val ringerLabel = getString(R.string.hardware_key_ringer_switch)
+            borderlessRingerBtn = createBarButton(R.drawable.ic_ring, ringerLabel).apply {
+                tooltipText = ringerLabel
                 setOnClickListener {
                     if (AppSettings(this@EmulatorActivity).haptics)
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    if (!controls.toggleRinger()) Toast.makeText(this@EmulatorActivity, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+                    if (!controls.toggleRinger()) Toast.makeText(this@EmulatorActivity, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
                 }
             }.also { rightViews += it }
         }
-        rightViews += createBarButton(R.drawable.ic_lock, "电源 / 锁屏键").also {
+        rightViews += createBarButton(R.drawable.ic_lock, getString(R.string.hardware_key_power)).also {
             bindHoldKey(it, "lock", borderlessKeyReleasers)
         }
 
@@ -336,19 +362,19 @@ class EmulatorActivity : SDLActivity() {
 
     private fun updateRingerButtons(silent: Boolean) {
         val icon = if (silent) R.drawable.ic_mute else R.drawable.ic_ring
-        val label = if (silent) "静音" else "响铃"
+        val label = getString(if (silent) R.string.audio_mute else R.string.audio_ring)
         val tint = ContextCompat.getColor(this, if (silent) R.color.ringer_silent else R.color.ringer_ring)
         borderlessRingerBtn?.apply {
             setIconResource(icon)
             iconTint = ColorStateList.valueOf(tint)
-            contentDescription = "静音开关，$label"
+            contentDescription = getString(R.string.hardware_key_ringer_switch_state, label)
             tooltipText = label
         }
     }
 
     private fun sendKeyPress(key: String) {
         if (!controls.command(key)) {
-            Toast.makeText(this, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -361,7 +387,7 @@ class EmulatorActivity : SDLActivity() {
         borderlessBar?.visibility = if (next) View.VISIBLE else View.GONE
         modeMenuItem?.apply {
             val iconRes = if (next) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen
-            val label = if (next) "恢复经典机身" else "无边框铺满"
+            val label = getString(if (next) R.string.emulator_mode_classic else R.string.emulator_mode_borderless)
             icon = ContextCompat.getDrawable(this@EmulatorActivity, iconRes)?.mutate()?.apply {
                 setTint(chromeMutedColor)
             }
@@ -391,12 +417,16 @@ class EmulatorActivity : SDLActivity() {
             bottomMargin = dp(8)
         })
 
-        ui.settingsRow(container, "查看运行日志").root.setOnClickListener {
+        if (booting) ui.settingsRow(container, getString(R.string.emulator_install_ipa)).root.setOnClickListener {
+            sheet.dismiss()
+            pickIpa()
+        }
+        ui.settingsRow(container, getString(R.string.emulator_view_logs)).root.setOnClickListener {
             sheet.dismiss()
             showLog()
         }
 
-        val stopRow = ui.settingsRow(container, "关闭模拟器")
+        val stopRow = ui.settingsRow(container, getString(R.string.emulator_close))
         val errorColor = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
         stopRow.settingTitle.setTextColor(errorColor)
         stopRow.root.setOnClickListener {
@@ -408,6 +438,66 @@ class EmulatorActivity : SDLActivity() {
         sheet.setOnDismissListener { sheetDialog = null }
         sheetDialog = sheet
         sheet.show()
+    }
+
+    @Suppress("DEPRECATION") // SDLActivity extends the platform Activity.
+    private fun pickIpa() {
+        if (pickingIpa || installDialog != null) return
+        if (!NativeBridge.isRunning()) {
+            Toast.makeText(this, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Providers disagree on the MIME type of .ipa (ZIP, octet-stream or unknown).
+            type = "*/*"
+        }
+        pickingIpa = true
+        try {
+            startActivityForResult(picker, PICK_IPA)
+        } catch (_: ActivityNotFoundException) {
+            pickingIpa = false
+            Toast.makeText(this, R.string.ipa_picker_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("SDLActivity uses the platform activity result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_IPA || !pickingIpa) return
+        pickingIpa = false
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK || isFinishing || isDestroyed || !NativeBridge.isRunning()) return
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            setPadding(dp(24), dp(12), dp(24), dp(16))
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.ipa_installing)
+            .setView(progress)
+            .setCancelable(false)
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        installDialog = dialog
+        val job = installScope.launch {
+            try {
+                val message = IpaInstaller.install(applicationContext, uri) {
+                    // Only extraction is cancellable. Publishing must finish or roll back.
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                    dialog.setTitle(R.string.ipa_registering)
+                }
+                Toast.makeText(this@EmulatorActivity, message, Toast.LENGTH_LONG).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Toast.makeText(this@EmulatorActivity,
+                    getString(R.string.ipa_install_failed, error.message), Toast.LENGTH_LONG).show()
+            } finally {
+                dialog.dismiss()
+                installDialog = null
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { job.cancel() }
     }
 
     private fun showLog() {
@@ -436,11 +526,11 @@ class EmulatorActivity : SDLActivity() {
         controller.setAutoRefresh(true)
 
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("运行日志")
+            .setTitle(R.string.logs_title)
             .setView(scroll)
-            .setPositiveButton("关闭", null)
-            .setNegativeButton("到底部", null)
-            .setNeutralButton("刷新", null)
+            .setPositiveButton(R.string.action_close, null)
+            .setNegativeButton(R.string.logs_scroll_to_bottom, null)
+            .setNeutralButton(R.string.action_refresh, null)
             .create()
         dialog.setOnShowListener {
             controller.start(refreshNow = false)
@@ -475,8 +565,11 @@ class EmulatorActivity : SDLActivity() {
     private fun confirmStop() {
         if (stopDialog?.isShowing == true) return
         releaseAllControls()
-        stopDialog = MaterialAlertDialogBuilder(this).setTitle("关闭模拟器？").setMessage("结束当前运行并保存容器数据。")
-            .setNegativeButton("继续运行", null).setPositiveButton("关闭") { _, _ -> sendCommand("quit") }
+        stopDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.emulator_stop_dialog_title)
+            .setMessage(R.string.emulator_stop_dialog_message)
+            .setNegativeButton(R.string.emulator_continue_running, null)
+            .setPositiveButton(R.string.action_close) { _, _ -> sendCommand("quit") }
             .show().also { dialog ->
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(
                     MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
@@ -553,9 +646,18 @@ class EmulatorActivity : SDLActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (mBrokenLibraries || !booting) return
+        if (AppSettings(this).useHostCamera) hostCamera = HostCamera(this).also { it.start() }
+        hostSensors = HostSensors(this) {
+            // Replace SDLSurface's accelerometer-driven orientation polling.
+            val orientation = SDLActivity.getCurrentOrientation()
+            if (orientation != mCurrentOrientation) {
+                mCurrentOrientation = orientation
+                SDLActivity.onNativeOrientationChanged(orientation)
+            }
+        }.also { it.start() }
         val args = intent.getStringArrayExtra("arguments").orEmpty()
-        if (mBrokenLibraries || args.firstOrNull() != "boot" ||
-            SessionExecutor.fromArguments(args) != SessionExecutor.NATIVE_A32) return
+        if (SessionExecutor.fromArguments(args) != SessionExecutor.NATIVE_A32) return
         val manager = getSystemService(DisplayManager::class.java) ?: return
         panelManager = manager
         manager.registerDisplayListener(panelListener, null)
@@ -564,7 +666,8 @@ class EmulatorActivity : SDLActivity() {
 
     override fun onPause() {
         releaseAllControls()
-        if (!mBrokenLibraries) sendCommand("quit")
+        // The document picker temporarily covers our SDL surface. Keep this boot alive.
+        if (!mBrokenLibraries && !pickingIpa) sendCommand("quit")
         hostCamera?.stop()
         hostCamera = null
         panelManager?.let {
@@ -574,6 +677,7 @@ class EmulatorActivity : SDLActivity() {
             NativeBridge.observePanel(false)
         }
         hostSensors?.stop()
+        hostSensors = null
         super.onPause()
     }
 
@@ -603,7 +707,9 @@ class EmulatorActivity : SDLActivity() {
             }
             return true
         }
-        return super.dispatchKeyEvent(event)
+        val handled = super.dispatchKeyEvent(event)
+        if (handled && NativeBridge.isRunning()) NativeBridge.notifyKeyInput()
+        return handled
     }
 
     override fun finish() {
@@ -615,6 +721,9 @@ class EmulatorActivity : SDLActivity() {
     }
 
     override fun onDestroy() {
+        installScope.cancel()
+        installDialog?.dismiss()
+        if (pickingIpa && !mBrokenLibraries) sendCommand("quit")
         logDialog?.dismiss()
         sheetDialog?.dismiss()
         hostCamera?.stop()

@@ -93,7 +93,8 @@ private:
         std::span<const std::byte> bytes,
         std::span<const std::byte> destination);
     [[nodiscard]] std::optional<VirtualUdpDatagram> receive(
-        VirtualUdpSocket& socket, std::size_t capacity, SocketReceiveTarget* target);
+        VirtualUdpSocket& socket, std::size_t capacity, SocketReceiveTarget* target,
+        bool peek);
     [[nodiscard]] std::vector<std::byte> local_address(
         const VirtualUdpSocket& socket) const;
     [[nodiscard]] std::size_t pending_bytes(
@@ -130,7 +131,7 @@ public:
         std::span<const std::byte> destination);
     [[nodiscard]] VirtualUdpStatus send(std::span<const std::byte> bytes);
     [[nodiscard]] std::optional<VirtualUdpDatagram> receive(
-        std::size_t capacity, SocketReceiveTarget* target = nullptr);
+        std::size_t capacity, SocketReceiveTarget* target = nullptr, bool peek = false);
     [[nodiscard]] std::vector<std::byte> local_address() const;
     [[nodiscard]] std::optional<std::vector<std::byte>> peer_address() const;
     [[nodiscard]] bool readable(std::uint64_t* read_generation = nullptr) const;

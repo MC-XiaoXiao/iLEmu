@@ -26,21 +26,27 @@
 namespace ilemu {
 namespace {
     std::mutex control_wake_mutex;
-    std::function<void()> control_wake;
+    HostEventOwner* control_owner { };
+
+    void set_control_owner(HostEventOwner* owner)
+    {
+        std::lock_guard lock { control_wake_mutex };
+        control_owner = owner;
+    }
 } // namespace
 
-void set_android_control_wake(std::function<void()> wake)
+bool post_android_control(LiveControlCommand command)
 {
     std::lock_guard lock { control_wake_mutex };
-    control_wake = std::move(wake);
+    return control_owner && control_owner->post_control(std::move(command));
 }
 
 void notify_android_control_input()
 {
     // Clearing the callback must wait for the last access to the event owner.
     std::lock_guard lock { control_wake_mutex };
-    if (control_wake)
-        control_wake();
+    if (control_owner)
+        control_owner->notify_control_input();
 }
 
 AndroidHost::AndroidHost(
@@ -79,13 +85,13 @@ void AndroidHost::run_guest_control(bool jit_control_input,
     struct ResetWake {
         ~ResetWake()
         {
-            set_android_control_wake({ });
+            set_control_owner(nullptr);
             android_touch_timing::set_batch_wake({ });
         }
     } reset;
     android_touch_timing::set_batch_wake(
         [this] { event_owner_->notify_display_input(); });
-    set_android_control_wake([this] { event_owner_->notify_control_input(); });
+    set_control_owner(event_owner_.get());
     event_owner_->run_guest_control(control, [this] { return stop_.load(); },
         jit_control_input);
 }

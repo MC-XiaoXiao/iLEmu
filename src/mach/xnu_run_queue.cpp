@@ -18,6 +18,55 @@
 
 namespace ilemu {
 
+template<XnuScheduler::Links XnuScheduler::ThreadRecord::*links, class Before>
+void XnuScheduler::RunnableOrder::insert(ThreadRecord& record, Before before)
+{
+    auto* prev = last;
+    while (prev && before(record, *prev))
+        prev = (prev->*links).prev;
+    auto*& position = prev ? (prev->*links).next : first;
+    record.*links = { prev, position };
+    (position ? (position->*links).prev : last) = &record;
+    position = &record;
+}
+
+template<XnuScheduler::Links XnuScheduler::ThreadRecord::*links>
+void XnuScheduler::RunnableOrder::erase(ThreadRecord& record)
+{
+    auto& [prev, next] = record.*links;
+    (prev ? (prev->*links).next : first) = next;
+    (next ? (next->*links).prev : last) = prev;
+    record.*links = {};
+}
+
+std::optional<XnuThreadId> XnuScheduler::RunnableOrder::head(
+    Links ThreadRecord::*links, std::optional<XnuThreadId> excluded) const
+{
+    const auto* item = first && excluded == first->id ? (first->*links).next : first;
+    return item ? std::optional { item->id } : std::nullopt;
+}
+
+void XnuScheduler::ThreadRecord::refresh_rank()
+{
+    if (queued) {
+        task_order->erase<&ThreadRecord::rank>(*this);
+        index_rank();
+    }
+}
+
+void XnuScheduler::ThreadRecord::index_rank()
+{
+    task_order->insert<&ThreadRecord::rank>(*this, [](const auto& a, const auto& b) {
+        if (a.queued_priority != b.queued_priority)
+            return a.queued_priority > b.queued_priority;
+        if (a.info.realtime != b.info.realtime)
+            return a.info.realtime;
+        if (a.info.realtime && a.info.realtime_deadline != b.info.realtime_deadline)
+            return a.info.realtime_deadline < b.info.realtime_deadline;
+        return a.enqueue_sequence < b.enqueue_sequence;
+    });
+}
+
 void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
 {
     const auto thread = record.id;
@@ -69,36 +118,6 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
             &record);
     }
     record.queued = true;
-    // Maintain global runnable age order (sorted by runnable_enqueue_sequence).
-    // Fresh enqueues strictly exceed age_tail_ and append in O(1); priority or
-    // reservation restores walk backward from age_tail_.
-    if (!age_tail_ ||
-        record.runnable_enqueue_sequence >= age_tail_->runnable_enqueue_sequence) {
-        record.age_prev = age_tail_;
-        record.age_next = nullptr;
-        if (age_tail_)
-            age_tail_->age_next = &record;
-        else
-            age_head_ = &record;
-        age_tail_ = &record;
-    } else {
-        auto* after = age_tail_;
-        while (after->age_prev &&
-               after->age_prev->runnable_enqueue_sequence >
-                   record.runnable_enqueue_sequence) {
-            after = after->age_prev;
-        }
-        record.age_prev = after->age_prev;
-        record.age_next = after;
-        if (after->age_prev)
-            after->age_prev->age_next = &record;
-        else
-            age_head_ = &record;
-        after->age_prev = &record;
-    }
-    auto& process_queued = process_queued_threads_[thread.process];
-    record.queued_process_index = process_queued.size();
-    process_queued.push_back(&record);
     record.queued_priority = priority;
     if (position != QueuePosition::Restore)
         record.front_continuation = position == QueuePosition::Front;
@@ -107,6 +126,10 @@ void XnuScheduler::enqueue(ThreadRecord& record, QueuePosition position)
         record.enqueued_at == std::chrono::steady_clock::time_point { }) {
         record.enqueued_at = std::chrono::steady_clock::now();
     }
+    age_order_.insert<&ThreadRecord::age>(record, [](const auto& a, const auto& b) {
+        return a.runnable_enqueue_sequence < b.runnable_enqueue_sequence;
+    });
+    record.index_rank();
     ++runnable_count_;
     ++run_queue.count;
     ++run_queue.counts[static_cast<std::size_t>(priority)];
@@ -249,31 +272,9 @@ void XnuScheduler::remove_from_queue(XnuThreadId, ThreadRecord& record)
         record.realtime_queue_key.reset();
     }
     record.queued = false;
-    if (record.age_prev)
-        record.age_prev->age_next = record.age_next;
-    else
-        age_head_ = record.age_next;
-    if (record.age_next)
-        record.age_next->age_prev = record.age_prev;
-    else
-        age_tail_ = record.age_prev;
-    record.age_prev = nullptr;
-    record.age_next = nullptr;
-    if (record.queued_process_index != no_usage_index) {
-        if (const auto pq = process_queued_threads_.find(record.id.process);
-            pq != process_queued_threads_.end()) {
-            auto& queued_list = pq->second;
-            const auto idx = record.queued_process_index;
-            if (idx < queued_list.size()) {
-                auto* const back = queued_list.back();
-                queued_list[idx] = back;
-                back->queued_process_index = idx;
-                queued_list.pop_back();
-            }
-        }
-        record.queued_process_index = no_usage_index;
-    }
     record.queued_processor.reset();
+    age_order_.erase<&ThreadRecord::age>(record);
+    record.task_order->erase<&ThreadRecord::rank>(record);
     --runnable_count_;
     --run_queue.count;
     --run_queue.counts[static_cast<std::size_t>(priority)];

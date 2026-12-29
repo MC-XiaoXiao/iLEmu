@@ -320,8 +320,10 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
     if (operation == "perf-begin") {
         std::string label;
         std::string trailing;
-        if (!(parser >> label) || (parser >> trailing)) {
-            return { error_command("perf-begin requires exactly one label") };
+        if (!(parser >> label))
+            label = "default";
+        if (parser >> trailing) {
+            return { error_command("perf-begin accepts at most one label") };
         }
         LiveControlCommand command;
         command.kind = LiveControlCommandKind::PerfBegin;
@@ -510,7 +512,7 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
         command.wake_display = true;
         return { std::move(command) };
     }
-    if (operation == "drag") {
+    if (operation == "drag" || operation == "swipe") {
         float start_x = 0.0F;
         float start_y = 0.0F;
         float end_x = 0.0F;

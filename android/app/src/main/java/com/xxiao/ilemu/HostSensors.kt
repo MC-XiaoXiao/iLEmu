@@ -29,6 +29,24 @@ internal class HostSensors(private val context: Activity, private val rotationCh
     private val displays = context.getSystemService(DisplayManager::class.java)
     private val types = intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
     private val providers = mutableSetOf<String>()
+    // All rate changes run on the sensor handler. Keep all three sources
+    // registered, including on devices without a hardware FIFO.
+    private var quiet = false
+    private var lastMovement = 0L
+    private val activeSensors = mutableListOf<Sensor>()
+    private fun setQuiet(value: Boolean) {
+        if (quiet == value || !started) return
+        quiet = value
+        val service = manager ?: return
+        for (sensor in activeSensors) {
+            // Android ignores duplicate registrations for an active handle.
+            service.unregisterListener(this, sensor)
+            val registered = service.registerListener(this, sensor, if (quiet) 80_000 else 20_000, handler) ||
+                service.registerListener(this, sensor, 20_000, handler)
+            reportAvailability(types.indexOf(sensor.type), registered)
+        }
+    }
+
     private val lastTime = LongArray(3)
     private val lastAccuracy = IntArray(3)
     private val lastRotation = IntArray(3)
@@ -49,6 +67,10 @@ internal class HostSensors(private val context: Activity, private val rotationCh
         val current = context.windowManager.defaultDisplay.rotation
         if (current != rotation) {
             rotation = current
+            if (::handler.isInitialized) handler.post {
+                lastMovement = SystemClock.elapsedRealtimeNanos()
+                setQuiet(false)
+            }
             rotationChanged()
         }
     }
@@ -68,6 +90,7 @@ internal class HostSensors(private val context: Activity, private val rotationCh
                 val sensor = service?.getDefaultSensor(type)
                 val registered = service != null && sensor != null &&
                     service.registerListener(this, sensor, 20_000, handler)
+                if (registered) activeSensors.add(sensor)
                 reportAvailability(kind, registered)
             }
             if (started) startLocation()
@@ -154,6 +177,19 @@ internal class HostSensors(private val context: Activity, private val rotationCh
         val dy = displayY * scale
         val dz = event.values[2] * scale
         val i = kind * 3
+        // Hysteresis above sensor noise. Check before publication filtering
+        // so the first moving sample immediately restores the 50 Hz stream.
+        val moving = when (kind) {
+            0 -> maxOf(abs(dx - last[i]), abs(dy - last[i + 1]), abs(dz - last[i + 2])) > 0.025f
+            1 -> maxOf(abs(dx), abs(dy), abs(dz)) > 0.04f
+            else -> maxOf(abs(dx - last[i]), abs(dy - last[i + 1]), abs(dz - last[i + 2])) > 3f
+        }
+        if (moving || lastTime[kind] == 0L) {
+            lastMovement = event.timestamp
+            setQuiet(false)
+        } else if (event.timestamp - lastMovement > 2_000_000_000L) {
+            setQuiet(true)
+        }
         // Compare against the last *published* sample so slow motion accumulates.
         // Native expires a stationary sample after two seconds.
         if (lastTime[kind] != 0L && event.timestamp - lastTime[kind] < 200_000_000L &&

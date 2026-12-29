@@ -12,6 +12,7 @@
 #include "transport/port_copyin.hpp"
 #include "transport/port_copyout.hpp"
 #include "transport/kernel_reply.hpp"
+#include "task/semaphore.hpp"
 #include "mach/bootstrap_mig_ids.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
@@ -130,6 +131,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                     const auto object = *semaphore_object;
                     for (const auto& waiter : semaphore->second.waiters) {
                         shared_state_->semaphore_terminations.insert(waiter);
+                        shared_state_->note_task_wait_locked(waiter.first);
                     }
                     output_.write(
                         "[semaphore] destroy pid=" +
@@ -189,11 +191,10 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                 const auto owner = target_task_for_port(
                     *shared_state_, process_.pid, *remote_port);
                 if (owner) {
-                    const auto object = shared_state_->allocate_mach_object();
-                    shared_state_->mach_semaphores.emplace(
-                        object, KernelSharedState::MachSemaphore {
-                                    initial_value, *owner, { } });
-                    if (shared_state_->mach_port_objects.create(object)) {
+                    const auto semaphore = task_mig::create_semaphore_locked(
+                        *shared_state_, *owner, initial_value);
+                    if (semaphore) {
+                        const auto object = *semaphore;
                         const auto name =
                             shared_state_->mach_namespaces.copyout(process_.pid,
                                 object,
@@ -213,8 +214,6 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                             shared_state_->mach_semaphores.erase(object);
                             remove_port_object_locked(*shared_state_, object);
                         }
-                    } else {
-                        shared_state_->mach_semaphores.erase(object);
                     }
                 }
             }

@@ -41,7 +41,9 @@ target_link_libraries(ilemu_syscall_routes PUBLIC iLEmu::device_state)
 
 add_library(ilemu_kernel STATIC
     kernel.cpp
+    application_installation.cpp
     commpage.cpp
+    graphics/device_configuration.cpp
     iokit_method_hle.cpp
     hid_event_system_hle.cpp
     hid_event_transaction.cpp
@@ -54,6 +56,32 @@ add_library(ilemu_kernel STATIC
     fsevents.cpp
     kevent_timer.cpp
     network.cpp)
+target_sources(ilemu_kernel PRIVATE
+    arm64_darwin_kernel.cpp
+    arm64_data_volume.cpp
+    arm64_file_sync.cpp
+    arm64_fsevents.cpp
+    arm64_filesystem.cpp
+    arm64_guarded_descriptor.cpp
+    arm64_kevent.cpp
+    arm64_mach_message.cpp
+    arm64_network.cpp
+    arm64_wifi.cpp
+    arm64_socket_message.cpp
+    arm64_process.cpp
+    arm64_stack_snapshot.cpp
+    arm64_process_identity.cpp
+    arm64_process_information.cpp
+    arm64_process_request.cpp
+    arm64_psynch.cpp
+    arm64_semaphore.cpp
+    arm64_signals.cpp
+    arm64_thread_scheduler.cpp
+    arm64_threads.cpp
+    arm64_workqueue.cpp)
+target_sources(ilemu_kernel PRIVATE
+    iokit/arm64_display.cpp
+    iokit/device_tree.cpp)
 target_sources(ilemu_kernel PRIVATE host_socket_waits.cpp)
 set(CONSOLE_PROGRESS_ASSET
     "${PROJECT_SOURCE_DIR}/external/xnu-console/GearImage.bin")
@@ -135,6 +163,9 @@ if(ANDROID)
         get_filename_component(name "${source}" NAME_WE)
         set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
         set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+        if(name MATCHES "^gles_guest")
+            set(guest_includes graphics/gles_guest_entry.inc graphics/gles_guest_draw.inc)
+        endif()
         add_custom_command(OUTPUT "${guest}.inc"
             BYPRODUCTS "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
@@ -143,7 +174,7 @@ if(ANDROID)
                 "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
                 "-DOUTPUT=${guest}.inc" -P "${embed}"
-            DEPENDS "${source}" "${embed}" VERBATIM)
+            DEPENDS "${source}" "${embed}" ${guest_includes} VERBATIM)
         target_sources(${target} PRIVATE "${guest}.inc")
     endfunction()
     ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)
@@ -152,6 +183,7 @@ if(ANDROID)
     ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest_gli.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
@@ -247,6 +279,7 @@ target_link_libraries(ilemu_kernel_bsd_filesystem_timestamps PRIVATE
 
 add_library(ilemu_kernel_bsd_control STATIC
     bsd/network/control/control.cpp
+    bsd/network/control/source.cpp
     bsd/network/control/statistics.cpp
     bsd/network/control/syscalls.cpp)
 add_library(iLEmu::kernel_bsd_control ALIAS
@@ -295,17 +328,29 @@ target_link_libraries(ilemu_kernel_bsd_process PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_bsd_security STATIC
+    bsd/security/arm64_extensions.cpp
+    bsd/security/arm64_file_extension_issuer.cpp
     bsd/security/code_signing.cpp
+    bsd/security/container_registry.cpp
     bsd/security/csr.cpp
     bsd/security/entropy.cpp
     bsd/security/extensions.cpp
     bsd/security/mac.cpp
-    bsd/security/sandbox.cpp)
+    bsd/security/sandbox.cpp
+    bsd/security/seatbelt_firmware.cpp
+    bsd/security/seatbelt_profile.cpp)
 add_library(iLEmu::kernel_bsd_security ALIAS
     ilemu_kernel_bsd_security)
 ilemu_configure_module(ilemu_kernel_bsd_security)
+if(NOT TARGET OpenSSL::Crypto)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+endif()
 target_link_libraries(ilemu_kernel_bsd_security PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation iLEmu::crypto OpenSSL::Crypto)
+if(TARGET iLEmu::plist)
+    target_link_libraries(ilemu_kernel_bsd_security PRIVATE iLEmu::plist)
+    target_compile_definitions(ilemu_kernel_bsd_security PRIVATE ILEMU_HAS_LIBPLIST=1)
+endif()
 
 add_library(ilemu_kernel_bsd_vm_shared_region STATIC
     bsd/vm/shared_region.cpp
@@ -350,6 +395,7 @@ target_sources(ilemu_kernel PRIVATE
     bsd/vm/mapping.cpp
     bsd/bpf.cpp
     bsd/socket.cpp
+    bsd/network/interface.cpp
     bsd/network/process_sockets.cpp
     bsd/events.cpp
     bsd/select.cpp
@@ -409,6 +455,8 @@ target_link_libraries(ilemu_kernel_iokit_camera PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_iokit_display STATIC
+    iokit/display/arm64_resources.cpp
+    iokit/display/arm64_swap_wait.cpp
     iokit/display/backlight.cpp
     iokit/display/vsync.cpp
     iokit/display/frame_info.cpp)
@@ -416,22 +464,26 @@ add_library(iLEmu::kernel_iokit_display ALIAS
     ilemu_kernel_iokit_display)
 ilemu_configure_module(ilemu_kernel_iokit_display)
 target_link_libraries(ilemu_kernel_iokit_display PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation
+    iLEmu::graphics)
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_kernel_iokit_display PRIVATE iLEmu::plist)
     target_compile_definitions(ilemu_kernel_iokit_display PRIVATE ILEMU_HAS_LIBPLIST=1)
 endif()
 
 add_library(ilemu_kernel_iokit_graphics STATIC
+    iokit/graphics/arm64_surface_resource.cpp
     iokit/graphics/device_client.cpp
     iokit/graphics/service.cpp)
 add_library(iLEmu::kernel_iokit_graphics ALIAS
     ilemu_kernel_iokit_graphics)
 ilemu_configure_module(ilemu_kernel_iokit_graphics)
 target_link_libraries(ilemu_kernel_iokit_graphics PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation
+    iLEmu::kernel_iokit_display)
 
 add_library(ilemu_kernel_iokit_hid STATIC
+    iokit/hid/arm64.cpp
     iokit/hid/service.cpp
     iokit/hid/event_queue.cpp)
 add_library(iLEmu::kernel_iokit_hid ALIAS
@@ -482,6 +534,7 @@ add_library(iLEmu::kernel_iokit_power ALIAS
     ilemu_kernel_iokit_power)
 ilemu_configure_module(ilemu_kernel_iokit_power)
 target_link_libraries(ilemu_kernel_iokit_power PRIVATE
+    iLEmu::kernel_bsd_security
     iLEmu::foundation)
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_kernel_iokit_power PRIVATE iLEmu::plist)
@@ -576,6 +629,8 @@ target_link_libraries(ilemu_kernel_mach_input PUBLIC
     iLEmu::mach)
 
 target_sources(ilemu_kernel PRIVATE
+    arm64_commpage.cpp
+    arm64_shared_region.cpp
     mach/support.cpp
     mach/ipc.cpp
     mach/kevent_receive.cpp

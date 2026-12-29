@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -270,7 +271,7 @@ namespace {
             }
             DisplayFrame source_frame;
             {
-                auto source_mapping =
+                const auto source_mapping =
                     source->map_cpu(false, PerfCpuMapReason::SoftwareFallback);
                 source_frame = source_mapping.frame();
             }
@@ -509,7 +510,7 @@ namespace {
             }
             DisplayFrame source_frame;
             {
-                auto mapping =
+                const auto mapping =
                     source->map_cpu(false, PerfCpuMapReason::SoftwareFallback);
                 source_frame = mapping.frame();
             }
@@ -623,6 +624,16 @@ HostSurface::CpuMapping::~CpuMapping()
         surface_->mark_cpu_write_locked(damage_);
 }
 
+DisplayFrame& HostSurface::CpuMapping::frame()
+{
+    return surface_->mutable_cpu_frame_locked();
+}
+
+const DisplayFrame& HostSurface::CpuMapping::frame() const
+{
+    return surface_->current_cpu_frame_locked();
+}
+
 HostSurface::HostSurface(HostSurfaceKey key, HostSurfaceDescriptor descriptor,
     std::span<const std::uint32_t> initial_pixels)
     : key_ { key }
@@ -713,6 +724,12 @@ std::uint64_t HostSurface::gpu_generation() const
     return gpu_generation_;
 }
 
+std::uint64_t HostSurface::pixel_generation() const
+{
+    std::lock_guard lock { mutex_ };
+    return std::max(cpu_generation_, gpu_generation_);
+}
+
 bool HostSurface::presentation_leased() const
 {
     std::lock_guard lock { mutex_ };
@@ -733,7 +750,7 @@ std::uint64_t HostSurface::scanout_presentation_sequence() const
 
 void HostSurface::ensure_cpu_pixels_locked()
 {
-    if (cpu_frame_.pixels.empty())
+    if (!retained_cpu_frame_ && cpu_frame_.pixels.empty())
         cpu_frame_.pixels.resize(pixel_count());
 }
 
@@ -761,15 +778,55 @@ std::optional<HostSurface::CpuMapping> HostSurface::try_map_current_cpu(
     return mapping;
 }
 
+namespace {
+    struct RetainedCpuStorage {
+        explicit RetainedCpuStorage(DisplayFrame pixels) : frame(std::move(pixels)) { }
+
+        DisplayFrame frame;
+        std::atomic<unsigned> publications { 0 };
+    };
+}
+
+struct HostSurface::RetainedCpuPublication {
+    ~RetainedCpuPublication()
+    {
+        if (storage)
+            storage->publications.fetch_sub(1, std::memory_order_release);
+    }
+
+    void attach(std::shared_ptr<RetainedCpuStorage> next) noexcept
+    {
+        next->publications.fetch_add(1, std::memory_order_relaxed);
+        storage = std::move(next);
+    }
+
+    std::shared_ptr<RetainedCpuStorage> storage;
+};
+
+const DisplayFrame& HostSurface::current_cpu_frame_locked() const
+{
+    return retained_cpu_frame_ ? retained_cpu_frame_->storage->frame : cpu_frame_;
+}
+
+DisplayFrame& HostSurface::mutable_cpu_frame_locked()
+{
+    if (retained_cpu_frame_) {
+        cpu_frame_.pixels = retained_cpu_frame_->storage->frame.pixels;
+        retained_cpu_frame_.reset();
+    }
+    ensure_cpu_pixels_locked();
+    return cpu_frame_;
+}
+
 HostSurface::CpuSnapshot HostSurface::snapshot_cpu(PerfCpuMapReason reason) const
 {
     performance_counters().record_cpu_map(false, reason);
     std::lock_guard lock { mutex_ };
-    return { DisplayFrame { cpu_frame_.width, cpu_frame_.height,
-                 cpu_frame_.sequence, cpu_frame_.pixels.empty()
-                     ? std::vector<std::uint32_t>(pixel_count())
-                     : cpu_frame_.pixels },
-        cpu_generation_, gpu_generation_ };
+    const auto& frame = current_cpu_frame_locked();
+    return { DisplayFrame { frame.width, frame.height, frame.sequence,
+                 frame.pixels.empty() ? std::vector<std::uint32_t>(pixel_count())
+                                      : frame.pixels },
+        cpu_generation_, gpu_generation_, cpu_shadow_released_ };
 }
 
 bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
@@ -783,6 +840,8 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
         snapshot.frame.pixels.size() != pixel_count())
         return false;
     cpu_frame_.pixels = snapshot.frame.pixels;
+    retained_cpu_frame_.reset();
+    cpu_shadow_released_ = false;
     cpu_generation_ = std::max(cpu_generation_, gpu_generation_);
     next_generation_ = std::max(next_generation_, cpu_generation_);
     if (snapshot.gpu_generation >= snapshot.cpu_generation)
@@ -796,36 +855,154 @@ void HostSurface::replace_cpu(std::span<const std::uint32_t> pixels)
     if (pixels.size() != pixel_count())
         return;
     cpu_frame_.pixels.assign(pixels.begin(), pixels.end());
+    retained_cpu_frame_.reset();
     mark_cpu_write_locked();
+}
+
+void HostSurface::replace_cpu(std::vector<std::uint32_t>&& pixels)
+{
+    std::lock_guard lock { mutex_ };
+    if (pixels.size() != pixel_count())
+        return;
+    cpu_frame_.pixels = std::move(pixels);
+    retained_cpu_frame_.reset();
+    mark_cpu_write_locked();
+}
+
+namespace {
+    bool valid_cpu_region(const HostSurfaceDescriptor& descriptor,
+        HostRectangle rectangle, std::span<const std::uint32_t> pixels, bool solid = false)
+    {
+        return rectangle.x >= 0 && rectangle.y >= 0 && rectangle.width != 0 &&
+            rectangle.height != 0 && rectangle.width <= descriptor.width &&
+            rectangle.height <= descriptor.height &&
+            static_cast<std::uint32_t>(rectangle.x) <= descriptor.width - rectangle.width &&
+            static_cast<std::uint32_t>(rectangle.y) <= descriptor.height - rectangle.height &&
+            (solid || pixels.size() == std::size_t { rectangle.width } * rectangle.height);
+    }
+
+    void copy_cpu_region(DisplayFrame& frame, std::uint32_t width,
+        HostRectangle rectangle, std::span<const std::uint32_t> pixels)
+    {
+        const auto left = static_cast<std::uint32_t>(rectangle.x);
+        const auto top = static_cast<std::uint32_t>(rectangle.y);
+        for (std::uint32_t row = 0; row < rectangle.height; ++row) {
+            std::copy_n(pixels.begin() + std::size_t { row } * rectangle.width,
+                rectangle.width, frame.pixels.begin() +
+                    std::size_t { top + row } * width + left);
+        }
+    }
+}
+
+std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained(
+    std::vector<std::uint32_t>&& pixels)
+{
+    std::lock_guard lock { mutex_ };
+    if (pixels.size() != pixel_count())
+        return {};
+    try {
+        auto storage = std::make_shared<RetainedCpuStorage>(DisplayFrame {
+            cpu_frame_.width, cpu_frame_.height, cpu_frame_.sequence, {} });
+        auto publication = std::make_shared<RetainedCpuPublication>();
+        storage->frame.pixels = std::move(pixels);
+        publication->attach(std::move(storage));
+        std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+        retained_cpu_frame_ = std::move(publication);
+    } catch (const std::bad_alloc&) {
+        cpu_frame_.pixels = std::move(pixels);
+        retained_cpu_frame_.reset();
+    }
+    mark_cpu_write_locked();
+    if (!retained_cpu_frame_)
+        return {};
+    return { retained_cpu_frame_, &retained_cpu_frame_->storage->frame };
+}
+
+std::shared_ptr<const DisplayFrame> HostSurface::replace_cpu_retained_region(
+    HostRectangle rectangle, std::span<const std::uint32_t> pixels,
+    std::shared_ptr<const DisplayFrame> baseline,
+    const std::function<bool()>& publish_guest, std::optional<std::uint32_t> solid)
+{
+    std::lock_guard lock { mutex_ };
+    if (!valid_cpu_region(descriptor_, rectangle, pixels, solid.has_value()) || !baseline ||
+        baseline->width != descriptor_.width || baseline->height != descriptor_.height ||
+        baseline->pixels.size() != std::size_t { descriptor_.width } * descriptor_.height) {
+        return {};
+    }
+
+    auto publication = std::make_shared<RetainedCpuPublication>();
+    auto pending_damage = cpu_damage_;
+    // Preserve the existing conservative full damage for draw publication.
+    const HostRectangle full { 0, 0, descriptor_.width, descriptor_.height };
+    add_damage_rectangle(pending_damage, full);
+    const auto generation = next_generation_ + 1;
+    damage_history_.push_back({ generation, { full } });
+
+    std::weak_ptr<RetainedCpuPublication> previous;
+    std::shared_ptr<RetainedCpuStorage> old_storage;
+    const auto rollback = [&] {
+        damage_history_.pop_back();
+        if (old_storage) {
+            retained_cpu_frame_ = previous.lock();
+            if (!retained_cpu_frame_) {
+                publication->attach(std::move(old_storage));
+                retained_cpu_frame_ = std::move(publication);
+            }
+        }
+    };
+    std::shared_ptr<RetainedCpuStorage> next;
+    try {
+        const bool same_publication = !baseline.owner_before(retained_cpu_frame_) &&
+            !retained_cpu_frame_.owner_before(baseline);
+        if (same_publication) {
+            previous = retained_cpu_frame_;
+            old_storage = retained_cpu_frame_->storage;
+            baseline.reset();
+            retained_cpu_frame_.reset();
+        }
+        // Acquire retired publications' releases before modifying their pixels.
+        const bool reusable = old_storage &&
+            old_storage->publications.load(std::memory_order_acquire) == 0;
+        next = reusable ? old_storage : std::make_shared<RetainedCpuStorage>(
+            old_storage ? old_storage->frame : *baseline);
+        if (!publish_guest()) {
+            rollback();
+            return {};
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+
+    if (solid) {
+        for (std::uint32_t y = 0; y < rectangle.height; ++y) {
+            const auto row = static_cast<std::uint32_t>(rectangle.y) + y;
+            std::fill_n(next->frame.pixels.data() + std::size_t { row } * descriptor_.width +
+                    rectangle.x, rectangle.width, *solid);
+        }
+    } else {
+        copy_cpu_region(next->frame, descriptor_.width, rectangle, pixels);
+    }
+    publication->attach(std::move(next));
+    std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+    retained_cpu_frame_ = std::move(publication);
+    camera_scanout_.reset();
+    cpu_shadow_released_ = false;
+    cpu_damage_.swap(pending_damage);
+    cpu_generation_ = next_generation_ = generation;
+    trim_damage_history_locked();
+    return { retained_cpu_frame_, &retained_cpu_frame_->storage->frame };
 }
 
 void HostSurface::replace_cpu_region(
     HostRectangle rectangle, std::span<const std::uint32_t> pixels)
 {
     std::lock_guard lock { mutex_ };
-    if (rectangle.x < 0 || rectangle.y < 0 || rectangle.width == 0 ||
-        rectangle.height == 0 || rectangle.width > descriptor_.width ||
-        rectangle.height > descriptor_.height ||
-        static_cast<std::uint32_t>(rectangle.x) >
-            descriptor_.width - rectangle.width ||
-        static_cast<std::uint32_t>(rectangle.y) >
-            descriptor_.height - rectangle.height ||
-        pixels.size() !=
-            static_cast<std::size_t>(rectangle.width) * rectangle.height) {
+    if (!valid_cpu_region(descriptor_, rectangle, pixels))
         return;
-    }
-    ensure_cpu_pixels_locked();
-    for (std::uint32_t row = 0; row < rectangle.height; ++row) {
-        std::copy_n(
-            pixels.data() + static_cast<std::size_t>(row) * rectangle.width,
-            rectangle.width,
-            cpu_frame_.pixels.data() +
-                static_cast<std::size_t>(
-                    static_cast<std::uint32_t>(rectangle.y) + row) *
-                    descriptor_.width +
-                static_cast<std::uint32_t>(rectangle.x));
-    }
+    copy_cpu_region(mutable_cpu_frame_locked(), descriptor_.width, rectangle, pixels);
     camera_scanout_.reset();
+    cpu_shadow_released_ = false;
     cpu_generation_ = ++next_generation_;
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
@@ -899,6 +1076,14 @@ std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
     camera_scanout_.reset();
+    // A full replacement makes every byte of the previous shadow obsolete.
+    // Preserve partial baselines for incremental CPU/GPU merges.
+    if (damage.size() == 1 && damage.front() ==
+            HostRectangle { 0, 0, descriptor_.width, descriptor_.height }) {
+        std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+        retained_cpu_frame_.reset();
+        cpu_shadow_released_ = true;
+    }
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -916,10 +1101,18 @@ void HostSurface::mark_cpu_synchronized(std::uint64_t gpu_generation)
 void HostSurface::mark_gpu_synchronized(std::uint64_t cpu_generation)
 {
     std::lock_guard lock { mutex_ };
+    const bool newly_uploaded = cpu_generation > gpu_generation_;
     gpu_generation_ = std::max(gpu_generation_, cpu_generation);
     next_generation_ = std::max(next_generation_, gpu_generation_);
-    if (cpu_generation >= cpu_generation_)
+    if (cpu_generation >= cpu_generation_) {
         cpu_damage_.clear();
+        // Empty storage already represents transparent black for direct CPU
+        // mappings. Equal generations must remain readable without a driver.
+        if (newly_uploaded && !cpu_frame_.pixels.empty() && cpu_frame_.pixels.front() == 0 &&
+            cpu_frame_.pixels.back() == 0 && cpu_frame_.pixels[cpu_frame_.pixels.size() / 2] == 0 &&
+            std::ranges::all_of(cpu_frame_.pixels, [](auto pixel) { return pixel == 0; }))
+            std::vector<std::uint32_t>().swap(cpu_frame_.pixels);
+    }
 }
 
 void HostSurface::retain_presentation_lease()
@@ -935,9 +1128,24 @@ void HostSurface::release_presentation_lease()
         --presentation_lease_count_;
 }
 
+bool HostSurface::opaque_alpha() const
+{
+    std::lock_guard lock { mutex_ };
+    if (cpu_generation_ < gpu_generation_)
+        return false;
+    if (opaque_alpha_generation_ != cpu_generation_) {
+        const auto& pixels = current_cpu_frame_locked().pixels;
+        opaque_alpha_ = pixels.size() == pixel_count() &&
+            std::ranges::all_of(pixels, [](auto pixel) { return (pixel >> 24) == 255; });
+        opaque_alpha_generation_ = cpu_generation_;
+    }
+    return opaque_alpha_;
+}
+
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
     camera_scanout_.reset();
+    cpu_shadow_released_ = false;
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });
@@ -957,7 +1165,6 @@ void HostSurface::record_damage_locked(
         discarded_damage_generation_ = generation;
         return;
     }
-    constexpr std::size_t maximum_damage_history = 64;
     std::vector<HostRectangle> normalized;
     for (const auto rectangle : rectangles)
         add_damage_rectangle(normalized, rectangle);
@@ -965,6 +1172,12 @@ void HostSurface::record_damage_locked(
         return;
     damage_history_.push_back(
         DamageRecord { generation, std::move(normalized) });
+    trim_damage_history_locked();
+}
+
+void HostSurface::trim_damage_history_locked() noexcept
+{
+    constexpr std::size_t maximum_damage_history = 64;
     while (damage_history_.size() > maximum_damage_history) {
         discarded_damage_generation_ = std::max(
             discarded_damage_generation_, damage_history_.front().generation);

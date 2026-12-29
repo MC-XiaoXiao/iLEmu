@@ -1,0 +1,1051 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "foundation/surface_publication_gate.hpp"
+
+#include "kernel/arm64_display_resources.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "graphics/host_graphics.hpp"
+#include "graphics/surface_transport_abi.hpp"
+#include "kernel/iokit_abi.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <limits>
+#include <new>
+#include <string>
+#ifdef ILEMU_HAS_LIBPLIST
+#include <plist/plist.h>
+#endif
+
+namespace ilemu {
+namespace {
+
+    using Result = kernel_iokit::display::MethodResult;
+    namespace abi = iokit_abi;
+    constexpr auto io_read_write =
+        MemoryPermission::Read | MemoryPermission::Write;
+    constexpr auto metadata =
+        surface_transport::io_surface_client_extended_metadata;
+    constexpr std::uint32_t reference_header_size = 8;
+    constexpr auto metadata_size =
+        metadata.client_structure_size - reference_header_size;
+    constexpr std::uint32_t maximum_surface_dimension = 4096;
+    constexpr std::uint32_t maximum_surface_bytes = 64U * 1024U * 1024U;
+    constexpr std::uint32_t native_pitch_alignment = 64;
+    constexpr std::uint32_t native_offset_alignment = 64;
+    constexpr std::uint32_t native_read_only = 1;
+    constexpr std::uint32_t no_ycbcr_matrix = 0;
+    constexpr std::uint32_t swap_layer_mask = 0x0f;
+    constexpr std::uint32_t swap_background_bit = 0x80000000;
+
+    std::uint32_t read_word(
+        std::span<const std::byte> bytes, std::size_t offset)
+    {
+        std::uint32_t value = 0;
+        for (std::size_t i = 0; i < 4; ++i)
+            value |= std::to_integer<std::uint32_t>(bytes[offset + i])
+                     << (i * 8U);
+        return value;
+    }
+
+    void write_integer(std::span<std::byte> bytes, std::size_t offset,
+        std::uint64_t value, std::size_t length = 4)
+    {
+        for (std::size_t i = 0; i < length; ++i)
+            bytes[offset + i] = static_cast<std::byte>(value >> (i * 8U));
+    }
+
+    Result status(std::uint32_t error) { return { error, { }, { } }; }
+
+    Result client_metadata(const SurfaceStore::Backing& surface,
+        std::uint64_t address, std::uint32_t data_offset, std::uint32_t seed,
+        bool wrapped_client_image = false)
+    {
+        if (wrapped_client_image) {
+            address += data_offset;
+            data_offset = 0;
+        }
+        std::vector<std::byte> result(metadata_size);
+        const auto word = [&](std::size_t offset, std::uint32_t value) {
+            write_integer(result, offset - reference_header_size, value);
+        };
+        write_integer(result,
+            metadata.base_address_offset - reference_header_size, address, 8);
+        word(metadata.identifier_offset, surface.id);
+        word(metadata.allocation_size_offset,
+            surface.allocation_size + data_offset);
+        word(metadata.width_offset, surface.width);
+        word(metadata.height_offset, surface.height);
+        word(metadata.bytes_per_row_offset, surface.bytes_per_row);
+        word(metadata.data_offset_offset, data_offset);
+        word(metadata.pixel_format_offset, surface.pixel_format);
+        word(0x48, seed);
+        result[0x40 - reference_header_size] = static_cast<std::byte>(
+            surface_bytes_per_pixel(surface.pixel_format));
+        result[0x42 - reference_header_size] = std::byte { 1 };
+        result[0x43 - reference_header_size] = std::byte { 1 };
+        return { abi::success, { }, std::move(result) };
+    }
+
+    struct SurfaceSpecification {
+        SurfaceStore::Backing backing;
+        std::uint32_t data_offset;
+        bool globally_visible;
+        bool tiled;
+    };
+
+    std::optional<SurfaceSpecification> surface_specification(
+        std::span<const std::byte> input, std::uint32_t& error)
+    {
+        error = abi::bad_argument;
+#ifdef ILEMU_HAS_LIBPLIST
+        std::string_view xml { reinterpret_cast<const char*>(input.data()),
+            input.size() };
+        if (xml.empty())
+            return std::nullopt;
+        if (xml.back() == '\0')
+            xml.remove_suffix(1);
+        const auto document = std::string { "<plist version=\"1.0\">" } +
+                              std::string { xml } + "</plist>";
+        plist_t parsed = nullptr;
+        plist_from_xml(document.data(),
+            static_cast<std::uint32_t>(document.size()), &parsed);
+        const std::unique_ptr<void, decltype(&plist_free)> plist { parsed,
+            &plist_free };
+        if (!parsed || plist_get_node_type(parsed) != PLIST_DICT ||
+            plist_dict_get_item(parsed, "IOSurfacePlaneInfo") ||
+            plist_dict_get_item(parsed, "IOSurfaceClientAddress"))
+            return std::nullopt;
+
+        const auto number = [parsed](const char* key,
+                                std::uint64_t default_value = 0) {
+            const auto item = plist_dict_get_item(parsed, key);
+            if (!item)
+                return default_value;
+            if (plist_get_node_type(item) != PLIST_UINT)
+                return std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t value = 0;
+            plist_get_uint_val(item, &value);
+            return value;
+        };
+        const auto width = number("IOSurfaceWidth");
+        const auto height = number("IOSurfaceHeight");
+        const auto format = number("IOSurfacePixelFormat");
+        const auto data_offset = number("IOSurfaceOffset");
+        if (width == 0 || width > maximum_surface_dimension || height == 0 ||
+            height > maximum_surface_dimension ||
+            format > std::numeric_limits<std::uint32_t>::max() ||
+            data_offset >= maximum_surface_bytes)
+            return std::nullopt;
+        const auto pixel_format = static_cast<std::uint32_t>(format);
+        const auto pixel_bytes = surface_bytes_per_pixel(pixel_format);
+        if (!surface_is_32bit(pixel_format) ||
+            number("IOSurfaceBytesPerElement", pixel_bytes) != pixel_bytes)
+            return std::nullopt;
+
+        const auto row_bytes = width * pixel_bytes;
+        const auto pitch = number("IOSurfaceBytesPerRow",
+            (row_bytes + native_pitch_alignment - 1U) &
+                ~std::uint64_t { native_pitch_alignment - 1U });
+        if (pitch < row_bytes || pitch > maximum_surface_dimension * 4U)
+            return std::nullopt;
+        const auto minimum_bytes = data_offset + height * pitch;
+        const auto size = number("IOSurfaceAllocSize", minimum_bytes);
+        if (size < minimum_bytes || size > maximum_surface_bytes)
+            return std::nullopt;
+
+        SurfaceSpecification spec { };
+        spec.backing.allocation_size =
+            static_cast<std::uint32_t>(size - data_offset);
+        spec.backing.width = static_cast<std::uint32_t>(width);
+        spec.backing.height = static_cast<std::uint32_t>(height);
+        spec.backing.bytes_per_row = static_cast<std::uint32_t>(pitch);
+        spec.backing.pixel_format = pixel_format;
+        spec.data_offset = static_cast<std::uint32_t>(data_offset);
+        if (const auto global =
+                plist_dict_get_item(parsed, "IOSurfaceIsGlobal")) {
+            if (plist_get_node_type(global) != PLIST_BOOLEAN)
+                return std::nullopt;
+            std::uint8_t value = 0;
+            plist_get_bool_val(global, &value);
+            spec.globally_visible = value != 0;
+        }
+
+        const auto tile = plist_dict_get_item(parsed, "IOSurfaceBufferTileMode");
+        const auto tile_mode = [&] {
+            if (tile && plist_get_node_type(tile) == PLIST_BOOLEAN) {
+                std::uint8_t value = 0;
+                plist_get_bool_val(tile, &value);
+                return std::uint64_t { value };
+            }
+            return number("IOSurfaceBufferTileMode");
+        }();
+        const auto tile_format = number("IOSurfaceBufferTileFormat");
+        if (tile_mode > std::numeric_limits<std::uint32_t>::max() ||
+            tile_format > std::numeric_limits<std::uint32_t>::max())
+            return std::nullopt;
+        const auto matrix = plist_dict_get_item(parsed, "IOSurfaceYCbCrMatrix");
+        // Mode 1 lets the renderer choose the GPU layout. The CPU pitch and
+        // allocation still describe the shared linear view. An explicit tile
+        // format would make the hardware-specific byte layout observable.
+        if (tile_mode > 1 || tile_format != 0 || matrix) {
+            error = abi::unsupported;
+            return std::nullopt;
+        }
+        spec.tiled = tile_mode != 0;
+        return spec;
+#else
+        static_cast<void>(input);
+        return std::nullopt;
+#endif
+    }
+
+} // namespace
+
+Arm64DisplayResources::Arm64DisplayResources(DisplayGeometry geometry)
+    : display_ { geometry }
+{
+    surfaces_.reserve_identifier(abi::mobile_framebuffer_default_surface_id);
+}
+
+bool Arm64DisplayResources::allocate_default_surface()
+{
+    if (default_surface_)
+        return true;
+    const auto width = display_.width();
+    const auto height = display_.height();
+    if (width > maximum_surface_dimension || height > maximum_surface_dimension)
+        return false;
+    constexpr auto pitch_mask = native_pitch_alignment - 1U;
+    constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
+    SurfaceStore::Backing backing;
+    backing.id = abi::mobile_framebuffer_default_surface_id;
+    backing.width = width;
+    backing.height = height;
+    backing.pixel_format = surface_pixel_format_bgra;
+    backing.bytes_per_row = (width * 4U + pitch_mask) & ~pitch_mask;
+    backing.allocation_size = backing.bytes_per_row * height;
+    const auto mapping_size =
+        (backing.allocation_size + page_mask) & ~page_mask;
+    std::vector<std::shared_ptr<GuestPageBacking>> pages;
+    pages.reserve(mapping_size / AddressSpace64::page_size);
+    for (std::size_t page = 0; page < mapping_size / AddressSpace64::page_size;
+        ++page)
+        pages.push_back(std::make_shared<GuestPageBacking>());
+
+    auto lease = surfaces_.publish_shared_pages(backing, 0, std::move(pages),
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    if (!lease)
+        return false;
+    auto state = std::make_shared<SurfaceState>(true);
+    surface_states_[backing.id] = state;
+    default_surface_ = std::move(lease);
+    default_surface_state_ = std::move(state);
+    return true;
+}
+
+std::uint32_t Arm64DisplayResources::next_swap_token() noexcept
+{
+    const auto token = next_swap_token_++;
+    if (next_swap_token_ == 0)
+        next_swap_token_ = 1;
+    return token;
+}
+
+void Arm64DisplayResources::set_powered_on(bool powered_on)
+{
+    if (!powered_on) {
+        current_swap_token_.reset();
+        queued_swaps_.clear();
+    }
+    display_.set_powered_on(powered_on);
+}
+
+std::shared_ptr<SurfaceTransportLease> Arm64DisplayResources::export_surface(
+    std::uint32_t pid, std::uint32_t id) const
+{
+    if (!may_access_surface(pid, id))
+        return { };
+    // LP64 keeps process-local rights in clients_, separate from the shared
+    // store. Only use a privileged lookup after resolving a client or port.
+    auto lease = surfaces_.acquire_transport_lease(id, nullptr, SurfaceStore::Lookup::ResolvedMachPort);
+    if (!lease)
+        return { };
+    auto state = surface_states_.at(id).lock();
+    auto retained = std::make_shared<Transport>(
+        Transport { std::move(lease), std::move(state) });
+    // The common Mach port table holds the physical backing lease. This
+    // owner also keeps the native seed and visibility alive while in transit.
+    return { retained, retained->pages.get() };
+}
+
+std::optional<SurfaceStore::SharedPages>
+Arm64DisplayResources::retain_surface_pages(
+    std::uint32_t pid, std::uint32_t id) const
+{
+    auto retained = export_surface(pid, id);
+    if (!retained)
+        return std::nullopt;
+    auto pages = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+    if (pages)
+        pages->lease = std::move(retained);
+    return pages;
+}
+
+bool Arm64DisplayResources::uses_tiled_gpu_view(
+    const SurfaceStore::SharedPages& pages) const
+{
+    const auto found = surface_states_.find(pages.mapping.metadata.id);
+    if (!pages.lease || found == surface_states_.end())
+        return false;
+    const auto state = found->second.lock();
+    return state && state->tiled;
+}
+
+bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
+    std::uint32_t pid, std::uint32_t id, std::span<const std::uint32_t> pixels)
+{
+    const auto surface = retain_surface_pages(pid, id);
+    if (!surface)
+        return false;
+    SurfaceCpuAccessSet access;
+    if (!SurfaceStore::pin_shared_argb_access(*surface, access))
+        return false;
+    const auto& info = surface->mapping.metadata;
+    if (!surface_is_32bit(info.pixel_format) ||
+        pixels.size() != std::size_t { info.width } * info.height)
+        return false;
+    const auto begin = clients_.lower_bound({ pid, 0 });
+    for (auto it = begin; it != clients_.end() && it->first.first == pid;
+        ++it) {
+        const auto found = it->second.find(id);
+        if (found == it->second.end())
+            continue;
+        const auto address = found->second.address + surface->data_offset;
+        if (!memory.accessible(
+                address, info.allocation_size, MemoryPermission::Write))
+            continue;
+        const auto current = memory.share_pages(
+            found->second.address, found->second.size);
+        if (!current || *current != surface->pages)
+            continue;
+        std::vector<std::byte> row(std::size_t { info.width } * 4U);
+        for (std::uint32_t y = 0; y < info.height; ++y) {
+            for (std::uint32_t x = 0; x < info.width; ++x) {
+                auto pixel = pixels[std::size_t { y } * info.width + x];
+                if (info.pixel_format == surface_pixel_format_rgba)
+                    pixel = (pixel & 0xff00ff00U) | ((pixel & 0xffU) << 16U) |
+                            ((pixel >> 16U) & 0xffU);
+                write_integer(row, x * 4U, pixel);
+            }
+            if (!memory.write(
+                    address + std::uint64_t { y } * info.bytes_per_row, row))
+                return false;
+        }
+        ++found->second.state->seed;
+        return true;
+    }
+    return false;
+}
+
+std::shared_ptr<std::atomic<std::uint32_t>> Arm64DisplayResources::deferred_surface_seed(
+    const SurfaceStore::SharedPages& pages) const
+{
+    const auto state_it = surface_states_.find(pages.mapping.metadata.id);
+    if (!pages.lease || state_it == surface_states_.end())
+        return {};
+    const auto state = state_it->second.lock();
+    if (!state || state->storage != SurfaceStorage::Allocated)
+        return {};
+    return { state, &state->seed };
+}
+
+bool Arm64DisplayResources::write_retained_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area)
+{
+    return write_retained_surface_argb(pages, pixels, area, {});
+}
+
+bool Arm64DisplayResources::write_retained_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations)
+{
+    return write_retained_surface_argb(pages, pixels, area, expected_generations,
+        SurfaceStore::ArgbSource::FullSurface);
+}
+
+bool Arm64DisplayResources::write_retained_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+    std::optional<std::uint64_t>* published_generation)
+{
+    return publish_surface_argb(pages, pixels, area, expected_generations, source,
+        published_generation, std::nullopt);
+}
+
+bool Arm64DisplayResources::fill_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+    std::uint32_t argb, const HostRectangle& area,
+    std::optional<std::uint64_t>* published_generation)
+{
+    return publish_surface_argb(pages, {}, area, {}, SurfaceStore::ArgbSource::Rectangle,
+        published_generation, argb);
+}
+
+bool Arm64DisplayResources::publish_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
+    std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid)
+{
+    const auto state_it = surface_states_.find(pages.mapping.metadata.id);
+    if (!pages.lease || state_it == surface_states_.end())
+        return false;
+    const auto state = state_it->second.lock();
+    SurfaceCpuAccessSet access;
+    if (!SurfaceStore::pin_shared_argb_access(pages, access))
+        return false;
+    const auto& surface = pages.mapping.metadata;
+    const HostRectangle full { 0, 0, surface.width, surface.height };
+    auto* tracker = published_generation && area == full
+        ? SurfaceStore::shared_page_tracker(pages) : nullptr;
+    const auto before = tracker ? tracker->generation() : std::nullopt;
+    if (published_generation)
+        published_generation->reset();
+    if (!state || !(solid ? SurfaceStore::fill_shared_argb(pages, *solid, area)
+                          : SurfaceStore::write_shared_argb(
+                                pages, pixels, area, expected_generations, source)))
+        return false;
+    ++state->seed;
+    if (before && tracker->generation() == *before + 1)
+        *published_generation = *before + 1;
+    return true;
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
+    AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+    std::uint32_t id, std::uint32_t output_capacity)
+{
+    if (output_capacity < metadata_size)
+        return status(abi::bad_argument);
+    return lookup_surface(memory, { pid, connection }, id, true);
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
+    AddressSpace64& memory, Client client, std::span<const std::byte> input)
+{
+    std::uint32_t error;
+    auto spec = surface_specification(input, error);
+    if (!spec)
+        return status(error);
+    auto& surface = spec->backing;
+    constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
+    const auto mapped_size = static_cast<std::uint32_t>(
+        (surface.allocation_size + spec->data_offset + page_mask) & ~page_mask);
+    const auto address = memory.allocate(
+        mapped_size, io_read_write, 0, AddressSpace64::user_page_size);
+    if (!address)
+        return status(abi::no_memory);
+
+    surface.id = surfaces_.allocate_identifier();
+    surface.provenance.producer_process_id = client.first;
+    surface.provenance.non_global = !spec->globally_visible;
+    auto pages = memory.share_pages(*address, mapped_size);
+    auto lease = pages ? surfaces_.publish_shared_pages(surface, spec->data_offset,
+                             std::move(*pages), SurfaceStore::SharedPageOwnership::NewlyAllocated)
+                       : nullptr;
+    if (!lease) {
+        static_cast<void>(memory.unmap(*address, mapped_size));
+        return status(abi::no_memory);
+    }
+    auto state = std::make_shared<SurfaceState>(spec->globally_visible,
+        SurfaceStorage::Allocated, spec->tiled);
+    surface_states_[surface.id] = state;
+    clients_[client].emplace(
+        surface.id, Mapping { *address, mapped_size, 1, std::move(lease),
+                        std::move(state) });
+    return client_metadata(surface, *address, spec->data_offset, 0);
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
+    AddressSpace64& memory, Client client, std::span<const std::byte> input)
+{
+    const auto base = std::uint64_t { read_word(input, 0) } |
+        (std::uint64_t { read_word(input, 4) } << 32U);
+    SurfaceStore::Backing backing;
+    backing.width = read_word(input, 8);
+    backing.height = read_word(input, 12);
+    backing.pixel_format = read_word(input, 16);
+    const auto element_bytes = read_word(input, 20);
+    backing.bytes_per_row = read_word(input, 24);
+    backing.allocation_size = read_word(input, 28);
+    if (!surface_is_32bit(backing.pixel_format))
+        return status(abi::unsupported);
+    if (element_bytes != surface_bytes_per_pixel(backing.pixel_format) ||
+        backing.width == 0 || backing.width > maximum_surface_dimension ||
+        backing.height == 0 || backing.height > maximum_surface_dimension ||
+        backing.allocation_size == 0 || backing.allocation_size > maximum_surface_bytes)
+        return status(abi::bad_argument);
+    const auto row_bytes = std::uint64_t { backing.width } * element_bytes;
+    const auto image_bytes = std::uint64_t { backing.height - 1U } *
+        backing.bytes_per_row + row_bytes;
+    if (row_bytes > backing.bytes_per_row || image_bytes > backing.allocation_size ||
+        base == 0 || base >= AddressSpace64::user_address_end ||
+        backing.allocation_size > AddressSpace64::user_address_end - base)
+        return status(abi::bad_argument);
+
+    constexpr auto page_mask = AddressSpace64::page_size - 1U;
+    const auto start = base & ~page_mask;
+    const auto limit = (base + backing.allocation_size + page_mask) & ~page_mask;
+    const auto mapping_size = static_cast<std::uint32_t>(limit - start);
+    for (auto cursor = start; cursor < limit;) {
+        const auto region = memory.region_at_or_after(cursor);
+        if (!region || region->address > cursor || region->permissions != io_read_write)
+            return status(abi::not_permitted);
+        cursor = region->end;
+    }
+    const auto data_offset = static_cast<std::uint32_t>(base - start);
+    std::optional<std::uint64_t> alias;
+    try {
+        auto pages = memory.share_pages(start, mapping_size);
+        if (!pages)
+            return status(abi::no_memory);
+        alias = memory.map_page_backings(0, *pages, io_read_write,
+            AddressSpace64::user_page_size,
+            { .maximum_permissions = io_read_write,
+                .inheritance = VmInheritance::None },
+            std::nullopt, false);
+        if (!alias)
+            return status(abi::no_memory);
+
+        backing.id = surfaces_.allocate_identifier();
+        backing.provenance.producer_process_id = client.first;
+        backing.provenance.non_global = true;
+        auto lease = surfaces_.publish_shared_pages(backing, data_offset, std::move(*pages));
+        if (lease) {
+            auto reply = client_metadata(backing, *alias, data_offset, 0, true);
+            const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
+            auto state = std::make_shared<SurfaceState>(false,
+                whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages);
+            surface_states_.emplace(backing.id, state);
+            clients_[client].emplace(backing.id, Mapping { *alias, mapping_size, 1,
+                std::move(lease), std::move(state) });
+            return reply;
+        }
+    } catch (const std::bad_alloc&) {
+        surface_states_.erase(backing.id);
+        if (const auto owner = clients_.find(client);
+            owner != clients_.end() && owner->second.empty())
+            clients_.erase(owner);
+    }
+    if (alias)
+        static_cast<void>(memory.unmap(*alias, mapping_size));
+    return status(abi::no_memory);
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
+    AddressSpace64& memory, Client client, std::uint32_t id, bool transferred)
+{
+    if (!transferred && !may_access_surface(client.first, id))
+        return status(abi::not_found);
+    const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+    if (!surface)
+        return status(abi::not_found);
+    SurfaceCpuAccessSet access;
+    if (!SurfaceStore::pin_shared_argb_access(*surface, access))
+        return status(abi::ipc_error);
+    const auto state_entry = surface_states_.find(id);
+    if (state_entry == surface_states_.end())
+        return status(abi::not_found);
+    auto state = state_entry->second.lock();
+    if (!state)
+        return status(abi::not_found);
+    // A right retains the surface, but mapping a partial backing page into
+    // another task would also expose bytes outside the wrapped image.
+    if (state->storage == SurfaceStorage::WrappedPartialPages &&
+        !may_access_surface(client.first, id))
+        return status(abi::unsupported);
+    const bool wrapped = state->storage != SurfaceStorage::Allocated;
+    const auto result = [&](std::uint64_t address) {
+        return client_metadata(surface->mapping.metadata,
+            address, surface->data_offset, state->seed, wrapped);
+    };
+    auto& mappings = clients_[client];
+    if (const auto existing = mappings.find(id); existing != mappings.end()) {
+        if (existing->second.references ==
+            std::numeric_limits<std::uint32_t>::max())
+            return status(abi::no_memory);
+        ++existing->second.references;
+        return result(existing->second.address);
+    }
+    const auto& mapping = surface->mapping;
+    VmMappingAttributes attributes { .inheritance = VmInheritance::Share };
+    if (wrapped) {
+        attributes.maximum_permissions = io_read_write;
+        attributes.inheritance = VmInheritance::None;
+    }
+    const auto address = memory.map_page_backings(0, surface->pages, io_read_write,
+        AddressSpace64::user_page_size, attributes, std::nullopt, false);
+    if (!address)
+        return status(abi::no_memory);
+    auto reply = result(*address);
+    mappings.emplace(id, Mapping { *address, mapping.mapping_size, 1,
+                             surface->lease, std::move(state) });
+    return reply;
+}
+
+bool Arm64DisplayResources::may_access_surface(
+    std::uint32_t pid, std::uint32_t id) const
+{
+    const auto found = surface_states_.find(id);
+    if (found == surface_states_.end())
+        return false;
+    const auto state = found->second.lock();
+    if (!state)
+        return false;
+    if (state->globally_visible)
+        return true;
+    const auto begin = clients_.lower_bound({ pid, 0 });
+    for (auto it = begin; it != clients_.end() && it->first.first == pid;
+        ++it) {
+        if (it->second.contains(id))
+            return true;
+    }
+    return false;
+}
+
+std::uint32_t Arm64DisplayResources::change_surface_use(
+    Client client, std::uint32_t id, bool increment)
+{
+    if (!increment) {
+        const auto use_client = uses_.find(client);
+        if (use_client == uses_.end())
+            return abi::not_found;
+        const auto use = use_client->second.find(id);
+        if (use == use_client->second.end())
+            return abi::not_found;
+        if (--use->second.count == 0) {
+            use_client->second.erase(use);
+            if (use_client->second.empty())
+                uses_.erase(use_client);
+            if (const auto cached = surface_states_.find(id);
+                cached != surface_states_.end() && cached->second.expired())
+                surface_states_.erase(cached);
+        }
+        return abi::success;
+    }
+
+    const auto owner = clients_.find(client);
+    if (owner == clients_.end())
+        return abi::not_found;
+    const auto mapping = owner->second.find(id);
+    if (mapping == owner->second.end())
+        return abi::not_found;
+
+    // Preserve the backing and its seed independently of the mapped lookup
+    // reference. Holding it in use does not grant new lookup or export access.
+    auto use = uses_[client].try_emplace(id,
+        SurfaceUse { { mapping->second.lease, mapping->second.state }, 0 }).first;
+    if (use->second.count == std::numeric_limits<std::uint32_t>::max())
+        return abi::no_memory;
+    ++use->second.count;
+    return abi::success;
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
+    AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+    std::uint32_t selector, std::span<const std::uint64_t> scalars,
+    std::span<const std::byte> input, std::uint32_t scalar_output_capacity,
+    std::uint32_t output_capacity)
+{
+    const Client client { pid, connection };
+    switch (selector) {
+    case 0: // IOSurfaceClientCreate
+        if (scalars.empty() && output_capacity >= metadata_size)
+            return create_surface(memory, client, input);
+        break;
+    case 6: // IOSurfaceClientLookup
+        if (input.empty() && scalars.size() == 1 &&
+            scalars.front() <= std::numeric_limits<std::uint32_t>::max() &&
+            output_capacity >= metadata_size)
+            return lookup_surface(
+                memory, client, static_cast<std::uint32_t>(scalars.front()));
+        break;
+    case 8: // IOSurfaceClientWrapClientImage
+        if (scalars.empty() && input.size() == 32 && scalar_output_capacity == 0 &&
+            output_capacity >= metadata_size)
+            return wrap_client_image(memory, client, input);
+        break;
+    case 1: { // IOSurfaceClientRelease
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max())
+            break;
+        const auto owner = clients_.find(client);
+        const auto id = static_cast<std::uint32_t>(scalars.front());
+        if (owner == clients_.end())
+            return status(abi::not_found);
+        const auto mapping = owner->second.find(id);
+        if (mapping == owner->second.end())
+            return status(abi::not_found);
+        if (--mapping->second.references == 0) {
+            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+            SurfaceCpuAccessSet access;
+            if (surface)
+                static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));
+            static_cast<void>(
+                memory.unmap(mapping->second.address, mapping->second.size));
+            owner->second.erase(mapping);
+            if (surface_states_.at(id).expired())
+                surface_states_.erase(id);
+        }
+        return status(abi::success);
+    }
+    case 2: // IOSurfaceClientLock
+    case 3: { // IOSurfaceClientUnlock
+        if (!scalars.empty() || input.size() != 12 ||
+            output_capacity < (selector == 2 ? metadata_size : 4U))
+            break;
+        const auto id = read_word(input, 0);
+        const auto owner = clients_.find(client);
+        if (owner == clients_.end())
+            return status(abi::not_found);
+        const auto mapping = owner->second.find(id);
+        if (mapping == owner->second.end())
+            return status(abi::not_found);
+        const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+        if (!surface)
+            return status(abi::not_found);
+        SurfaceCpuAccessSet access;
+        if (!SurfaceStore::pin_shared_argb_access(*surface, access))
+            return status(abi::ipc_error);
+        auto& seed = mapping->second.state->seed;
+        if (selector == 3) {
+            if ((read_word(input, 4) & native_read_only) == 0)
+                ++seed;
+            std::vector<std::byte> reply(4);
+            write_integer(reply, 0, seed.load());
+            return { abi::success, { }, std::move(reply) };
+        }
+        return client_metadata(surface->mapping.metadata,
+            mapping->second.address, surface->data_offset, seed.load(),
+            mapping->second.state->storage != SurfaceStorage::Allocated);
+    }
+    case 10: { // IOSurfaceClientGetYCbCrMatrix
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            scalar_output_capacity < 1 || output_capacity != 0)
+            break;
+        const auto owner = clients_.find(client);
+        const auto id = static_cast<std::uint32_t>(scalars.front());
+        if (owner == clients_.end() || !owner->second.contains(id))
+            return status(abi::not_found);
+        const auto surface = surfaces_.shared_mapping(id, SurfaceStore::Lookup::ResolvedMachPort);
+        if (!surface)
+            return status(abi::not_found);
+        if (!surface_is_32bit(surface->metadata.pixel_format))
+            return status(abi::unsupported);
+        return { abi::success, { no_ycbcr_matrix }, { } };
+    }
+    case 16: { // IOSurfaceClient initialization reads five size limits.
+        if (!scalars.empty() || !input.empty() || output_capacity < 20)
+            break;
+        std::vector<std::byte> limits(20);
+        write_integer(limits, 0, native_offset_alignment - 1U);
+        write_integer(limits, 4, native_pitch_alignment - 1U);
+        write_integer(limits, 8, maximum_surface_dimension * 4U);
+        write_integer(limits, 12, maximum_surface_dimension);
+        write_integer(limits, 16, maximum_surface_dimension);
+        return { abi::success, { }, std::move(limits) };
+    }
+    case 17: // IOSurfaceIncrementUseCount
+    case 18: // IOSurfaceDecrementUseCount
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            scalar_output_capacity != 0 || output_capacity != 0)
+            break;
+        return status(change_surface_use(client,
+            static_cast<std::uint32_t>(scalars.front()), selector == 17));
+    case 24: // IOSurfaceClientSetTiled
+    case 25: { // IOSurfaceClientIsTiled
+        const bool setting = selector == 24;
+        if (!input.empty() || scalars.size() != (setting ? 2U : 1U) ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            (setting ? scalar_output_capacity != 0 : scalar_output_capacity < 1) ||
+            output_capacity != 0)
+            break;
+        const auto owner = clients_.find(client);
+        const auto id = static_cast<std::uint32_t>(scalars.front());
+        if (owner == clients_.end())
+            return status(abi::not_found);
+        const auto mapping = owner->second.find(id);
+        if (mapping == owner->second.end())
+            return status(abi::not_found);
+        const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+        SurfaceCpuAccessSet access;
+        if (surface && !SurfaceStore::pin_shared_argb_access(*surface, access))
+            return status(abi::ipc_error);
+        auto& state = *mapping->second.state;
+        if (!setting)
+            return { abi::success, { state.tiled ? 1U : 0U }, { } };
+        if (scalars[1] > 1)
+            return status(abi::unsupported);
+        state.tiled = scalars[1] != 0;
+        return status(abi::success);
+    }
+    default:
+        return status(abi::unsupported);
+    }
+    return status(abi::bad_argument);
+}
+
+std::uint32_t Arm64DisplayResources::submit_swap(
+    std::uint32_t pid, std::uint32_t connection, std::span<const std::byte> packet,
+    std::uint32_t signaled_layers)
+try
+{
+    // N51 SwapBegin clears the working packet. SwapSetLayer marks only the
+    // planes supplied by this transaction, so keep previously submitted planes
+    // and their IOSurface leases until a later change replaces them.
+    if (packet.size() != 0x138)
+        return abi::bad_argument;
+    constexpr std::size_t surface_ids = 0x1c;
+    constexpr std::size_t source_rectangles = 0x2c;
+    constexpr std::size_t destination_rectangles = 0xcc;
+    constexpr std::size_t enabled_planes = 0x10c;
+    constexpr std::size_t completed_planes = 0x110;
+    constexpr std::size_t background_color = 0x114;
+    constexpr std::size_t transforms = 0x11c;
+    const auto enabled = read_word(packet, enabled_planes) &
+        (swap_layer_mask | swap_background_bit);
+    if (enabled == 0)
+        return abi::success;
+    Swap swap { pid, connection, read_word(packet, 0x18), enabled,
+        (read_word(packet, completed_planes) | signaled_layers | swap_background_bit) &
+            enabled,
+        read_word(packet, background_color), { } };
+
+    const auto read_rect = [&](std::size_t offset) {
+        const auto value = [&](std::size_t position) {
+            return static_cast<float>(
+                std::bit_cast<std::int32_t>(read_word(packet, position)));
+        };
+        return FramebufferRectangle {
+            value(offset), value(offset + 4), value(offset + 8), value(offset + 12)
+        };
+    };
+    for (std::size_t index = 0; index < swap.layers.size(); ++index) {
+        const auto bit = 1U << index;
+        if ((enabled & bit) == 0)
+            continue;
+        const auto id = read_word(packet, surface_ids + index * 4U);
+        const auto source = read_rect(source_rectangles + index * 16U);
+        const auto destination = read_rect(destination_rectangles + index * 16U);
+        if (id == 0 || source.width == 0 || source.height == 0 ||
+            destination.width == 0 || destination.height == 0) {
+            swap.completed |= bit;
+            continue;
+        }
+        if (source.width < 0 || source.height < 0 ||
+            destination.width < 0 || destination.height < 0)
+            return abi::bad_argument;
+        if (read_word(packet, transforms + index * 4U) != 0)
+            return abi::unsupported;
+        auto pages = retain_surface_pages(pid, id);
+        if (!pages)
+            return abi::not_found;
+        if (!surface_is_32bit(pages->mapping.metadata.pixel_format))
+            return abi::unsupported;
+        swap.layers[index] = {
+            std::make_shared<SurfaceStore::SharedPages>(std::move(*pages)),
+            source, destination
+        };
+    }
+    if (queued_swaps_.empty() && swap.completed == swap.enabled)
+        return present_swap(swap);
+
+    queued_swaps_.push_back(std::move(swap));
+    return abi::success;
+} catch (const std::bad_alloc&) {
+    return abi::no_memory;
+}
+
+std::optional<std::uint32_t> Arm64DisplayResources::signal_queued_swap(
+    std::uint32_t token, std::uint32_t layer)
+{
+    if (layer >= layers_.size())
+        return abi::bad_argument;
+    const auto swap = std::ranges::find(queued_swaps_, token, &Swap::token);
+    if (swap == queued_swaps_.end())
+        return std::nullopt;
+    const auto bit = 1U << layer;
+    if ((swap->enabled & bit) == 0)
+        return abi::bad_argument;
+    swap->completed |= bit;
+    return present_ready_swaps();
+}
+
+bool Arm64DisplayResources::has_queued_swap(std::optional<std::uint32_t> token) const
+{
+    return token ? std::ranges::find(queued_swaps_, *token, &Swap::token) !=
+                       queued_swaps_.end()
+                 : !queued_swaps_.empty();
+}
+
+void Arm64DisplayResources::cancel_queued_swaps(std::uint32_t connection)
+{
+    if (std::erase_if(queued_swaps_, [connection](const Swap& swap) {
+            return swap.connection == connection;
+        }) != 0) {
+        static_cast<void>(present_ready_swaps());
+    }
+}
+
+bool Arm64DisplayResources::cancel_queued_swap(std::uint32_t token, std::uint32_t layer)
+{
+    const auto swap = std::ranges::find(queued_swaps_, token, &Swap::token);
+    if (swap == queued_swaps_.end() || layer >= swap->layers.size() ||
+        !(swap->enabled & ~swap->completed & (1U << layer)))
+        return false;
+    queued_swaps_.erase(swap);
+    static_cast<void>(present_ready_swaps());
+    return true;
+}
+
+std::uint32_t Arm64DisplayResources::present_ready_swaps()
+{
+    auto status = abi::success;
+    while (!queued_swaps_.empty() &&
+           queued_swaps_.front().completed == queued_swaps_.front().enabled) {
+        auto swap = std::move(queued_swaps_.front());
+        queued_swaps_.pop_front();
+        const auto result = present_swap(swap);
+        if (status == abi::success)
+            status = result;
+    }
+    return status;
+}
+
+std::uint32_t Arm64DisplayResources::present_swap(const Swap& swap)
+try
+{
+    auto layers = layers_;
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        if ((swap.enabled & (1U << index)) != 0)
+            layers[index] = swap.layers[index];
+    }
+    auto background = background_argb_;
+    if ((swap.enabled & swap_background_bit) != 0) {
+        const auto abgr = swap.background;
+        background = (abgr & 0xff00ff00U) | ((abgr & 0xffU) << 16U) |
+                     ((abgr >> 16U) & 0xffU);
+    }
+    const auto geometry = display_.geometry();
+    std::vector<std::uint32_t> pixels;
+    DisplayFrame::SharedPixels shared;
+    const bool single = std::ranges::count_if(layers,
+        [](const auto& layer) { return bool(layer.surface); }) == 1;
+    for (const auto& layer : layers) {
+        if (!layer.surface)
+            continue;
+        // A full deferred publication already owns the exact CPU-oriented
+        // pixels. Pin *before* consulting its generation: an outstanding GPU
+        // draw has not changed the CPU version yet.
+        const auto& backing = layer.surface->mapping.metadata;
+        if (auto* gate = SurfaceStore::shared_page_publication_gate(*layer.surface)) {
+            SurfaceStore::PublishedFrameInfo info;
+            {
+                auto pin = gate->cpu_access();
+                if (!pin)
+                    return abi::ipc_error;
+                info = SurfaceStore::read_frame_pinned(*layer.surface, pin);
+            }
+            const auto& frame = info.frame;
+            if (!frame)
+                return abi::ipc_error;
+            const FramebufferRectangle full { 0, 0, static_cast<float>(geometry.width),
+                static_cast<float>(geometry.height) };
+            if (single && backing.width == geometry.width && backing.height == geometry.height &&
+                layer.source == full && layer.destination == full &&
+                (!background || info.coverage.all_opaque == true)) {
+                shared = { frame, &frame->pixels };
+                break;
+            }
+            blend_framebuffer_layer(pixels, geometry, frame->pixel_span(),
+                { backing.width, backing.height }, layer.source, layer.destination, background, &info.coverage);
+            continue;
+        }
+        auto source = SurfaceStore::read_shared_argb(*layer.surface);
+        if (!source)
+            return abi::ipc_error;
+        blend_framebuffer_layer(pixels, geometry, *source,
+            { backing.width, backing.height }, layer.source, layer.destination,
+            background);
+        recycle_pixel_buffer(std::move(*source));
+    }
+    if (!shared && pixels.empty()) {
+        pixels = acquire_pixel_buffer(geometry.pixel_count());
+        std::fill(pixels.begin(), pixels.end(), background);
+    }
+    if (shared)
+        display_.replace_shared_pixels(std::move(shared), swap.pid);
+    else
+        display_.replace_pixels(std::move(pixels), swap.pid);
+    layers_ = std::move(layers);
+    background_argb_ = background;
+    display_.present(swap.pid);
+    if (display_.powered_on())
+        current_swap_token_ = swap.token;
+    return abi::success;
+} catch (const std::bad_alloc&) {
+    return abi::no_memory;
+}
+
+bool Arm64DisplayResources::has_surface_client(
+    std::uint32_t pid, std::uint32_t connection) const
+{
+    const Client client { pid, connection };
+    return clients_.contains(client) || uses_.contains(client);
+}
+
+void Arm64DisplayResources::close_surface_client(
+    AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection)
+{
+    close_surface_client(&memory, pid, connection);
+}
+
+void Arm64DisplayResources::close_surface_client(
+    AddressSpace64* memory, std::uint32_t pid, std::uint32_t connection)
+{
+    const Client client { pid, connection };
+    if (const auto mappings = clients_.find(client); mappings != clients_.end()) {
+        for (const auto& [id, mapping] : mappings->second) {
+            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
+            SurfaceCpuAccessSet access;
+            if (surface)
+                static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));
+            if (memory)
+                static_cast<void>(memory->unmap(mapping.address, mapping.size));
+        }
+        clients_.erase(mappings);
+    }
+    uses_.erase(client);
+    std::erase_if(surface_states_,
+        [](const auto& item) { return item.second.expired(); });
+}
+
+void Arm64DisplayResources::retire_process(std::uint32_t pid)
+{
+    std::erase_if(
+        clients_, [pid](const auto& item) { return item.first.first == pid; });
+    std::erase_if(
+        uses_, [pid](const auto& item) { return item.first.first == pid; });
+    std::erase_if(surface_states_,
+        [](const auto& item) { return item.second.expired(); });
+}
+
+} // namespace ilemu

@@ -441,12 +441,7 @@ try {
             }
             ready.set_return(presented ? 1U : 0U);
         };
-        enter_graphics_call(completed, [this, finish](UserlandHleCall& ready) {
-            if (pending_program_target_)
-                await_program_flush(ready, finish);
-            else
-                finish(ready);
-        });
+        enter_graphics_call(completed, finish);
     };
     if (!renderbuffer.drawable_surface_id) {
         // A skipped frame leaves the last guest composition visible. Acquire
@@ -504,10 +499,6 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
             ready.set_return(0U);
             return;
         }
-        if (pending_program_target_) {
-            await_program_flush(ready, retry);
-            return;
-        }
         const auto found =
             std::ranges::find_if(contexts_, [&](const auto& entry) {
                 return entry.second.identity == context_id;
@@ -518,6 +509,11 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
         }
         auto& context = found->second;
         const auto buffer = context.sharegroup->renderbuffers.find(name);
+        if (buffer != context.sharegroup->renderbuffers.end())
+            for (const auto& [key, entry] : pending_program_targets_)
+                if (samples_target(entry.binding, buffer->second.color_texture) ||
+                    (surface && entry.binding.backing_identifier == surface))
+                    return await_program_flush(ready, retry, key);
         if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.identity != renderbuffer_id ||
             (window == 0U && buffer->second.native_window != 0U)) {
@@ -591,6 +587,27 @@ void OpenGlesHle::resolve_multisample(UserlandHleCall& call)
             static_cast<std::uint32_t>(top - bottom) };
     }
     write_native_async(call, *target, rectangle, 0, &*source);
+}
+
+void OpenGlesHle::set_bind_renderbuffer(const StateCall& call)
+{
+    auto* context = call.context;
+    if (context == nullptr) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
+        return;
+    }
+    if (call.argument(0) != gles_abi::renderbuffer) {
+        set_gl_error(call.processor, gles_abi::invalid_enum);
+        return;
+    }
+    const auto name = call.argument(1);
+    if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
+        return;
+    }
+    if (name)
+        context->sharegroup->renderbuffers.at(name).created = true;
+    context->bound_renderbuffer = name;
 }
 
 void OpenGlesHle::set_bind_framebuffer(const StateCall& call)
@@ -740,8 +757,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glIsFramebuffer", is_framebuffer);
     add("_glIsFramebufferOES", is_framebuffer);
     const auto bind_framebuffer = setter(&OpenGlesHle::set_bind_framebuffer);
-    add("_glBindFramebuffer", bind_framebuffer);
-    add("_glBindFramebufferOES", bind_framebuffer);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindFramebuffer", bind_framebuffer, UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindFramebufferOES", bind_framebuffer, UserlandHleRegistry::StateAbi::ContextFirst);
     const auto framebuffer_texture_2d = [this](UserlandHleCall& call) {
         framebuffer_texture(call);
     };
@@ -938,27 +957,11 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     };
     add("_glIsRenderbuffer", is_renderbuffer);
     add("_glIsRenderbufferOES", is_renderbuffer);
-    const auto bind_renderbuffer = [this](UserlandHleCall& call) {
-        auto* context = current_context(call);
-        if (context == nullptr) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (call.argument(0) != gles_abi::renderbuffer) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        const auto name = call.argument(1);
-        if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (name)
-            context->sharegroup->renderbuffers.at(name).created = true;
-        context->bound_renderbuffer = name;
-    };
-    add("_glBindRenderbuffer", bind_renderbuffer);
-    add("_glBindRenderbufferOES", bind_renderbuffer);
+    const auto bind_renderbuffer = setter(&OpenGlesHle::set_bind_renderbuffer);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindRenderbuffer", bind_renderbuffer, UserlandHleRegistry::StateAbi::ContextFirst);
+    registry.register_state_function(std::string { opengles_image },
+        "_glBindRenderbufferOES", bind_renderbuffer, UserlandHleRegistry::StateAbi::ContextFirst);
     const auto storage = [this](UserlandHleCall& call) {
         renderbuffer_storage(call);
     };

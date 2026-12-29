@@ -13,7 +13,7 @@ namespace ilemu {
 
 namespace {
 
-    constexpr std::array<DeviceModel, 11> models {
+    constexpr std::array<DeviceModel, 12> models {
         DeviceModel {
             .identity = {
                 .product_type = "iPhone1,1",
@@ -49,6 +49,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = true,
             },
+            .audio = AudioHardwareProfile::BasebandMicrophone,
             .camera = {
                 .isp_generation = CameraIspGeneration::H1,
                 .iokit_service_class = "AppleH1CamIn",
@@ -158,6 +159,10 @@ namespace {
                 .board_config = "N90AP",
                 .activation_hardware_model = "N90DEV",
                 .model_number = "MC603",
+                .product_id = DeviceIdentity::ProductId {
+                    0x1e, 0xdd, 0x21, 0x60, 0x59, 0x20, 0x2d, 0x7c, 0xf2, 0x6c,
+                    0x0e, 0x50, 0x98, 0x97, 0x7a, 0x6c, 0xf5, 0x44, 0x36, 0xd9
+                },
             },
             .processor = {
                 .soc = "Apple A4 (S5L8930)",
@@ -205,6 +210,10 @@ namespace {
                 .board_config = "N94AP",
                 .activation_hardware_model = "N94DEV",
                 .model_number = "MD235",
+                .product_id = DeviceIdentity::ProductId {
+                    0xc0, 0x79, 0xcf, 0x0f, 0x89, 0x3f, 0xe5, 0x1f, 0x5f, 0xe7,
+                    0xe1, 0x9c, 0xe5, 0xa2, 0x4f, 0x81, 0xcd, 0x85, 0x4a, 0xeb
+                },
             },
             .processor = {
                 .soc = "Apple A5 (S5L8940)",
@@ -257,6 +266,10 @@ namespace {
                 .board_config = "N41AP",
                 .activation_hardware_model = "N41DEV",
                 .model_number = "MD634",
+                .product_id = DeviceIdentity::ProductId {
+                    0x78, 0x6a, 0x8a, 0x7e, 0xdd, 0x3a, 0xf8, 0xec, 0x39, 0x3f,
+                    0x22, 0xeb, 0x40, 0x7b, 0x58, 0x6c, 0xf7, 0xeb, 0xb2, 0xfd
+                },
             },
             .processor = {
                 .soc = "Apple A6 (S5L8950)",
@@ -288,6 +301,14 @@ namespace {
                     .geometry = { 720U, 480U },
                 },
             },
+            .input = {
+                // N41AP /buttons/function-button_ringerab, GPIO pin 4.
+                .ringer_switch_function =
+                    DeviceInputProfile::RingerSwitchFunction {
+                        0x00, 0x00, 0x00, 0x0f, 0x4f, 0x49, 0x50, 0x47,
+                        0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                    },
+            },
             .keybag = virtual_keybag_capabilities,
             .baseband = {
                 .transport = BasebandTransport::Offline,
@@ -304,6 +325,48 @@ namespace {
                 .max_still_width = 3264,
                 .max_still_height = 2448,
             },
+        },
+        DeviceModel {
+            .identity = {
+                .product_type = "iPhone6,1",
+                .board_config = "N51AP",
+                .model_number = "ME305",
+            },
+            .processor = {
+                .soc = "Apple A7 (S5L8960)",
+                .model = ArmCpuModelKind::AppleCyclone,
+                .bus_hz = 100'000'000,
+                // iPhone6,1 on iOS 7.0.1 exposes a shared 1024 KiB L2 cache.
+                // https://browser.geekbench.com/v3/cpu/81095
+                .topology = GuestCpuTopology::symmetric_cores(2U, 1'300'000'000U,
+                    GuestCpuPerformanceClass::Performance,
+                    guest_cpu_isa::armv8 | guest_cpu_isa::armv7 |
+                        guest_cpu_isa::thumb | guest_cpu_isa::thumb2,
+                    11U, 1'048'576U),
+            },
+            .memory = {
+                .ram_bytes = 1024ULL * 1024ULL * 1024ULL,
+                .storage_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL,
+            },
+            .screen = {
+                .panel = DisplayGeometry { 640U, 1136U },
+                .user_interface = DisplayGeometry { 320U, 568U },
+                .accelerator = GraphicsAcceleratorKind::PowerVrG6430,
+                .framebuffer_service_class = "AppleCLCD",
+                .graphics_services = {
+                    .device_name = "iPhone",
+                    .marketing_name = "iPhone 5s",
+                    .supports_multitasking = true,
+                    .supports_cellular_data = true,
+                },
+            },
+            .keybag = virtual_keybag_capabilities,
+            .baseband = {
+                .transport = BasebandTransport::Offline,
+                .device_available = true,
+            },
+            .audio =
+                AudioHardwareProfile::CodecBasebandVoiceRoutingSpeakerProtection,
         },
         DeviceModel {
             .identity = {
@@ -340,6 +403,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
         },
         DeviceModel {
             .identity = {
@@ -376,6 +440,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
         },
         DeviceModel {
             .identity = {
@@ -417,6 +482,7 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
             },
+            .audio = AudioHardwareProfile::CodecPlaybackOnly,
             .ambient_light_sensor = {},
         },
         DeviceModel {
@@ -467,6 +533,10 @@ namespace {
                 .board_config = "K93AP",
                 .activation_hardware_model = "K93DEV",
                 .model_number = "MC770",
+                .product_id = DeviceIdentity::ProductId {
+                    0x83, 0x26, 0x39, 0x82, 0x0b, 0x5d, 0x5d, 0x92, 0xa6, 0x84,
+                    0xbd, 0xc1, 0x5a, 0x97, 0x25, 0xc3, 0xe2, 0x9c, 0xc1, 0x3c
+                },
             },
             .processor = {
                 .soc = "Apple A5 (S5L8940)",

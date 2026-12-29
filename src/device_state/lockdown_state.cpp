@@ -12,6 +12,7 @@
 #include <string>
 
 #include "foundation/macho.hpp"
+#include "foundation/process_loader.hpp"
 
 #if defined(ILEMU_HAS_LIBPLIST)
 #include <memory>
@@ -231,8 +232,16 @@ LockdownCapabilities detect_lockdown_capabilities(
         status_error) {
         return profile;
     }
-    const auto image = MachOImage::parse(image_path, architecture);
-    profile.brick_state = image.find_symbol(brick_state_symbol) != nullptr;
+    // SpringBoard belongs to the installed firmware and can use a different
+    // ABI from the guest executable selected for this boot.
+    if (select_process_image_abi(image_path, architecture) ==
+        ProcessImageAbi::Arm64) {
+        const auto image = MachOImage::parse_arm64(image_path);
+        profile.brick_state = image.find_symbol(brick_state_symbol) != nullptr;
+    } else {
+        const auto image = MachOImage::parse(image_path, architecture);
+        profile.brick_state = image.find_symbol(brick_state_symbol) != nullptr;
+    }
     return profile;
 }
 

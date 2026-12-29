@@ -40,18 +40,20 @@ namespace mach_task_identity {
     [[nodiscard]] std::uint32_t name_port_locked(
         KernelSharedState& state, std::uint32_t pid);
 
-    // Installs the task-local names for PID 1 while allocating distinct global
-    // ipc_port objects for its task, thread, and bootstrap/job ports.
+    enum class InitialBootstrapPort { Null, CompatibilityReceive };
+
+    // Installs the task-local names for PID 1 and its task and thread objects.
     [[nodiscard]] bool initialize_root(
         KernelSharedState& state, ProcessContext& process);
+    [[nodiscard]] bool initialize_root(KernelSharedState& state,
+        ProcessContext& process, InitialBootstrapPort bootstrap);
 
     // Creates a child ipc_space. Task/thread self names intentionally reuse the
-    // initial local ABI values; the parent receives a separately copied-out
-    // child task capability, and the bootstrap special-port object is inherited
-    // without treating either task's local name as an object identifier.
+    // initial local ABI values. The bootstrap special-port object is inherited
+    // and a Mach task creation may copy its child capability out to the parent.
     [[nodiscard]] bool inherit_child(KernelSharedState& state,
         const ProcessContext& parent, ProcessContext& child,
-        bool inherit_registered_ports);
+        bool inherit_registered_ports, bool copyout_child_task = true);
 
 } // namespace mach_task_identity
 } // namespace ilemu

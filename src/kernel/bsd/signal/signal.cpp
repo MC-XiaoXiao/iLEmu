@@ -13,6 +13,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/darwin_signal_context.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "../../mach/support.hpp"
 #include <algorithm>
@@ -155,6 +156,16 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     if (process_.exited)
         return 0;
 
+    // Process-directed psignal posts NOTE_SIGNAL even for ignored or masked
+    // signals. Thread-directed signals do not reach the process's knotes.
+    if (!processor) {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (const auto& notes = shared_state_->kevent_notifications) {
+            notes->post_signal(process_.pid, signal);
+            shared_state_->note_io_event_transition();
+        }
+    }
+
     // Signal knotes count posts independently of the thread mask and
     // disposition. The serial kernel owns both the post and copyout.
     if (poll_gate_.attached()) {
@@ -276,15 +287,21 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
 std::uint32_t CompatibilityKernel::signal_process(
     std::uint32_t target_pid, std::uint32_t signal)
 {
-    const auto target = shared_state_->processes.find(target_pid);
-    if (target == shared_state_->processes.end())
-        return darwin::error::no_such_process;
-    if (target->second.exited)
-        return 0;
-    if (process_.effective_uid != 0 && process_.effective_uid != target->second.uid)
-        return darwin::error::operation_not_permitted;
+    {
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(target_pid);
+        if (target == shared_state_->processes.end())
+            return darwin::error::no_such_process;
+        if (target->second.exited)
+            return 0;
+        if (process_.effective_uid != 0 && process_.effective_uid != target->second.uid)
+            return darwin::error::operation_not_permitted;
+    }
     if (signal == 0)
         return 0;
+    if (signal == darwin::signal::kill && output_.verbose())
+        output_.marker("[signal] kill caller=" + std::to_string(process_.pid) +
+            " target=" + std::to_string(target_pid));
     return signal_delivery_handler_
                ? signal_delivery_handler_(target_pid, signal)
            : target_pid == process_.pid
@@ -435,10 +452,13 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
             return;
         }
         const auto target_pid = static_cast<std::uint32_t>(pid);
-        const auto target = shared_state_->processes.find(target_pid);
-        if (target == shared_state_->processes.end() || target->second.exited) {
-            bsd_error(cpu, darwin::error::no_such_process);
-            return;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            const auto target = shared_state_->processes.find(target_pid);
+            if (target == shared_state_->processes.end() || target->second.exited) {
+                bsd_error(cpu, darwin::error::no_such_process);
+                return;
+            }
         }
         const auto reason_code = static_cast<std::uint64_t>(registers[2]) |
                                  (static_cast<std::uint64_t>(registers[3]) << 32U);
@@ -475,6 +495,7 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
             requested_pid == 0 ? process_.membership->group()
                                : static_cast<std::uint32_t>(
                                      -static_cast<std::int64_t>(requested_pid));
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
         for (const auto& [pid, record] : shared_state_->processes) {
             if (record.exited) {
                 continue;
@@ -493,9 +514,12 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
     bool found = false;
     bool permitted = false;
     for (const auto target_pid : targets) {
-        const auto target = shared_state_->processes.find(target_pid);
-        if (target == shared_state_->processes.end()) {
-            continue;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            const auto target = shared_state_->processes.find(target_pid);
+            if (target == shared_state_->processes.end()) {
+                continue;
+            }
         }
         found = true;
         const auto error = signal_process(target_pid, signal);

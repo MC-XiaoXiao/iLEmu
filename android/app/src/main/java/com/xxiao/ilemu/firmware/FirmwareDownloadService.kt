@@ -54,7 +54,7 @@ class FirmwareDownloadService : Service() {
         repository = ContainerRepository(this)
         firmwareStore = DownloadedFirmwareStore(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "固件下载", NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, getString(R.string.download_notification_channel_name), NotificationManager.IMPORTANCE_LOW))
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,10 +84,10 @@ class FirmwareDownloadService : Service() {
                         runCatching {
                             val waiting = repository.get(id)
                             DownloadState.write(repository, waiting, DownloadState.read(repository, waiting)
-                                .copy(phase = "等待下载", error = "另一固件任务正在进行，请完成后继续"))
+                                .copy(phase = DownloadPhase.WAITING, error = getString(R.string.download_another_task_running_error)))
                         }
                         main.post {
-                            android.widget.Toast.makeText(applicationContext, "另一固件任务正在进行", android.widget.Toast.LENGTH_SHORT).show()
+                            android.widget.Toast.makeText(applicationContext, R.string.download_another_task_running_toast, android.widget.Toast.LENGTH_SHORT).show()
                         }
                     }
                     if (container == null) stopIfIdle()
@@ -105,26 +105,28 @@ class FirmwareDownloadService : Service() {
             // even if the user has never opened the firmware settings.
             firmwareStore.migrateLegacy()
             val entry = repository.get(id)
-            check(ContainerTasks.reserve(id)) { "容器正在使用中" }
+            check(ContainerTasks.reserve(id)) { getString(R.string.error_container_in_use) }
             container = entry
             lastStagePublishAt = 0L
-            state = DownloadState.read(repository, entry).copy(phase = "连接中", error = "", warning = "", stagePercent = -1)
+            state = DownloadState.read(repository, entry).copy(phase = DownloadPhase.CONNECTING, error = "", warning = "", stagePercent = -1)
             publish()
             if (paused) {
-                state = state.copy(phase = "已暂停")
+                state = state.copy(phase = DownloadPhase.PAUSED)
                 publish()
                 finish()
                 return
             }
-            val release = FirmwareRelease.fromJson(entry.firmware?.json() ?: error("未选择固件"))
+            val release = FirmwareRelease.fromJson(entry.firmware?.json() ?: error(getString(R.string.firmware_not_selected)))
             val firmwareDir = firmwareStore.directory.apply { mkdirs() }
             val filename = DownloadedFirmwareStore.filenameFor(release)
-            check(DownloadedFirmwareStore.reserve(filename)) { "固件文件正在使用中，请稍候" }
+            check(DownloadedFirmwareStore.reserve(filename)) { getString(R.string.firmware_file_in_use_wait) }
             lockedFirmware = filename
             val verified = firmwareStore.firmwareFile(release)
             val partial = firmwareStore.partialFile(release)
             val existingPartial = if (partial.isFile) partial.length() else 0L
-            check(verified.isFile || firmwareDir.usableSpace > (release.size - existingPartial).coerceAtLeast(0) + 64L * 1024 * 1024) { "存储空间不足" }
+            check(verified.isFile || firmwareDir.usableSpace > (release.size - existingPartial).coerceAtLeast(0) + 64L * 1024 * 1024) {
+                getString(R.string.error_insufficient_storage)
+            }
             if (verified.isFile) {
                 finishDownload(entry, release, verified)
             } else {
@@ -169,7 +171,7 @@ class FirmwareDownloadService : Service() {
             val length = info.totalLength
             val blocks = info.blockCount
             enqueueCallback(task) {
-                state = state.copy(phase = "下载中", bytes = offset, total = length,
+                state = state.copy(phase = DownloadPhase.DOWNLOADING, bytes = offset, total = length,
                     connections = blocks, resumed = fromBreakpoint, stagePercent = -1)
                 publish()
             }
@@ -186,7 +188,7 @@ class FirmwareDownloadService : Service() {
                     finishDownload(entry, release, partial)
                 } else {
                     val canceled = paused || cause == EndCause.CANCELED
-                    state = state.copy(phase = if (canceled) "已暂停" else "下载失败",
+                    state = state.copy(phase = if (canceled) DownloadPhase.PAUSED else DownloadPhase.DOWNLOAD_FAILED,
                         error = if (canceled) "" else realCause?.message ?: "", stagePercent = -1)
                     publish()
                     finish()
@@ -195,7 +197,7 @@ class FirmwareDownloadService : Service() {
         }
     }
 
-    private fun publishStage(phase: String, percent: Int?) {
+    private fun publishStage(phase: DownloadPhase, percent: Int?) {
         val normalized = percent?.coerceIn(0, 100) ?: -1
         val now = SystemClock.elapsedRealtime()
         val phaseChanged = state.phase != phase
@@ -209,11 +211,11 @@ class FirmwareDownloadService : Service() {
 
     private fun finishDownload(entry: Container, release: FirmwareRelease, file: File) {
         try {
-            state = state.copy(phase = "校验中", bytes = file.length(), total = release.size, stagePercent = 0)
+            state = state.copy(phase = DownloadPhase.VERIFYING, bytes = file.length(), total = release.size, stagePercent = 0)
             lastStagePublishAt = SystemClock.elapsedRealtime()
             publish()
             try {
-                val warning = FirmwareTransfer.verify(file, release, { paused }) { pct -> publishStage("校验中", pct) }
+                val warning = FirmwareTransfer.verify(this, file, release, { paused }) { pct -> publishStage(DownloadPhase.VERIFYING, pct) }
                 state = state.copy(warning = warning)
             } catch (error: Exception) {
                 if (!paused) { file.delete(); task?.let { OkDownload.with().breakpointStore().remove(it.id) } }
@@ -221,23 +223,23 @@ class FirmwareDownloadService : Service() {
             }
             val verified = firmwareStore.firmwareFile(release)
             if (file != verified) {
-                if (verified.exists()) check(verified.delete()) { "无法覆盖已有固件" }
-                check(file.renameTo(verified)) { "无法保存校验后的固件" }
+                if (verified.exists()) check(verified.delete()) { getString(R.string.firmware_overwrite_failed) }
+                check(file.renameTo(verified)) { getString(R.string.firmware_save_verified_failed) }
             }
-            publishStage("保存固件", null)
+            publishStage(DownloadPhase.SAVING_FIRMWARE, null)
             ContainerStorage(this).exportFirmware(entry, verified)
             FirmwarePreparation(this).prepare(repository.get(entry.id), verified, { paused }) { phase, percent ->
                 publishStage(phase, percent)
             }
-            state = state.copy(phase = "固件已就绪", error = "", stagePercent = -1); publish()
+            state = state.copy(phase = DownloadPhase.READY, error = "", stagePercent = -1); publish()
         } catch (error: Exception) {
-            if (paused) { state = state.copy(phase = "已暂停", stagePercent = -1); publish() } else fail(error)
+            if (paused) { state = state.copy(phase = DownloadPhase.PAUSED, stagePercent = -1); publish() } else fail(error)
         } finally { finish() }
     }
 
     private fun fail(error: Exception) {
         val verified = container?.let { firmwareStore.firmwareFile(it)?.isFile } == true
-        state = state.copy(phase = if (verified) "固件准备失败" else "下载失败", error = error.message ?: error.toString(), stagePercent = -1)
+        state = state.copy(phase = if (verified) DownloadPhase.PREPARATION_FAILED else DownloadPhase.DOWNLOAD_FAILED, error = error.message ?: error.toString(), stagePercent = -1)
         publish()
     }
     private fun publish() {
@@ -245,12 +247,15 @@ class FirmwareDownloadService : Service() {
         DownloadState.write(repository, current, state)
         if (!destroyed) getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(current.name, state))
     }
-    private fun notification(title: String = "固件下载", state: DownloadState = DownloadState("连接中")): android.app.Notification {
+    private fun notification(
+        title: String = getString(R.string.download_notification_channel_name),
+        state: DownloadState = DownloadState(DownloadPhase.CONNECTING),
+    ): android.app.Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pause = PendingIntent.getService(this, 0, Intent(this, FirmwareDownloadService::class.java).setAction(PAUSE), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_download)
-            .setContentTitle(title).setContentText(state.summary).setContentIntent(open)
-            .setOnlyAlertOnce(true).setOngoing(true).addAction(0, "暂停", pause)
+            .setContentTitle(title).setContentText(state.summary(this)).setContentIntent(open)
+            .setOnlyAlertOnce(true).setOngoing(true).addAction(0, getString(R.string.download_notification_action_pause), pause)
             .setProgress(100, state.progressPercent ?: 0, state.progressPercent == null).build()
     }
     private fun foreground() {
@@ -265,8 +270,8 @@ class FirmwareDownloadService : Service() {
             // interruption ourselves before making the container available again.
             runCatching {
                 val committed = DownloadState.read(repository, current)
-                if (committed.phase != "固件已就绪" && committed.phase != "已暂停") {
-                    state = committed.copy(phase = "已暂停", error = "", stagePercent = -1)
+                if (committed.phase != DownloadPhase.READY && committed.phase != DownloadPhase.PAUSED) {
+                    state = committed.copy(phase = DownloadPhase.PAUSED, error = "", stagePercent = -1)
                     publish()
                 }
             }.onFailure {

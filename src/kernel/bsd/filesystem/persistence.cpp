@@ -31,7 +31,7 @@ void CompatibilityKernel::persist_hfs_metadata(
         return;
     const auto guest =
         (std::filesystem::path { "/" } / relative).generic_string();
-    if ((hfs_volumes_.for_guest_path(guest).mount_flags & 1U) != 0)
+    if ((hfs_volumes_.volume_for_path(guest).mount_flags & 1U) != 0)
         return; // Preserve the system partition's existing virtual overlay.
     if (!hfs::MetadataProvider::persist_override(metadata, update)) {
         if (metadata.object_type != 5U)

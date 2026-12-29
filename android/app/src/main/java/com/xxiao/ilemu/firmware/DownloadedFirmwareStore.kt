@@ -2,6 +2,7 @@ package com.xxiao.ilemu.firmware
 
 import android.content.Context
 import android.net.Uri
+import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.Container
 import com.xxiao.ilemu.containers.ContainerRepository
 import com.xxiao.ilemu.containers.ContainerTasks
@@ -137,11 +138,11 @@ internal class DownloadedFirmwareStore(context: Context) {
         val canonicalFile = file.canonicalFile
         require(isManagedFilename(file.name) &&
             canonicalFile.parentFile == canonicalDir &&
-            canonicalFile == File(canonicalDir, file.name))
+            canonicalFile == File(canonicalDir, file.name)) { context.getString(R.string.firmware_delete_failed) }
         val key = lockKey(file.name)
-        check(reserve(key)) { "固件正在使用中，暂不可删除" }
+        check(reserve(key)) { context.getString(R.string.firmware_file_in_use_delete) }
         try {
-            if (file.exists()) check(file.isFile && file.delete()) { "无法删除固件文件" }
+            if (file.exists()) check(file.isFile && file.delete()) { context.getString(R.string.firmware_delete_failed) }
             cleanupReferences(file.name, item.partial)
         } finally {
             release(key)

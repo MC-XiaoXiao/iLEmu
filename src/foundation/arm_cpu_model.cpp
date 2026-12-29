@@ -117,9 +117,9 @@ namespace {
         std::uint32_t clock_hz_;
     };
 
-    class Armv7CpuModel final : public ArmCpuModel {
+    class ModernArmCpuModel final : public ArmCpuModel {
     public:
-        Armv7CpuModel(ArmCpuModelKind kind, std::uint32_t clock_hz)
+        ModernArmCpuModel(ArmCpuModelKind kind, std::uint32_t clock_hz)
             : kind_ { kind }
             , clock_hz_ { clock_hz }
         {
@@ -138,7 +138,8 @@ namespace {
         [[nodiscard]] execution::IntegerDivideProfile
         integer_divide_profile() const noexcept override
         {
-            return kind_ == ArmCpuModelKind::AppleSwift
+            return kind_ == ArmCpuModelKind::AppleSwift ||
+                       kind_ == ArmCpuModelKind::AppleCyclone
                 ? execution::IntegerDivideProfile::ArmAndThumb
                 : execution::IntegerDivideProfile::None;
         }
@@ -146,7 +147,7 @@ namespace {
         [[nodiscard]] ArmArchitectureVersion
         architecture_version() const noexcept override
         {
-            return ArmArchitectureVersion::Armv7;
+            return arm_architecture_for_model(kind_);
         }
 
         [[nodiscard]] ArmUnpredictableInstructionPolicy
@@ -168,9 +169,8 @@ namespace {
             std::uint32_t, std::uint32_t instruction) const noexcept override
         {
             // Keep the common static issue baseline for the ARM/Thumb
-            // instructions shared with ARM1176. Dynarmic supplies the ARMv7
-            // decoder; this model is intentionally not a microarchitectural
-            // Cortex-A8/A9 simulator.
+            // instructions shared with ARM1176. Dynarmic supplies the
+            // decoder for the selected architecture.
             if (!thumb) {
                 return lookup_ticks(instruction, arm1176_arm_rules);
             }
@@ -201,7 +201,8 @@ std::unique_ptr<ArmCpuModel> make_arm_cpu_model(
     case ArmCpuModelKind::CortexA8:
     case ArmCpuModelKind::CortexA9:
     case ArmCpuModelKind::AppleSwift:
-        return std::make_unique<Armv7CpuModel>(kind, clock_hz);
+    case ArmCpuModelKind::AppleCyclone:
+        return std::make_unique<ModernArmCpuModel>(kind, clock_hz);
     }
     throw std::invalid_argument { "unsupported ARM CPU model" };
 }

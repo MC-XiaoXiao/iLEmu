@@ -135,15 +135,33 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
     std::uint32_t address, std::size_t size, bool writing,
     const ExecutionMemoryContext* context) const
 {
-    auto lock = metadata_lock(context);
-    if (!lock.owns_lock())
+    WriteLock lock { mutex_, std::defer_lock };
+    if (!parallel_access_ || (context ? context->exclusive_ : owns_exclusive_access()))
         return lock;
+    struct Scalar {
+        const AddressSpace* memory;
+        std::uint32_t address;
+        std::size_t size;
+    } scalar { this, address, size };
+    mutex_.lock_metadata(context ? context->lease_ : mutex_.current_lease(),
+        [](const void*, const void* operation) noexcept {
+            const auto& access = *static_cast<const Scalar*>(operation);
+            const auto& vm = *access.memory;
+            const auto base = access.address & ~(page_size - 1U);
+            const auto* page = vm.find_page_locked(base);
+            return access.size && access.size <= page_size - (access.address - base) &&
+                page && page->backing && !page->externally_mutable_backing() && !page->file_cached &&
+                !page->copy_on_write_possible && !vm.exclusive_write_observer_ &&
+                !page->backing->shared_write_tracking_enabled() && vm.native_memory_session_ &&
+                vm.native_memory_session_->has_canonical_page(base);
+        }, &scalar);
+    lock = WriteLock { mutex_, std::adopt_lock };
     const auto* page = find_page_locked(address);
     // Only resident, private scalar data has a proven local mutation boundary.
     // Shared aliases, faults, COW and observers retain the full safe point.
     if (size == 0 || size > page_size ||
         (address & (page_size - 1U)) > page_size - size ||
-        !page || !page->backing || page->shared_writable || page->file_cached ||
+        !page || !page->backing || page->externally_mutable_backing() || page->file_cached ||
         page->copy_on_write_possible || exclusive_write_observer_ ||
         page->backing->shared_write_tracking_enabled()) {
         mutex_.quiesce();
@@ -154,6 +172,8 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
         bool writing;
     } access { address / page_size, writing };
     mutex_.quiesce([](const void* resource, const void* operation) noexcept {
+        if (!resource)
+            return false; // Already checked canonical storage under metadata.
         const auto& view = *static_cast<const ParallelView*>(resource);
         const auto& access = *static_cast<const Access*>(operation);
         return view.writes.entries()[access.index] ||
@@ -174,7 +194,7 @@ void AddressSpace::grant_parallel_page_locked(std::uint32_t address, bool writin
     const auto* page = find_page_locked(base);
     // Cross-address-space writable aliases and observed shared storage retain
     // the existing checked path. COW writes detach before reaching this point.
-    if (!page || !page->backing || page->shared_writable ||
+    if (!page || !page->backing || page->externally_mutable_backing() ||
         page->backing->shared_write_tracking_enabled() ||
         !jit_read_page_table_)
         return;

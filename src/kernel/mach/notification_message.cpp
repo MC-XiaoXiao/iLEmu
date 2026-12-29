@@ -228,6 +228,7 @@ Notifications::Result Notifications::register_locked(KernelSharedState& state,
     Result result;
     if (old != state.mach_dead_name_notifications.end()) {
         result.previous = old->second.notify_object;
+        state.unindex_notification(old->second.target_object, key);
         state.mach_dead_name_notifications.erase(old);
         if (!needs_slot)
             table->release();
@@ -239,6 +240,7 @@ Notifications::Result Notifications::register_locked(KernelSharedState& state,
     if (notify != 0U && immediate) {
         enqueue_send_possible_notification_locked(state, notify, name);
     } else if (needs_slot) {
+        state.notifications_by_target[entry->object].insert(key);
         state.mach_dead_name_notifications.emplace(key,
             KernelSharedState::MachDeadNameNotificationRequest {
                 entry->object, notify, sync, send_possible, sync != 0U });

@@ -3,6 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_foundation_memory STATIC
+    memory/address_space64.cpp
     content_identity.cpp
     memory/file_page_cache.cpp
     memory/native_canonical_storage.cpp
@@ -49,6 +50,8 @@ add_library(ilemu_foundation STATIC
     arm_cpu_model.cpp
     arm_unpredictable_instruction.cpp
     cpu.cpp
+    cpu64.cpp
+    cpu64_memory.cpp
     cpu_independent_executor.cpp
     code_signature.cpp
     darwin_notify_state_hle.cpp
@@ -86,6 +89,7 @@ add_library(ilemu_foundation STATIC
     firmware_routine.cpp
     dyld_cache_lookup_hle.cpp
     memory_routine_hle.cpp
+    memory_routine_hle64.cpp
     output.cpp
     performance.cpp
     process_loader.cpp
@@ -96,6 +100,7 @@ add_library(ilemu_foundation STATIC
     unicode_search_hle.cpp
     userland_hle_pending.cpp
     userland_hle.cpp
+    userland_hle64.cpp
     userland_hle_guard.cpp
     userland_hle_frontend.cpp
     virtual_clock.cpp)

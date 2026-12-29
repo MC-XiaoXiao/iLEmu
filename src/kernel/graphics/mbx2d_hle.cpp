@@ -589,10 +589,8 @@ void Mbx2dHle::set_feature(
             return;
         }
     }
-    if (enabled) {
-        state->enabled_features.insert(feature);
-    } else {
-        state->enabled_features.erase(feature);
+    state->set_feature(feature, enabled);
+    if (!enabled) {
         // LayerKit brackets its affine/quad pass with the rotation feature.
         // The scissor programmed for that pass must not leak into the regular
         // 2D blits which follow (notably the lock-screen bottom bar).
@@ -657,15 +655,18 @@ SurfaceStore::CpuImportResult Mbx2dHle::synchronize_host_source(
     // LayerKit can retain an MBX handle across multiple guest-side revisions
     // without issuing another FlushSurfaces call. Publish exact guest changes
     // when that handle is consumed, preserving unrelated GPU-owned pixels.
-    const auto started = std::chrono::steady_clock::now();
+    const bool diagnostic = performance_counters().enabled();
+    const auto started = diagnostic ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point {};
     const auto synchronized = surface_store_->try_synchronize_from_guest(
         call.memory(), surface.core_surface_id);
-    performance_counters().record_diagnostic_graphics_hle(
-        PerfDiagnosticGraphicsHleKind::SynchronizeHostSource,
-        static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - started)
-                .count()));
+    if (diagnostic)
+        performance_counters().record_diagnostic_graphics_hle(
+            PerfDiagnosticGraphicsHleKind::SynchronizeHostSource,
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count()));
     return synchronized;
 }
 
@@ -1012,7 +1013,7 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::composite(
     std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height,
     const std::vector<std::uint32_t>& source, UserlandHleCall& call) const
 {
-    if (!state.enabled_features.contains(mbx2d_abi::feature_blend)) {
+    if (!state.enabled(mbx2d_abi::feature_blend)) {
         return source;
     }
     auto destination_pixels =
@@ -1115,7 +1116,7 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::transform_copy(
     }
 
     auto rotation = mbx2d_abi::rotation_identity;
-    if (state.enabled_features.contains(mbx2d_abi::feature_rotation)) {
+    if (state.enabled(mbx2d_abi::feature_rotation)) {
         rotation = state.rotation;
     }
     if (rotation == mbx2d_abi::rotation_identity) {
@@ -1168,7 +1169,7 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::transform_copy(
 std::optional<HostCompositeMode> Mbx2dHle::host_composite_mode(
     const RenderState& state) const
 {
-    if (!state.enabled_features.contains(mbx2d_abi::feature_blend))
+    if (!state.enabled(mbx2d_abi::feature_blend))
         return HostCompositeMode::Copy;
     const auto blend = state.active_blend();
     if (blend.complex) {
@@ -1287,7 +1288,7 @@ try {
     const auto exact_copy =
         state->scale_x_bits == mbx2d_abi::float_one_bits &&
         state->scale_y_bits == mbx2d_abi::float_one_bits &&
-        !state->enabled_features.contains(mbx2d_abi::feature_blend);
+        !state->enabled(mbx2d_abi::feature_blend);
     const auto source = resolve_source(call, state->source, exact_copy);
     const auto destination = resolve(state->destination);
     if (!source || !destination) {
@@ -1358,7 +1359,7 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
     const auto transform_enabled =
         state->scale_x_bits != mbx2d_abi::float_one_bits ||
         state->scale_y_bits != mbx2d_abi::float_one_bits ||
-        (state->enabled_features.contains(mbx2d_abi::feature_rotation) &&
+        (state->enabled(mbx2d_abi::feature_rotation) &&
             state->rotation != mbx2d_abi::rotation_identity);
     if (!transform_enabled) {
         if (!clip_region(region, &*source, *destination, state->scissor)) {
@@ -1446,7 +1447,7 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
     const auto scale_x = std::bit_cast<float>(state->scale_x_bits);
     const auto scale_y = std::bit_cast<float>(state->scale_y_bits);
     const auto rotation =
-        state->enabled_features.contains(mbx2d_abi::feature_rotation)
+        state->enabled(mbx2d_abi::feature_rotation)
             ? state->rotation
             : mbx2d_abi::rotation_identity;
     const auto scaled_dimension = [](std::int64_t dimension, float scale) {

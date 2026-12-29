@@ -16,3 +16,4 @@ else()
     # The file page cache calls back into the foundation path resolver.
     add_vm_check(vm_session_check "$<LINK_GROUP:RESCAN,iLEmu::foundation,iLEmu::foundation_memory>")
 endif()
+target_sources(vm_session_check PRIVATE ../../src/kernel/bsd/vm/shared_region_slide_v2.cpp)

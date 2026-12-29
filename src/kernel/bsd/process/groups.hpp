@@ -79,8 +79,7 @@ public:
             if (member.membership->group() == caller.pid)
                 return { 0U, 1U };
         }
-        caller.membership->join(caller.pid);
-        caller.membership->session = caller.pid;
+        caller.membership->begin_session(caller.pid);
         return { caller.pid };
     }
 };

@@ -10,6 +10,7 @@
 #include "foundation/open_path_cache.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
+#include "foundation/shared_file_writeback.hpp"
 #include "../native_file_visibility.hpp"
 
 #include <algorithm>
@@ -17,8 +18,10 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <limits>
 #include <string_view>
 
@@ -33,16 +36,22 @@
 #if defined(__linux__)
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
 #endif
 
 namespace ilemu {
 namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
+    std::atomic<std::uint64_t> global_shared_execution_generation { };
     std::atomic<std::uint64_t> tracked_write_generation { };
     std::mutex tracked_write_mutex;
     std::array<std::uint64_t, 64> tracked_writes {};
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
+    std::atomic<std::size_t> live_page_backings { };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
     {
@@ -102,18 +111,44 @@ namespace {
     constexpr std::uint64_t shared_immutable_file_budget_bytes =
         std::uint64_t { 1 } * 1024U * 1024U * 1024U;
 
-    [[nodiscard]] std::filesystem::path shared_immutable_file_root()
+    using ImmutableViewKey = std::pair<GuestFileGeneration, ContentIdentity>;
+    struct ImmutablePublisher {
+        std::mutex mutex;
+        std::map<ImmutableViewKey, std::weak_ptr<const ImmutableFileView>> views;
+    };
+
+    auto& immutable_publishers()
     {
-        return std::filesystem::temp_directory_path() /
+        static std::array<ImmutablePublisher, 64> publishers;
+        return publishers;
+    }
+
+    [[nodiscard]] std::filesystem::path shared_immutable_directory()
+    {
+        // Android sets this for the active container. libc++ can otherwise
+        // choose /data/local/tmp, which is inaccessible to app UIDs.
+        const char* root = std::getenv("ILEMU_SHARED_CACHE_DIR");
+        if (!root || !*root) {
+            root = std::getenv("TMPDIR");
+#if defined(__ANDROID__)
+            if (!root || !*root)
+                return {};
+#else
+            if (!root || !*root || ::access(root, W_OK | X_OK) != 0)
+                root = "/tmp";
+#endif
+        }
+        return std::filesystem::path { root } /
                ("ilemu-shared-cache-" + std::to_string(::getuid()));
     }
 
     [[nodiscard]] std::filesystem::path shared_immutable_file_path(
         const ContentIdentity& content_identity, std::uint64_t byte_size)
     {
-        return shared_immutable_file_root() /
-               (content_identity.hex() + "-" + std::to_string(byte_size) +
-                   ".bin");
+        const auto root = shared_immutable_directory();
+        if (root.empty())
+            return {};
+        return root / (content_identity.hex() + "-" + std::to_string(byte_size) + ".bin");
     }
 
     [[nodiscard]] bool process_is_alive(std::uint64_t process_id)
@@ -226,107 +261,99 @@ namespace {
         return true;
     }
 
-    [[nodiscard]] bool create_shared_immutable_file(
-        const std::filesystem::path& source_path,
-        const GuestFileGeneration& generation,
-        const std::filesystem::path& backing_path)
+    // The content stripe is held through publication. Keep the winning inode
+    // so an evicted descriptor can be reacquired by an existing view.
+    [[nodiscard]] bool publish_immutable_temporary(
+        const std::filesystem::path& temporary, const std::filesystem::path& backing_path)
     {
-        int source_descriptor = -1;
-        do {
-            source_descriptor =
-                ::open(source_path.c_str(), O_RDONLY | O_CLOEXEC);
-        } while (source_descriptor < 0 && errno == EINTR);
-        if (source_descriptor < 0)
+        if (::link(temporary.c_str(), backing_path.c_str()) == 0 || errno == EEXIST)
+            return true;
+        if (errno != EACCES && errno != EPERM && errno != EXDEV && errno != ENOSYS)
             return false;
 
-        struct stat source_stat { };
-        if (::fstat(source_descriptor, &source_stat) != 0 ||
-            !S_ISREG(source_stat.st_mode) ||
-            generation_from_stat(source_stat) != generation) {
-            static_cast<void>(::close(source_descriptor));
+        // Android app domains may deny hard links even within the same cache.
+#ifdef SYS_renameat2
+        if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD,
+                backing_path.c_str(), RENAME_NOREPLACE) == 0 || errno == EEXIST)
+            return true;
+        if (errno != ENOSYS && errno != EINVAL && errno != EPERM && errno != EACCES)
             return false;
-        }
-
-        const auto root = backing_path.parent_path();
-        std::error_code error;
-        std::filesystem::create_directories(root, error);
-        if (error) {
-            static_cast<void>(::close(source_descriptor));
-            return false;
-        }
-        std::filesystem::permissions(root, std::filesystem::perms::owner_all,
-            std::filesystem::perm_options::replace, error);
-        error.clear();
-
-        const auto temporary_path =
-            backing_path.string() + ".tmp-" + std::to_string(::getpid()) + "-" +
-            std::to_string(next_reservation_identity.fetch_add(
-                1, std::memory_order_relaxed));
-        const auto temporary = std::filesystem::path { temporary_path };
-        int temporary_descriptor = ::open(
-            temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (temporary_descriptor < 0) {
-            static_cast<void>(::close(source_descriptor));
-            return false;
-        }
-
-        bool copied = false;
-#if defined(FICLONE)
-        copied = ::ioctl(temporary_descriptor, FICLONE, source_descriptor) == 0;
 #endif
-        if (!copied) {
-            if (::ftruncate(temporary_descriptor, 0) != 0 ||
-                ::lseek(temporary_descriptor, 0, SEEK_SET) < 0) {
-                static_cast<void>(::close(temporary_descriptor));
-                static_cast<void>(::close(source_descriptor));
-                std::filesystem::remove(temporary, error);
+        struct stat existing {};
+        if (::lstat(backing_path.c_str(), &existing) == 0)
+            return true;
+        if (errno != ENOENT)
+            return false;
+        return ::rename(temporary.c_str(), backing_path.c_str()) == 0 || errno == EEXIST;
+    }
+
+    [[nodiscard]] bool copy_immutable_source(int source, int destination,
+        const GuestFileGeneration& generation)
+    {
+        struct stat st {};
+        if (::fstat(source, &st) != 0 || !S_ISREG(st.st_mode) ||
+            generation_from_stat(st) != generation)
+            return false;
+#if defined(FICLONE)
+        if (::ioctl(destination, FICLONE, source) != 0)
+#endif
+        {
+            if (::ftruncate(destination, 0) != 0 || ::lseek(destination, 0, SEEK_SET) < 0)
                 return false;
-            }
-            // Keep the copy buffer off small host-thread stacks, including
-            // when this fallback is inlined into ImmutableFileView::open.
-            std::vector<std::byte> buffer(1024U * 1024U);
+            std::vector<std::byte> buffer(std::min<std::uint64_t>(
+                generation.file_size, 1024U * 1024U));
             std::uint64_t offset = 0;
-            copied = true;
             while (offset < generation.file_size) {
-                const auto requested =
-                    static_cast<std::size_t>(std::min<std::uint64_t>(
-                        buffer.size(), generation.file_size - offset));
-                ssize_t count = -1;
+                const auto requested = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    buffer.size(), generation.file_size - offset));
+                ssize_t count;
                 do {
-                    count = ::pread(source_descriptor, buffer.data(), requested,
-                        static_cast<off_t>(offset));
+                    count = ::pread(source, buffer.data(), requested, static_cast<off_t>(offset));
                 } while (count < 0 && errno == EINTR);
                 if (count != static_cast<ssize_t>(requested) ||
-                    !write_all(
-                        temporary_descriptor, buffer.data(), requested)) {
-                    copied = false;
-                    break;
-                }
+                    !write_all(destination, buffer.data(), requested))
+                    return false;
                 offset += requested;
             }
         }
-        struct stat final_source_stat { };
-        if (copied && ::fstat(source_descriptor, &final_source_stat) == 0 &&
-            generation_from_stat(final_source_stat) == generation &&
-            ::fsync(temporary_descriptor) == 0) {
-            static_cast<void>(::fchmod(temporary_descriptor, 0444));
-        } else {
-            copied = false;
-        }
-        static_cast<void>(::close(temporary_descriptor));
-        static_cast<void>(::close(source_descriptor));
-        if (!copied) {
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
+        return ::fstat(source, &st) == 0 && generation_from_stat(st) == generation;
+    }
 
-        if (::rename(temporary.c_str(), backing_path.c_str()) != 0 &&
-            errno != EEXIST) {
-            std::filesystem::remove(temporary, error);
+    [[nodiscard]] bool create_shared_immutable_file(
+        const std::filesystem::path& source_path, const GuestFileGeneration& generation,
+        const std::filesystem::path& backing_path, std::span<const std::byte> generated)
+    {
+        const auto root = backing_path.parent_path();
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        if (error || ::chmod(root.c_str(), 0700) != 0)
             return false;
+
+        auto temporary = backing_path.string() + ".tmp-XXXXXX";
+        const int fd = ::mkostemp(temporary.data(), O_CLOEXEC);
+        if (fd < 0)
+            return false;
+        bool copied = false;
+        if (!generated.empty()) {
+            copied = write_all(fd, generated.data(), generated.size());
+        } else {
+            int source;
+            do {
+                source = ::open(source_path.c_str(), O_RDONLY | O_CLOEXEC);
+            } while (source < 0 && errno == EINTR);
+            if (source >= 0) {
+                copied = copy_immutable_source(source, fd, generation);
+                ::close(source);
+            }
         }
-        std::filesystem::remove(temporary, error);
-        return true;
+        // This cache is disposable. Complete and seal the file before making
+        // its final name visible, without a synchronous storage flush per image.
+        const bool sealed = copied && ::fchmod(fd, 0444) == 0;
+        const bool closed = ::close(fd) == 0;
+        const bool published = sealed && closed &&
+            publish_immutable_temporary(temporary, backing_path);
+        ::unlink(temporary.c_str());
+        return published;
     }
 
     [[nodiscard]] bool same_file_stat(
@@ -392,8 +419,11 @@ namespace {
         std::list<ImmutableSnapshotKey>::iterator lru_position;
     };
 
+    // The LRU owns only a short reparse window. Keep a weak index for
+    // snapshots still held by mappings, even if larger than the budget.
+    std::map<ImmutableSnapshotKey, std::weak_ptr<const std::vector<std::byte>>> live_snapshots;
     constexpr std::uint64_t maximum_immutable_snapshot_bytes =
-        std::uint64_t { 256 } * 1024U * 1024U;
+        std::uint64_t { 16 } * 1024U * 1024U;
     constexpr std::uint64_t minimum_immutable_snapshot_bytes =
         std::uint64_t { 8 } * 1024U * 1024U;
     constexpr std::uint64_t immutable_snapshot_budget_divisor = 32U;
@@ -649,6 +679,7 @@ namespace {
     {
         switch (mutation) {
         case GuestFileMutationKind::Observation:
+        case GuestFileMutationKind::Metadata:
             return 0;
         case GuestFileMutationKind::SharedWriteback:
         case GuestFileMutationKind::Write:
@@ -669,11 +700,11 @@ namespace {
 
 } // namespace
 
-ImmutableFileView::ImmutableFileView(int file_descriptor, void* mapping,
+ImmutableFileView::ImmutableFileView(std::uint64_t device, std::uint64_t inode, void* mapping,
     std::uint64_t byte_size, std::filesystem::path backing_path,
     std::filesystem::path lease_path, GuestFileGeneration generation,
     ContentIdentity content_identity) noexcept
-    : file_descriptor_ { file_descriptor }
+    : device_ { device }, inode_ { inode }
     , mapping_ { mapping }
     , byte_size_ { byte_size }
     , backing_path_ { std::move(backing_path) }
@@ -689,8 +720,6 @@ ImmutableFileView::~ImmutableFileView()
         static_cast<void>(
             ::munmap(mapping_, static_cast<std::size_t>(byte_size_)));
     }
-    if (file_descriptor_ >= 0)
-        static_cast<void>(::close(file_descriptor_));
     if (!lease_path_.empty()) {
         std::error_code error;
         std::filesystem::remove(lease_path_, error);
@@ -717,35 +746,181 @@ std::span<const std::byte> ImmutableFileView::range(
         static_cast<std::size_t>(offset), static_cast<std::size_t>(size));
 }
 
+std::shared_ptr<const ImmutableFileView> ImmutableFileView::snapshot(
+    const GuestFileGeneration& generation, const ContentIdentity& identity,
+    std::span<const std::byte> bytes)
+{
+    // Do not mmap the guest inode. MAP_PRIVATE does not protect clean
+    // pages against descriptor writes or truncation of the source.
+    using Key = std::pair<GuestFileGeneration, ContentIdentity>;
+    static std::mutex mutex;
+    static std::map<Key, std::weak_ptr<const ImmutableFileView>> views;
+    const Key key { generation, identity };
+    {
+        std::lock_guard lock { mutex };
+        if (const auto it = views.find(key); it != views.end()) {
+            if (auto view = it->second.lock())
+                return view;
+            views.erase(it);
+        }
+    }
+    const auto size = static_cast<std::size_t>(generation.file_size);
+    int fd = -1;
+    std::shared_ptr<const int> pin;
+    if (bytes.empty()) {
+        // A standalone Mach-O may already use the shared immutable cache.
+        // Give snapshot callers a descriptor-free private mapping of those
+        // same pages. Never reopen the possibly changed guest inode.
+        auto& publishers = immutable_publishers();
+        auto& publisher = publishers[ContentIdentityHash {}(identity) % publishers.size()];
+        std::shared_ptr<const ImmutableFileView> live;
+        {
+            std::lock_guard lock { publisher.mutex };
+            if (const auto it = publisher.views.find(key); it != publisher.views.end())
+                live = it->second.lock();
+        }
+        if (!live || !(pin = live->acquire_read_only_descriptor()))
+            return {};
+        fd = *pin;
+    } else {
+        if (bytes.size() != generation.file_size)
+            return {};
+        std::error_code error;
+        auto root = std::filesystem::temp_directory_path(error);
+        if (error)
+            return {};
+        auto path = (root / "ilemu-snapshot-XXXXXX").string();
+        fd = ::mkostemp(path.data(), O_CLOEXEC);
+        if (fd < 0)
+            return {};
+        if (::unlink(path.c_str()) != 0 || !write_all(fd, bytes.data(), bytes.size())) {
+            ::close(fd);
+            return {};
+        }
+    }
+#if defined(__x86_64__)
+    // As in open(), ordered JIT loads can use locked RMW instructions.
+    constexpr int protection = PROT_READ | PROT_WRITE;
+#else
+    constexpr int protection = PROT_READ;
+#endif
+    auto* mapping = ::mmap(nullptr, size, protection, MAP_PRIVATE, fd, 0);
+    if (!pin)
+        ::close(fd);
+    if (mapping == MAP_FAILED)
+        return {};
+    auto view = std::shared_ptr<const ImmutableFileView> { new ImmutableFileView(
+        0, 0, mapping, size, {}, {}, generation, identity) };
+    std::lock_guard lock { mutex };
+    if (views.size() >= maximum_immutable_snapshot_entries)
+        std::erase_if(views, [](const auto& entry) { return entry.second.expired(); });
+    auto& slot = views[key];
+    if (auto existing = slot.lock())
+        return existing;
+    slot = view;
+    return view;
+}
+
+int ImmutableFileView::read_only_descriptor() const noexcept
+{
+    if (backing_path_.empty())
+        return -1;
+    try {
+        std::call_once(descriptor_once_, [this] {
+            borrowed_descriptor_ = acquire_read_only_descriptor();
+        });
+    } catch (...) {
+        return -1;
+    }
+    return borrowed_descriptor_ ? *borrowed_descriptor_ : -1;
+}
+
+std::shared_ptr<const int> ImmutableFileView::acquire_read_only_descriptor() const
+{
+    if (backing_path_.empty())
+        return {};
+    struct Entry {
+        std::uint64_t device, inode;
+        std::shared_ptr<const int> fd;
+    };
+    static std::mutex mutex;
+    static std::list<Entry> pool;
+    std::lock_guard lock { mutex };
+    for (auto it = pool.begin(); it != pool.end(); ++it) {
+        if (it->device == device_ && it->inode == inode_) {
+            pool.splice(pool.begin(), pool, it);
+            return pool.front().fd;
+        }
+    }
+    if (pool.size() >= 64)
+        pool.pop_back();
+    const int fd = ::open(backing_path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return {};
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0222) ||
+        st.st_dev != device_ || st.st_ino != inode_ ||
+        static_cast<std::uint64_t>(st.st_size) != byte_size_) {
+        ::close(fd);
+        return {};
+    }
+    auto pin = std::shared_ptr<const int>(new int(fd), [](const int* value) {
+        ::close(*value);
+        delete value;
+    });
+    pool.push_front({ device_, inode_, pin });
+    return pin;
+}
+
+std::shared_ptr<const ImmutableFileView> ImmutableFileView::publish(
+    std::span<const std::byte> bytes)
+{
+    if (bytes.empty())
+        return {};
+    // Generated content has no source vnode. Its cache key is identity
+    // plus size, and the resulting view records the published generation.
+    return open_impl({}, GuestFileGeneration { .file_size = bytes.size() },
+        sha256(bytes), bytes);
+}
+
 std::shared_ptr<const ImmutableFileView> ImmutableFileView::open(
     const std::filesystem::path& source_path,
     const GuestFileGeneration& generation,
     const ContentIdentity& content_identity, std::uint64_t byte_size)
 {
-    if (byte_size == 0U ||
-        byte_size > std::numeric_limits<std::size_t>::max() ||
-        byte_size != generation.file_size) {
-        return { };
+    if (!byte_size || byte_size > std::numeric_limits<std::size_t>::max() ||
+        byte_size != generation.file_size)
+        return {};
+    return open_impl(source_path, generation, content_identity, {});
+}
+
+std::shared_ptr<const ImmutableFileView> ImmutableFileView::open_impl(
+    const std::filesystem::path& source_path, const GuestFileGeneration& generation,
+    const ContentIdentity& content_identity, std::span<const std::byte> generated)
+{
+    const auto byte_size = generation.file_size;
+    const auto backing_path = shared_immutable_file_path(content_identity, byte_size);
+    if (backing_path.empty())
+        return {};
+    using Key = ImmutableViewKey;
+    auto& publishers = immutable_publishers();
+    auto& publisher = publishers[ContentIdentityHash {}(content_identity) % publishers.size()];
+    std::lock_guard lock { publisher.mutex };
+    auto& views = publisher.views;
+    const Key key { generation, content_identity };
+    if (auto it = views.find(key); it != views.end()) {
+        if (auto live = it->second.lock(); live && live->backing_path() == backing_path)
+            return live;
     }
 
-    const auto backing_path =
-        shared_immutable_file_path(content_identity, byte_size);
-    std::error_code error;
-    std::filesystem::create_directories(backing_path.parent_path(), error);
-    if (error)
-        return { };
-    std::filesystem::permissions(backing_path.parent_path(),
-        std::filesystem::perms::owner_all,
-        std::filesystem::perm_options::replace, error);
-    error.clear();
-
-    int descriptor = ::open(backing_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (descriptor < 0 && errno == ENOENT) {
+    int descriptor = ::open(backing_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const bool creating = descriptor < 0 && errno == ENOENT;
+    if (creating) {
         if (!create_shared_immutable_file(
-                source_path, generation, backing_path)) {
+                source_path, generation, backing_path, generated)) {
             return { };
         }
-        descriptor = ::open(backing_path.c_str(), O_RDONLY | O_CLOEXEC);
+        descriptor = ::open(backing_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     }
     if (descriptor < 0)
         return { };
@@ -791,10 +966,19 @@ std::shared_ptr<const ImmutableFileView> ImmutableFileView::open(
     }
     static_cast<void>(::close(lease_descriptor));
     lease_path = candidate_lease;
-    reclaim_shared_immutable_files(backing_path.parent_path(), backing_path);
-    return std::shared_ptr<const ImmutableFileView> { new ImmutableFileView(
-        descriptor, mapping, byte_size, backing_path, std::move(lease_path),
-        generation, content_identity) };
+    ::close(descriptor);
+    if (creating)
+        reclaim_shared_immutable_files(backing_path.parent_path(), backing_path);
+    auto view = std::shared_ptr<const ImmutableFileView> { new ImmutableFileView(
+        backing_stat.st_dev, backing_stat.st_ino, mapping, byte_size, backing_path,
+        std::move(lease_path), generated.empty() ? generation : generation_from_stat(backing_stat),
+        content_identity) };
+    if (views.size() >= maximum_immutable_snapshot_entries / publishers.size())
+        std::erase_if(views, [](const auto& entry) { return entry.second.expired(); });
+    views.insert_or_assign(key, view);
+    if (!generated.empty())
+        views.insert_or_assign(Key { view->generation(), content_identity }, view);
+    return view;
 }
 
 SharedFileIdentityResult shared_file_identity(const std::filesystem::path& path,
@@ -1000,13 +1184,16 @@ std::span<const std::byte> ImmutableArtifactView::bytes() const noexcept
 
 std::filesystem::path shared_immutable_artifact_root()
 {
-    return shared_immutable_file_root();
+    return shared_immutable_directory();
 }
 
 std::filesystem::path shared_immutable_artifact_named_path(
     std::string_view name)
 {
-    return shared_immutable_artifact_root() / std::string { name };
+    const auto root = shared_immutable_artifact_root();
+    if (root.empty())
+        return {};
+    return root / std::string { name };
 }
 
 bool publish_shared_immutable_artifact(
@@ -1122,6 +1309,21 @@ std::shared_ptr<const std::vector<std::byte>> share_immutable_snapshot(
         return existing->second.snapshot;
     }
 
+    static std::size_t publications_since_prune = 0;
+    if (++publications_since_prune >= std::max(maximum_immutable_snapshot_entries, live_snapshots.size())) {
+        std::erase_if(live_snapshots, [](const auto& entry) { return entry.second.expired(); });
+        publications_since_prune = 0;
+    }
+    auto& live = live_snapshots[key];
+    if (auto existing = live.lock()) {
+        ++immutable_snapshot_hits;
+        return existing;
+    }
+    live = snapshot;
+    if (byte_size > (is_catalog_scan(key) ? limits.catalog_scan_bytes : limits.bytes)) {
+        ++immutable_snapshot_evictions;
+        return snapshot;
+    }
     immutable_snapshot_lru.push_back(key);
     const auto lru_position = std::prev(immutable_snapshot_lru.end());
     immutable_snapshots.emplace(
@@ -1179,8 +1381,17 @@ std::shared_ptr<const std::vector<std::byte>> find_immutable_snapshot(
         layout_tag, kind };
     std::lock_guard lock { immutable_snapshot_mutex };
     const auto existing = immutable_snapshots.find(key);
-    if (existing == immutable_snapshots.end())
-        return { };
+    if (existing == immutable_snapshots.end()) {
+        const auto live = live_snapshots.find(key);
+        if (live == live_snapshots.end())
+            return {};
+        auto snapshot = live->second.lock();
+        if (snapshot)
+            ++immutable_snapshot_hits;
+        else
+            live_snapshots.erase(live);
+        return snapshot;
+    }
     ++immutable_snapshot_hits;
     immutable_snapshot_lru.splice(immutable_snapshot_lru.end(),
         immutable_snapshot_lru, existing->second.lru_position);
@@ -1294,6 +1505,7 @@ void GuestFileGenerationRegistry::invalidate_watch_locked(Entry& entry)
     entry.needs_reobserve = true;
     if (const auto watch = entry.watch.lock()) {
         watch->revision.store(0, std::memory_order_release);
+        mutation_generation_.fetch_add(1U, std::memory_order_release);
         notify_watch_(watch->io_object_id);
     }
 }
@@ -1366,6 +1578,7 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
     iterator->second.needs_reobserve = false;
     if (watch) {
         watch->revision.store(iterator->second.snapshot.revision, std::memory_order_release);
+        mutation_generation_.fetch_add(1U, std::memory_order_release);
         notify_watch_(watch->io_object_id);
     }
 }
@@ -1746,12 +1959,72 @@ bool GuestFileIoState::synchronize()
     return result == 0;
 }
 
+std::optional<std::uint64_t> GuestSurfaceWriteTracker::generation() const noexcept
+{
+    const auto state = state_.load(std::memory_order_acquire);
+    return state <= version_mask ? std::optional { state } : std::nullopt;
+}
+
+bool GuestSurfaceWriteTracker::usable() const noexcept
+{
+    return state_.load(std::memory_order_acquire) < disabled;
+}
+
+void GuestSurfaceWriteTracker::disable() noexcept
+{
+    state_.store(disabled, std::memory_order_release);
+}
+
+void GuestSurfaceWriteTracker::begin() noexcept
+{
+    auto state = state_.load(std::memory_order_relaxed);
+    while (state < disabled) {
+        const auto next = std::min(state + writer, disabled);
+        if (state_.compare_exchange_weak(state, next, std::memory_order_acq_rel,
+                std::memory_order_relaxed))
+            return;
+    }
+}
+
+void GuestSurfaceWriteTracker::finish() noexcept
+{
+    auto state = state_.load(std::memory_order_relaxed);
+    while (state < disabled) {
+        // Exhausting either packed field disables the shortcut permanently
+        // so an old retained version can never appear current after wrap.
+        const auto next = (state & version_mask) == version_mask
+            ? disabled : state - writer + 1;
+        if (state_.compare_exchange_weak(state, next, std::memory_order_release,
+                std::memory_order_relaxed))
+            return;
+    }
+}
+
+bool GuestPageBacking::bind_surface_tracker(
+    const std::shared_ptr<GuestSurfaceWriteTracker>& tracker)
+{
+    const auto lock = lock_instruction_write();
+    if (file_backed() || surface_tracker_owner_)
+        return false;
+    static_cast<void>(enable_shared_write_tracking());
+    surface_tracker_owner_ = tracker;
+    surface_tracker_.store(tracker.get(), std::memory_order_release);
+    return true;
+}
+
 GuestPageBacking::GuestPageBacking()
     : owned_bytes_ { std::make_unique<OwnedBytes>() }
     , bytes_ { owned_bytes_->bytes.data() }
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
+}
+
+GuestPageBacking::GuestPageBacking(InitialTracking) : GuestPageBacking()
+{
+    // No CPU table can yet contain this backing.
+    shared_write_tracking_.store(true, std::memory_order_relaxed);
 }
 
 GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
@@ -1761,6 +2034,7 @@ GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::GuestPageBacking(BorrowedBytes source)
@@ -1771,6 +2045,7 @@ GuestPageBacking::GuestPageBacking(BorrowedBytes source)
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
@@ -1782,11 +2057,42 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
     other.materialize();
     const std::scoped_lock lock { other.mutex_ };
     std::ranges::copy(other.bytes(), writable_bytes().begin());
+    verified_code_range_.store(other.verified_code_range_.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::~GuestPageBacking()
 {
     delete reservation_granules_.load(std::memory_order_relaxed);
+    live_page_backings.fetch_sub(1, std::memory_order_relaxed);
+}
+
+std::size_t GuestPageBacking::live_count() noexcept
+{
+    return live_page_backings.load(std::memory_order_relaxed);
+}
+
+void GuestPageBacking::mark_verified_code(
+    std::uint32_t start, std::uint32_t end) noexcept
+{
+    if (start < end && end <= guest_memory_page_size)
+        verified_code_range_.store(start | (end << 16U), std::memory_order_release);
+}
+
+bool GuestPageBacking::verified_code(
+    std::uint32_t start, std::size_t size) const noexcept
+{
+    const auto range = verified_code_range_.load(std::memory_order_acquire);
+    const auto end = range >> 16U;
+    return range != 0 && start >= (range & 0xffffU) && start <= end &&
+        size <= end - start;
+}
+
+void GuestPageBacking::invalidate_verified_code() noexcept
+{
+    if (verified_code_range_.load(std::memory_order_relaxed))
+        verified_code_range_.store(0, std::memory_order_release);
 }
 
 GuestPageBytes GuestPageBacking::copy_bytes() const
@@ -1850,23 +2156,23 @@ bool GuestPageBacking::needs_file_read() const
            !file_backing_->immutable_file_view;
 }
 
-void GuestPageBacking::materialize() const
+bool GuestPageBacking::materialize() const
 {
     if (!has_file_source_)
-        return;
+        return false;
     const std::scoped_lock page_lock { mutex_ };
     if (!file_backing_)
-        return;
+        return false;
 
     const auto file = file_backing_;
-    auto& bytes = writable_bytes();
-    std::fill(bytes.begin(), bytes.end(), std::byte { });
+    auto& page_bytes = writable_bytes();
+    std::fill(page_bytes.begin(), page_bytes.end(), std::byte { });
     if (file->immutable_file_view) {
         const auto snapshot =
             file->immutable_file_view->range(file_offset_, file_byte_count_);
-        std::copy(snapshot.begin(), snapshot.end(), bytes.begin());
+        std::copy(snapshot.begin(), snapshot.end(), page_bytes.begin());
         file_backing_.reset();
-        return;
+        return true;
     }
     if (file->immutable_snapshot) {
         const auto& snapshot = *file->immutable_snapshot;
@@ -1877,10 +2183,10 @@ void GuestPageBacking::materialize() const
                 std::min<std::size_t>(file_byte_count_, available);
             std::copy_n(
                 snapshot.begin() + static_cast<std::ptrdiff_t>(file_offset_),
-                copied, bytes.begin());
+                copied, page_bytes.begin());
         }
         file_backing_.reset();
-        return;
+        return true;
     }
     const auto io_state = file->io_state;
     const auto& vnode = file->object_identity;
@@ -1890,7 +2196,7 @@ void GuestPageBacking::materialize() const
     while (received < file_byte_count_) {
         ssize_t count;
         do {
-            count = ::pread(io_state->file_descriptor, bytes.data() + received,
+            count = ::pread(io_state->file_descriptor, page_bytes.data() + received,
                 file_byte_count_ - received,
                 static_cast<off_t>(file_offset_ + received));
         } while (count < 0 && errno == EINTR);
@@ -1900,8 +2206,9 @@ void GuestPageBacking::materialize() const
     }
     if (const auto pending = vnode->pending_writeback_pages.find(file_offset_);
         pending != vnode->pending_writeback_pages.end())
-        std::copy_n(pending->second->begin(), file_byte_count_, bytes.begin());
+        std::copy_n(pending->second->begin(), file_byte_count_, page_bytes.begin());
     file_backing_.reset();
+    return received != 0;
 }
 
 bool GuestPageBacking::enable_shared_write_tracking()
@@ -1931,14 +2238,26 @@ std::uint64_t GuestPageBacking::shared_write_generation() const
     return shared_write_generation_.load(std::memory_order_acquire);
 }
 
+void GuestPageBacking::enable_shared_execution_tracking()
+{
+    shared_execution_tracking_.store(true, std::memory_order_release);
+    static_cast<void>(enable_shared_write_tracking());
+}
+
+std::uint64_t GuestPageBacking::shared_execution_generation() noexcept
+{
+    return global_shared_execution_generation.load(std::memory_order_acquire);
+}
+
 std::shared_ptr<const std::atomic<std::uint64_t>> GuestPageBacking::pin_shared_write_generation()
 {
     const std::scoped_lock lock { mutex_ };
-    if (!shared_write_token_) {
-        shared_write_token_ = std::make_shared<std::atomic<std::uint64_t>>(0);
-        shared_write_token_ptr_.store(shared_write_token_.get(), std::memory_order_release);
+    auto& token = cold().token;
+    if (!token) {
+        token = std::make_shared<std::atomic<std::uint64_t>>(0);
+        shared_write_token_ptr_.store(token.get(), std::memory_order_release);
     }
-    return shared_write_token_;
+    return token;
 }
 
 void GuestPageBacking::mark_shared_write()
@@ -1950,8 +2269,12 @@ void GuestPageBacking::mark_shared_write()
 
 void GuestPageBacking::publish_shared_write() noexcept
 {
+    invalidate_verified_code();
     static_cast<void>(
         shared_write_generation_.fetch_add(1, std::memory_order_release));
+    if (shared_execution_tracking_.load(std::memory_order_acquire))
+        global_shared_execution_generation.fetch_add(
+            1, std::memory_order_release);
     if (auto* token = shared_write_token_ptr_.load(std::memory_order_acquire)) {
         token->fetch_add(1, std::memory_order_release);
         // Publish the aggregate last. Acquiring it must also observe the
@@ -2049,21 +2372,62 @@ void FilePageCache::erase_path_locked(const std::string& path)
         identity != identities_.end()) {
         erase_identity_locked(identity);
     }
-    for (auto page = pages_.begin(); page != pages_.end();) {
-        if (page->first.path != path) {
-            ++page;
-            continue;
-        }
+    const auto found = pages_by_path_.find(path);
+    if (found == pages_by_path_.end())
+        return;
+    for (auto* page : found->second) {
         (page->second.page ? lru_ : evicted_).erase(page->second.position);
-        page = pages_.erase(page);
+        pages_.erase(page->first);
     }
+    pages_by_path_.erase(found);
 }
 
-void FilePageCache::evict_locked()
+// Caller has unlinked the list node. Hash-table rehash preserves entry pointers.
+void FilePageCache::erase_indexed_page_locked(PageList::value_type entry)
+{
+    const auto found = pages_by_path_.find(entry->first.path);
+    auto& group = found->second;
+    const auto index = entry->second.path_index;
+    group[index] = group.back();
+    group[index]->second.path_index = index;
+    group.pop_back();
+    if (group.empty())
+        pages_by_path_.erase(found);
+    pages_.erase(entry->first);
+}
+
+bool FilePageCache::release_idle_page(const std::shared_ptr<GuestPageBacking>& page)
+{
+    if (page.use_count() == 1)
+        return true;
+    if (page.use_count() != 2 || !page->file_writeback_)
+        return false;
+    const auto key = file_page_key(*page->file_writeback_, page->file_offset_,
+        page->file_byte_count_, false);
+    std::lock_guard lock { mutex_ };
+    const auto it = pages_.find(key);
+    if (it == pages_.end() || it->second.page != page || page.use_count() != 2)
+        return false;
+    // The caller is retiring the last private mapping of this immutable
+    // page. Avoid retaining one expired weak record per idle eviction.
+    if (!key.immutable_snapshot)
+        return false;
+    lru_.erase(it->second.position);
+    erase_indexed_page_locked(&*it);
+    return true;
+}
+
+void FilePageCache::trim_idle()
+{
+    std::lock_guard lock { mutex_ };
+    evict_locked(limits_.maximum_pages / 2);
+}
+
+void FilePageCache::evict_locked(std::size_t limit)
 {
     if (limits_.maximum_pages == 0U)
         return;
-    while (lru_.size() > limits_.maximum_pages) {
+    while (lru_.size() > limit) {
         // Inspect at most two older weak entries per eviction. This keeps
         // up with insertion without a full sweep on a page fault.
         const auto count = std::min<std::size_t>(2, evicted_.size());
@@ -2071,7 +2435,7 @@ void FilePageCache::evict_locked()
             auto* entry = evicted_.front();
             if (entry->second.backing.expired()) {
                 evicted_.pop_front();
-                pages_.erase(entry->first);
+                erase_indexed_page_locked(entry);
             } else {
                 evicted_.splice(evicted_.end(), evicted_, evicted_.begin());
             }
@@ -2081,7 +2445,7 @@ void FilePageCache::evict_locked()
         victim->second.page.reset();
         if (victim->second.backing.expired()) {
             lru_.pop_front();
-            pages_.erase(victim->first);
+            erase_indexed_page_locked(victim);
         } else {
             evicted_.splice(evicted_.end(), lru_, lru_.begin());
         }
@@ -2093,12 +2457,11 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
 {
     // Shared aliases follow the live vnode across generation changes and LRU
     // eviction; private mappings retain their exact generation key.
-    if (key.shared_vnode) {
+    if (key.shared_vnode && !key.immutable_snapshot) {
         const auto [first, last] = mutable_pages_.equal_range(
             MutablePageKey { key.generation.device, key.generation.inode, key.file_offset });
         for (auto it = first; it != last; ++it)
-            if (auto page = it->second.lock(); page &&
-                page->shared_vnode_ && page->file_byte_count_ == key.byte_count)
+            if (auto page = it->second.lock(); page && page->shared_vnode_)
                 return page;
     }
     const auto cached = pages_.find(key);
@@ -2111,11 +2474,11 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
         record.page = record.backing.lock();
         if (!record.page) {
             evicted_.erase(record.position);
-            pages_.erase(cached);
+            erase_indexed_page_locked(&*cached);
             return {};
         }
         lru_.splice(lru_.end(), evicted_, record.position);
-        evict_locked();
+        evict_locked(limits_.maximum_pages);
     }
     return record.page;
 }
@@ -2126,27 +2489,43 @@ FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
     return { mapping.cache_path, mapping.generation, mapping.generation_revision,
         mapping.content_identity, file_offset, byte_count,
         static_cast<bool>(mapping.immutable_snapshot) ||
-            static_cast<bool>(mapping.immutable_file_view), shared_vnode };
+            static_cast<bool>(mapping.immutable_file_view), shared_vnode,
+        false, mapping.immutable_data_only };
 }
 
 void FilePageCache::insert_page_locked(const Key& key,
     std::shared_ptr<GuestPageBacking> page)
 {
+    // Both lazy faults and offloaded reads publish through this index.
+    page->reflects_file_writes_ = !key.immutable_snapshot;
     const auto entry = pages_.try_emplace(key).first;
     auto& record = entry->second;
+    auto group = pages_by_path_.end();
+    record.position = lru_.end();
     try {
+        group = pages_by_path_.try_emplace(key.path).first;
+        record.path_index = group->second.size();
+        group->second.push_back(&*entry);
         record.position = lru_.insert(lru_.end(), &*entry);
+        if (page->reflects_file_writes()) {
+            mutable_pages_.emplace(MutablePageKey { key.generation.device,
+                                       key.generation.inode, key.file_offset }, page);
+            ++mutable_page_insertions_since_prune_;
+        }
     } catch (...) {
+        if (record.position != lru_.end())
+            lru_.erase(record.position);
+        if (group != pages_by_path_.end()) {
+            if (group->second.size() > record.path_index)
+                group->second.pop_back();
+            if (group->second.empty())
+                pages_by_path_.erase(group);
+        }
         pages_.erase(entry);
         throw;
     }
     record.page = page;
     record.backing = page;
-    if (!key.immutable_snapshot) {
-        mutable_pages_.emplace(MutablePageKey { key.generation.device,
-                                   key.generation.inode, key.file_offset }, page);
-        ++mutable_page_insertions_since_prune_;
-    }
 }
 
 void FilePageCache::maintain_pages_locked()
@@ -2155,14 +2534,14 @@ void FilePageCache::maintain_pages_locked()
     // new entries, rather than repeatedly scanning an expanding live set.
     if (mutable_page_insertions_since_prune_ >= mutable_page_prune_interval_)
         prune_mutable_pages_locked();
-    evict_locked();
+    evict_locked(limits_.maximum_pages);
 }
 
 std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count)
 {
     const auto key = file_page_key(mapping, file_offset, byte_count, false);
-    std::unique_lock cache_lock { mutex_, std::try_to_lock };
+    std::shared_lock cache_lock { mutex_, std::try_to_lock };
     if (!cache_lock)
         return {};
     const auto entry = pages_.find(key);
@@ -2171,23 +2550,41 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     auto page = entry->second.page;
     cache_lock.unlock();
 
-    // Stronger than !needs_file_read(): exclude lazy immutable views too.
-    // Once materialized, a pinned page cannot revert to a lazy file source.
+    // A mapped file can require a lazy page-in. Heap snapshots, like
+    // owned cache pages, were already populated by the loader.
     std::unique_lock page_lock { page->mutex_, std::try_to_lock };
-    if (!page_lock || page->file_backing_ || page->has_immutable_bytes())
+    if (!page_lock || page->file_backing_)
         return {};
+    if (page->has_immutable_bytes() && !page->file_writeback_->immutable_snapshot) {
+#if defined(__linux__)
+        unsigned char resident = 0;
+        if (::mincore(const_cast<std::byte*>(page->bytes_), guest_memory_page_size, &resident) ||
+            !(resident & 1U))
+            return {};
+#else
+        return {};
+#endif
+    }
     return page;
 }
 
 bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& mapping,
     std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode)
 {
+    if (mapping->shared_anonymous_pages)
+        return false;
     // Loader snapshots materialize from retained immutable bytes, not a vnode
     // read. Match GuestPageBacking::needs_file_read even on a cache miss.
     if (mapping->immutable_snapshot || mapping->immutable_file_view)
         return false;
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
-    const std::scoped_lock lock { mutex_ };
+    if (!shared_vnode) {
+        std::shared_lock lock { mutex_ };
+        const auto cached = pages_.find(key);
+        if (cached != pages_.end() && cached->second.page)
+            return cached->second.page->needs_file_read();
+    }
+    const std::unique_lock lock { mutex_ };
     auto page = find_page_locked(key);
     return !page || page->needs_file_read();
 }
@@ -2214,7 +2611,10 @@ void FilePageCache::publish_pages(PreparedFilePages& prepared, bool shared_vnode
         }
         const std::lock_guard page_lock { page->mutex_ };
         // Resident aliases, including completed descriptor writes, win.
-        if (!page->file_backing_)
+        // A detached read of a shorter mapping cannot initialize a longer
+        // live page. Leave it lazy so the fault reads the current extent.
+        if (!page->file_backing_ ||
+            (shared_vnode && page->file_byte_count_ != key.byte_count))
             continue;
         const std::lock_guard pending_lock { vnode->writeback_mutex };
         page->writable_bytes() = candidate->writable_bytes();
@@ -2258,7 +2658,7 @@ void FilePageCache::set_generation_registry(
 
 std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
     const std::filesystem::path& path, std::uint64_t file_offset,
-    std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+    std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
     std::optional<ContentIdentity> expected_content_identity,
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
@@ -2277,14 +2677,14 @@ std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
 
 std::shared_ptr<FileMappingPreparation> FileMappingPreparation::begin(
     std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
-    std::uint64_t file_offset, std::uint32_t size, int source_descriptor,
-    bool defer_completion)
+    std::uint64_t file_offset, std::uint64_t size, int source_descriptor,
+    bool defer_completion, std::uint64_t eof_alignment)
 {
     if (!cache)
         return { };
     auto preparation = cache->prepare_mapping(
         path, file_offset, size, std::nullopt, std::nullopt, { }, { }, { },
-        source_descriptor, defer_completion);
+        source_descriptor, defer_completion, eof_alignment);
     if (preparation)
         preparation->cache_ = std::move(cache);
     return preparation;
@@ -2322,20 +2722,26 @@ void FileMappingPreparation::commit()
 
 std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     const std::filesystem::path& path, std::uint64_t file_offset,
-    std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+    std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
     std::optional<ContentIdentity> expected_content_identity,
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
     std::shared_ptr<const GuestFileBacking> reusable_mapping,
-    int source_descriptor, bool defer_completion)
+    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment)
 {
-    if (size == 0 || file_offset % guest_memory_page_size != 0) {
+    if (size == 0 || eof_alignment == 0 ||
+        file_offset % guest_memory_page_size != 0) {
         return { };
     }
 
+    // Descriptorless snapshots still follow ordinary VFS generation,
+    // pathname and vnode checks, including replacement before mapping.
+    std::shared_ptr<const ImmutableFileView> snapshot_view;
+    if (immutable_file_view && immutable_file_view->backing_path().empty())
+        snapshot_view = std::move(immutable_file_view);
     const auto reusable =
         reusable_mapping && !immutable_file_view &&
-                !reusable_mapping->immutable_file_view &&
+                reusable_mapping->immutable_file_view == snapshot_view &&
                 reusable_mapping->immutable_snapshot == immutable_snapshot &&
                 reusable_mapping->path == path &&
                 (!expected_generation ||
@@ -2387,6 +2793,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (reusable && generation != reusable->generation) {
         return { };
     }
+    if (snapshot_view && (snapshot_view->generation() != generation ||
+            !expected_content_identity || snapshot_view->content_identity() != *expected_content_identity))
+        return {};
     if (immutable_snapshot && immutable_snapshot->size() != file_size) {
         return { };
     }
@@ -2397,10 +2806,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         return { };
     }
     const auto available = file_size - file_offset;
-    const auto page_rounded_available =
-        (available + guest_memory_page_size - 1U) &
-        ~(static_cast<std::uintmax_t>(guest_memory_page_size) - 1U);
-    if (size > page_rounded_available) {
+    const auto remainder = available % eof_alignment;
+    const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
+    if (size > available && size - available > padding) {
         return { };
     }
     // An immutable view already carries the exact generation and content
@@ -2468,7 +2876,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             }
         }
     }
-    if (!content_identity && expected_content_identity && immutable_snapshot) {
+    if (!content_identity && expected_content_identity && (immutable_snapshot || snapshot_view)) {
         // MachOImage has already read and generation-validated this immutable
         // snapshot. Reuse its identity directly so mapping the parsed image
         // does not hash the same bytes a second time.
@@ -2531,6 +2939,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         [this, path, file_offset, size, expected_content_identity,
             immutable_snapshot = std::move(immutable_snapshot),
             immutable_file_view = std::move(immutable_file_view), reusable,
+            snapshot_view = std::move(snapshot_view),
             descriptor_owner = std::move(descriptor_owner), descriptor,
             file_stat, file_size, available, generation, modified,
             normalized_path, generation_registry, generation_revision,
@@ -2607,7 +3016,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         mapping->generation_revision = generation_revision;
         mapping->content_identity = *content_identity;
         mapping->immutable_snapshot = std::move(immutable_snapshot);
-        mapping->immutable_file_view = std::move(immutable_file_view);
+        mapping->immutable_file_view = snapshot_view ? std::move(snapshot_view)
+                                                     : std::move(immutable_file_view);
         mapping->generation_registry = generation_registry;
         mapping->io_state = std::move(io_state);
         if (mapping->io_state->file_descriptor >= 0) {
@@ -2631,25 +3041,103 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     return preparation;
 }
 
+std::shared_ptr<GuestPageBacking> SharedAnonymousPages::at(std::uint64_t offset)
+{
+    const std::lock_guard lock { mutex_ };
+    const auto page = pages_.lower_bound(offset);
+    if (page != pages_.end() && page->first == offset)
+        return page->second;
+    auto backing = std::make_shared<GuestPageBacking>();
+    return pages_.emplace_hint(page, offset, std::move(backing))->second;
+}
+
+// The instruction and page locks protect both the visible bytes and the
+// extent captured by writeback. A fault may discover unreported host growth;
+// read only that suffix so dirty bytes in the old extent always survive.
+void FilePageCache::resize_shared_page_locked(GuestPageBacking& page,
+    std::uint64_t size, int growth_descriptor)
+{
+    const auto count = static_cast<std::uint32_t>(size > page.file_offset_
+        ? std::min<std::uint64_t>(guest_memory_page_size, size - page.file_offset_)
+        : 0);
+    const auto old = page.file_byte_count_;
+    if (old == count)
+        return;
+    page.file_byte_count_ = count;
+    if (page.file_backing_)
+        return;
+
+    auto& bytes = page.writable_bytes();
+    const auto begin = std::min(old, count);
+    const auto end = count < old ? guest_memory_page_size : count;
+    std::fill(bytes.begin() + begin, bytes.begin() + end, std::byte {});
+    if (growth_descriptor >= 0) {
+        auto pos = old;
+        while (pos < count) {
+            const auto n = ::pread(growth_descriptor, bytes.data() + pos,
+                count - pos, static_cast<off_t>(page.file_offset_ + pos));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            pos += static_cast<std::uint32_t>(n);
+        }
+    }
+    page.cold().flushed.reset();
+    page.invalidate_reservation_identity(begin, end - begin);
+    page.publish_shared_write();
+}
+
 std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     const std::shared_ptr<GuestFileBacking>& mapping, std::uint64_t file_offset,
     std::uint32_t byte_count, bool shared_vnode)
 {
+    if (mapping->shared_anonymous_pages)
+        return mapping->shared_anonymous_pages->at(file_offset);
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
+    if (!shared_vnode) {
+        const std::shared_lock lock { mutex_ };
+        const auto cached = pages_.find(key);
+        if (cached != pages_.end() && cached->second.page &&
+            (pages_.size() < limits_.maximum_pages - limits_.maximum_pages / 4U ||
+                std::next(cached->second.position) == lru_.end()))
+            return cached->second.page;
+    }
+    // Recheck EOF after publication, outside the cache lock. An old mapping
+    // can win the insertion race even after a new generation has been opened.
+    const auto refresh = [&](const std::shared_ptr<GuestPageBacking>& page) {
+        if (!shared_vnode || key.immutable_snapshot)
+            return;
+        const auto instruction_lock = page->lock_instruction_write();
+        const std::lock_guard page_lock { page->mutex_ };
+        const int fd = mapping->io_state->file_descriptor;
+        if (const auto current = file_descriptor_generation(fd))
+            resize_shared_page_locked(*page, current->file_size, fd);
+    };
+    std::shared_ptr<GuestPageBacking> page;
     {
         const std::scoped_lock lock { mutex_ };
-        if (auto cached = find_page_locked(key))
-            return cached;
+        page = find_page_locked(key);
+    }
+    if (page) {
+        refresh(page);
+        return page;
     }
 
-    std::shared_ptr<GuestPageBacking> page;
     // A full, aligned private page can fault directly into the validated
     // snapshot. Short pages need owned storage for their zero-filled tails.
-    if (!shared_vnode && mapping->immutable_file_view &&
-        byte_count == guest_memory_page_size &&
+    if (!shared_vnode && byte_count == guest_memory_page_size &&
         file_offset % guest_memory_page_size == 0) {
-        const auto bytes =
-            mapping->immutable_file_view->range(file_offset, byte_count);
+        std::span<const std::byte> bytes;
+        if (mapping->immutable_file_view) {
+            bytes = mapping->immutable_file_view->range(file_offset, byte_count);
+        } else if (const auto& snapshot = mapping->immutable_snapshot;
+                   snapshot && file_offset <= snapshot->size() &&
+                   snapshot->size() - file_offset >= byte_count) {
+            // The backing pins the loader's immutable generation. Never
+            // borrow a live descriptor, a shared vnode or a partial tail.
+            bytes = std::span(*snapshot).subspan(static_cast<std::size_t>(file_offset), byte_count);
+        }
         if (bytes.size() == guest_memory_page_size) {
             page = std::make_shared<GuestPageBacking>(
                 GuestPageBacking::BorrowedBytes {
@@ -2667,12 +3155,15 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     }
     {
         const std::scoped_lock lock { mutex_ };
-        if (auto cached = find_page_locked(key))
-            return cached;
-        insert_page_locked(key, page);
-        maintain_pages_locked();
-        return page;
+        if (auto cached = find_page_locked(key)) {
+            page = std::move(cached);
+        } else {
+            insert_page_locked(key, page);
+            maintain_pages_locked();
+        }
     }
+    refresh(page);
+    return page;
 }
 
 std::optional<std::vector<std::shared_ptr<GuestPageBacking>>>
@@ -2728,7 +3219,6 @@ std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int de
 void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
 {
     const auto end = generation.file_size;
-    const auto first = end & ~(std::uint64_t { guest_memory_page_size } - 1U);
     std::vector<std::shared_ptr<GuestPageBacking>> pages;
     {
         const std::scoped_lock lock { mutex_ };
@@ -2742,7 +3232,7 @@ void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
                 vnode->writeback_revision.fetch_add(1, std::memory_order_release);
         }
         auto it = mutable_pages_.lower_bound(
-            { generation.device, generation.inode, first });
+            { generation.device, generation.inode, 0 });
         while (it != mutable_pages_.end() &&
             it->first.device == generation.device &&
             it->first.inode == generation.inode) {
@@ -2756,6 +3246,14 @@ void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
     }
 
     for (const auto& page : pages) {
+        if (page->shared_vnode_) {
+            const auto instruction_lock = page->lock_instruction_write();
+            const std::lock_guard page_lock { page->mutex_ };
+            resize_shared_page_locked(*page, end);
+            continue;
+        }
+        if (end >= page->file_offset_ + guest_memory_page_size)
+            continue;
         const auto offset = static_cast<std::uint32_t>(
             end > page->file_offset_ ? end - page->file_offset_ : 0);
         if (offset >= page->file_byte_count_)
@@ -2770,7 +3268,7 @@ void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)
             auto& bytes = page->writable_bytes();
             std::fill(bytes.begin() + offset,
                 bytes.begin() + page->file_byte_count_, std::byte { });
-            page->file_flushed_bytes_.reset();
+            page->cold().flushed.reset();
         }
         page->invalidate_reservation_identity(offset, page->file_byte_count_ - offset);
         page->publish_shared_write();
@@ -2801,20 +3299,20 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
     std::vector<std::shared_ptr<GuestPageBacking>> pages;
     {
         const std::scoped_lock lock { mutex_ };
-        for (auto page_offset = first_page;;
-            page_offset += guest_memory_page_size) {
-            const auto [begin, end] = mutable_pages_.equal_range(
-                MutablePageKey { device, inode, page_offset });
-            for (auto page = begin; page != end;) {
-                if (auto backing = page->second.lock()) {
-                    pages.push_back(std::move(backing));
-                    ++page;
-                } else {
-                    page = mutable_pages_.erase(page);
-                }
+        // A sparse extending write can expose a gap on earlier resident
+        // pages. Walk the index, never the (potentially huge) hole.
+        const auto start = last_offset + 1 == static_cast<std::uint64_t>(status.st_size)
+            ? 0 : first_page;
+        auto it = mutable_pages_.lower_bound({ device, inode, start });
+        while (it != mutable_pages_.end() && it->first.device == device &&
+            it->first.inode == inode && it->first.file_offset <= last_page) {
+            if (auto page = it->second.lock()) {
+                if (page->shared_vnode_ || it->first.file_offset >= first_page)
+                    pages.push_back(std::move(page));
+                ++it;
+            } else {
+                it = mutable_pages_.erase(it);
             }
-            if (page_offset == last_page)
-                break;
         }
     }
 
@@ -2824,11 +3322,11 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         // Unfaulted pages read the completed descriptor bytes on demand.
         // Do not turn descriptor reflection into a synchronous page-in or
         // let an in-flight detached read publish an older image over it.
-        {
-            const std::lock_guard page_lock { page->mutex_ };
-            if (page->file_backing_)
-                continue;
-        }
+        const std::lock_guard page_lock { page->mutex_ };
+        if (page->shared_vnode_)
+            resize_shared_page_locked(*page, static_cast<std::uint64_t>(status.st_size));
+        if (page->file_backing_)
+            continue;
         const auto page_begin = page->file_offset_;
         const auto page_end = page_begin + page->file_byte_count_;
         const auto update_begin = std::max(file_offset, page_begin);
@@ -2841,20 +3339,75 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         const auto page_offset =
             static_cast<std::size_t>(update_begin - page_begin);
         const auto count = static_cast<std::size_t>(update_end - update_begin);
-        {
-            const std::scoped_lock page_lock { page->mutex_ };
-            std::copy_n(
-                bytes.begin() + static_cast<std::ptrdiff_t>(source_offset),
-                count, page->writable_bytes().begin() +
-                    static_cast<std::ptrdiff_t>(page_offset));
-            page->file_flushed_bytes_.reset();
-        }
+        std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(source_offset),
+            count, page->writable_bytes().begin() + static_cast<std::ptrdiff_t>(page_offset));
+        page->cold().flushed.reset();
         page->invalidate_reservation_identity(
             static_cast<std::uint32_t>(page_offset), count);
         page->publish_shared_write();
         ++updated_pages;
     }
     return updated_pages;
+}
+
+std::vector<std::shared_ptr<GuestPageBacking>> FilePageCache::shared_vnode_pages(
+    int descriptor, std::uint64_t first_offset)
+{
+    struct stat status { };
+    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode))
+        return { };
+    const auto device = static_cast<std::uint64_t>(status.st_dev);
+    const auto inode = static_cast<std::uint64_t>(status.st_ino);
+    std::vector<std::shared_ptr<GuestPageBacking>> result;
+    const std::scoped_lock lock { mutex_ };
+    auto entry = mutable_pages_.lower_bound(MutablePageKey { device, inode, first_offset });
+    for (; entry != mutable_pages_.end() && entry->first.device == device &&
+        entry->first.inode == inode; ++entry) {
+        if (auto page = entry->second.lock(); page && page->shared_file_vnode())
+            result.push_back(std::move(page));
+    }
+    return result;
+}
+
+std::shared_ptr<SharedFileWriteback> FilePageCache::capture_shared_vnode(int descriptor)
+{
+    std::shared_ptr<SharedFileWriteback> writeback;
+    for (const auto& page : shared_vnode_pages(descriptor, 0)) {
+        if (page->shared_write_generation() == 0)
+            continue;
+        if (!writeback)
+            writeback = std::make_shared<SharedFileWriteback>();
+        const auto lock = page->lock_instruction_read();
+        writeback->append(page);
+    }
+    return writeback;
+}
+
+bool FilePageCache::flush_shared_vnode(int descriptor,
+    std::uint64_t begin, std::uint64_t end, bool synchronous)
+{
+    std::optional<SharedFileWriteback> writeback;
+    constexpr auto mask = std::uint64_t { guest_memory_page_size } - 1U;
+    for (const auto& page : shared_vnode_pages(descriptor, begin & ~mask)) {
+        if (page->file_offset_ >= end)
+            break;
+        if (page->shared_write_generation() == 0)
+            continue;
+        if (!writeback)
+            writeback.emplace(nullptr);
+        const auto lock = page->lock_instruction_read();
+        writeback->append(page);
+    }
+    return !writeback || writeback->finish(synchronous)->succeeded();
+}
+
+void FilePageCache::reflect_shared_vnode_truncate(int descriptor, std::uint64_t size)
+{
+    for (const auto& page : shared_vnode_pages(descriptor, 0)) {
+        const auto instruction_lock = page->lock_instruction_write();
+        const std::lock_guard page_lock { page->mutex_ };
+        resize_shared_page_locked(*page, size);
+    }
 }
 
 std::uint64_t native_tracked_write_generation() noexcept
@@ -2878,13 +3431,13 @@ bool native_tracked_writes(std::uint64_t from, std::uint64_t to,
 
 std::size_t FilePageCache::page_count() const
 {
-    const std::scoped_lock lock { mutex_ };
+    const std::shared_lock lock { mutex_ };
     return lru_.size();
 }
 
 FilePageCacheStats FilePageCache::stats() const
 {
-    const std::scoped_lock lock { mutex_ };
+    const std::shared_lock lock { mutex_ };
     return stats_;
 }
 

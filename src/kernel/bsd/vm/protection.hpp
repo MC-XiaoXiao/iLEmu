@@ -54,8 +54,9 @@ public:
         const auto writable = access == darwin::open_flag::write_only ||
                               access == darwin::open_flag::read_write;
         if (object == Object::PosixSharedMemory) {
-            result.attributes.maximum_permissions =
-                MemoryPermission::Read | MemoryPermission::Write;
+            result.attributes.maximum_permissions = writable
+                ? MemoryPermission::Read | MemoryPermission::Write
+                : MemoryPermission::Read;
             if (!shared)
                 result.error = darwin::error::invalid_argument;
             else if (!writable && has_permission(current, MemoryPermission::Write))

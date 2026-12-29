@@ -54,7 +54,7 @@ namespace ilemu::runtime_detail {
 
 constexpr std::size_t fault_stack_word_count = 32;
 constexpr std::size_t maximum_watchpoint_traces = 64;
-constexpr std::size_t initial_guest_thread_slots = 16;
+constexpr std::size_t initial_guest_thread_slots = 4;
 // Retained workqueue workers and application-created threads share this
 // capacity. CpuCluster still adds register contexts on demand without
 // allocating an executor for each thread.
@@ -144,6 +144,7 @@ struct Runtime {
     std::optional<std::chrono::steady_clock::time_point> large_slab_eligible_since;
     std::uint64_t last_recycled_code_bytes { };
     bool task_suspended { };
+    std::optional<std::chrono::steady_clock::time_point> last_native_run;
     std::unique_ptr<AddressSpace> memory;
     std::unique_ptr<CpuCluster> cpus;
     std::shared_ptr<JitTranslationProfile> jit_translation_profile;
@@ -160,6 +161,7 @@ struct Runtime {
         retirement_after;
     bool fresh_spawn_address_space { };
     bool resume_after_execution_prepare { };
+    std::uint32_t preparation_thread {};
     bool image_activation_pending { };
     std::optional<std::chrono::steady_clock::time_point>
         activation_release_deadline;
@@ -171,8 +173,13 @@ struct Runtime {
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
-    std::bitset<maximum_guest_threads> native_compute_threads;
-    std::size_t native_retry_slot { };
+    bool event_delivery_pending {};
+    static constexpr std::uint8_t initial_compute_credit = 1;
+    std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
+        std::array<std::uint8_t, maximum_guest_threads> credits;
+        credits.fill(initial_compute_credit);
+        return credits;
+    }();
     std::uint32_t last_native_runner_pid { };
 
     // Called by the coordinator between execution windows. Live promotions
@@ -206,8 +213,7 @@ struct Runtime {
         execution_prepare_task.reset();
         resume_after_execution_prepare = false;
         reported_native_runner = false;
-        native_compute_threads.reset();
-        native_retry_slot = 0;
+        native_compute_credits.fill(initial_compute_credit);
         set_image_activation_pending(false);
         activation_release_deadline.reset();
         return next_epoch;

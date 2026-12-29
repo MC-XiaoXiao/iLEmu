@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
                 FirmwareMetadata.models()
                 result
             }
-            migration.onFailure { notice = "已有固件识别失败：${it.message}" }
+            migration.onFailure { notice = getString(R.string.error_legacy_firmware_migration_failed, it.message) }
             ready = true
             if (savedInstanceState == null || intent !== initialIntent) handleDebugCommand(intent)
         }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "cpu_independent_executor.hpp"
 #include "execution/cooperation.hpp"
+#include "execution/kernel_entry.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
 #include <atomic>
@@ -54,12 +55,13 @@ void Cpu::offer_svc_results(execution::SvcBatch::Results results,
     // A more specific offer from the syscall handler takes precedence.
     if (!svc_offer_ || svc_offer_->complete || !charge)
         return;
-    // One-off time reads often precede stores. Keep them on inline page
-    // publication until this caller repeats the query or uses a fixed result.
+    // A local clock needs no host sampling handshake. Offer it on the
+    // first eligible trap too. Host-sampled reads still require repetition.
     const auto number = state_.registers[12];
     const bool repeated = number == svc_offer_->previous_syscall &&
         results.sample.read && results.sample.number == number;
     if (!svc_offer_->used_results && !repeated &&
+        !(results.sample.clock && results.sample.number == number) &&
         std::ranges::none_of(results.fixed,
             [number](const auto& result) { return result.number == number; }))
         return;
@@ -94,16 +96,20 @@ void IndependentCpuExecutor::ensure_executor()
         auto executor = factory_(cache_bytes_);
         if (!executor)
             throw std::runtime_error("executor factory returned no backend");
+        has_code_cache_.store(executor->has_code_cache(), std::memory_order_release);
         executor_ = std::move(executor);
     }
 }
-void IndependentCpuExecutor::prepare()
+void IndependentCpuExecutor::prepare(const std::function<bool()>& cancelled)
 {
     const std::lock_guard lock { mutex_ };
     ensure_executor();
+    executor_->prepare(source_, cancelled);
 }
 void IndependentCpuExecutor::clear_cache()
 {
+    if (!has_code_cache_.load(std::memory_order_acquire))
+        return;
     const std::lock_guard lock { mutex_ };
     if (executor_)
         executor_->clear_cache();
@@ -111,13 +117,16 @@ void IndependentCpuExecutor::clear_cache()
 void IndependentCpuExecutor::release_code_cache()
 {
     const std::lock_guard lock { mutex_ };
+    has_code_cache_.store(false, std::memory_order_release);
     executor_.reset();
 }
 void IndependentCpuExecutor::invalidate_cache_range(
     std::uint32_t address, std::size_t size)
 {
+    if (size == 0 || !has_code_cache_.load(std::memory_order_acquire))
+        return;
     const std::lock_guard lock { mutex_ };
-    if (executor_ && size != 0)
+    if (executor_)
         executor_->invalidate_cache_range(address, size);
 }
 void IndependentCpuExecutor::clear_exclusive_state()
@@ -132,6 +141,7 @@ void IndependentCpuExecutor::set_cache_size(std::size_t bytes)
     if (owner_)
         throw std::logic_error("cannot resize an active executor");
     if (cache_bytes_ != bytes) {
+        has_code_cache_.store(false, std::memory_order_release);
         executor_.reset();
         cache_bytes_ = bytes;
     }
@@ -173,7 +183,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     bool single_step, bool cooperative, std::chrono::nanoseconds host_budget,
     std::uint32_t process_id)
 {
-    const std::lock_guard lock { mutex_ };
+    std::unique_lock lock { mutex_ };
     if (owner_)
         throw std::logic_error("recursive CPU execution is not supported");
     ensure_executor();
@@ -217,6 +227,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             : ExecutionMemory::WriteObserver { });
     CpuRunResult result;
     const auto started = std::chrono::steady_clock::now();
+    auto first_sample = started;
     const auto max_deadline = std::chrono::steady_clock::time_point::max();
     const auto budget = std::max(host_budget, std::chrono::nanoseconds::zero());
     const auto deadline =
@@ -231,6 +242,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     Cpu::SvcOffer offer;
     const bool allow_offers = !single_step && !cpu.guest_debugging_enabled() &&
         !backend_write_observer_ && !performance_counters().cpu_source_diagnostics_enabled();
+    if (!allow_offers) {
+        if (auto* entry = execution::KernelEntryScope::current())
+            entry->view.reset();
+    }
     for (;;) {
         if (callback_fault_) {
             result.fault = callback_fault_;
@@ -241,7 +256,8 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.reason = result.reason | cpu.requested_halt_reason_;
             break;
         }
-        const auto execution_started = std::chrono::steady_clock::now();
+        const auto execution_started = first_sample == decltype(started){}
+            ? std::chrono::steady_clock::now() : std::exchange(first_sample, {});
         const auto run = executor_->run(cpu.state_, source_,
             { .tick_budget = ticks - std::min(ticks, result.ticks_consumed),
                 .mode = single_step ? execution::ExecutionMode::SingleStep
@@ -250,11 +266,12 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 .block_end_pc = std::nullopt,
                 .guest_thread_incarnation = cpu.independent_thread_incarnation_,
                 .svc_batch = offer.complete && !offer.calls ? &offer.batch : nullptr,
-                .register_calls = offer.calls });
+                .register_calls = offer.calls, .sampled_at = execution_started });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        const bool replayed = offer.calls && offer.calls->completed;
         offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
             std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
         if (offer.complete) {
@@ -334,16 +351,35 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.svc = run.svc;
             ++result.svc_calls;
             performance_counters().record_svc();
-            if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred ||
-                !cpu.svc_handler_) {
-                result.reason =
-                    result.reason | Dynarmic::HaltReason::UserDefined2;
-                break;
+            struct UnlockGuard {
+                std::unique_lock<std::recursive_mutex>& guard;
+                UnlockGuard(std::unique_lock<std::recursive_mutex>& lock) : guard(lock) { guard.unlock(); }
+                ~UnlockGuard() { guard.lock(); }
+            };
+            auto* entry = execution::KernelEntryScope::current();
+            bool serviced = false;
+            if (allow_offers && entry && entry->view && entry->service) {
+                const UnlockGuard unlocked { lock };
+                serviced = entry->service(*run.svc);
             }
-            if (allow_offers)
-                cpu.svc_offer_ = &offer;
-            cpu.svc_handler_(cpu, *run.svc);
-            cpu.svc_offer_ = nullptr;
+            if (serviced) {
+                ++entry->serviced;
+                result.svc.reset(); // Retired here. Never replay at the join.
+            } else {
+                if (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred ||
+                    !cpu.svc_handler_) {
+                    result.reason =
+                        result.reason | Dynarmic::HaltReason::UserDefined2;
+                    break;
+                }
+                if (allow_offers)
+                    cpu.svc_offer_ = &offer;
+                {
+                    const UnlockGuard unlocked { lock };
+                    cpu.svc_handler_(cpu, *run.svc);
+                }
+                cpu.svc_offer_ = nullptr;
+            }
             offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             if (!result.host_yielded && cooperative && !single_step &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
@@ -366,7 +402,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.host_yielded || has(StopReason::TickBudget) ||
             result.ticks_consumed >= ticks)
             break;
-        if (!run.svc)
+        if (!run.svc && !replayed)
             throw std::logic_error(
                 "independent executor returned without a boundary");
     }

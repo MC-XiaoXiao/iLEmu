@@ -7,6 +7,7 @@
 
 #include "../support.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/address_space64.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/mig_wire_abi.hpp"
@@ -17,6 +18,47 @@ namespace ilemu {
 
 using namespace mach_support;
 using namespace xnu::ipc;
+
+namespace {
+
+    template <typename Memory, typename Address>
+    std::uint32_t construct_trap_locked(KernelSharedState& state,
+        Memory& memory, std::uint32_t task, Address options_address,
+        std::uint64_t context, Address name_address)
+    {
+        std::array<std::byte, GuardedPorts::options_size> options;
+        // XNU copies the entire options structure before deciding whether
+        // the trap must fall back to a remote-task MIG call.
+        if (!memory.copy_out(options_address, options))
+            return darwin::mach_message::send_invalid_data;
+        if (task == 0U)
+            return darwin::mach_message::send_invalid_destination;
+        const auto result = GuardedPorts::construct_locked(state, task,
+            { read_little_word(options, 0U), read_little_word(options, 4U) },
+            context);
+        if (result.error != darwin::mach::success)
+            return result.error;
+        // Native copyout faults leave the allocated port in the IPC space.
+        return memory.write32(name_address, result.name)
+                   ? darwin::mach::success
+                   : darwin::error::bad_address;
+    }
+
+    std::uint32_t change_trap_locked(KernelSharedState& state,
+        std::uint32_t task, std::uint32_t trap, std::uint32_t name,
+        std::uint64_t guard, std::int32_t delta, bool strict)
+    {
+        if (task == 0U)
+            return darwin::mach_message::send_invalid_destination;
+        const auto operation = trap == 41U ? GuardedPorts::Operation::Guard
+                               : trap == 42U
+                                   ? GuardedPorts::Operation::Unguard
+                                   : GuardedPorts::Operation::Destruct;
+        return GuardedPorts::change_locked(
+            state, task, name, operation, guard, delta, strict);
+    }
+
+} // namespace
 
 GuardedPorts::Result GuardedPorts::construct_locked(KernelSharedState& state,
     std::uint32_t task, Options options, std::uint64_t context)
@@ -111,32 +153,31 @@ std::uint32_t dispatch_guarded_port_trap(KernelSharedState& state,
         return static_cast<std::uint64_t>(registers[index]) |
                (static_cast<std::uint64_t>(registers[index + 1]) << 32U);
     };
-    if (trap == 24U) {
-        std::array<std::byte, GuardedPorts::options_size> options;
-        // XNU copies the entire options structure before deciding whether the
-        // trap must fall back to a remote-task MIG call.
-        if (!memory.copy_out(registers[1], options))
-            return darwin::mach_message::send_invalid_data;
-        if (task == 0U)
-            return darwin::mach_message::send_invalid_destination;
-        const auto result = GuardedPorts::construct_locked(state, task,
-            { read_little_word(options, 0U), read_little_word(options, 4U) },
-            wide(2));
-        if (result.error != darwin::mach::success)
-            return result.error;
-        // Native copyout faults do not undo a successfully constructed right.
-        return memory.write32(registers[4], result.name)
-                   ? darwin::mach::success
-                   : darwin::error::bad_address;
-    }
-    if (task == 0U)
-        return darwin::mach_message::send_invalid_destination;
-    const auto operation = trap == 41U   ? GuardedPorts::Operation::Guard
-                           : trap == 42U ? GuardedPorts::Operation::Unguard
-                                         : GuardedPorts::Operation::Destruct;
-    return GuardedPorts::change_locked(state, task, registers[1], operation,
+    if (trap == 24U)
+        return construct_trap_locked(
+            state, memory, task, registers[1], wide(2), registers[4]);
+    return change_trap_locked(state, task, trap, registers[1],
         wide(trap == 25U ? 3U : 2U), std::bit_cast<std::int32_t>(registers[2]),
         registers[4] != 0);
+}
+
+std::uint32_t dispatch_guarded_port_trap(KernelSharedState& state,
+    AddressSpace64& memory, std::uint32_t task,
+    const std::array<std::uint64_t, 8>& arguments, std::uint32_t trap)
+{
+    if (trap == 24U)
+        return construct_trap_locked(
+            state, memory, task, arguments[1], arguments[2], arguments[3]);
+
+    const auto name = static_cast<std::uint32_t>(arguments[1]);
+    if (trap == 25U) {
+        const auto delta = std::bit_cast<std::int32_t>(
+            static_cast<std::uint32_t>(arguments[2]));
+        return change_trap_locked(
+            state, task, trap, name, arguments[3], delta, false);
+    }
+    return change_trap_locked(state, task, trap, name, arguments[2], 0,
+        trap == 41U && static_cast<std::uint32_t>(arguments[3]) != 0U);
 }
 
 } // namespace ilemu

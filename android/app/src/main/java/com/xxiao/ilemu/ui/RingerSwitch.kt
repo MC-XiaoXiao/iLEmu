@@ -31,15 +31,21 @@ internal class RingerSwitch(context: Context, controls: SessionControls, private
         highlight = PressHighlight(this)
         text = ""; setPadding(0, 0, 0, 0); setBackgroundColor(Color.TRANSPARENT)
         minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-        contentDescription = "静音开关，响铃"
+        contentDescription = context.getString(
+            R.string.hardware_key_ringer_switch_state,
+            context.getString(R.string.audio_ring),
+        )
         setOnClickListener {
             if (AppSettings(context).haptics) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            if (!controls.toggleRinger()) Toast.makeText(context, "模拟器尚未就绪，请稍候", Toast.LENGTH_SHORT).show()
+            if (!controls.toggleRinger()) Toast.makeText(context, R.string.emulator_not_ready, Toast.LENGTH_SHORT).show()
         }
     }
     fun update(silent: Boolean) {
         this.silent = silent
-        contentDescription = if (silent) "静音开关，静音" else "静音开关，响铃"
+        contentDescription = context.getString(
+            R.string.hardware_key_ringer_switch_state,
+            context.getString(if (silent) R.string.audio_mute else R.string.audio_ring),
+        )
         invalidate()
     }
     fun setArtworkSize(width: Float, height: Float) { artworkWidth = width; artworkHeight = height }

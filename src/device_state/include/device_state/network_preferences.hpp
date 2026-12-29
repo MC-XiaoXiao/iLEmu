@@ -21,6 +21,7 @@ struct NetworkPreferencesResult {
     std::filesystem::path path;
     std::string service_identifier;
     std::vector<std::string> preferred_wifi_networks;
+    bool wifi_powered { true };
     bool supported { };
     bool changed { };
 };

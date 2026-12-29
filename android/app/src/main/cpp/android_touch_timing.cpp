@@ -154,6 +154,13 @@ void EventWatch::stop()
 
 } // namespace ilemu::android_touch_timing
 
+extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_NativeBridge_notifyKeyInput(
+    JNIEnv*, jobject)
+{
+    // dispatchKeyEvent has returned from SDL, so its queue is visible.
+    ilemu::android_touch_timing::finish();
+}
+
 // Pinned SDL2 exports the same function it registers for SDLActivity.onNativeTouch.
 // Call it directly to retain SDL's window locking, device setup and event filtering.
 extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_onNativeTouch(

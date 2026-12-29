@@ -12,6 +12,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import com.xxiao.ilemu.R
 import com.xxiao.ilemu.SessionControls
 import kotlin.math.abs
 import kotlin.math.min
@@ -34,11 +35,11 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     private val edgeWidth get() = min(18 * density, surface.width * .06f)
     private var pendingDown: MotionEvent? = null
     private val deliverDown = Runnable { finishPendingDown(deliver = true) }
-    private val home = HardwareButton(context, "Home 键", "home", controls::command, KeyShape.Home)
-    private val lock = HardwareButton(context, "电源 / 锁屏键", "lock", controls::command, KeyShape.Top)
-    private val up = HardwareButton(context, "音量增加键", "volume-up", controls::command, chassis.volumeUp?.shape ?: KeyShape.Side,
+    private val home = HardwareButton(context, context.getString(R.string.hardware_key_home), "home", controls::command, KeyShape.Home)
+    private val lock = HardwareButton(context, context.getString(R.string.hardware_key_power), "lock", controls::command, KeyShape.Top)
+    private val up = HardwareButton(context, context.getString(R.string.hardware_key_volume_up), "volume-up", controls::command, chassis.volumeUp?.shape ?: KeyShape.Side,
         if ((chassis.volumeUp?.x ?: 0f) > .5f) -1f else 1f)
-    private val down = HardwareButton(context, "音量减小键", "volume-down", controls::command, chassis.volumeDown?.shape ?: KeyShape.Side,
+    private val down = HardwareButton(context, context.getString(R.string.hardware_key_volume_down), "volume-down", controls::command, chassis.volumeDown?.shape ?: KeyShape.Side,
         if ((chassis.volumeDown?.x ?: 0f) > .5f) -1f else 1f)
     private val ringer = RingerSwitch(context, controls, (chassis.ringer?.x ?: 0f) > .5f)
     private val buttons = arrayOf(home, lock, up, down)

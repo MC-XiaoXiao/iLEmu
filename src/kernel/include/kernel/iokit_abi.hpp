@@ -62,6 +62,9 @@ namespace service_get_matching_service_v1 {
 // can select its native IORegistry class without changing the transport ABI.
 enum class MobileFramebufferSelector : std::uint32_t {
     GetLayerDefaultSurface = 3,
+    SwapBegin = 4,
+    SwapEnd = 5,
+    SwapWait = 6,
     // The framebuffer user client also uses selector 8 for a two-scalar
     // native canvas-size query. Its empty input and output count distinguish
     // it from the older two-input vsync registration contract.
@@ -76,9 +79,11 @@ enum class MobileFramebufferSelector : std::uint32_t {
     // compositor already owns the final pixel transform, so accepting this
     // capability is intentionally state-neutral.
     SetWhiteOnBlackMode = 19,
+    SwapSignal = 20,
     SetTVOutSignalType = 16,
     IsMainDisplay = 18,
     GetDigitalOutState = 25,
+    GetDotPitch = 28,
     // Four-scalar callback registration used by the display user client.
     EnableNotifications = 72,
     // IOMobileFramebuffer enumerates frame-information names through the
@@ -114,21 +119,33 @@ constexpr bool is_mobile_framebuffer_power_selector(std::uint32_t selector)
 }
 
 inline constexpr std::uint32_t success = 0;
+inline constexpr std::uint32_t error = 0xe00002bcU;
 inline constexpr std::uint32_t no_memory = 0xe00002bdU;
+inline constexpr std::uint32_t no_resources = 0xe00002beU;
 inline constexpr std::uint32_t ipc_error = 0xe00002bfU;
+inline constexpr std::uint32_t no_device = 0xe00002c0U;
 inline constexpr std::uint32_t not_found = 0xe00002f0U;
+inline constexpr std::uint32_t not_privileged = 0xe00002c1U;
 inline constexpr std::uint32_t bad_argument = 0xe00002c2U;
 inline constexpr std::uint32_t unsupported = 0xe00002c7U;
+inline constexpr std::uint32_t offline = 0xe00002d7U;
+inline constexpr std::uint32_t busy = 0xe00002d5U;
+inline constexpr std::uint32_t timeout = 0xe00002d6U;
+inline constexpr std::uint32_t not_permitted = 0xe00002e2U;
 inline constexpr std::uint32_t aborted = 0xe00002ebU;
 
 // A zero busy count means the modeled I/O service tree has completed all
 // outstanding start/stop transitions.
 inline constexpr std::uint32_t service_busy_state_quiet = 0;
+// Registry publication completes the register, match, first-publish and
+// first-match stages before a modeled IOService becomes visible.
+inline constexpr std::uint32_t published_service_state = 0x1e;
 
 inline constexpr std::uint32_t mobile_framebuffer_service_type = 0;
 inline constexpr std::uint32_t core_surface_root_service_type = 0;
 inline constexpr std::uint32_t power_root_service_type = 0;
 inline constexpr std::uint32_t generic_user_client_type = 0xffffffffU;
+inline constexpr std::uint32_t network_stack_service_type = 0U;
 
 // CoreSurface IDs are transport handles, not guest pointers. Keep the display
 // driver's reserved surface outside the IDs normally allocated at process

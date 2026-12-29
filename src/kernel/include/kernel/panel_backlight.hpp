@@ -14,6 +14,20 @@ namespace ilemu {
 // Clock values are Guest monotonic nanoseconds, independent of host rendering.
 class PanelBacklight {
 public:
+    [[nodiscard]] bool accepts_changes() const { return accepts_changes_; }
+
+    void set_enabled(bool enabled)
+    {
+        accepts_changes_ = enabled;
+        if (!enabled) {
+            initial_ = target_ = 255;
+            started_ = finished_ = refresh_at_ = last_repaint_ = 0;
+            last_scanout_ = 0;
+            last_scanout_at_.reset();
+            deadline_.reset();
+        }
+    }
+
     // The virtual panel uses the native HID display's uncalibrated 400-nit
     // luminance range. brightness-nits is a 16.16 cd/m^2 driver request.
     static constexpr std::uint32_t peak_luminance_nits = 400U;
@@ -28,6 +42,8 @@ public:
 
     void set(std::uint8_t level, std::uint32_t fade_period, std::uint64_t now)
     {
+        if (!accepts_changes_)
+            return;
         initial_ = sample(now);
         target_ = level;
         started_ = now;
@@ -119,6 +135,7 @@ private:
     std::uint64_t last_scanout_ { };
     std::optional<std::uint64_t> last_scanout_at_;
     std::optional<std::uint64_t> deadline_;
+    bool accepts_changes_ { true };
 };
 
 } // namespace ilemu

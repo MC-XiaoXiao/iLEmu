@@ -15,7 +15,8 @@ enum class KeyboardWireProfile {
     Unavailable,
     ScalarCompact,
     ScalarExtended,
-    Utf16Extended
+    Utf16Extended,
+    Utf16ExtendedFlagsAt158
 };
 // Encodes committed text for the firmware's GraphicsServices key events.
 // Window-system composition belongs to the host; UIKit owns text editing.

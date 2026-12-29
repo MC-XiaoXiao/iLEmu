@@ -2,18 +2,21 @@
 #ifndef ILEMU_NATIVE_A32_PROTOCOL_H
 #define ILEMU_NATIVE_A32_PROTOCOL_H
 
+#include "../include/execution/kernel_entry.h"
 #include <stddef.h>
 #include <stdint.h>
 
 /* Local little-endian wire format shared by the emulator and the ARM32 runner. */
 #define ILEMU_A32_MAGIC UINT32_C(0x41323349)
-#define ILEMU_A32_VERSION UINT32_C(1)
+#define ILEMU_A32_VERSION UINT32_C(2)
 #define ILEMU_A32_SOCKET_FD 3
 #define ILEMU_A32_ALIAS_CHANNEL_FD 4
 #define ILEMU_A32_REPLY_PIPE_FD 5
 #define ILEMU_A32_EXCHANGE_FD 6
 /* The slot layout and backing size are versioned together. Older
  * peers must stay on the version-independent stream transport. */
+#define ILEMU_A32_EXCHANGE_V4_ENV "ILEMU_A32_FRAME_EXCHANGE_V4"
+#define ILEMU_A32_MAX_ASYNC_CHANNELS 8U
 #define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V3"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
 /* Only clients accepting both HELLO sizes pass this spawn option. */
@@ -27,15 +30,29 @@
 #define ILEMU_A32_SLOT_EXTENSION (ILEMU_A32_MAX_READ_AHEAD * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_SLOT_BYTES (ILEMU_A32_SLOT_EXTENSION + ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
-#define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
-#define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(16)
+#define ILEMU_A32_CANONICAL_SLOTS UINT32_C(512)
+#define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(32)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_THREADS 4U
 #define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
-#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
+#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(32)
+#define ILEMU_A32_RECORD_WORDS 21U
+/* Codes 9..12 opt into counted vectors. Old runners reject them before
+ * retiring the SVC. Old hosts continue to offer single vectors (4..7). */
+static inline unsigned ilemu_a32_payload_words(unsigned code, uint32_t count)
+{
+    if (code == 15) // ES 1 matrix pointer, no count or transpose arguments.
+        return 16;
+    if (code == 13 || code == 14)
+        return count == 1 ? (code == 13 ? 4U : 9U) : 0U;
+    if (code >= 9)
+        return code <= 12 && count - 1U < 16U / (code - 8U) ? (code - 8U) * count : 0U;
+    return code == 8 ? 16 : code >= 4 ? code - 3 : code;
+}
+#define ILEMU_A32_STOP_WHEN_FULL UINT32_C(2)
 #define ILEMU_A32_REGISTER_REQUIRE_R0 UINT32_C(1)
 #define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
 #define ILEMU_A32_MAX_COPYOUT_COMPLETIONS UINT32_C(256)
@@ -54,13 +71,23 @@ static inline void ilemu_a32_require_r0(uint32_t *words, uint32_t r0)
     words[guard + 1] = r0;
 }
 
+/* ARM AL SVC always has condition 0xe. XOR the condition nibble
+ * with a capture code (0..3 stack words, 4..7 float vectors, 8 mat4, 9..12 counted float vectors). Legacy runners cannot match these
+ * offers. The instruction fetched from guest memory remains unchanged. */
+static inline unsigned ilemu_a32_stack_words(uint32_t offered)
+{
+    return ((offered >> 28) ^ 0xeU) & 15U;
+}
+
 static inline int ilemu_a32_register_match(const uint32_t *words, unsigned index,
     uint32_t pc, uint32_t instruction, uint32_t r0)
 {
     const unsigned guard = 2 * (ILEMU_A32_MAX_REGISTER_CALLS - 1);
     const uint32_t address = words[2 * index];
-    return (address & ~ILEMU_A32_REGISTER_REQUIRE_R0) == pc &&
-           words[2 * index + 1] == instruction &&
+    const uint32_t tags = ILEMU_A32_REGISTER_REQUIRE_R0 | (index ? 0U : ILEMU_A32_STOP_WHEN_FULL);
+    const uint32_t offered = words[2 * index + 1];
+    return (address & ~tags) == pc &&
+           (offered ^ (ilemu_a32_stack_words(offered) << 28)) == instruction &&
            (!(address & ILEMU_A32_REGISTER_REQUIRE_R0) ||
                (!words[guard] && words[guard + 1] == r0));
 }
@@ -99,6 +126,12 @@ enum {
     ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
     ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
+    ILEMU_A32_SET_KERNEL_VIEW = 36,
+    ILEMU_A32_MAP_IMMUTABLE = 37,
+    ILEMU_A32_RESET_KEEP_IMMUTABLE = 38,
+    ILEMU_A32_OPEN_ASYNC_CHANNEL = 39,
+    ILEMU_A32_QUIESCE = 40,
+    ILEMU_A32_INTERRUPT_CHANNEL = 41,
 };
 
 enum {
@@ -152,6 +185,7 @@ enum {
     ILEMU_A32_SVC = 1,
     ILEMU_A32_FAULT = 2,
     ILEMU_A32_TIMEOUT = 3,
+    ILEMU_A32_JOURNAL_FULL = 4,
 };
 
 enum {
@@ -189,8 +223,14 @@ typedef struct {
     uint32_t version;
     uint32_t opcode;
     uint32_t payload_size;
+    /* With EXT_KEEP_IMMUTABLE, request status counts IlemuA32Range
+     * prefixes before the ordinary payload, excluded from payload_size. */
     uint32_t status;
 } IlemuA32Header;
+
+typedef struct { uint32_t channel; } IlemuA32OpenAsyncChannelRequest;
+typedef struct { uint32_t tid; } IlemuA32OpenAsyncChannelReply;
+typedef struct { uint32_t channel; } IlemuA32InterruptChannelRequest;
 
 typedef struct {
     uint32_t page_size;
@@ -206,6 +246,15 @@ enum {
     ILEMU_A32_EXT_MAP_DATA = 1, /* MAP_DATA and REPAIR_MAP_RANGE */
     /* A single MAP_ZERO or MAP_DATA repair can grant a journaled private RW page. */
     ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR = 2,
+    ILEMU_A32_EXT_IMMUTABLE = 4,
+    ILEMU_A32_EXT_KERNEL_ENTRY = 8,
+    ILEMU_A32_EXT_TIMEOFDAY_COPYOUT = 16,
+    ILEMU_A32_EXT_THREAD_VIEW = 32,
+    ILEMU_A32_EXT_CALL_INLINE = 512,
+    ILEMU_A32_EXT_COMPACT_CALLS = 1024,
+    ILEMU_A32_EXT_REPLY_FUTEX = 2048U,
+    ILEMU_A32_EXT_KEEP_IMMUTABLE = 4096U,
+    ILEMU_A32_EXT_ASYNC_CHANNELS = 8192U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -235,10 +284,26 @@ typedef struct {
 } IlemuA32State;
 
 typedef struct {
+    uint32_t thread_self_id;
+    uint32_t signal_mask;
+    uint32_t has_signal_mask;
+    uint32_t reserved;
+} IlemuA32ThreadView;
+
+typedef struct {
     IlemuA32State state;
     uint32_t timeout_ms;
     uint32_t reserved;
+    IlemuA32ThreadView thread;
 } IlemuA32RunRequest;
+
+/* Permission to use the installed view lasts for one RUN only. */
+#define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
+#define ILEMU_A32_INLINE_PROMOTIONS UINT32_C(0x10000000)
+static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
+{
+    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_INLINE_PROMOTIONS)) >> 1;
+}
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
  * same address space. The reserved word is 0 (normal) or 1 (background).
@@ -249,7 +314,9 @@ typedef struct {
  * With CAP_THREAD_SLOTS, RUN_SLOTS accepts 2..MAX_THREAD_SLOTS distinct
  * slots and returns the same ordered results and shared journal. Its
  * reserved word and that of every single-context RUN (including repairs)
- * encode (slot << 1) | background. Slot zero is the runner leader.
+ * encode (slot << 1) | background plus negotiated high-bit flags.
+ * Slot zero is the runner leader. SET_KERNEL_VIEW installs one task view
+ * for subsequent requests that explicitly opt in with KERNEL_ENTRY.
  * Without the capability, single-context RUNs keep reserved zero.
  * EAGAIN on RUN_SLOTS means no thread ran and a later group may retry. */
 
@@ -279,6 +346,13 @@ typedef struct {
     uint32_t base;
     uint32_t token;
 } IlemuA32DataAlias;
+
+/* Same stopped-runner FD handoff. Page offsets are in mmap2 units. */
+typedef struct {
+    IlemuA32Range range;
+    uint32_t token;
+    uint32_t offset_pages;
+} IlemuA32Immutable;
 
 /* Fixed RW/NX pages from a sealed canonical arena. Transfer its FD and
  * matching nonzero token before the command. Only UNMAP or image retirement
@@ -346,9 +420,13 @@ typedef struct {
     uint32_t reason;
     uint32_t exception_pc;
     uint32_t fault_address;
-    uint32_t signal_number;
+    /* Old peers send a zero-extended signal and get zero high bytes. */
+    uint16_t signal_number;
+    uint8_t unix_calls;
+    uint8_t fast_traps;
     uint32_t svc_immediate;
-    uint32_t fault_access;
+    uint16_t fault_access;
+    uint16_t concurrent_slots; /* At guest entry, with EXT_KERNEL_ENTRY. */
 } IlemuA32RunResult;
 
 /* RUN_GUARDED uses IlemuA32RunRequest. Its successful reply starts with
@@ -357,11 +435,15 @@ typedef struct {
  * PROTECT or UNMAP. The payload size determines the number of addresses.
  *
  * RUN_REGISTER_CALLS appends MAX_REGISTER_CALLS ARM entry/instruction
- * pairs. Bit 0 tags an ARM entry requiring r0 to equal the final pair's
+ * pairs. Bit 1 of the first address opts into JOURNAL_FULL stops
+ * immediately after the last bridge returns, with PC already at LR.
+ * Bit 0 tags an ARM entry requiring r0 to equal the final pair's
  * second word (its address must be zero). Old helpers cannot match tagged
  * addresses. A matching register-only call returns through lr. Append each
  * completed slot index and r0..r3 to the RUN_GUARDED dirty page list,
- * then a uint32_t number of calls. Empty entries are zero. All entries
+ * followed by exactly the payload words specified by its capture code.
+ * The final word holds record words in bits 31..16 and count in 15..0.
+ * EXT_COMPACT_CALLS replaces the legacy 16-entry capability. Empty entries are zero. All entries
  * expire at the next stop, including faults and timeouts.
  *
  * RUN_SVC_COPYOUT appends a single uint32_t to IlemuA32RunRequest.
@@ -386,6 +468,11 @@ typedef struct {
  * except RUN_SVC_COPYOUT_EXTENDED, which uses the same wire format as
  * RUN_SVC_COPYOUT but allows MAX_COPYOUT_COMPLETIONS.
  *
+ * With EXT_CALL_INLINE, RUN_REGISTER_CALLS and RUN_SVC_* may set
+ * INLINE_PROMOTIONS. The reply can then append up to MAX_READ_AHEAD
+ * InlineDirtyPages after the count on a terminal stop. All promotions
+ * must be present, in order. No previously granted pages are requested.
+ *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the
  * promoted addresses. Its size exceeds the largest address-only trailer.
@@ -408,6 +495,7 @@ typedef struct {
 #else
 #define ILEMU_A32_STATIC_ASSERT _Static_assert
 #endif
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuKernelView) == 56, "kernel view size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Header) == 20, "wire header size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Hello) == 8, "wire hello size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32CanonicalPage) == 16, "wire canonical page size");
@@ -415,22 +503,23 @@ ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Range) == 12, "wire range size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32State, d) == 72, "wire VFP offset");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32State) == 336, "wire state size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRepair) == 16, "wire run repair size");
-ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRequest) == 344, "wire run request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRequest) == 360, "wire run request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) == 360, "wire run result size");
 ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunRequest) <= ILEMU_A32_MAX_RANGE &&
                         ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunResult) +
                         ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) <= ILEMU_A32_MAX_RANGE,
                         "thread group fits runner transfer buffer");
-ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 352, "wire inline run request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 368, "wire inline run request size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequest, previous_pages) == sizeof(IlemuA32RunRequest),
                         "wire inline batch addresses");
-ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequest) == 376, "wire inline batch request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequest) == 392, "wire inline batch request size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequestV2, previous_pages) == sizeof(IlemuA32RunRequest),
                         "wire inline batch v2 addresses");
-ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequestV2) == 472, "wire inline batch v2 request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequestV2) == 488, "wire inline batch v2 request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineDirtyPage) == ILEMU_A32_PAGE_SIZE + 8,
                         "wire inline dirty page size");
-ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
+ILEMU_A32_STATIC_ASSERT((ILEMU_A32_MAX_DIRTY_PAGES + ILEMU_A32_RECORD_WORDS * ILEMU_A32_MAX_REGISTER_CALLS + 1) *
+                        sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
                         "inline tail cannot overlap address-only tail size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) + ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) +
                         ILEMU_A32_MAX_INLINE_PAGES_V2 * sizeof(IlemuA32InlineDirtyPage) <= ILEMU_A32_MAX_RANGE,

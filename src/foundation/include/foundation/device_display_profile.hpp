@@ -19,6 +19,7 @@ enum class GraphicsAcceleratorKind : std::uint8_t {
     MbxLite,
     Sgx535,
     Sgx543,
+    PowerVrG6430,
 };
 
 // An optional external controller remains discoverable without an attached
@@ -65,6 +66,8 @@ struct DeviceDisplayProfile {
             return "IMGSGX535GLDriver";
         case GraphicsAcceleratorKind::Sgx543:
             return "IMGSGX543GLDriver";
+        case GraphicsAcceleratorKind::PowerVrG6430:
+            return "AGXGLDriver";
         }
         return {};
     }

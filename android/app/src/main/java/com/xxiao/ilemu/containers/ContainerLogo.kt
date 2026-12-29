@@ -1,13 +1,16 @@
 package com.xxiao.ilemu.containers
 
 import android.content.ContentResolver
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
+import com.xxiao.ilemu.R
 import java.io.File
 import com.xxiao.ilemu.firmware.DeviceOption
 
-internal class ContainerLogo(private val home: File, private val firmwareArchive: File? = null) {
+internal class ContainerLogo(context: Context, private val home: File, private val firmwareArchive: File? = null) {
+    private val context = context.applicationContext
     val firmware = File(home, "firmware-logo.png")
     val custom = File(home, "custom-logo.png")
     val canRecover get() = !firmware.isFile && firmwareArchive?.isFile == true
@@ -18,10 +21,10 @@ internal class ContainerLogo(private val home: File, private val firmwareArchive
     fun preview(ready: Boolean, model: DeviceOption?, size: Int): Preview {
         val customLogo = custom.isFile
         val summary = when {
-            customLogo -> "自定义图像"
-            firmware.isFile -> "固件原图"
-            ready -> "内置图像"
-            else -> "准备固件时自动提取"
+            customLogo -> context.getString(R.string.container_logo_custom)
+            firmware.isFile -> context.getString(R.string.container_logo_firmware)
+            ready -> context.getString(R.string.container_logo_builtin)
+            else -> context.getString(R.string.container_logo_auto_extract)
         }
         return Preview(summary, customLogo || (ready && canRecover), runCatching { model?.let { thumbnail(it, size) } })
     }
@@ -53,7 +56,7 @@ internal class ContainerLogo(private val home: File, private val firmwareArchive
     }
 
     fun reset() {
-        check(!custom.exists() || custom.delete()) { "无法重置启动 Logo" }
+        check(!custom.exists() || custom.delete()) { context.getString(R.string.container_logo_reset_failed) }
     }
 
     fun select(resolver: ContentResolver, uri: Uri, width: Int, height: Int) {
@@ -71,9 +74,11 @@ internal class ContainerLogo(private val home: File, private val firmwareArchive
     private fun save(target: File, bitmap: Bitmap) {
         val temp = File(home, target.name + ".tmp")
         try {
-            check(home.isDirectory || home.mkdirs())
-            temp.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-            check(temp.renameTo(target)) { "无法保存启动 Logo" }
+            check(home.isDirectory || home.mkdirs()) { context.getString(R.string.container_logo_save_failed) }
+            temp.outputStream().use {
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { context.getString(R.string.container_logo_save_failed) }
+            }
+            check(temp.renameTo(target)) { context.getString(R.string.container_logo_save_failed) }
         } finally {
             temp.delete()
             bitmap.recycle()

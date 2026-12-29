@@ -45,7 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xxiao.ilemu.R
@@ -63,6 +65,7 @@ internal fun FirmwareManagerScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val store = remember(context) { DownloadedFirmwareStore(context.applicationContext) }
 
@@ -96,7 +99,7 @@ internal fun FirmwareManagerScreen(
 
     fun handleBack() {
         when {
-            deleting -> Toast.makeText(context, "正在删除，请稍候", Toast.LENGTH_SHORT).show()
+            deleting -> Toast.makeText(context, R.string.firmware_manager_deleting_wait, Toast.LENGTH_SHORT).show()
             managing -> {
                 managing = false
                 selectedIds = emptyList()
@@ -108,9 +111,9 @@ internal fun FirmwareManagerScreen(
     BackHandler(enabled = active) { handleBack() }
 
     val summaryText = when {
-        !loaded -> "正在读取…"
-        items.isEmpty() -> "暂无已下载固件"
-        else -> "共 ${items.size} 个固件（${formatSize(items.sumOf { it.sizeBytes })}）"
+        !loaded -> stringResource(R.string.status_loading)
+        items.isEmpty() -> stringResource(R.string.firmware_manager_empty)
+        else -> stringResource(R.string.firmware_manager_summary, items.size, formatSize(items.sumOf { it.sizeBytes }))
     }
 
     val bar = remember { MutableTransitionState(managing) }
@@ -120,13 +123,18 @@ internal fun FirmwareManagerScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(if (managing) "已选 ${selectedIds.size} 项" else "固件管理")
+                    Text(
+                        if (managing) stringResource(R.string.firmware_manager_selected_count, selectedIds.size)
+                        else stringResource(R.string.firmware_manager_title),
+                    )
                 },
                 navigationIcon = {
                     IconButton(onClick = ::handleBack) {
                         Icon(
                             painter = painterResource(if (managing) R.drawable.ic_close else R.drawable.ic_back),
-                            contentDescription = if (managing) "退出管理" else "返回",
+                            contentDescription = stringResource(
+                                if (managing) R.string.firmware_manager_exit_manage else R.string.action_back,
+                            ),
                         )
                     }
                 },
@@ -141,7 +149,7 @@ internal fun FirmwareManagerScreen(
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_checklist),
-                                contentDescription = "批量选择",
+                                contentDescription = stringResource(R.string.firmware_manager_batch_select),
                             )
                         }
                     } else if (managing && available.isNotEmpty()) {
@@ -155,7 +163,12 @@ internal fun FirmwareManagerScreen(
                             },
                             enabled = !deleting,
                         ) {
-                            Text(if (selectedIds.size == available.size) "取消全选" else "全选")
+                            Text(
+                                stringResource(
+                                    if (selectedIds.size == available.size) R.string.action_deselect_all
+                                    else R.string.action_select_all,
+                                ),
+                            )
                         }
                     }
                 },
@@ -183,7 +196,11 @@ internal fun FirmwareManagerScreen(
                             .padding(horizontal = SettingsHorizontalInset, vertical = 12.dp),
                     ) {
                         Text(
-                            text = "已选 ${selectedItems.size} 项（${formatSize(selectedItems.sumOf { it.sizeBytes })}）",
+                            text = stringResource(
+                                R.string.firmware_manager_selected_summary,
+                                selectedItems.size,
+                                formatSize(selectedItems.sumOf { it.sizeBytes }),
+                            ),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -197,7 +214,7 @@ internal fun FirmwareManagerScreen(
                                 contentColor = MaterialTheme.colorScheme.onError,
                             ),
                         ) {
-                            Text("删除")
+                            Text(stringResource(R.string.action_delete))
                         }
                     }
                 }
@@ -227,7 +244,7 @@ internal fun FirmwareManagerScreen(
                     if (directoryPath.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "存放目录：$directoryPath",
+                            text = stringResource(R.string.firmware_manager_directory, directoryPath),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -235,23 +252,14 @@ internal fun FirmwareManagerScreen(
                 }
             }
 
-            if (loaded && items.isEmpty()) {
-                item(key = "firmware_empty", contentType = "firmware_empty") {
-                    Text(
-                        text = "暂无已下载固件",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = SettingsHorizontalInset, vertical = 16.dp),
-                    )
-                }
-            } else {
+            if (items.isNotEmpty()) {
                 items(items = items, key = { it.id }, contentType = { "firmware" }) { item ->
                     val enabled = !item.busy && !deleting
                     val checked = item.id in selectedSet
                     val statusInfo = when {
-                        item.partial && item.busy -> "下载中" to MaterialTheme.colorScheme.primary
-                        item.busy -> "使用中" to MaterialTheme.colorScheme.primary
-                        item.partial -> "未完成下载" to MaterialTheme.colorScheme.onSurfaceVariant
+                        item.partial && item.busy -> stringResource(R.string.download_phase_downloading) to MaterialTheme.colorScheme.primary
+                        item.busy -> stringResource(R.string.firmware_manager_status_in_use) to MaterialTheme.colorScheme.primary
+                        item.partial -> stringResource(R.string.firmware_manager_status_incomplete) to MaterialTheme.colorScheme.onSurfaceVariant
                         else -> null
                     }
 
@@ -327,7 +335,7 @@ internal fun FirmwareManagerScreen(
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_delete),
-                                    contentDescription = "删除 ${item.filename}",
+                                    contentDescription = stringResource(R.string.firmware_manager_delete_item_description, item.filename),
                                     tint = MaterialTheme.colorScheme.error,
                                 )
                             }
@@ -342,13 +350,14 @@ internal fun FirmwareManagerScreen(
         val size = formatSize(targets.sumOf { it.sizeBytes })
         val single = targets.singleOrNull()
         ConfirmDialog(
-            title = if (single != null) "删除固件？" else "删除 ${targets.size} 个固件？",
+            title = if (single != null) stringResource(R.string.firmware_manager_delete_single_title)
+            else stringResource(R.string.firmware_manager_delete_multiple_title, targets.size),
             message = if (single != null) {
-                "将删除 ${single.filename}，释放 $size。"
+                stringResource(R.string.firmware_manager_delete_single_message, single.filename, size)
             } else {
-                "将删除所选 ${targets.size} 个固件文件，共释放 $size。"
+                stringResource(R.string.firmware_manager_delete_multiple_message, targets.size, size)
             },
-            confirmText = "删除",
+            confirmText = stringResource(R.string.action_delete),
             isDestructive = true,
             onConfirm = {
                 if (deleting) return@ConfirmDialog
@@ -364,7 +373,7 @@ internal fun FirmwareManagerScreen(
                                 count++
                                 freed += item.sizeBytes
                             } catch (failure: Exception) {
-                                if (firstError == null) firstError = failure.message ?: "无法删除固件文件"
+                                if (firstError == null) firstError = failure.message ?: resources.getString(R.string.firmware_delete_failed)
                             }
                         }
                         Triple(count, freed, firstError)
@@ -374,8 +383,8 @@ internal fun FirmwareManagerScreen(
                     selectedIds = emptyList()
                     Toast.makeText(
                         context,
-                        if (error == null) "已删除 $removed 个固件，释放 ${formatSize(bytes)}"
-                        else "已删除 $removed 个，${targets.size - removed} 个失败：$error",
+                        if (error == null) resources.getString(R.string.firmware_manager_delete_success, removed, formatSize(bytes))
+                        else resources.getString(R.string.firmware_manager_delete_partial_failure, removed, targets.size - removed, error),
                         Toast.LENGTH_SHORT,
                     ).show()
                     reload()

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "foundation/darwin_version.hpp"
+#include "kernel/darwin_sysctl.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +30,24 @@ public:
     // the same Unix socket identity even before bind or after unlink.
     std::uint32_t unix_io_object_id { };
     using Value = std::vector<std::byte>;
+
+    // Apple80211 enumerates results on the requesting datagram socket.
+    // Serialize copyout with reset and other readers of a dup/fork alias.
+    void reset_wifi_scan()
+    {
+        std::lock_guard lock { mutex_ };
+        wifi_scan_position_ = 0;
+    }
+
+    template <typename CopyResult>
+    [[nodiscard]] std::uint32_t next_wifi_result(CopyResult&& copy)
+    {
+        std::lock_guard lock { mutex_ };
+        const auto error = copy(wifi_scan_position_);
+        if (!error)
+            ++wifi_scan_position_;
+        return error;
+    }
 
     // sooptcopyin rejects short fixed values before touching user memory
     // and ignores bytes beyond the native scalar or linger structure.
@@ -170,8 +189,11 @@ public:
             return value;
         }
         const auto found = values_.find({ level, name });
-        if (found == values_.end())
+        if (found == values_.end()) {
+            if (level == socket_level && name == no_wake_from_sleep_option)
+                return Value(4);
             return std::nullopt;
+        }
         return found->second;
     }
 
@@ -195,8 +217,9 @@ private:
     static constexpr std::uint32_t linger_seconds = 0x1080;
     static constexpr std::uint32_t defunct_option = 0x1100;
     static constexpr std::uint32_t no_sigpipe_option = 0x1022;
+    static constexpr std::uint32_t no_wake_from_sleep_option = 0x10000;
     // Native BSD hz, also exposed by kern.clockrate.
-    static constexpr std::int32_t ticks_per_second = 100;
+    static constexpr auto ticks_per_second = darwin::sysctl::bsd_clock_hz;
 
     static std::uint32_t socket_flag_mask(std::uint32_t name)
     {
@@ -219,6 +242,10 @@ private:
         case 0x0001: case 0x0004: case 0x0008: case 0x0010:
         case 0x0020: case 0x0040: case 0x0100: case 0x0200:
         case 0x0400: case 0x0800: case 0x2000: case 0x4000: case 0x8000:
+        // SO_NOWAKEFROMSLEEP belongs to this socket's so_options. Retain its
+        // normal scalar value and accept inheritance even when the virtual
+        // system has no sleep transition for socket activity to wake.
+        case no_wake_from_sleep_option:
             return true;
         default:
             return false;
@@ -247,6 +274,7 @@ private:
     static constexpr std::uint32_t defunct_bit = 1U << 31U;
     std::atomic<std::uint32_t> terminal_state_ { 0 };
     mutable std::mutex mutex_;
+    std::size_t wifi_scan_position_ { };
     std::map<std::pair<std::uint32_t, std::uint32_t>, Value> values_;
 };
 

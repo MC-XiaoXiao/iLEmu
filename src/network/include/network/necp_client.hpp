@@ -20,11 +20,13 @@ using Bytes = std::vector<std::byte>;
 // XNU3789 necp_client.c: each open description owns its clients and unread
 // policy results. Observers can query other descriptions without draining them.
 class Clients : public std::enable_shared_from_this<Clients> {
+    enum class ResultState { Initial, Updated, Read };
+
     struct Client {
         ClientId id;
         Bytes parameters;
         Bytes result;
-        bool unread { true };
+        ResultState state { ResultState::Initial };
         std::uint64_t generation { };
     };
 
@@ -42,8 +44,14 @@ public:
         [[nodiscard]] std::optional<bool> copy(
             const ClientId& id, bool parameters, const Copier& copyout);
         [[nodiscard]] std::vector<ClientId> list() const;
-        [[nodiscard]] bool readable() const;
-        [[nodiscard]] std::uint64_t generation() const;
+        [[nodiscard]] bool readable() const
+        {
+            return readable_generation() != 0;
+        }
+        // A knote polls existing results on attach/touch. Only a policy
+        // change can activate it for a result produced after that poll.
+        [[nodiscard]] std::uint64_t readable_generation(
+            std::uint64_t poll_generation = UINT64_MAX) const;
         [[nodiscard]] bool observer() const { return observer_; }
 
     private:

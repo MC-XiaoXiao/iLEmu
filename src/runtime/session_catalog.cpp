@@ -265,6 +265,7 @@ bool CatalogMaintenance::collect_mutations(
             }
             break;
         case GuestFileMutationKind::Observation:
+        case GuestFileMutationKind::Metadata:
             break;
         }
     }

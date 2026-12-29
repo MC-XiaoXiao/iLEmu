@@ -4,6 +4,8 @@
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 
+#include <algorithm>
+
 namespace ilemu {
 
 std::optional<CompatibilityKernel::KeventSourceState>
@@ -15,6 +17,9 @@ CompatibilityKernel::kevent_source_state(
     switch (registration.filter) {
     case filter_process: {
         KeventSourceState state;
+        const auto proc_gen = shared_state_->io_generations->process.load(std::memory_order_acquire);
+        if (proc_gen && registration.inactive_process_generation == proc_gen)
+            return state;
         std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->process_kevent_states.find(
             static_cast<std::uint32_t>(registration.ident));
@@ -36,6 +41,8 @@ CompatibilityKernel::kevent_source_state(
         }
         state.result_flags |= event_clear;
         state.ready = state.filter_flags != 0U;
+        if (!state.ready)
+            registration.inactive_process_generation = proc_gen;
         return state;
     }
     case filter_vnode: {
@@ -103,10 +110,17 @@ CompatibilityKernel::kevent_source_state(
             if (const auto policy = network_policy_descriptors_.find(
                     static_cast<std::uint32_t>(registration.ident));
                 policy != network_policy_descriptors_.end()) {
+                auto generation = policy->second->readable_generation(
+                    registration.necp_poll_generation);
+                // Draining the newest result can expose an older unread client.
+                // A partial drain must not produce a second EV_CLEAR edge.
+                if (generation != 0)
+                    generation =
+                        std::max(generation, registration.clear_source_generation);
                 return KeventSourceState {
-                    .ready = policy->second->readable(),
+                    .ready = generation != 0,
                     .available = static_cast<std::uint32_t>(registration.data),
-                    .generation = policy->second->generation(),
+                    .generation = generation,
                 };
             }
         }

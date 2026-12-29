@@ -15,15 +15,9 @@ namespace ilemu {
 void CoreSurfaceHle::import_buffer(
     UserlandHleCall& call, Buffer& buffer, bool flushing)
 try {
-    const auto client = buffer.client;
-    const auto identity = buffer.identity;
     const auto& abi = surface_transport::for_kind(buffer.transport);
-    const auto client_mapping = call.memory().observe_mapping(
-        buffer.client + abi.reference_count_offset, sizeof(std::uint32_t));
     const auto seed_output =
         !flushing && abi.lock_seed_output ? call.argument(2) : 0U;
-    const auto seed_mapping = call.memory().observe_mapping(
-        seed_output, seed_output ? sizeof(std::uint32_t) : 0U);
     auto options = call.argument(1);
     if (!flushing && !buffer.lock_options.empty()) {
         options = buffer.lock_options.back();
@@ -31,6 +25,19 @@ try {
         // may acquire/release additional locks while its import is pending.
         buffer.lock_options.pop_back();
     }
+    if (!flushing && (options & core_surface_abi::lock_read_only) != 0) {
+        // Read-only Unlock releases the lock without advancing its seed.
+        if (seed_output)
+            static_cast<void>(call.memory().write32(seed_output, buffer.seed));
+        call.set_return(0U);
+        return;
+    }
+    const auto client = buffer.client;
+    const auto identity = buffer.identity;
+    const auto client_mapping = call.memory().observe_mapping(
+        buffer.client + abi.reference_count_offset, sizeof(std::uint32_t));
+    const auto seed_mapping = call.memory().observe_mapping(
+        seed_output, seed_output ? sizeof(std::uint32_t) : 0U);
     auto completion = [this, client, identity, client_mapping, seed_mapping,
                           seed_output, flushing](UserlandHleCall& resumed,
                           bool succeeded) {
@@ -54,13 +61,6 @@ try {
             resumed.set_return(1U);
         }
     };
-    if (!flushing && (options & core_surface_abi::lock_read_only) != 0) {
-        // Read-only Unlock releases the lock without advancing its seed.
-        if (seed_output && seed_mapping.valid())
-            static_cast<void>(call.memory().write32(seed_output, buffer.seed));
-        call.set_return(0U);
-        return;
-    }
     SurfaceGuestImport::run(
         call, surfaces_, buffer.id, std::move(completion));
 } catch (...) {

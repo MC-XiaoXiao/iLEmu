@@ -14,10 +14,14 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
     NATIVE_A32("native-a32", R.string.session_executor_native_a32);
 
     fun commandOptions(container: Container): Array<String> = when (this) {
-        JIT -> arrayOf(
-            "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
-            "--jit-artifact-disk-mib", "256"
-        )
+        JIT -> buildList {
+            if (container.cores > Container.AUTO_CORES) {
+                add("--cores")
+                add(container.cores.toString())
+            }
+            add("--jit-artifact-disk-mib")
+            add("256")
+        }.toTypedArray()
         NATIVE_A32 -> arrayOf(FLAG, argument)
     }
 
@@ -59,24 +63,25 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
                 else -> null
             }
         }
-
-        fun nativeStatusDescription(context: Context): String =
-            nativeUnavailableReason(context) ?: context.getString(R.string.session_executor_native_a32_supported)
     }
 }
 
 internal data class SessionSettings(val container: Container) {
     fun bootArguments(context: Context): Array<String> {
+        val settings = AppSettings(context)
         val repository = ContainerRepository(context)
-        val logo = ContainerLogo(repository.home(container)).active
+        val logo = ContainerLogo(context, repository.home(container)).active
         return arrayOf(
             "boot", "--rootfs", repository.rootfs(container).path,
             "--device", container.device,
             "--host-cache", repository.cache(container).path,
-            "--activation", "activated", "--network", "isolated",
+            "--activation", "activated",
+            "--network", if (settings.networkAccess) "host" else "disabled",
             "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
-            *AppSettings(context).sessionExecutor.commandOptions(container),
-            "--control-stdin"
+            *settings.sessionExecutor.commandOptions(container),
+            "--control-stdin",
+            *(if (settings.simulateScreenBrightness)
+                emptyArray() else arrayOf("--disable-simulated-brightness"))
         ) + (logo?.let { arrayOf("--boot-logo", it.path) } ?: emptyArray())
     }
 }

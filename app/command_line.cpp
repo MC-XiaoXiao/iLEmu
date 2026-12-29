@@ -110,13 +110,15 @@ std::string usage()
            "[--time-dilation 1..16] "
            "[--jit-cache-budget-mib 256..4096] "
            "[--watch-address ADDR] [--gdb PORT | --gdb-socket PATH] "
-           "[--display headless|sdl] [--network isolated|loopback|host] "
+           "[--display headless|sdl] "
+           "[--network disabled|isolated|loopback|host] "
            "[--gles-backend auto|software|vulkan] [--gpu] "
            "[--host-cache DIR] [--catalog FILE] "
            "[--jit-artifact-disk-mib 0..4096] "
            "[--jit-artifact-memory-mib 1..4096] "
            "[--display-size WIDTHxHEIGHT] "
            "[--activation activated|unactivated|preserve] "
+           "[--disable-simulated-brightness] [--microphone] "
            "[--boot-logo PNG] [--frame-output FILE] [--touch-replay FILE] [--control-stdin] "
            "[--baseband-input FILE] [--baseband-output FILE] "
            "[--disable-scheduler-preemption] "
@@ -441,6 +443,8 @@ void profile(const std::vector<std::string>& args, Output& output)
          << device.screen.panel.height << '\n'
          << "ui: " << device.screen.user_interface.width << 'x'
          << device.screen.user_interface.height << '\n'
+         << "built_in_microphone: "
+         << (has_builtin_microphone(device.audio) ? "yes" : "no") << '\n'
          << "framebuffer_service: " << device.screen.framebuffer_service_class;
     output.line(text.str());
 }
@@ -1114,14 +1118,17 @@ void boot(const std::vector<std::string>& args,
         parse_host_network_policy(option(args, "--network").value_or("host"));
     if (!network)
         throw std::runtime_error {
-            "--network must be isolated, loopback, or host"
+            "--network must be disabled, isolated, loopback, or host"
         };
     options.network = *network;
     const auto display = option(args, "--display").value_or("headless");
     if (display != "sdl" && display != "headless")
         throw std::runtime_error { "--display must be headless or sdl" };
     options.windowed = display == "sdl";
+    options.simulate_screen_brightness =
+        !flag(args, "--disable-simulated-brightness");
     options.control_enabled = flag(args, "--control-stdin");
+    options.use_microphone = flag(args, "--microphone");
     options.disable_scheduler_preemption =
         flag(args, "--disable-scheduler-preemption");
     options.jit_observer_only = flag(args, "--jit-observer-only");

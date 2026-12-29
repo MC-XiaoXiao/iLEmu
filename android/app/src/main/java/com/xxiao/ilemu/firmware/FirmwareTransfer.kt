@@ -1,12 +1,14 @@
 package com.xxiao.ilemu.firmware
 
+import android.content.Context
+import com.xxiao.ilemu.R
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 internal object FirmwareTransfer {
-    fun verify(file: File, release: FirmwareRelease, canceled: () -> Boolean, onProgress: (Int) -> Unit = {}): String {
-        require(file.length() == release.size) { "固件大小不匹配" }
+    fun verify(context: Context, file: File, release: FirmwareRelease, canceled: () -> Boolean, onProgress: (Int) -> Unit = {}): String {
+        require(file.length() == release.size) { context.getString(R.string.firmware_size_mismatch) }
         val total = release.size.coerceAtLeast(1L)
         var read = 0L
         var lastPercent = -1
@@ -22,7 +24,7 @@ internal object FirmwareTransfer {
         file.inputStream().buffered().use { input ->
             val bytes = ByteArray(256 * 1024)
             while (true) {
-                check(!canceled()) { "已暂停校验" }
+                check(!canceled()) { context.getString(R.string.firmware_verify_paused) }
                 val count = input.read(bytes)
                 if (count < 0) break
                 digest.update(bytes, 0, count)
@@ -33,12 +35,14 @@ internal object FirmwareTransfer {
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
         ZipFile(file).use { zip ->
             val manifest = zip.getEntry("BuildManifest.plist") ?: zip.getEntry("Restore.plist")
-                ?: error("IPSW 中未找到固件 plist")
-            val identity = FirmwareMetadata.inspect(zip.getInputStream(manifest))
-            require(identity.version == release.version && identity.build == release.build && identity.accepts(release.device)) { "IPSW 版本或设备与所选固件不符" }
+                ?: error(context.getString(R.string.firmware_verify_missing_plist))
+            val identity = FirmwareMetadata.inspect(context, zip.getInputStream(manifest))
+            require(identity.version == release.version && identity.build == release.build && identity.accepts(release.device)) {
+                context.getString(R.string.firmware_verify_mismatch)
+            }
         }
         report(100)
         return if (actual.equals(release.digest, ignoreCase = true)) ""
-            else "固件 ${release.algorithm} 与目录记录不一致，已继续准备。"
+            else context.getString(R.string.firmware_verify_digest_warning, release.algorithm)
     }
 }

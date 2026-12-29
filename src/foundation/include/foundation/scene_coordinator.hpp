@@ -6,6 +6,7 @@
 // activity.
 
 #pragma once
+#include <atomic>
 
 #include <cstdint>
 #include <map>
@@ -52,6 +53,7 @@ public:
         std::optional<SceneTransform> input_transform);
     [[nodiscard]] std::optional<ClientScene> client_scene(
         std::uint32_t client_process_id) const;
+    std::uint32_t active_client_pid() const { return active_client_pid_.load(std::memory_order_acquire); }
     [[nodiscard]] std::optional<ClientScene> active_client_scene() const;
     // The outgoing scene remains visually foreground while its exit transition
     // is being composed. Display policy consumes this broader lifetime; input
@@ -70,6 +72,7 @@ public:
 private:
     [[nodiscard]] std::uint64_t allocate_sequence_locked();
 
+    std::atomic_uint32_t active_client_pid_ { };
     mutable std::mutex mutex_;
     std::uint64_t next_sequence_ { 1 };
     std::map<std::uint32_t, ClientScene> client_scenes_;

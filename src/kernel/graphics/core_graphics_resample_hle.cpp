@@ -99,37 +99,43 @@ namespace {
         const __m128i max_byte = _mm_set1_epi32(255);
         for (const auto& filter : filters) {
             __m128i sums = bias;
-            const auto* px = src_base +
-                static_cast<std::size_t>(filter.first_pixel - first_pixel) *
-                    channels;
-            const auto* weights = coefficients.data() + filter.coefficient_index;
-            std::size_t tap = 0;
             const std::size_t taps = filter.taps;
-            for (; tap + 2U <= taps; tap += 2U) {
-                std::uint32_t p0_word, p1_word;
-                std::memcpy(&p0_word, px, sizeof(p0_word));
-                std::memcpy(&p1_word, px + 4, sizeof(p1_word));
-                const __m128i p0 = _mm_cvtsi32_si128(static_cast<int>(p0_word));
-                const __m128i p1 = _mm_cvtsi32_si128(static_cast<int>(p1_word));
-                // Interleave [r0,r1,g0,g1,b0,b1,a0,a1] as unsigned 8-bit then
-                // zero-extend to 8 signed 16-bit lanes for pmaddwd.
-                const __m128i px16 =
-                    _mm_unpacklo_epi8(_mm_unpacklo_epi8(p0, p1), zero);
-                std::int32_t w01;
-                std::memcpy(&w01, weights + tap, sizeof(w01));
-                const __m128i w16 = _mm_set1_epi32(w01);
-                sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
-                px += 8;
-            }
-            if (tap < taps) {
-                std::uint32_t p0_word;
-                std::memcpy(&p0_word, px, sizeof(p0_word));
-                const __m128i p0 = _mm_cvtsi32_si128(static_cast<int>(p0_word));
-                const __m128i px16 =
-                    _mm_unpacklo_epi16(_mm_unpacklo_epi8(p0, zero), zero);
-                const __m128i w16 = _mm_set1_epi32(
-                    static_cast<int>(static_cast<std::uint16_t>(weights[tap])));
-                sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+            if (taps != 0U) {
+                const auto* px = src_base +
+                    static_cast<std::size_t>(filter.first_pixel - first_pixel) *
+                        channels;
+                const auto* weights =
+                    coefficients.data() + filter.coefficient_index;
+                std::size_t tap = 0;
+                for (; tap + 2U <= taps; tap += 2U) {
+                    std::uint32_t p0_word, p1_word;
+                    std::memcpy(&p0_word, px, sizeof(p0_word));
+                    std::memcpy(&p1_word, px + 4, sizeof(p1_word));
+                    const __m128i p0 =
+                        _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                    const __m128i p1 =
+                        _mm_cvtsi32_si128(static_cast<int>(p1_word));
+                    // Interleave [r0,r1,g0,g1,b0,b1,a0,a1] as unsigned 8-bit
+                    // then zero-extend to 8 signed 16-bit lanes for pmaddwd.
+                    const __m128i px16 =
+                        _mm_unpacklo_epi8(_mm_unpacklo_epi8(p0, p1), zero);
+                    std::int32_t w01;
+                    std::memcpy(&w01, weights + tap, sizeof(w01));
+                    const __m128i w16 = _mm_set1_epi32(w01);
+                    sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+                    px += 8;
+                }
+                if (tap < taps) {
+                    std::uint32_t p0_word;
+                    std::memcpy(&p0_word, px, sizeof(p0_word));
+                    const __m128i p0 =
+                        _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                    const __m128i px16 =
+                        _mm_unpacklo_epi16(_mm_unpacklo_epi8(p0, zero), zero);
+                    const __m128i w16 = _mm_set1_epi32(static_cast<int>(
+                        static_cast<std::uint16_t>(weights[tap])));
+                    sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+                }
             }
             const __m128i shifted = _mm_srai_epi32(sums, 14);
             // Clamp signed 32-bit lanes to [0, 255] using SSE2 comparisons.

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -72,34 +73,47 @@ namespace {
             });
     }
 
-    void post_kernel_event(KernelSharedState& state, std::uint32_t event_class,
+    KernelSharedState::KernelEvent make_kernel_event_locked(
+        KernelSharedState& state, std::uint32_t event_class,
         std::uint32_t event_subclass, std::uint32_t event_code,
         std::span<const std::byte> event_data)
     {
-        std::lock_guard socket_lock { state.socket_mutex };
         const auto identifier = state.next_kernel_event_identifier++;
-        KernelSharedState::KernelEvent event {
+        return {
             identifier,
             darwin::network::kernel_event_vendor_apple,
             event_class,
             event_subclass,
             event_code,
             darwin::network::make_kernel_event(identifier,
-                darwin::network::kernel_event_vendor_apple,
-                event_class, event_subclass,
-                event_code, event_data),
+                darwin::network::kernel_event_vendor_apple, event_class,
+                event_subclass, event_code, event_data),
         };
-        state.kernel_events.push_back(std::move(event));
-        while (state.kernel_events.size() >
-               darwin::network::maximum_retained_kernel_events) {
-            state.kernel_events.pop_front();
-        }
-        state.note_io_event_transition();
     }
 
 } // namespace
 
 namespace kernel_network {
+    void post_kernel_event_locked(KernelSharedState& state,
+        std::uint32_t event_class, std::uint32_t event_subclass,
+        std::uint32_t event_code, std::span<const std::byte> event_data)
+    {
+        const auto event =
+            std::make_shared<const KernelSharedState::KernelEvent>(
+                make_kernel_event_locked(state, event_class, event_subclass,
+                    event_code, event_data));
+        state.kernel_events.push_back(*event);
+        if (state.kernel_events.size() > darwin::network::maximum_retained_kernel_events)
+            state.kernel_events.pop_front();
+        std::erase_if(state.system_event_listeners, [&](const auto& entry) {
+            const auto socket = entry.lock();
+            if (socket)
+                socket->enqueue(event);
+            return !socket;
+        });
+        state.note_io_event_transition();
+    }
+
     darwin::network::InterfaceSnapshot make_interface_snapshot(
         std::string_view name,
         const KernelSharedState::NetworkInterface& interface)
@@ -128,38 +142,55 @@ namespace kernel_network {
         }
         return result;
     }
+    std::vector<darwin::network::InterfaceSnapshot> snapshot_interfaces(
+        const KernelSharedState& state)
+    {
+        std::lock_guard lock { state.network_mutex };
+        std::vector<darwin::network::InterfaceSnapshot> interfaces;
+        interfaces.reserve(state.network_interfaces.size());
+        for (const auto& [name, interface] : state.network_interfaces)
+            interfaces.push_back(make_interface_snapshot(name, interface));
+        std::ranges::sort(interfaces, {},
+            &darwin::network::InterfaceSnapshot::index);
+        return interfaces;
+    }
 } // namespace kernel_network
 
-void CompatibilityKernel::set_host_network_policy(HostNetworkPolicy policy)
+void CompatibilityKernel::initialize_wifi(
+    std::vector<std::string> preferred_networks, bool powered)
 {
-    host_network_policy_ = policy;
-    constexpr bool service_available = true;
-    bool availability_changed = false;
+    {
+        std::lock_guard network_lock { shared_state_->network_mutex };
+        shared_state_->network_interfaces.try_emplace(
+            "en0",
+            KernelSharedState::NetworkInterface {
+                darwin::network::interface_flag_broadcast |
+                    darwin::network::interface_flag_simplex |
+                    darwin::network::interface_flag_multicast,
+                2, darwin::network::interface_family_ethernet, 0,
+                darwin::network::default_ethernet_mtu,
+                darwin::network::interface_type_ethernet,
+                darwin::network::media_type_ieee80211,
+                virtual_network::interface_mac_address, 6 });
+    }
+    // Publish the shared radio once at boot. Each task has a host socket
+    // policy, but neither fork nor a policy change should power-cycle en0.
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        // The policy gates host socket reachability, not guest hardware.
-        // Isolated devices retain their virtual 802.11 controller and local
-        // network state while BSD internet sockets remain host-inaccessible.
-        availability_changed =
-            shared_state_->wifi_service_available != service_available;
-        shared_state_->wifi_service_available = service_available;
+        if (shared_state_->wifi_service_available)
+            return;
+        shared_state_->wifi_service_available = true;
     }
-    // Every forked process receives its own kernel facade and host socket
-    // policy, but the radio is one shared device. Reapplying an unchanged host
-    // capability must not undo a guest Wi-Fi or airplane-mode decision.
-    if (!availability_changed)
-        return;
-
+    wifi_state_->set_preferred_networks(std::move(preferred_networks));
     const auto before = wifi_state_->snapshot();
-    // Publishing a usable backend powers the radio. Association is restored
-    // only when the guest data partition already marks a visible network as
-    // preferred; a fresh device remains idle until its first native join.
-    const auto power_changed = wifi_state_->set_power(service_available);
-    if (power_changed) {
-        const auto after = wifi_state_->snapshot();
-        apply_wifi_transition(before, after);
-        apple80211_hle_.publish_state_change(before, after);
-    }
+    if (wifi_state_->set_power(powered))
+        apply_wifi_transition(before, wifi_state_->snapshot());
+}
+
+void CompatibilityKernel::disable_wifi_network()
+{
+    wifi_state_->clear_access_points();
+    initialize_wifi({}, false);
 }
 
 std::optional<darwin::network::InterfaceSnapshot>
@@ -215,13 +246,8 @@ bool CompatibilityKernel::receive_socket_message(
 
     GuestSocketReceiveTarget target {memory_, 0, 0, iovecs};
 
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min(packet.size(), receive_capacity);
@@ -231,10 +257,20 @@ bool CompatibilityKernel::receive_socket_message(
             bsd_error(cpu, efault);
         } else {
             if ((message.flags() & 0x2U) == 0) // MSG_PEEK
-                statistics.consume();
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
 
     if (const auto udp = virtual_udp_sockets_.find(fd);
@@ -482,6 +518,8 @@ bool CompatibilityKernel::receive_socket_message(
         bsd_error(cpu, ebadf);
         return true;
     }
+    // Importing SCM_RIGHTS can move entries in socket_pair_endpoints_.
+    const auto description = endpoint->second.description;
     auto& queue = endpoint->second.receive_queue();
     const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
     const bool end_of_stream = !endpoint->second.local_read_open() ||
@@ -506,8 +544,11 @@ bool CompatibilityKernel::receive_socket_message(
                     return import_descriptor(transfer);
                 });
         });
-    if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-        shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+    if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+        ++description->lifetime->readiness_generation;
+        if (poll_gate_.attached())
+            shared_state_->note_io_object_transition(description->lifetime->io_object_id);
+    }
     if (!received.ready)
         return false;
     if (received.error != 0) {
@@ -539,8 +580,9 @@ bool CompatibilityKernel::receive_socket_message(
 }
 
 bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
-    std::uint32_t address, std::uint32_t size, const GuestSocketAddressOutput& source,
-    std::span<const GuestReadVector> vectors)
+    std::uint32_t address, std::uint32_t size,
+    const GuestSocketAddressOutput& source,
+    std::span<const GuestReadVector> vectors, bool peek)
 {
     if (socket_defunct(fd)) {
         bsd_error(cpu, bsd_support::not_connected);
@@ -553,13 +595,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     if (bpf_descriptors_.contains(fd)) {
         return receive_bpf_bytes(cpu, fd, address, size, vectors);
     }
-    if (const auto control = kernel_control_endpoints_.find(fd);
-        control != kernel_control_endpoints_.end()) {
-        std::lock_guard lock { control->second->mutex };
-        if (!control->second->statistics)
-            return false;
-        auto& statistics = *control->second->statistics;
-        const auto packet = statistics.next();
+    const auto receive_record = [&](auto& queue) {
+        const auto packet = queue.next();
         if (packet.empty())
             return false;
         const auto count = std::min<std::size_t>(packet.size(), size);
@@ -567,10 +604,21 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
             !source.copy_received(memory_, {})) {
             bsd_error(cpu, efault);
         } else {
-            statistics.consume();
+            if (!peek)
+                queue.consume();
             bsd_success(cpu, static_cast<std::uint32_t>(count));
         }
         return true;
+    };
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return receive_record(*socket->second);
+    }
+    if (const auto control = kernel_control_endpoints_.find(fd);
+        control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
+        return receive_record(*control->second);
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
@@ -684,26 +732,6 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
-        descriptor->second == "system-event-socket") {
-        const auto event = consume_system_event(fd);
-        if (!event)
-            return false;
-        const auto copied_size =
-            std::min<std::size_t>(size, event->bytes.size());
-        if (!GuestReadBuffer {address, vectors}.copy(
-                memory_, std::span<const std::byte> { event->bytes }.first(
-                             copied_size))) {
-            bsd_error(cpu, darwin::error::bad_address);
-        } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(copied_size));
-            output_.write(
-                "[network] kern_event id=" + std::to_string(event->identifier) +
-                " code=" + std::to_string(event->event_code) + "\n");
-        }
-        return true;
-    }
-    if (const auto descriptor = virtual_descriptors_.find(fd);
-        descriptor != virtual_descriptors_.end() &&
         descriptor->second == "route-socket") {
         const auto message = consume_route_message(fd);
         if (!message)
@@ -727,6 +755,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         if (!endpoint->second.description)
             return false;
+        // Importing SCM_RIGHTS can move entries in socket_pair_endpoints_.
+        const auto description = endpoint->second.description;
         auto& queue = endpoint->second.receive_queue();
         const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
         const bool end_of_stream = !endpoint->second.local_read_open() ||
@@ -751,8 +781,11 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                         return import_descriptor(transfer);
                     });
             });
-        if (poll_gate_.attached() && before != std::pair { queue.read_offset, queue.ancillary.size() })
-            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+        if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
+            ++description->lifetime->readiness_generation;
+            if (poll_gate_.attached())
+                shared_state_->note_io_object_transition(description->lifetime->io_object_id);
+        }
     }
     if (!received.ready)
         return false;
@@ -849,6 +882,7 @@ bool CompatibilityKernel::complete_host_accept(Cpu& cpu,
         static_cast<std::uint32_t>(file_status_flags_[listener_fd]);
     if (!output.copy_optional(memory_, accepted.address)) {
         host_sockets_.erase(*fd);
+        ++host_sockets_generation_;
         virtual_descriptors_.erase(*fd);
         file_status_flags_.erase(*fd);
         descriptor_flags_.erase(*fd);
@@ -907,6 +941,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     if (!accepted_fd) {
         if (shared_state_->darwin_version >= DarwinGeneration::Ios6) {
             listener->second->pending_endpoints.pop_front();
+            ++*listener->second->readiness_generation;
             shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         }
         bsd_error(cpu, 24); // EMFILE
@@ -915,6 +950,7 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
     auto accepted =
         std::move(listener->second->pending_endpoints.front());
     listener->second->pending_endpoints.pop_front();
+    ++*listener->second->readiness_generation;
     if (poll_gate_.attached()) {
         shared_state_->note_io_object_transition(listener->second->options->unix_io_object_id);
         shared_state_->note_io_object_transition(accepted.endpoint.io_object_id());
@@ -959,6 +995,7 @@ std::optional<std::uint32_t> CompatibilityKernel::install_host_socket(
     virtual_descriptors_[*fd] = ipv6 ? (stream ? "inet6-stream" : "inet6-dgram")
                                      : (stream ? "inet-stream" : "inet-dgram");
     host_sockets_[*fd] = std::move(socket);
+    ++host_sockets_generation_;
     socket_options_[*fd] = std::make_shared<SocketOptions>();
     file_status_flags_[*fd] = darwin::open_flag::read_write;
     descriptor_flags_[*fd] = 0;
@@ -987,27 +1024,19 @@ void CompatibilityKernel::apply_wifi_transition(
                 kernel_network::make_interface_snapshot(name, interface);
         }
 
-        if (after.powered) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_up);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_up |
-                        darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
-        }
-        if (after.associated_access_point) {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags | darwin::network::interface_flag_running |
-                darwin::network::interface_flag_output_active);
-        } else {
-            interface.flags = static_cast<std::uint16_t>(
-                interface.flags &
-                static_cast<std::uint16_t>(
-                    ~(darwin::network::interface_flag_running |
-                        darwin::network::interface_flag_output_active)));
+        // IFF_OACTIVE describes an in-progress transmission, not association.
+        constexpr auto link_flags =
+            darwin::network::interface_flag_up |
+            darwin::network::interface_flag_running |
+            darwin::network::interface_flag_output_active;
+        interface.flags &= static_cast<std::uint16_t>(~link_flags);
+        if (after.powered)
+            interface.flags |= darwin::network::interface_flag_up;
+        if (after.associated_access_point)
+            interface.flags |= darwin::network::interface_flag_running;
+        else {
+            interface.ipv4_signature = { };
+            interface.ipv6_signature = { };
         }
 
         interface.has_ipv4 = after.ipv4.has_value();
@@ -1056,71 +1085,39 @@ void CompatibilityKernel::apply_wifi_transition(
             darwin::network::kernel_event_inet_address_deleted,
             std::move(deleted_address_snapshot));
     }
+    namespace driver = darwin::network::apple80211_driver;
     const bool association_changed =
-        before.associated_access_point.has_value() != after.associated_access_point.has_value() ||
-        (before.associated_access_point && after.associated_access_point &&
-            before.associated_access_point->bssid != after.associated_access_point->bssid);
+        was_linked != is_linked ||
+        (was_linked && is_linked &&
+            before.associated_access_point->bssid !=
+                after.associated_access_point->bssid);
     if (before.powered != after.powered)
-        inject_wifi_driver_event(0, 1); // APPLE80211_M_POWER_CHANGED
+        inject_wifi_driver_event(driver::event_power_changed);
     if (association_changed) {
-        inject_wifi_driver_event(0, 2); // APPLE80211_M_SSID_CHANGED
-        inject_wifi_driver_event(0, 3); // APPLE80211_M_BSSID_CHANGED
+        inject_wifi_driver_event(driver::event_ssid_changed);
+        inject_wifi_driver_event(driver::event_bssid_changed);
     }
     if (before.powered != after.powered || association_changed)
-        inject_wifi_driver_event(0, 4); // APPLE80211_M_LINK_CHANGED
-
+        inject_wifi_driver_event(driver::event_link_changed);
 }
 
-void CompatibilityKernel::inject_wifi_driver_event(
-    std::uint32_t, std::uint32_t event)
+void CompatibilityKernel::inject_wifi_driver_event(std::uint32_t code)
 {
-    if (event == 0)
-        return;
-    namespace wifi_driver = darwin::network::apple80211_driver;
-    for (const auto& [descriptor, kind] : virtual_descriptors_) {
-        if (kind == wifi_driver::event_descriptor_kind) {
-            auto& stream = wifi_driver_event_streams_[descriptor];
-            if (!stream)
-                stream = std::make_shared<wifi_driver::EventStream>();
-            std::lock_guard lock { shared_state_->socket_mutex };
-            stream->enqueue(event);
-        }
-    }
-    // Native Apple80211 clients consume a kern_event_msg with a fixed
-    // IFNAMSIZ name payload through PF_SYSTEM/SYSPROTO_EVENT.
-    constexpr std::uint32_t ieee80211_event_class = 6;
-    constexpr std::uint32_t apple80211_event_subclass = 1;
-    constexpr std::uint32_t link_changed_event = 4;
-    constexpr std::size_t link_changed_data_size = 8 * sizeof(std::uint32_t);
-    std::vector<std::byte> payload(darwin::network::interface_name_size +
-        (event == link_changed_event ? link_changed_data_size : 0));
-    if (event == link_changed_event) {
-        const auto radio = wifi_state_->snapshot();
-        const auto signal = radio.associated_access_point
-            ? std::clamp(radio.associated_access_point->rssi -
-                    wifi_driver::scan_signal_floor_dbm,
-                  0, wifi_driver::scan_signal_ceiling_dbm -
-                         wifi_driver::scan_signal_floor_dbm)
-            : 0;
-        // Common link/signal prefix followed by the complete extended tail.
-        // Native readers validate the tail length even on a successful link;
-        // zeroed optional metadata also preserves legacy prefix consumers.
-        const std::array<std::uint32_t, 8> link_data {
-            radio.associated_access_point ? 0U : 1U,
-            static_cast<std::uint32_t>(signal), 0, 0, 0, 0, 0, 0
-        };
-        for (std::size_t index = 0; index < link_data.size(); ++index) {
-            for (std::size_t byte = 0; byte < 4; ++byte) {
-                payload[darwin::network::interface_name_size + index * 4 + byte] =
-                    static_cast<std::byte>((link_data[index] >> (byte * 8)) & 0xffU);
-            }
-        }
-    }
-    constexpr std::string_view name { "en0" };
-    std::transform(name.begin(), name.end(), payload.begin(),
-        [](char value) { return static_cast<std::byte>(value); });
-    post_kernel_event(*shared_state_, ieee80211_event_class,
-        apple80211_event_subclass, event, payload);
+    namespace driver = darwin::network::apple80211_driver;
+    const auto event = code == driver::event_link_changed
+                           ? driver::link_event(wifi_state_->snapshot())
+                           : driver::Event { code, { } };
+    std::lock_guard lock { shared_state_->socket_mutex };
+    // The ioctl issuer, the scan requester and the listeners need not
+    // belong to the same process. Each open stream receives one copy.
+    std::erase_if(shared_state_->wifi_event_listeners, [&](const auto& entry) {
+        const auto listener = entry.lock();
+        if (listener)
+            listener->enqueue(event);
+        return !listener;
+    });
+    kernel_network::post_kernel_event_locked(*shared_state_, driver::event_class,
+        driver::event_subclass, code, event.kernel_data("en0"));
 }
 
 void CompatibilityKernel::post_network_event(std::string_view interface_name,
@@ -1128,16 +1125,19 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
     std::optional<darwin::network::InterfaceSnapshot> address_snapshot)
 {
     darwin::network::InterfaceSnapshot snapshot;
-    if (address_snapshot) {
-        snapshot = std::move(*address_snapshot);
-    } else {
+    {
         std::lock_guard network_lock { shared_state_->network_mutex };
         const auto interface = shared_state_->network_interfaces.find(
             std::string { interface_name });
         if (interface == shared_state_->network_interfaces.end())
             return;
-        snapshot = kernel_network::make_interface_snapshot(
-            interface->first, interface->second);
+        // XNU's dlil_post_complete_msg advances if_generation for link,
+        // flag and address events. NECP uses it to invalidate cached details
+        // even when the route still selects the same interface index.
+        ++interface->second.generation;
+        snapshot = address_snapshot ? std::move(*address_snapshot)
+                                    : kernel_network::make_interface_snapshot(
+                                          interface->first, interface->second);
     }
     const auto event_data =
         event_subclass == darwin::network::kernel_event_inet_subclass
@@ -1146,9 +1146,12 @@ void CompatibilityKernel::post_network_event(std::string_view interface_name,
                       ? darwin::network::make_ipv6_network_event_data(snapshot)
                       : darwin::network::make_network_event_data(snapshot));
 
-    post_kernel_event(*shared_state_,
-        darwin::network::kernel_event_network_class, event_subclass,
-        event_code, event_data);
+    {
+        std::lock_guard socket_lock { shared_state_->socket_mutex };
+        kernel_network::post_kernel_event_locked(*shared_state_,
+            darwin::network::kernel_event_network_class, event_subclass,
+            event_code, event_data);
+    }
     refresh_network_policy_clients();
 }
 
@@ -1159,60 +1162,60 @@ void CompatibilityKernel::post_data_link_event(
         darwin::network::kernel_event_data_link_subclass, event_code);
 }
 
-bool CompatibilityKernel::system_event_matches(
-    std::uint32_t fd, const KernelSharedState::KernelEvent& event) const
+void CompatibilityKernel::set_system_event_filter(
+    SystemEventSocket& socket, const std::array<std::uint32_t, 3>& filter)
 {
-    const auto filter = system_event_filters_.find(fd);
-    if (filter == system_event_filters_.end())
-        return true;
-    const auto [vendor, event_class, subclass] = filter->second;
-    if (vendor == darwin::network::kernel_event_any)
-        return true;
-    if (vendor != event.vendor)
-        return false;
-    if (event_class == darwin::network::kernel_event_any)
-        return true;
-    if (event_class != event.event_class)
-        return false;
-    return subclass == darwin::network::kernel_event_any ||
-           subclass == event.event_subclass;
+    namespace driver = darwin::network::apple80211_driver;
+    std::lock_guard lock { shared_state_->socket_mutex };
+    if (socket.filter == filter)
+        return;
+    socket.filter = filter;
+    if (filter != std::array { darwin::network::kernel_event_vendor_apple,
+                      driver::event_class, driver::event_subclass })
+        return;
+
+    // The radio may already be linked when a new monitor attaches. A
+    // snapshot belongs to this socket only, never to existing subscribers.
+    const auto event = driver::link_event(wifi_state_->snapshot());
+    socket.enqueue(std::make_shared<const KernelSharedState::KernelEvent>(
+        make_kernel_event_locked(*shared_state_, driver::event_class,
+            driver::event_subclass, event.code, event.kernel_data("en0"))));
+    shared_state_->note_io_event_transition();
 }
 
-bool CompatibilityKernel::system_event_available(std::uint32_t fd) const
+void KernelSharedState::SystemEventSocket::enqueue(
+    const std::shared_ptr<const KernelEvent>& event)
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return false;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto& events = shared_state_->kernel_events;
-    if (events.empty())
-        return false;
-    // The retained queue is appended in identifier order. A cursor beyond its
-    // tail has nothing to read; retain the full scan across identifier wrap.
-    if (events.front().identifier <= events.back().identifier &&
-        events.back().identifier < cursor->second)
-        return false;
-    return std::any_of(events.begin(), events.end(), [&](const auto& event) {
-        return event.identifier >= cursor->second && system_event_matches(fd, event);
-    });
+    // XNU's wildcard at either outer level covers its children too.
+    constexpr auto any = darwin::network::kernel_event_any;
+    const auto [vendor, event_class, subclass] = filter;
+    if (vendor != any) {
+        if (vendor != event->vendor)
+            return;
+        if (event_class != any &&
+            (event_class != event->event_class ||
+                (subclass != any && subclass != event->event_subclass)))
+            return;
+    }
+    if (pending.size() >= darwin::network::maximum_retained_kernel_events)
+        return;
+    if (pending.empty())
+        ++read_generation;
+    pending_bytes += static_cast<std::uint32_t>(event->bytes.size());
+    pending.push_back(event);
 }
 
-std::optional<KernelSharedState::KernelEvent>
-CompatibilityKernel::consume_system_event(std::uint32_t fd)
+std::span<const std::byte> KernelSharedState::SystemEventSocket::next() const
 {
-    const auto cursor = system_event_next_identifiers_.find(fd);
-    if (cursor == system_event_next_identifiers_.end())
-        return std::nullopt;
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto event = std::find_if(shared_state_->kernel_events.begin(),
-        shared_state_->kernel_events.end(), [&](const auto& candidate) {
-            return candidate.identifier >= cursor->second &&
-                   system_event_matches(fd, candidate);
-        });
-    if (event == shared_state_->kernel_events.end())
-        return std::nullopt;
-    cursor->second = event->identifier + 1U;
-    return *event;
+    if (pending.empty())
+        return { };
+    return pending.front()->bytes;
+}
+
+void KernelSharedState::SystemEventSocket::consume()
+{
+    pending_bytes -= static_cast<std::uint32_t>(pending.front()->bytes.size());
+    pending.pop_front();
 }
 
 bool CompatibilityKernel::route_message_available(std::uint32_t fd) const
@@ -1356,12 +1359,12 @@ void CompatibilityKernel::synchronize_interface_routes(
     }
     for (const auto& removed : update.removed) {
         post_route_message(darwin::route::make_entry_message(removed, 0, 0,
-                               false, false, darwin::route::message_delete),
+                               false, nullptr, darwin::route::message_delete),
             removed.family);
     }
     for (const auto& added : update.added) {
         post_route_message(darwin::route::make_entry_message(added, 0, 0, false,
-                               false, darwin::route::message_add),
+                               nullptr, darwin::route::message_add),
             added.family);
     }
     if (!update.removed.empty() || !update.added.empty()) {
@@ -1390,8 +1393,9 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
         if (const auto control = kernel_control_endpoints_.find(fd);
             control != kernel_control_endpoints_.end()) {
             std::lock_guard lock { control->second->mutex };
-            return control->second->statistics &&
-                control->second->statistics->pending_bytes() != 0;
+            if (read_generation)
+                *read_generation = control->second->read_generation;
+            return control->second->pending_bytes() != 0;
         }
     }
     const auto descriptor = virtual_descriptors_.find(fd);
@@ -1468,8 +1472,15 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
                        !endpoint->second.peer_write_open());
         }
     }
-    if (!system_event_filters_.empty() && system_event_available(fd))
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (socket->second->pending.empty())
+            return false;
+        if (read_generation)
+            *read_generation = socket->second->read_generation;
         return true;
+    }
     if (!route_socket_states_.empty() && route_message_available(fd))
         return true;
     const auto queue = kqueues_.find(fd);
@@ -1502,6 +1513,7 @@ bool CompatibilityKernel::descriptor_writable(std::uint32_t fd) const
     }
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
+        std::lock_guard lock { control->second->mutex };
         return control->second->peer.has_value();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
@@ -1786,16 +1798,43 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     return required(required, queue_fd, false);
 }
 
-std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name_locked(
-    const KeventRegistration& registration,
-    xnu::ipc::MachNamespaceTable::TaskLookup task_lookup,
-    std::uint64_t mach_topology, MachMessageQos* message_qos) const
+std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
+    const KeventRegistration& registration, MachMessageQos* message_qos) const
+{
+    // Check the previously resolved object before taking the IPC lock. Rights
+    // and port-set topology changes invalidate the corresponding observation.
+    if (mach_kevent_observation_current(registration))
+        return std::nullopt;
+
+    std::lock_guard mach_lock { shared_state_->mach_mutex };
+    return probe_mach_kevent_locked(registration, message_qos, mach_kevent_snapshot_locked());
+}
+
+std::optional<xnu::ipc::NameEntry> CompatibilityKernel::resolve_mach_kevent_locked(
+    const KeventRegistration& registration, const MachKeventSnapshot& snapshot) const
+{
+    const auto generation = snapshot.names.generation();
+    if (registration.resolved_mach_pid != process_.pid ||
+        registration.resolved_mach_space_generation != generation) {
+        const auto* entry = snapshot.names.lookup_ptr(static_cast<std::uint32_t>(registration.ident));
+        registration.resolved_mach_pid = process_.pid;
+        registration.resolved_mach_space_generation = generation;
+        registration.resolved_mach_object = entry ? entry->object : 0;
+        registration.resolved_mach_type = entry ? entry->type : 0;
+    }
+    if (!registration.resolved_mach_object)
+        return std::nullopt;
+    return xnu::ipc::NameEntry { registration.resolved_mach_object, registration.resolved_mach_type };
+}
+
+std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
+    const KeventRegistration& registration, MachMessageQos* message_qos,
+    const MachKeventSnapshot& snapshot) const
 {
     using xnu::ipc::Right;
-
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
-    const auto* entry = task_lookup.lookup_ptr(name);
+    const auto entry = resolve_mach_kevent_locked(registration, snapshot);
     if (!entry)
         return std::nullopt;
 
@@ -1807,7 +1846,7 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name_locked(
         registration.empty_mach_queue_pid = process_.pid;
         registration.empty_mach_queue_generation =
             shared_state_->mach_queue_generation.snapshot_with_topology(
-                entry->object, mach_topology);
+                entry->object, snapshot.topology);
         return std::nullopt;
     };
     const auto queue_has_message = [&](std::uint32_t object) {
@@ -1830,8 +1869,9 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name_locked(
         for (const auto member_object : preposts->second) {
             if (!queue_has_message(member_object))
                 continue;
-            if (const auto member_name = task_lookup.name_for(member_object))
+            if (const auto member_name = snapshot.names.name_for(member_object)) {
                 return member_name;
+            }
         }
         return remember_empty();
     }
@@ -1842,27 +1882,15 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name_locked(
     return remember_empty();
 }
 
-std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
-    const KeventRegistration& registration, MachMessageQos* message_qos) const
-{
-    // Check the previously resolved object before taking the IPC lock. Rights
-    // and port-set topology changes invalidate the corresponding observation.
-    if (mach_kevent_observation_current(registration))
-        return std::nullopt;
-
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
-    const auto task_lookup =
-        shared_state_->mach_namespaces.task_lookup(process_.pid);
-    const auto mach_topology =
-        shared_state_->mach_queue_generation.topology_snapshot();
-    return ready_mach_kevent_name_locked(
-        registration, task_lookup, mach_topology, message_qos);
-}
-
 std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     std::uint32_t fd, std::uint32_t& darwin_error) const
 {
     darwin_error = 0;
+    if (const auto socket = system_event_sockets_.find(fd);
+        socket != system_event_sockets_.end()) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        return socket->second->pending_bytes;
+    }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == CompassDevice::descriptor_kind) {
@@ -1916,8 +1944,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
-        return control->second->statistics ?
-            control->second->statistics->pending_bytes() : 0U;
+        return control->second->pending_bytes();
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
@@ -1953,48 +1980,49 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     KeventDataBuffer* data_buffer,
     std::optional<std::uint32_t> required_qos_bucket)
 {
-    // Invalidate workqueue poll cache only when delivery can actually mutate
-    // registrations (erase/disable/install servicer), not on read-only probes.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor && event_count != 0U) {
-        ++workqueue_observation_generation_;
-        workqueue_mach_poll_cache_.reset();
-    }
+    bool mutated = false;
+    const auto mark_workqueue_mutated = [&] {
+        if (!mutated && queue_fd == darwin::kqueue::workqueue_descriptor) {
+            mutated = true;
+            ++workqueue_observation_generation_;
+            workqueue_mach_poll_cache_.reset();
+        }
+    };
     const KeventWireFormat wire { format };
     const auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return std::nullopt;
     std::uint32_t written = 0;
-    std::unique_lock<std::mutex> mach_lock {
-        shared_state_->mach_mutex, std::defer_lock
-    };
-    xnu::ipc::MachNamespaceTable::TaskLookup mach_task_lookup { };
-    std::uint64_t mach_topology = 0;
-    const auto probe_mach = [&](const KeventRegistration& reg,
-                                MachMessageQos* qos = nullptr)
-        -> std::optional<std::uint32_t> {
-        if (!mach_lock.owns_lock()) {
-            if (mach_kevent_observation_current(reg))
-                return std::nullopt;
-            mach_lock.lock();
-            mach_task_lookup =
-                shared_state_->mach_namespaces.task_lookup(process_.pid);
-            mach_topology =
-                shared_state_->mach_queue_generation.topology_snapshot();
-        } else if (mach_kevent_observation_current_with_topology(
-                       reg, mach_topology)) {
+    std::size_t port_index = 0, candidate_index = 0;
+    std::optional<std::uint64_t> sampled_guest_time;
+    std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    MachKeventSnapshot snapshot {};
+    const auto probe = [&](const KeventRegistration& knote, MachMessageQos* qos) -> std::optional<std::uint32_t> {
+        // The request sampled all Mach sources before selecting QoS buckets.
+        // Only reuse that observation for its zero-capacity readiness check.
+        if ((!event_count && qos_probe && qos_probe->mach_sources_empty) ||
+            (mach_lock.owns_lock()
+                ? mach_kevent_observation_current_with_topology(knote, snapshot.topology)
+                : mach_kevent_observation_current(knote)))
             return std::nullopt;
+        if (!mach_lock.owns_lock()) {
+            mach_lock.lock();
+            snapshot = mach_kevent_snapshot_locked();
         }
-        return ready_mach_kevent_name_locked(
-            reg, mach_task_lookup, mach_topology, qos);
-    };
-    const auto unlock_mach = [&]() {
-        if (mach_lock.owns_lock())
-            mach_lock.unlock();
+        return probe_mach_kevent_locked(knote, qos, snapshot);
     };
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
-        if (registration->filter != darwin::kqueue::filter_mach_port)
-            unlock_mach();
+        if (qos_probe && qos_probe->indexed) {
+            assert(!event_count);
+            if (candidate_index == qos_probe->candidates.size())
+                break;
+            registration = queue->second.begin() +
+                static_cast<std::ptrdiff_t>(qos_probe->candidates[candidate_index++]);
+        }
+        if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
+                registration->deferred_delete))
+            mach_lock.unlock();
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
         const auto qos_readiness =
@@ -2004,13 +2032,22 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->filter == darwin::kqueue::filter_mach_port &&
             (registration->filter_flags &
                 darwin::mach_message::option_receive) != 0U;
-        if (qos_readiness)
-            ready_mach_name = probe_mach(*registration, &message_qos);
+        if (qos_readiness) {
+            if (qos_probe && port_index < qos_probe->ports.size() &&
+                qos_probe->ports[port_index].index ==
+                    static_cast<std::size_t>(registration - queue->second.begin())) {
+                const auto& port = qos_probe->ports[port_index++];
+                ready_mach_name = port.name;
+                message_qos = port.qos;
+            } else {
+                ready_mach_name = probe(*registration, &message_qos);
+            }
+        }
         const auto bucket =
             (qos_probe || required_qos_bucket)
                 ? (ready_mach_name
-                          ? workqueue_kevent_qos(*registration, message_qos).bucket
-                          : darwin::kqueue::workqueue_qos_bucket(registration->qos))
+                    ? workqueue_kevent_qos(*registration, message_qos).bucket
+                    : darwin::kqueue::workqueue_qos_bucket(registration->qos))
                 : 0U;
         if (required_qos_bucket && bucket != *required_qos_bucket) {
             ++registration;
@@ -2025,7 +2062,6 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
         }
         if (registration->deferred_delete && registration->enabled) {
-            unlock_mach();
             if (event_count == 0U) {
                 if (!qos_probe || qos_probe->record_ready(*qos_rank))
                     return 1U;
@@ -2051,34 +2087,33 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++written;
             if (poll_gate_.attached())
                 note_local_io_event_transition_locked(true);
+            mark_workqueue_mutated();
+            ++host_poll_descriptor_generation_;
             registration = queue->second.erase(registration);
             continue;
         }
         // Match the disabled-knote readiness rule before querying ports,
         // processes or vnode watches. Preserve the not-ready edge reset.
         if (!registration->enabled) {
-            registration->clear_delivered = false;
+            if (registration->clear_delivered) {
+                mark_workqueue_mutated();
+                registration->clear_delivered = false;
+            }
             ++registration;
             continue;
         }
-        if (registration->filter == darwin::kqueue::filter_mach_port) {
-            if (!qos_readiness)
-                ready_mach_name = probe_mach(*registration);
-            if (!ready_mach_name) {
-                registration->clear_delivered = false;
-                ++registration;
-                continue;
-            }
-            unlock_mach();
-        }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
-        auto source_state =
-            registration->filter == darwin::kqueue::filter_mach_port
-                ? KeventSourceState { }
-                : kevent_source_state(*registration).value_or(KeventSourceState { });
+        if (registration->timer && !sampled_guest_time)
+            sampled_guest_time = shared_state_->clock.now();
+        const auto source =
+            registration->filter == darwin::kqueue::filter_mach_port ||
+                    registration->filter == darwin::kqueue::filter_write
+                ? std::nullopt
+                : kevent_source_state(*registration, sampled_guest_time);
+        auto source_state = source.value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
-        auto available = ready_mach_name ? *ready_mach_name : source_state.available;
+        auto available = source_state.available;
         auto result_flags = source_state.result_flags;
         std::optional<std::uint32_t> terminal_listener_pending;
         const auto descriptor = static_cast<std::uint32_t>(registration->ident);
@@ -2098,16 +2133,34 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                     listener->second->pending_endpoints.size());
             }
         }
-        const auto ready =
-            registration->filter == darwin::kqueue::filter_read
-                ? descriptor != queue_fd &&
-                    (terminal_listener_pending ? *terminal_listener_pending != 0
-                        : descriptor_readable(descriptor, &source_state.generation))
-            : registration->filter == darwin::kqueue::filter_write
-                ? descriptor_writable(static_cast<std::uint32_t>(registration->ident))
-            : registration->filter == darwin::kqueue::filter_mach_port
-                ? ready_mach_name.has_value()
-                : source_state.ready;
+        bool ready = source_state.ready;
+        if (registration->filter == darwin::kqueue::filter_mach_port) {
+            if (!qos_readiness)
+                ready_mach_name = probe(*registration, nullptr);
+            // Mach readiness is level-triggered even with EV_CLEAR. A
+            // zero-capacity probe has no copyout or socket state to inspect.
+            if (!event_count && ready_mach_name) {
+                if (!qos_probe || qos_probe->record_ready(*qos_rank))
+                    return 1U;
+                ++registration;
+                continue;
+            }
+            if (ready_mach_name && mach_lock.owns_lock())
+                mach_lock.unlock();
+            if (ready_mach_name)
+                available = *ready_mach_name;
+            ready = ready_mach_name.has_value();
+        } else if (registration->filter == darwin::kqueue::filter_read) {
+            if (descriptor == queue_fd)
+                ready = false;
+            else if (terminal_listener_pending)
+                ready = *terminal_listener_pending != 0;
+            else if (!source)
+                ready =
+                    descriptor_readable(descriptor, &source_state.generation);
+        } else if (registration->filter == darwin::kqueue::filter_write) {
+            ready = descriptor_writable(descriptor);
+        }
         if (!ready) {
             if (registration->clear_delivered &&
                 registration->filter == darwin::kqueue::filter_read &&
@@ -2116,7 +2169,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 note_timer_deadline_transition();
                 note_local_io_event_transition_locked(true);
             }
-            registration->clear_delivered = false;
+            if (registration->clear_delivered) {
+                mark_workqueue_mutated();
+                registration->clear_delivered = false;
+            }
             ++registration;
             continue;
         }
@@ -2203,7 +2259,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         auto data = registration->filter == darwin::kqueue::filter_user
             ? registration->data : static_cast<std::int64_t>(available);
         if (registration->timer) {
-            data = registration->timer->expirations(shared_state_->clock.now());
+            data = registration->timer->expirations(*sampled_guest_time);
             extension[0] = 0;
         }
         if (format != darwin::kqueue::WireFormat::Legacy32 && registration->filter == darwin::kqueue::filter_mach_port &&
@@ -2258,12 +2314,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             *required_qos_bucket != darwin::kqueue::event_manager_qos_flag &&
             registration->filter == darwin::kqueue::filter_mach_port &&
             (registration->filter_flags &
-                darwin::mach_message::option_receive) != 0U)
-            registration->workqueue_servicer =
-                static_cast<std::uint32_t>(processor);
+                darwin::mach_message::option_receive) != 0U &&
+            registration->workqueue_servicer != processor) {
+            mark_workqueue_mutated();
+            registration->workqueue_servicer = static_cast<std::uint32_t>(processor);
+        }
         ++written;
         if (registration->timer) {
-            registration->timer->consume(shared_state_->clock.now());
+            registration->timer->consume(*sampled_guest_time);
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
             else {
@@ -2277,6 +2335,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
         }
         if (clears_after_delivery) {
+            mark_workqueue_mutated();
             registration->clear_delivered = true;
             registration->clear_available = available;
             registration->clear_source_generation = source_state.generation;
@@ -2297,6 +2356,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (poll_gate_.attached() && (one_shot_delivery ||
                 (registration->flags & darwin::kqueue::event_dispatch) != 0U))
             note_local_io_event_transition_locked(true);
+        if (one_shot_delivery || (registration->flags & darwin::kqueue::event_dispatch)) {
+            ++host_poll_descriptor_generation_;
+            mark_workqueue_mutated();
+        }
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
         } else {
@@ -2312,10 +2375,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 // copying every current generation here can consume an edge
                 // that was never returned to the guest.
                 if ((filter_flags & darwin::kqueue::process_note_exec) != 0U) {
+                    mark_workqueue_mutated();
                     registration->process_exec_generation =
                         source_state.process_exec_generation;
                 }
                 if ((filter_flags & darwin::kqueue::process_note_exit) != 0U) {
+                    mark_workqueue_mutated();
                     registration->process_exit_generation =
                         source_state.process_exit_generation;
                 }
@@ -2328,7 +2393,6 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
 
 void CompatibilityKernel::detach_kevents_for_descriptor(std::uint32_t fd)
 {
-    workqueue_interest_cache_.reset();
     for (auto& [queue_fd, registrations] : kqueues_) {
         (void)queue_fd;
         std::erase_if(registrations, [fd](const auto& registration) {

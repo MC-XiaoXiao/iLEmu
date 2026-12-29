@@ -39,12 +39,14 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     for (std::uint64_t cursor = first; cursor < end;) {
         const auto region = vm_map_.region_at_or_after(static_cast<std::uint32_t>(cursor));
         const auto region_end = std::min(region->end, end);
+        update_shared_permissions_locked(static_cast<std::uint32_t>(cursor), region_end,
+            has_permission(region->permissions, MemoryPermission::Write));
         set_page_permissions_locked(static_cast<std::uint32_t>(cursor),
             region_end, region->permissions);
         if (has_permission(region->permissions, MemoryPermission::Write)) {
             ensure_unique_page_map_locked();
-            for (auto page = pages_->lower_bound(static_cast<std::uint32_t>(cursor));
-                page != pages_->end() && page->first < region_end; ++page) {
+            for (auto page = pages_->pages.lower_bound(static_cast<std::uint32_t>(cursor));
+                page != pages_->pages.end() && page->first < region_end; ++page) {
                 if (page->second.file_writeback_capable)
                     page->second.file_writeback = true;
             }
@@ -66,7 +68,57 @@ bool AddressSpace::protect(
     return protect_with_result(address, size, permissions).succeeded;
 }
 
-void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+unsigned AddressSpace::shared_bucket(const GuestFileBacking* file) noexcept
+{
+    if (!file || !file->object_identity)
+        return 0;
+    const auto identity = reinterpret_cast<std::uintptr_t>(file->object_identity.get());
+    return static_cast<unsigned>(((identity >> 4) * 0x9e3779b97f4a7c15ULL) >> 58);
+}
+
+unsigned AddressSpace::shared_bucket(const Page& page) noexcept
+{
+    const auto* file = page.backing->file_writeback_.get();
+    if (file && file->object_identity)
+        return shared_bucket(file);
+    const auto group = page.backing->shared_group_id.load(std::memory_order_relaxed);
+    return static_cast<unsigned>((group * 0x9e3779b97f4a7c15ULL) >> 58);
+}
+
+void AddressSpace::adjust_shared_locked(unsigned bucket, int readers, int writers) noexcept
+{
+    const auto bit = std::uint64_t { 1 } << bucket;
+    const auto adjust = [bit](auto& refs, auto& mask, int delta) {
+        if (delta > 0 && ++refs == 1)
+            mask.fetch_or(bit, std::memory_order_release);
+        if (delta < 0 && --refs == 0)
+            mask.fetch_and(~bit, std::memory_order_release);
+    };
+    adjust(native_shared_read_counts_[bucket], native_shared_read_mask_, readers);
+    adjust(native_shared_write_counts_[bucket], native_shared_write_mask_, writers);
+}
+
+bool AddressSpace::writable_page_locked(std::uint32_t address) const
+{
+    return (page_permission_locked(address / page_size) & static_cast<unsigned>(MemoryPermission::Write)) != 0;
+}
+
+void AddressSpace::update_shared_permissions_locked(std::uint32_t address, std::uint64_t end, bool writable)
+{
+    split_shared_files_locked(address, end, false);
+    const auto adjust = [&](unsigned bucket, std::uint32_t base) {
+        if (writable != writable_page_locked(base))
+            adjust_shared_locked(bucket, 0, writable ? 1 : -1);
+    };
+    for (auto it = file_mappings_.lower_bound(address); it != file_mappings_.end() && it->first < end; ++it)
+        if (it->second.mode != PageMappingMode::CopyOnWrite && !it->second.needs_copy)
+            adjust(shared_bucket(it->second.backing.get()), it->first);
+    for (auto it = pages_->pages.lower_bound(address); it != pages_->pages.end() && it->first < end; ++it)
+        if (it->second.shared_writable)
+            adjust(shared_bucket(it->second), it->first);
+}
+
+void AddressSpace::split_shared_files_locked(std::uint32_t address, std::uint64_t end, bool all)
 {
     // Keep demand paging lazy. Split file intervals without duplicating their
     // retained file descriptors or changing neighbouring shared mappings.
@@ -79,13 +131,24 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
         auto entry = std::prev(after);
         if (point <= entry->first || point >= entry->second.end)
             return;
+        if (!all && (entry->second.mode == PageMappingMode::CopyOnWrite || entry->second.needs_copy))
+            return;
         auto right = entry->second;
+        if (right.mode != PageMappingMode::CopyOnWrite)
+            adjust_shared_locked(shared_bucket(right.backing.get()), 1,
+                !right.needs_copy && writable_page_locked(entry->first));
         right.file_offset += point - entry->first;
         entry->second.end = point;
         file_mappings_.emplace(static_cast<std::uint32_t>(point), std::move(right));
     };
     split(address);
     split(end);
+}
+
+void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+{
+    split_shared_files_locked(address, end, true);
+    update_shared_permissions_locked(address, end, false);
     auto file = file_mappings_.lower_bound(address);
     if (file != file_mappings_.end() && file->first < end &&
         native_file_copy_revision_ != std::numeric_limits<std::uint64_t>::max())
@@ -97,8 +160,8 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     // Publish previous shared writes before removing their writeback owner.
     // Subsequent writes use the same private-backing detach path as fork.
     static_cast<void>(flush_shared_file_pages_locked(address, end));
-    for (auto entry = pages_->lower_bound(address);
-        entry != pages_->end() && entry->first < end; ++entry) {
+    for (auto entry = pages_->pages.lower_bound(address);
+        entry != pages_->pages.end() && entry->first < end; ++entry) {
         auto& page = entry->second;
         page.copy_may_observe_shared |= page.shared_writable;
         page.shared_writable = false;

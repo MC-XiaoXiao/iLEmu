@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -92,6 +93,7 @@ internal fun HomeScreen(
     onOpenFirmwareManager: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val homeVisible by rememberUpdatedState(isHomeActive)
@@ -147,7 +149,7 @@ internal fun HomeScreen(
             runCatching {
                 val sorted = sortContainers(entries ?: repository.list(), order)
                 buildList(sorted.size) {
-                    for (entry in sorted) add(ContainerCardModel.from(entry, repository, models, entry.id in busy, runningId))
+                    for (entry in sorted) add(ContainerCardModel.from(context, entry, repository, models, entry.id in busy, runningId))
                 } to null
             }.getOrElse { emptyList<ContainerCardModel>() to it.message }
         }.distinctUntilChanged().flowOn(Dispatchers.IO).collect { (loaded, error) ->
@@ -193,9 +195,9 @@ internal fun HomeScreen(
                     withContext(Dispatchers.IO) { NativeBridge.ownsRunningSession(current.id) } -> {
                         if (homeVisible) pendingStop = current
                     }
-                    else -> toast("正在同步数据，请稍候")
+                    else -> toast(resources.getString(R.string.container_syncing_wait))
                 }
-            }.onFailure { if (isActive) toast(it.message ?: "操作未完成") }
+            }.onFailure { if (isActive) toast(it.message ?: resources.getString(R.string.error_operation_incomplete)) }
         }
     }
 
@@ -328,14 +330,14 @@ internal fun HomeScreen(
                     onLogs = { entry -> onOpenLogs(entry.id) },
                     onSettings = { entry ->
                         if (ContainerTasks.isBusy(entry.id)) {
-                            toast("请等待当前操作完成")
+                            toast(resources.getString(R.string.container_operation_wait))
                         } else {
                             onOpenContainerSettings(entry.id)
                         }
                     },
                     onDelete = { entry ->
                         if (ContainerTasks.isBusy(entry.id)) {
-                            toast("请等待当前操作完成")
+                            toast(resources.getString(R.string.container_operation_wait))
                         } else {
                             pendingDelete = entry
                         }
@@ -362,10 +364,10 @@ internal fun HomeScreen(
 
     pendingStop?.let { target ->
         ConfirmDialog(
-            title = "关闭“${target.name}”？",
-            message = "结束当前运行并保存容器数据。",
-            confirmText = "关闭",
-            dismissText = "继续运行",
+            title = stringResource(R.string.container_stop_dialog_title, target.name),
+            message = stringResource(R.string.emulator_stop_dialog_message),
+            confirmText = stringResource(R.string.action_close),
+            dismissText = stringResource(R.string.emulator_continue_running),
             isDestructive = true,
             onConfirm = {
                 scope.launch {
@@ -373,7 +375,7 @@ internal fun HomeScreen(
                         withContext(Dispatchers.IO) {
                             NativeBridge.command(File(context.filesDir, "control.fifo").path, "quit", true)
                         }
-                    }.onFailure { if (isActive) toast(it.message ?: "操作未完成") }
+                    }.onFailure { if (isActive) toast(it.message ?: resources.getString(R.string.error_operation_incomplete)) }
                 }
             },
             onDismiss = { pendingStop = null },
@@ -382,15 +384,18 @@ internal fun HomeScreen(
 
     pendingDelete?.let { target ->
         ConfirmDialog(
-            title = "删除“${target.name}”？",
-            message = if (target.legacy) "移除列表项，保留原有固件目录。"
-            else "此容器的运行固件和数据将被删除，已下载的固件包会保留。",
-            confirmText = "删除",
+            title = stringResource(R.string.container_delete_dialog_title, target.name),
+            message = stringResource(
+                if (target.legacy) R.string.container_delete_legacy_message
+                else R.string.container_delete_message,
+            ),
+            confirmText = stringResource(R.string.action_delete),
             isDestructive = true,
             onConfirm = {
                 val app = context.applicationContext
                 runCatching {
                     ContainerTasks.run(
+                        app,
                         target.id,
                         {
                             ContainerStorage(app).delete(repository.get(target.id))
@@ -398,12 +403,13 @@ internal fun HomeScreen(
                         },
                         { error ->
                             app.mainExecutor.execute {
-                                val message = error?.let { "删除失败：${it.message}" } ?: "已删除 ${target.name}"
+                                val message = error?.let { app.getString(R.string.container_delete_failed, it.message) }
+                                    ?: app.getString(R.string.container_deleted, target.name)
                                 Toast.makeText(app, message, Toast.LENGTH_LONG).show()
                             }
                         },
                     )
-                }.onFailure { toast(it.message ?: "操作未完成") }
+                }.onFailure { toast(it.message ?: resources.getString(R.string.error_operation_incomplete)) }
             },
             onDismiss = { pendingDelete = null },
         )

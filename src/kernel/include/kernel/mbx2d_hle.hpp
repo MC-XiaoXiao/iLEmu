@@ -129,7 +129,22 @@ private:
         std::uint32_t scale_x_bits { mbx2d_abi::float_one_bits };
         std::uint32_t scale_y_bits { mbx2d_abi::float_one_bits };
         std::uint32_t rotation { };
-        std::set<std::uint32_t> enabled_features;
+        std::uint8_t enabled_features { };
+
+        static constexpr std::uint8_t feature_bit(std::uint32_t feature)
+        {
+            return feature == mbx2d_abi::feature_blend ? 1U : 2U;
+        }
+        bool enabled(std::uint32_t feature) const
+        {
+            return (enabled_features & feature_bit(feature)) != 0;
+        }
+        void set_feature(std::uint32_t feature, bool enable)
+        {
+            const auto bit = feature_bit(feature);
+            enabled_features = static_cast<std::uint8_t>(
+                enable ? enabled_features | bit : enabled_features & ~bit);
+        }
 
         [[nodiscard]] BlendState active_blend() const;
     };

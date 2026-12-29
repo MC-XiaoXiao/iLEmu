@@ -23,6 +23,18 @@ namespace {
 
 } // namespace
 
+bool CompatibilityKernel::is_credential_setter(std::uint32_t number)
+{
+    return number == darwin::syscall::set_groups ||
+        number == darwin::syscall::set_user_id ||
+        number == darwin::syscall::set_real_effective_user_id ||
+        number == darwin::syscall::set_real_effective_group_id ||
+        number == darwin::syscall::set_group_id ||
+        number == darwin::syscall::set_effective_group_id ||
+        number == darwin::syscall::set_effective_user_id ||
+        number == darwin::syscall::init_groups;
+}
+
 bool CompatibilityKernel::dispatch_bsd_process_credentials(
     Cpu& cpu, std::uint32_t number)
 {
@@ -54,14 +66,7 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
         return true;
     }
 
-    if (number != darwin::syscall::set_groups &&
-        number != darwin::syscall::set_user_id &&
-        number != darwin::syscall::set_real_effective_user_id &&
-        number != darwin::syscall::set_real_effective_group_id &&
-        number != darwin::syscall::set_group_id &&
-        number != darwin::syscall::set_effective_group_id &&
-        number != darwin::syscall::set_effective_user_id &&
-        number != darwin::syscall::init_groups)
+    if (!is_credential_setter(number))
         return false;
 
     if (number == darwin::syscall::set_groups ||
@@ -98,10 +103,13 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
 
         process_.groups.assign(std::span { groups }.first(requested_count));
         process_.effective_gid = groups[0];
-        if (const auto record = shared_state_->processes.find(process_.pid);
-            record != shared_state_->processes.end()) {
-            record->second.effective_gid = groups[0];
-            record->second.groups = process_.groups;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            if (const auto record = shared_state_->processes.find(process_.pid);
+                record != shared_state_->processes.end()) {
+                record->second.effective_gid = groups[0];
+                record->second.groups = process_.groups;
+            }
         }
 
         output_.write(
@@ -141,13 +149,16 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
                 shared_state_->darwin_version);
             process_.effective_gid = requested_effective;
         }
-        if (const auto record = shared_state_->processes.find(process_.pid);
-            record != shared_state_->processes.end()) {
-            if (requested_real != unchanged)
-                record->second.gid = requested_real;
-            if (requested_effective != unchanged)
-                record->second.effective_gid = requested_effective;
-            record->second.groups = process_.groups;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            if (const auto record = shared_state_->processes.find(process_.pid);
+                record != shared_state_->processes.end()) {
+                if (requested_real != unchanged)
+                    record->second.gid = requested_real;
+                if (requested_effective != unchanged)
+                    record->second.effective_gid = requested_effective;
+                record->second.groups = process_.groups;
+            }
         }
         output_.write("[process] setregid pid=" + std::to_string(process_.pid) +
                       " gid=" + std::to_string(process_.gid) +
@@ -179,12 +190,15 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
             process_.uid = requested_real;
         if (requested_effective != unchanged)
             process_.effective_uid = requested_effective;
-        if (const auto record = shared_state_->processes.find(process_.pid);
-            record != shared_state_->processes.end()) {
-            if (requested_real != unchanged)
-                record->second.uid = requested_real;
-            if (requested_effective != unchanged)
-                record->second.effective_uid = requested_effective;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            if (const auto record = shared_state_->processes.find(process_.pid);
+                record != shared_state_->processes.end()) {
+                if (requested_real != unchanged)
+                    record->second.uid = requested_real;
+                if (requested_effective != unchanged)
+                    record->second.effective_uid = requested_effective;
+            }
         }
         output_.write("[process] setreuid pid=" + std::to_string(process_.pid) +
                       " uid=" + std::to_string(process_.uid) +
@@ -207,13 +221,16 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
             process_.uid = requested_user;
         }
         process_.effective_uid = requested_user;
-        if (const auto record = shared_state_->processes.find(process_.pid);
-            record != shared_state_->processes.end()) {
-            if (number == darwin::syscall::set_user_id &&
-                record->second.effective_uid == 0) {
-                record->second.uid = requested_user;
+        {
+            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            if (const auto record = shared_state_->processes.find(process_.pid);
+                record != shared_state_->processes.end()) {
+                if (number == darwin::syscall::set_user_id &&
+                    record->second.effective_uid == 0) {
+                    record->second.uid = requested_user;
+                }
+                record->second.effective_uid = requested_user;
             }
-            record->second.effective_uid = requested_user;
         }
         output_.write(
             "[process] " +
@@ -240,13 +257,16 @@ bool CompatibilityKernel::dispatch_bsd_process_credentials(
     process_.groups.change_effective(
         process_.effective_gid, requested_group, shared_state_->darwin_version);
     process_.effective_gid = requested_group;
-    if (const auto record = shared_state_->processes.find(process_.pid);
-        record != shared_state_->processes.end()) {
-        if (number == darwin::syscall::set_group_id) {
-            record->second.gid = requested_group;
+    {
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        if (const auto record = shared_state_->processes.find(process_.pid);
+            record != shared_state_->processes.end()) {
+            if (number == darwin::syscall::set_group_id) {
+                record->second.gid = requested_group;
+            }
+            record->second.effective_gid = requested_group;
+            record->second.groups = process_.groups;
         }
-        record->second.effective_gid = requested_group;
-        record->second.groups = process_.groups;
     }
     output_.write(
         "[process] " +

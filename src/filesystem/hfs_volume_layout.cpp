@@ -196,8 +196,8 @@ VolumeLayout::VolumeLayout(
     // Retain just the extracted volume header, never the disk image, when
     // original firmware geometry is available.
     std::array<std::byte, 512> header { };
-    std::ifstream metadata { rootfs.parent_path() / "firmware/system.hfsx.header",
-        std::ios::binary };
+    const auto firmware = rootfs.parent_path() / "firmware";
+    std::ifstream metadata { firmware / "system.hfsx.header", std::ios::binary };
     const auto has_header = static_cast<bool>(metadata.read(
         reinterpret_cast<char*>(header.data()), header.size()));
     if (has_header) {
@@ -221,6 +221,10 @@ VolumeLayout::VolumeLayout(
         system.next_catalog_id = word(64);
         system.encodings_used = (static_cast<std::uint64_t>(word(72)) << 32U) | word(76);
         std::copy_n(header.begin() + 104, 8, system.finder_identifier.begin());
+        std::ifstream volume_name { firmware / "system.hfsx.name" };
+        std::string name;
+        if (std::getline(volume_name, name) && !name.empty() && name.size() <= 255)
+            system.name = std::move(name);
     }
     const auto fstab = rootfs / "private/etc/fstab";
     std::ifstream input { fstab };
@@ -289,6 +293,47 @@ VolumeLayout::VolumeLayout(
     }
 }
 
+std::array<std::byte, 2168> pack_statfs64(const VolumeMetadata& volume)
+{
+    std::array<std::byte, 2168> bytes { };
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t index = 0; index < 4; ++index) {
+            bytes[offset + index] =
+                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+        }
+    };
+    const auto put64 = [&](std::size_t offset, std::uint64_t value) {
+        for (std::size_t index = 0; index < 8; ++index) {
+            bytes[offset + index] =
+                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+        }
+    };
+    const auto put_string = [&](std::size_t offset, std::size_t capacity,
+                                std::string_view value) {
+        const auto count = std::min(capacity - 1, value.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            bytes[offset + index] = static_cast<std::byte>(value[index]);
+        }
+    };
+
+    put32(0, volume.block_size);
+    put32(4, volume.io_block_size);
+    put64(8, volume.total_blocks);
+    put64(16, volume.free_blocks);
+    put64(24, volume.free_blocks);
+    put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
+    put64(40, 0xffff'ffffULL - volume.next_catalog_id);
+    put32(48, 1); // fsid[0]
+    put32(56, 0); // owner
+    put32(60, volume.filesystem_type);
+    put32(64, volume.mount_flags);
+    put32(68, 0); // f_fssubtype
+    put_string(72, 16, "hfs");
+    put_string(88, 1024, volume.mount_point);
+    put_string(1112, 1024, volume.mounted_device);
+    return bytes;
+}
+
 std::uint64_t VolumeLayout::device_size(const VolumeMetadata& volume)
 {
     return static_cast<std::uint64_t>(volume.total_blocks) * volume.block_size;
@@ -344,16 +389,16 @@ std::optional<std::vector<std::byte>> VolumeLayout::read_device(
     return result;
 }
 
-const VolumeMetadata& VolumeLayout::for_host_path(
+VolumeMetadata VolumeLayout::for_host_path(
     const std::filesystem::path& path) const
 {
-    return for_guest_path(path.lexically_relative(rootfs_).generic_string());
+    return volume_for_path(path.lexically_relative(rootfs_).generic_string());
 }
 
-const VolumeMetadata& VolumeLayout::for_guest_path(std::string_view path) const
+std::optional<VolumeMetadata> VolumeLayout::for_guest_path(std::string_view path) const
 {
     const auto normalized = normalize_guest_path(path);
-    VolumeMetadata* result = nullptr;
+    const VolumeMetadata* result = nullptr;
     for (auto& volume : *volumes_) {
         if (contains_path(volume.mount_point, normalized) &&
             (!result ||
@@ -361,18 +406,20 @@ const VolumeMetadata& VolumeLayout::for_guest_path(std::string_view path) const
             result = &volume;
         }
     }
-    auto& volume = result ? *result : volumes_->front();
+    if (volumes_->empty())
+        return std::nullopt;
+    auto volume = result ? *result : volumes_->front();
     constexpr std::uint32_t mount_quota = 0x00002000U;
     volume.mount_flags = (volume.mount_flags & ~mount_quota) |
         (quotas.active(volume.mount_point) ? mount_quota : 0U);
     return volume;
 }
 
-const VolumeMetadata& VolumeLayout::for_mounted_device(
+VolumeMetadata VolumeLayout::for_mounted_device(
     std::string_view device) const
 {
     const auto* found = find_device(device);
-    return for_guest_path(found ? found->mount_point : "/");
+    return volume_for_path(found ? found->mount_point : "/");
 }
 
 const VolumeMetadata* VolumeLayout::find_device(std::string_view device) const
@@ -399,7 +446,7 @@ bool VolumeLayout::is_mount_root(std::string_view path) const
 {
     const auto normalized =
         std::filesystem::path { normalize_guest_path(path) }.lexically_normal();
-    return normalized.generic_string() == for_guest_path(path).mount_point;
+    return normalized.generic_string() == volume_for_path(path).mount_point;
 }
 
 } // namespace ilemu::hfs

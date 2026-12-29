@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "kernel/kernel.hpp"
 #include "kernel/process_resource_usage.hpp"
+#include "foundation/address_space64.hpp"
+#include "foundation/virtual_clock.hpp"
 #include "../../mach/task/cpu_time.hpp"
 
 #include <algorithm>
@@ -74,6 +76,66 @@ bool ProcessResourceUsage::copyout(AddressSpace& memory, std::uint32_t address) 
             return false;
     }
     return true;
+}
+
+bool ProcessResourceUsage::copyout(AddressSpace64& memory, std::uint64_t address) const
+{
+    // Darwin user64_timeval has 64-bit seconds and padded 32-bit microseconds.
+    // The remaining rusage fields are 64-bit longs.
+    std::array<std::byte, darwin::resource::rusage_arm32_word_count * 8U> bytes {};
+    for (std::size_t index = 0; index < words_.size(); ++index) {
+        const auto value = (index == 1 || index == 3)
+            ? static_cast<std::uint64_t>(words_[index])
+            : static_cast<std::uint64_t>(std::bit_cast<std::int32_t>(words_[index]));
+        for (std::size_t byte = 0; byte < 8U; ++byte)
+            bytes[index * 8U + byte] = static_cast<std::byte>(value >> (byte * 8U));
+    }
+    return memory.copy_to_user(address, bytes);
+}
+
+Arm64PidRusage::Task Arm64PidRusage::collect(const AddressSpace64& memory,
+    const XnuTaskStatistics& statistics)
+{
+    const auto usage = memory.task_memory_usage();
+    return { statistics.terminated_user_ticks + statistics.live_user_ticks,
+        memory.task_vm_events().snapshot().pageins, usage.resident_bytes,
+        usage.footprint_bytes };
+}
+
+void Arm64PidRusage::reap(const Arm64PidRusage& child)
+{
+    child_user_ticks += child.exit_task.user_ticks + child.child_user_ticks;
+    child_pageins += child.exit_task.pageins + child.child_pageins;
+    child_elapsed_nanoseconds += child.exit_nanoseconds - child.start_nanoseconds +
+        child.child_elapsed_nanoseconds;
+}
+
+std::array<std::byte, darwin::proc_info::rusage_info_v1_size> Arm64PidRusage::encode(
+    const std::array<std::byte, 16>& uuid, const Task& task,
+    std::uint32_t counter_frequency, std::uint32_t execution_frequency) const
+{
+    constexpr auto second = VirtualClock::nanoseconds_per_second;
+    const auto ticks = [counter_frequency](std::uint64_t ns) {
+        return VirtualClock::scale_ticks(ns, second, counter_frequency, true);
+    };
+    const auto cpu_ticks = [execution_frequency, counter_frequency](std::uint64_t raw) {
+        return VirtualClock::scale_ticks(raw, execution_frequency, counter_frequency);
+    };
+    // Export accumulated execution work in Mach absolute ticks. Convert only
+    // after aggregating so short slices and reaped children retain their time.
+    const std::array<std::uint64_t, 16> fields {
+        cpu_ticks(task.user_ticks), 0, 0, 0, task.pageins, 0, task.resident_bytes,
+        task.footprint_bytes, ticks(start_nanoseconds), ticks(exit_nanoseconds),
+        cpu_ticks(child_user_ticks), 0, 0, 0, child_pageins,
+        ticks(child_elapsed_nanoseconds),
+    };
+    std::array<std::byte, darwin::proc_info::rusage_info_v1_size> bytes;
+    std::ranges::copy(uuid, bytes.begin());
+    for (std::size_t word = 0; word < fields.size(); ++word)
+        for (std::size_t byte = 0; byte < sizeof(std::uint64_t); ++byte)
+            bytes[uuid.size() + word * sizeof(std::uint64_t) + byte] =
+                static_cast<std::byte>(fields[word] >> (byte * 8U));
+    return bytes;
 }
 
 void CompatibilityKernel::record_bsd_sleep()

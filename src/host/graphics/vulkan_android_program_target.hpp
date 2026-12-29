@@ -21,11 +21,15 @@ public:
         const VulkanProgramTargetAllocation&) = delete;
     VulkanProgramTargetAllocation& operator=(
         const VulkanProgramTargetAllocation&) = delete;
+    std::optional<std::uint32_t> initial_color;
+    std::shared_ptr<ProgramTargetFence> sampled_fence;
+    bool sample_retired() const;
     void encode(VkCommandBuffer command, VkImage source,
         std::uint32_t queue_family, bool inverted_vertical) const;
     void encode_publish(VkCommandBuffer command, VkImage destination,
         std::uint32_t queue_family, bool inverted_vertical) const;
     [[nodiscard]] AHardwareBuffer* buffer() const { return buffer_; }
+    std::shared_ptr<void> retained_import() const { return import_; }
     void retain_import(std::shared_ptr<void> image)
     {
         import_ = std::move(image);
@@ -44,6 +48,7 @@ private:
     std::shared_ptr<void> import_;
 };
 
+void forget_android_program_target_device(VkDevice device);
 [[nodiscard]] bool configure_android_program_target(VkPhysicalDevice physical,
     std::uint32_t instance_version, std::vector<const char*>& extensions);
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_android_program_target(

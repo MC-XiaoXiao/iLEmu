@@ -41,11 +41,13 @@ class HostEventOwner {
         std::mutex mutex;
         std::condition_variable owner_changed, guest_changed;
         std::deque<std::function<void()>> tasks;
-        std::uint64_t owner_generation { }, event_generation { };
+        std::uint64_t owner_generation { };
+        std::atomic_uint64_t event_generation_atomic { };
+        std::atomic_bool running_atomic { true }, has_display_input { }, has_commands { };
         std::atomic<bool> active { false }, stopping { false };
         std::atomic<bool> control_input_pending { false };
         bool jit_control_input { true };
-        bool running { true }, closed { false }, done { false };
+        bool closed { false }, done { false };
         std::exception_ptr ui_error, guest_error;
         Display* display { };
         Control* control { };
@@ -93,6 +95,16 @@ class HostEventOwner {
             notify_owner();
             return future.get();
         }
+        template<class T> std::vector<T> drain(std::vector<T>& queue)
+        {
+            if (!has_display_input.load(std::memory_order_acquire))
+                return {};
+            std::lock_guard lock { mutex };
+            auto result = std::exchange(queue, {});
+            has_display_input.store(!text.empty() || !touch.empty() || !buttons.empty() ||
+                !ringer.empty(), std::memory_order_release);
+            return result;
+        }
         bool pending_locked() const
         {
             return !text.empty() || !touch.empty() || !buttons.empty() || !ringer.empty() || !commands.empty();
@@ -134,12 +146,11 @@ class HostEventOwner {
             bool wake, interrupt_owner;
             {
                 std::lock_guard lock { mutex };
-                ++event_generation;
+                event_generation_atomic.fetch_add(1, std::memory_order_release);
                 wake = !jit_control_input || guest_waiters != 0;
                 // Changing the generation also disarms a native wait that
                 // hasn't started yet. Only interrupt one already armed.
-                interrupt_owner = host_completion && (!jit_control_input ||
-                    !active.load(std::memory_order_acquire) || owner_wait != NativeWait::None);
+                interrupt_owner = host_completion && guest_waiting && owner_wait != NativeWait::None;
                 if (interrupt_owner)
                     ++owner_generation;
             }
@@ -151,7 +162,7 @@ class HostEventOwner {
         void wait_guest(std::chrono::nanoseconds timeout, std::uint64_t polled)
         {
             std::unique_lock lock { mutex };
-            const auto ready = [&] { return event_generation != polled || pending_locked() || !running || stopping.load() || ui_error; };
+            const auto ready = [&] { return event_generation_atomic != polled || pending_locked() || !running_atomic || stopping.load() || ui_error; };
             if (timeout <= std::chrono::nanoseconds::zero() || ready())
                 return;
             const auto now = std::chrono::steady_clock::now();
@@ -273,9 +284,8 @@ class HostEventOwner {
         {
             if (!state_->active.load())
                 collect();
-            std::lock_guard lock { state_->mutex };
-            polled_ = state_->event_generation;
-            return state_->running;
+            polled_ = state_->event_generation_atomic.load(std::memory_order_acquire);
+            return state_->running_atomic.load(std::memory_order_acquire);
         }
         bool supports_completion_wake() const noexcept override { return completion_wake_; }
         void wake_event_wait() noexcept override
@@ -289,28 +299,23 @@ class HostEventOwner {
             if (!state_->active.load())
                 return real_->wait_for_event(timeout);
             state_->wait_guest(timeout, polled_);
-            std::lock_guard lock { state_->mutex };
-            return state_->running;
+            return state_->running_atomic.load(std::memory_order_acquire);
         }
         std::vector<TextInput> take_text_events() override
         {
-            std::lock_guard lock { state_->mutex };
-            return std::exchange(state_->text, { });
+            return state_->drain(state_->text);
         }
         std::vector<TouchInput> take_touch_events() override
         {
-            std::lock_guard lock { state_->mutex };
-            return std::exchange(state_->touch, { });
+            return state_->drain(state_->touch);
         }
         std::vector<SystemButtonInput> take_button_events() override
         {
-            std::lock_guard lock { state_->mutex };
-            return std::exchange(state_->buttons, { });
+            return state_->drain(state_->buttons);
         }
         std::vector<RingerSwitchInput> take_ringer_switch_events() override
         {
-            std::lock_guard lock { state_->mutex };
-            return std::exchange(state_->ringer, { });
+            return state_->drain(state_->ringer);
         }
         void collect()
         {
@@ -328,16 +333,18 @@ class HostEventOwner {
                 state_->display_wait_unflushed = false;
                 if (input)
                     state_->physical_input.generation.notify();
-                changed |= state_->running != running;
-                state_->running = running;
+                changed |= state_->running_atomic != running;
+                state_->running_atomic = running;
                 if (!running)
                     state_->stopping.store(true);
                 State::append(state_->text, std::move(text));
                 State::append(state_->touch, std::move(touch));
                 State::append(state_->buttons, std::move(buttons));
                 State::append(state_->ringer, std::move(ringer));
+                if (input)
+                    state_->has_display_input.store(true, std::memory_order_release);
                 if (changed)
-                    ++state_->event_generation;
+                    ++state_->event_generation_atomic;
                 wake = (changed || resumed) &&
                     (!state_->jit_control_input || state_->guest_waiters != 0);
             }
@@ -400,9 +407,12 @@ class HostEventOwner {
         {
             if (!state_->active.load())
                 collect();
+            polled_ = state_->event_generation_atomic.load(std::memory_order_acquire);
+            if (!state_->has_commands.load(std::memory_order_acquire))
+                return {};
             std::unique_lock lock { state_->mutex };
-            polled_ = state_->event_generation;
             auto commands = std::exchange(state_->commands, { });
+            state_->has_commands.store(false, std::memory_order_release);
             if (state_->jit_control_input && commands.size() >= max_queued_commands &&
                 state_->active.load()) {
                 state_->control_input_pending.store(true, std::memory_order_release);
@@ -458,8 +468,9 @@ class HostEventOwner {
                 changed |= closed != state_->closed;
                 state_->closed = closed;
                 State::append(state_->commands, std::move(commands));
+                state_->has_commands.store(!state_->commands.empty(), std::memory_order_release);
                 if (changed)
-                    ++state_->event_generation;
+                    ++state_->event_generation_atomic;
                 wake = changed && (!state_->jit_control_input || state_->guest_waiters != 0);
             }
             if (wake)
@@ -485,6 +496,20 @@ public:
         state_->control_input_pending.store(true, std::memory_order_release);
         state_->physical_input.publish();
         state_->wake_owner();
+    }
+    // Unlike text commands, requests with a reply cannot travel over the FIFO.
+    bool post_control(LiveControlCommand command)
+    {
+        {
+            std::lock_guard lock { state_->mutex };
+            if (state_->done || state_->stopping.load() ||
+                state_->commands.size() >= max_queued_commands)
+                return false;
+            state_->commands.push_back(std::move(command));
+        }
+        state_->physical_input.publish();
+        state_->wake_guest(true);
+        return true;
     }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)
     {
@@ -538,7 +563,12 @@ public:
             throw;
         }
         bool external_stop_forwarded { };
-        const auto service_period = std::chrono::milliseconds { jit_control_input ? 4 : 1 };
+        // Android publishes touch/key batches after SDL insertion. LiveControl
+        // polls both its FIFO and retained wake pipe, even while the guest runs.
+        // Keep a bounded pump for window/lifecycle events without callbacks.
+        const bool poll_control = !jit_control_input && state_->native_control &&
+            state_->native_control->supports_completion_wake();
+        const auto service_period = std::chrono::milliseconds { jit_control_input ? 4 : 16 };
         auto service_deadline = std::chrono::steady_clock::now();
         auto control_deadline = service_deadline;
         for (;;) {
@@ -603,13 +633,14 @@ public:
             if (jit_control_input && !failed && state_->control && !state_->closed &&
                 state_->commands.size() < max_queued_commands)
                 deadline = std::min(deadline, control_deadline);
-            auto native_wait = NativeWait::None;
+            auto native_wait = poll_control && !failed && !state_->closed
+                ? NativeWait::Control : NativeWait::None;
             if (!failed && state_->guest_waiting && !state_->pending_locked()
-                && state_->event_generation == state_->guest_wait_generation
-                && !state_->stopping.load() && state_->running
+                && state_->event_generation_atomic == state_->guest_wait_generation
+                && !state_->stopping.load() && state_->running_atomic
                 && state_->guest_wait_deadline > now) {
                 deadline = state_->guest_wait_deadline;
-                const auto fallback_deadline = now + std::chrono::milliseconds { 4 };
+                const auto fallback_deadline = now + service_period;
                 if (state_->native_control && !state_->closed) {
                     deadline = std::min(deadline, control_deadline);
                     // SDL and FIFO are separate physical sources. Keep their

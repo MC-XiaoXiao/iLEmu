@@ -10,14 +10,20 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
+
+#include "foundation/system_button_input.hpp"
+#include "foundation/touch_input.hpp"
 
 namespace ilemu {
 
 class AddressSpace;
+class AddressSpace64;
 class Output;
 struct KernelSharedState;
 struct ProcessContext;
@@ -58,6 +64,19 @@ namespace kernel_iokit::hid {
     void enqueue_event_report(AddressSpace& memory, KernelSharedState& state,
         std::uint32_t process, std::uint32_t service,
         std::span<const std::byte> data);
+    [[nodiscard]] bool enqueue_native_report_locked(AddressSpace64& memory,
+        KernelSharedState& state, std::uint64_t queue, std::uint32_t size,
+        std::uint32_t notification_port, std::span<const std::byte> data);
+    using Arm64Input = std::variant<TouchInput, SystemButtonInput>;
+    [[nodiscard]] bool enqueue_arm64_input(AddressSpace64& memory,
+        KernelSharedState& state, std::uint32_t pid, const Arm64Input& input,
+        std::uint64_t timestamp);
+    // The caller holds KernelSharedState::mach_mutex. The resolver supplies
+    // the live address space of each subscribed task.
+    void deliver_arm64_ambient_light_locked(KernelSharedState& state,
+        std::uint64_t timestamp,
+        const std::function<AddressSpace64*(std::uint32_t)>& resolve_memory);
+    void retire_arm64_input(KernelSharedState& state, std::uint32_t pid);
 
     using LegacyAmbientReport = std::array<std::byte, 60>;
     [[nodiscard]] LegacyAmbientReport legacy_ambient_light_report(

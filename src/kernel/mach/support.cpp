@@ -12,7 +12,9 @@
 #include "port/rights.hpp"
 #include "host/calendar_notifications.hpp"
 #include "task/suspension.hpp"
+#include "../iokit/graphics/device_client.hpp"
 #include "mach/bootstrap_mig_ids.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "network/darwin_network_abi.hpp"
@@ -190,45 +192,57 @@ namespace mach_support {
         KernelSharedState& state, SurfaceStore& surfaces,
         std::uint32_t process_id, std::uint32_t surface_id)
     {
-        auto port = state.surface_transport_surface_ports.find(surface_id);
-        auto object = std::uint32_t { };
-        auto created = false;
-        if (port == state.surface_transport_surface_ports.end()) {
-            auto lease = surfaces.acquire_transport_lease(surface_id);
-            if (!lease)
-                return 0U;
-            object = state.allocate_mach_object();
-            if (!state.mach_port_objects.create(object))
-                return 0U;
-            state.surface_transport_port_surfaces.emplace(object, surface_id);
-            state.surface_transport_surface_ports.emplace(surface_id, object);
-            state.surface_transport_port_leases.emplace(
-                object, std::move(lease));
-            created = true;
-        } else {
-            object = port->second;
-        }
-
+        const auto port =
+            state.surface_transport_surface_ports.find(surface_id);
+        const auto object =
+            port == state.surface_transport_surface_ports.end()
+                ? surface_transport_object_locked(state, surface_id,
+                      surfaces.acquire_transport_lease(surface_id))
+                : port->second;
+        if (object == 0)
+            return 0;
         const auto name =
             state.mach_namespaces
                 .copyout(process_id, object,
                     xnu::ipc::type_mask(xnu::ipc::Right::Send))
                 .value_or(0U);
-        if (name == 0U && created) {
-            state.surface_transport_port_surfaces.erase(object);
-            state.surface_transport_surface_ports.erase(surface_id);
-            state.surface_transport_port_leases.erase(object);
-            static_cast<void>(state.mach_port_objects.erase(object));
-        }
+        if (name == 0U)
+            release_unreferenced_surface_transport_locked(state, object);
         return name;
+    }
+
+    std::uint32_t surface_transport_object_locked(KernelSharedState& state,
+        std::uint32_t surface_id, std::shared_ptr<SurfaceTransportLease> lease)
+    {
+        if (!lease)
+            return 0;
+        if (const auto existing =
+                state.surface_transport_surface_ports.find(surface_id);
+            existing != state.surface_transport_surface_ports.end())
+            return existing->second;
+        const auto object = state.allocate_mach_object();
+        if (!state.mach_port_objects.create(object))
+            return 0;
+        state.surface_transport_port_surfaces.emplace(object, surface_id);
+        state.surface_transport_surface_ports.emplace(surface_id, object);
+        state.surface_transport_port_leases.emplace(object, std::move(lease));
+        return object;
+    }
+
+    void release_unreferenced_surface_transport_locked(
+        KernelSharedState& state, std::uint32_t object)
+    {
+        if (state.surface_transport_port_surfaces.contains(object) &&
+            !port_has_send_rights_locked(state, object))
+            remove_port_object_locked(state, object);
     }
 
     std::optional<std::uint32_t> resolve_surface_transport_locked(
         const KernelSharedState& state, std::uint32_t process_id,
         std::uint32_t port_name)
     {
-        const auto object =
-            state.mach_namespaces.resolve(process_id, port_name);
+        const auto object = resolve_name_with_right(
+            state, process_id, port_name, xnu::ipc::Right::Send);
         if (!object)
             return std::nullopt;
         const auto surface =
@@ -424,10 +438,14 @@ namespace mach_support {
     {
         if (!state.task_resume_port_pids.empty())
             task_mig::Suspension::no_senders_locked(state, object);
+        if (state.mach_notifications.empty())
+            return false;
         const auto key = std::pair { object, mach_notify_no_senders };
         const auto request = state.mach_notifications.find(key);
+        if (request == state.mach_notifications.end())
+            return false;
         const auto port_object = state.mach_port_objects.lookup(object);
-        if (request == state.mach_notifications.end() || !port_object ||
+        if (!port_object ||
             request->second.notify_object == xnu::ipc::null_name ||
             port_has_send_rights_locked(state, object) ||
             port_object->make_send_count < request->second.sync) {
@@ -625,6 +643,7 @@ namespace mach_support {
         std::erase_if(state.audit_session_port_objects,
             [object](const auto& session) { return session.second == object; });
         static_cast<void>(state.mach_port_objects.erase(object));
+        kernel_iokit::display::discard_arm64_swap_waits_for_reply_locked(state, object);
         // Keep an in-flight count until every queued message carrying this
         // object is delivered or discarded.
         if (const auto inflight = state.mach_inflight_send_rights.find(object);
@@ -662,16 +681,18 @@ namespace mach_support {
             for (const auto held_port : held_ports)
                 release_kernel_send_right_locked(state, held_port);
         }
-        for (auto& [task_object, actions] : state.exception_port_actions) {
-            static_cast<void>(task_object);
-            for (auto& action : actions) {
+        if (state.exception_port_references.erase(object)) {
+            for (auto& [task_object, actions] : state.exception_port_actions) {
+                static_cast<void>(task_object);
+                for (auto& action : actions) {
+                    if (action.port_object == object)
+                        action.port_object = xnu::ipc::null_name;
+                }
+            }
+            for (auto& action : state.host_exception_actions) {
                 if (action.port_object == object)
                     action.port_object = xnu::ipc::null_name;
             }
-        }
-        for (auto& action : state.host_exception_actions) {
-            if (action.port_object == object)
-                action.port_object = xnu::ipc::null_name;
         }
         // Kernel-held special-port references cannot outlive their backing
         // port. In-flight message holds are tracked separately and are
@@ -680,7 +701,8 @@ namespace mach_support {
         state.mach_kernel_send_rights.erase(object);
         state.mach_semaphores.erase(object);
         state.mach_timer_deadlines.erase(object);
-        state.mach_timers.erase(object);
+        if (state.mach_timers.erase(object))
+            state.note_kernel_event_transition();
         cancel_clock_alarms_locked(state, object);
         state.mach_memory_entries.erase(object);
         state.mach_vouchers.erase(object);
@@ -691,13 +713,29 @@ namespace mach_support {
         // connection so a closed user client cannot keep scheduling VSync
         // callbacks indefinitely.
         kernel_iokit::display::close_connection_locked(state, object);
+        if (auto* owner = kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object))
+            kernel_iokit::graphics::close_arm64_device_locked(*owner, state, object);
+        if (const auto client = state.iokit_connections.find(object);
+            client != state.iokit_connections.end() && state.arm64_display &&
+            state.arm64_display->has_surface_client(client->second.owner_pid, object)) {
+            const auto pid = client->second.owner_pid;
+            const auto memory = state.arm64_task_address_spaces.find(pid);
+            state.arm64_display->close_surface_client(
+                memory == state.arm64_task_address_spaces.end() ? nullptr : memory->second,
+                pid, object);
+        }
         if (state.iokit_camera_accelerator_connections.contains(object))
             kernel_iokit::camera::close_connection_locked(state, object);
         state.iokit_connections.erase(object);
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);
         state.iokit_services.erase(object);
-        state.iokit_interest_notifications.erase(object);
+        if (auto registration =
+                state.iokit_interest_notifications.extract(object);
+            !registration.empty() && registration.mapped().holds_wake_port) {
+            release_kernel_send_right_locked(
+                state, registration.mapped().wake_port);
+        }
         if (state.mobile_framebuffer_service == object) {
             state.mobile_framebuffer_service = 0;
         }
@@ -752,6 +790,47 @@ namespace mach_support {
         remove_port_object_locked(state, object);
     }
 
+    void terminate_task_ipc_space_locked(KernelSharedState& state, std::uint32_t pid)
+    {
+        auto entries = state.mach_namespaces.entries(pid);
+        // Tear down names without receive rights first. Notification endpoints in
+        // this task therefore remain alive long enough to absorb cancellation and
+        // send-once notifications generated while the ipc_space is dismantled.
+        const auto receive_type =
+            xnu::ipc::type_mask(xnu::ipc::Right::Receive);
+        std::stable_sort(entries.begin(), entries.end(),
+            [receive_type](const auto& left, const auto& right) {
+                const auto left_receives = (left.entry.type & receive_type) != 0;
+                const auto right_receives = (right.entry.type & receive_type) != 0;
+                return !left_receives && right_receives;
+            });
+        for (const auto& entry : entries) {
+            static_cast<void>(destroy_port_name_locked(
+                state, pid, entry.name));
+        }
+        // In XNU a task/thread kernel port is terminated when its task dies. This
+        // converts foreign Send rights to DeadName before the PID indexes go away;
+        // simply erasing the indexes would leave apparently live capabilities in
+        // other ipc_spaces.
+        terminate_exited_task_ports_locked(
+            state, pid);
+        terminate_exited_semaphores_locked(
+            state, pid);
+        if (const auto registered =
+                state.mach_registered_ports.find(pid);
+            registered != state.mach_registered_ports.end()) {
+            for (const auto object : registered->second) {
+                if (object != xnu::ipc::null_name)
+                    release_kernel_send_right_locked(
+                        state, object);
+            }
+            state.mach_registered_ports.erase(registered);
+        }
+        state.mach_namespaces.destroy_task(pid);
+        cleanup_exited_process_metadata_locked(
+            state, pid);
+    }
+
     void terminate_exited_task_ports_locked(
         KernelSharedState& state, std::uint32_t pid)
     {
@@ -801,8 +880,10 @@ namespace mach_support {
             // semaphore_destroy on task teardown wakes every blocked thread
             // with KERN_TERMINATED, just as XNU's task-owned semaphore port
             // destruction.
-            for (const auto waiter : semaphore->second.waiters)
+            for (const auto waiter : semaphore->second.waiters) {
                 state.semaphore_terminations.insert(waiter);
+                state.note_task_wait_locked(waiter.first);
+            }
             semaphore->second.waiters.clear();
             terminate_receive_object_locked(state, object);
         }
@@ -945,6 +1026,31 @@ namespace mach_support {
         }
     }
 
+    bool tracks_iokit_last_sender_locked(const KernelSharedState& state,
+        std::uint32_t object)
+    {
+        if (state.iokit_iterators.contains(object) ||
+            (!state.iokit_interest_notifications.empty() &&
+                state.iokit_interest_notifications.contains(object)) ||
+            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object))
+            return true;
+        const auto connection = state.iokit_connections.find(object);
+        if (connection == state.iokit_connections.end())
+            return false;
+        // A graphics data owner also requires a live IOKit connection.
+        if (!state.iokit_graphics_connections.empty() &&
+            kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object))
+            return true;
+        if (state.arm64_display &&
+            state.arm64_display->has_surface_client(connection->second.owner_pid, object))
+            return true;
+        if (connection->second.type != iokit_abi::network_stack_service_type)
+            return false;
+        const auto service = state.iokit_services.find(connection->second.service_port);
+        return service != state.iokit_services.end() &&
+            service->second.user_client_kind == KernelSharedState::IOKitUserClientKind::NetworkStack;
+    }
+
     void release_unreferenced_iokit_object_locked(
         KernelSharedState& state, std::uint32_t object)
     {
@@ -977,6 +1083,7 @@ namespace mach_support {
             enqueue_port_deleted_notification_locked(
                 state, request->second.notify_object, name);
         }
+        state.unindex_notification(request->second.target_object, request->first);
         state.mach_dead_name_notifications.erase(request);
     }
 
@@ -1021,6 +1128,7 @@ namespace mach_support {
         if (right == xnu::ipc::Right::Send && !remains_in_flight) {
             static_cast<void>(
                 enqueue_no_senders_notification_locked(state, entry->object));
+            release_unreferenced_surface_transport_locked(state, entry->object);
         }
         return true;
     }
@@ -1060,12 +1168,13 @@ namespace mach_support {
 
         static_cast<void>(state.mach_namespaces.mark_object_dead(object));
         remove_port_object_locked(state, object);
-        for (auto request = state.mach_dead_name_notifications.begin();
-            request != state.mach_dead_name_notifications.end();) {
-            if (request->second.target_object != object) {
-                ++request;
+        const auto requests = state.notifications_by_target.extract(object);
+        if (!requests)
+            return;
+        for (const auto& key : requests.mapped()) {
+            const auto request = state.mach_dead_name_notifications.find(key);
+            if (request == state.mach_dead_name_notifications.end())
                 continue;
-            }
             const auto task = request->first.first;
             const auto name = request->first.second;
             // A delivered send-possible request keeps a slot but no notify
@@ -1076,7 +1185,7 @@ namespace mach_support {
                 enqueue_dead_name_notification_locked(
                     state, request->second.notify_object, name);
             }
-            request = state.mach_dead_name_notifications.erase(request);
+            state.mach_dead_name_notifications.erase(request);
         }
     }
 
@@ -1096,9 +1205,12 @@ namespace mach_support {
             state.mach_inflight_send_rights.erase(inflight);
         static_cast<void>(
             enqueue_no_senders_notification_locked(state, object));
+        if (tracks_iokit_last_sender_locked(state, object))
+            release_unreferenced_iokit_object_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
         release_unreferenced_memory_entry_locked(state, object);
+        release_unreferenced_surface_transport_locked(state, object);
     }
 
     void retain_kernel_send_right_locked(
@@ -1127,6 +1239,7 @@ namespace mach_support {
             enqueue_no_senders_notification_locked(state, object));
         release_unreferenced_memory_entry_locked(state, object);
         release_unreferenced_iokit_object_locked(state, object);
+        release_unreferenced_surface_transport_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
     }
@@ -1199,6 +1312,9 @@ namespace mach_support {
         if (has(xnu::ipc::Right::Send)) {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
+            release_unreferenced_surface_transport_locked(state, entry->object);
+            if (tracks_iokit_last_sender_locked(state, entry->object))
+                release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return true;
     }
@@ -1287,6 +1403,9 @@ namespace mach_support {
                 enqueue_no_senders_notification_locked(state, entry->object));
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
+            release_unreferenced_surface_transport_locked(state, entry->object);
+            if (tracks_iokit_last_sender_locked(state, entry->object))
+                release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return kern_success;
     }

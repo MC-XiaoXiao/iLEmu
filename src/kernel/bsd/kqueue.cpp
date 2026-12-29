@@ -16,7 +16,65 @@ namespace {
     constexpr std::uint32_t kevent_flag_workqueue = 0x20U;
 }
 
-void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
+bool CompatibilityKernel::try_lane_kevent(Cpu& cpu)
+{
+    using namespace darwin::kqueue;
+    const auto& r = cpu.registers();
+    const auto queue = kqueues_.find(r[0]);
+    if (r[6] || r[2] > 64 || r[4] > 4096 || r[13] > UINT32_MAX - 31U ||
+        r[0] == workqueue_descriptor || queue == kqueues_.end())
+        return false;
+    const auto flags = memory_.read_resident_u32(r[13] + 28U);
+    if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)) || !(*flags & 3U))
+        return false;
+    constexpr KeventWireFormat wire { WireFormat::QualityOfService };
+    // Serial receipt copyout may overwrite a later change before it is read.
+    if (r[2] && r[4] && r[1] < std::uint64_t { r[3] } + r[4] * wire.size() &&
+        r[3] < std::uint64_t { r[1] } + r[2] * wire.size())
+        return false;
+    const auto valid = [&](auto address, auto count, MemoryPermission permission) {
+        const auto bytes = count * wire.size();
+        return !bytes || (address && memory_.private_anonymous_range(address, bytes) &&
+            memory_.accessible(address, bytes, permission));
+    };
+    if (!valid(r[1], r[2], MemoryPermission::Read) || !valid(r[3], r[4], MemoryPermission::Write))
+        return false;
+    // Readiness can recursively poll a nested queue, call a device provider,
+    // or perform a full Mach receive into a separate, unvalidated buffer.
+    const bool collecting = r[4] && !(*flags & 2U);
+    const auto safe = [&](const auto& event) {
+        switch (event.filter) {
+        case filter_mach_port:
+            return !collecting || !(event.filter_flags & darwin::mach_message::option_receive);
+        case filter_read: case filter_write: {
+            const auto fd = static_cast<std::uint32_t>(event.ident);
+            return !collecting || (event.ident <= UINT32_MAX && !kqueues_.contains(fd) &&
+                !host_sockets_.contains(fd) && (!virtual_descriptors_.contains(fd) ||
+                    socket_pair_endpoints_.contains(fd) || virtual_udp_sockets_.contains(fd)));
+        }
+        case filter_timer: case filter_user: case filter_process: case filter_vnode: case filter_signal:
+            return true;
+        default:
+            return false;
+        }
+    };
+    if (collecting && !std::ranges::all_of(queue->second, safe))
+        return false;
+    // Validate the entire disjoint changelist before committing any changes.
+    std::vector<KeventValue> changes;
+    changes.reserve(r[2]);
+    for (std::uint32_t i = 0; i < r[2]; ++i) {
+        const auto change = wire.read(memory_, r[1] + i * wire.size());
+        if (!change || !safe(*change))
+            return false;
+        changes.push_back(*change);
+    }
+    dispatch_bsd_kqueue(cpu, 374, *flags, changes);
+    return true;
+}
+
+void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
+    std::optional<std::uint32_t> lane_flags, std::span<const KeventValue> changes)
 {
     auto& registers = cpu.registers();
     switch (number) {
@@ -46,7 +104,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
         if (qos) {
             // ARM32 syscall wrappers marshal seven words into r0-r6.
             // XNU reads argument eight at saved SP + seven natural words.
-            const auto flags = registers[13] <= UINT32_MAX - 28U
+            const auto flags = lane_flags ? lane_flags : registers[13] <= UINT32_MAX - 28U
                                    ? memory_.read32(registers[13] + 28U)
                                    : std::nullopt;
             if (!flags ||
@@ -114,7 +172,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
             return true;
         };
         for (std::uint32_t index = 0; index < registers[2]; ++index) {
-            const auto value =
+            const auto value = lane_flags ? std::optional { changes[index] } :
                 wire.read(memory_, registers[1] + index * wire.size());
             if (!value) {
                 bsd_error(cpu, bsd_support::bad_address);

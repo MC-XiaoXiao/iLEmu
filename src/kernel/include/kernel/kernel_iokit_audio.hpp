@@ -16,6 +16,7 @@
 namespace ilemu {
 
 class AddressSpace;
+struct AudioInputRoute;
 class Output;
 struct KernelSharedState;
 struct ProcessContext;
@@ -37,6 +38,10 @@ namespace kernel_iokit::audio {
         std::uint32_t inband_output_capacity);
 
     [[nodiscard]] bool matches_service(std::span<const std::byte> matching);
+
+    [[nodiscard]] AudioInputRoute input_route(
+        KernelSharedState& state, const ProcessContext& process,
+        std::uint32_t input_channels, bool queued);
 
     // The caller holds KernelSharedState::mach_mutex. IOAudio2 publishes one
     // service per physical endpoint, so matching returns the complete catalog.

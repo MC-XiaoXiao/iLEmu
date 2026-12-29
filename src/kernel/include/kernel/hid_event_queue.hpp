@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "foundation/system_button_input.hpp"
 #include "foundation/touch_input.hpp"
 
 #include <algorithm>
@@ -551,5 +552,27 @@ private:
     std::atomic_uint64_t delivery_generation_ { 0 };
     std::atomic_bool events_pending_ { false };
 };
+
+[[nodiscard]] constexpr HidEventQueue::KeyboardInput hid_button_input(
+    const SystemButtonInput& input)
+{
+    // USB HID Consumer page applies to the built-in panel buttons.
+    std::uint32_t usage = 0;
+    switch (input.button) {
+    case SystemButton::Home:
+        usage = 0x40U;
+        break;
+    case SystemButton::Lock:
+        usage = 0x30U;
+        break;
+    case SystemButton::VolumeUp:
+        usage = 0xe9U;
+        break;
+    case SystemButton::VolumeDown:
+        usage = 0xeaU;
+        break;
+    }
+    return { 0x0cU, usage, input.phase == SystemButtonPhase::Down };
+}
 
 } // namespace ilemu

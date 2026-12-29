@@ -41,6 +41,14 @@ void CompatibilityKernel::bsd_socket_write_error(
     bsd_error(cpu, error);
     if (error != darwin::error::broken_pipe)
         return;
+    if (const auto descriptor = virtual_descriptors_.find(fd);
+        descriptor != virtual_descriptors_.end() &&
+        descriptor->second == "pipe-write") {
+        const auto flags = file_status_flags_.find(fd);
+        if (flags == file_status_flags_.end() || !flags->second.no_sigpipe())
+            static_cast<void>(deliver_signal(darwin::signal::broken_pipe));
+        return;
+    }
     const auto options = socket_options_.find(fd);
     signal_socket_write_error(error,
         options != socket_options_.end() ? options->second.get() : nullptr);

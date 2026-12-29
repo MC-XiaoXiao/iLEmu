@@ -13,8 +13,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -69,7 +73,12 @@ struct NamedEntry {
 // object identifier. Callers serialize access with
 // KernelSharedState::mach_mutex.
 class MachNamespaceTable {
+    struct Space;
+
 public:
+    MachNamespaceTable() = default;
+    MachNamespaceTable(const MachNamespaceTable&) = delete;
+    MachNamespaceTable& operator=(const MachNamespaceTable&) = delete;
     void create_task(TaskId task);
     void destroy_task(TaskId task);
 
@@ -85,6 +94,8 @@ public:
     [[nodiscard]] std::optional<MachName> copyout_at_name(TaskId task,
         MachObject object, MachTypeMask type, MachName preferred_name);
 
+    // Borrow only under mach_mutex. Mutating the space can rehash its
+    // entries, and destroying the task invalidates the entire view.
     [[nodiscard]] const NameEntry* lookup_ptr(
         TaskId task, MachName name) const noexcept;
     struct TaskLookup {
@@ -92,18 +103,20 @@ public:
         {
             return space_ != nullptr;
         }
+        [[nodiscard]] std::uint64_t generation() const noexcept;
         [[nodiscard]] const NameEntry* lookup_ptr(MachName name) const noexcept;
         [[nodiscard]] std::optional<MachName> name_for(MachObject object) const;
 
     private:
         friend class MachNamespaceTable;
-        const void* space_ { nullptr };
+        const Space* space_ { nullptr };
     };
     [[nodiscard]] TaskLookup task_lookup(TaskId task) const noexcept;
     [[nodiscard]] std::optional<NameEntry> lookup(
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
         TaskId task, MachName name) const;
+    [[nodiscard]] std::optional<MachName> receive_name_for(TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
         TaskId task, MachObject object) const;
     [[nodiscard]] std::optional<MachName> name_for(
@@ -113,6 +126,11 @@ public:
     [[nodiscard]] bool owns_right(
         TaskId task, MachObject object, Right right) const;
     [[nodiscard]] std::vector<NamedEntry> entries(TaskId task) const;
+    [[nodiscard]] std::uint64_t generation(TaskId task) const
+    {
+        const auto* space = find_space(task);
+        return space ? space->generation : 0;
+    }
     [[nodiscard]] bool contains_task(TaskId task) const;
     [[nodiscard]] bool contains(TaskId task, MachName name) const;
     [[nodiscard]] bool has_send_rights(MachObject object) const
@@ -133,8 +151,21 @@ public:
     bool deallocate(TaskId task, MachName name);
 
 private:
+    // Store a singleton inline. Only aliases need a contiguous sorted array.
+    struct Ids {
+        std::uint32_t first {};
+        std::unique_ptr<std::vector<std::uint32_t>> many;
+        std::span<const std::uint32_t> values() const
+        {
+            if (many)
+                return *many;
+            return { &first, 1 };
+        }
+        void insert(std::uint32_t id);
+        bool remove(std::uint32_t id);
+    };
     struct ObjectNames {
-        std::vector<MachName> names;
+        Ids names;
         MachTypeMask rights { };
     };
 
@@ -175,13 +206,13 @@ private:
         }
         [[nodiscard]] NameEntry& at(MachName name)
         {
-            auto* ptr = find(name);
-            return *ptr;
+            return const_cast<NameEntry&>(std::as_const(*this).at(name));
         }
         [[nodiscard]] const NameEntry& at(MachName name) const
         {
-            const auto* ptr = find(name);
-            return *ptr;
+            if (const auto* ptr = find(name))
+                return *ptr;
+            throw std::out_of_range("Mach name not found");
         }
         void emplace(MachName name, NameEntry entry)
         {
@@ -244,8 +275,10 @@ private:
     private:
         void rehash(std::size_t new_capacity)
         {
-            std::vector<Slot> old = std::move(slots_);
-            slots_.assign(new_capacity, Slot { });
+            // Allocate before exchanging storage so a failed allocation
+            // leaves all primary entries and reverse indexes intact.
+            std::vector<Slot> old(new_capacity);
+            slots_.swap(old);
             unsigned bits = 0;
             for (std::size_t n = new_capacity; n > 1U; n >>= 1U)
                 ++bits;
@@ -273,6 +306,22 @@ private:
     };
 
     struct Space {
+        TaskId task { };
+        std::uint64_t generation { 1 };
+        // The public generation tracks topology only. Cached values also
+        // depend on reference counts, including coalesced send rights.
+        std::uint64_t value_generation { 1 };
+        void note_topology_change()
+        {
+            ++generation;
+            ++value_generation;
+        }
+        struct LookupCacheSlot {
+            std::uint64_t generation {};
+            MachName name {};
+            NameEntry entry {};
+        };
+        mutable std::array<LookupCacheSlot, 64> lookup_cache {};
         MachName next_name { first_dynamic_name };
         EntryTable entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -283,21 +332,29 @@ private:
         std::unordered_map<MachObject, ObjectNames> names_by_object;
     };
 
-    static constexpr std::size_t fast_task_limit = 1024U;
-    [[nodiscard]] Space& ensure_space(TaskId task);
-    [[nodiscard]] Space* find_space(TaskId task) noexcept;
-    [[nodiscard]] const Space* find_space(TaskId task) const noexcept;
-
-    void index_name(Space& space, MachObject object, MachName name);
+    void index_name(Space& space, MachName name, const NameEntry& entry);
     void unindex_name(Space& space, MachObject object, MachName name);
     void refresh_indexed_rights(Space& space, MachObject object);
-    [[nodiscard]] static const std::vector<MachName>* indexed_names(
+    [[nodiscard]] static std::span<const MachName> indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
-    void add_indexed_rights(ObjectNames& indexed, MachObject object, MachTypeMask type);
+    void add_indexed_rights(TaskId task, ObjectNames& indexed, MachObject object, MachTypeMask type);
     void remove_send_space(MachObject object);
-    std::array<Space*, fast_task_limit> fast_spaces_ { };
+    // Serialized by mach_mutex. Rehash preserves element addresses. Entry values
+    // are cached inside their owning space with the full task-local name.
+    struct SpaceHint {
+        TaskId task {};
+        const Space* space {};
+    };
+    mutable std::array<SpaceHint, 256> hints_ {};
+    Space& ensure_space(TaskId task);
+    const Space* find_space(TaskId task) const;
+    void unindex_task(MachObject object, TaskId task);
     std::unordered_map<TaskId, Space> spaces_;
+    std::vector<Space*> fast_spaces_;
+    std::unordered_map<MachObject, Ids> object_tasks_;
+    void remove_sender(TaskId task, MachObject object);
+    std::unordered_map<MachObject, std::unordered_set<TaskId>> send_or_send_once_spaces_;
     // Count spaces with at least one send alias, independent of urefs.
     std::unordered_map<MachObject, std::size_t> send_spaces_;
 };

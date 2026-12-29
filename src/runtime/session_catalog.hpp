@@ -27,6 +27,11 @@ class Output;
 
 namespace ilemu::runtime_detail {
 
+constexpr bool use_session_catalog(bool native_a32, bool explicit_catalog)
+{
+    return !native_a32 || explicit_catalog;
+}
+
 // Owns the session's stable catalog object. Loaders can register mappings in
 // it; a completed refresh replaces its contents only at the runtime poll point.
 class SessionCatalog {

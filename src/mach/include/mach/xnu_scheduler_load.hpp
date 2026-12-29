@@ -39,6 +39,11 @@ public:
     void enter(Bucket bucket) { ++counts_[static_cast<std::size_t>(bucket)]; }
     void leave(Bucket bucket) { --counts_[static_cast<std::size_t>(bucket)]; }
 
+    [[nodiscard]] std::size_t runnable_threads() const
+    {
+        return counts_[0] + counts_[1] + counts_[2] + counts_[3];
+    }
+
     [[nodiscard]] std::optional<std::uint32_t> priority_shift(
         Bucket bucket, std::size_t processors, std::uint32_t fixed_shift) const
     {

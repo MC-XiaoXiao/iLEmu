@@ -8,6 +8,7 @@
 #include "foundation/virtual_clock.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <utility>
 
@@ -79,12 +80,29 @@ std::optional<execution::ClockOrigin> VirtualClock::wall_time_origin() const
     return origin;
 }
 
+std::uint64_t VirtualClock::sample_host_ns() const noexcept
+{
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (ns <= 0)
+        return 0;
+    const auto sample = static_cast<std::uint64_t>(ns);
+    auto previous = last_verified_host_ns();
+    while (previous < sample && !last_verified_host_ns_.compare_exchange_weak(
+        previous, sample, std::memory_order_relaxed)) { }
+    return sample;
+}
+
 std::uint64_t VirtualClock::now() const
 {
-    auto current = now_.load(std::memory_order_relaxed);
     if (!counter_source_)
-        return current;
-    const auto sampled = counter_source_();
+        return now_.load(std::memory_order_relaxed);
+    return observe_counter(counter_source_());
+}
+
+std::uint64_t VirtualClock::observe_counter(std::uint64_t sampled) const
+{
+    auto current = now_.load(std::memory_order_relaxed);
     while (current < sampled &&
            !now_.compare_exchange_weak(current, sampled, std::memory_order_relaxed)) { }
     return std::max(current, sampled);

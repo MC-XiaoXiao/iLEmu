@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "foundation/android_thread_affinity.hpp"
+#include "graphics/frame_work_counters.hpp"
 #include "gles_camera_scanout.hpp"
+#include "graphics/program_target_cache.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -11,7 +14,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -19,7 +24,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
 #include <pthread.h>
 #endif
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -33,27 +38,34 @@ struct GlesWorkResult::Credits {
     std::mutex mutex;
     std::size_t count { }, bytes { }, results { }, result_bytes { };
     std::size_t preparations { }, preparation_bytes { };
-    bool result_capacity_blocked { }, preparation_capacity_blocked { };
+    bool deferred_readback { }, deferred_discard { };
+    bool command_capacity_blocked {}, result_capacity_blocked { }, preparation_capacity_blocked { };
 };
 
 namespace {
     using Credits = GlesWorkResult::Credits;
-    constexpr std::size_t command_limit = 64;
+    constexpr std::size_t command_limit = 256;
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
     std::atomic_uint64_t completion_generation { 1 };
+    thread_local bool on_program_executor {};
     thread_local std::uint64_t executing_work_sequence { };
     thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
-    std::size_t host_activity_waiters { };
+    std::atomic_size_t host_activity_waiters { };
     std::function<void()> completion_wake;
-    void notify_completion()
+    std::atomic_bool completion_wake_registered {};
+    void notify_completion(bool force = true)
     {
-        // Serialize the generation transition with idle wait's predicate and
-        // atomic unlock-and-wait. No queue or backend lock is held here.
+        // In the SC order either the waiter observes our generation, or we
+        // see its registration and serialize with its unlock-and-wait.
+        ++completion_generation;
+        // ARM64 also arms an external display, control or file wait. It
+        // checks the generation after registration just like a local waiter.
+        if (!force && !host_activity_waiters.load() && !completion_wake_registered.load())
+            return;
         std::lock_guard lock { wake_mutex };
-        completion_generation.fetch_add(1, std::memory_order_release);
         if (host_activity_waiters)
             host_activity.notify_all();
         // Only host wake primitives are allowed here, never kernel callbacks.
@@ -91,9 +103,37 @@ namespace {
 
     struct Backend {
         std::atomic_bool retiring { false };
+        std::atomic_uint64_t last_failure {};
         std::unique_ptr<GlesProgramRenderer> renderer;
+        GlesDeferredCpuRenderer* deferred_cpu { };
+        bool feedback {}, multiple_feedback {};
+        // FIFO-only. A pre-mutation rejection leaves the native attachment
+        // at the predecessor of the rejected chain.
+        struct Rejection {
+            GlesRenderTargetKey target;
+            std::uint64_t admitted, predecessor;
+            bool bootstrap;
+        };
+        std::optional<Rejection> rejection;
+        // The serial core can queue a clear chain before reaping any receipt.
+        // Only a completed native predecessor authorizes dependent plane writes.
+        std::uint64_t native_sequence {};
+        // An ordinary retry has no native lease. Keep its complete image
+        // under the same FIFO sequence until publication or replacement.
+        struct CpuImage {
+            GlesRenderTargetKey target;
+            std::uint64_t sequence;
+            DisplayFrame frame;
+        };
+        std::optional<CpuImage> fallback;
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
+        ProgramSampleCache samples;
+        struct Resident {
+            std::shared_ptr<GlesProgramTarget> shared_target;
+            bool inverted_vertical { }, failed { };
+        };
+        std::map<GlesRenderTargetKey, Resident> resident_targets;
     };
 
     struct CommandScheduling {
@@ -109,6 +149,7 @@ namespace {
                                   public std::enable_shared_from_this<ProgramExecutor> {
     public:
         using Scheduling = CommandScheduling;
+        enum class Emergency { None, DeferredReadback, DeferredDiscard, Flush };
         explicit ProgramExecutor(bool spin)
             : credits_ { std::make_shared<Credits>() }
             , spin_ { spin && std::thread::hardware_concurrency() >= 4 }
@@ -165,17 +206,44 @@ namespace {
             std::shared_ptr<HostSurface> write_target = { },
             Scheduling scheduling = { },
             std::shared_ptr<const GlesWorkCompletion> predecessor = { },
-            bool* defer_wake = nullptr)
+            bool* defer_wake = nullptr, Emergency emergency = Emergency::None,
+            Backend* error_owner = nullptr)
         {
-            if (bytes > payload_limit || command_bytes > payload_limit)
+            const bool flush = emergency == Emergency::Flush;
+            const bool deferred_readback = emergency == Emergency::DeferredReadback;
+            const bool deferred_discard = emergency == Emergency::DeferredDiscard;
+            if ((emergency != Emergency::None && (command_bytes || write_target || scheduling.domain)) ||
+                ((deferred_discard || flush) && bytes) || bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
             auto result = std::make_shared<GlesWorkResult>();
+            std::function<void()> release_readback;
+            if (deferred_readback) {
+                release_readback = [credits = credits_] {
+                    {
+                        std::lock_guard lock { credits->mutex };
+                        credits->deferred_readback = false;
+                    }
+                    notify_completion();
+                };
+            }
             Command command { 0, command_bytes,
-                { result, bytes, write_target, predecessor, std::move(execute) },
+                { result, bytes, write_target, predecessor, std::move(execute), error_owner,
+                    deferred_discard ? credits_.get() : nullptr },
                 std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
-            if (!capacity_locked(bytes, command_bytes))
+            if (stopping_)
                 return { };
+            if (deferred_readback) {
+                // The ARM64 deferred batch registry owns this single FIFO
+                // barrier. It remains available when normal credits are full.
+                if (credits_->deferred_readback)
+                    throw std::logic_error { "overlapping deferred GLES readbacks" };
+            } else if (deferred_discard) {
+                if (credits_->deferred_discard)
+                    throw std::logic_error { "overlapping deferred GLES discards" };
+            } else if (!flush && !capacity_locked(bytes, command_bytes)) {
+                return { };
+            }
             if (next_sequence_ == 0)
                 throw std::overflow_error { "GLES sequence space exhausted" };
             const auto sequence = next_sequence_;
@@ -197,9 +265,16 @@ namespace {
             ++next_sequence_;
             ++credits_->count;
             credits_->bytes += command_bytes;
-            ++credits_->results;
-            credits_->result_bytes += bytes;
-            result->arm_credit(credits_, bytes);
+            if (deferred_readback) {
+                credits_->deferred_readback = true;
+                result->release_credit = std::move(release_readback);
+            } else if (deferred_discard) {
+                credits_->deferred_discard = true;
+            } else if (!flush) {
+                ++credits_->results;
+                credits_->result_bytes += bytes;
+                result->arm_credit(credits_, bytes);
+            }
             if (spin_) {
                 const auto now = std::chrono::steady_clock::now();
                 burst_ = commands_.size() > 1 || (last_arrival_ &&
@@ -354,7 +429,10 @@ namespace {
                 bytes <= payload_limit - credits_->result_bytes &&
                 command_bytes <= payload_limit - credits_->bytes)
                 return true;
-            credits_->result_capacity_blocked = true;
+            if (credits_->count >= command_limit || command_bytes > payload_limit - credits_->bytes)
+                credits_->command_capacity_blocked = true;
+            if (credits_->results >= command_limit || bytes > payload_limit - credits_->result_bytes)
+                credits_->result_capacity_blocked = true;
             return false;
         }
         bool preparation_capacity_locked(std::size_t bytes)
@@ -381,8 +459,18 @@ namespace {
             };
             if (changed())
                 return;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds { 120 };
-#if defined(__aarch64__)
+            // On Android the render worker shares fast cores with the
+            // native guest helpers. Bridge adjacent draws, then park so
+            // the producer can finish preparing the next batch.
+#if defined(__ANDROID__)
+            constexpr auto window = std::chrono::microseconds { 35 };
+#else
+            constexpr auto window = std::chrono::microseconds { 120 };
+#endif
+            const auto deadline = std::chrono::steady_clock::now() + window;
+#if defined(__ANDROID__)
+            constexpr unsigned stride = 2048;
+#elif defined(__aarch64__)
             constexpr unsigned stride = 512;
 #else
             constexpr unsigned stride = 64;
@@ -419,6 +507,9 @@ namespace {
             std::shared_ptr<HostSurface> write_target;
             std::shared_ptr<const GlesWorkCompletion> predecessor;
             std::function<bool(DisplayFrame&)> execute;
+            Backend* error_owner {}; // Retained by the draw/clear closure.
+
+            Credits* discard_credit { };
 
             void run()
             {
@@ -433,7 +524,19 @@ namespace {
                     std::vector<std::uint32_t>().swap(result->frame.pixels);
                     success = false;
                 }
-                result->publish(success);
+                // Publish the hint before Ready. A concurrent early query may
+                // find the head pending, but cannot consume the hint until
+                // reap() advances past this sequence.
+                if (!success && error_owner)
+                    error_owner->last_failure.store(result->sequence(), std::memory_order_release);
+                // A waiter may immediately enqueue the next discard.
+                if (discard_credit) {
+                    std::lock_guard lock { discard_credit->mutex };
+                    discard_credit->deferred_discard = false;
+                }
+                // Snapshot before the next FIFO command can overwrite it.
+                result->publish(success, success && result->frame.host_surface
+                    ? result->frame.host_surface->pixel_generation() : 0);
             }
         };
 
@@ -448,10 +551,12 @@ namespace {
         {
 #if defined(__ANDROID__) || defined(__linux__)
             pthread_setname_np(pthread_self(), "ilemu-gles");
+            ilemu::prefer_android_fast_cores();
 #endif
             // Driver/display initialization can take several display periods.
             // Do it with the first host graphics work, before a Guest shader
             // call has to wait for it. Reuse the same factory and worker.
+            on_program_executor = true;
             startup_renderer_ = create_gles_program_renderer(nullptr);
             for (;;) {
                 Command command;
@@ -516,10 +621,14 @@ namespace {
 
         bool execute_command(Command& command, bool assisted)
         {
-            bool retiring;
+            bool retiring, command_blocked, result_blocked;
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
-            command.work.run();
+            ++frame_work.commands;
+            {
+                FrameWorkTimer timer { frame_work.worker_ns };
+                command.work.run();
+            }
             executing_work_sequence = 0;
             command.work = { };
             command.scheduling.domain.reset();
@@ -534,6 +643,8 @@ namespace {
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                                                         : commands_.front().sequence - 1U;
                 retiring = owners_retiring_ != 0;
+                command_blocked = std::exchange(credits_->command_capacity_blocked, false);
+                result_blocked = credits_->result_capacity_blocked;
                 --credits_->count;
                 credits_->bytes -= command.bytes;
                 if (assisted) {
@@ -544,7 +655,7 @@ namespace {
             for (const auto& weak : command.wakes)
                 if (const auto wake = weak.lock())
                     wake->notify();
-            notify_completion();
+            notify_completion(command_blocked || result_blocked || !command.wakes.empty());
             return retiring;
         }
 
@@ -640,13 +751,14 @@ namespace {
     template <typename Value, typename Execute>
     std::shared_ptr<GlesValueResult<Value>> submit_value(
         const std::shared_ptr<ProgramExecutor>& executor, std::size_t bytes,
-        Execute execute, ProgramExecutor::Scheduling scheduling = { })
+        Execute execute, ProgramExecutor::Scheduling scheduling = { },
+        std::size_t command_bytes = 0)
     {
         auto result = std::make_shared<GlesValueResult<Value>>();
         result->completion = executor->submit_host(
             bytes, [result, execute = std::move(execute)](
                        DisplayFrame&) { return execute(result->value); },
-            0U, { }, std::move(scheduling));
+            command_bytes, { }, std::move(scheduling));
         return result->completion ? result : nullptr;
     }
 
@@ -683,28 +795,89 @@ namespace {
         return true;
     }
 
+    constexpr std::size_t uniform_cache_limit = 64 * 1024;
+    struct UniformSnapshot {
+        std::uint32_t name {};
+        std::size_t bytes {};
+        std::shared_ptr<const GlesProgramState::Program> program;
+
+        bool matches(const GlesProgramDraw& draw) const
+        {
+            return program && name == draw.program && draw.state &&
+                program->uniforms.same_snapshot(draw.state->uniforms);
+        }
+    };
+
     struct DrawPacket {
         std::shared_ptr<PayloadCredit> credit;
         DisplayFrame frame;
+        std::shared_ptr<const DisplayFrame> retained_frame;
+        bool owned_cpu_input { };
+        std::uint64_t previous_sequence { };
+        std::optional<HostRectangle> readback_region;
         std::shared_ptr<HostSurface> frame_input;
         std::shared_ptr<HostSurfacePresentationLease> frame_lease;
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
         std::shared_ptr<const CameraScanout> camera;
-        std::shared_ptr<const GlesProgramState::Program> program_snapshot;
+        std::shared_ptr<const GlesProgramState::Program> frozen_uniforms;
         GlesRasterState raster;
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
         std::shared_ptr<GlesProgramTarget> shared_target;
+        GlesRenderer::ProgramTargetLoad load { GlesRenderer::ProgramTargetLoad::Preserve };
         std::uint32_t mode;
+
+        // Only accepted private producers can supply a late generation.
+        // Reject before mutating an attachment, including on CPU fallback.
+        bool resolve_samples()
+        {
+            for (auto& sample : draw.resident_samples) {
+                if (sample.producer)
+                    sample.generation = sample.producer->surface_generation();
+                if (!sample.generation || !sample.surface ||
+                    !sample.surface->work_succeeded(gles_executing_work_sequence()) ||
+                    sample.surface->pixel_generation() != sample.generation)
+                    return false;
+            }
+            return true;
+        }
+
+        const DisplayFrame& input_frame() const
+        {
+            return retained_frame ? *retained_frame : frame;
+        }
     };
+
+    // Keep uncached draws in one allocation. Clear packets and cached
+    // programs do not need to construct a second, empty program object.
+    struct DrawWithProgram final : DrawPacket {
+        GlesProgramState::Program program;
+    };
+
+    std::shared_ptr<GlesProgramTarget> capture_shared_program_target(
+        GlesProgramRenderer& program_renderer, GlesRenderer& fixed_renderer,
+        const std::shared_ptr<HostSurface>& surface, bool inverted,
+        bool reuse_private_target, GlesRenderer::ProgramTargetLoad load)
+    {
+        if (reuse_private_target) {
+            auto* reusable = dynamic_cast<GlesPrivateTargetReuse*>(&program_renderer);
+            if (reusable) {
+                auto reused = reusable->reusable_private_target(fixed_renderer, *surface, inverted);
+                if (reused)
+                    return reused;
+            }
+        }
+        return fixed_renderer.capture_program_target(surface, inverted, load);
+    }
 
     // Logical payload bytes, including container entries. Check before any
     // snapshot allocation. One producer preparation packet can coexist with
     // the bounded queued/running set; neither can grow without a fixed limit.
     std::size_t payload_bytes(const DisplayFrame& frame,
         const GlesProgramDraw& draw, const GlesRasterState& raster,
-        bool read_target)
+        bool read_target, GlesProgramWorker::TargetCapture capture, const UniformSnapshot* cached,
+        std::size_t& uniform_bytes)
     {
         std::size_t bytes = sizeof(DrawPacket);
         const auto add = [&](std::size_t size, std::size_t count = 1) {
@@ -721,12 +894,21 @@ namespace {
                 throw std::length_error {
                     "GLES target readback exceeds 64 MiB"
                 };
-            add(sizeof(std::uint32_t), std::max(frame.pixels.size(),
-                                           static_cast<std::size_t>(pixels)));
-            add(sizeof(std::uint32_t), static_cast<std::size_t>(pixels));
+            // Private FIFO targets retain zero output pixels on CPU (result_bytes=0)
+            // and execute serially on the worker, so only charge actual input pixels.
+            if (capture == GlesProgramWorker::TargetCapture::PrivateFifo) {
+                add(sizeof(std::uint32_t), frame.pixels.size());
+            } else {
+                add(sizeof(std::uint32_t), std::max(frame.pixels.size(),
+                                               static_cast<std::size_t>(pixels)));
+                add(sizeof(std::uint32_t), static_cast<std::size_t>(pixels));
+            }
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
+        add(sizeof(GlesProgramDraw::FeedbackSample), draw.feedback_samples.size());
+        add(sizeof(GlesProgramDraw::DeferredSample), draw.deferred_samples.size());
+        add(sizeof(GlesProgramDraw::ResidentSample), draw.resident_samples.size());
         for (const auto& output : draw.color_outputs) {
             add(sizeof(output) + sizeof(DisplayFrame));
             add(sizeof(std::uint32_t),
@@ -736,38 +918,66 @@ namespace {
         add(sizeof(std::uint32_t), draw.indices_u32.size());
         for (const auto& attribute : draw.attributes) {
             add(sizeof(attribute));
-            add(1, attribute.buffer.empty() ? attribute.client.size()
-                                            : attribute.buffer.size());
+            const auto size = attribute.buffer.empty() ? attribute.byte_count : attribute.buffer.size();
+            add(1, size);
+            add(1, (4U - (size & 3U)) & 3U);
         }
         for (const auto& buffer : draw.uniform_buffers) {
             add(sizeof(buffer));
             add(1, buffer.data.size());
             add(1, buffer.block.size());
         }
-        for (const auto& [location, uniform] : draw.state->uniforms) {
-            static_cast<void>(location);
-            add(sizeof(uniform) + 4 * sizeof(void*));
-            add(1, uniform.name.size());
-            add(sizeof(float), uniform.values.size());
-            add(sizeof(std::int32_t), uniform.integers.size());
-            add(sizeof(std::uint32_t), uniform.unsigned_values.size());
+        if (cached && cached->matches(draw)) {
+            uniform_bytes = cached->bytes;
+            add(1, uniform_bytes);
+        } else if (draw.state && !draw.state->uniforms.empty()) {
+            const auto before = bytes;
+            add(sizeof(GlesProgramState::Program) + 2 * sizeof(void*));
+            for (const auto& [location, uniform] : draw.state->uniforms) {
+                static_cast<void>(location);
+                add(sizeof(uniform) + 4 * sizeof(void*));
+                add(1, uniform.name.size());
+                add(sizeof(float), uniform.values.size());
+                add(sizeof(std::int32_t), uniform.integers.size());
+                add(sizeof(std::uint32_t), uniform.unsigned_values.size());
+            }
+            uniform_bytes = bytes - before;
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
-                       *raster.resources, draw.textures, payload_limit));
+                       *raster.resources, draw.textures, payload_limit, &draw));
         return bytes;
     }
 
     std::shared_ptr<DrawPacket> snapshot(const DisplayFrame& frame,
-        GlesRenderTargetKey target, const GlesProgramDraw& draw,
+        GlesRenderTargetKey target, GlesProgramDraw draw,
         std::uint32_t mode, const GlesRasterState& raster,
         std::shared_ptr<PayloadCredit> credit, const SurfaceStore& surfaces,
-        bool native_display_input,
-        std::uint32_t& cached_program,
-        std::uint64_t& cached_generation,
-        std::shared_ptr<const GlesProgramState::Program>& cached_snapshot)
+        bool native_display_input, bool copy_pixels,
+        UniformSnapshot* cached, std::size_t uniform_bytes)
     {
-        auto packet = std::make_shared<DrawPacket>();
+        // Preparation has consumed attributes/link metadata. Execution uses
+        // only uniform values; never copy declarations or guest object stores.
+        static const GlesProgramState::Program empty;
+        const auto* uniforms = &empty;
+        std::shared_ptr<DrawPacket> packet;
+        if (!uniform_bytes) {
+            packet = std::make_shared<DrawPacket>();
+        } else if (cached && uniform_bytes <= uniform_cache_limit) {
+            packet = std::make_shared<DrawPacket>();
+            if (!cached->matches(draw)) {
+                auto frozen = std::make_shared<GlesProgramState::Program>();
+                frozen->uniforms = draw.state->uniforms;
+                *cached = { draw.program, uniform_bytes, std::move(frozen) };
+            }
+            packet->frozen_uniforms = cached->program;
+            uniforms = packet->frozen_uniforms.get();
+        } else {
+            auto owned = std::make_shared<DrawWithProgram>();
+            owned->program.uniforms = draw.state->uniforms;
+            uniforms = &owned->program;
+            packet = std::move(owned);
+        }
         packet->credit = std::move(credit);
         // EGL consumes owned CPU pixels. Its input preparation reads a native
         // display source or target before draw admission, without guest readers.
@@ -779,48 +989,141 @@ namespace {
         }
         packet->frame.width = frame.width;
         packet->frame.height = frame.height;
-        packet->frame.pixels = frame.pixels;
+        if (copy_pixels)
+            packet->frame.pixels = frame.pixels;
         packet->target = target;
         packet->mode = mode;
-        packet->draw = draw;
-        for (auto& attribute : packet->draw.attributes) {
-            if (!attribute.buffer.empty()) {
-                attribute.client.assign(
-                    attribute.buffer.begin(), attribute.buffer.end());
-                // Preserve the VBO stride; the executor distinguishes packed
-                // guest client arrays from strided VBO snapshots by this view.
-                attribute.buffer = attribute.client;
-            }
-        }
-        // Preparation has consumed attributes/link metadata. Execution uses
-        // only uniform values; reuse the immutable snapshot when unchanged.
-        const auto generation = draw.state->uniform_generation;
-        if (generation != 0U && cached_snapshot &&
-            cached_program == draw.program && cached_generation == generation) {
-            packet->program_snapshot = cached_snapshot;
-        } else {
-            auto copied = std::make_shared<GlesProgramState::Program>();
-            copied->uniforms = draw.state->uniforms;
-            copied->uniform_generation = generation;
-            if (generation != 0U) {
-                cached_program = draw.program;
-                cached_generation = generation;
-                cached_snapshot = copied;
-            }
-            packet->program_snapshot = std::move(copied);
-        }
-        packet->draw.state = packet->program_snapshot.get();
+        draw.freeze_attributes();
+        packet->draw = std::move(draw);
+        packet->draw.state = uniforms;
         packet->raster = raster;
         if (raster.resources)
             packet->textures = GlesPreparedTextures { *raster.resources,
-                draw.textures, surfaces };
+                packet->draw.textures, surfaces, &packet->draw };
         packet->raster.resources = &packet->textures.resources();
         return packet;
     }
 } // namespace
 
+bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
+    std::uint32_t mode, const GlesRasterState& raster) const
+{
+    const bool triangles = mode == gles_abi::triangles;
+    const bool strip = mode == gles_abi::triangle_strip;
+    if (!state || !state->interface_profile.unconditional_color_write ||
+        !frame.width || !frame.height ||
+        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
+        instance_count != 1 || vertex_count != (triangles ? 6U : 4U) ||
+        (!indices.empty() && !indices_u32.empty()) || primary_slot ||
+        !color_outputs.empty() || depth_test || raster.depth.test ||
+        raster.stencil_test || raster.blend_enabled || raster.cull_enabled ||
+        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
+        raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height ||
+        std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
+        return false;
+    const auto& box = raster.scissor_box;
+    if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
+            std::int64_t { box[0] } + box[2] < frame.width ||
+            std::int64_t { box[1] } + box[3] < frame.height))
+        return false;
+    const auto* uniform = state->uniform_at(state->draw_uniforms.vertex_matrix);
+    if (!uniform || uniform->name != "vertex_matrix" || uniform->type != 0x8b5cU ||
+        uniform->values.size() != 16 || !state->draw_attributes.position ||
+        state->interface_profile.position_attribute != "vertex_position")
+        return false;
+    // Some GPUs flush subnormal operands to zero. A large operand on the
+    // other side of the multiply can make this a coverage-sized error.
+    const auto supported = [](float v) {
+        return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL;
+    };
+    const auto& m = uniform->values;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!supported(m[i]) ||
+            (i != 0 && i != 5 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
+            return false;
+    }
+    const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
+        &Attribute::location);
+    if (a == attributes.end() || a->size < 2 || a->size > 4 ||
+        a->type != gles_abi::float_type || a->integer || a->divisor)
+        return false;
+    const auto width = a->size * sizeof(float);
+    const auto stride = a->stride ? a->stride : width;
+    const auto bytes = bytes_for(*a);
+    const bool indexed = !indices.empty() || !indices_u32.empty();
+    const auto points = indexed ? 4U : vertex_count;
+    if (stride < width || bytes.size() < width ||
+        (bytes.size() - width) / stride < points - 1)
+        return false;
+
+    using Order = std::array<unsigned, 6>;
+    Order order =
+        strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
+    if (indexed) {
+        const auto valid = [&](const auto& elements) {
+            if (!triangles)
+                return std::ranges::equal(
+                    elements, std::array { 0U, 1U, 2U, 3U });
+            if (elements.size() != order.size())
+                return false;
+            std::ranges::copy(elements, order.begin());
+            return order == Order { 0, 1, 2, 2, 3, 0 } ||
+                   order == Order { 0, 1, 2, 1, 3, 2 } ||
+                   order == Order { 0, 1, 2, 0, 2, 3 } ||
+                   order == Order { 0, 1, 2, 3, 2, 1 };
+        };
+        if (!(indices.empty() ? valid(indices_u32) : valid(indices)))
+            return false;
+    } else if (triangles) {
+        order = { 0, 1, 2, 3, 4, 5 };
+    }
+
+    std::array<std::array<float, 4>, 6> p { };
+    for (unsigned i = 0; i < points; ++i) {
+        p[i][3] = 1;
+        std::memcpy(p[i].data(), bytes.data() + i * stride, width);
+        if (p[i][3] != 1 || !std::ranges::all_of(p[i], supported))
+            return false;
+    }
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        const auto [lo, hi] = std::ranges::minmax(std::span { p }.first(points),
+            { }, [axis](const auto& v) { return v[axis]; });
+        const double scale = m[axis * 5], offset = m[12 + axis];
+        const auto [a0, a1] =
+            std::minmax({ lo[axis] * scale, hi[axis] * scale });
+        // Highp multiply/add error including cancellation. Multiplying by
+        // +/-1 with zero translation is exact, even at large viewports.
+        const double margin = std::abs(scale) == 1 && offset == 0
+                                  ? 0
+                                  : (1 + std::max(std::abs(a0), std::abs(a1)) +
+                                        std::abs(offset)) /
+                                        4096;
+        const double inset = 0.25 / (axis ? frame.height : frame.width);
+        if (margin >= 1 || a0 + offset + margin > -1 + inset ||
+            a1 + offset - margin < 1 - inset)
+            return false;
+        for (unsigned i = 0; i < points; ++i)
+            if (p[i][axis] != lo[axis] && p[i][axis] != hi[axis])
+                return false;
+    }
+    // Each triangle must contain three different corners, and their
+    // common edge must be a diagonal (opposite corners 00/11 or 01/10).
+    unsigned masks[2] { };
+    for (unsigned i = 0; i < order.size(); ++i) {
+        const auto& v = p[order[i]];
+        const unsigned corner =
+            (v[0] != p[0][0] ? 1U : 0U) | (v[1] != p[0][1] ? 2U : 0U);
+        masks[i / 3] |= 1U << corner;
+    }
+    const auto shared = masks[0] & masks[1];
+    return (masks[0] | masks[1]) == 15 && (shared == 9 || shared == 6);
+}
+
 GlesWorkResult::~GlesWorkResult()
 {
+    if (release_credit)
+        release_credit();
     if (!credits_)
         return;
     {
@@ -886,12 +1189,17 @@ bool GlesRendererOwner::retirement_pending()
 
 std::uint64_t gles_completion_generation()
 {
-    return completion_generation.load(std::memory_order_acquire);
+    return completion_generation.load();
+}
+void notify_gles_capacity_available()
+{
+    notify_completion();
 }
 void set_gles_completion_wake(std::function<void()> wake)
 {
     std::lock_guard lock { wake_mutex };
     completion_wake = std::move(wake);
+    completion_wake_registered.store(static_cast<bool>(completion_wake));
 }
 void interrupt_gles_host_wait()
 {
@@ -1044,6 +1352,11 @@ std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     return result;
 }
 
+bool gles_on_program_executor() noexcept
+{
+    return on_program_executor;
+}
+
 std::uint64_t gles_executing_work_sequence()
 {
     return executing_work_sequence;
@@ -1055,10 +1368,22 @@ class GlesProgramWorker::PreparedDraw {
     std::shared_ptr<DrawPacket> packet;
     std::shared_ptr<GlesWorkResult> input_readback;
     bool inputs_ready { };
+    std::shared_ptr<GlesRenderer> deferred_renderer;
+    std::shared_ptr<HostSurface> deferred_surface;
     bool read_target { };
+    TargetCapture capture { TargetCapture::Retained };
     std::size_t bytes { }, issuer { };
     std::uint64_t epoch { };
     std::shared_ptr<GlesWorkResult> accepted;
+    std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>> deferred;
+};
+
+struct GlesProgramWorker::PrivateTarget {
+    std::shared_ptr<GlesRenderer> renderer;
+    std::shared_ptr<HostSurface> surface;
+    std::shared_ptr<void> lifetime;
+    bool allow_cpu_fallback {};
+    bool capture_native {};
 };
 
 struct GlesProgramWorker::State {
@@ -1066,28 +1391,34 @@ struct GlesProgramWorker::State {
     std::shared_ptr<Backend> backend { std::make_shared<Backend>() };
     std::string name;
     GlesProgramTarget::Identity target;
-    bool published { }, initialized { };
+    bool published { }, initialized { }, dirty { };
     std::set<std::uint32_t> linked;
+    // Direct-mapped and bounded independently of the number of programs.
+    // Every packet is still charged its full logical uniform payload.
+    std::array<UniformSnapshot, 8> uniform_cache {};
     struct Pending {
         std::uint64_t sequence;
         std::size_t issuer;
         std::uint64_t epoch;
-        std::shared_ptr<GlesWorkResult> result;
+        std::shared_ptr<const GlesWorkCompletion> completion;
     };
     std::deque<Pending> pending;
     std::set<std::size_t> errors;
     std::map<std::size_t, std::uint64_t> epochs;
-    std::uint32_t cached_uniform_program { };
-    std::uint64_t cached_uniform_generation { };
-    std::shared_ptr<const GlesProgramState::Program> cached_uniform_snapshot;
+
+    template <typename Draw>
+    std::shared_ptr<PreparedDraw> prepare(const DisplayFrame&, GlesRenderTargetKey,
+        Draw&&, std::uint32_t, const GlesRasterState&, std::size_t, std::size_t&,
+        bool, bool, TargetCapture, const SurfaceStore&, std::vector<std::uint32_t>*,
+        std::uint64_t, std::shared_ptr<const DisplayFrame>);
 
     void reap()
     {
         while (!pending.empty()) {
             auto& entry = pending.front();
-            if (!entry.result->ready())
+            if (!entry.completion->ready())
                 break;
-            const auto success = entry.result->succeeded();
+            const auto success = entry.completion->succeeded();
             if (!success && entry.epoch == epochs.at(entry.issuer))
                 errors.insert(entry.issuer);
             pending.pop_front();
@@ -1112,8 +1443,11 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             // Publish retention before anything can create a driver object.
             executor->retain(backend);
             backend->renderer = executor->create_program_renderer(&info.error);
+            backend->deferred_cpu = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
             if (backend->renderer) {
                 backend->renderer->use_dedicated_thread();
+                backend->feedback = backend->renderer->supports_feedback_samples(false);
+                backend->multiple_feedback = backend->renderer->supports_feedback_samples(true);
                 info.name = std::string { backend->renderer->name() };
                 info.target = backend->renderer->program_target_identity();
             }
@@ -1141,6 +1475,79 @@ void GlesProgramWorker::complete_initialization(Initialization result)
 
 bool GlesProgramWorker::initialized() const { return state_->initialized; }
 
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_completion(
+    const GlesProgramWorker* worker, std::shared_ptr<GlesRenderer> fixed,
+    std::vector<std::shared_ptr<const GlesWorkCompletion>> dependencies, bool prior_failure)
+{
+    auto backend = worker ? worker->state_->backend : nullptr;
+    auto executor = worker ? worker->state_->executor : shared_executor();
+    auto result = executor->submit_host(0, [backend = std::move(backend), fixed = std::move(fixed),
+        dependencies = std::move(dependencies), prior_failure](DisplayFrame&) {
+        // A host draw ticket means commands were issued. Only the native
+        // boundaries prove completion, including a still-resident EGL batch.
+        const bool program_ok = !backend || !backend->renderer || backend->renderer->finish_commands();
+        auto encoder = fixed->create_command_encoder();
+        const bool fixed_ok = encoder && encoder->finish(PerfSubmitReason::GlesSync);
+        return program_ok && fixed_ok && !prior_failure &&
+            std::ranges::all_of(dependencies, &GlesWorkCompletion::succeeded);
+    });
+    if (result && worker)
+        worker->state_->dirty = false;
+    return result;
+}
+
+bool GlesProgramWorker::needs_flush() const { return state_->dirty; }
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_flush()
+{
+    // A zero-payload boundary must still fit after the final ordinary credit.
+    // At most one per admitted draw, and it counts against future admissions.
+    if (!state_->dirty)
+        return {};
+    auto result = state_->executor->submit_host(0, [backend = state_->backend](DisplayFrame&) {
+        return backend->renderer->flush_commands();
+    }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::Flush);
+    if (result)
+        state_->dirty = false;
+    return result;
+}
+
+bool GlesProgramWorker::supports_feedback_samples(bool multiple) const noexcept
+{
+    return state_->initialized && (multiple ? state_->backend->multiple_feedback : state_->backend->feedback);
+}
+
+bool GlesProgramWorker::supports_deferred_cpu_draws() const noexcept
+{
+    // Initialization publishes the backend once before the serial core calls
+    // complete_initialization. Different backend types keep their old path.
+    return state_->initialized && state_->backend->deferred_cpu;
+}
+
+bool GlesProgramWorker::sampled_by(const GlesProgramDraw& draw) const
+{
+    return std::ranges::any_of(draw.deferred_samples,
+        [&](const auto& sample) { return sample.producer == state_->backend; });
+}
+
+bool GlesProgramWorker::sample_deferred(GlesProgramDraw& draw, std::size_t unit,
+    GlesSamplerState sampler, const GlesProgramWorker& producer, GlesRenderTargetKey key,
+    std::uint64_t sequence, std::uint32_t width, std::uint32_t height, bool inverted) const
+{
+    if (unit >= draw.samplers.size() || !sequence || !supports_deferred_cpu_draws() ||
+        !producer.supports_deferred_cpu_draws() || state_->executor != producer.state_->executor ||
+        (sampler.min_filter != gles_abi::nearest && sampler.min_filter != gles_abi::linear) ||
+        sampler.max_anisotropy != 1.0F)
+        return false;
+    const auto& backend = producer.state_->backend;
+    auto lease = backend->deferred_cpu->lease_texture(*state_->backend->deferred_cpu,
+        key, sequence, width, height, inverted, draw);
+    if (!lease)
+        return false;
+    draw.deferred_samples.push_back({ unit, sampler, backend, std::move(lease) });
+    return true;
+}
+
 bool GlesProgramWorker::shares_target_with(const GlesRenderer& renderer) const
 {
     return state_->target.api != GlesProgramTarget::Api::None &&
@@ -1156,6 +1563,29 @@ GlesProgramWorker::enqueue_limits(std::uint32_t priority)
             result = backend->renderer->limits();
             return result.has_value();
         }, { state_->backend, priority });
+}
+
+std::shared_ptr<GlesValueResult<GlesProgramWorker::CompileResult>>
+GlesProgramWorker::enqueue_compile(std::uint32_t shader_type, std::string_view source,
+    std::uint32_t priority)
+{
+    if (!initialized())
+        return { };
+    if (source.size() > gles_abi::maximum_shader_source_bytes)
+        throw std::length_error { "GLES shader source exceeds its storage limit" };
+    constexpr auto result_bytes = sizeof(CompileResult) +
+        GlesProgramRenderer::maximum_compile_log_bytes;
+    return submit_value<CompileResult>(state_->executor, result_bytes,
+        [backend = state_->backend, shader_type, source = std::string { source }](
+            CompileResult& value) {
+            if (!backend->renderer)
+                return false;
+            auto compiled = backend->renderer->compile(shader_type, source);
+            if (!compiled || compiled->log.size() > GlesProgramRenderer::maximum_compile_log_bytes)
+                return false;
+            value = std::move(*compiled);
+            return true;
+        }, { state_->backend, priority }, source.size());
 }
 
 std::shared_ptr<GlesValueResult<GlesProgramWorker::LinkedProgram>>
@@ -1221,10 +1651,18 @@ GlesProgramWorker::enqueue_precision(
 
 void GlesProgramWorker::record_program(std::uint32_t program, bool present)
 {
+    invalidate_uniforms(program);
     if (present)
         state_->linked.insert(program);
     else
         state_->linked.erase(program);
+}
+
+void GlesProgramWorker::invalidate_uniforms(std::uint32_t program)
+{
+    auto& slot = state_->uniform_cache[program % state_->uniform_cache.size()];
+    if (slot.name == program)
+        slot = {};
 }
 
 GlesProgramWorker::~GlesProgramWorker()
@@ -1243,33 +1681,147 @@ bool GlesProgramWorker::contains(std::uint32_t program) const
 }
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
+    GlesRenderTargetKey target, GlesProgramDraw&& draw, std::uint32_t mode,
+    const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
+    bool read_target, bool native_target, const SurfaceStore& surfaces, TargetCapture capture)
+{
+    if (capture == TargetCapture::Retained)
+        return state_->prepare(frame, target, std::move(draw), mode, raster, issuer,
+            bytes, read_target, native_target, capture, surfaces, nullptr, 0, {});
+    return prepare_draw(frame, target, std::as_const(draw), mode, raster, issuer,
+        bytes, read_target, native_target, surfaces, capture);
+}
+
+std::shared_ptr<GlesProgramWorker::PreparedDraw>
+GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
-    bool read_target, bool native_target, const SurfaceStore& surfaces)
+    bool read_target, bool native_target, const SurfaceStore& surfaces, TargetCapture capture)
 {
-    if (!draw.state)
+    if (capture == TargetCapture::PrivateFifo && !(read_target && native_target))
+        throw std::invalid_argument { "private FIFO requires a native read target" };
+    auto prepared = prepare_draw_impl(frame, target, draw, mode, raster, issuer,
+        bytes, read_target, native_target, capture, surfaces, nullptr);
+    // Texture capture requirements are known only after freezing inputs.
+    // A split readback must hold full credit before the packet escapes.
+    if (capture == TargetCapture::PrivateFifo && prepared && !can_capture_private_target(*prepared)) {
+        prepared.reset();
+        return prepare_draw_impl(frame, target, draw, mode, raster, issuer,
+            bytes, read_target, native_target, TargetCapture::Retained, surfaces, nullptr);
+    }
+    return prepared;
+}
+
+std::shared_ptr<GlesProgramWorker::PreparedDraw>
+GlesProgramWorker::prepare_cpu_draw(DisplayFrame& frame,
+    GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
+    const GlesRasterState& raster, std::size_t issuer, const SurfaceStore& surfaces,
+    std::uint64_t previous_sequence)
+{
+    std::size_t bytes {};
+    return prepare_draw_impl(frame, target, draw, mode, raster, issuer,
+        bytes, false, false, TargetCapture::Retained, surfaces, &frame.pixels, previous_sequence);
+}
+
+std::shared_ptr<GlesProgramWorker::PreparedDraw>
+GlesProgramWorker::prepare_cpu_draw(const std::shared_ptr<const DisplayFrame>& frame,
+    GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
+    const GlesRasterState& raster, std::size_t issuer, const SurfaceStore& surfaces,
+    std::uint64_t previous_sequence, std::size_t* payload_size)
+{
+    if (!frame || frame->host_surface || frame->read_pixels || frame->presentation_lease)
+        throw std::invalid_argument { "invalid retained GLES image" };
+    std::size_t bytes {};
+    return prepare_draw_impl(*frame, target, draw, mode, raster, issuer,
+        payload_size ? *payload_size : bytes, false, false, TargetCapture::Retained, surfaces, nullptr, previous_sequence, frame);
+}
+
+std::span<const std::uint32_t> GlesProgramWorker::cpu_draw_baseline(
+    const PreparedDraw& draw)
+{
+    return draw.packet->input_frame().pixels;
+}
+
+std::optional<HostRectangle> GlesProgramWorker::cpu_draw_readback_region(
+    const PreparedDraw& draw)
+{
+    return draw.packet->readback_region;
+}
+
+std::vector<std::uint32_t> GlesProgramWorker::take_cpu_draw_baseline(
+    PreparedDraw& draw)
+{
+    if (draw.packet->retained_frame)
+        return draw.packet->retained_frame->pixels;
+    return std::move(draw.packet->frame.pixels);
+}
+
+std::shared_ptr<const DisplayFrame> GlesProgramWorker::take_retained_cpu_draw_baseline(
+    PreparedDraw& draw)
+{
+    return std::move(draw.packet->retained_frame);
+}
+
+std::shared_ptr<GlesProgramWorker::PreparedDraw>
+GlesProgramWorker::prepare_draw_impl(const DisplayFrame& frame,
+    GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
+    const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
+    bool read_target, bool native_target, TargetCapture capture, const SurfaceStore& surfaces,
+    std::vector<std::uint32_t>* owned_pixels, std::uint64_t previous_sequence,
+    std::shared_ptr<const DisplayFrame> retained_frame)
+{
+    return state_->prepare(frame, target, draw, mode, raster, issuer, bytes,
+        read_target, native_target, capture, surfaces, owned_pixels,
+        previous_sequence, std::move(retained_frame));
+}
+
+template <typename Draw>
+std::shared_ptr<GlesProgramWorker::PreparedDraw>
+GlesProgramWorker::State::prepare(const DisplayFrame& frame,
+    GlesRenderTargetKey key, Draw&& draw, std::uint32_t mode,
+    const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
+    bool read_target, bool native_target, TargetCapture capture, const SurfaceStore& surfaces,
+    std::vector<std::uint32_t>* owned_pixels, std::uint64_t previous_sequence,
+    std::shared_ptr<const DisplayFrame> retained_frame)
+{
+    if (!draw.state && !draw.clear_argb)
         throw std::invalid_argument { "GLES draw has no uniform state" };
-    bytes = payload_bytes(frame, draw, raster, read_target);
-    auto credit = state_->executor->reserve_preparation(bytes);
+    auto* cached = draw.cache_uniforms && draw.state
+        ? &uniform_cache[draw.program % uniform_cache.size()] : nullptr;
+    std::size_t uniform_bytes {};
+    bytes = payload_bytes(frame, draw, raster, read_target, capture, cached, uniform_bytes);
+    auto credit = executor->reserve_preparation(bytes);
     if (!credit)
         return { };
     auto prepared = std::make_shared<PreparedDraw>();
-    prepared->backend = state_->backend;
+    prepared->backend = backend;
     prepared->issuer = issuer;
-    prepared->epoch = state_->epochs[issuer];
+    prepared->epoch = epochs[issuer];
     prepared->bytes = bytes;
     prepared->read_target = read_target;
-    prepared->packet = snapshot(
-        frame, target, draw, mode, raster, std::move(credit), surfaces,
-        read_target && !native_target && frame.host_surface,
-        state_->cached_uniform_program, state_->cached_uniform_generation,
-        state_->cached_uniform_snapshot);
 #if defined(__ANDROID__)
+    std::shared_ptr<const CameraScanout> camera;
     if (native_target)
-        prepared->packet->camera =
-            camera_quad(frame, draw, mode, raster, surfaces);
+        camera = camera_quad(frame, draw, mode, raster, surfaces);
 #endif
-    prepared->inputs_ready = !read_target && draw.color_outputs.empty() &&
+    const bool overwrite = native_target && read_target && draw.overwrites_color(frame, mode, raster);
+    prepared->capture = capture;
+    prepared->packet = snapshot(
+        frame, key, std::forward<Draw>(draw), mode, raster, std::move(credit), surfaces,
+        read_target && !native_target && frame.host_surface,
+        !owned_pixels && !retained_frame, cached, uniform_bytes);
+    prepared->packet->owned_cpu_input = owned_pixels || retained_frame;
+    prepared->packet->previous_sequence = previous_sequence;
+    if (owned_pixels)
+        prepared->packet->frame.pixels = std::move(*owned_pixels);
+    prepared->packet->retained_frame = std::move(retained_frame);
+    const auto& frozen = prepared->packet->draw;
+    if (overwrite)
+        prepared->packet->load = GlesRenderer::ProgramTargetLoad::Overwrite;
+#if defined(__ANDROID__)
+    prepared->packet->camera = std::move(camera);
+#endif
+    prepared->inputs_ready = !read_target && frozen.color_outputs.empty() &&
                              !prepared->packet->textures.needs_capture();
     return prepared;
 }
@@ -1279,6 +1831,16 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
     std::shared_ptr<GlesRenderer> renderer,
     std::shared_ptr<HostSurface> surface)
 {
+    return enqueue_input_readback(draw, std::move(renderer), std::move(surface), false);
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
+    const std::shared_ptr<PreparedDraw>& draw,
+    std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<HostSurface> surface, bool reuse_private_target)
+{
+    if (draw->capture == TargetCapture::PrivateFifo)
+        throw std::invalid_argument { "private FIFO packet cannot retain a readback" };
     if (draw->input_readback)
         return draw->input_readback;
     const auto epoch = state_->epochs.find(draw->issuer);
@@ -1292,14 +1854,12 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         0,
         [backend = state_->backend, packet = draw->packet,
             read_target = draw->read_target, renderer = std::move(renderer),
-            surface = std::move(surface)](DisplayFrame&) {
-            const auto target_api = renderer->program_target_api();
-            const bool share_images =
-                (target_api == GlesProgramTarget::Api::AndroidHardwareBuffer ||
-                    target_api == GlesProgramTarget::Api::ExternalMemoryFd) &&
+            surface = std::move(surface), reuse_private_target](DisplayFrame&) {
+            const bool share_images = renderer->program_target_api() !=
+                    GlesProgramTarget::Api::None &&
                 renderer->program_target_identity() ==
                     backend->renderer->program_target_identity();
-            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr))
+            if (!packet->textures.capture(renderer, share_images ? &packet->draw : nullptr, &backend->samples))
                 return false;
             for (const auto& output : packet->draw.color_outputs) {
                 if (!renderer->read_surface(*output.surface, *output.frame) ||
@@ -1313,14 +1873,14 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
             const auto width = packet->frame.width;
             const auto height = packet->frame.height;
             if (surface) {
-                std::vector<std::uint32_t>().swap(packet->frame.pixels);
+                recycle_pixel_buffer(std::exchange(packet->frame.pixels, {}));
                 const auto api = renderer->program_target_api();
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
-                    packet->shared_target =
-                        renderer->capture_program_target(surface,
-                            packet->raster.render_target_inverted_vertical);
+                    packet->shared_target = capture_shared_program_target(
+                        *backend->renderer, *renderer, surface,
+                        packet->raster.render_target_inverted_vertical, reuse_private_target, packet->load);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -1356,99 +1916,28 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
     return result;
 }
 
+bool GlesProgramWorker::defer_shared_inputs(const std::shared_ptr<PreparedDraw>& draw,
+    const std::shared_ptr<GlesRenderer>& renderer, const std::shared_ptr<HostSurface>& surface)
+{
+    // Only combine capture and draw when neither needs CPU publication.
+    // The core still reserves one packet, and later writers see its ticket.
+    if (!renderer || draw->inputs_ready || draw->input_readback || draw->packet->frame_input ||
+        (draw->read_target && (!surface || draw->packet->target != surface->key())) ||
+        !draw->packet->draw.color_outputs.empty() ||
+        !shares_target_with(*renderer) || !draw->packet->textures.gpu_inputs_only(draw->packet->draw))
+        return false;
+    ++frame_work.deferred;
+    draw->deferred_renderer = renderer;
+    if (draw->read_target)
+        draw->deferred_surface = surface;
+    draw->inputs_ready = true;
+    return true;
+}
+
 bool GlesProgramWorker::inputs_ready(
     const std::shared_ptr<PreparedDraw>& draw) const
 {
     return draw->inputs_ready;
-}
-
-bool GlesProgramWorker::can_fuse_inputs(
-    const std::shared_ptr<PreparedDraw>& draw, const GlesRenderer& renderer,
-    const std::shared_ptr<HostSurface>& surface) const
-{
-    if (!draw || draw->inputs_ready || !draw->packet->draw.color_outputs.empty() ||
-        draw->packet->frame_input)
-        return false;
-    const auto api = renderer.program_target_api();
-    if ((api != GlesProgramTarget::Api::AndroidHardwareBuffer &&
-            api != GlesProgramTarget::Api::ExternalMemoryFd) ||
-        !shares_target_with(renderer))
-        return false;
-    if (draw->read_target && (!surface || surface->key() != draw->packet->target))
-        return false;
-    return draw->packet->textures.can_share_all(draw->packet->draw);
-}
-
-std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_fused_draw(
-    const std::shared_ptr<PreparedDraw>& draw,
-    std::shared_ptr<GlesRenderer> renderer,
-    std::shared_ptr<HostSurface> surface)
-{
-    if (draw->accepted)
-        return draw->accepted;
-    const auto epoch = state_->epochs.find(draw->issuer);
-    if (!renderer ||
-        (draw->read_target && (!surface || surface->key() != draw->packet->target)) ||
-        draw->backend.lock() != state_->backend ||
-        epoch == state_->epochs.end() || epoch->second != draw->epoch)
-        throw std::invalid_argument { "stale GLES fused draw" };
-    state_->reap();
-    state_->pending.emplace_back();
-    try {
-        auto result = state_->executor->submit_host(
-            0,
-            [backend = state_->backend, packet = draw->packet,
-                read_target = draw->read_target, renderer = std::move(renderer),
-                surface = std::move(surface)](DisplayFrame&) {
-                const auto target_api = renderer->program_target_api();
-                const bool share_images =
-                    (target_api == GlesProgramTarget::Api::AndroidHardwareBuffer ||
-                        target_api == GlesProgramTarget::Api::ExternalMemoryFd) &&
-                    renderer->program_target_identity() ==
-                        backend->renderer->program_target_identity();
-                if (packet->textures.needs_capture()) {
-                    if (!packet->textures.capture(
-                            renderer, share_images ? &packet->draw : nullptr))
-                        return false;
-                    packet->textures.complete_worker_fallback();
-                }
-                if (read_target) {
-                    std::vector<std::uint32_t>().swap(packet->frame.pixels);
-                    if (!share_images || !surface)
-                        return false;
-                    packet->shared_target = renderer->capture_program_target(
-                        surface, packet->raster.render_target_inverted_vertical);
-                    if (!packet->shared_target)
-                        return false;
-                }
-                backend->camera.reset();
-                if (packet->shared_target) {
-                    const auto ok = backend->renderer->draw_shared_target(
-                        packet->frame, packet->target, packet->draw,
-                        packet->mode, packet->raster, packet->shared_target);
-                    if (ok && packet->camera) {
-                        backend->camera = packet->camera;
-                        backend->camera_target = packet->target;
-                    }
-                    return ok;
-                }
-                return backend->renderer->draw(packet->frame, packet->target,
-                    packet->draw, packet->mode, packet->raster);
-            },
-            draw->bytes);
-        if (!result) {
-            state_->pending.pop_back();
-            return { };
-        }
-        state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
-            result };
-        draw->inputs_ready = true;
-        draw->accepted = result;
-        return result;
-    } catch (...) {
-        state_->pending.pop_back();
-        throw;
-    }
 }
 
 void GlesProgramWorker::complete_inputs(
@@ -1495,7 +1984,177 @@ bool GlesProgramWorker::draw_capacity(
 }
 
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
-    const std::shared_ptr<PreparedDraw>& draw)
+    const std::shared_ptr<PreparedDraw>& draw, DrawOutput output)
+{
+    return enqueue_draw_impl(draw, output, {});
+}
+
+std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
+GlesProgramWorker::enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw,
+    bool require_drawn, const ReplacedAttachment* replacement, bool bootstrap)
+{
+    if (draw->deferred)
+        return draw->deferred;
+    const auto epoch = state_->epochs.find(draw->issuer);
+    if (draw->accepted || draw->backend.lock() != state_->backend ||
+        epoch == state_->epochs.end() || epoch->second != draw->epoch ||
+        !draw->inputs_ready || !draw->packet->owned_cpu_input || draw->packet->shared_target)
+        throw std::invalid_argument { "invalid deferred GLES draw" };
+    if (replacement && (!replacement->sequence || !draw->packet->draw.clear_argb ||
+            replacement->producer.state_->executor != state_->executor ||
+            replacement->producer.state_->backend == state_->backend))
+        throw std::invalid_argument { "invalid deferred GLES replacement" };
+    const auto result = std::make_shared<GlesValueResult<GlesDeferredDrawStatus>>();
+    result->completion = state_->executor->submit_host(0,
+        [backend = state_->backend, packet = draw->packet, result, require_drawn, bootstrap,
+            previous = replacement ? replacement->producer.state_->backend : nullptr,
+            key = replacement ? replacement->key : GlesRenderTargetKey {},
+            sequence = replacement ? replacement->sequence : 0](DisplayFrame&) {
+            const auto current = gles_executing_work_sequence();
+            // Consume the hint before invoking the renderer. Failure or an
+            // exception must never let a later clear skip a poisoned write.
+            const auto rejected = std::exchange(backend->rejection, std::nullopt);
+            const bool follows_rejection = rejected && rejected->target == packet->target &&
+                rejected->admitted == packet->previous_sequence;
+            const auto predecessor = follows_rejection ? rejected->predecessor : packet->previous_sequence;
+            const bool first_image = bootstrap || (follows_rejection && rejected->bootstrap);
+            const auto reject = [&] {
+                backend->rejection = Backend::Rejection { packet->target, current, predecessor, first_image };
+                result->value = GlesDeferredDrawStatus::Rejected;
+            };
+            const bool overwrite = packet->draw.clear_argb && !packet->raster.scissor_enabled &&
+                std::ranges::all_of(packet->raster.color_mask, [](bool enabled) { return enabled; });
+            if ((packet->draw.clear_argb && !overwrite && packet->previous_sequence &&
+                    packet->previous_sequence != backend->native_sequence) || !packet->resolve_samples()) {
+                reject();
+                return false;
+            }
+            if (packet->draw.clear_attachments) {
+                // No EGL mutation has occurred if a standalone plane fails.
+                result->value = GlesDeferredDrawStatus::Rejected;
+                if (!packet->draw.clear_attachments->execute()) {
+                    reject();
+                    return false;
+                }
+                result->value = GlesDeferredDrawStatus::Failed;
+            }
+            auto* renderer = backend->deferred_cpu;
+            auto& fallback = backend->fallback;
+            const bool inherited = fallback && fallback->target == packet->target &&
+                fallback->sequence == predecessor;
+            const auto& input = inherited ? fallback->frame : packet->input_frame();
+            const auto prior = overwrite || first_image ? predecessor : packet->previous_sequence;
+            result->value = renderer && (!inherited || overwrite)
+                ? renderer->draw_deferred_cpu(input, packet->target, packet->draw,
+                      packet->mode, packet->raster, prior, current)
+                : GlesDeferredDrawStatus::Rejected;
+            if (result->value == GlesDeferredDrawStatus::Rejected) {
+                // Only a complete first image can be retried without draining.
+                // Never replay a mutation or a rejected native successor.
+                if (require_drawn && (first_image || inherited) &&
+                    !packet->draw.clear_argb && !input.pixels.empty()) {
+                    DisplayFrame output;
+                    if (backend->renderer->draw(input, packet->target, packet->draw,
+                            packet->mode, packet->raster) &&
+                        backend->renderer->readback(output, packet->target) && !output.host_surface &&
+                        output.width == input.width && output.height == input.height &&
+                        output.pixels.size() == input.pixels.size()) {
+                        fallback.emplace(Backend::CpuImage { packet->target, current, std::move(output) });
+                        result->value = GlesDeferredDrawStatus::CpuDrawn;
+                        return true;
+                    }
+                }
+                reject();
+            } else if (inherited) {
+                fallback.reset();
+            }
+            if (result->value == GlesDeferredDrawStatus::Drawn)
+                backend->native_sequence = current;
+            // Only a committed overwrite retires the rollback image. Cleanup
+            // cannot change which renderer owns the authoritative pixels.
+            if (previous && result->value == GlesDeferredDrawStatus::Drawn && previous->deferred_cpu) {
+                try {
+                    if (previous->fallback && previous->fallback->target == key &&
+                        previous->fallback->sequence == sequence)
+                        previous->fallback.reset();
+                    else
+                        static_cast<void>(previous->deferred_cpu->discard_deferred_cpu(key, sequence));
+                } catch (...) {
+                    // The stale attachment is no longer eligible for sampling.
+                }
+            }
+            return result->value == GlesDeferredDrawStatus::Drawn ||
+                (!require_drawn && result->value == GlesDeferredDrawStatus::Rejected);
+        }, draw->bytes);
+    if (!result->completion)
+        return { };
+    state_->dirty = true;
+    draw->accepted = result->completion;
+    draw->deferred = result;
+    return result;
+}
+
+std::shared_ptr<GlesValueResult<HostRectangle>>
+GlesProgramWorker::enqueue_deferred_cpu_readback(GlesRenderTargetKey target,
+    std::uint64_t sequence, std::uint32_t width, std::uint32_t height, ReadbackCredit credit)
+{
+    const auto pixels = std::uint64_t { width } * height;
+    if (!sequence || !pixels || pixels > payload_limit / sizeof(std::uint32_t))
+        throw std::invalid_argument { "invalid deferred GLES readback" };
+    const auto result = std::make_shared<GlesValueResult<HostRectangle>>();
+    result->completion = state_->executor->submit_host(
+        static_cast<std::size_t>(pixels) * sizeof(std::uint32_t),
+        [backend = state_->backend, target, sequence, result](DisplayFrame& frame) {
+            if (backend->fallback && backend->fallback->target == target &&
+                backend->fallback->sequence == sequence) {
+                frame = std::move(backend->fallback->frame);
+                backend->fallback.reset();
+                result->value = { 0, 0, frame.width, frame.height };
+                return true;
+            }
+            auto* renderer = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
+            return renderer && renderer->readback_deferred_cpu(frame, target, sequence, result->value);
+        }, 0, { }, { }, { }, nullptr, credit == ReadbackCredit::Emergency
+            ? ProgramExecutor::Emergency::DeferredReadback : ProgramExecutor::Emergency::None);
+    if (!result->completion)
+        return { };
+    return result;
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_discard_deferred_cpu(
+    GlesRenderTargetKey target, std::uint64_t sequence)
+{
+    if (!sequence)
+        throw std::invalid_argument { "invalid deferred GLES discard" };
+    return state_->executor->submit_host(0,
+        [backend = state_->backend, target, sequence](DisplayFrame&) {
+            return backend->deferred_cpu && backend->deferred_cpu->discard_deferred_cpu(target, sequence);
+        }, 0, { }, { }, { }, nullptr, ProgramExecutor::Emergency::DeferredDiscard);
+}
+
+bool GlesProgramWorker::can_capture_private_target(const PreparedDraw& draw)
+{
+    return draw.read_target && draw.packet->draw.color_outputs.empty() &&
+        !draw.inputs_ready && !draw.input_readback &&
+        !draw.packet->frame_input && draw.packet->frame.pixels.empty() &&
+        !draw.packet->textures.needs_capture();
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_private_draw(
+    const std::shared_ptr<PreparedDraw>& draw, std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<HostSurface> surface, std::shared_ptr<void> target_lifetime,
+    bool allow_cpu_fallback)
+{
+    const bool capture_native = renderer && shares_target_with(*renderer);
+    if (!can_capture_private_target(*draw) || !renderer || !surface || !target_lifetime ||
+        surface->key() != draw->packet->target || (!capture_native && !allow_cpu_fallback))
+        throw std::invalid_argument { "invalid private GLES target preparation" };
+    return enqueue_draw_impl(draw, DrawOutput::CpuFrame,
+        { std::move(renderer), std::move(surface), std::move(target_lifetime), allow_cpu_fallback, capture_native });
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
+    const std::shared_ptr<PreparedDraw>& draw, DrawOutput output, PrivateTarget target)
 {
     if (draw->accepted)
         return draw->accepted;
@@ -1503,39 +2162,174 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
     if (draw->backend.lock() != state_->backend ||
         epoch == state_->epochs.end() || epoch->second != draw->epoch)
         throw std::invalid_argument { "stale GLES prepared draw" };
-    if (!draw->inputs_ready)
+    if (!draw->inputs_ready && !target.surface)
         throw std::invalid_argument { "GLES target preparation incomplete" };
+    const bool readback = output == DrawOutput::CpuFrame;
+    const auto& frame = draw->packet->input_frame();
+    const auto pixels = std::uint64_t { frame.width } * frame.height;
+    if (readback && pixels > payload_limit / sizeof(std::uint32_t))
+        throw std::length_error { "GLES draw result exceeds 64 MiB" };
+    const auto result_bytes = readback && !target.surface
+        ? static_cast<std::size_t>(pixels) * sizeof(std::uint32_t) : 0;
     state_->reap();
     // Allocate observer storage before publication, including the null-capacity
     // case. Nothing after successful admission allocates or can lose the job.
     state_->pending.emplace_back();
     try {
         auto result = state_->executor->submit_host(
-            0,
-            [backend = state_->backend, packet = draw->packet](DisplayFrame&) {
-                // A programmable draw can replace any fragment. Only the
-                // last successful full camera quad can authorize a refresh.
-                backend->camera.reset();
+            result_bytes,
+            [backend = state_->backend, packet = draw->packet, readback,
+                fixed = draw->deferred_renderer, surface = draw->deferred_surface,
+                first = draw->read_target, target = std::move(target)](DisplayFrame& result_frame) {
+                // Immediate ARM64 readbacks do not leave a pending target.
+                Backend::Resident transient;
+                auto& resident = readback ? transient : backend->resident_targets[packet->target];
+                if (first)
+                    resident = {};
+                if (resident.failed)
+                    return false;
+                resident.failed = true;
+                for (const auto key : packet->draw.resident_sample_targets) {
+                    if (key == GlesRenderTargetKey{})
+                        continue;
+                    const auto source = backend->resident_targets.find(key);
+                    if (source == backend->resident_targets.end() || source->second.failed)
+                        return false;
+                }
+                if (fixed) {
+                    if (!packet->textures.capture(fixed, &packet->draw, &backend->samples))
+                        return false;
+                    packet->textures.complete_worker_fallback();
+                    if (first) {
+                        packet->frame.pixels.clear();
+                        packet->shared_target = fixed->capture_program_target(
+                            surface, packet->raster.render_target_inverted_vertical, packet->load);
+                        if (!packet->shared_target)
+                            return false;
+                    }
+                }
+                if (!packet->resolve_samples())
+                    return false;
+                for (auto& sample : packet->draw.deferred_samples) {
+                    if (const auto& pending = sample.pending) {
+                        auto* source = backend->deferred_cpu;
+                        if (!target.surface || !source || !pending->completion->succeeded())
+                            return false;
+                        sample.producer = backend;
+                        sample.texture = source->lease_texture(*source, pending->key,
+                            pending->completion->sequence(), pending->width, pending->height,
+                            pending->inverted, packet->draw);
+                        if (!sample.texture)
+                            return false;
+                    }
+                }
+                for (const auto& sample : packet->draw.feedback_samples) {
+                    if (!sample.producer)
+                        continue;
+                    // Ordinary retries already own the captured CPU baseline.
+                    // For live attachments verify the exact writer before import.
+                    const auto generation = sample.producer->surface_generation();
+                    if (!generation || (target.surface && target.surface->pixel_generation() != generation))
+                        return false;
+                }
+                if (backend->camera_target == packet->target)
+                    backend->camera.reset();
+                FrameWorkTimer timer { frame_work.draw_ns };
+                auto& renderer = *backend->renderer;
+                if (target.surface) {
+                    // Keep the fixed renderer's storage alive even if the
+                    // guest retires while this command is queued or running.
+                    static_cast<void>(target.lifetime);
+                    if (target.capture_native) {
+                        backend->samples.erase(target.surface.get());
+                        try {
+                            packet->shared_target = capture_shared_program_target(
+                                renderer, *target.renderer, target.surface,
+                                packet->raster.render_target_inverted_vertical, true, packet->load);
+                        } catch (...) {
+                            // No shader draw ran. The CPU path can still run.
+                        }
+                    }
+                    if (!packet->shared_target) {
+                        if (!target.allow_cpu_fallback)
+                            return true;
+                        // No later command may see the target between capture
+                        // failure and publication of the replacement pixels.
+                        DisplayFrame input, fallback;
+                        const auto width = packet->frame.width;
+                        const auto height = packet->frame.height;
+                        const auto count = std::size_t { width } * height;
+                        if (!target.renderer->read_surface(*target.surface, input) ||
+                            input.width != width || input.height != height || input.pixels.size() != count ||
+                            !renderer.draw(input, packet->target, packet->draw, packet->mode, packet->raster) ||
+                            !renderer.readback(fallback, packet->target) || fallback.host_surface ||
+                            fallback.width != width || fallback.height != height || fallback.pixels.size() != count)
+                            return false;
+                        target.surface->replace_cpu(std::move(fallback.pixels));
+                        result_frame.host_surface = target.surface;
+                        return true;
+                    }
+                }
+                const auto& input = packet->input_frame();
+                bool drawn;
                 if (packet->shared_target) {
-                    const auto ok = backend->renderer->draw_shared_target(
-                        packet->frame, packet->target, packet->draw,
-                        packet->mode, packet->raster, packet->shared_target);
-                    if (ok && packet->camera) {
+                    drawn = renderer.draw_shared_target(input, packet->target,
+                        packet->draw, packet->mode, packet->raster, packet->shared_target);
+                    if (drawn) {
+                        // Capture and failed draws preserve aliases. Invalidate
+                        // sampled images only after a successful color write.
+                        if (packet->draw.clear_argb || (packet->draw.vertex_count &&
+                                packet->draw.instance_count && std::ranges::any_of(
+                                    packet->raster.color_mask, [](bool enabled) { return enabled; })))
+                            backend->samples.erase(packet->shared_target->surface().get());
+                        resident.shared_target = packet->shared_target;
+                        resident.inverted_vertical = packet->raster.render_target_inverted_vertical;
+                    }
+                    if (drawn && packet->camera) {
                         backend->camera = packet->camera;
                         backend->camera_target = packet->target;
                     }
-                    return ok;
+                } else if (packet->owned_cpu_input) {
+                    drawn = renderer.draw_cpu_frame(input, packet->target,
+                        packet->draw, packet->mode, packet->raster,
+                        packet->previous_sequence, gles_executing_work_sequence());
+                } else {
+                    drawn = renderer.draw(input, packet->target,
+                        packet->draw, packet->mode, packet->raster);
                 }
-                return backend->renderer->draw(packet->frame, packet->target,
-                    packet->draw, packet->mode, packet->raster);
+                resident.failed = !drawn;
+                // Capture this draw before another command can reuse its target.
+                if (!drawn || !readback)
+                    return drawn;
+                if (target.surface)
+                    return renderer.readback(result_frame, packet->target) &&
+                        result_frame.host_surface == target.surface && result_frame.pixels.empty();
+                if (packet->owned_cpu_input && !packet->shared_target &&
+                    input.pixels.size() == std::size_t { input.width } * input.height) {
+                    // A complete CPU baseline also permits geometry-derived
+                    // bounds when the guest did not enable a scissor.
+                    const auto box = packet->raster.scissor_enabled
+                        ? packet->raster.scissor_box
+                        : std::array<std::int32_t, 4> { 0, 0,
+                            static_cast<std::int32_t>(input.width),
+                            static_cast<std::int32_t>(input.height) };
+                    return renderer.readback_scissored(result_frame, packet->target,
+                        box, packet->readback_region);
+                }
+                return renderer.readback(result_frame, packet->target);
             },
-            draw->bytes);
+            draw->bytes, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, state_->backend.get());
         if (!result) {
             state_->pending.pop_back();
             return { };
         }
         state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
-            result };
+            result->completion() };
+        state_->dirty = true;
+        if (draw->deferred_surface)
+            draw->deferred_surface->record_read(result->completion());
+        if (draw->deferred_renderer)
+            draw->packet->textures.record_reads(result->completion());
         draw->accepted = result;
         return result;
     } catch (...) {
@@ -1543,6 +2337,40 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         throw;
     }
 }
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_clear(
+    GlesRenderTargetKey key, std::array<float, 4> color,
+    std::array<bool, 4> mask, bool scissor_enabled,
+    std::array<std::int32_t, 4> box, std::size_t issuer)
+{
+    const auto epoch = state_->epochs[issuer];
+    state_->reap();
+    state_->pending.emplace_back();
+    try {
+        auto result = state_->executor->submit_host(0,
+            [backend = state_->backend, key, color, mask, scissor_enabled, box](DisplayFrame&) {
+                auto it = backend->resident_targets.find(key);
+                if (it == backend->resident_targets.end() || it->second.failed)
+                    return false;
+                if (backend->camera_target == key)
+                    backend->camera.reset();
+                auto& resident = it->second;
+                resident.failed = true;
+                resident.failed = !backend->renderer->clear(key, color, mask, scissor_enabled, box);
+                return !resident.failed;
+            }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, state_->backend.get());
+        if (!result) {
+            state_->pending.pop_back();
+            return {};
+        }
+        state_->pending.back() = { result->sequence(), issuer, epoch, result->completion() };
+        state_->dirty = true;
+        return result;
+    } catch (...) {
+        state_->pending.pop_back();
+        throw;
+    }
+}
+
 std::span<const GlesProgramDraw::ColorOutput> GlesProgramWorker::color_outputs(
     const std::shared_ptr<PreparedDraw>& draw)
 {
@@ -1553,6 +2381,15 @@ bool GlesProgramWorker::has_pending_work() const noexcept
 {
     return state_ && (!state_->pending.empty() || !state_->errors.empty());
 }
+bool GlesProgramWorker::errors_ready() const noexcept
+{
+    // Successful draws need no collection on glGetError. Normal admission
+    // and core polling still reclaim their credits.
+    return state_ && (!state_->errors.empty() ||
+        (!state_->pending.empty() && state_->pending.front().sequence <=
+            state_->backend->last_failure.load(std::memory_order_acquire)));
+}
+
 std::vector<std::size_t> GlesProgramWorker::collect_errors()
 {
     state_->reap();
@@ -1580,10 +2417,21 @@ bool GlesProgramWorker::issuer_ready(
 {
     for (const auto& entry : state_->pending)
         if (entry.issuer == issuer && entry.sequence <= through &&
-            entry.epoch == state_->epochs.at(issuer) && !entry.result->ready())
+            entry.epoch == state_->epochs.at(issuer) && !entry.completion->ready())
             return false;
     return true;
 }
+bool GlesProgramWorker::enqueue_discard(GlesRenderTargetKey key)
+{
+    return state_->executor->submit_host(0, [backend = state_->backend, key](DisplayFrame&) {
+        backend->resident_targets.erase(key);
+        if (backend->camera_target == key)
+            backend->camera.reset();
+        backend->renderer->discard_target(key);
+        return true;
+    }) != nullptr;
+}
+
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
     GlesRenderTargetKey target, std::size_t bytes,
     std::shared_ptr<GlesRenderer> invalidate_renderer,
@@ -1598,12 +2446,25 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             renderer = std::move(invalidate_renderer)](DisplayFrame& frame) {
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
-            auto camera = std::move(backend->camera);
-            if (!backend->renderer->readback(frame, target))
+            auto entry = backend->resident_targets.extract(target);
+            if (entry.empty() || entry.mapped().failed || !backend->renderer->readback(frame, target)) {
+                backend->renderer->discard_target(target);
+                if (backend->camera_target == target)
+                    backend->camera.reset();
                 return false;
+            }
+            auto& published = entry.mapped().shared_target;
+            auto camera = backend->camera_target == target ? std::move(backend->camera) : nullptr;
             if (frame.host_surface) {
                 if (frame.host_surface != surface)
                     return false;
+                if (published &&
+                    published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
+                    published->surface() == surface) {
+                    const auto gens = surface->generations();
+                    backend->samples.put(std::move(published), gens.cpu, gens.gpu,
+                        entry.mapped().inverted_vertical);
+                }
                 if (camera && backend->camera_target == target)
                     surface->set_camera_scanout(std::move(camera));
                 return true;

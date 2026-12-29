@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include "kernel/network_statistics_control.hpp"
+#include "kernel/kernel_control.hpp"
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
-namespace ilemu::bsd {
+namespace ilemu::bsd::kernel_control {
 namespace {
     constexpr std::uint32_t header_size = 16;
-    constexpr std::uint32_t receive_space = 8192;
 
     std::uint64_t load(std::span<const std::byte> bytes,
         std::size_t offset, std::size_t count)
@@ -26,7 +26,7 @@ namespace {
     }
 }
 
-std::uint32_t NetworkStatisticsControl::send(
+std::uint32_t Endpoint::send_statistics(
     std::span<const std::byte> request, bool privileged)
 {
     // nstat_control_send rejects a short header synchronously; protocol
@@ -81,25 +81,7 @@ std::uint32_t NetworkStatisticsControl::send(
             store(reply, 34, 0, 2);
         }
     }
-    queued_bytes_ += static_cast<std::uint32_t>(reply.size());
-    replies_.push_back(std::move(reply));
-    return 0;
+    return enqueue(std::move(reply));
 }
 
-std::span<const std::byte> NetworkStatisticsControl::next() const
-{
-    return replies_.empty() ? std::span<const std::byte> {} : replies_.front();
-}
-
-void NetworkStatisticsControl::consume()
-{
-    queued_bytes_ -= static_cast<std::uint32_t>(replies_.front().size());
-    replies_.pop_front();
-}
-
-std::uint32_t NetworkStatisticsControl::pending_bytes() const
-{
-    return queued_bytes_;
-}
-
-} // namespace ilemu::bsd
+} // namespace ilemu::bsd::kernel_control

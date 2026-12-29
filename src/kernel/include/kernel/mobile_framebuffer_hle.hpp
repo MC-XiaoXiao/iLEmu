@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "graphics/host_graphics.hpp"
+#include "graphics/framebuffer_composition.hpp"
 #include "kernel/graphics_call_lease.hpp"
 
 namespace ilemu {
@@ -61,6 +62,13 @@ public:
     void set_semantic_presentation_handler(
         std::function<void(std::uint32_t)> handler);
     [[nodiscard]] bool has_active_layers() const;
+    [[nodiscard]] bool scans_surface(std::uint32_t id) const
+    {
+        for (const auto& layer : layers_)
+            if (layer.second.surface_id == id)
+                return true;
+        return false;
+    }
 
 private:
     enum class SubmissionResult : std::uint8_t {
@@ -99,14 +107,7 @@ private:
     [[nodiscard]] bool ensure_scanout_surface();
     [[nodiscard]] std::shared_ptr<HostSurface> acquire_composition_surface();
 
-    struct Rectangle {
-        float x { };
-        float y { };
-        float width { };
-        float height { };
-
-        bool operator==(const Rectangle&) const = default;
-    };
+    using Rectangle = FramebufferRectangle;
     struct LayerState {
         std::uint32_t surface_id { };
         Rectangle source;

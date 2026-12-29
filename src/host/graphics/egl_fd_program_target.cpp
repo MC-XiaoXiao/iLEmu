@@ -9,44 +9,46 @@
 #include <unistd.h>
 namespace ilemu {
 namespace {
-    struct ExtProcs {
-        PFNGLGENSEMAPHORESEXTPROC GenSemaphoresEXT { };
-        PFNGLIMPORTSEMAPHOREFDEXTPROC ImportSemaphoreFdEXT { };
-        PFNGLDELETESEMAPHORESEXTPROC DeleteSemaphoresEXT { };
-        PFNGLWAITSEMAPHOREEXTPROC WaitSemaphoreEXT { };
-        PFNGLSIGNALSEMAPHOREEXTPROC SignalSemaphoreEXT { };
-        PFNGLGETUNSIGNEDBYTEI_VEXTPROC GetUnsignedBytei_vEXT { };
-        PFNGLGETUNSIGNEDBYTEVEXTPROC GetUnsignedBytevEXT { };
-        PFNGLCREATEMEMORYOBJECTSEXTPROC CreateMemoryObjectsEXT { };
-        PFNGLDELETEMEMORYOBJECTSEXTPROC DeleteMemoryObjectsEXT { };
-        PFNGLMEMORYOBJECTPARAMETERIVEXTPROC MemoryObjectParameterivEXT { };
-        PFNGLIMPORTMEMORYFDEXTPROC ImportMemoryFdEXT { };
-        PFNGLTEXSTORAGEMEM2DEXTPROC TexStorageMem2DEXT { };
-
-        ExtProcs()
+    template <class Function> Function proc(const char* name)
+    {
+        return reinterpret_cast<Function>(eglGetProcAddress(name));
+    }
+    struct Functions {
+        PFNGLGENSEMAPHORESEXTPROC glGenSemaphoresEXT = proc<PFNGLGENSEMAPHORESEXTPROC>("glGenSemaphoresEXT");
+        PFNGLIMPORTSEMAPHOREFDEXTPROC glImportSemaphoreFdEXT = proc<PFNGLIMPORTSEMAPHOREFDEXTPROC>("glImportSemaphoreFdEXT");
+        PFNGLDELETESEMAPHORESEXTPROC glDeleteSemaphoresEXT = proc<PFNGLDELETESEMAPHORESEXTPROC>("glDeleteSemaphoresEXT");
+        PFNGLWAITSEMAPHOREEXTPROC glWaitSemaphoreEXT = proc<PFNGLWAITSEMAPHOREEXTPROC>("glWaitSemaphoreEXT");
+        PFNGLGETUNSIGNEDBYTEI_VEXTPROC glGetUnsignedBytei_vEXT = proc<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>("glGetUnsignedBytei_vEXT");
+        PFNGLGETUNSIGNEDBYTEVEXTPROC glGetUnsignedBytevEXT = proc<PFNGLGETUNSIGNEDBYTEVEXTPROC>("glGetUnsignedBytevEXT");
+        PFNGLCREATEMEMORYOBJECTSEXTPROC glCreateMemoryObjectsEXT = proc<PFNGLCREATEMEMORYOBJECTSEXTPROC>("glCreateMemoryObjectsEXT");
+        PFNGLMEMORYOBJECTPARAMETERIVEXTPROC glMemoryObjectParameterivEXT = proc<PFNGLMEMORYOBJECTPARAMETERIVEXTPROC>("glMemoryObjectParameterivEXT");
+        PFNGLIMPORTMEMORYFDEXTPROC glImportMemoryFdEXT = proc<PFNGLIMPORTMEMORYFDEXTPROC>("glImportMemoryFdEXT");
+        PFNGLTEXSTORAGEMEM2DEXTPROC glTexStorageMem2DEXT = proc<PFNGLTEXSTORAGEMEM2DEXTPROC>("glTexStorageMem2DEXT");
+        PFNGLDELETEMEMORYOBJECTSEXTPROC glDeleteMemoryObjectsEXT = proc<PFNGLDELETEMEMORYOBJECTSEXTPROC>("glDeleteMemoryObjectsEXT");
+        PFNGLSIGNALSEMAPHOREEXTPROC glSignalSemaphoreEXT = proc<PFNGLSIGNALSEMAPHOREEXTPROC>("glSignalSemaphoreEXT");
+        bool complete() const
         {
-            const auto load = [](const char* name) {
-                return eglGetProcAddress(name);
-            };
-            GenSemaphoresEXT = reinterpret_cast<PFNGLGENSEMAPHORESEXTPROC>(load("glGenSemaphoresEXT"));
-            ImportSemaphoreFdEXT = reinterpret_cast<PFNGLIMPORTSEMAPHOREFDEXTPROC>(load("glImportSemaphoreFdEXT"));
-            DeleteSemaphoresEXT = reinterpret_cast<PFNGLDELETESEMAPHORESEXTPROC>(load("glDeleteSemaphoresEXT"));
-            WaitSemaphoreEXT = reinterpret_cast<PFNGLWAITSEMAPHOREEXTPROC>(load("glWaitSemaphoreEXT"));
-            SignalSemaphoreEXT = reinterpret_cast<PFNGLSIGNALSEMAPHOREEXTPROC>(load("glSignalSemaphoreEXT"));
-            GetUnsignedBytei_vEXT = reinterpret_cast<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>(load("glGetUnsignedBytei_vEXT"));
-            GetUnsignedBytevEXT = reinterpret_cast<PFNGLGETUNSIGNEDBYTEVEXTPROC>(load("glGetUnsignedBytevEXT"));
-            CreateMemoryObjectsEXT = reinterpret_cast<PFNGLCREATEMEMORYOBJECTSEXTPROC>(load("glCreateMemoryObjectsEXT"));
-            DeleteMemoryObjectsEXT = reinterpret_cast<PFNGLDELETEMEMORYOBJECTSEXTPROC>(load("glDeleteMemoryObjectsEXT"));
-            MemoryObjectParameterivEXT = reinterpret_cast<PFNGLMEMORYOBJECTPARAMETERIVEXTPROC>(load("glMemoryObjectParameterivEXT"));
-            ImportMemoryFdEXT = reinterpret_cast<PFNGLIMPORTMEMORYFDEXTPROC>(load("glImportMemoryFdEXT"));
-            TexStorageMem2DEXT = reinterpret_cast<PFNGLTEXSTORAGEMEM2DEXTPROC>(load("glTexStorageMem2DEXT"));
+            return glGenSemaphoresEXT &&
+                glImportSemaphoreFdEXT &&
+                glDeleteSemaphoresEXT &&
+                glWaitSemaphoreEXT &&
+                glGetUnsignedBytei_vEXT &&
+                glGetUnsignedBytevEXT &&
+                glCreateMemoryObjectsEXT &&
+                glMemoryObjectParameterivEXT &&
+                glImportMemoryFdEXT &&
+                glTexStorageMem2DEXT &&
+                glDeleteMemoryObjectsEXT &&
+                glSignalSemaphoreEXT;
         }
     };
-    const ExtProcs& ext()
+
+    const Functions& functions()
     {
-        static const ExtProcs procs;
-        return procs;
+        static const Functions table;
+        return table;
     }
+
     void check(const char* operation)
     {
         if (glGetError() != GL_NO_ERROR)
@@ -54,98 +56,30 @@ namespace {
     }
     GLuint import_semaphore(int fd)
     {
-        const auto& gl = ext();
-        GLuint semaphore;
-        gl.GenSemaphoresEXT(1, &semaphore);
-        gl.ImportSemaphoreFdEXT(semaphore, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+        GLuint semaphore = 0;
+        functions().glGenSemaphoresEXT(1, &semaphore);
+        if (glGetError() != GL_NO_ERROR || !semaphore) {
+            close(fd);
+            if (semaphore)
+                functions().glDeleteSemaphoresEXT(1, &semaphore);
+            throw std::runtime_error { "create program semaphore in GL" };
+        }
+        functions().glImportSemaphoreFdEXT(
+            semaphore, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
         if (glGetError() != GL_NO_ERROR) {
             close(fd);
-            gl.DeleteSemaphoresEXT(1, &semaphore);
+            functions().glDeleteSemaphoresEXT(
+                1, &semaphore);
             throw std::runtime_error { "import program semaphore into GL" };
         }
         return semaphore;
     }
     void wait_for_image(GLuint texture, GLuint semaphore)
     {
-        const auto& gl = ext();
         const GLenum layout = GL_LAYOUT_GENERAL_EXT;
-        gl.WaitSemaphoreEXT(semaphore, 0, nullptr, 1, &texture, &layout);
+        functions().glWaitSemaphoreEXT(
+            semaphore, 0, nullptr, 1, &texture, &layout);
         check("queue external program image wait");
-    }
-}
-void EglFdImportCache::destroy_entry(const Entry& entry)
-{
-    const auto& gl = ext();
-    if (entry.texture) {
-        glDeleteTextures(1, &entry.texture);
-        ++texture_delete_generation_;
-    }
-    if (entry.memory)
-        gl.DeleteMemoryObjectsEXT(1, &entry.memory);
-    if (entry.vk_to_gl_sem)
-        gl.DeleteSemaphoresEXT(1, &entry.vk_to_gl_sem);
-    if (entry.gl_to_vk_sem)
-        gl.DeleteSemaphoresEXT(1, &entry.gl_to_vk_sem);
-}
-void EglFdImportCache::prune_dead()
-{
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        if (!it->second.alive || !it->second.alive->load(std::memory_order_relaxed)) {
-            destroy_entry(it->second);
-            it = entries_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-void EglFdImportCache::clear()
-{
-    for (const auto& [id, entry] : entries_) {
-        static_cast<void>(id);
-        destroy_entry(entry);
-    }
-    entries_.clear();
-}
-const EglFdImportCache::Entry& EglFdImportCache::acquire(
-    const FdProgramTarget& input)
-{
-    const auto id = input.allocation_id();
-    if (const auto found = entries_.find(id); found != entries_.end())
-        return found->second;
-    if (entries_.size() >= 32U)
-        prune_dead();
-    const auto& gl = ext();
-    Entry entry;
-    entry.alive = input.allocation_alive();
-    try {
-        glGenTextures(1, &entry.texture);
-        glBindTexture(GL_TEXTURE_2D, entry.texture);
-        gl.CreateMemoryObjectsEXT(1, &entry.memory);
-        const GLint dedicated = GL_TRUE;
-        gl.MemoryObjectParameterivEXT(
-            entry.memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
-        const auto fd = input.export_memory_fd();
-        gl.ImportMemoryFdEXT(entry.memory, input.allocation_size(),
-            GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
-        if (glGetError() != GL_NO_ERROR) {
-            close(fd);
-            throw std::runtime_error { "import program allocation into GL" };
-        }
-        const auto descriptor = input.surface()->descriptor();
-        glTexParameteri(
-            GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.TexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8_OES,
-            static_cast<GLsizei>(descriptor.width),
-            static_cast<GLsizei>(descriptor.height), entry.memory, 0);
-        check("bind external program image");
-        entry.vk_to_gl_sem = import_semaphore(input.export_vk_to_gl_semaphore_fd());
-        entry.gl_to_vk_sem = import_semaphore(input.export_gl_to_vk_semaphore_fd());
-        return entries_.emplace(id, std::move(entry)).first->second;
-    } catch (...) {
-        destroy_entry(entry);
-        throw;
     }
 }
 std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
@@ -156,68 +90,125 @@ std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
         { " GL_EXT_memory_object_fd ", " GL_EXT_semaphore_fd " })
         if (extensions.find(name) == std::string::npos)
             return std::nullopt;
+    if (!functions().complete())
+        return std::nullopt;
     // GLES2 does not expose internal-format queries. EXT_memory_object
     // texture storage uses optimal tiling, matching the Vulkan allocation.
-    GLint count;
+    GLint count = 0;
     glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
     // This renderer owns one Vulkan physical device, not a device group.
-    if (count != 1)
+    if (glGetError() != GL_NO_ERROR || count != 1)
         return std::nullopt;
     GlesProgramTarget::DeviceIdentity device;
-    const auto& procs = ext();
-    procs.GetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, device.uuid.data());
-    procs.GetUnsignedBytevEXT(GL_DRIVER_UUID_EXT, device.driver.data());
-    check("query program device UUID");
+    functions().glGetUnsignedBytei_vEXT(
+        GL_DEVICE_UUID_EXT, 0, device.uuid.data());
+    functions().glGetUnsignedBytevEXT(
+        GL_DRIVER_UUID_EXT, device.driver.data());
+    // Some ES2 drivers advertise FD import but reject the UUID queries.
+    // Without a verified device match only ordinary EGL draws are safe.
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
     return device;
 }
-EglFdProgramTarget::EglFdProgramTarget(
-    EglFdImportCache& cache, std::shared_ptr<GlesProgramTarget> input)
-    : input_ { std::static_pointer_cast<FdProgramTarget>(std::move(input)) }
+void EglFdImport::release()
 {
-    const auto& entry = cache.acquire(*input_);
-    texture_ = entry.texture;
-    vk_to_gl_sem_ = entry.vk_to_gl_sem;
-    gl_to_vk_sem_ = entry.gl_to_vk_sem;
-    glBindTexture(GL_TEXTURE_2D, texture_);
-    wait_for_image(texture_, vk_to_gl_sem_);
+    for (const auto& [key, semaphore] : signals)
+        functions().glDeleteSemaphoresEXT(1, &semaphore);
+    if (ready)
+        functions().glDeleteSemaphoresEXT(1, &ready);
+    if (memory)
+        functions().glDeleteMemoryObjectsEXT(1, &memory);
 }
+
+EglFdProgramTarget::EglFdProgramTarget(
+    EglFdImport& entry, std::shared_ptr<GlesProgramTarget> input)
+    : entry_ { entry }
+    , input_ { std::static_pointer_cast<FdProgramTarget>(std::move(input)) }
+{
+    if (!entry_.memory) {
+        functions().glCreateMemoryObjectsEXT(1, &entry_.memory);
+        const GLint dedicated = GL_TRUE;
+        functions().glMemoryObjectParameterivEXT(
+            entry_.memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+        check("create external program memory");
+        const auto fd = input_->export_memory_fd();
+        functions().glImportMemoryFdEXT(entry_.memory,
+            input_->allocation_size(), GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+        if (glGetError() != GL_NO_ERROR) {
+            close(fd);
+            throw std::runtime_error { "import program allocation into GL" };
+        }
+        const auto descriptor = input_->surface()->descriptor();
+        glTexParameteri(
+            GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        functions().glTexStorageMem2DEXT(GL_TEXTURE_2D,
+            1, GL_RGBA8_OES, static_cast<GLsizei>(descriptor.width),
+            static_cast<GLsizei>(descriptor.height), entry_.memory, 0);
+        check("bind external program image");
+        entry_.ready = import_semaphore(input_->export_ready_fd());
+    }
+    wait_for_image(entry_.texture, entry_.ready);
+    input_->mark_imported();
+}
+
+void EglFdProgramTarget::signal()
+{
+    const auto key = input_->begin_publication();
+    auto& semaphore = entry_.signals[key];
+    if (!semaphore)
+        semaphore = import_semaphore(input_->export_publication_fd());
+    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
+    functions().glSignalSemaphoreEXT(semaphore, 0, nullptr, 1, &entry_.texture, &layout);
+    check("signal external program image");
+}
+
 bool EglFdProgramTarget::queue_release()
 {
-    if (release_queued_ || failed_ || !input_ || !texture_ || !gl_to_vk_sem_ ||
-        eglGetCurrentContext() == EGL_NO_CONTEXT)
+    // Snapshot teardown may follow a failed consumer context restore.
+    if (failed_ || release_queued_ || eglGetCurrentContext() != context_)
         return false;
     release_queued_ = true;
-    const auto& gl = ext();
-    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
-    gl.SignalSemaphoreEXT(gl_to_vk_sem_, 0, nullptr, 1, &texture_, &layout);
-    if (glGetError() == GL_NO_ERROR) {
-        input_->complete_release();
+    try {
+        signal();
+        input_->released();
         return true;
+    } catch (...) {
+        // A failed release must never return this allocation to the pool.
+        return false;
     }
-    return false;
 }
+
 EglFdProgramTarget::~EglFdProgramTarget()
 {
     if (queue_release())
         glFlush();
 }
+std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
+    const GlesRenderer& renderer, const HostSurface& surface)
+{
+    if (!current(renderer, surface))
+        return {};
+    pin_selected_ = true;
+    return input_;
+}
 bool EglFdProgramTarget::publish(DisplayFrame& frame)
 {
-    const auto& gl = ext();
-    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
-    try {
-        gl.SignalSemaphoreEXT(gl_to_vk_sem_, 0, nullptr, 1, &texture_, &layout);
-        glFlush();
-        check("publish external program image");
-        input_->publish_ready();
-        // Acquire the shared allocation again after Vulkan has consumed it.
-        // This also orders subsequent GL writes without a CPU/GPU wait; the
-        // following draw or release flushes the queued wait.
-        wait_for_image(texture_, vk_to_gl_sem_);
-    } catch (...) {
-        failed_ = true;
-        throw;
-    }
+    if (failed_ || release_queued_ || eglGetCurrentContext() != context_)
+        return false;
+    reusable_ = false;
+    // Failure after signalling leaves ownership uncertain. Do not issue a
+    // second signal or allow Vulkan to recycle the image on that path.
+    failed_ = true;
+    signal();
+    glFlush();
+    input_->publish();
+    wait_for_image(entry_.texture, entry_.ready);
+    glFlush();
+    check("queue external program image reacquire");
+    failed_ = false;
+    reusable_ = true;
     frame.pixels.clear();
     frame.host_surface = input_->surface();
     return true;

@@ -171,8 +171,10 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
 {
     const auto add = [&registry](std::string symbol,
                          UserlandHleRegistry::Handler handler) {
-        registry.register_function("/OpenGLES.framework/OpenGLES",
-            std::move(symbol), std::move(handler));
+        const auto abi = symbol == "_glBlendColor" ? UserlandHleRegistry::StateAbi::Words4
+                                                   : UserlandHleRegistry::StateAbi::None;
+        registry.register_state_function("/OpenGLES.framework/OpenGLES",
+            std::move(symbol), std::move(handler), abi);
     };
     const auto query = [this](UserlandHleCall& call, Getter getter) {
         const auto* context = current_context(call);

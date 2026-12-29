@@ -16,6 +16,7 @@
 namespace ilemu {
 
 class AudioDecoder;
+class AudioInput;
 class AudioSink;
 class ControlChannel;
 class DisplayPresenter;
@@ -42,6 +43,7 @@ public:
     [[nodiscard]] virtual std::unique_ptr<ControlChannel> create_control(
         const DeviceModel& device) = 0;
     [[nodiscard]] virtual SessionAudio create_audio() = 0;
+    [[nodiscard]] virtual std::shared_ptr<AudioInput> microphone() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<CameraInput> camera() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<SensorInput> sensors() { return {}; }
     [[nodiscard]] virtual HostMemorySnapshot memory_snapshot() const = 0;

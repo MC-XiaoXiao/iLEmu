@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace ilemu {
-// ARM32 SCM_RIGHTS output. Importing descriptors belongs to soreceive,
+// Darwin SCM_RIGHTS output. Importing descriptors belongs to soreceive,
 // before uiomove; copying this wire data belongs to recvit, after payload.
 class SocketRightsControl {
 public:

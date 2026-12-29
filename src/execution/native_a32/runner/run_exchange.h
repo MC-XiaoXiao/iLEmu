@@ -16,7 +16,7 @@
 enum {
     ILEMU_A32_STREAM = 0,
     ILEMU_A32_LISTENING = 1,
-    ILEMU_A32_WAITING = 2, /* request slot only */
+    ILEMU_A32_WAITING = 2,
 };
 
 /* Old clients use "1". Old runners only check that the variable exists. */
@@ -35,6 +35,38 @@ typedef struct {
     IlemuA32FrameSlot reply;
     uint8_t reply_bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
 } IlemuA32RunExchange;
+
+/* The mapping starts on a page boundary. Each producer owns its cache line. */
+typedef struct {
+    IlemuA32FrameSlot request;
+    uint32_t carrier_tid, run_gen, flags;
+    uint8_t request_padding[48];
+    IlemuA32FrameSlot reply;
+    uint32_t interrupt_gen, active;
+    uint8_t reply_padding[52];
+    uint8_t request_bytes[36 * 1024 - 128];
+    uint8_t reply_bytes[4096];
+} IlemuA32AsyncChannel;
+
+typedef struct {
+    IlemuA32RunExchange control;
+    IlemuA32AsyncChannel async_channels[ILEMU_A32_MAX_ASYNC_CHANNELS];
+} IlemuA32ExchangeV4;
+
+#ifdef __cplusplus
+#define FRAME_ASSERT static_assert
+#else
+#define FRAME_ASSERT _Static_assert
+#endif
+FRAME_ASSERT(offsetof(IlemuA32AsyncChannel, reply) == 64, "separate producers");
+FRAME_ASSERT(sizeof(IlemuA32AsyncChannel) == 10 * 4096, "channel size");
+FRAME_ASSERT(sizeof(IlemuA32ExchangeV4) == 97 * 4096, "V4 size");
+FRAME_ASSERT(sizeof(IlemuA32Header) + sizeof(IlemuA32RunRepair) + sizeof(uint32_t) +
+    sizeof(IlemuA32RunRequest) + ILEMU_A32_SLOT_EXTENSION <=
+    sizeof(((IlemuA32AsyncChannel *)0)->request_bytes), "range repair fits");
+FRAME_ASSERT(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
+    sizeof(uint32_t) * ILEMU_A32_MAX_DIRTY_PAGES <= 4096, "journal fits");
+#undef FRAME_ASSERT
 
 /* Both sides validate the length before computing this offset. */
 static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
@@ -75,6 +107,12 @@ static inline void offer_frame(IlemuA32FrameSlot *slot)
 static inline uint32_t frame_state(const IlemuA32FrameSlot *slot)
 {
     return __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+}
+
+static inline bool reply_offered(const IlemuA32FrameSlot *slot)
+{
+    const uint32_t state = frame_state(slot);
+    return state == ILEMU_A32_LISTENING || state == ILEMU_A32_WAITING;
 }
 
 static inline bool publish_frame(IlemuA32FrameSlot *slot, uint32_t size)

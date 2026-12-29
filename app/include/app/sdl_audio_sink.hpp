@@ -14,6 +14,9 @@
 
 namespace ilemu {
 
+class AudioInput;
+[[nodiscard]] std::shared_ptr<AudioInput> sdl_microphone();
+
 class SdlAudioSink final : public AudioSink {
 public:
     SdlAudioSink();

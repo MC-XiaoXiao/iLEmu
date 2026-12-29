@@ -20,6 +20,7 @@
 #include "foundation/camera_input.hpp"
 #include "foundation/file_page_cache.hpp"
 #include "graphics/surface_plane.hpp"
+#include "graphics/framebuffer_composition.hpp"
 
 namespace ilemu {
 
@@ -32,6 +33,7 @@ class GlesRendererOwner;
 struct SurfaceCpuReadback;
 class SurfaceTransportLease;
 struct HostRectangle;
+struct DisplayFrame;
 
 constexpr std::uint32_t surface_fourcc(char a, char b, char c, char d)
 {
@@ -168,6 +170,8 @@ public:
         // Client-owned images can be rewritten through the original mapping
         // without a writable CoreSurface lock.
         bool client_memory { };
+        // Only set for an owned IOSurface with a resolved non-global property.
+        bool non_global {};
     };
 
     struct Backing {
@@ -189,6 +193,15 @@ public:
         std::uint32_t mapping_size { };
     };
 
+    // Shared CPU-backed surfaces have no process-local address in the store.
+    // Each VM can map the pages at the address required by its client ABI.
+    struct SharedPages {
+        SharedMapping mapping;
+        std::uint32_t data_offset;
+        std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        std::shared_ptr<SurfaceTransportLease> lease;
+    };
+
     void reset();
     void inherit_state(const SurfaceStore& parent);
     // A fresh exec address space has no process-local CoreSurface mappings,
@@ -196,25 +209,81 @@ public:
     // registry; callers import individual mappings through Lookup as firmware
     // passes their IDs between tasks.
     void share_registry(const SurfaceStore& peer);
+    [[nodiscard]] bool process_private(std::uint32_t id) const;
+    void mark_externally_shared(std::uint32_t id);
     // Device-assigned transport names are published explicitly and must not
     // be issued to ordinary automatically numbered surfaces.
     void reserve_identifier(std::uint32_t id);
     [[nodiscard]] std::uint32_t allocate_identifier();
     [[nodiscard]] std::uint64_t publication_watermark() const;
     [[nodiscard]] bool publish(AddressSpace& memory, Backing backing);
+    enum class Lookup { NumericId, ResolvedMachPort };
+    enum class SharedPageOwnership { Borrowed, NewlyAllocated };
+    [[nodiscard]] std::shared_ptr<SurfaceTransportLease> publish_shared_pages(
+        Backing backing, std::uint32_t data_offset,
+        std::vector<std::shared_ptr<GuestPageBacking>> pages,
+        SharedPageOwnership ownership = SharedPageOwnership::Borrowed);
+    [[nodiscard]] std::optional<SharedPages> shared_pages(
+        std::uint32_t id, Lookup lookup = Lookup::NumericId) const;
+    // Logical row and mapping bounds only. Never observes pending pixels.
+    [[nodiscard]] static bool valid_shared_argb(const SharedPages&);
+    [[nodiscard]] static bool same_argb_backing(const SharedPages&, const SharedPages&);
+    [[nodiscard]] static GuestSurfaceWriteTracker* shared_page_tracker(
+        const SharedPages& surface);
+    [[nodiscard]] static SurfacePublicationGate* shared_page_publication_gate(const SharedPages& surface);
+    // Pin before taking a registry or HostSurface lock if the next operation
+    // may inspect or write the shared image, including through a wrapper.
+    [[nodiscard]] static bool pin_shared_argb_access(const SharedPages& surface,
+        SurfaceCpuAccessSet& access);
+    [[nodiscard]] static std::optional<std::vector<std::uint32_t>>
+    read_shared_argb(const SharedPages& surface);
+    [[nodiscard]] static bool fill_shared_argb(const SharedPages& surface,
+        std::uint32_t argb, const HostRectangle& area);
+    // Pixels describe the entire source frame in host row order.
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area);
+    enum class ArgbSource { FullSurface, Rectangle };
+    // Advance expected page versions by the writes performed here. Versions
+    // published by other writers must not be incorporated into this proof.
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations);
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, ArgbSource source);
+    struct PublishedFrameInfo {
+        std::shared_ptr<const DisplayFrame> frame;
+        FramebufferCoverage coverage;
+    };
+    [[nodiscard]] static PublishedFrameInfo find_published_argb_frame_info(
+        const SharedPages& surface, std::uint64_t generation);
+    [[nodiscard]] static PublishedFrameInfo read_frame_pinned(
+        const SharedPages& surface, const SurfacePublicationGate::CpuAccess& pin);
+    static void cache_published_argb_frame(const SharedPages& surface,
+        std::uint64_t generation, std::shared_ptr<const DisplayFrame> frame);
+    [[nodiscard]] static std::shared_ptr<const DisplayFrame> find_published_argb_frame(
+        const SharedPages& surface, std::uint64_t generation);
+    [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
+        std::vector<std::uint32_t>&& pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority,
+        std::optional<FramebufferCoverage> coverage = {});
+    [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
-        std::uint32_t id) const;
+        std::uint32_t id, Lookup lookup = Lookup::NumericId) const;
     // A kernel transport port retains its shared backing independently of
     // every process-local client until the port object itself is reclaimed.
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease>
-    acquire_transport_lease(std::uint32_t id, const HostSurface* expected = nullptr) const;
+    acquire_transport_lease(std::uint32_t id, const HostSurface* expected = nullptr,
+        Lookup lookup = Lookup::NumericId) const;
     [[nodiscard]] bool matches_publication(
         std::uint32_t id, std::uint64_t sequence) const;
     [[nodiscard]] std::optional<Backing> import(
         AddressSpace& memory, std::uint32_t id, std::uint32_t mapping_address);
     [[nodiscard]] std::optional<Backing> import(AddressSpace& memory,
         const SharedMapping& expected, std::uint32_t mapping_address,
-        std::uint64_t* mapping_lease_token);
+        std::uint64_t* mapping_lease_token, Lookup lookup = Lookup::NumericId);
     // CoreSurface wrappers and graphics API surfaces own the shared backing
     // independently. Retain/release local ownership without duplicating the
     // process mapping or the registry's per-store reference.
@@ -291,12 +360,27 @@ public:
         unsigned rotation, bool mirror = false) const;
 
 private:
+    static std::optional<std::vector<std::uint32_t>> gather_argb(const SharedPages& surface);
+    [[nodiscard]] static bool publish_deferred_argb_impl(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority, std::vector<std::uint32_t>* owned,
+        std::optional<FramebufferCoverage> coverage = {});
+    [[nodiscard]] static bool write_shared_argb_impl(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, ArgbSource source,
+        std::optional<std::uint32_t> solid = std::nullopt);
     friend class SurfaceTransportLease;
     bool incremental_imports_ { };
     struct SyncState {
         std::mutex mutex;
         std::vector<std::uint64_t> shared_page_generations;
+        // Initial and cleared surfaces often have a uniform guest baseline.
+        // Preserve it losslessly even across GPU writes and shared aliases.
         std::vector<std::uint32_t> guest_pixel_snapshot;
+        std::size_t uniform_count {};
+        std::uint32_t uniform_pixel {};
+        void compact_snapshot();
+        std::vector<std::uint32_t>& snapshot();
         std::uint64_t guest_gpu_generation { };
         std::shared_ptr<GlesRendererOwner> video_owner;
         std::shared_ptr<HostSurface> video_surface;
@@ -316,8 +400,11 @@ private:
         // Do not keep the hold alive from the registry itself.
         std::weak_ptr<SurfaceTransportLease> transport;
         std::size_t store_references { };
+        // Fork and export permanently revoke GPU flush elision.
+        bool flush_shared { };
     };
     struct SharedRegistry {
+        std::atomic_uint32_t default_scanout_producer_pid_ { };
         mutable std::mutex mutex;
         std::map<std::uint32_t, SharedObject> objects;
         std::set<std::uint32_t> reserved_identifiers;
@@ -340,6 +427,13 @@ private:
     bool update_guest_snapshot(const Backing& backing, HostRectangle rectangle,
         std::span<const std::uint32_t> pixels, bool encode_pixels = false) const;
 
+public:
+    static constexpr std::uint32_t default_scanout_id = 0x100U;
+    std::uint32_t default_scanout_producer() const noexcept
+    {
+        return registry_->default_scanout_producer_pid_.load(std::memory_order_acquire);
+    }
+private:
     mutable std::mutex mutex_;
     std::map<std::uint32_t, Backing> backings_;
     std::map<std::uint32_t, std::size_t> backing_references_;

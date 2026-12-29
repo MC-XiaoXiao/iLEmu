@@ -68,12 +68,20 @@ public:
 
     [[nodiscard]] std::size_t size() const { return deadlines_.size(); }
 
+    // Visit in deadline/key order. The visitor must not mutate this queue.
+    template <typename Visitor>
+    void for_each_due(Deadline now, Visitor&& visit) const
+    {
+        for (auto entry = order_.begin();
+            entry != order_.end() && entry->first <= now; ++entry)
+            for (const auto& key : entry->second)
+                visit(key);
+    }
+
     [[nodiscard]] std::vector<Key> keys_due(Deadline now) const
     {
         std::vector<Key> keys;
-        for (auto entry = order_.begin();
-            entry != order_.end() && entry->first <= now; ++entry)
-            keys.insert(keys.end(), entry->second.begin(), entry->second.end());
+        for_each_due(now, [&](const Key& key) { keys.push_back(key); });
         return keys;
     }
 

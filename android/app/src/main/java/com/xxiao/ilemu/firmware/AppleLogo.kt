@@ -1,5 +1,7 @@
 package com.xxiao.ilemu.firmware
 
+import android.content.Context
+import com.xxiao.ilemu.R
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.Adler32
@@ -11,20 +13,20 @@ import javax.crypto.spec.SecretKeySpec
 internal object AppleLogo {
     data class Image(val width: Int, val height: Int, val pixels: IntArray)
 
-    fun decode(bytes: ByteArray, keys: () -> Pair<String, String>): Image {
+    fun decode(context: Context, bytes: ByteArray, keys: () -> Pair<String, String>): Image {
         require(bytes.size >= 20)
         val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         when (input.getInt(0)) {
-            0x30303938 -> return decode8900(input)
-            0x496d6732 -> return decodeImg2(bytes)
-            0x496d6733 -> return decodeImg3(input, keys)
-            else -> return decodeImage(bytes)
+            0x30303938 -> return decode8900(context, input)
+            0x496d6732 -> return decodeImg2(context, bytes)
+            0x496d6733 -> return decodeImg3(context, input, keys)
+            else -> return decodeImage(context, bytes)
         }
     }
 
-    private fun decode8900(input: ByteBuffer): Image {
+    private fun decode8900(context: Context, input: ByteBuffer): Image {
         val length = input.getInt(12)
-        require(length in 1024..input.capacity() - 2048) { "8900 镜像长度无效" }
+        require(length in 1024..input.capacity() - 2048) { context.getString(R.string.apple_logo_8900_invalid_length) }
         val payload = ByteArray(length)
         input.position(2048)
         input.get(payload)
@@ -36,23 +38,23 @@ internal object AppleLogo {
                 decrypt(payload, hex("188458A6D15034DFE386F23B61D43774"), ByteArray(16))
             }
             4 -> Unit // Unencrypted 1.0 firmware
-            else -> error("不支持的 8900 镜像格式")
+            else -> error(context.getString(R.string.apple_logo_8900_unsupported_format))
         }
-        return decodeImg2(payload)
+        return decodeImg2(context, payload)
     }
 
-    private fun decodeImg2(bytes: ByteArray): Image {
+    private fun decodeImg2(context: Context, bytes: ByteArray): Image {
         require(bytes.size >= 1024)
         val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        require(header.getInt(0) == 0x496d6732 && header.getInt(4) == 0x6c6f676f) { "IMG2 不是启动 Logo" }
+        require(header.getInt(0) == 0x496d6732 && header.getInt(4) == 0x6c6f676f) { context.getString(R.string.apple_logo_img2_not_boot_logo) }
         val padded = header.getInt(16)
         val length = header.getInt(20)
-        require(padded in 64..bytes.size - 1024 && length in 64..padded) { "IMG2 长度无效" }
-        return decodeImage(bytes.copyOfRange(1024, 1024 + length))
+        require(padded in 64..bytes.size - 1024 && length in 64..padded) { context.getString(R.string.apple_logo_img2_invalid_length) }
+        return decodeImage(context, bytes.copyOfRange(1024, 1024 + length))
     }
 
-    private fun decodeImg3(input: ByteBuffer, keys: () -> Pair<String, String>): Image {
-        require(input.getInt(4) == input.capacity()) { "IMG3 长度不符" }
+    private fun decodeImg3(context: Context, input: ByteBuffer, keys: () -> Pair<String, String>): Image {
+        require(input.getInt(4) == input.capacity()) { context.getString(R.string.apple_logo_img3_length_mismatch) }
         input.position(20)
         while (input.remaining() >= 12) {
             val type = input.int
@@ -66,11 +68,11 @@ internal object AppleLogo {
                     val (key, iv) = keys()
                     decrypt(payload, hex(key), hex(iv))
                 }
-                return decodeImage(payload.copyOf(length))
+                return decodeImage(context, payload.copyOf(length))
             }
             input.position(input.position() + size - 12)
         }
-        error("IMG3 缺少 Logo 数据")
+        error(context.getString(R.string.apple_logo_img3_missing_data))
     }
 
     private fun decrypt(payload: ByteArray, key: ByteArray, iv: ByteArray) {
@@ -87,24 +89,24 @@ internal object AppleLogo {
 
     private fun isImage(data: ByteArray) = data.size >= 64 && String(data, 0, 8, Charsets.US_ASCII) == "iBootIm\u0000"
 
-    private fun decodeImage(data: ByteArray): Image {
+    private fun decodeImage(context: Context, data: ByteArray): Image {
         require(isImage(data))
         val header = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val checksum = header.getInt(8)
         if (checksum != 0) {
             val actual = Adler32().apply { update(data, 12, data.size - 12) }
-            require(actual.value.toInt() == checksum) { "Logo 校验失败" }
+            require(actual.value.toInt() == checksum) { context.getString(R.string.apple_logo_checksum_failed) }
         }
         require(header.getInt(12) == 0x6c7a7373) // lzss
         val stride = when (header.getInt(16)) {
             0x67726579 -> 2 // grey
             0x61726762 -> 4 // argb
-            else -> error("不支持的 Logo 颜色格式")
+            else -> error(context.getString(R.string.apple_logo_unsupported_color_format))
         }
         val width = header.getShort(20).toInt()
         val height = header.getShort(22).toInt()
         require(width in 1..4096 && height in 1..4096 && width * height <= 4 * 1024 * 1024)
-        val raw = expand(data, width * height * stride)
+        val raw = expand(context, data, width * height * stride)
         fun channel(i: Int) = raw[i].toInt() and 255
         return Image(width, height, IntArray(width * height) { index ->
             val i = index * stride
@@ -115,14 +117,14 @@ internal object AppleLogo {
         })
     }
 
-    private fun expand(data: ByteArray, size: Int): ByteArray {
+    private fun expand(context: Context, data: ByteArray, size: Int): ByteArray {
         val window = ByteArray(4096) { 0x20 }
         var cursor = 4096 - 18
         var source = 64
         val output = ByteArray(size)
         var count = 0
         fun next(): Int {
-            require(source < data.size) { "Logo 数据不完整" }
+            require(source < data.size) { context.getString(R.string.apple_logo_incomplete_data) }
             return data[source++].toInt() and 255
         }
         fun put(value: Byte) {

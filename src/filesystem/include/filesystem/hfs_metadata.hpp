@@ -91,6 +91,7 @@ namespace attribute {
     inline constexpr std::uint32_t file_total_size = 0x00000002U;
     inline constexpr std::uint32_t file_allocation_size = 0x00000004U;
     inline constexpr std::uint32_t file_io_block_size = 0x00000008U;
+    inline constexpr std::uint32_t file_clump_size = 0x00000010U;
     inline constexpr std::uint32_t file_device_type = 0x00000020U;
     inline constexpr std::uint32_t file_data_length = 0x00000200U;
     inline constexpr std::uint32_t file_data_allocation_size = 0x00000400U;
@@ -101,12 +102,15 @@ namespace attribute {
     inline constexpr std::uint32_t file_supported_mask = 0x0000362fU;
 } // namespace attribute
 
+enum class AttributeTimeLayout { Time32, Time64 };
+
 struct AttributeRequest {
     std::uint32_t common { };
     std::uint32_t volume { };
     std::uint32_t directory { };
     std::uint32_t file { };
     std::uint32_t fork { };
+    AttributeTimeLayout time_layout { AttributeTimeLayout::Time32 };
 };
 
 using HostIdentity = std::array<std::uint64_t, 2>;
@@ -245,6 +249,11 @@ public:
     [[nodiscard]] static std::vector<std::byte> pack_attributes(
         const Metadata& metadata, const AttributeRequest& request,
         std::string_view guest_path = { });
+    [[nodiscard]] static bool valid_directory_request(const AttributeRequest& request);
+    [[nodiscard]] static std::size_t directory_entry_budget(
+        const AttributeRequest& request);
+    [[nodiscard]] static std::vector<std::byte> pack_directory_entry(
+        const Metadata& metadata, const AttributeRequest& request);
     [[nodiscard]] static bool valid_bulk_request(
         const AttributeRequest& request);
     [[nodiscard]] static std::vector<std::byte> pack_returned_attributes(
@@ -283,5 +292,10 @@ private:
     // Copies belong to the same mounted volume and share observed vnode paths.
     std::shared_ptr<CatalogIndex> catalog_;
 };
+
+// Append a Darwin extended directory entry if the record fits the buffer.
+[[nodiscard]] bool append_directory_entry64(std::vector<std::byte>& buffer,
+    std::size_t capacity, std::string_view name, std::uint64_t catalog_id,
+    std::uint64_t seek_offset, std::uint8_t type);
 
 } // namespace ilemu::hfs

@@ -59,12 +59,14 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -81,6 +83,8 @@
 #include "foundation/darwin_version.hpp"
 #include "foundation/deadline_queue.hpp"
 #include "foundation/device_display_profile.hpp"
+#include "foundation/device_identity.hpp"
+#include "foundation/device_input_profile.hpp"
 #include "foundation/device_peripheral_profiles.hpp"
 #include "foundation/device_security_profile.hpp"
 #include "foundation/display_geometry.hpp"
@@ -101,11 +105,13 @@
 #include "kernel/nexus_registry.hpp"
 #include "kernel/diagnostic_snapshot.hpp"
 #include "kernel/vnode_watch.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "mach/mach_namespace.hpp"
 #include "mach/mach_port_object.hpp"
 #include "mach/receive_queue_generation.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "media/audio_output_gain.hpp"
+#include "network/apple80211_event_stream.hpp"
 #include "network/darwin_network_abi.hpp"
 #include "network/darwin_route_socket.hpp"
 #include "network/isolated_stream.hpp"
@@ -116,18 +122,28 @@
 namespace ilemu {
 namespace kernel_iokit::camera { struct IspClient; struct H3Client; }
 
+class AddressSpace64;
+class DarwinPthreadRuntime;
+namespace bsd {
+struct PosixSemaphoreObject;
+}
+
 class HostFileRenameRequest;
 class HostFileRenamer;
 class HostFileSyncRequest;
 class HostFileSynchronizer;
 class HostFileMappingPreparer;
 
+class Arm64DisplayResources;
 class HostSocket;
+struct Arm64SocketDescription;
 class KeyStore;
 class SurfaceTransportLease;
+class WifiState;
+struct Arm64WifiScanResults;
 class TaskSyscallCounters;
 class TaskVmEvents;
-namespace bsd::sandbox { class Extensions; }
+namespace bsd::sandbox { class Extensions; class SeatbeltProfile; }
 namespace bsd::kernel_control { struct Endpoint; }
 
 // Shared with the process table so remote setpgid is visible immediately.
@@ -136,7 +152,10 @@ class ProcessMembership {
 public:
     ProcessMembership() = default;
     ProcessMembership(const ProcessMembership& source)
-        : session { source.session }, group_ { source.group() } { }
+        : session { source.session }
+        , group_ { source.group() }
+        , login_name_ { source.login_name_ }
+    { }
     [[nodiscard]] std::uint32_t group() const
     {
         return group_.load(std::memory_order_relaxed);
@@ -145,11 +164,22 @@ public:
     {
         group_.store(group, std::memory_order_relaxed);
     }
+    // Fork shares the session login. setsid copies the current name into
+    // the new session. Callers hold mach_mutex for these operations.
+    const std::string& login_name() const { return *login_name_; }
+    void set_login_name(std::string name) { *login_name_ = std::move(name); }
+    void begin_session(std::uint32_t id)
+    {
+        login_name_ = std::make_shared<std::string>(*login_name_);
+        session = id;
+        join(id);
+    }
     // Session changes only for the calling task, under mach_mutex. Remote
     // group changes share that lock, but getpgrp needs no new lock or scan.
     std::uint32_t session { };
 private:
     std::atomic<std::uint32_t> group_ { };
+    std::shared_ptr<std::string> login_name_ { std::make_shared<std::string>() };
 };
 
 struct ProcessContext {
@@ -160,8 +190,11 @@ struct ProcessContext {
     std::uint32_t audit_session_id { 1U };
     std::uint32_t uid { };
     std::uint32_t effective_uid { };
+    std::optional<std::uint32_t> saved_uid;
     std::uint32_t gid { };
     std::uint32_t effective_gid { };
+    std::optional<std::uint32_t> saved_gid;
+    bool credentials_changed { };
     CredentialGroups groups;
     std::shared_ptr<const PersonaInfo> persona;
     std::uint32_t file_creation_mask { 0022 };
@@ -184,10 +217,8 @@ struct ProcessContext {
         xnu::scheduler::default_base_priority
     };
     std::int32_t nice_value { };
-    // Darwin 9.3/10.0's iopolicysys(2) keeps the disk policy separately for
-    // the process and current thread. These are the old four-policy values;
-    // later XNU iotypes and policy values are intentionally not represented in
-    // this Guest ABI state.
+    // iopolicysys(2) tracks the disk policy separately for the process
+    // and each thread. Each guest ABI validates its supported policy values.
     std::uint32_t disk_io_policy { };
     std::map<std::uint32_t, std::uint32_t> thread_disk_io_policies;
     bool exited { };
@@ -213,8 +244,10 @@ struct KeventRegistration {
     bool deferred_delete { };
     std::uint32_t clear_available { };
     std::uint64_t clear_source_generation { };
+    mutable std::uint64_t inactive_process_generation { };
     std::uint64_t process_exec_generation { };
     std::uint64_t process_exit_generation { };
+    std::uint64_t necp_poll_generation { };
     // EVFILT_MACHPORT readiness is immutable while its receive-object queue
     // generation is unchanged. Cache only a negative observation; positive
     // readiness is always re-evaluated so consuming a message cannot leave a
@@ -231,6 +264,8 @@ struct KeventRegistration {
     // A disabled dispatch knote remains bound while its worker runs the
     // handler. New message overrides still apply until that worker returns.
     std::optional<std::uint32_t> workqueue_servicer;
+    mutable std::uint64_t resolved_mach_space_generation { };
+    mutable std::uint32_t resolved_mach_object { }, resolved_mach_type { }, resolved_mach_pid { };
 };
 
 struct PendingWait {
@@ -315,6 +350,7 @@ struct PendingSocketRead {
     std::optional<std::uint64_t> deadline;
     std::vector<GuestReadVector> vectors {};
     std::shared_ptr<FseventRead> fsevent_read {};
+    bool peek { };
 };
 
 struct PendingHostConnect {
@@ -424,7 +460,6 @@ struct PendingUlockWait {
     std::uint32_t address { };
     std::uint32_t opcode { };
     std::uint32_t flags { };
-    std::uint64_t sequence { };
     std::optional<std::uint64_t> deadline;
     bool awakened { };
 };
@@ -467,13 +502,17 @@ struct SocketReceiveQueue;
 
 struct SocketPairLifetime {
     explicit SocketPairLifetime(std::uint32_t type = darwin::socket::stream,
-        std::shared_ptr<IoObjectGeneration> events = { })
-        : socket_type { type }, io_events { std::move(events) } { }
+        std::shared_ptr<IoObjectGeneration> events = { },
+        std::shared_ptr<std::atomic_uint64_t> generation = { })
+        : socket_type { type }, io_events { std::move(events) }
+        , io_generation { std::move(generation) } { }
 
     const std::uint32_t socket_type;
     const std::shared_ptr<IoObjectGeneration> io_events;
     const std::uint32_t io_object_id { io_events ? allocate_io_object_id() : 0U };
+    const std::shared_ptr<std::atomic_uint64_t> io_generation;
 
+    std::atomic_uint64_t readiness_generation { 1 };
     std::array<std::atomic_bool, 2> read_open { true, true };
     std::array<std::atomic_bool, 2> write_open { true, true };
     std::array<std::atomic_uint32_t, 2> last_pid { 0U, 0U };
@@ -499,9 +538,12 @@ struct SocketPairOpenDescription {
             return;
         lifetime->read_open[side].store(false, std::memory_order_release);
         lifetime->write_open[side].store(false, std::memory_order_release);
+        ++lifetime->readiness_generation;
         // The last reference may live in SCM_RIGHTS or a pending accept.
         if (lifetime->io_events)
             lifetime->io_events->note_enqueue(lifetime->io_object_id);
+        if (lifetime->io_generation)
+            lifetime->io_generation->fetch_add(1, std::memory_order_release);
     }
 };
 
@@ -570,6 +612,7 @@ struct SocketPairEndpoint {
         if (description && description->lifetime) {
             description->lifetime->write_open[side].store(
                 false, std::memory_order_release);
+            ++description->lifetime->readiness_generation;
         }
     }
 };
@@ -612,6 +655,7 @@ struct KernelSharedState {
     HidEventQueue hid_event_queue;
     std::shared_ptr<SensorInput> sensors;
     std::shared_ptr<class CameraInput> camera_input;
+    std::shared_ptr<class AudioInput> audio_input;
     CameraHardwareProfile camera_profile { };
     CompassDevice compass;
     DarwinKernelIdentity darwin_kernel_identity;
@@ -627,6 +671,9 @@ struct KernelSharedState {
     std::string device_board_config;
     std::string device_hardware_model;
     std::string device_model_number;
+    std::optional<DeviceIdentity::ProductId> device_product_id;
+    std::optional<DeviceInputProfile::RingerSwitchFunction>
+        ringer_switch_function;
     std::uint64_t device_ram_bytes { };
     std::vector<std::byte> graphics_services_capability_memory;
     std::uint32_t device_cpu_type { arm_mach_cpu_type };
@@ -674,6 +721,22 @@ struct KernelSharedState {
         std::array<std::byte, 16> ipv4_gateway { };
         std::array<std::byte, 28> ipv6_address { };
         std::array<std::byte, 28> ipv6_netmask { };
+        std::uint64_t extended_flags { };
+        // if_nsreq (xnu-3248): configd owns an opaque network identifier
+        // for each address family, distinct from the interface's MAC.
+        struct Signature {
+            darwin::network::InterfaceSignature data { };
+            std::uint8_t length { };
+        };
+        Signature ipv4_signature { };
+        Signature ipv6_signature { };
+        std::uint32_t generation { };
+
+        [[nodiscard]] bool is_expensive() const
+        {
+            return (extended_flags &
+                       darwin::network::interface_extended_flag_expensive) != 0;
+        }
     };
     struct KernelEvent {
         std::uint32_t identifier { };
@@ -682,6 +745,18 @@ struct KernelSharedState {
         std::uint32_t event_subclass { };
         std::uint32_t event_code { };
         std::vector<std::byte> bytes;
+    };
+    // As in XNU's kev_post_msg, filter on delivery. Changing a filter
+    // must neither discard queued datagrams nor replay older broadcasts.
+    struct SystemEventSocket {
+        std::array<std::uint32_t, 3> filter { 0xffffffffU, 0, 0 };
+        std::deque<std::shared_ptr<const KernelEvent>> pending;
+        std::uint32_t pending_bytes { };
+        std::uint64_t read_generation { };
+
+        void enqueue(const std::shared_ptr<const KernelEvent>& event);
+        [[nodiscard]] std::span<const std::byte> next() const;
+        void consume();
     };
     struct RouteSocketMessage {
         std::uint32_t identifier { };
@@ -699,6 +774,7 @@ struct KernelSharedState {
         std::string path;
         std::string source;
         std::uint32_t flags { };
+        std::optional<std::uint64_t> mounted_wall_nanoseconds { };
     };
     struct MachMessage {
         enum class GraphicsInputKind {
@@ -779,6 +855,8 @@ struct KernelSharedState {
     struct PendingUnixConnection {
         SocketPairEndpoint endpoint;
         std::shared_ptr<SocketOptions> options;
+        std::vector<std::byte> peer_address { };
+        std::optional<std::string> peer_guest_path { };
     };
     struct UnixListener {
         std::uint32_t owner_pid { };
@@ -786,6 +864,10 @@ struct KernelSharedState {
         std::deque<PendingUnixConnection> pending_endpoints;
         std::optional<bsd::LocalSocketCredentials> credentials { };
         std::shared_ptr<SocketOptions> options;
+        std::vector<std::byte> address { };
+        std::size_t queue_limit { 128 };
+        std::uint64_t connection_generation { };
+        std::shared_ptr<std::atomic_uint64_t> readiness_generation { std::make_shared<std::atomic_uint64_t>(1) };
     };
     struct DescriptorTransfer {
         enum class Kind : std::uint8_t { File, Virtual };
@@ -815,6 +897,9 @@ struct KernelSharedState {
         std::string bound_name;
         bool listening { };
         std::vector<KeventRegistration> kqueue_registrations;
+        std::shared_ptr<Arm64SocketDescription> arm64_socket;
+        std::string guest_file_path;
+        std::optional<int> arm64_console;
 
         [[nodiscard]] bool sendable_file_type() const
         {
@@ -836,13 +921,21 @@ struct KernelSharedState {
         Darwin11_0,
     };
     std::optional<PlatformTrustCache> platform_trust_cache;
+    // Read-only firmware vnode generation and exact fsignatures_t request.
+    // Protected by filesystem_mutex and scoped to this VM's trust cache.
+    using VerifiedCodeKey = std::pair<GuestFileGeneration, std::array<std::uint64_t, 3>>;
+    std::map<VerifiedCodeKey, std::shared_ptr<const GuestVerifiedCodeFile>> verified_code_files;
+    std::uint32_t seatbelt_enforcement { };
     struct ProcessRecord {
+        std::weak_ptr<EventPollGate::Signal> poll_signal;
         std::uint32_t parent_pid { };
         std::shared_ptr<ProcessMembership> membership { std::make_shared<ProcessMembership>() };
         std::uint32_t uid { };
         std::uint32_t effective_uid { };
         std::uint32_t gid { };
         std::uint32_t effective_gid { };
+        std::optional<std::uint32_t> saved_uid;
+        std::optional<std::uint32_t> saved_gid;
         CredentialGroups groups;
         std::shared_ptr<const PersonaInfo> persona;
         std::int32_t nice_value { };
@@ -859,12 +952,14 @@ struct KernelSharedState {
         ChildWaitStatus child_wait_status;
         std::string command;
         std::string executable_path;
+        bool vfs_no_remote_hang { };
         std::vector<std::string> arguments;
         std::vector<std::string> environment;
         GraphicsInputAbi graphics_input_abi { GraphicsInputAbi::Darwin9_0 };
         std::vector<std::byte> code_signature_entitlements;
         std::uint32_t code_signing_flags { };
         std::string code_signing_identity;
+        std::shared_ptr<const bsd::sandbox::SeatbeltProfile> seatbelt_profile;
         std::optional<CoreAnimationRemoteAbi> core_animation_remote_abi;
         DisplayOrientation display_orientation { DisplayOrientation::Portrait };
         ApplicationDisplay application_display;
@@ -874,6 +969,7 @@ struct KernelSharedState {
         std::uint64_t incarnation { };
         std::uint64_t parent_incarnation { };
         std::uint64_t child_wait_generation { };
+        bool suppress_child_exit_signal { };
         std::uint32_t voluntary_context_switches { };
         ProcessResourceUsage children_resource_usage;
         ProcessResourceUsage exit_resource_usage;
@@ -907,13 +1003,17 @@ struct KernelSharedState {
         // P_INVFORK/P_LINVFORK survives a failed exec attempt.
         bool in_vfork { };
         bool has_executed { };
+        bool credentials_changed { };
+        bool ptrace_attach_denied { };
         std::shared_ptr<ProcessExecutionPolicy> execution_policy {
             std::make_shared<ProcessExecutionPolicy>()
         };
+        Arm64PidRusage arm64_pid_rusage;
     };
     struct ProcessKeventState {
         std::uint64_t exec_generation { };
         std::uint64_t exit_generation { };
+        std::uint64_t fork_generation { };
         std::uint32_t wait_status { };
     };
     struct IOKitNotification {
@@ -921,6 +1021,18 @@ struct KernelSharedState {
         std::uint32_t notification_port { };
         std::string type;
         std::vector<std::byte> matching;
+    };
+    struct IOKitIterator {
+        enum class Kind { Collection, MatchingNotification };
+        std::deque<std::uint32_t> pending;
+        Kind kind { Kind::Collection };
+
+        [[nodiscard]] std::string_view class_name() const
+        {
+            return kind == Kind::MatchingNotification
+                       ? "IOServiceUserNotification"
+                       : "OSCollectionIterator";
+        }
     };
     struct IOKitRegistryProperty {
         enum class Kind {
@@ -961,7 +1073,11 @@ struct KernelSharedState {
         AppleKeyStore,
         AppleEffaceableStorage,
         MultitouchHid,
+        AmbientLightHid,
         HidEventService,
+        PowerRoot,
+        Baseband,
+        NetworkStack,
     };
     struct IOKitService {
         std::string class_name;
@@ -995,6 +1111,7 @@ struct KernelSharedState {
         std::uint32_t service_port { };
         std::uint32_t owner_pid { };
         std::uint32_t type { };
+        std::string baseband_client_label { };
     };
     struct IOKitMbxConnectionState {
         struct Resource {
@@ -1022,7 +1139,22 @@ struct KernelSharedState {
             std::uint32_t exposed_size { };
         };
 
+        struct Arm64SurfaceResource {
+            std::uint64_t base { };
+            std::uint64_t size { };
+            std::shared_ptr<SurfaceTransportLease> surface;
+        };
+
+        struct Arm64MemoryMapping {
+            std::uint64_t address { };
+            std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        };
+
         std::map<std::uint32_t, MemoryMapping> memory_mappings;
+        std::uint64_t arm64_device_arena { };
+        std::map<std::uint32_t, Arm64MemoryMapping> arm64_memory_mappings;
+        std::uint32_t next_arm64_resource_id { 1 };
+        std::map<std::uint32_t, Arm64SurfaceResource> arm64_surfaces;
         bool shared_created { };
         bool context_created { };
         // Connection object named by IOConnectAddClient.  The SGX shared
@@ -1048,19 +1180,27 @@ struct KernelSharedState {
         std::map<std::uint32_t, MemoryMapping> memory_mappings;
         bool started { };
     };
+    struct Arm64HidConnection {
+        std::uint64_t queue { };
+        std::uint32_t notification_port { };
+        bool started { };
+    };
     struct IOKitInterestNotification {
         std::uint32_t owner_pid { };
         std::uint32_t wake_port { };
         std::string type;
-        std::vector<std::uint32_t> reference;
+        std::vector<std::uint64_t> reference;
+        std::uint32_t service_object { };
+        bool holds_wake_port { };
     };
     struct IOKitDisplayVSync {
         std::uint32_t owner_pid { };
         std::uint32_t notification_port { };
         std::uint32_t notification_type { };
-        std::uint32_t registration_reference { };
+        std::uint64_t registration_reference { };
         std::uint64_t registration_generation { };
-        std::array<std::uint32_t, 8> async_reference { };
+        std::array<std::uint64_t, 8> async_reference { };
+        bool wide_notification { };
         // Host-only observation of the guest thread that most recently entered
         // the real framebuffer notification callback. It is used only to choose
         // a bounded scheduler lease; it is not exposed to the guest and does
@@ -1068,6 +1208,7 @@ struct KernelSharedState {
         std::optional<std::uint32_t> last_callback_processor;
         std::uint32_t callback_thread_object { };
         std::uint64_t callback_image_epoch { };
+        mutable std::uint64_t callback_verified_thread_gen { }, callback_verified_proc_gen { };
         std::chrono::steady_clock::time_point callback_started { };
         // The receive can complete synchronously inside mach_msg while its
         // Guest thread is already running, bypassing the host polling wake
@@ -1082,6 +1223,14 @@ struct KernelSharedState {
         // Dispatch policy bounds preference; queued work retains its owner
         // until receive/callback consumption, rather than losing it to a timer.
         std::chrono::steady_clock::time_point notification_queued_at { };
+        // Carry the physical edge and original enqueue time through copyout.
+        // A newer notification may arrive before the previous callback begins.
+        struct Pulse {
+            std::uint64_t edge {};
+            std::chrono::steady_clock::time_point queued {};
+            bool operator==(const Pulse&) const = default;
+        };
+        Pulse notification_pulse, receiver_pulse, callback_pulse;
         std::uint64_t receiver_sequence { };
         // Host-only completion watermark for queued VSync notifications. The
         // sequence advances only when a real Mach message is enqueued, and this
@@ -1102,6 +1251,8 @@ struct KernelSharedState {
     };
     struct IOKitDisplayConnectionState {
         std::uint32_t requested_power_state { };
+        std::uint32_t pending_swap_token { };
+        std::uint32_t signaled_swap_layers { };
     };
     struct IOKitAudioConnectionState {
         struct MemoryMapping {
@@ -1111,7 +1262,8 @@ struct KernelSharedState {
         };
         struct StreamState {
             std::vector<std::byte> current_format;
-            bool active { };
+            // Some HALs select a source without setting stream activity.
+            std::optional<bool> active;
         };
 
         std::uint32_t notification_port { };
@@ -1121,6 +1273,7 @@ struct KernelSharedState {
         std::map<std::uint32_t, StreamState> streams;
         std::map<std::uint32_t, std::uint32_t> control_values;
         std::vector<std::byte> nominal_sample_rate;
+        std::optional<bool> microphone_selected;
         bool running { };
     };
     struct IOKitCameraAcceleratorConnectionState {
@@ -1298,6 +1451,7 @@ struct KernelSharedState {
     };
     struct MachMemoryObject {
         std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        std::shared_ptr<VmPurgableObject> purgable { };
     };
     struct MachMemoryEntry {
         std::shared_ptr<MachMemoryObject> object;
@@ -1352,6 +1506,10 @@ struct KernelSharedState {
     std::string hostname { "localhost" };
     std::array<std::uint32_t, 2> task_for_pid_groups { };
     mutable std::mutex network_mutex;
+    std::uint32_t network_statistics_collection { 1 };
+    // N51 configures CGA quiet mode. This setting is separate from SEND's
+    // active state, which requires CGA setup in the IPv6 protocol backend.
+    std::uint32_t ipv6_send_configured_mode { 1 };
     std::shared_ptr<darwin::necp::Clients> network_policy_clients {
         std::make_shared<darwin::necp::Clients>()
     };
@@ -1370,13 +1528,27 @@ struct KernelSharedState {
                      darwin::network::media_type_ieee80211,
                      virtual_network::interface_mac_address, 6 } },
     };
+    // ARM64 wireless requests and their published events share socket_mutex.
+    std::optional<std::uint64_t> arm64_wifi_scan_deadline;
+    std::shared_ptr<Arm64WifiScanResults> arm64_wifi_scan_results;
+    std::optional<std::uint64_t> arm64_wifi_association_deadline;
     std::uint32_t next_kernel_event_identifier { 1 };
-    std::deque<KernelEvent> kernel_events;
+    std::deque<KernelEvent> kernel_events; // ARM64 subscriptions use event IDs.
+    // One listener per open description, shared by dup/fork. Both the
+    // listener lists and the receive queues are protected by socket_mutex.
+    std::vector<std::weak_ptr<SystemEventSocket>> system_event_listeners;
+    std::vector<std::weak_ptr<darwin::network::apple80211_driver::EventStream>>
+        wifi_event_listeners;
     darwin::route::Table route_table;
     mutable std::mutex route_socket_mutex;
     std::uint32_t next_route_message_identifier { 1 };
     std::uint64_t next_route_socket_identifier { 1 };
     std::deque<RouteSocketMessage> route_socket_messages;
+    [[nodiscard]] std::vector<MountEntry> mount_snapshot() const
+    {
+        const std::lock_guard lock { filesystem_mutex };
+        return mounts;
+    }
     std::vector<MountEntry> mounts { { "hfs", "/", "/dev/disk0s1",
         0x00005001U } };
     std::vector<std::byte> nvram_serialized;
@@ -1389,7 +1561,7 @@ struct KernelSharedState {
     xnu::ipc::PortObjectTable mach_port_objects;
     // XNU exposes an opaque context value on receive rights. The value
     // follows the ipc_port object when its receive right moves between tasks.
-    std::map<std::uint32_t, std::uint64_t> mach_port_contexts;
+    std::unordered_map<std::uint32_t, std::uint64_t> mach_port_contexts;
     // Audit sessions expose stable kernel-owned receive objects. Processes
     // hold ordinary Send names and can use those capabilities to join.
     std::map<std::uint32_t, std::uint32_t> audit_session_port_objects;
@@ -1399,11 +1571,11 @@ struct KernelSharedState {
     std::map<std::uint32_t, std::array<std::uint32_t, 3>> mach_registered_ports;
     // Send rights captured by queued messages count as extant for no-senders
     // even though they no longer need a sender-local ipc_entry.
-    std::map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_inflight_send_rights;
     // Kernel-owned task metadata (for example task special ports) retains a
     // Send-like reference independently of every guest ipc_space. Keep that
     // reference visible to no-senders and transient-object reclaimers.
-    std::map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_kernel_send_rights;
     // Port teardown can discard a queued right that points back to the same
     // object. Keep removal idempotent while that recursive ipc_right path is
     // unwinding; otherwise the queue sidecar is visited after its owner has
@@ -1413,12 +1585,12 @@ struct KernelSharedState {
         std::uint32_t set_object { };
         std::uint64_t wait_queue_sequence { };
     };
-    std::map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
     // XNU links a port's wait queue to every containing port-set wait
     // queue. The links share FIFO order with direct receive waiters, so the
     // reverse topology and its insertion sequence are semantic state rather
     // than a derived lookup cache.
-    std::map<std::uint32_t, std::vector<MachPortSetLink>>
+    std::unordered_map<std::uint32_t, std::vector<MachPortSetLink>>
         mach_port_set_links_by_member;
     // XNU keeps a prepost queue for each port set. A member is linked
     // while its message queue is non-empty and is moved to the tail after a
@@ -1462,6 +1634,7 @@ struct KernelSharedState {
         }
         note_mach_queue_topology_change_locked(member_object);
         note_mach_queue_topology_change_locked(set_object);
+        handoff_queued_mach_messages_locked(member_object);
         return true;
     }
 
@@ -1547,8 +1720,16 @@ struct KernelSharedState {
     // caller's task-local Mach name. Keep task identity separate from generic
     // receive ownership so pid_for_task cannot mistake a service for a task.
     std::map<std::uint32_t, std::uint32_t> task_port_pids;
+    // Published by each ARM64 kernel for the lifetime of its guest map.
+    std::map<std::uint32_t, AddressSpace64*> arm64_task_address_spaces;
     std::map<std::uint32_t, std::uint32_t> task_resume_port_pids;
     std::function<void(std::uint32_t, bool)> task_runnable_handler;
+    std::function<void(std::uint32_t)> task_wait_handler;
+    void note_task_wait_locked(std::uint32_t task)
+    {
+        if (task_wait_handler)
+            task_wait_handler(task);
+    }
     // XNU exposes itk_nself as a distinct, read-only task-name capability.
     // Keeping it separate prevents task_name_for_pid from accidentally
     // granting task-control MIG operations through an identity-only port.
@@ -1564,22 +1745,26 @@ struct KernelSharedState {
         std::uint32_t pid { };
         std::chrono::steady_clock::time_point deadline;
         std::chrono::steady_clock::time_point propagate_until;
+        std::uint32_t reply_object {};
     };
     std::vector<ForegroundIpcBoostEntry> foreground_ipc_boosts;
     std::atomic<bool> foreground_ipc_boosts_active { false };
 
     void note_foreground_ipc_boost_locked(std::uint32_t target_pid,
         bool direct, std::chrono::steady_clock::time_point deadline,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+        std::uint32_t reply_object = 0)
     {
         constexpr std::size_t limit = 16;
         const ForegroundIpcBoostEntry boost { target_pid, deadline,
-            direct ? deadline : std::chrono::steady_clock::time_point::min() };
+            direct ? deadline : std::chrono::steady_clock::time_point::min(), reply_object };
         auto& boosts = foreground_ipc_boosts;
         std::erase_if(boosts,
             [now](const auto& entry) { return entry.deadline <= now; });
         const auto found = std::find_if(boosts.begin(), boosts.end(),
-            [target_pid](const auto& entry) { return entry.pid == target_pid; });
+            [=](const auto& entry) {
+                return entry.pid == target_pid && entry.reply_object == reply_object;
+            });
         if (found != boosts.end()) {
             // Indirect traffic neither revokes nor renews a direct grant.
             found->deadline = std::max(found->deadline, deadline);
@@ -1606,8 +1791,8 @@ struct KernelSharedState {
     {
         if (foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
             for (const auto& entry : foreground_ipc_boosts)
-                if (entry.pid == pid && now < entry.deadline)
-                    return now < entry.propagate_until ? 1U : 0U;
+                if (entry.pid == pid && now < entry.propagate_until)
+                    return 1U;
         }
         return 0;
     }
@@ -1634,7 +1819,8 @@ struct KernelSharedState {
         if (foreground_ipc_boosts.empty())
             foreground_ipc_boosts_active.store(false, std::memory_order_release);
         for (const auto& entry : foreground_ipc_boosts)
-            out.push_back(entry.pid);
+            if (std::find(out.begin(), out.end(), entry.pid) == out.end())
+                out.push_back(entry.pid);
     }
 
     // launchd's actual temporary-owner binding; the importance model remains
@@ -1653,11 +1839,19 @@ struct KernelSharedState {
     MachSendWaiters mach_send_waiters;
     using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
     MachReceiveWaiters mach_receive_waiters;
-    std::optional<XnuThreadId> handoff_mach_message_locked(
+    std::optional<std::size_t> preferred_pending_mach_receiver_locked(
+        std::uint32_t task, std::uint32_t object) const;
+    [[nodiscard]] MachReceiveWaiters::Ticket* preferred_mach_receive_waiter_locked(
+        std::uint32_t destination);
+    std::optional<XnuThreadId> handoff_mach_message_locked(std::uint32_t destination, MachMessage& message);
+    std::optional<XnuThreadId> assign_mach_message_to_waiter_locked(
         std::uint32_t destination, MachMessage& message);
+    void handoff_queued_mach_messages_locked(std::uint32_t destination);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::unordered_map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    // Most ports are empty after delivery. A deque retains a multi-KiB
+    // block per previously used port even when there are no queued messages.
+    std::unordered_map<std::uint32_t, std::list<MachMessage>> mach_queues;
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
@@ -1696,6 +1890,19 @@ struct KernelSharedState {
     std::shared_ptr<IoObjectGeneration> io_object_generation;
     Fsevents fsevents;
 
+    [[nodiscard]] std::pair<SocketPairEndpoint, SocketPairEndpoint>
+    make_socket_pair_endpoints(std::uint32_t pair,
+        std::uint32_t type = darwin::socket::stream) const
+    {
+        auto lifetime = std::make_shared<SocketPairLifetime>(type, nullptr,
+            std::shared_ptr<std::atomic_uint64_t> { io_generations, &io_generations->io });
+        return { SocketPairEndpoint { pair, 0,
+                     std::make_shared<SocketPairOpenDescription>(lifetime, 0) },
+            SocketPairEndpoint { pair, 1,
+                std::make_shared<SocketPairOpenDescription>(
+                    std::move(lifetime), 1) } };
+    }
+
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
     // a new message source to publish data without also waking cached empty
     // receives on the next scheduler pass.
@@ -1703,23 +1910,23 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage message)
     {
         const auto receiver = handoff_mach_message_locked(destination, message);
+        if (receiver)
+            return receiver;
         auto& queue = mach_queues[destination];
         const auto was_empty = queue.empty();
-        if (!receiver) {
-            if (message.graphics_input_sequence != 0U &&
-                message.graphics_input_kind != MachMessage::GraphicsInputKind::None) {
-                // Publish a conservative candidate before the message, so a
-                // failed queue allocation cannot leave an unindexed input.
-                mach_graphics_input_queue_candidates.insert(destination);
-            }
-            for (auto older = queue.rbegin();
-                older != queue.rend() &&
-                older->qos.override_tier < message.qos.override_tier;
-                ++older)
-                older->qos.override_tier = message.qos.override_tier;
-            queue.push_back(std::move(message));
+        if (message.graphics_input_sequence != 0U &&
+            message.graphics_input_kind != MachMessage::GraphicsInputKind::None) {
+            // Publish a conservative candidate before the message, so a
+            // failed queue allocation cannot leave an unindexed input.
+            mach_graphics_input_queue_candidates.insert(destination);
         }
-        if (!receiver && was_empty) {
+        for (auto older = queue.rbegin();
+            older != queue.rend() &&
+            older->qos.override_tier < message.qos.override_tier;
+            ++older)
+            older->qos.override_tier = message.qos.override_tier;
+        queue.push_back(std::move(message));
+        if (was_empty) {
             if (const auto links =
                     mach_port_set_links_by_member.find(destination);
                 links != mach_port_set_links_by_member.end()) {
@@ -1732,13 +1939,19 @@ struct KernelSharedState {
                 }
             }
         }
+        note_mach_queue_activity_locked(destination);
+        return receiver;
+    }
+
+    // A newly exposed head can change the QoS bucket of a busy Mach knote.
+    void note_mach_queue_activity_locked(std::uint32_t destination)
+    {
         mach_queue_generation.note_enqueue(destination);
         if (const auto links = mach_port_set_links_by_member.find(destination);
             links != mach_port_set_links_by_member.end()) {
             for (const auto& link : links->second)
                 mach_queue_generation.note_enqueue(link.set_object);
         }
-        return receiver;
     }
 
     // The caller holds mach_mutex. Deliver armed name notifications when a
@@ -1755,12 +1968,19 @@ struct KernelSharedState {
     // Remove empty members from every prepost queue after delivery/discard.
     void note_mach_message_dequeued_locked(std::uint32_t destination)
     {
+        if (const auto queue = mach_queues.find(destination); queue != mach_queues.end() && queue->second.empty())
+            mach_queues.erase(queue);
         if (!mach_send_waiters.empty()) {
-            const auto port = mach_port_objects.lookup(destination);
+            const auto port = mach_port_objects.find(destination);
             if (port && mach_message_count_locked(destination) < port->queue_limit)
                 grant_mach_send_slots_locked(destination, 1);
         }
         notify_send_possible_locked(destination);
+        if (const auto queue = mach_queues.find(destination);
+            queue != mach_queues.end() && !queue->second.empty()) {
+            note_mach_queue_activity_locked(destination);
+            return;
+        }
         const auto links = mach_port_set_links_by_member.find(destination);
         if (links == mach_port_set_links_by_member.end())
             return;
@@ -1768,12 +1988,13 @@ struct KernelSharedState {
             const auto preposts = mach_port_set_preposts.find(link.set_object);
             if (preposts == mach_port_set_preposts.end())
                 continue;
-            const auto queue = mach_queues.find(destination);
-            if (queue != mach_queues.end() && !queue->second.empty())
-                continue;
-            std::erase(preposts->second, destination);
+            // A canceled notification can leave an empty member ahead of
+            // the first readable one. Do not infer visibility from front().
+            const auto removed = std::erase(preposts->second, destination);
             if (preposts->second.empty())
                 mach_port_set_preposts.erase(preposts);
+            else if (removed)
+                mach_queue_generation.note_enqueue(link.set_object);
         }
     }
 
@@ -1781,6 +2002,7 @@ struct KernelSharedState {
     // newly visible without enqueueing another message.
     void note_mach_queue_topology_change_locked(std::uint32_t object = 0U)
     {
+        mach_receive_waiters.topology_changed(object);
         // A known object's rights or membership change only invalidates
         // receivers of that object. Membership helpers also notify each set.
         // Keep the global generation for changes without a resolved object.
@@ -1848,6 +2070,11 @@ struct KernelSharedState {
     {
         return io_generations->io.load(std::memory_order_acquire) +
                HostSocketEvents::instance().committed_generation();
+    }
+
+    [[nodiscard]] std::uint64_t guest_io_event_generation_snapshot() const
+    {
+        return io_generations->io.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
@@ -2037,7 +2264,8 @@ struct KernelSharedState {
     std::map<std::uint32_t, MachSemaphore> mach_semaphores;
     // POSIX named semaphores use file descriptors in Darwin userland while
     // sharing the same kernel semaphore primitive underneath.
-    std::map<std::string, std::shared_ptr<SemaphoreState>> posix_named_semaphore_objects;
+    std::map<std::string, std::shared_ptr<bsd::PosixSemaphoreObject>>
+        posix_named_semaphore_objects;
     std::map<std::uint32_t, MachTimer> mach_timers;
     // Armed timers only; maintained with mach_timers under mach_mutex.
     DeadlineQueue<std::uint32_t, std::uint64_t> mach_timer_deadlines;
@@ -2070,6 +2298,15 @@ struct KernelSharedState {
     std::map<std::pair<std::uint32_t, std::uint32_t>,
         MachDeadNameNotificationRequest>
         mach_dead_name_notifications;
+    using NotificationKey = std::pair<std::uint32_t, std::uint32_t>;
+    std::unordered_map<std::uint32_t, std::set<NotificationKey>> notifications_by_target;
+    void unindex_notification(std::uint32_t object, NotificationKey key)
+    {
+        const auto it = notifications_by_target.find(object);
+        if (it != notifications_by_target.end() && it->second.erase(key) && it->second.empty())
+            notifications_by_target.erase(it);
+    }
+    std::set<std::uint32_t> exception_port_references;
     // A conservative index: cancellation can leave an entry until its next
     // dequeue. This avoids scanning all name notifications on ordinary IPC.
     std::set<std::uint32_t> mach_send_possible_armed_destinations;
@@ -2078,18 +2315,31 @@ struct KernelSharedState {
     // successful signal. Keep that result distinct from ordinary wakeups while
     // the owning CompatibilityKernel instances finish their blocked traps.
     std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_terminations;
-    std::map<std::uint32_t, std::deque<std::uint32_t>> iokit_iterators;
+    std::unordered_map<std::uint32_t, IOKitIterator> iokit_iterators;
     std::map<std::uint32_t, IOKitService> iokit_services;
     std::uint32_t iokit_registry_root_object {
         mach_task_identity::initial_io_registry_options_name
     };
     std::map<std::uint32_t, IOKitConnection> iokit_connections;
+    std::map<std::uint32_t, Arm64HidConnection> arm64_hid_connections;
+    std::shared_ptr<Arm64DisplayResources> arm64_display;
     DisplayConsole display_console;
     std::map<std::uint32_t, IOKitInterestNotification>
         iokit_interest_notifications;
     // Keyed by the global IOUserClient connection object. The notification
     // port is also a global ipc_port object, never a task-local Mach name.
+    // Published with the display schedule under mach_mutex. Collisions
+    // only cause an extra locked lookup, never a false negative.
+    std::atomic<std::uint64_t> display_vsync_enabled_mask {};
+    static constexpr std::uint64_t display_owner_bit(std::uint32_t pid)
+    {
+        return std::uint64_t { 1 } << (pid & 63U);
+    }
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
+    std::atomic_uint64_t display_vsync_generation { 1 }, next_display_vsync_deadline_ns { UINT64_MAX };
+    std::atomic_uint32_t next_display_vsync_owner_pid { };
+    std::atomic_bool display_powered_on_atomic { true };
+    void publish_display_schedule_locked();
     std::uint64_t iokit_display_vsync_registration_generation { };
     std::uint64_t display_period_ns { iokit_abi::display_vsync::period_absolute_time };
     std::uint64_t display_anchor_ns {};
@@ -2153,10 +2403,14 @@ struct KernelSharedState {
     std::uint32_t mobile_framebuffer_service { };
     std::uint32_t external_framebuffer_service { };
     std::uint32_t multitouch_hid_service { };
+    std::uint32_t native_touch_hid_service { };
+    std::uint32_t native_button_hid_service { };
     std::uint32_t button_hid_service { };
     // IOAudio2 publishes independent Codec/Baseband-style endpoints. Key by
     // firmware-facing UID so a released service can be recreated independently.
     std::map<std::string, std::uint32_t> ioaudio2_services;
+    // One radio for the entire ARM64 session, including forked processes.
+    std::shared_ptr<WifiState> arm64_wifi_state;
     bool wifi_service_available { };
     std::uint32_t wifi_service { };
     std::uint32_t wifi_interface_service { };
@@ -2175,12 +2429,9 @@ struct KernelSharedState {
     // bind(2) creates an AF_UNIX namespace node. Closing the socket does not
     // unlink that node; the guest must remove it explicitly, just as on XNU.
     std::map<std::string, UnixSocketNode> unix_socket_nodes;
-    std::uint32_t next_shared_memory_object { 1 };
-    std::map<std::string, std::filesystem::path> shared_memory_objects;
-    // POSIX shared-memory objects use host files only as volatile pager
-    // storage. Keep their backing identity after shm_unlink so inherited/open
-    // descriptors never acquire ordinary-file persistence by accident.
-    std::set<std::filesystem::path> volatile_shared_memory_backings;
+    // Names retain objects independently of guest descriptors and mappings.
+    std::map<std::string, std::shared_ptr<bsd::PosixSharedMemoryObject>>
+        shared_memory_objects;
     // File-backed MAP_SHARED mappings use one physical page cache across tasks.
     // Guest stores become immediately visible through every mapping of the same
     // file identity, and dirty pages are persisted when mappings are released.
@@ -2203,6 +2454,12 @@ struct KernelSharedState {
     std::map<hfs::HostIdentity,
         std::map<std::string, std::optional<std::vector<std::byte>>>>
         hfs_named_attribute_overrides;
+    struct SeatbeltContainerPath {
+        std::filesystem::path path;
+        hfs::HostIdentity vnode;
+    };
+    // Installd publishes signing-ID metadata under filesystem_mutex.
+    std::map<std::string, SeatbeltContainerPath, std::less<>> seatbelt_container_paths;
     // LaunchServices installs this global XNU VFS table through
     // FSIOC_SET_PACKAGE_EXTS. HFS search/path-package operations consult the
     // extension names independently of the process that registered them.
@@ -2214,6 +2471,15 @@ struct KernelSharedState {
     // Retain compact per-PID generations so an exec/exit between kevent
     // registration and the next scheduler poll cannot be lost.
     std::unordered_map<std::uint32_t, ProcessKeventState> process_kevent_states;
+    std::atomic<std::uint64_t> process_kevent_generation { 1 };
+
+    void note_process_kevent_change_locked()
+    {
+        process_kevent_generation.fetch_add(1, std::memory_order_release);
+        if (kevent_notifications)
+            kevent_notifications->note_process_change();
+    }
+    std::shared_ptr<KeventNotifications> kevent_notifications;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()
     };
@@ -2240,10 +2506,22 @@ struct KernelSharedState {
 
     [[nodiscard]] bool display_callback_current_locked(const IOKitDisplayVSync& registration) const
     {
-        return registration.last_callback_processor && registration.callback_thread_object &&
+        if (!registration.last_callback_processor || !registration.callback_thread_object)
+            return false;
+        const auto threads = task_thread_port_objects.thread_objects_generation.load(std::memory_order_relaxed);
+        const auto processes_generation = io_generations->process.load(std::memory_order_acquire);
+        if (registration.callback_verified_thread_gen == threads &&
+            registration.callback_verified_proc_gen == processes_generation)
+            return true;
+        const bool current =
             registration.callback_image_epoch == display_image_epoch_locked(registration.owner_pid) &&
             registration.callback_thread_object == display_thread_object_locked(
                 registration.owner_pid, *registration.last_callback_processor);
+        if (current) {
+            registration.callback_verified_thread_gen = threads;
+            registration.callback_verified_proc_gen = processes_generation;
+        }
+        return current;
     }
 
     void clear_display_observations_locked(std::uint32_t pid,
@@ -2270,11 +2548,15 @@ struct KernelSharedState {
         // the lease or take ownership of a retired sequence.
         if (sequence <= registration.callback_sequence)
             return;
+        registration.callback_pulse = sequence == registration.receiver_sequence
+            ? registration.receiver_pulse : registration.notification_pulse;
         registration.callback_sequence = sequence;
+        registration.callback_verified_thread_gen = 0;
         registration.last_callback_processor = processor;
         registration.callback_thread_object = display_thread_object_locked(registration.owner_pid, processor);
         registration.callback_image_epoch = display_image_epoch_locked(registration.owner_pid);
         registration.callback_started = std::chrono::steady_clock::now();
+        publish_display_schedule_locked();
     }
 
     // The caller holds mach_mutex. Observe only the boundary executed by the
@@ -2365,6 +2647,8 @@ struct KernelSharedState {
                 thread != task->second.end())
                 registration.last_receiver_thread_object = thread->second;
         }
+        registration.receiver_pulse = notification_sequence == registration.sequence
+            ? registration.notification_pulse : IOKitDisplayVSync::Pulse {};
         registration.receiver_sequence = notification_sequence;
     }
 
@@ -2600,7 +2884,8 @@ struct KernelSharedState {
     std::shared_ptr<bsd::sandbox::Extensions> sandbox_extensions;
     mutable std::mutex socket_mutex;
     // Created on first use under filesystem_mutex; shared across processes.
-    FileIoQueue file_io;
+    mutable std::recursive_mutex file_io_mutex;
+    FileIoQueue file_io { file_io_mutex };
     std::shared_ptr<HostSharedFileWriter> shared_file_writer {
         std::make_shared<HostSharedFileWriter>()
     };
@@ -2611,6 +2896,10 @@ struct KernelSharedState {
     std::mutex file_rename_completions_mutex;
     std::deque<std::shared_ptr<PendingFileRename>> file_rename_completions;
     std::shared_ptr<HostFileMappingPreparer> file_mapping_preparer;
+    // The filesystem mutex serializes cloning, publishing and reading.
+    std::vector<std::weak_ptr<bsd::FseventWatch>> fsevent_watchers;
+    // Live ARM64 workqueues, registered and released under mach_mutex.
+    std::map<std::uint32_t, const DarwinPthreadRuntime*> arm64_workqueues;
 };
 
 // Queue mutations are protected by KernelSharedState::socket_mutex. Queue
@@ -2650,6 +2939,7 @@ inline void SocketPairEndpoint::shutdown_read() const
         description->lifetime->read_open[side].store(
             false, std::memory_order_release);
         receive_queue().flush();
+        ++description->lifetime->readiness_generation;
     }
 }
 

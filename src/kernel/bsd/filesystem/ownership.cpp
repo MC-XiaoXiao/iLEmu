@@ -138,7 +138,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                 owner != metadata.owner ? metadata.owner : 0,
                 group != metadata.group ? metadata.group : 0, -bytes, -1, true, now));
         }
-        const std::lock_guard filesystem_lock {
+        std::unique_lock filesystem_lock {
             shared_state_->filesystem_mutex
         };
         auto& metadata_override =
@@ -151,8 +151,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(metadata, metadata_override);
-        publish_fsevent(FseventType::Chown, metadata.host_path, {},
-            make_fsevent_file_info(metadata, &metadata_override));
+        const auto event_info = make_fsevent_file_info(metadata, &metadata_override);
+        filesystem_lock.unlock();
+        publish_fsevent(FseventType::Chown, metadata.host_path, {}, event_info);
         return true;
     };
     const auto change_mode = [&](const hfs::Metadata& metadata,
@@ -162,7 +163,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             bsd_error(cpu, darwin::error::operation_not_permitted);
             return false;
         }
-        const std::lock_guard filesystem_lock {
+        std::unique_lock filesystem_lock {
             shared_state_->filesystem_mutex
         };
         auto& metadata_override =
@@ -173,8 +174,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(metadata, metadata_override);
-        publish_fsevent(FseventType::Chown, metadata.host_path, {},
-            make_fsevent_file_info(metadata, &metadata_override));
+        const auto event_info = make_fsevent_file_info(metadata, &metadata_override);
+        filesystem_lock.unlock();
+        publish_fsevent(FseventType::Chown, metadata.host_path, {}, event_info);
         return true;
     };
     switch (number) {
@@ -300,15 +302,15 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                     // Keep the FIFO admission and retained fileglob while the
                     // host persists. Neither phase occupies a Guest channel.
                     result.host_call = [work, provider] {
-                        const auto& metadata = *work->metadata;
+                        const auto& persisted_metadata = *work->metadata;
                         work->persisted = hfs::MetadataProvider::persist_override(
-                            metadata, work->update);
+                            persisted_metadata, work->update);
                         if (work->persisted) {
                             for (const auto& [name, value] : work->attributes)
                                 if (hfs::MetadataProvider::persist_named_attribute(
-                                        metadata, name, value))
+                                        persisted_metadata, name, value))
                                     work->persisted_attributes.push_back(name);
-                            provider.observe_persisted(metadata, work->update);
+                            provider.observe_persisted(persisted_metadata, work->update);
                         }
                         work->finished = true;
                     };
@@ -336,7 +338,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             auto event_metadata = metadata;
             kernel_bsd::set_volume_identity(event_metadata,
                 kernel_bsd::mounted_volume_for_host_path(
-                    volumes, root, state->mounts, metadata.host_path));
+                    volumes, root, state->mount_snapshot(), metadata.host_path));
             publish_fsevent_record(*state, root, FseventType::Chown,
                 result.owner, metadata.host_path, {},
                 make_fsevent_file_info(event_metadata, &work->update));
@@ -600,7 +602,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             bsd_error(cpu, darwin::error::operation_not_permitted);
             return true;
         }
-        const std::lock_guard filesystem_lock {
+        std::unique_lock filesystem_lock {
             shared_state_->filesystem_mutex
         };
         auto& metadata_override =
@@ -610,8 +612,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(*metadata, metadata_override);
-        publish_fsevent(FseventType::StatChanged, host, {},
-            make_fsevent_file_info(*metadata, &metadata_override));
+        const auto event_info = make_fsevent_file_info(*metadata, &metadata_override);
+        filesystem_lock.unlock();
+        publish_fsevent(FseventType::StatChanged, host, {}, event_info);
         bsd_success(cpu, 0);
         return true;
     }
@@ -635,7 +638,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                 bsd_error(cpu, darwin::error::operation_not_permitted);
                 return true;
             }
-            const std::lock_guard filesystem_lock {
+            std::unique_lock filesystem_lock {
                 shared_state_->filesystem_mutex
             };
             auto& metadata_override =
@@ -646,8 +649,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                 bsd_support::guest_filesystem_timestamp(shared_state_->clock);
             bsd_success(cpu, 0);
             persist_hfs_metadata(*metadata, metadata_override);
-            publish_fsevent(FseventType::StatChanged, descriptor->second, {},
-                make_fsevent_file_info(*metadata, &metadata_override));
+            const auto event_info = make_fsevent_file_info(*metadata, &metadata_override);
+            filesystem_lock.unlock();
+            publish_fsevent(FseventType::StatChanged, descriptor->second, {}, event_info);
         } else if (fd > 2 && !virtual_descriptors_.contains(fd)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
         } else {

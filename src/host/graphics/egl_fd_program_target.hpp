@@ -2,61 +2,54 @@
 #pragma once
 #include "egl_program_target.hpp"
 #include "fd_program_target.hpp"
+#include <EGL/egl.h>
 #include <GLES2/gl2.h>
-#include <atomic>
-#include <cstdint>
-#include <memory>
+#include <map>
 #include <optional>
-#include <unordered_map>
 namespace ilemu {
-class EglFdImportCache final {
-public:
-    struct Entry {
-        GLuint texture { };
-        GLuint memory { };
-        GLuint vk_to_gl_sem { };
-        GLuint gl_to_vk_sem { };
-        std::shared_ptr<const std::atomic<bool>> alive;
-    };
-
-    EglFdImportCache() = default;
-    ~EglFdImportCache() = default;
-    EglFdImportCache(const EglFdImportCache&) = delete;
-    EglFdImportCache& operator=(const EglFdImportCache&) = delete;
-
-    // Must be called with the owning EGL context current.
-    [[nodiscard]] const Entry& acquire(const FdProgramTarget& input);
-    void prune_dead();
-    void clear();
-    [[nodiscard]] std::uint64_t texture_delete_generation() const noexcept
-    {
-        return texture_delete_generation_;
-    }
-
-private:
-    void destroy_entry(const Entry& entry);
-    std::unordered_map<std::uint64_t, Entry> entries_;
-    std::uint64_t texture_delete_generation_ { };
+// One entry per allocation and EGL context. The renderer binds and deletes
+// texture names through its normal binding cache, including on import failure.
+struct EglFdImport {
+    GLuint texture {}, memory {}, ready {};
+    std::map<FdProgramTarget::ImportKey, GLuint, std::owner_less<>> signals;
+    void release();
 };
+using EglFdImportCache = std::map<FdProgramTarget::ImportKey, EglFdImport, std::owner_less<>>;
 
 class EglFdProgramTarget final : public EglProgramTarget {
 public:
     [[nodiscard]] static std::optional<GlesProgramTarget::DeviceIdentity>
     supported();
     EglFdProgramTarget(
-        EglFdImportCache& cache, std::shared_ptr<GlesProgramTarget> input);
+        EglFdImport& entry, std::shared_ptr<GlesProgramTarget> input);
     ~EglFdProgramTarget() override;
     bool publish(DisplayFrame& frame) override;
     bool immutable_storage() const override { return true; }
-    std::uint32_t cached_texture() const override { return texture_; }
+    std::uint32_t cached_texture() const override { return entry_.texture; }
     bool queue_release() override;
+    [[nodiscard]] bool unused_sample() const { return input_.use_count() == 1; }
+    [[nodiscard]] std::shared_ptr<GlesProgramTarget> reusable_input(
+        const GlesRenderer&, const HostSurface&);
+    [[nodiscard]] bool current(const GlesRenderer& renderer, const HostSurface& surface) const
+    {
+        return reusable_ && input_->publication_current(renderer, surface);
+    }
+    [[nodiscard]] bool matches(const GlesProgramTarget& input) const
+    {
+        return input_.get() == &input;
+    }
+    [[nodiscard]] bool pinned() const { return pin_selected_ && input_.use_count() != 1; }
+    void begin_draw()
+    {
+        reusable_ = false;
+        pin_selected_ = false;
+    }
 
 private:
-    GLuint texture_ { };
-    GLuint vk_to_gl_sem_ { };
-    GLuint gl_to_vk_sem_ { };
-    bool release_queued_ { };
-    bool failed_ { };
+    EGLContext context_ { eglGetCurrentContext() };
+    void signal();
+    EglFdImport& entry_;
     std::shared_ptr<FdProgramTarget> input_;
+    bool reusable_ {}, pin_selected_ {}, failed_ {}, release_queued_ {};
 };
 }

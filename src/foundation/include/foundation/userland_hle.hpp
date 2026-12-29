@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -22,6 +23,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,7 +57,13 @@ class UserlandHleCall {
 public:
     using Continuation = std::function<void(UserlandHleCall&)>;
 
+    [[nodiscard]] std::span<const std::uint32_t> uniform_payload() const { return uniform_payload_; }
     [[nodiscard]] std::uint32_t argument(std::size_t index) const;
+    [[nodiscard]] bool would_fault(std::uint32_t address, std::size_t size) const
+    {
+        return parallel_fast_ && memory_.needs_file_fault(address, size);
+    }
+    [[nodiscard]] bool arguments_would_fault(std::size_t count) const;
     // Native dispatch-table ABIs may prepend context words to a public ABI.
     // Aliases retain those words separately while reusing the same handler.
     [[nodiscard]] std::optional<std::uint32_t> prefix_argument(
@@ -79,6 +87,7 @@ public:
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
         std::size_t size, std::size_t alignment = alignof(std::max_align_t));
+    [[nodiscard]] std::uint64_t symbol_generation() const;
     [[nodiscard]] std::optional<std::uint32_t> symbol_address(
         std::string_view symbol) const;
     [[nodiscard]] bool image_loaded(std::string_view image_suffix) const;
@@ -96,6 +105,10 @@ public:
     // The image gate must also guarantee that the next register-only
     // handlers cannot block, redirect or access guest memory.
     void allow_register_calls() { allow_register_calls_ = true; }
+    // A different bridge may resume a learned, r0-guarded table only
+    // after its owner revalidates the context at this return boundary.
+    void resume_register_calls(std::string_view image,
+        const std::function<bool(std::uint32_t)>& eligible);
     [[nodiscard]] bool has_pending_completion() const
     {
         return static_cast<bool>(pending_completion_);
@@ -164,7 +177,7 @@ public:
     // replacing the trapping call's ABI. A suspended command must be resumed
     // with its own arguments before the outer call can continue.
     [[nodiscard]] UserlandHleCall frontend_command(std::string_view symbol,
-        std::span<const std::uint32_t> arguments) const;
+        std::span<const std::uint32_t> arguments, std::uint32_t context = 0) const;
     struct HostWait {
         std::function<bool()> ready;
         Continuation resume;
@@ -200,6 +213,7 @@ public:
     [[nodiscard]] std::uint32_t entry_address() const { return entry_address_; }
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleRegistry;
     struct ArmFrame {
         std::uint32_t entry;
@@ -223,6 +237,15 @@ private:
     std::array<std::uint32_t, 4> prefix_arguments_ { };
     std::uint8_t prefix_argument_count_ { };
     bool allow_register_calls_ { };
+    bool resume_register_calls_ { };
+    bool parallel_fast_ { false };
+    bool deferred_to_serial_ { false };
+    bool defer_parallel_call()
+    {
+        if (parallel_fast_)
+            deferred_to_serial_ = true;
+        return parallel_fast_;
+    }
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;
@@ -235,6 +258,7 @@ private:
     HostCompletionTicket pending_ticket_;
     bool reparking_ { };
     bool pending_host_continuation_ { };
+    std::span<const std::uint32_t> uniform_payload_ {};
     std::optional<std::array<std::uint32_t, 16>> saved_arguments_;
     enum class ReturnBoundary { LinkRegister, SavedProgramCounter };
     ReturnBoundary return_boundary_ { ReturnBoundary::LinkRegister };
@@ -258,44 +282,46 @@ public:
         return routine_policy_;
     }
 
-    void compact_registrations() { registrations_.shrink_to_fit(); }
+    void compact_registrations();
 
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
     // modules). Exact registrations take precedence over prefix registrations.
-    void register_function(std::string image_suffix, std::string symbol,
+    // Parallel handlers must defer before changing guest state and must not
+    // publish continuations, install code, or access other tasks.
+    void register_function(std::string_view image_suffix, std::string_view symbol,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
-        RoutineKind kind = RoutineKind::Bridge);
-    // Synchronous void bridge. Only r0..r3 are inputs. No access to
-    // guest memory, registers, callbacks, scheduling or other threads.
-    // ContextFirst also permits one leading context word. The remaining
-    // inputs must fit r1..r3 and touch only CPU context state.
-    enum class StateAbi { None, Direct, ContextFirst };
-    void register_state_function(std::string image_suffix, std::string symbol,
+        RoutineKind kind = RoutineKind::Bridge, bool parallel_safe = false);
+    // Synchronous void bridge. Handlers consume only captured words,
+    // without guest memory access, callbacks or scheduling. ContextFirst
+    // allows up to three arguments plus an optional r0 context. Larger
+    // signatures declare their exact arity excluding the context.
+    enum class StateAbi { None, Direct, ContextFirst, Words4, Words5, Words6, Vector1, Vector2, Vector3, Vector4, Matrix4, Matrix2, Matrix3, MatrixPointer };
+    void register_state_function(std::string_view image_suffix, std::string_view symbol,
         Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
-    void register_thumb_instructions(std::string image_suffix,
-        std::string symbol, std::vector<FirmwareRoutine> sites,
+    void register_thumb_instructions(std::string_view image_suffix,
+        std::string_view symbol, std::vector<FirmwareRoutine> sites,
         Handler handler, RoutineKind kind = RoutineKind::Bridge);
     void register_call_gate(std::string image_suffix,
         std::function<void(UserlandHleCall&, const Handler&)> gate);
-    void register_prefix(std::string image_suffix, std::string symbol_prefix,
+    void register_prefix(std::string_view image_suffix, std::string_view symbol_prefix,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
-        RoutineKind kind = RoutineKind::Bridge);
+        RoutineKind kind = RoutineKind::Bridge, bool parallel_safe = false);
     // Resolve a defined guest function for call_guest_function without patching
     // its entry point. This is for adapters that compose existing firmware
     // logic.
-    void register_guest_function(std::string image_suffix, std::string symbol);
+    void register_guest_function(std::string_view image_suffix, std::string_view symbol);
     // Resolve a defined guest data export without treating its contents as an
     // instruction or patching it. Shared-cache data pages are published when
     // their backing mapping is installed; standalone images use the same
     // symbol-location path as ordinary HLE dependencies.
     void register_guest_data_symbol(
-        std::string image_suffix, std::string symbol);
+        std::string_view image_suffix, std::string_view symbol);
     // Host service producers queue work for a specific guest run loop.
     // Delivery uses the same receive boundary as defer_guest_function.
     [[nodiscard]] bool queue_guest_function(std::string_view symbol,
@@ -331,6 +357,16 @@ public:
     void prepare_shared_cache_plan(const DyldSharedCache& cache,
         ArmArchitectureVersion architecture = ArmArchitectureVersion::Armv6K);
 
+    // Bind a validated mapping to the shared list of loaded paths and
+    // return only image indices requiring patch or ABI installation.
+    struct Installation {
+        std::vector<std::string> paths;
+        std::vector<std::size_t> actions;
+    };
+    std::shared_ptr<const Installation> prepare_installation(
+        const DyldSharedCache&, std::uint32_t file, std::uint32_t address,
+        std::uint32_t size, std::uint64_t offset, ArmArchitectureVersion);
+
     // Called after dyld has copied one file range into guest memory. Returns
     // the number of newly patched ARM entry points.
     [[nodiscard]] std::size_t install_mapped_image(Cpu& cpu,
@@ -364,6 +400,8 @@ public:
 
     // Returns true only for a registered HLE SVC. The guest return path is
     // completed with ARM BX lr semantics after the handler returns.
+    [[nodiscard]] bool try_dispatch_parallel(Cpu& cpu, std::uint32_t process_id,
+        std::uint32_t svc_immediate);
     [[nodiscard]] bool dispatch(Cpu& cpu, std::uint32_t process_id,
         std::uint32_t svc_immediate, execution::RegisterCallBatch** calls = nullptr);
     void replay_register_calls(Cpu& cpu, std::uint32_t process_id, unsigned count);
@@ -394,6 +432,10 @@ public:
     // Scalar arguments use the saved syscall register ABI, not the C stack.
     [[nodiscard]] bool run_kernel_operation(Cpu& cpu, std::uint32_t process_id,
         std::string_view operation, Handler handler);
+    void set_pending_call_observer(std::function<void(std::size_t, bool)> observer)
+    {
+        pending_call_observer_ = std::move(observer);
+    }
     [[nodiscard]] bool pending_call(std::size_t processor) const;
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
@@ -421,33 +463,43 @@ public:
     }
 
     void reset_mappings();
+    void inherit_prepared_cache(const UserlandHleRegistry& parent);
     void inherit_mappings(const UserlandHleRegistry& parent);
 
 private:
+    friend class OpenGlesDispatchHle;
     friend class UserlandHleCall;
 
-    using CallGate = std::function<void(UserlandHleCall&, const Handler&)>;
     struct Registration {
+        // Most entries only need a symbol and a handler. Keep the uncommon
+        // matching data out of every process's contiguous dispatch table.
+        struct Metadata {
+            std::optional<std::pair<std::string, std::string>> objc_instance_method;
+            std::vector<FirmwareRoutine> thumb_instructions { };
+            std::function<bool(const MachOImage&)> matches_image { };
+        };
+        [[nodiscard]] const Metadata& details() const
+        {
+            static const Metadata empty { };
+            return metadata ? *metadata : empty;
+        }
+
         std::uint16_t id { };
-        std::string image_suffix;
-        std::string symbol;
+        std::string_view image_suffix;
+        std::string_view symbol;
         bool prefix { };
         std::optional<std::uint32_t> virtual_address;
-        std::optional<std::pair<std::string, std::string>> objc_instance_method;
+        std::unique_ptr<const Metadata> metadata;
         bool objc_class_method { };
         Handler handler;
         SymbolLookup lookup { SymbolLookup::Image };
         EntryPatch patch { EntryPatch::Memory };
         RoutineKind kind { RoutineKind::Bridge };
-        std::vector<FirmwareRoutine> thumb_instructions { };
-        std::function<bool(const MachOImage&)> matches_image { };
         StateAbi state_abi { StateAbi::None };
-        // Non-owning pointer into call_gates_ (std::map node addresses are
-        // stable across insertions) to avoid string-map lookup on every call.
-        const CallGate* call_gate { nullptr };
+        bool parallel_safe { false };
+        const std::function<void(UserlandHleCall&, const Handler&)>* gate {};
         mutable bool traced { false };
     };
-    void bind_registration_call_gate(Registration& registration) const noexcept;
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
         return patch != EntryPatch::Memory;
@@ -585,7 +637,7 @@ private:
         const HleRuleView& key) const;
     [[nodiscard]] HleRuleKey rule_key(const Registration& registration) const;
     [[nodiscard]] static std::string rule_key_text(const HleRuleKey& key);
-    [[nodiscard]] ParsedImageCacheEntry& cached_image(
+    [[nodiscard]] const ParsedImageCacheEntry& cached_image(
         std::string_view logical_image_path,
         const std::filesystem::path& source_path,
         std::optional<std::uint64_t> image_header_offset,
@@ -633,12 +685,15 @@ private:
             UserlandHleCall::ReturnBoundary::LinkRegister };
     };
     void park_call(UserlandHleCall& call);
+    void add_registration(Registration registration);
     void invoke(UserlandHleCall& call, const Registration& registration);
     execution::RegisterCallBatch* register_calls(
         const Registration& registration, std::uint32_t entry,
         std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
-    std::map<std::string, CallGate> call_gates_;
+    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>, std::less<>>
+        call_gates_;
+    std::function<void(std::size_t, bool)> pending_call_observer_;
     std::function<void(std::size_t)> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
@@ -664,23 +719,114 @@ private:
     };
 
     struct PreparedSharedCache;
+    struct SharedInstalledCall {
+        std::uint64_t file_offset;
+        std::uint16_t id;
+        bool thumb, thumb_patchable_8;
+        std::uint8_t original_size;
+        std::array<std::byte, 4> original;
+        std::string_view symbol;
+    };
+    struct SharedCallExtent {
+        std::uint32_t base, size, file;
+        std::uint64_t offset;
+        std::shared_ptr<const PreparedSharedCache> prepared;
+    };
+    std::vector<SharedCallExtent> shared_calls_;
+    std::set<std::uint32_t> removed_calls_;
+    const SharedInstalledCall* shared_call(std::uint32_t address) const;
+    std::optional<InstalledCall> installed_call(std::uint32_t address) const;
+    bool has_call(std::uint32_t address) const;
+    void remove_call(std::uint32_t address);
+    std::shared_ptr<PreparedSharedCache> build_prepared_cache(const DyldSharedCache& cache,
+        std::shared_ptr<const SharedHlePlan> plan, bool& complete);
+    std::shared_ptr<const void> configuration_;
+    std::uint64_t configuration_generation_ {};
+
     [[nodiscard]] std::vector<SharedCacheDataSymbol> prepare_shared_cache_data_symbols(
         const DyldSharedCache& cache, ArmArchitectureVersion architecture, bool& complete);
 
     AddressSpace& memory_;
     Output& output_;
     const RoutinePolicy routine_policy_;
+    // Only registration names are shared. Handlers capture per-task state.
+    struct RegistrationNames;
+    std::shared_ptr<RegistrationNames> registration_names_;
     std::vector<Registration> registrations_;
+    using RegistrationKey = std::pair<std::string_view, std::string_view>;
+    struct RegistrationHash {
+        std::size_t operator()(const RegistrationKey& key) const noexcept;
+    };
+    using RegistrationSet = std::unordered_set<RegistrationKey, RegistrationHash>;
+    RegistrationSet exact_names_, guest_function_names_, guest_data_names_;
+    std::size_t indexed_registrations_ { };
+    void register_dependency(std::string_view image, std::string_view symbol,
+        RegistrationSet& names, std::vector<std::pair<std::string, std::string>>& entries);
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;
     std::shared_ptr<const PreparedSharedCache> prepared_cache_;
     std::uint64_t registration_generation_ { };
-    std::map<std::string, ParsedImageCacheEntry, std::less<>>
-        parsed_image_cache_;
     std::uint64_t shared_hle_plan_registration_generation_ { };
     execution::RegisterCallBatch register_calls_;
     std::string register_calls_image_;
-    std::map<std::uint32_t, InstalledCall> installed_calls_;
+
+    // Fork publishes an immutable snapshot. Never infer mutability from
+    // a reference count while another task can be detaching.
+    template <typename Entries>
+    class MappingSnapshot {
+        struct Storage {
+            Entries entries;
+            std::atomic<bool> shared { false };
+        };
+        std::shared_ptr<Storage> storage_ { std::make_shared<Storage>() };
+
+    public:
+        MappingSnapshot() = default;
+        MappingSnapshot(const MappingSnapshot&) = delete;
+        MappingSnapshot& operator=(const MappingSnapshot&) = delete;
+
+        [[nodiscard]] const Entries& read() const noexcept { return storage_->entries; }
+        [[nodiscard]] Entries& write()
+        {
+            if (storage_->shared.load(std::memory_order_acquire)) {
+                auto detached = std::make_shared<Storage>();
+                detached->entries = read();
+                storage_ = std::move(detached);
+            }
+            return storage_->entries;
+        }
+        void inherit(const MappingSnapshot& parent) noexcept
+        {
+            parent.storage_->shared.store(true, std::memory_order_release);
+            storage_ = parent.storage_;
+        }
+        void reset() { storage_ = std::make_shared<Storage>(); }
+        [[nodiscard]] std::shared_ptr<const Storage> pin_shared() const noexcept
+        {
+            return storage_->shared.load(std::memory_order_acquire) ? storage_ : nullptr;
+        }
+    };
+    MappingSnapshot<std::map<std::string, ParsedImageCacheEntry, std::less<>>> parsed_image_cache_;
+    using InstalledCallMap = std::map<std::uint32_t, InstalledCall>;
+    // The GL frontend also publishes local call sites. Keep its map operations
+    // on the same detach path as ordinary HLE installation.
+    struct InstalledCalls : MappingSnapshot<InstalledCallMap> {
+        const InstalledCall& at(std::uint32_t address) const { return read().at(address); }
+        InstalledCall& operator[](std::uint32_t address) { return write()[address]; }
+        void erase(std::uint32_t address) { write().erase(address); }
+        void insert_or_assign(std::uint32_t address, InstalledCall call)
+        {
+            write().insert_or_assign(address, std::move(call));
+        }
+    } installed_calls_;
+    [[nodiscard]] const InstalledCallMap& installed_calls() const noexcept
+    {
+        return installed_calls_.read();
+    }
+    [[nodiscard]] InstalledCallMap& mutable_installed_calls()
+    {
+        return installed_calls_.write();
+    }
     // Only hits with the registration's exact symbol are cached. Retain no
     // map nodes, symbol views or handlers across a guest call.
     struct DispatchEntry {
@@ -689,7 +835,7 @@ private:
         std::uint8_t prefix_arguments;
         bool thumb;
     };
-    std::array<DispatchEntry, 128> dispatch_cache_ { };
+    std::array<DispatchEntry, 512> dispatch_cache_ { };
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
         callable_aliases_;
@@ -705,7 +851,13 @@ private:
     };
     // Each index entry aliases a row in an immutable per-mapping table.
     // A fork shares the entire ordered index until the next publication.
-    using SymbolIndex = std::vector<std::shared_ptr<const InstalledSymbol>>;
+    struct SymbolIndex : std::vector<std::shared_ptr<const InstalledSymbol>> {
+        // Open addressing with one-based row numbers. Rows and slots are
+        // published together and shared by forks.
+        std::vector<std::uint32_t> slots;
+        void rebuild();
+    };
+    std::uint64_t symbol_generation_ {};
     std::shared_ptr<SymbolIndex> installed_symbols_;
     [[nodiscard]] const SymbolBinding* binding(std::string_view name) const;
     struct SymbolBatch {
@@ -723,7 +875,8 @@ private:
             return std::hash<std::string_view> {}(suffix);
         }
     };
-    std::set<std::string, std::less<>> loaded_images_;
+    MappingSnapshot<std::set<std::string, std::less<>>> loaded_images_;
+    std::vector<std::shared_ptr<const Installation>> installations_;
     mutable std::unordered_map<std::string, bool, ImageSuffixHash, std::equal_to<>>
         image_loaded_cache_;
     std::map<std::string, std::uint32_t, std::less<>> interned_strings_;

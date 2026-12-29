@@ -29,8 +29,15 @@ public:
         return status_.load(std::memory_order_acquire) == Status::Completed;
     }
 
+    // Published with terminal status. A reader keeps no result credit.
+    [[nodiscard]] std::uint64_t surface_generation() const
+    {
+        return succeeded() ? surface_generation_ : 0;
+    }
+
 private:
     friend struct GlesWorkResult;
+    std::uint64_t surface_generation_ {};
     // Assigned once under queue admission before this observer is exposed.
     HostCompletionTicket ticket_;
     std::atomic<Status> status_ { Status::Pending };
